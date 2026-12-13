@@ -1216,7 +1216,7 @@ fn build_dirty_incremental_patch<'a>(
 mod tests {
     use super::*;
     use crate::settings::RemoteAccessSettings;
-    use crate::{COOKIE_NAME, Device, HarnessController, web_router};
+    use crate::{COOKIE_NAME, Device, HarnessController};
     use elves_core::{now_ms, sha256_hex};
     use elves_session_store::DEFAULT_DEFER_OUTPUT_BYTES;
     use serde_json::json;
@@ -1233,24 +1233,161 @@ mod tests {
         )
     }
 
-    fn sample_turn_with_output(seq: i64, prompt: &str, output: &str) -> Value {
+    fn user_message_item(id: &str, text: &str) -> Value {
         json!({
-            "id": format!("turn-id-{seq}"),
-            "status": "completed",
-            "createdAtMs": 1_700_000_000_000i64 + seq * 1_000,
-            "items": [
-                {
-                    "id": format!("user-{seq}"),
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": prompt }]
-                },
-                {
-                    "id": format!("cmd-{seq}"),
-                    "type": "commandExecution",
-                    "output": output
-                }
-            ]
+            "id": id,
+            "type": "userMessage",
+            "content": [{ "type": "text", "text": text }]
         })
+    }
+
+    fn command_execution_item(id: &str, output_key: &str, output: &str, completed: bool) -> Value {
+        let mut item = json!({
+            "id": id,
+            "type": "commandExecution",
+        });
+        if completed {
+            item["status"] = json!("completed");
+        }
+        item[output_key] = json!(output);
+        item
+    }
+
+    fn sample_turn(id: &str, created_at_ms: Option<i64>, items: Vec<Value>) -> Value {
+        let mut turn = json!({
+            "id": id,
+            "status": "completed",
+            "items": items
+        });
+        if let Some(ts) = created_at_ms {
+            turn["createdAtMs"] = json!(ts);
+        }
+        turn
+    }
+
+    fn sample_turn_with_output(seq: i64, prompt: &str, output: &str) -> Value {
+        sample_turn(
+            &format!("turn-id-{seq}"),
+            Some(1_700_000_000_000i64 + seq * 1_000),
+            vec![
+                user_message_item(&format!("user-{seq}"), prompt),
+                command_execution_item(&format!("cmd-{seq}"), "output", output, false),
+            ],
+        )
+    }
+
+    fn legacy_claude_conv(
+        id: &str,
+        native_id: &str,
+        cwd: &str,
+        title: &str,
+        updated_at: u64,
+    ) -> Value {
+        let mut conv = json!({
+            "backend": "claude",
+            "id": id,
+            "nativeId": native_id,
+            "projectId": null,
+            "cwd": cwd,
+            "linuxCwd": "/mnt/e/workspace/demo",
+            "config": {
+                "distribution": "",
+                "user": "",
+                "executable": "C:/bin/claude.exe"
+            },
+            "title": title,
+            "model": "claude-sonnet-4-5",
+            "effort": "high",
+            "createdAt": 1_700_000_000_000u64,
+            "updatedAt": updated_at,
+        });
+        let map = conv.as_object_mut().unwrap();
+        map.insert("pinned".into(), json!(false));
+        map.insert("unread".into(), json!(false));
+        map.insert("deleted".into(), json!(false));
+        map.insert("resumed".into(), json!(true));
+        map.insert("discovered".into(), json!(true));
+        map.insert("turns".into(), json!([]));
+        map.insert("shared".into(), json!(true));
+        conv
+    }
+
+    fn legacy_agy_conv(
+        id: &str,
+        native_id: &str,
+        title: &str,
+        created_at: u64,
+        updated_at: u64,
+    ) -> Value {
+        let mut conv = json!({
+            "backend": "antigravity",
+            "id": id,
+            "nativeId": native_id,
+            "projectId": null,
+            "cwd": "E:/workspace/agy",
+            "linuxCwd": "",
+            "config": {
+                "distribution": "",
+                "user": "",
+                "executable": "C:/bin/agy.exe"
+            },
+            "title": title,
+            "model": "gemini-3-pro",
+            "effort": "high",
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        });
+        let map = conv.as_object_mut().unwrap();
+        map.insert("pinned".into(), json!(false));
+        map.insert("unread".into(), json!(false));
+        map.insert("deleted".into(), json!(false));
+        conv
+    }
+
+    fn acp_usage(
+        input: i64,
+        uncached: i64,
+        cached: i64,
+        output: i64,
+        thought: i64,
+        total: i64,
+        observed_at_ms: i64,
+    ) -> Value {
+        json!({
+            "inputTokens": input,
+            "uncachedInputTokens": uncached,
+            "cachedReadTokens": cached,
+            "outputTokens": output,
+            "thoughtTokens": thought,
+            "totalTokens": total,
+            "model": "gemini-3-pro",
+            "lastObservedAtMs": observed_at_ms,
+            "source": "transcript"
+        })
+    }
+
+    fn write_domain_conversations(
+        dir: &Path,
+        domain: crate::storage::Domain,
+        entries: Vec<(&str, Value)>,
+    ) {
+        let mut map = serde_json::Map::new();
+        for (id, value) in entries {
+            map.insert(id.to_owned(), value);
+        }
+        let db = crate::storage::Database::open(dir).unwrap();
+        db.write(domain, &json!({ "conversations": Value::Object(map) }))
+            .unwrap();
+    }
+
+    fn write_sidecar_turns(dir: &Path, subdir: &str, thread_id: &str, turns: &[Value]) {
+        let turns_dir = dir.join(subdir);
+        std::fs::create_dir_all(&turns_dir).unwrap();
+        std::fs::write(
+            turns_dir.join(format!("{thread_id}.json")),
+            serde_json::to_vec(turns).unwrap(),
+        )
+        .unwrap();
     }
 
     async fn commit_turns_via_primary(
@@ -1272,6 +1409,144 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    async fn commit_dirty_index(
+        bridge: &SessionStoreBridge,
+        generation: u64,
+        session_id: &str,
+        turns: Vec<Value>,
+        dirty_index: usize,
+        prev_active_len: usize,
+    ) -> bool {
+        let mut dirty = TurnDirtyLog::default();
+        dirty.mark_index(dirty_index);
+        bridge
+            .commit_incremental_sync(IncrementalMirrorInput {
+                content_generation: generation,
+                meta: sample_meta(session_id, "claude"),
+                turns: crate::turn_cache::wrap_turns(turns),
+                dirty,
+                prev_active_len: Some(prev_active_len),
+                prev_updated_at_ms: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn assert_session_cleared(bridge: &SessionStoreBridge, session_id: &str) {
+        assert_eq!(
+            bridge.get_session_meta(session_id.into()).await.unwrap(),
+            None
+        );
+        assert!(
+            bridge
+                .list_user_index(session_id.into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            bridge
+                .query_turns_around(session_id.into(), 0, 5, 5)
+                .await
+                .unwrap()
+                .total_turns,
+            0
+        );
+    }
+
+    async fn wait_for_session_meta<F>(
+        bridge: &SessionStoreBridge,
+        session_id: &str,
+        timeout_msg: &str,
+        predicate: F,
+    ) -> SessionMeta
+    where
+        F: Fn(&SessionMeta) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let meta = bridge.get_session_meta(session_id.into()).await.unwrap();
+            if let Some(found) = meta.filter(|m| predicate(m)) {
+                return found;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{timeout_msg}");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+
+    struct ReadonlyWebFixture {
+        controller: Arc<HarnessController>,
+        server: crate::tests::SpawnedTestWebServer,
+        cookie: String,
+        client: reqwest::Client,
+    }
+
+    impl ReadonlyWebFixture {
+        async fn start(dir: &Path, device_id: &str, device_name: &str, token: &str) -> Self {
+            crate::tests::install_test_access_key(dir);
+            let controller = HarnessController::new(dir.to_path_buf()).unwrap();
+            controller.tunnel.set_running(true);
+            controller.auth.update_access_policy_for_test(|policy| {
+                policy.enabled = true;
+                policy.read_only = true;
+            });
+            {
+                let mut auth = controller.auth.lock_state().await;
+                let key_id = auth.access_key.as_ref().unwrap().id.clone();
+                auth.devices.push(Device {
+                    id: device_id.into(),
+                    name: device_name.into(),
+                    token_hash: sha256_hex(token),
+                    client_id_hash: String::new(),
+                    key_id,
+                    created_at_ms: now_ms(),
+                    last_seen_at_ms: now_ms(),
+                    expires_at_ms: now_ms() + 120_000,
+                    public_origin: None,
+                });
+            }
+            let server = crate::tests::spawn_test_web_server(
+                controller.clone(),
+                RemoteAccessSettings {
+                    enabled: true,
+                    read_only: true,
+                    ..RemoteAccessSettings::default()
+                },
+                false,
+            )
+            .await;
+            Self {
+                controller,
+                server,
+                cookie: format!("{COOKIE_NAME}={token}"),
+                client: crate::tests::local_no_proxy_client(),
+            }
+        }
+
+        async fn post_raw(&self, path: &str, body: Value, with_cookie: bool) -> reqwest::Response {
+            let mut req = self
+                .client
+                .post(format!("{}{path}", self.server.origin))
+                .header("Origin", &self.server.origin);
+            if with_cookie {
+                req = req.header("Cookie", &self.cookie);
+            }
+            req.json(&body).send().await.unwrap()
+        }
+
+        async fn post_json(&self, path: &str, body: Value) -> Value {
+            self.post_raw(path, body, true)
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+
+        async fn shutdown(self) {
+            self.server.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -1411,25 +1686,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(
-            bridge.get_session_meta(session_id.into()).await.unwrap(),
-            None
-        );
-        assert!(
-            bridge
-                .list_user_index(session_id.into())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            bridge
-                .query_turns_around(session_id.into(), 0, 5, 5)
-                .await
-                .unwrap()
-                .total_turns,
-            0
-        );
+        assert_session_cleared(&bridge, session_id).await;
         assert_eq!(
             bridge
                 .hydrate_output(session_id.into(), blob_id)
@@ -1442,128 +1699,68 @@ mod tests {
     #[tokio::test]
     async fn http_read_endpoints_enforce_auth_readonly_sanitize_and_validation() {
         let dir = tempfile::tempdir().unwrap();
-        crate::tests::install_test_access_key(dir.path());
-        let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        controller.tunnel.set_running(true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.enabled = true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.read_only = true);
-        {
-            let mut auth = controller.auth.lock_state().await;
-            let key_id = auth.access_key.as_ref().unwrap().id.clone();
-            auth.devices.push(Device {
-                id: "readonly-device".into(),
-                name: "只读测试设备".into(),
-                token_hash: sha256_hex("readonly-device-token"),
-                client_id_hash: String::new(),
-                key_id,
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+        let fixture = ReadonlyWebFixture::start(
+            dir.path(),
+            "readonly-device",
+            "只读测试设备",
+            "readonly-device-token",
+        )
+        .await;
+        let store = fixture.controller.engines.session_store();
 
         // 1) 经生产同步主写提交一份带大输出与内部 `_` 键的 Antigravity 会话（Strict 清洗），
         //    以及一份带白名单/非白名单 `_` 键的 Claude 会话（ClaudeCompat 清洗）。
         let agy_thread = "antigravity-http-thread-1";
         let huge_output = "A".repeat(DEFAULT_DEFER_OUTPUT_BYTES + 512);
-        let g_agy = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(agy_thread);
+        let mut agy_u0 = user_message_item("u0", "第一轮问题");
+        agy_u0["_secretItemKey"] = json!("must-strip");
+        agy_u0["_meta"] = json!({ "itemKeep": 1 });
+        agy_u0["content"][0]["_nativePath"] = json!("/tmp/secret");
+        let mut agy_t0 = sample_turn(
+            "agy-turn-0",
+            None,
+            vec![
+                agy_u0,
+                command_execution_item("c0", "output", &huge_output, false),
+            ],
+        );
+        agy_t0["_secretTurnKey"] = json!("must-strip");
+        agy_t0["_meta"] = json!({ "keep": true });
+        let agy_t1 = sample_turn(
+            "agy-turn-1",
+            None,
+            vec![user_message_item("u1", "第二轮问题")],
+        );
+        let g_agy = store.next_mirror_generation(agy_thread);
         assert!(
             commit_turns_via_primary(
-                controller.engines.session_store(),
+                store,
                 g_agy,
                 sample_meta(agy_thread, "antigravity"),
-                vec![
-                    json!({
-                        "id": "agy-turn-0",
-                        "status": "completed",
-                        "_secretTurnKey": "must-strip",
-                        "_meta": { "keep": true },
-                        "items": [
-                            {
-                                "id": "u0",
-                                "type": "userMessage",
-                                "_secretItemKey": "must-strip",
-                                "_meta": { "itemKeep": 1 },
-                                "content": [
-                                    { "type": "text", "text": "第一轮问题", "_nativePath": "/tmp/secret" }
-                                ]
-                            },
-                            {
-                                "id": "c0",
-                                "type": "commandExecution",
-                                "output": huge_output
-                            }
-                        ]
-                    }),
-                    json!({
-                        "id": "agy-turn-1",
-                        "status": "completed",
-                        "items": [
-                            {
-                                "id": "u1",
-                                "type": "userMessage",
-                                "content": [{ "type": "text", "text": "第二轮问题" }]
-                            }
-                        ]
-                    }),
-                ],
+                vec![agy_t0, agy_t1],
             )
             .await
         );
 
         let claude_thread = "claude-11111111-2222-3333-4444-555555555555";
-        let g_claude = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(claude_thread);
+        let mut cu0 = user_message_item("cu0", "Claude 问题");
+        cu0["_nativePreview"] = json!("keep-preview");
+        cu0["_internalItemSecret"] = json!("must-strip");
+        cu0["content"][0]["_nativePath"] = json!("/secret");
+        let mut claude_t0 = sample_turn("claude-turn-0", None, vec![cu0]);
+        claude_t0["_nativeUserId"] = json!("u-keep");
+        claude_t0["_claudeInternalSecret"] = json!("must-strip");
+        claude_t0["_meta"] = json!({ "ok": true });
+        let g_claude = store.next_mirror_generation(claude_thread);
         assert!(
             commit_turns_via_primary(
-                controller.engines.session_store(),
+                store,
                 g_claude,
                 sample_meta(claude_thread, "claude"),
-                vec![json!({
-                    "id": "claude-turn-0",
-                    "status": "completed",
-                    "_nativeUserId": "u-keep",
-                    "_claudeInternalSecret": "must-strip",
-                    "_meta": { "ok": true },
-                    "items": [
-                        {
-                            "id": "cu0",
-                            "type": "userMessage",
-                            "_nativePreview": "keep-preview",
-                            "_internalItemSecret": "must-strip",
-                            "content": [{ "type": "text", "text": "Claude 问题", "_nativePath": "/secret" }]
-                        }
-                    ]
-                })],
+                vec![claude_t0],
             )
             .await
         );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = web_router(
-            controller.clone(),
-            RemoteAccessSettings {
-                enabled: true,
-                read_only: true,
-                port: address.port(),
-                ..RemoteAccessSettings::default()
-            },
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let origin = format!("http://{address}");
-        let cookie = format!("{COOKIE_NAME}=readonly-device-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // 2) 未授权设备访问 3 条只读端点均须被拒绝（401）。
         for (path, body) in [
@@ -1577,13 +1774,7 @@ mod tests {
                 json!({ "threadId": agy_thread, "blobId": "b-0000" }),
             ),
         ] {
-            let unauth = client
-                .post(format!("{origin}{path}"))
-                .header("Origin", &origin)
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
+            let unauth = fixture.post_raw(path, body, false).await;
             assert_eq!(
                 unauth.status(),
                 reqwest::StatusCode::UNAUTHORIZED,
@@ -1592,14 +1783,13 @@ mod tests {
         }
 
         // 3) 只读设备访问 /api/read/turnIndex（有记录 / 无记录非 Claude-AGY 线程 / 非法参数）。
-        let idx_res = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread }))
-            .send()
-            .await
-            .unwrap();
+        let idx_res = fixture
+            .post_raw(
+                "/api/read/turnIndex",
+                json!({ "threadId": agy_thread }),
+                true,
+            )
+            .await;
         assert_eq!(idx_res.status(), reqwest::StatusCode::OK);
         let idx_body: Value = idx_res.json().await.unwrap();
         assert_eq!(idx_body["ok"], json!(true));
@@ -1607,53 +1797,45 @@ mod tests {
         assert_eq!(idx_body["entries"].as_array().map(Vec::len), Some(2));
         assert_eq!(idx_body["entries"][0]["hasDeferredOutput"], json!(true));
 
-        let empty_idx_res = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": "missing-thread-id" }))
-            .send()
-            .await
-            .unwrap();
+        let empty_idx_res = fixture
+            .post_raw(
+                "/api/read/turnIndex",
+                json!({ "threadId": "missing-thread-id" }),
+                true,
+            )
+            .await;
         assert_eq!(empty_idx_res.status(), reqwest::StatusCode::OK);
         let empty_idx_body: Value = empty_idx_res.json().await.unwrap();
         assert_eq!(empty_idx_body["ok"], json!(true));
         assert_eq!(empty_idx_body["entries"], json!([]));
 
-        let bad_idx_res = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": "" }))
-            .send()
-            .await
-            .unwrap();
+        let bad_idx_res = fixture
+            .post_raw("/api/read/turnIndex", json!({ "threadId": "" }), true)
+            .await;
         assert_eq!(bad_idx_res.status(), reqwest::StatusCode::BAD_REQUEST);
 
         // 4) /api/read/turnsAround：缺锚点返回 400；按 turnSeq / turnId 查询返回经公开清洗的窗口并钳位 before/after。
-        let no_anchor = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread }))
-            .send()
-            .await
-            .unwrap();
+        let no_anchor = fixture
+            .post_raw(
+                "/api/read/turnsAround",
+                json!({ "threadId": agy_thread }),
+                true,
+            )
+            .await;
         assert_eq!(no_anchor.status(), reqwest::StatusCode::BAD_REQUEST);
 
-        let win_res = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({
-                "threadId": agy_thread,
-                "turnId": "agy-turn-0",
-                "before": 9999,
-                "after": 9999
-            }))
-            .send()
-            .await
-            .unwrap();
+        let win_res = fixture
+            .post_raw(
+                "/api/read/turnsAround",
+                json!({
+                    "threadId": agy_thread,
+                    "turnId": "agy-turn-0",
+                    "before": 9999,
+                    "after": 9999
+                }),
+                true,
+            )
+            .await;
         assert_eq!(win_res.status(), reqwest::StatusCode::OK);
         let win_body: Value = win_res.json().await.unwrap();
         assert_eq!(win_body["ok"], json!(true));
@@ -1677,17 +1859,12 @@ mod tests {
             .to_owned();
 
         // 验证 Claude 会话采用 ClaudeCompat 白名单清洗（保留契约键，剥离非白名单内部键）。
-        let claude_win: Value = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": claude_thread, "turnSeq": 0 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let claude_win = fixture
+            .post_json(
+                "/api/read/turnsAround",
+                json!({ "threadId": claude_thread, "turnSeq": 0 }),
+            )
+            .await;
         let claude_payload = &claude_win["turns"][0]["payload"];
         assert_eq!(claude_payload["_nativeUserId"], json!("u-keep"));
         assert!(claude_payload.get("_claudeInternalSecret").is_none());
@@ -1707,34 +1884,31 @@ mod tests {
         );
 
         // 5) /api/read/hydrateOutput：空参数 400、未命中 404、命中 200 原样解压。
-        let bad_hydrate = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread, "blobId": "   " }))
-            .send()
-            .await
-            .unwrap();
+        let bad_hydrate = fixture
+            .post_raw(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": agy_thread, "blobId": "   " }),
+                true,
+            )
+            .await;
         assert_eq!(bad_hydrate.status(), reqwest::StatusCode::BAD_REQUEST);
 
-        let missing_hydrate = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread, "blobId": "b-not-found" }))
-            .send()
-            .await
-            .unwrap();
+        let missing_hydrate = fixture
+            .post_raw(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": agy_thread, "blobId": "b-not-found" }),
+                true,
+            )
+            .await;
         assert_eq!(missing_hydrate.status(), reqwest::StatusCode::NOT_FOUND);
 
-        let ok_hydrate = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread, "blobId": blob_id }))
-            .send()
-            .await
-            .unwrap();
+        let ok_hydrate = fixture
+            .post_raw(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": agy_thread, "blobId": blob_id }),
+                true,
+            )
+            .await;
         assert_eq!(ok_hydrate.status(), reqwest::StatusCode::OK);
         let hydrate_body: Value = ok_hydrate.json().await.unwrap();
         assert_eq!(hydrate_body["ok"], json!(true));
@@ -1742,7 +1916,7 @@ mod tests {
         assert_eq!(hydrate_body["blobId"], json!(blob_id));
         assert_eq!(hydrate_body["content"], json!(huge_output));
 
-        server.abort();
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
@@ -1830,25 +2004,7 @@ mod tests {
             .await,
             "删除后的滞后旧提交必须跳过，绝不复活已删会话"
         );
-        assert_eq!(
-            bridge.get_session_meta(session_id.into()).await.unwrap(),
-            None
-        );
-        assert!(
-            bridge
-                .list_user_index(session_id.into())
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            bridge
-                .query_turns_around(session_id.into(), 0, 5, 5)
-                .await
-                .unwrap()
-                .total_turns,
-            0
-        );
+        assert_session_cleared(&bridge, session_id).await;
 
         // 4) 滞后惰性导入（expected_generation 落后于最新删除代次）同样绝不复活已删会话。
         assert!(
@@ -1898,7 +2054,6 @@ mod tests {
     #[tokio::test]
     async fn lazy_import_end_to_end_for_legacy_claude_and_antigravity_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        crate::tests::install_test_access_key(dir.path());
 
         let claude_uuid = "11111111-2222-4333-8444-555555555555";
         let claude_thread = format!("claude-{claude_uuid}");
@@ -1919,293 +2074,129 @@ mod tests {
 
         // 1) 在创建 HarnessController / session-store.db 之前，模拟升级前遗留的
         //    harness.db 元数据与侧文件 `{id}.json`（冷态未读盘）。
-        {
-            let db = crate::storage::Database::open(dir.path()).unwrap();
-            db.write(
-                crate::storage::Domain::Claude,
-                &json!({
-                    "conversations": {
-                        &claude_thread: {
-                            "backend": "claude",
-                            "id": &claude_thread,
-                            "nativeId": claude_uuid,
-                            "projectId": null,
-                            "cwd": "E:/workspace/demo",
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": {
-                                "distribution": "",
-                                "user": "",
-                                "executable": "C:/bin/claude.exe"
-                            },
-                            "title": "旧版 Claude 历史会话",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_005_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": true,
-                            // 标记为历史发现冷会话：既覆盖未加载侧文件惰性导入，又避免单测里 `claude.attach` 触发 `reconnect()` 派生子进程。
-                            "discovered": true,
-                            "turns": [],
-                            "shared": true,
-                            "spentRequests": {
-                                "retired-req-1": {
-                                    "inputTokens": 400,
-                                    "outputTokens": 100
-                                }
-                            }
-                        },
-                        &deleted_claude_thread: {
-                            "backend": "claude",
-                            "id": &deleted_claude_thread,
-                            "nativeId": deleted_claude_uuid,
-                            "projectId": null,
-                            "cwd": "E:/workspace/demo",
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": {},
-                            "title": "已删除旧 Claude 会话",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_001_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": true,
-                            "resumed": true,
-                            "turns": [],
-                            "shared": true
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-            db.write(
-                crate::storage::Domain::Antigravity,
-                &json!({
-                    "conversations": {
-                        agy_thread: {
-                            "backend": "antigravity",
-                            "id": agy_thread,
-                            "nativeId": "agy-native-1",
-                            "projectId": null,
-                            "cwd": "E:/workspace/agy",
-                            "linuxCwd": "",
-                            "config": {
-                                "distribution": "",
-                                "user": "",
-                                "executable": "C:/bin/agy.exe"
-                            },
-                            "title": "旧版 Antigravity 历史会话",
-                            "model": "gemini-3-pro",
-                            "effort": "high",
-                            "createdAt": 1_700_000_010_000u64,
-                            "updatedAt": 1_700_000_015_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            // 注入单步上下文窗口占用 `tokenUsage`，反向验证导出载荷绝不会误把上下文占用塞入历史累计账本。
-                            "tokenUsage": {
-                                "last": {
-                                    "totalTokens": 999_999,
-                                    "inputTokens": 999_000,
-                                    "outputTokens": 999
-                                },
-                                "modelContextWindow": 1_000_000
-                            }
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-        }
+        // 标记为历史发现冷会话：既覆盖未加载侧文件惰性导入，又避免单测里 `claude.attach` 触发 `reconnect()` 派生子进程。
+        let mut active_claude = legacy_claude_conv(
+            &claude_thread,
+            claude_uuid,
+            "E:/workspace/demo",
+            "旧版 Claude 历史会话",
+            1_700_000_005_000,
+        );
+        active_claude["spentRequests"] = json!({
+            "retired-req-1": { "inputTokens": 400, "outputTokens": 100 }
+        });
+        let mut deleted_claude = legacy_claude_conv(
+            &deleted_claude_thread,
+            deleted_claude_uuid,
+            "E:/workspace/demo",
+            "已删除旧 Claude 会话",
+            1_700_000_001_000,
+        );
+        deleted_claude["config"] = json!({});
+        deleted_claude["deleted"] = json!(true);
+        deleted_claude.as_object_mut().unwrap().remove("discovered");
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Claude,
+            vec![
+                (&claude_thread, active_claude),
+                (&deleted_claude_thread, deleted_claude),
+            ],
+        );
 
-        let claude_turns_dir = dir.path().join("claude-session-turns");
-        std::fs::create_dir_all(&claude_turns_dir).unwrap();
-        std::fs::write(
-            claude_turns_dir.join(format!("{claude_thread}.json")),
-            serde_json::to_vec(&json!([
-                {
-                    "id": "claude-legacy-turn-0",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_001_000i64,
-                    "_nativeUserId": "native-user-keep",
-                    "_claudeInternalSecret": "must-be-stripped",
-                    "_metricsRequests": {
-                        "req-c0": {
-                            "inputTokens": 1_200,
-                            "cachedInputTokens": 300,
-                            "outputTokens": 250
-                        }
-                    },
-                    "items": [
-                        {
-                            "id": "cu-0",
-                            "type": "userMessage",
-                            "_nativePreview": "keep-preview",
-                            "_internalOnly": "strip-me",
-                            "content": [{ "type": "text", "text": "Claude 历史提问一" }]
-                        },
-                        {
-                            "id": "cc-0",
-                            "type": "commandExecution",
-                            "output": claude_huge
-                        }
-                    ]
-                },
-                {
-                    "id": "claude-legacy-turn-1",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_004_000i64,
-                    "items": [
-                        {
-                            "id": "cu-1",
-                            "type": "userMessage",
-                            "content": [{ "type": "text", "text": "Claude 历史提问二" }]
-                        }
-                    ]
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
+        let mut legacy_agy = legacy_agy_conv(
+            agy_thread,
+            "agy-native-1",
+            "旧版 Antigravity 历史会话",
+            1_700_000_010_000,
+            1_700_000_015_000,
+        );
+        // 注入单步上下文窗口占用 `tokenUsage`，反向验证导出载荷绝不会误把上下文占用塞入历史累计账本。
+        legacy_agy["tokenUsage"] = json!({
+            "last": { "totalTokens": 999_999, "inputTokens": 999_000, "outputTokens": 999 },
+            "modelContextWindow": 1_000_000
+        });
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Antigravity,
+            vec![(agy_thread, legacy_agy)],
+        );
 
-        let agy_turns_dir = dir.path().join("antigravity-session-turns");
-        std::fs::create_dir_all(&agy_turns_dir).unwrap();
-        std::fs::write(
-            agy_turns_dir.join(format!("{agy_thread}.json")),
-            serde_json::to_vec(&json!([
-                {
-                    "id": "agy-turn-0",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_011_000i64,
-                    "_agyUsageIncomplete": true,
-                    "_acpUsage": {
-                        "inputTokens": 250,
-                        "uncachedInputTokens": 200,
-                        "cachedReadTokens": 50,
-                        "outputTokens": 50,
-                        "thoughtTokens": 10,
-                        "totalTokens": 300,
-                        "model": "gemini-3-pro",
-                        "lastObservedAtMs": 1_700_000_011_500i64,
-                        "source": "transcript"
-                    },
-                    "items": [
-                        {
-                            "id": "au-0",
-                            "type": "userMessage",
-                            "content": [{ "type": "text", "text": "Agy 历史提问一" }]
-                        }
-                    ]
-                },
-                {
-                    "id": "agy-turn-1",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_014_000i64,
-                    "_agyPrivateKey": "must-be-stripped",
-                    "_meta": { "keep": "ok" },
-                    "_acpUsage": {
-                        "inputTokens": 800,
-                        "uncachedInputTokens": 500,
-                        "cachedReadTokens": 300,
-                        "outputTokens": 200,
-                        "thoughtTokens": 40,
-                        "totalTokens": 1_000,
-                        "model": "gemini-3-pro",
-                        "lastObservedAtMs": 1_700_000_014_500i64,
-                        "source": "transcript"
-                    },
-                    "items": [
-                        {
-                            "id": "au-1",
-                            "type": "userMessage",
-                            "content": [{ "type": "text", "text": "Agy 历史提问二" }]
-                        },
-                        {
-                            "id": "ac-1",
-                            "type": "commandExecution",
-                            "output": agy_huge
-                        }
-                    ]
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
+        let mut cu0 = user_message_item("cu-0", "Claude 历史提问一");
+        cu0["_nativePreview"] = json!("keep-preview");
+        cu0["_internalOnly"] = json!("strip-me");
+        let mut c_turn_0 = sample_turn(
+            "claude-legacy-turn-0",
+            Some(1_700_000_001_000),
+            vec![
+                cu0,
+                command_execution_item("cc-0", "output", &claude_huge, false),
+            ],
+        );
+        c_turn_0["_nativeUserId"] = json!("native-user-keep");
+        c_turn_0["_claudeInternalSecret"] = json!("must-be-stripped");
+        c_turn_0["_metricsRequests"] = json!({
+            "req-c0": { "inputTokens": 1_200, "cachedInputTokens": 300, "outputTokens": 250 }
+        });
+        let c_turn_1 = sample_turn(
+            "claude-legacy-turn-1",
+            Some(1_700_000_004_000),
+            vec![user_message_item("cu-1", "Claude 历史提问二")],
+        );
+        write_sidecar_turns(
+            dir.path(),
+            "claude-session-turns",
+            &claude_thread,
+            &[c_turn_0, c_turn_1],
+        );
+
+        let mut a_turn_0 = sample_turn(
+            "agy-turn-0",
+            Some(1_700_000_011_000),
+            vec![user_message_item("au-0", "Agy 历史提问一")],
+        );
+        a_turn_0["_agyUsageIncomplete"] = json!(true);
+        a_turn_0["_acpUsage"] = acp_usage(250, 200, 50, 50, 10, 300, 1_700_000_011_500);
+        let mut a_turn_1 = sample_turn(
+            "agy-turn-1",
+            Some(1_700_000_014_000),
+            vec![
+                user_message_item("au-1", "Agy 历史提问二"),
+                command_execution_item("ac-1", "output", &agy_huge, false),
+            ],
+        );
+        a_turn_1["_agyPrivateKey"] = json!("must-be-stripped");
+        a_turn_1["_meta"] = json!({ "keep": "ok" });
+        a_turn_1["_acpUsage"] = acp_usage(800, 500, 300, 200, 40, 1_000, 1_700_000_014_500);
+        write_sidecar_turns(
+            dir.path(),
+            "antigravity-session-turns",
+            agy_thread,
+            &[a_turn_0, a_turn_1],
+        );
 
         // 2) 启动控制器：冷启动阶段不应把旧会话提前写入 session-store.db。
-        let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        controller.tunnel.set_running(true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.enabled = true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.read_only = true);
-        {
-            let mut auth = controller.auth.lock_state().await;
-            let key_id = auth.access_key.as_ref().unwrap().id.clone();
-            auth.devices.push(Device {
-                id: "lazy-device".into(),
-                name: "惰性导入测试设备".into(),
-                token_hash: sha256_hex("lazy-device-token"),
-                client_id_hash: String::new(),
-                key_id,
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+        let fixture = ReadonlyWebFixture::start(
+            dir.path(),
+            "lazy-device",
+            "惰性导入测试设备",
+            "lazy-device-token",
+        )
+        .await;
+        let store = fixture.controller.engines.session_store();
         assert_eq!(
-            controller
-                .engines
-                .session_store()
-                .get_session_meta(claude_thread.clone())
-                .await
-                .unwrap(),
+            store.get_session_meta(claude_thread.clone()).await.unwrap(),
             None
         );
         assert_eq!(
-            controller
-                .engines
-                .session_store()
-                .get_session_meta(agy_thread.into())
-                .await
-                .unwrap(),
+            store.get_session_meta(agy_thread.into()).await.unwrap(),
             None
         );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = web_router(
-            controller.clone(),
-            RemoteAccessSettings {
-                enabled: true,
-                read_only: true,
-                port: address.port(),
-                ..RemoteAccessSettings::default()
-            },
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let origin = format!("http://{address}");
-        let cookie = format!("{COOKIE_NAME}=lazy-device-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // 3) Claude 旧会话：turnIndex 触发按需惰性导入 → turnsAround 返回清洗后窗口 → hydrateOutput 完整解压。
-        let claude_idx: Value = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": claude_thread }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let claude_idx = fixture
+            .post_json("/api/read/turnIndex", json!({ "threadId": claude_thread }))
+            .await;
         assert_eq!(claude_idx["ok"], json!(true));
         assert_eq!(claude_idx["entries"].as_array().map(Vec::len), Some(2));
         assert_eq!(
@@ -2219,17 +2210,12 @@ mod tests {
         );
         assert_eq!(claude_idx["entries"][1]["hasDeferredOutput"], json!(false));
 
-        let claude_win: Value = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": claude_thread, "turnSeq": 0, "before": 0, "after": 0 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let claude_win = fixture
+            .post_json(
+                "/api/read/turnsAround",
+                json!({ "threadId": claude_thread, "turnSeq": 0, "before": 0, "after": 0 }),
+            )
+            .await;
         assert_eq!(claude_win["ok"], json!(true));
         assert_eq!(claude_win["totalTurns"], json!(2));
         assert_eq!(claude_win["hasNewer"], json!(true));
@@ -2252,56 +2238,33 @@ mod tests {
             .expect("Claude 大输出应拆离 blobId")
             .to_owned();
 
-        let claude_hydrated: Value = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": claude_thread, "blobId": claude_blob_id }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let claude_hydrated = fixture
+            .post_json(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": claude_thread, "blobId": claude_blob_id }),
+            )
+            .await;
         assert_eq!(claude_hydrated["ok"], json!(true));
         assert_eq!(claude_hydrated["content"], json!(claude_huge));
 
         // 已删除的旧 Claude 会话绝不触发惰性导入。
-        let del_idx: Value = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": deleted_claude_thread }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let del_idx = fixture
+            .post_json(
+                "/api/read/turnIndex",
+                json!({ "threadId": deleted_claude_thread }),
+            )
+            .await;
         assert_eq!(del_idx["ok"], json!(true));
         assert_eq!(del_idx["entries"], json!([]));
         assert_eq!(
-            controller
-                .engines
-                .session_store()
-                .get_session_meta(deleted_claude_thread)
-                .await
-                .unwrap(),
+            store.get_session_meta(deleted_claude_thread).await.unwrap(),
             None
         );
 
         // 4) Antigravity 旧会话：turnIndex 触发按需惰性导入 → turnsAround（按 turnId）→ hydrateOutput。
-        let agy_idx: Value = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let agy_idx = fixture
+            .post_json("/api/read/turnIndex", json!({ "threadId": agy_thread }))
+            .await;
         assert_eq!(agy_idx["ok"], json!(true));
         assert_eq!(agy_idx["entries"].as_array().map(Vec::len), Some(2));
         assert_eq!(
@@ -2315,9 +2278,7 @@ mod tests {
         );
         assert_eq!(agy_idx["entries"][1]["hasDeferredOutput"], json!(true));
 
-        let agy_meta = controller
-            .engines
-            .session_store()
+        let agy_meta = store
             .get_session_meta(agy_thread.into())
             .await
             .unwrap()
@@ -2325,19 +2286,12 @@ mod tests {
         assert_eq!(agy_meta.backend, "antigravity");
         assert_eq!(agy_meta.turn_count, 2);
 
-        let agy_win: Value = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(
-                &json!({ "threadId": agy_thread, "turnId": "agy-turn-1", "before": 0, "after": 0 }),
+        let agy_win = fixture
+            .post_json(
+                "/api/read/turnsAround",
+                json!({ "threadId": agy_thread, "turnId": "agy-turn-1", "before": 0, "after": 0 }),
             )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .await;
         assert_eq!(agy_win["ok"], json!(true));
         assert_eq!(agy_win["anchorTurnSeq"], json!(1));
         assert_eq!(agy_win["hasOlder"], json!(true));
@@ -2351,21 +2305,16 @@ mod tests {
             .expect("Antigravity 大输出应拆离 blobId")
             .to_owned();
 
-        let agy_hydrated: Value = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread, "blobId": agy_blob_id }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let agy_hydrated = fixture
+            .post_json(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": agy_thread, "blobId": agy_blob_id }),
+            )
+            .await;
         assert_eq!(agy_hydrated["ok"], json!(true));
         assert_eq!(agy_hydrated["content"], json!(agy_huge));
 
-        server.abort();
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
@@ -2378,118 +2327,65 @@ mod tests {
         let non_shared_uuid = "cccccccc-1111-4222-8333-666666666666";
         let non_shared_id = format!("claude-{non_shared_uuid}");
 
-        {
-            let db = crate::storage::Database::open(dir.path()).unwrap();
-            db.write(
-                crate::storage::Domain::Claude,
-                &json!({
-                    "conversations": {
-                        &shared_id: {
-                            "backend": "claude",
-                            "id": &shared_id,
-                            "nativeId": shared_uuid,
-                            "projectId": null,
-                            "cwd": "E:/workspace/demo",
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                            "title": "共享会话初始标题",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_001_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": true,
-                            "discovered": true,
-                            "lastTurnStatus": "inProgress",
-                            "turns": [],
-                            "shared": true,
-                            "spentRequests": {}
-                        },
-                        &cold_id: {
-                            "backend": "claude",
-                            "id": &cold_id,
-                            "nativeId": cold_uuid,
-                            "projectId": null,
-                            "cwd": "E:/workspace/demo",
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                            "title": "未加载冷会话",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_001_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": true,
-                            "discovered": true,
-                            "lastTurnStatus": "completed",
-                            "turns": [],
-                            "shared": true
-                        },
-                        &non_shared_id: {
-                            "backend": "claude",
-                            "id": &non_shared_id,
-                            "nativeId": non_shared_uuid,
-                            "projectId": null,
-                            "cwd": "E:/workspace/demo",
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                            "title": "非共享旧版会话",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_001_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": false,
-                            "discovered": false,
-                            "turns": [],
-                            "shared": false
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-        }
-        let turns_dir = dir.path().join("claude-session-turns");
-        std::fs::create_dir_all(&turns_dir).unwrap();
-        std::fs::write(
-            turns_dir.join(format!("{shared_id}.json")),
-            serde_json::to_vec(&json!([
-                {
-                    "id": "shared-t0",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_000_500i64,
-                    "items": [{
-                        "id": "su-0",
-                        "type": "userMessage",
-                        "content": [{ "type": "text", "text": "共享首轮提问" }]
-                    }]
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            turns_dir.join(format!("{cold_id}.json")),
-            serde_json::to_vec(&json!([
-                {
-                    "id": "cold-t0",
-                    "status": "completed",
-                    "items": [{
-                        "id": "cu-0",
-                        "type": "userMessage",
-                        "content": [{ "type": "text", "text": "冷会话历史" }]
-                    }]
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
+        let mut shared_conv = legacy_claude_conv(
+            &shared_id,
+            shared_uuid,
+            "E:/workspace/demo",
+            "共享会话初始标题",
+            1_700_000_001_000,
+        );
+        shared_conv["lastTurnStatus"] = json!("inProgress");
+        shared_conv["spentRequests"] = json!({});
+
+        let mut cold_conv = legacy_claude_conv(
+            &cold_id,
+            cold_uuid,
+            "E:/workspace/demo",
+            "未加载冷会话",
+            1_700_000_001_000,
+        );
+        cold_conv["lastTurnStatus"] = json!("completed");
+
+        let mut non_shared_conv = legacy_claude_conv(
+            &non_shared_id,
+            non_shared_uuid,
+            "E:/workspace/demo",
+            "非共享旧版会话",
+            1_700_000_001_000,
+        );
+        non_shared_conv["resumed"] = json!(false);
+        non_shared_conv["discovered"] = json!(false);
+        non_shared_conv["shared"] = json!(false);
+
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Claude,
+            vec![
+                (&shared_id, shared_conv),
+                (&cold_id, cold_conv),
+                (&non_shared_id, non_shared_conv),
+            ],
+        );
+        write_sidecar_turns(
+            dir.path(),
+            "claude-session-turns",
+            &shared_id,
+            &[sample_turn(
+                "shared-t0",
+                Some(1_700_000_000_500),
+                vec![user_message_item("su-0", "共享首轮提问")],
+            )],
+        );
+        write_sidecar_turns(
+            dir.path(),
+            "claude-session-turns",
+            &cold_id,
+            &[sample_turn(
+                "cold-t0",
+                None,
+                vec![user_message_item("cu-0", "冷会话历史")],
+            )],
+        );
 
         let bridge = Arc::new(SessionStoreBridge::open_in_dir(dir.path()).unwrap());
         let claude =
@@ -2509,22 +2405,13 @@ mod tests {
             .await
             .unwrap();
         claude.flush().await.unwrap();
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = bridge.get_session_meta(shared_id.clone()).await.unwrap();
-            if meta
-                .as_ref()
-                .is_some_and(|m| m.title == "共享会话仅改元数据" && m.turn_count == 1)
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "路径 A-1：flush 未能镜像仅修改 title 的共享会话"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        wait_for_session_meta(
+            &bridge,
+            &shared_id,
+            "路径 A-1：flush 未能镜像仅修改 title 的共享会话",
+            |m| m.title == "共享会话仅改元数据" && m.turn_count == 1,
+        )
+        .await;
         assert_eq!(
             claude.test_is_turns_loaded(&cold_id),
             Some(false),
@@ -2546,22 +2433,13 @@ mod tests {
             .await
             .unwrap();
         claude.flush().await.unwrap();
-
-        let deadline_a2 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = bridge.get_session_meta(shared_id.clone()).await.unwrap();
-            if meta
-                .as_ref()
-                .is_some_and(|m| m.title == "共享会话二次改元数据" && m.turn_count == 1)
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline_a2,
-                "路径 A-2：主存档被其他 change 顺带落盘后，flush 仍须补齐待镜像会话的元数据"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        wait_for_session_meta(
+            &bridge,
+            &shared_id,
+            "路径 A-2：主存档被其他 change 顺带落盘后，flush 仍须补齐待镜像会话的元数据",
+            |m| m.title == "共享会话二次改元数据" && m.turn_count == 1,
+        )
+        .await;
         assert_eq!(
             claude.test_is_turns_loaded(&cold_id),
             Some(false),
@@ -2595,26 +2473,17 @@ mod tests {
             .test_change_conversation_title(&cold_id, "冷会话已导入后重命名")
             .await
             .unwrap();
-        let deadline_a3 = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = bridge.get_session_meta(cold_id.clone()).await.unwrap();
-            if meta
-                .as_ref()
-                .is_some_and(|m| m.title == "冷会话已导入后重命名")
-            {
-                assert_eq!(
-                    meta.unwrap().turn_count,
-                    1,
-                    "冷会话仅改元数据须保留既有 turn_count"
-                );
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline_a3,
-                "路径 A-3：已惰性导入的冷会话改标题后未能同步更新 session_meta"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        let cold_updated = wait_for_session_meta(
+            &bridge,
+            &cold_id,
+            "路径 A-3：已惰性导入的冷会话改标题后未能同步更新 session_meta",
+            |m| m.title == "冷会话已导入后重命名",
+        )
+        .await;
+        assert_eq!(
+            cold_updated.turn_count, 1,
+            "冷会话仅改元数据须保留既有 turn_count"
+        );
         assert_eq!(
             claude.test_is_turns_loaded(&cold_id),
             Some(false),
@@ -2626,111 +2495,76 @@ mod tests {
         claude
             .test_persist_locked_non_shared(
                 &non_shared_id,
-                json!({
-                    "id": "ns-turn-0",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_002_000i64,
-                    "items": [{
-                        "id": "nsu-0",
-                        "type": "userMessage",
-                        "content": [{ "type": "text", "text": "非共享会话首轮问题" }]
-                    }]
-                }),
+                sample_turn(
+                    "ns-turn-0",
+                    Some(1_700_000_002_000),
+                    vec![user_message_item("nsu-0", "非共享会话首轮问题")],
+                ),
                 json!({ "inputTokens": 999_000, "outputTokens": 999, "totalTokens": 999_999 }),
                 "非共享会话已更新",
             )
             .await
             .unwrap();
 
-        let deadline_b = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = bridge
-                .get_session_meta(non_shared_id.clone())
-                .await
-                .unwrap();
-            if meta.as_ref().is_some_and(|m| m.title == "非共享会话已更新") {
-                assert_eq!(meta.unwrap().turn_count, 1);
-                let idx = bridge.list_user_index(non_shared_id.clone()).await.unwrap();
-                assert_eq!(idx.len(), 1);
-                assert_eq!(idx[0].user_preview, "非共享会话首轮问题");
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline_b,
-                "路径 B：非共享会话 persist_locked 未能镜像入 session-store.db"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        let ns_meta = wait_for_session_meta(
+            &bridge,
+            &non_shared_id,
+            "路径 B：非共享会话 persist_locked 未能镜像入 session-store.db",
+            |m| m.title == "非共享会话已更新",
+        )
+        .await;
+        assert_eq!(ns_meta.turn_count, 1);
+        let idx = bridge.list_user_index(non_shared_id.clone()).await.unwrap();
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx[0].user_preview, "非共享会话首轮问题");
     }
 
     #[tokio::test]
     async fn turns_around_projects_claude_and_antigravity_displayed_turns_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        crate::tests::install_test_access_key(dir.path());
-        let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        controller.tunnel.set_running(true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.enabled = true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.read_only = true);
-        {
-            let mut auth = controller.auth.lock_state().await;
-            let key_id = auth.access_key.as_ref().unwrap().id.clone();
-            auth.devices.push(Device {
-                id: "proj-device".into(),
-                name: "展示投影测试设备".into(),
-                token_hash: sha256_hex("proj-device-token"),
-                client_id_hash: String::new(),
-                key_id,
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+        let fixture = ReadonlyWebFixture::start(
+            dir.path(),
+            "proj-device",
+            "展示投影测试设备",
+            "proj-device-token",
+        )
+        .await;
+        let store = fixture.controller.engines.session_store();
 
         // 1) 写入含隐藏 statusOnly 通知、可见 schedule 通知与时间戳的 Claude 轮次。
         let claude_thread = "claude-33333333-4444-4555-8666-777777777777";
-        let g_claude = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(claude_thread);
+        let mut cu0 = user_message_item("cu-0", "帮我设个定时提醒");
+        cu0["sentAtMs"] = json!(1_700_000_100_000i64);
+        let mut claude_t0 = sample_turn(
+            "claude-proj-t0",
+            Some(1_700_000_100_000),
+            vec![
+                cu0,
+                json!({
+                    "id": "ctrl-hidden",
+                    "type": "claudeTaskNotification",
+                    "statusOnly": true,
+                    "kind": "schedule",
+                    "text": "不应展示的内部控制通知"
+                }),
+                json!({
+                    "id": "sched-visible",
+                    "type": "claudeTaskNotification",
+                    "statusOnly": false,
+                    "kind": "schedule",
+                    "text": "定时任务已触发"
+                }),
+            ],
+        );
+        claude_t0["_nativeUserId"] = json!("nu-keep-1");
+        claude_t0["_claudeInternalSecret"] = json!("strip-me");
+        let g_claude = store.next_mirror_generation(claude_thread);
         assert!(
             commit_turns_via_primary(
-                controller.engines.session_store(),
+                store,
                 g_claude,
                 sample_meta(claude_thread, "claude"),
-                vec![json!({
-                    "id": "claude-proj-t0",
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_100_000i64,
-                    "_nativeUserId": "nu-keep-1",
-                    "_claudeInternalSecret": "strip-me",
-                    "items": [
-                        {
-                            "id": "cu-0",
-                            "type": "userMessage",
-                            "sentAtMs": 1_700_000_100_000i64,
-                            "content": [{ "type": "text", "text": "帮我设个定时提醒" }]
-                        },
-                        {
-                            "id": "ctrl-hidden",
-                            "type": "claudeTaskNotification",
-                            "statusOnly": true,
-                            "kind": "schedule",
-                            "text": "不应展示的内部控制通知"
-                        },
-                        {
-                            "id": "sched-visible",
-                            "type": "claudeTaskNotification",
-                            "statusOnly": false,
-                            "kind": "schedule",
-                            "text": "定时任务已触发"
-                        }
-                    ]
-                })],
+                vec![claude_t0],
             )
             .await
         );
@@ -2739,83 +2573,47 @@ mod tests {
         let agy_thread = "antigravity-proj-parent";
         let mut agy_meta = sample_meta(agy_thread, "antigravity");
         agy_meta.native_id = "proj-parent".into();
-        let g_agy = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(agy_thread);
-        assert!(
-            commit_turns_via_primary(
-                controller.engines.session_store(),
-                g_agy,
-                agy_meta,
-                vec![json!({
-                    "id": "agy-proj-t0",
-                    "status": "completed",
-                    "turnStartedAtMs": 1_700_000_200_000i64,
-                    "turnCompletedAtMs": 1_700_000_205_000i64,
-                    "_agyPrivateSecret": "strip-me",
-                    "_agyCheckpoints": [
-                        {
-                            "id": "cp-step-3",
-                            "type": "checkpoint",
-                            "nativeCheckpointStep": 3,
-                            "recordedAtMs": 1_700_000_201_500i64
-                        }
-                    ],
-                    "items": [
-                        {
-                            "id": "au-0",
-                            "type": "userMessage",
-                            "sentAtMs": 1_700_000_200_000i64,
-                            "content": [{ "type": "text", "text": "完成自动目标" }]
-                        },
-                        {
-                            "id": "sub-0",
-                            "type": "collabAgentToolCall",
-                            "startedAtMs": 1_700_000_202_000i64,
-                            "_agySubagentNativeId": "agy-child-native-42"
-                        },
-                        {
-                            "id": "am-0",
-                            "type": "agentMessage",
-                            "pendingSteering": true,
-                            "completedAtMs": 1_700_000_205_000i64,
-                            "text": "任务已全部完成。\n<!-- GOAL_COMPLETE -->"
-                        }
-                    ]
-                })],
-            )
-            .await
+        let mut au0 = user_message_item("au-0", "完成自动目标");
+        au0["sentAtMs"] = json!(1_700_000_200_000i64);
+        let mut agy_t0 = sample_turn(
+            "agy-proj-t0",
+            None,
+            vec![
+                au0,
+                json!({
+                    "id": "sub-0",
+                    "type": "collabAgentToolCall",
+                    "startedAtMs": 1_700_000_202_000i64,
+                    "_agySubagentNativeId": "agy-child-native-42"
+                }),
+                json!({
+                    "id": "am-0",
+                    "type": "agentMessage",
+                    "pendingSteering": true,
+                    "completedAtMs": 1_700_000_205_000i64,
+                    "text": "任务已全部完成。\n<!-- GOAL_COMPLETE -->"
+                }),
+            ],
         );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = web_router(
-            controller.clone(),
-            RemoteAccessSettings {
-                enabled: true,
-                read_only: true,
-                port: address.port(),
-                ..RemoteAccessSettings::default()
-            },
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let origin = format!("http://{address}");
-        let cookie = format!("{COOKIE_NAME}=proj-device-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        agy_t0["turnStartedAtMs"] = json!(1_700_000_200_000i64);
+        agy_t0["turnCompletedAtMs"] = json!(1_700_000_205_000i64);
+        agy_t0["_agyPrivateSecret"] = json!("strip-me");
+        agy_t0["_agyCheckpoints"] = json!([{
+            "id": "cp-step-3",
+            "type": "checkpoint",
+            "nativeCheckpointStep": 3,
+            "recordedAtMs": 1_700_000_201_500i64
+        }]);
+        let g_agy = store.next_mirror_generation(agy_thread);
+        assert!(commit_turns_via_primary(store, g_agy, agy_meta, vec![agy_t0]).await);
 
         // 验证 Claude turnsAround 展示投影。
-        let claude_res: Value = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": claude_thread, "turnSeq": 0 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let claude_res = fixture
+            .post_json(
+                "/api/read/turnsAround",
+                json!({ "threadId": claude_thread, "turnSeq": 0 }),
+            )
+            .await;
         let claude_turn = &claude_res["turns"][0]["payload"];
         assert_eq!(claude_turn["_nativeUserId"], json!("nu-keep-1"));
         assert!(claude_turn.get("_claudeInternalSecret").is_none());
@@ -2836,17 +2634,12 @@ mod tests {
         );
 
         // 验证 Antigravity turnsAround 展示投影。
-        let agy_res: Value = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": agy_thread, "turnSeq": 0 }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let agy_res = fixture
+            .post_json(
+                "/api/read/turnsAround",
+                json!({ "threadId": agy_thread, "turnSeq": 0 }),
+            )
+            .await;
         let agy_turn = &agy_res["turns"][0]["payload"];
         assert!(agy_turn.get("_agyPrivateSecret").is_none());
         assert!(agy_turn.get("_agyCheckpoints").is_none());
@@ -2892,83 +2685,44 @@ mod tests {
             "非运行态轮次必须补齐 goalCompleted 事件项"
         );
 
-        server.abort();
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
     async fn antigravity_metadata_only_persist_and_concurrent_cold_lazy_import_singleflight() {
         let dir = tempfile::tempdir().unwrap();
-        crate::tests::install_test_access_key(dir.path());
         let agy_thread = "antigravity-meta-sync-cold-1";
-        {
-            let db = crate::storage::Database::open(dir.path()).unwrap();
-            db.write(
-                crate::storage::Domain::Antigravity,
-                &json!({
-                    "conversations": {
-                        agy_thread: {
-                            "backend": "antigravity",
-                            "id": agy_thread,
-                            "nativeId": "agy-native-orig",
-                            "projectId": null,
-                            "cwd": "E:/workspace/agy",
-                            "linuxCwd": "",
-                            "config": {
-                                "distribution": "",
-                                "user": "",
-                                "executable": "C:/bin/agy.exe"
-                            },
-                            "title": "冷态 AGY 初始标题",
-                            "model": "gemini-3-pro",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000u64,
-                            "updatedAt": 1_700_000_005_000u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-        }
-        let agy_turns_dir = dir.path().join("antigravity-session-turns");
-        std::fs::create_dir_all(&agy_turns_dir).unwrap();
-        std::fs::write(
-            agy_turns_dir.join(format!("{agy_thread}.json")),
-            serde_json::to_vec(&json!([
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Antigravity,
+            vec![(
+                agy_thread,
+                legacy_agy_conv(
+                    agy_thread,
+                    "agy-native-orig",
+                    "冷态 AGY 初始标题",
+                    1_700_000_000_000,
+                    1_700_000_005_000,
+                ),
+            )],
+        );
+        write_sidecar_turns(
+            dir.path(),
+            "antigravity-session-turns",
+            agy_thread,
+            &[
                 sample_turn_with_output(0, "冷态 AGY 第一轮", "ok-0"),
-                sample_turn_with_output(1, "冷态 AGY 第二轮", "ok-1")
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
+                sample_turn_with_output(1, "冷态 AGY 第二轮", "ok-1"),
+            ],
+        );
 
-        let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        controller.tunnel.set_running(true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.enabled = true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.read_only = true);
-        {
-            let mut auth = controller.auth.lock_state().await;
-            let key_id = auth.access_key.as_ref().unwrap().id.clone();
-            auth.devices.push(Device {
-                id: "sf-device".into(),
-                name: "单飞测试设备".into(),
-                token_hash: sha256_hex("sf-device-token"),
-                client_id_hash: String::new(),
-                key_id,
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+        let fixture =
+            ReadonlyWebFixture::start(dir.path(), "sf-device", "单飞测试设备", "sf-device-token")
+                .await;
+        let store = fixture.controller.engines.session_store();
         assert_eq!(
-            controller
+            fixture
+                .controller
                 .engines
                 .antigravity()
                 .test_is_turns_loaded(agy_thread),
@@ -2976,29 +2730,13 @@ mod tests {
             "启动后冷态 AGY 会话正文应保持未加载"
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = web_router(
-            controller.clone(),
-            RemoteAccessSettings {
-                enabled: true,
-                read_only: true,
-                port: address.port(),
-                ..RemoteAccessSettings::default()
-            },
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let origin = format!("http://{address}");
-        let cookie = format!("{COOKIE_NAME}=sf-device-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-
         // 1) 并发 8 个冷读请求同时打向同一未导入冷会话：经单飞去重安全导入并全部成功返回 2 轮目录。
         let mut handles = Vec::new();
         for _ in 0..8 {
-            let client = client.clone();
-            let url = format!("{origin}/api/read/turnIndex");
-            let origin = origin.clone();
-            let cookie = cookie.clone();
+            let client = fixture.client.clone();
+            let url = format!("{}/api/read/turnIndex", fixture.server.origin);
+            let origin = fixture.server.origin.clone();
+            let cookie = fixture.cookie.clone();
             handles.push(tokio::spawn(async move {
                 client
                     .post(url)
@@ -3019,20 +2757,14 @@ mod tests {
             assert_eq!(body["entries"].as_array().map(Vec::len), Some(2));
         }
         assert!(
-            controller
-                .engines
-                .session_store()
-                .inner
-                .lazy_import_gates
-                .lock()
-                .unwrap()
-                .is_empty(),
+            store.inner.lazy_import_gates.lock().unwrap().is_empty(),
             "全部并发冷读完成后，单飞租约槽位必须自动回收清零"
         );
 
         // 2) touched_turn_id == None 元数据变更（重命名 + 换绑 native_id + 改模型）：
         //    不唤醒冷会话读盘，但即时同步更新 session-store.db 中的 session_meta 并保留 turn_count=2。
-        controller
+        fixture
+            .controller
             .engines
             .antigravity()
             .test_persist_metadata_only(
@@ -3044,33 +2776,17 @@ mod tests {
             .await
             .unwrap();
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let meta = controller
-                .engines
-                .session_store()
-                .get_session_meta(agy_thread.into())
-                .await
-                .unwrap();
-            if meta
-                .as_ref()
-                .is_some_and(|m| m.title == "重命名后的AGY" && m.native_id == "agy-native-rebound")
-            {
-                assert_eq!(
-                    meta.unwrap().turn_count,
-                    2,
-                    "仅改元数据时必须保留既有 turn_count"
-                );
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "touched_turn_id == None 元数据修改超时未同步到 session-store.db"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
+        let meta = wait_for_session_meta(
+            store,
+            agy_thread,
+            "touched_turn_id == None 元数据修改超时未同步到 session-store.db",
+            |m| m.title == "重命名后的AGY" && m.native_id == "agy-native-rebound",
+        )
+        .await;
+        assert_eq!(meta.turn_count, 2, "仅改元数据时必须保留既有 turn_count");
         assert_eq!(
-            controller
+            fixture
+                .controller
                 .engines
                 .antigravity()
                 .test_is_turns_loaded(agy_thread),
@@ -3078,7 +2794,7 @@ mod tests {
             "元数据同步绝不得唤醒冷会话读盘"
         );
 
-        server.abort();
+        fixture.shutdown().await;
     }
 
     #[tokio::test]
@@ -3090,66 +2806,32 @@ mod tests {
         let initial_turns: Vec<Value> = (0..12usize)
             .map(|i| {
                 let big = format!("claude-turn-{i}-big-output-").repeat(260);
-                json!({
-                    "id": format!("turn-{i}"),
-                    "status": "completed",
-                    "createdAtMs": 1_700_000_000_000_i64 + (i as i64) * 1000,
-                    "items": [
-                        {
-                            "id": format!("u-{i}"),
-                            "type": "userMessage",
-                            "content": [{ "type": "text", "text": format!("提问 {i}") }]
-                        },
-                        {
-                            "id": format!("cmd-{i}"),
-                            "type": "commandExecution",
-                            "status": "completed",
-                            "aggregatedOutput": big
-                        }
-                    ]
-                })
+                sample_turn(
+                    &format!("turn-{i}"),
+                    Some(1_700_000_000_000_i64 + (i as i64) * 1000),
+                    vec![
+                        user_message_item(&format!("u-{i}"), &format!("提问 {i}")),
+                        command_execution_item(&format!("cmd-{i}"), "aggregatedOutput", &big, true),
+                    ],
+                )
             })
             .collect();
 
         // 写入旧会话元数据与侧文件，再启动 Claude 实例并通过真实保存链路触发首次入库。
-        std::fs::create_dir_all(dir.path().join("claude-session-turns")).unwrap();
-        std::fs::write(
-            dir.path().join(format!("claude-session-turns/{sid}.json")),
-            serde_json::to_vec(&initial_turns).unwrap(),
-        )
-        .unwrap();
-        {
-            let db = crate::storage::Database::open(dir.path()).unwrap();
-            db.write(
-                crate::storage::Domain::Claude,
-                &json!({
-                    "conversations": {
-                        sid: {
-                            "id": sid,
-                            "backend": "claude",
-                            "nativeId": "22222222-2222-4222-8222-222222222222",
-                            "projectId": null,
-                            "cwd": dir.path().to_string_lossy(),
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": {},
-                            "title": "R01 增量镜像验证",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000_u64,
-                            "updatedAt": 1_700_000_012_000_u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": true,
-                            "discovered": true,
-                            "shared": true,
-                            "turns": []
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-        }
+        write_sidecar_turns(dir.path(), "claude-session-turns", sid, &initial_turns);
+        let mut conv = legacy_claude_conv(
+            sid,
+            "22222222-2222-4222-8222-222222222222",
+            &dir.path().to_string_lossy(),
+            "R01 增量镜像验证",
+            1_700_000_012_000,
+        );
+        conv["config"] = json!({});
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Claude,
+            vec![(sid, conv)],
+        );
 
         let claude =
             crate::claude::Claude::new_with_session_store(dir.path(), bridge.clone()).unwrap();
@@ -3205,12 +2887,15 @@ mod tests {
         let added_big_clone = added_big.clone();
         claude
             .test_mutate_turn_and_save(sid, 11, move |turn| {
-                turn["items"].as_array_mut().unwrap().push(json!({
-                    "id": "cmd-11-added",
-                    "type": "commandExecution",
-                    "status": "completed",
-                    "aggregatedOutput": added_big_clone
-                }));
+                turn["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(command_execution_item(
+                        "cmd-11-added",
+                        "aggregatedOutput",
+                        &added_big_clone,
+                        true,
+                    ));
             })
             .await
             .unwrap();
@@ -3271,62 +2956,42 @@ mod tests {
             .unwrap();
         let mut turns_step1 = base_turns.clone();
         turns_step1[4]["items"][0]["content"][0]["text"] = json!("超车暂存-第4轮");
-        let mut dirty1 = TurnDirtyLog::default();
-        dirty1.mark_index(4);
         let g_c1 = bridge.next_mirror_generation(sid);
 
         let mut turns_step2 = turns_step1.clone();
         turns_step2[9]["items"][0]["content"][0]["text"] = json!("先行提交-第9轮");
-        let mut dirty2 = TurnDirtyLog::default();
-        dirty2.mark_index(9);
         let g_c2 = bridge.next_mirror_generation(sid);
 
         // g_c2 先行落盘，随后滞后到达的 g_c1 被跳过但把 dirty1(idx=4) 暂存进 deferred_dirty。
         assert!(
-            bridge
-                .commit_incremental_sync(IncrementalMirrorInput {
-                    content_generation: g_c2,
-                    meta: sample_meta(sid, "claude"),
-                    turns: crate::turn_cache::wrap_turns(turns_step2.clone()),
-                    dirty: dirty2,
-                    prev_active_len: Some(turns_step2.len()),
-                    prev_updated_at_ms: None,
-                })
-                .await
-                .unwrap()
+            commit_dirty_index(
+                &bridge,
+                g_c2,
+                sid,
+                turns_step2.clone(),
+                9,
+                turns_step2.len()
+            )
+            .await
         );
         assert!(
-            !bridge
-                .commit_incremental_sync(IncrementalMirrorInput {
-                    content_generation: g_c1,
-                    meta: sample_meta(sid, "claude"),
-                    turns: crate::turn_cache::wrap_turns(turns_step1),
-                    dirty: dirty1,
-                    prev_active_len: Some(base_turns.len()),
-                    prev_updated_at_ms: None,
-                })
-                .await
-                .unwrap(),
+            !commit_dirty_index(&bridge, g_c1, sid, turns_step1, 4, base_turns.len()).await,
             "滞后到达的 g_c1 应跳过写库并将未落盘脏下标暂存"
         );
 
         let mut turns_step3 = turns_step2;
         turns_step3[10]["items"][0]["content"][0]["text"] = json!("吸收合流-第10轮");
-        let mut dirty3 = TurnDirtyLog::default();
-        dirty3.mark_index(10);
         let g_c3 = bridge.next_mirror_generation(sid);
         assert!(
-            bridge
-                .commit_incremental_sync(IncrementalMirrorInput {
-                    content_generation: g_c3,
-                    meta: sample_meta(sid, "claude"),
-                    turns: crate::turn_cache::wrap_turns(turns_step3.clone()),
-                    dirty: dirty3,
-                    prev_active_len: Some(turns_step3.len()),
-                    prev_updated_at_ms: None,
-                })
-                .await
-                .unwrap()
+            commit_dirty_index(
+                &bridge,
+                g_c3,
+                sid,
+                turns_step3.clone(),
+                10,
+                turns_step3.len()
+            )
+            .await
         );
         let coalesced_rep = bridge.test_last_incremental_report(sid).unwrap();
         assert_eq!(
@@ -3356,134 +3021,70 @@ mod tests {
 
     #[tokio::test]
     async fn r01_read_after_save_never_returns_stale_turns_around() {
-        use crate::http_api::web_router;
-        use crate::{COOKIE_NAME, Device, HarnessController, RemoteAccessSettings};
-        use elves_core::{now_ms, sha256_hex};
-
         let dir = tempfile::tempdir().unwrap();
-        crate::tests::install_test_access_key(dir.path());
-        std::fs::create_dir_all(dir.path().join("claude-session-turns")).unwrap();
 
         let sid = "claude-33333333-3333-4333-8333-333333333333";
         let huge_v1 = "v1-large-output-".repeat(400);
         let huge_v2 = "v2-fresh-large-output-".repeat(420);
         let turns_v1 = vec![
-            json!({
-                "id": "turn-0",
-                "status": "completed",
-                "createdAtMs": 1_700_000_001_000_i64,
-                "items": [{ "id": "u-0", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮历史" }] }]
-            }),
-            json!({
-                "id": "turn-1",
-                "status": "completed",
-                "createdAtMs": 1_700_000_002_000_i64,
-                "items": [
-                    { "id": "u-1", "type": "userMessage", "content": [{ "type": "text", "text": "旧版最后一轮-V1" }] },
-                    { "id": "cmd-1", "type": "commandExecution", "status": "completed", "aggregatedOutput": huge_v1 }
-                ]
-            }),
+            sample_turn(
+                "turn-0",
+                Some(1_700_000_001_000),
+                vec![user_message_item("u-0", "第一轮历史")],
+            ),
+            sample_turn(
+                "turn-1",
+                Some(1_700_000_002_000),
+                vec![
+                    user_message_item("u-1", "旧版最后一轮-V1"),
+                    command_execution_item("cmd-1", "aggregatedOutput", &huge_v1, true),
+                ],
+            ),
         ];
-        std::fs::write(
-            dir.path().join(format!("claude-session-turns/{sid}.json")),
-            serde_json::to_vec(&turns_v1).unwrap(),
-        )
-        .unwrap();
-        {
-            let db = crate::storage::Database::open(dir.path()).unwrap();
-            db.write(
-                crate::storage::Domain::Claude,
-                &json!({
-                    "conversations": {
-                        sid: {
-                            "id": sid,
-                            "backend": "claude",
-                            "nativeId": "33333333-3333-4333-8333-333333333333",
-                            "projectId": null,
-                            "cwd": dir.path().to_string_lossy(),
-                            "linuxCwd": "/mnt/e/workspace/demo",
-                            "config": {},
-                            "title": "R01 新鲜度验证",
-                            "model": "claude-sonnet-4-5",
-                            "effort": "high",
-                            "createdAt": 1_700_000_000_000_u64,
-                            "updatedAt": 1_700_000_002_000_u64,
-                            "pinned": false,
-                            "unread": false,
-                            "deleted": false,
-                            "resumed": true,
-                            "discovered": true,
-                            "shared": true,
-                            "turns": []
-                        }
-                    }
-                }),
-            )
-            .unwrap();
-        }
+        write_sidecar_turns(dir.path(), "claude-session-turns", sid, &turns_v1);
+        let mut conv = legacy_claude_conv(
+            sid,
+            "33333333-3333-4333-8333-333333333333",
+            &dir.path().to_string_lossy(),
+            "R01 新鲜度验证",
+            1_700_000_002_000,
+        );
+        conv["config"] = json!({});
+        write_domain_conversations(
+            dir.path(),
+            crate::storage::Domain::Claude,
+            vec![(sid, conv)],
+        );
 
-        let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        controller.tunnel.set_running(true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.enabled = true);
-        controller
-            .auth
-            .update_access_policy_for_test(|policy| policy.read_only = true);
-        {
-            let mut auth = controller.auth.lock_state().await;
-            let key_id = auth.access_key.as_ref().unwrap().id.clone();
-            auth.devices.push(Device {
-                id: "r01-fresh-device".into(),
-                name: "R01 新鲜度测试设备".into(),
-                token_hash: sha256_hex("r01-fresh-token"),
-                client_id_hash: String::new(),
-                key_id,
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+        let fixture = ReadonlyWebFixture::start(
+            dir.path(),
+            "r01-fresh-device",
+            "R01 新鲜度测试设备",
+            "r01-fresh-token",
+        )
+        .await;
+        let store = fixture.controller.engines.session_store();
+
         // 先完成 v1 入库，确保 SQLite 中明确存在旧内容 V1。
-        controller
+        fixture
+            .controller
             .engines
             .claude()
             .test_replace_turns_and_save(sid, turns_v1)
             .await
             .unwrap();
-        let gen_v1 = controller
-            .engines
-            .session_store()
-            .expected_content_generation(sid);
+        let gen_v1 = store.expected_content_generation(sid);
         assert!(
-            controller
-                .engines
-                .session_store()
+            store
                 .wait_for_content_generation(sid, gen_v1, std::time::Duration::from_secs(3))
                 .await
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = web_router(
-            controller.clone(),
-            RemoteAccessSettings {
-                enabled: true,
-                read_only: true,
-                port: address.port(),
-                ..RemoteAccessSettings::default()
-            },
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let origin = format!("http://{address}");
-        let cookie = format!("{COOKIE_NAME}=r01-fresh-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-
         // === 场景 1：会话已加载在内存中 ===
         // 同步主写 V2 后立即追平；当新一次提交已分配代次但尚未落盘时，只读接口优先走内存主数据返回最新 V2，绝不退回旧快照。
         let huge_v2_clone = huge_v2.clone();
-        controller
+        fixture
+            .controller
             .engines
             .claude()
             .test_mutate_turn_and_save(sid, 1, move |turn| {
@@ -3492,14 +3093,9 @@ mod tests {
             })
             .await
             .unwrap();
-        let gen_v2 = controller
-            .engines
-            .session_store()
-            .expected_content_generation(sid);
+        let gen_v2 = store.expected_content_generation(sid);
         assert_eq!(
-            controller
-                .engines
-                .session_store()
+            store
                 .get_session_meta(sid.into())
                 .await
                 .unwrap()
@@ -3509,17 +3105,13 @@ mod tests {
         );
         assert!(gen_v2 > gen_v1);
         // 模拟新一轮保存刚在锁内分配代次、尚未完成 SQLite 写盘的在途窗口，确认只读端点优先走内存主数据。
-        let _pending_gen = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(sid);
-        let loaded_mem = controller
+        let _pending_gen = store.next_mirror_generation(sid);
+        let loaded_mem = fixture
+            .controller
             .engines
             .claude()
             .loaded_session_store_memory_snapshot(sid);
-        let fresh_src = controller
-            .engines
-            .session_store()
+        let fresh_src = store
             .resolve_fresh_read_source(sid, loaded_mem, || async { None })
             .await
             .unwrap();
@@ -3528,14 +3120,13 @@ mod tests {
             "当期望代次领先 SQLite 且会话仍在内存时，必须走内存主数据而非旧 SQLite 快照"
         );
 
-        let win_resp = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": sid, "turnSeq": 1, "before": 0, "after": 0 }))
-            .send()
-            .await
-            .unwrap();
+        let win_resp = fixture
+            .post_raw(
+                "/api/read/turnsAround",
+                json!({ "threadId": sid, "turnSeq": 1, "before": 0, "after": 0 }),
+                true,
+            )
+            .await;
         assert_eq!(win_resp.status(), reqwest::StatusCode::OK);
         let win_body: Value = win_resp.json().await.unwrap();
         assert_eq!(win_body["ok"], json!(true));
@@ -3549,45 +3140,29 @@ mod tests {
             .expect("内存兜底窗口同样应返回确定性 deferOutput 存根")
             .to_owned();
 
-        let idx_body: Value = client
-            .post(format!("{origin}/api/read/turnIndex"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": sid }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let idx_body = fixture
+            .post_json("/api/read/turnIndex", json!({ "threadId": sid }))
+            .await;
         assert_eq!(
             idx_body["entries"][1]["userPreview"],
             json!("新版最后一轮-V2")
         );
 
-        let hyd_body: Value = client
-            .post(format!("{origin}/api/read/hydrateOutput"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": sid, "blobId": v2_blob_id }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let hyd_body = fixture
+            .post_json(
+                "/api/read/hydrateOutput",
+                json!({ "threadId": sid, "blobId": v2_blob_id }),
+            )
+            .await;
         assert_eq!(hyd_body["ok"], json!(true));
         assert_eq!(hyd_body["content"], json!(huge_v2));
 
         // === 场景 2：会话未加载在内存中 + 在途同步提交在 2 秒内完成 -> 等待追平后返回新内容 ===
         let unloaded_sid = "antigravity-r01-unloaded-wait";
-        let g_u1 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(unloaded_sid);
+        let g_u1 = store.next_mirror_generation(unloaded_sid);
         assert!(
             commit_turns_via_primary(
-                controller.engines.session_store(),
+                store,
                 g_u1,
                 sample_meta(unloaded_sid, "antigravity"),
                 vec![sample_turn_with_output(0, "未加载旧版-V1", "ok")],
@@ -3596,11 +3171,8 @@ mod tests {
         );
 
         // 先分配新代次 g_u2，150ms 后通过生产 commit_incremental_sync 提交 V2，让只读请求在 2 秒窗口内被唤醒追平。
-        let g_u2 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(unloaded_sid);
-        let store_for_catchup = Arc::clone(controller.engines.session_store());
+        let g_u2 = store.next_mirror_generation(unloaded_sid);
+        let store_for_catchup = Arc::clone(store);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let _ = commit_turns_via_primary(
@@ -3611,14 +3183,13 @@ mod tests {
             )
             .await;
         });
-        let wait_resp = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": unloaded_sid, "turnSeq": 0, "before": 0, "after": 0 }))
-            .send()
-            .await
-            .unwrap();
+        let wait_resp = fixture
+            .post_raw(
+                "/api/read/turnsAround",
+                json!({ "threadId": unloaded_sid, "turnSeq": 0, "before": 0, "after": 0 }),
+                true,
+            )
+            .await;
         assert_eq!(wait_resp.status(), reqwest::StatusCode::OK);
         let wait_body: Value = wait_resp.json().await.unwrap();
         assert_eq!(
@@ -3628,19 +3199,15 @@ mod tests {
         );
 
         // === 场景 3：会话未加载在内存中 + 在途提交超过 2 秒仍未落盘 -> 返回 503 + sessionStoreSyncing，绝不返回旧内容 ===
-        let _g_u3 = controller
-            .engines
-            .session_store()
-            .next_mirror_generation(unloaded_sid);
+        let _g_u3 = store.next_mirror_generation(unloaded_sid);
 
-        let syncing_resp = client
-            .post(format!("{origin}/api/read/turnsAround"))
-            .header("Origin", &origin)
-            .header("Cookie", &cookie)
-            .json(&json!({ "threadId": unloaded_sid, "turnSeq": 0, "before": 0, "after": 0 }))
-            .send()
-            .await
-            .unwrap();
+        let syncing_resp = fixture
+            .post_raw(
+                "/api/read/turnsAround",
+                json!({ "threadId": unloaded_sid, "turnSeq": 0, "before": 0, "after": 0 }),
+                true,
+            )
+            .await;
         assert_eq!(
             syncing_resp.status(),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
@@ -3657,6 +3224,6 @@ mod tests {
             "同步中失败响应绝不得携带旧轮次内容"
         );
 
-        server.abort();
+        fixture.shutdown().await;
     }
 }

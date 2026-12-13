@@ -3,36 +3,201 @@
 use super::helpers::*;
 use crate::*;
 
+pub(super) async fn read_history_ok(auth: &HarnessAuthorization, thread_id: &str) -> Value {
+    call_ok(auth, "history", json!({"threadId": thread_id})).await
+}
+
+pub(super) async fn related_threads_ok(auth: &HarnessAuthorization, thread_id: &str) -> Value {
+    call_ok(auth, "relatedThreads", json!({"threadId": thread_id})).await
+}
+
+pub(super) async fn close_side_ok(
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+    parent_id: &str,
+) -> Value {
+    call_ok(
+        auth,
+        "closeSideThread",
+        json!({"threadId": thread_id, "parentThreadId": parent_id}),
+    )
+    .await
+}
+
+pub(super) async fn stop_thread_ok(auth: &HarnessAuthorization, thread_id: &str) -> Value {
+    call_ok(auth, "stop", json!({"threadId": thread_id})).await
+}
+
+pub(super) async fn finish_codex_turn(auth: &HarnessAuthorization, thread_id: &str) {
+    auth.controller
+        .engines
+        .codex()
+        .seed_test_history(json!({"threadId": thread_id, "finish": true}))
+        .await
+        .unwrap();
+}
+
+pub(super) fn write_persistent_sides_pref(dir: &std::path::Path, enabled: bool) {
+    let payload = json!({"instances": {"codex:local": {"persistentSideThreads": enabled}}});
+    crate::storage::test_write(
+        dir,
+        crate::storage::Domain::InstancePreferences,
+        payload.to_string(),
+    )
+    .unwrap();
+}
+
+fn write_side_policy(dir: &std::path::Path, policy: &Value) {
+    std::fs::write(dir.join("side-policy.json"), policy.to_string()).unwrap();
+}
+
+pub(super) async fn age_and_release_idle_sides(
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+    secs: u64,
+) {
+    let codex = auth.controller.engines.codex();
+    codex.age_side_for_test(thread_id, secs).await;
+    codex.release_idle_sides_for_test().await;
+}
+
+pub(super) async fn disable_and_release_codex(controller: &HarnessController) {
+    controller
+        .engines
+        .codex()
+        .enabled
+        .store(false, Ordering::Release);
+    controller.engines.codex().release().await;
+}
+
+pub(super) fn count_engine_method(
+    dir: &std::path::Path,
+    method: &str,
+    thread_id: Option<&str>,
+) -> usize {
+    harness_engine_requests(dir)
+        .iter()
+        .filter(|frame| {
+            frame["method"] == method
+                && thread_id.is_none_or(|id| frame["params"]["threadId"] == id)
+        })
+        .count()
+}
+
+pub(super) fn has_engine_method(
+    dir: &std::path::Path,
+    method: &str,
+    thread_id: Option<&str>,
+) -> bool {
+    count_engine_method(dir, method, thread_id) > 0
+}
+
+pub(super) fn read_codex_store_text(dir: &std::path::Path) -> String {
+    crate::storage::test_read(dir, crate::storage::Domain::Codex)
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+        .unwrap()
+}
+
+pub(super) fn read_codex_store_json(dir: &std::path::Path) -> Value {
+    serde_json::from_slice(&crate::storage::test_read(dir, crate::storage::Domain::Codex).unwrap())
+        .unwrap()
+}
+
+pub(super) async fn recover_codex_controller(
+    dir: &std::path::Path,
+    device: &Device,
+    action: &str,
+) -> (Arc<HarnessController>, HarnessAuthorization) {
+    let recovered = HarnessController::new(dir.to_owned()).unwrap();
+    recovered.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    recovered.tunnel.set_running(true);
+    recovered
+        .auth
+        .lock_state()
+        .await
+        .devices
+        .push(device.clone());
+    let auth = recovered.authorization(device.clone(), Some(action));
+    (recovered, auth)
+}
+
+pub(super) async fn install_codex_process(
+    controller: &HarnessController,
+    command: &mut tokio::process::Command,
+) {
+    controller
+        .engines
+        .codex()
+        .install_test_process(
+            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
+        )
+        .await;
+}
+
+pub(super) fn api_error_status(err: &anyhow::Error) -> u16 {
+    err.downcast_ref::<ApiError>().unwrap().status_code()
+}
+
+pub(super) async fn wait_async_user_input_request(
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let detail = read_thread_ok(auth, thread_id).await;
+            if let Some(request) = detail["thread"]["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|request| request["method"] == "remote/requestUserInputAsync")
+            {
+                break request.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn set_side_presence(
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+    view_id: &str,
+    sequence: u64,
+    visible: bool,
+) {
+    call_ok(
+        auth,
+        "sidePresence",
+        json!({"threadId": thread_id, "viewId": view_id, "sequence": sequence, "visible": visible}),
+    )
+    .await;
+}
+
+async fn setup_persistent_parent_and_side(
+    parent_prompt: &str,
+) -> (tempfile::TempDir, HarnessAuthorization, String, String) {
+    let (directory, authorization) = harness_fixture().await;
+    let parent = create_thread_ok(&authorization, "project-a", parent_prompt).await;
+    write_persistent_sides_pref(directory.path(), true);
+    let side = create_side_thread_ok(&authorization, &parent).await;
+    (directory, authorization, parent, side)
+}
+
 #[tokio::test]
 async fn harness_service_side_boundary_separates_active_parent_history_from_new_instructions() {
     let (directory, authorization) = harness_fixture().await;
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        serde_json::to_vec(&json!({
-            "developerInstructions":"Keep the configured project instruction."
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    write_side_policy(
+        directory.path(),
+        &json!({"developerInstructions": "Keep the configured project instruction."}),
+    );
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait parent-only active task"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let parent = main["threadId"].as_str().unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    let (parent, id) =
+        create_main_and_side_threads(&authorization, "wait parent-only active task").await;
     let requests = harness_engine_requests(directory.path());
     let fork_index = requests
         .iter()
@@ -67,7 +232,7 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
     assert_eq!(boundary["content"][0]["type"], "input_text");
     let boundary_text = boundary["content"][0]["text"].as_str().unwrap();
     assert!(boundary_text.starts_with("Side conversation boundary."));
-    assert!(boundary_text.contains(&json!({"threadId":parent}).to_string()));
+    assert!(boundary_text.contains(&json!({"threadId": parent}).to_string()));
     assert!(
         boundary_text
             .contains("unless the user explicitly requests that mutation after this boundary"),
@@ -79,27 +244,21 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
         "一次性物理分界条应承接无新请求时等待提问的规则"
     );
     assert!(
-        !requests.iter().any(|request| {
-            request["params"]["threadId"] == id && request["method"] == "turn/start"
-        }),
+        !has_engine_method(directory.path(), "turn/start", Some(&id)),
         "边界注入不能自行启动侧边任务"
     );
     assert_eq!(
-        controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["data"],
+        read_history_ok(&authorization, &id).await["data"],
         json!([]),
         "边界消息只进入模型上下文，不进入聊天正文"
     );
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait side-only new question","clientUserMessageId":"side-boundary-message"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    send_message_ok(
+        &authorization,
+        &id,
+        "wait side-only new question",
+        Some("side-boundary-message"),
+    )
+    .await;
     let contexts: Vec<Value> = std::fs::read_to_string(directory.path().join("model-inputs.jsonl"))
         .unwrap()
         .lines()
@@ -127,10 +286,7 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
     );
     let requests = harness_engine_requests(directory.path());
     assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request["method"] == "thread/inject_items")
-            .count(),
+        count_engine_method(directory.path(), "thread/inject_items", None),
         1,
         "发送不会再次插入边界，避免把已有侧边要求变成历史参考"
     );
@@ -141,11 +297,7 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
                 Some("turn/steer" | "turn/interrupt")
             )
     }));
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap()
-        .to_string();
+    let history = read_history_ok(&authorization, &id).await.to_string();
     assert!(history.contains("side-only new question"));
     assert!(!history.contains("parent-only active task"));
     assert!(!history.contains("Side conversation boundary."));
@@ -156,15 +308,13 @@ async fn harness_service_side_boundary_separates_active_parent_history_from_new_
 async fn harness_service_side_inherits_selected_model_effort_and_parent_permissions() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait parent","model":"parent-model",
-                "reasoningEffort":"high","permissionMode":"guardian-approvals"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait parent","model":"parent-model",
+            "reasoningEffort":"high","permissionMode":"guardian-approvals"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
     controller
         .engines
@@ -174,14 +324,12 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
                 "settings":{"developer_instructions":null}}}]}))
         .await
         .unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent,"model":"parent-selected","reasoningEffort":"xhigh"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let created = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId":parent,"model":"parent-selected","reasoningEffort":"xhigh"}),
+    )
+    .await;
     let id = created["threadId"].as_str().unwrap();
     assert_eq!(created["thread"]["model"], "parent-selected");
     assert_eq!(created["thread"]["reasoningEffort"], "xhigh");
@@ -213,14 +361,12 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
         fork["params"]["config"]["sandbox_workspace_write.writable_roots"],
         json!([created["thread"]["cwd"]])
     );
-    controller
-        .call_authorized(
-            "setPermissions",
-            json!({"threadId":parent,"permissionMode":"full-access"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "setPermissions",
+        json!({"threadId":parent,"permissionMode":"full-access"}),
+    )
+    .await;
     controller
         .engines
         .codex()
@@ -229,33 +375,27 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
                 "settings":{"developer_instructions":null}}}]}))
         .await
         .unwrap();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait first side","clientUserMessageId":"inherited-permissions",
-                "permissionMode":"full-access","collaborationMode":{"mode":"default"}}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let second = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent,"model":"second-selected","reasoningEffort":"low"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"wait first side","clientUserMessageId":"inherited-permissions",
+            "permissionMode":"full-access","collaborationMode":{"mode":"default"}}),
+    )
+    .await;
+    let second = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId":parent,"model":"second-selected","reasoningEffort":"low"}),
+    )
+    .await;
     let second_id = second["threadId"].as_str().unwrap();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":second_id,"prompt":"wait second side","clientUserMessageId":"second-permissions",
-                "permissionMode":"read-only"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "send",
+        json!({"threadId":second_id,"prompt":"wait second side","clientUserMessageId":"second-permissions",
+            "permissionMode":"read-only"}),
+    )
+    .await;
     let calls = harness_engine_requests(directory.path());
     let first_turn = calls
         .iter()
@@ -289,24 +429,16 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
         second_turn["params"]["sandboxPolicy"]["type"],
         "dangerFullAccess"
     );
-    let failure = controller
-        .call_authorized(
-            "setPermissions",
-            json!({"threadId":id,"permissionMode":"full-access"}),
-            &authorization,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        failure.downcast_ref::<ApiError>().unwrap().status_code(),
-        409
-    );
+    let failure = call_err(
+        &authorization,
+        "setPermissions",
+        json!({"threadId":id,"permissionMode":"full-access"}),
+    )
+    .await;
+    assert_eq!(api_error_status(&failure), 409);
     assert!(controller.engines.permissions().get(id).await.is_none());
     assert_eq!(
-        controller
-            .call_authorized("thread", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["thread"]["permissionMode"],
+        read_thread_ok(&authorization, id).await["thread"]["permissionMode"],
         "guardian-approvals",
         "父会话后续改变权限不能覆盖已有侧边"
     );
@@ -317,14 +449,12 @@ async fn harness_service_side_inherits_selected_model_effort_and_parent_permissi
 async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_context() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait mode source"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait mode source"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
     let turn_id = main["turnId"].as_str().unwrap();
     controller
@@ -341,25 +471,15 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
         ]}))
         .await
         .unwrap();
-    let side = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = side["threadId"].as_str().unwrap();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait inherited mode",
-                "clientUserMessageId":"retained-mode","model":"changed-side-model",
-                "reasoningEffort":"low"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let id = create_side_thread_ok(&authorization, parent).await;
+    call_ok(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"wait inherited mode",
+            "clientUserMessageId":"retained-mode","model":"changed-side-model",
+            "reasoningEffort":"low"}),
+    )
+    .await;
     let calls = harness_engine_requests(directory.path());
     let start = calls
         .iter()
@@ -384,24 +504,16 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
                 "turns":[{"id":"missing-context","status":"completed","items":[]}]}))
             .await
             .unwrap();
-        let failure = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":parent}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            failure.downcast_ref::<ApiError>().unwrap().status_code(),
-            503
-        );
+        let failure = call_err(
+            &authorization,
+            "createSideThread",
+            json!({"threadId":parent}),
+        )
+        .await;
+        assert_eq!(api_error_status(&failure), 503);
     }
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|call| call["method"] == "thread/fork")
-            .count(),
+        count_engine_method(directory.path(), "thread/fork", None),
         1,
         "无法确认模式时必须在创建临时分支前失败"
     );
@@ -412,22 +524,12 @@ async fn harness_service_side_mode_uses_retained_history_and_rejects_missing_con
 async fn harness_service_side_mode_reports_only_the_matching_running_compaction() {
     let (directory, auth) = harness_fixture().await;
     let controller = &auth.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait parent"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    let parent = main["threadId"].as_str().unwrap();
+    let parent = create_thread_ok(&auth, "project-a", "wait parent").await;
     let compact = "compact-in-progress";
     let event = |method: &str| {
         json!({"method":method,"params":{"threadId":parent,
-        "turnId":compact,"item":{"type":"contextCompaction","id":"cut"}}})
+            "turnId":compact,"item":{"type":"contextCompaction","id":"cut"}}})
     };
-    let create =
-        || controller.call_authorized("createSideThread", json!({"threadId":parent}), &auth);
     // 摘要列表尚无条目，turn_context 也未落盘；最近的旧轮次即使有模式也不能据此猜测。
     for (turn, events, code, text) in [
         (
@@ -453,21 +555,17 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
             .engines
             .codex()
             .seed_test_history(json!({"threadId":parent,"events":events,
-            "turns":[{"id":turn,"status":"inProgress","items":[]}]}))
+                "turns":[{"id":turn,"status":"inProgress","items":[]}]}))
             .await
             .unwrap();
-        let failure = create().await.unwrap_err();
+        let failure = call_err(&auth, "createSideThread", json!({"threadId":parent})).await;
         let failure = failure.downcast_ref::<ApiError>().unwrap();
         assert_eq!(
             (failure.status_code(), failure.message.as_str()),
             (code, text)
         );
     }
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|c| c["method"] == "thread/fork")
-    );
+    assert!(!has_engine_method(directory.path(), "thread/fork", None));
     for (next, mode) in [("bad-context", "unsupported"), ("ready-context", "plan")] {
         let running = json!({"method":"item/started","params":{"threadId":parent,"turnId":next,
             "item":{"type":"contextCompaction","id":next}}});
@@ -475,11 +573,13 @@ async fn harness_service_side_mode_reports_only_the_matching_running_compaction(
             .engines
             .codex()
             .seed_test_history(json!({"threadId":parent,"events":[running],
-            "turns":[{"id":next,"status":"inProgress","items":[]}],
-            "contexts":[{"turn_id":next,"collaboration_mode":{"mode":mode}}]}))
+                "turns":[{"id":next,"status":"inProgress","items":[]}],
+                "contexts":[{"turn_id":next,"collaboration_mode":{"mode":mode}}]}))
             .await
             .unwrap();
-        let result = create().await;
+        let result = controller
+            .call_authorized("createSideThread", json!({"threadId":parent}), &auth)
+            .await;
         if mode == "unsupported" {
             assert_eq!(
                 result
@@ -506,42 +606,17 @@ async fn harness_service_side_preserves_native_profiles_and_custom_permission_bo
         let sandbox = json!({"type":"workspaceWrite","writableRoots":[directory.path().join("scoped")],
             "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
         let approval = json!({"reject":{"sandbox_approval":true,"rules":true}});
-        std::fs::write(
-            directory.path().join("side-policy.json"),
-            serde_json::to_vec(&json!({"forkPermissions":{
+        write_side_policy(
+            directory.path(),
+            &json!({"forkPermissions":{
                 "approvalPolicy":approval,"approvalsReviewer":"user","sandbox":sandbox,
                 "activePermissionProfile":named.then(|| json!({"id":"fixture-restricted-profile"})),
                 "runtimeWorkspaceRoots":[directory.path().join("scoped")]
-            }}))
-            .unwrap(),
-        )
-        .unwrap();
+            }}),
+        );
         let controller = &authorization.controller;
-        let main = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait parent"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let created = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":main["threadId"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let id = created["threadId"].as_str().unwrap();
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"wait side","clientUserMessageId":"profile-side"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let (_parent, id) = create_main_and_side_threads(&authorization, "wait parent").await;
+        send_message_ok(&authorization, &id, "wait side", Some("profile-side")).await;
         let calls = harness_engine_requests(directory.path());
         let turn = &calls
             .iter()
@@ -586,29 +661,16 @@ async fn harness_service_side_boundary_failure_never_opens_or_replays_an_unisola
         (json!({"forkPermissions":{"sandbox":null}}), false, false),
     ] {
         let (directory, authorization) = harness_fixture().await;
-        std::fs::write(
-            directory.path().join("side-policy.json"),
-            serde_json::to_vec(&policy).unwrap(),
-        )
-        .unwrap();
+        write_side_policy(directory.path(), &policy);
         let controller = &authorization.controller;
-        let main = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait parent-only active task"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let parent = main["threadId"].as_str().unwrap();
-        let failure = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":parent}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
+        let parent =
+            create_thread_ok(&authorization, "project-a", "wait parent-only active task").await;
+        let failure = call_err(
+            &authorization,
+            "createSideThread",
+            json!({"threadId":parent}),
+        )
+        .await;
         let failure = failure.downcast_ref::<ApiError>().unwrap();
         assert_eq!(failure.status_code(), 503);
         assert_eq!(failure.outcome_unknown, outcome_unknown);
@@ -642,193 +704,70 @@ async fn harness_service_side_boundary_failure_never_opens_or_replays_an_unisola
         assert_ne!(id, parent);
         assert_eq!(writes.last().unwrap()["params"]["threadId"], id);
         assert_eq!(
-            controller
-                .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-                .await
-                .unwrap()["sideThreads"],
+            related_threads_ok(&authorization, &parent).await["sideThreads"],
             json!([])
         );
-        assert!(
-            controller
-                .call_authorized(
-                    "send",
-                    json!({"threadId":id,"prompt":"must not run","clientUserMessageId":"unisolated-side"}),
-                    &authorization,
-                )
-                .await
-                .is_err(),
-            "即使关闭结果未知，也不能绕过登记向未初始化侧边发送"
-        );
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|request| {
-                    request["params"]["threadId"] == id && request["method"] == "turn/start"
-                })
-        );
-        assert!(
-            controller
-                .call_authorized("thread", json!({"threadId":parent}), &authorization)
-                .await
-                .is_ok(),
-            "边界失败不能关闭父会话"
-        );
+        let _ = call_err(
+            &authorization,
+            "send",
+            json!({"threadId":id,"prompt":"must not run","clientUserMessageId":"unisolated-side"}),
+        )
+        .await;
+        assert!(!has_engine_method(directory.path(), "turn/start", Some(id)));
+        let _ = read_thread_ok(&authorization, &parent).await;
         controller.engines.codex().release().await;
     }
 }
 
 #[tokio::test]
 async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
-    let (directory, authorization) = harness_fixture().await;
+    let (directory, authorization, _parent, id) =
+        setup_persistent_parent_and_side("父上下文").await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-    )
-    .unwrap();
-    let id = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"持久侧边保留历史",
-        "clientUserMessageId":"idle-first"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    send_message_ok(&authorization, &id, "持久侧边保留历史", Some("idle-first")).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     controller
         .engines
         .codex()
         .release_idle_sides_for_test()
         .await;
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe")
-    );
+    assert!(!has_engine_method(
+        directory.path(),
+        "thread/unsubscribe",
+        None
+    ));
     // 同一设备两个页面分别租约，关闭一页不能使另一页仍在看的侧边被退订。
     for page in ["page-a", "page-b"] {
-        controller
-            .call_authorized(
-                "sidePresence",
-                json!({"threadId":id,"viewId":page,"sequence":1,"visible":true}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        set_side_presence(&authorization, &id, page, 1, true).await;
     }
-    controller
-        .call_authorized(
-            "sidePresence",
-            json!({"threadId":id,"viewId":"page-a","sequence":2,"visible":false}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe")
-    );
-    controller
-        .call_authorized(
-            "sidePresence",
-            json!({"threadId":id,"viewId":"page-b","sequence":2,"visible":false}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized(
-            "sidePresence",
-            json!({"threadId":id,"viewId":"page-b","sequence":1,"visible":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    set_side_presence(&authorization, &id, "page-a", 2, false).await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
+    assert!(!has_engine_method(
+        directory.path(),
+        "thread/unsubscribe",
+        None
+    ));
+    set_side_presence(&authorization, &id, "page-b", 2, false).await;
+    set_side_presence(&authorization, &id, "page-b", 1, true).await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
+    let detail = read_thread_ok(&authorization, &id).await;
     assert_eq!(detail["thread"]["ephemeral"], false);
     assert_ne!(detail["thread"]["sideThreadExpired"], true);
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let history = read_history_ok(&authorization, &id).await;
     assert!(history.to_string().contains("持久侧边保留历史"));
     assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/resume"),
+        !has_engine_method(directory.path(), "thread/resume", None),
         "闲置后读取不应恢复执行"
     );
-    let sent = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"退订后继续",
-        "clientUserMessageId":"idle-second"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let sent = send_message_ok(&authorization, &id, "退订后继续", Some("idle-second")).await;
     assert_eq!(sent["deliveryState"], "accepted");
     let requests = harness_engine_requests(directory.path());
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/unsubscribe")
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", None),
         1
     );
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/resume")
-            .count(),
+        count_engine_method(directory.path(), "thread/resume", None),
         1
     );
     assert!(!requests.iter().any(|frame| matches!(
@@ -836,132 +775,43 @@ async fn harness_service_side_idle_presence_expiry_and_persistent_resume() {
         Some("thread/delete" | "turn/interrupt")
     )));
     tokio::time::sleep(Duration::from_millis(80)).await;
-    controller
-        .call_authorized(
-            "sidePresence",
-            json!({"threadId":id,"viewId":"lost-page","sequence":1,"visible":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    set_side_presence(&authorization, &id, "lost-page", 1, true).await;
     controller
         .engines
         .codex()
         .expire_side_views_for_test()
         .await;
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/unsubscribe")
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", None),
         2,
         "页面直接离开且没有隐藏回执时，过期租约不能永久阻止闲置回收"
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_results() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let id = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait 执行中",
-        "clientUserMessageId":"idle-active"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"队列保留",
-        "clientUserMessageId":"idle-queued"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized("stop", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let (_parent, id) = create_main_and_side_threads(&authorization, "父上下文").await;
+    send_message_ok(&authorization, &id, "wait 执行中", Some("idle-active")).await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
+    send_message_ok(&authorization, &id, "队列保留", Some("idle-queued")).await;
+    stop_thread_ok(&authorization, &id).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
     assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe"),
+        !has_engine_method(directory.path(), "thread/unsubscribe", None),
         "暂停队列也不能被闲置回收清理"
     );
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    controller
-        .call_authorized(
-            "removeQueued",
-            json!({"threadId":id,"messageId":queue["queuedMessages"][0]["id"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
+    call_ok(
+        &authorization,
+        "removeQueued",
+        json!({"threadId":id,"messageId":queue["queuedMessages"][0]["id"]}),
+    )
+    .await;
     // 原生未知状态、待处理问答仍需保留，不能仅依赖计时器判断为空闲。
     controller
         .engines
@@ -973,27 +823,14 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
         .unwrap();
     let mut policy = json!({"readOverrides":{}});
     policy["readOverrides"][&id] = json!({"status":{"type":"unknown"}});
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        policy.to_string(),
-    )
-    .unwrap();
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe")
-    );
-    std::fs::write(directory.path().join("side-policy.json"), "{}").unwrap();
+    write_side_policy(directory.path(), &policy);
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
+    assert!(!has_engine_method(
+        directory.path(),
+        "thread/unsubscribe",
+        None
+    ));
+    write_side_policy(directory.path(), &json!({}));
     controller
         .engines
         .codex()
@@ -1006,71 +843,26 @@ async fn harness_service_side_idle_keeps_running_queue_questions_and_unknown_res
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe")
-    );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    age_and_release_idle_sides(&authorization, &id, 10801).await;
+    assert!(!has_engine_method(
+        directory.path(),
+        "thread/unsubscribe",
+        None
+    ));
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-    )
-    .unwrap();
+    let parent = create_thread_ok(&authorization, "project-a", "父上下文").await;
+    write_persistent_sides_pref(directory.path(), true);
     let mut ids = Vec::new();
     for _ in 0..11 {
-        ids.push(
-            controller
-                .call_authorized(
-                    "createSideThread",
-                    json!({"threadId":parent}),
-                    &authorization,
-                )
-                .await
-                .unwrap()["threadId"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        );
+        ids.push(create_side_thread_ok(&authorization, &parent).await);
     }
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        r#"{"idleEventBurst":true}"#,
-    )
-    .unwrap();
+    write_side_policy(directory.path(), &json!({"idleEventBurst": true}));
     tokio::time::timeout(
         Duration::from_secs(10),
         controller.engines.codex().release_idle_sides_for_test(),
@@ -1088,97 +880,40 @@ async fn harness_service_side_idle_persistent_overage_and_unknown_unsubscribe() 
         "超过 10 个未活动持久加载项时只回收最早的超出项"
     );
     assert_eq!(unsubscribes[0]["params"]["threadId"], ids[0]);
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        r#"{"idleUnsubscribeError":true}"#,
-    )
-    .unwrap();
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(&ids[1], 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
+    write_side_policy(directory.path(), &json!({"idleUnsubscribeError": true}));
+    age_and_release_idle_sides(&authorization, &ids[1], 10801).await;
     controller
         .engines
         .codex()
         .release_idle_sides_for_test()
         .await;
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/unsubscribe"
-                && frame["params"]["threadId"] == ids[1])
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", Some(&ids[1])),
         1,
         "退订结果未知不能自动重试或误报成功"
     );
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":ids[1]}), &authorization)
-        .await
-        .unwrap();
+    let detail = read_thread_ok(&authorization, &ids[1]).await;
     assert_ne!(detail["thread"]["sideThreadExpired"], true);
     assert_eq!(detail["thread"]["sideIdleReleaseUnknown"], true);
-    assert!(
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":ids[1],"prompt":"不能越过未知退订",
-        "clientUserMessageId":"idle-unknown-barrier"}),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    let _ = call_err(
+        &authorization,
+        "send",
+        json!({"threadId":ids[1],"prompt":"不能越过未知退订",
+            "clientUserMessageId":"idle-unknown-barrier"}),
+    )
+    .await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_idle_new_view_cancels_before_unsubscribe() {
-    let (directory, authorization) = harness_fixture().await;
+    let (directory, authorization, _parent, id) =
+        setup_persistent_parent_and_side("父上下文").await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    crate::storage::test_write(
+    write_side_policy(
         directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-    )
-    .unwrap();
-    let id = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        json!({"idleReadDelayMs":300,"idleReadId":id}).to_string(),
-    )
-    .unwrap();
+        &json!({"idleReadDelayMs": 300, "idleReadId": id}),
+    );
     let previous = harness_engine_requests(directory.path()).len();
     controller
         .engines
@@ -1200,146 +935,59 @@ async fn harness_service_side_idle_new_view_cancels_before_unsubscribe() {
     })
     .await
     .unwrap();
-    controller
-        .call_authorized(
-            "sidePresence",
-            json!({"threadId":id,"viewId":"reopened-page",
-        "sequence":1,"visible":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    set_side_presence(&authorization, &id, "reopened-page", 1, true).await;
     release.await.unwrap();
     assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/unsubscribe"),
+        !has_engine_method(directory.path(), "thread/unsubscribe", None),
         "只读预检期间重新打开侧边时，最终派发必须取消旧闲置候选"
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_idle_temporary_history_and_capacity_removal() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent = create_thread_ok(&authorization, "project-a", "父上下文").await;
     let mut ids = Vec::new();
     for _ in 0..17 {
-        ids.push(
-            controller
-                .call_authorized(
-                    "createSideThread",
-                    json!({"threadId":parent}),
-                    &authorization,
-                )
-                .await
-                .unwrap()["threadId"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-        );
+        ids.push(create_side_thread_ok(&authorization, &parent).await);
     }
     let id = &ids[0];
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"闲置前已取得的正文",
-        "clientUserMessageId":"idle-temporary"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    send_message_ok(
+        &authorization,
+        id,
+        "闲置前已取得的正文",
+        Some("idle-temporary"),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    controller
-        .engines
-        .codex()
-        .age_side_for_test(id, 10801)
-        .await;
-    controller
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    age_and_release_idle_sides(&authorization, id, 10801).await;
+    let detail = read_thread_ok(&authorization, id).await;
     assert_eq!(detail["thread"]["sideIdleReleased"], true);
     assert_eq!(detail["thread"]["readOnly"], true);
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let history = read_history_ok(&authorization, id).await;
     assert!(history.to_string().contains("闲置前已取得的正文"));
-    assert!(
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"不自动复活",
-        "clientUserMessageId":"idle-expired"}),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    let requests = harness_engine_requests(directory.path());
+    let _ = call_err(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"不自动复活","clientUserMessageId":"idle-expired"}),
+    )
+    .await;
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/unsubscribe")
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", None),
         1
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_boundary_initialization_holds_child_lock() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父上下文"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        r#"{"boundaryDelayMs":500}"#,
-    )
-    .unwrap();
+    let parent = create_thread_ok(&authorization, "project-a", "父上下文").await;
+    write_persistent_sides_pref(directory.path(), true);
+    write_side_policy(directory.path(), &json!({"boundaryDelayMs": 500}));
     let create_auth = authorization.clone();
     let creating = tokio::spawn(async move {
         create_auth
@@ -1373,25 +1021,13 @@ async fn harness_service_side_boundary_initialization_holds_child_lock() {
         !deleting.is_finished(),
         "边界注入尚未结束，删除必须等待该侧边初始化完成"
     );
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/delete")
-    );
+    assert!(!has_engine_method(directory.path(), "thread/delete", None));
     let created = creating.await.unwrap().unwrap();
     assert_eq!(created["threadId"], id);
     assert_eq!(deleting.await.unwrap().unwrap()["deleted"], true);
-    let saved: Value = serde_json::from_slice(
-        &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
-    )
-    .unwrap();
+    let saved = read_codex_store_json(directory.path());
     assert!(saved["persistentSides"].get(&id).is_none());
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
@@ -1409,20 +1045,13 @@ async fn harness_service_side_boundary_external_unknown_delete_keeps_parent_rela
         r#"{"error":{"code":-32000,"message":"unknown child deletion"}}"#,
     )
     .unwrap();
-    assert!(
-        controller
-            .call_authorized(
-                "deleteThread",
-                json!({"threadId":"external-parent"}),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    let saved: Value = serde_json::from_slice(
-        &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
+    let _ = call_err(
+        &authorization,
+        "deleteThread",
+        json!({"threadId":"external-parent"}),
     )
-    .unwrap();
+    .await;
+    let saved = read_codex_store_json(directory.path());
     assert_eq!(
         saved["deletions"]["external-child"]["attachedToThreadId"],
         "external-parent"
@@ -1438,27 +1067,19 @@ async fn harness_service_side_boundary_external_unknown_delete_keeps_parent_rela
         .seed_test_subagents(json!({"rows":[parent]}))
         .await
         .unwrap();
-    let failure = controller
-        .call_authorized(
-            "deleteThread",
-            json!({"threadId":"external-parent"}),
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    let failure = call_err(
+        &authorization,
+        "deleteThread",
+        json!({"threadId":"external-parent"}),
+    )
+    .await;
     assert!(failure.to_string().contains("尚未确认的删除"), "{failure}");
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/delete"
-                && frame["params"]["threadId"] == "external-parent")
-    );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    assert!(!has_engine_method(
+        directory.path(),
+        "thread/delete",
+        Some("external-parent")
+    ));
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
@@ -1484,26 +1105,15 @@ async fn harness_service_side_boundary_invalid_snapshot_stays_read_only() {
             "id":"snapshot-side","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"snapshot-parent",
             "status":{"type":"idle"},"turns":[]
         }]})).await.unwrap();
-        let view = controller
-            .call_authorized(
-                "thread",
-                json!({"threadId":"snapshot-side"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let view = read_thread_ok(&authorization, "snapshot-side").await;
         assert_eq!(view["thread"]["readOnly"], true);
-        assert!(
-            controller
-                .call_authorized(
-                    "send",
-                    json!({"threadId":"snapshot-side","prompt":"不能扩大权限",
-            "clientUserMessageId":"invalid-snapshot"}),
-                    &authorization
-                )
-                .await
-                .is_err()
-        );
+        let _ = call_err(
+            &authorization,
+            "send",
+            json!({"threadId":"snapshot-side","prompt":"不能扩大权限",
+                "clientUserMessageId":"invalid-snapshot"}),
+        )
+        .await;
         assert!(
             !harness_engine_requests(directory.path())
                 .iter()
@@ -1512,13 +1122,36 @@ async fn harness_service_side_boundary_invalid_snapshot_stays_read_only() {
                     Some("turn/start" | "thread/resume")
                 ))
         );
-        controller
-            .engines
-            .codex()
-            .enabled
-            .store(false, Ordering::Release);
-        controller.engines.codex().release().await;
+        disable_and_release_codex(controller).await;
     }
+}
+
+async fn assert_delete_rejected_without_native_call(
+    directory: &std::path::Path,
+    authorization: &HarnessAuthorization,
+    rows: Value,
+    policy: Value,
+    thread_id: &str,
+    msg: &str,
+) {
+    authorization
+        .controller
+        .engines
+        .codex()
+        .seed_test_subagents(json!({"rows": rows}))
+        .await
+        .unwrap();
+    write_side_policy(directory, &policy);
+    let result = authorization
+        .controller
+        .call_authorized(
+            "deleteThread",
+            json!({"threadId": thread_id}),
+            authorization,
+        )
+        .await;
+    assert!(result.is_err(), "{msg}");
+    assert!(!has_engine_method(directory, "thread/delete", None));
 }
 
 #[tokio::test]
@@ -1531,38 +1164,20 @@ async fn harness_service_side_boundary_malformed_attached_pages_never_delete() {
         json!({"data":[],"nextCursor":7}),
         json!({"data":[]}),
     ] {
-        controller.engines.codex().seed_test_subagents(json!({"rows":[{
-            "id":"page-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},
-            "attachedToThreadId":null,"turns":[]
-        }]})).await.unwrap();
-        std::fs::write(
-            directory.path().join("side-policy.json"),
-            json!({"attachedResponse":response}).to_string(),
+        assert_delete_rejected_without_native_call(
+            directory.path(),
+            &authorization,
+            json!([{
+                "id":"page-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},
+                "attachedToThreadId":null,"turns":[]
+            }]),
+            json!({"attachedResponse": &response}),
+            "page-parent",
+            &format!("不完整的原生关联分页不能作为无侧边的证据：{response}"),
         )
-        .unwrap();
-        let result = controller
-            .call_authorized(
-                "deleteThread",
-                json!({"threadId":"page-parent"}),
-                &authorization,
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "不完整的原生关联分页不能作为无侧边的证据：{response}"
-        );
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/delete")
-        );
+        .await;
     }
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
@@ -1575,93 +1190,34 @@ async fn harness_service_side_boundary_delete_rechecks_relation_and_unknown_stat
         json!({"attachedToThreadId":"different-parent"}),
         json!({"id":"different-id"}),
     ] {
-        controller.engines.codex().seed_test_subagents(json!({"rows":[
-            {"id":"relation-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},"turns":[]},
-            {"id":"relation-child","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"relation-parent",
-                "status":{"type":"idle"},"turns":[]}
-        ]})).await.unwrap();
-        std::fs::write(
-            directory.path().join("side-policy.json"),
-            json!({"readOverrides":{"relation-child":changed}}).to_string(),
+        assert_delete_rejected_without_native_call(
+            directory.path(),
+            &authorization,
+            json!([
+                {"id":"relation-parent","cwd":directory.path(),"ephemeral":false,"status":{"type":"idle"},"turns":[]},
+                {"id":"relation-child","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"relation-parent",
+                    "status":{"type":"idle"},"turns":[]}
+            ]),
+            json!({"readOverrides":{"relation-child": &changed}}),
+            "relation-parent",
+            &format!("删除前必须核对准确关联及明确安全状态：{changed}"),
         )
-        .unwrap();
-        let result = controller
-            .call_authorized(
-                "deleteThread",
-                json!({"threadId":"relation-parent"}),
-                &authorization,
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "删除前必须核对准确关联及明确安全状态：{changed}"
-        );
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/delete")
-        );
+        .await;
     }
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_service_side_boundary_read_failure_preserves_other_sessions() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let parent = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父会话"}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let temporary = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .clone();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-    )
-    .unwrap();
-    let persistent = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap()["threadId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    std::fs::write(
-        directory.path().join("side-policy.json"),
-        json!({"readFailures":[persistent]}).to_string(),
-    )
-    .unwrap();
+    let (parent, temporary) = create_main_and_side_threads(&authorization, "父会话").await;
+    write_persistent_sides_pref(directory.path(), true);
+    let persistent = create_side_thread_ok(&authorization, &parent).await;
+    write_side_policy(directory.path(), &json!({"readFailures": [persistent]}));
     // 让已有的 200ms 只读缓存过期，避免把故障前的成功快照当成故障验证。
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let related = controller
-        .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap();
+    let related = related_threads_ok(&authorization, &parent).await;
     assert_eq!(related["sideThreadsComplete"], false);
     assert!(
         related["sideThreadsError"]
@@ -1675,10 +1231,7 @@ async fn harness_service_side_boundary_read_failure_preserves_other_sessions() {
             .iter()
             .any(|row| row["id"] == temporary)
     );
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert!(
         sidebar["recent"]
             .as_array()
@@ -1687,12 +1240,7 @@ async fn harness_service_side_boundary_read_failure_preserves_other_sessions() {
             .any(|row| row["id"] == parent)
     );
     assert!(sidebar["sideThreadsError"].is_string());
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
@@ -1721,12 +1269,7 @@ async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| {
-                frame["method"] == "thread/read" && frame["params"]["threadId"] == "a-grandchild"
-            })
-        {
+        while !has_engine_method(directory.path(), "thread/read", Some("a-grandchild")) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1752,12 +1295,7 @@ async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
         root.abort();
         child.abort();
     }
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
     assert!(result.is_ok(), "祖先与后代删除不能互相持锁等待");
 }
 
@@ -1766,118 +1304,71 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
     let (directory, authorization) = harness_fixture().await;
     std::fs::write(directory.path().join("persistent-fixture"), "").unwrap();
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"父会话参考历史","permissionMode":"read-only"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"父会话参考历史","permissionMode":"read-only"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
-    let temporary = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let temporary = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId": parent}),
+    )
+    .await;
     assert_eq!(
         temporary["thread"]["ephemeral"], true,
         "缺少偏好时必须默认临时侧边"
     );
-    controller
-        .call_authorized(
-            "closeSideThread",
-            json!({"threadId":temporary["threadId"],"parentThreadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
+    close_side_ok(
+        &authorization,
+        temporary["threadId"].as_str().unwrap(),
+        parent,
     )
-    .unwrap();
-    let side = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent,"permissionMode":"read-only"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    .await;
+    write_persistent_sides_pref(directory.path(), true);
+    let side = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId":parent,"permissionMode":"read-only"}),
+    )
+    .await;
     let id = side["threadId"].as_str().unwrap();
     assert_eq!(side["thread"]["ephemeral"], false);
     assert_eq!(side["thread"]["parentThreadId"], parent);
     assert_eq!(side["thread"]["capabilities"]["sessionPermissions"], false);
-    assert_eq!(
-        controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["data"],
-        json!([])
-    );
-    let sent = controller.call_authorized("send",
+    assert_eq!(read_history_ok(&authorization, id).await["data"], json!([]));
+    let sent = call_ok(
+        &authorization,
+        "send",
         json!({"threadId":id,"prompt":"wait 持久侧边正文","clientUserMessageId":"persistent-first",
-            "permissionMode":"full-access","collaborationMode":{"mode":"plan"}}), &authorization).await.unwrap();
+            "permissionMode":"full-access","collaborationMode":{"mode":"plan"}}),
+    )
+    .await;
     assert_eq!(sent["deliveryState"], "accepted");
-    let queued = controller.call_authorized("send",
-        json!({"threadId":id,"prompt":"保留的持久队列","clientUserMessageId":"persistent-queued"}), &authorization).await.unwrap();
+    let queued = send_message_ok(
+        &authorization,
+        id,
+        "保留的持久队列",
+        Some("persistent-queued"),
+    )
+    .await;
     assert_eq!(queued["deliveryState"], "queued");
-    let closed = controller
-        .call_authorized(
-            "closeSideThread",
-            json!({"threadId":id,"parentThreadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let closed = close_side_ok(&authorization, id, parent).await;
     assert_eq!(closed["historyRetained"], true);
     assert_eq!(
-        controller
-            .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-            .await
-            .unwrap()["sideThreads"][0]["id"],
+        related_threads_ok(&authorization, parent).await["sideThreads"][0]["id"],
         id
     );
-    let blocked = controller
-        .call_authorized("deleteThread", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap_err();
+    let blocked = call_err(&authorization, "deleteThread", json!({"threadId": parent})).await;
     assert!(blocked.to_string().contains("侧边会话执行中"), "{blocked}");
-    controller
-        .call_authorized("stop", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":false}}}"#,
-    )
-    .unwrap();
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    stop_thread_ok(&authorization, id).await;
+    write_persistent_sides_pref(directory.path(), false);
+    disable_and_release_codex(controller).await;
 
-    let recovered = HarnessController::new(directory.path().to_owned()).unwrap();
-    recovered.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..Default::default()
-    });
-    recovered.tunnel.set_running(true);
-    recovered
-        .auth
-        .lock_state()
-        .await
-        .devices
-        .push(authorization.device.clone());
-    let recovered_auth = recovered.authorization(authorization.device.clone(), Some("recovered"));
+    let (recovered, recovered_auth) =
+        recover_codex_controller(directory.path(), &authorization.device, "recovered").await;
     let mut command = crate::process::hidden_tokio_command("node");
     command
         .arg(directory.path().join("engine.cjs"))
@@ -1885,43 +1376,22 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    recovered
-        .engines
-        .codex()
-        .install_test_process(
-            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
-        )
-        .await;
-    let related = recovered
-        .call_authorized(
-            "relatedThreads",
-            json!({"threadId":parent}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    install_codex_process(&recovered, &mut command).await;
+    let related = related_threads_ok(&recovered_auth, parent).await;
     assert_eq!(
         related["sideThreads"][0]["id"], id,
         "关闭开关和重启不能隐藏已有持久侧边"
     );
-    let history = recovered
-        .call_authorized("history", json!({"threadId":id}), &recovered_auth)
-        .await
-        .unwrap();
+    let history = read_history_ok(&recovered_auth, id).await;
     assert!(history.to_string().contains("持久侧边正文"));
     assert!(!history.to_string().contains("父会话参考历史"));
     assert!(
-        recovered
-            .call_authorized("queue", json!({"threadId":id}), &recovered_auth)
+        read_queue_ok(&recovered_auth, id)
             .await
-            .unwrap()
             .to_string()
             .contains("保留的持久队列")
     );
-    let detail = recovered
-        .call_authorized("thread", json!({"threadId":id}), &recovered_auth)
-        .await
-        .unwrap();
+    let detail = read_thread_ok(&recovered_auth, id).await;
     assert_eq!(detail["thread"]["capabilities"]["forkThread"], false);
     for action in ["forkThread", "createSideThread", "pinThread", "editMessage"] {
         assert!(
@@ -1936,13 +1406,14 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
             "{action}"
         );
     }
-    recovered.call_authorized("send", json!({"threadId":id,"prompt":"重启后继续",
-        "clientUserMessageId":"persistent-recovered","model":"gpt-6.1-sol","permissionMode":"full-access"}), &recovered_auth).await.unwrap();
-    let requests: Vec<Value> = std::fs::read_to_string(directory.path().join("requests.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    call_ok(
+        &recovered_auth,
+        "send",
+        json!({"threadId":id,"prompt":"重启后继续",
+            "clientUserMessageId":"persistent-recovered","model":"gpt-6.1-sol","permissionMode":"full-access"}),
+    )
+    .await;
+    let requests = harness_engine_requests(directory.path());
     let forks: Vec<_> = requests
         .iter()
         .filter(|request| request["method"] == "thread/fork")
@@ -1965,10 +1436,7 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
         last["params"]["collaborationMode"]["settings"]["model"],
         "gpt-6.1-sol"
     );
-    let sidebar = recovered
-        .call_authorized("sidebar", json!({}), &recovered_auth)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&recovered_auth, "sidebar", json!({})).await;
     assert!(
         !sidebar["recent"]
             .as_array()
@@ -1976,32 +1444,23 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
             .iter()
             .any(|row| row["id"] == id)
     );
-    recovered
-        .engines
-        .codex()
-        .seed_test_history(json!({"threadId":id,"finish":true}))
-        .await
-        .unwrap();
+    finish_codex_turn(&recovered_auth, id).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let goal = recovered
-        .call_authorized(
-            "setGoal",
-            json!({"threadId":id,"prompt":"持久侧边独立目标"}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    let goal = call_ok(
+        &recovered_auth,
+        "setGoal",
+        json!({"threadId":id,"prompt":"持久侧边独立目标"}),
+    )
+    .await;
     assert_eq!(goal["goal"]["objective"], "持久侧边独立目标");
-    recovered
-        .call_authorized(
-            "updateGoal",
-            json!({"threadId":id,"operation":"pause",
-        "objective":goal["goal"]["objective"],"expectedCreatedAt":goal["goal"]["createdAt"],
-        "expectedObjective":goal["goal"]["objective"],"expectedStatus":goal["goal"]["status"]}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    call_ok(
+        &recovered_auth,
+        "updateGoal",
+        json!({"threadId":id,"operation":"pause",
+            "objective":goal["goal"]["objective"],"expectedCreatedAt":goal["goal"]["createdAt"],
+            "expectedObjective":goal["goal"]["objective"],"expectedStatus":goal["goal"]["status"]}),
+    )
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     recovered
         .engines
@@ -2014,23 +1473,12 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
         ]}))
         .await
         .unwrap();
-    recovered
-        .call_authorized("deleteThread", json!({"threadId":parent}), &recovered_auth)
-        .await
-        .unwrap();
-    let saved: Value = serde_json::from_slice(
-        &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
-    )
-    .unwrap();
+    call_ok(&recovered_auth, "deleteThread", json!({"threadId": parent})).await;
+    let saved = read_codex_store_json(directory.path());
     assert!(saved["persistentSides"].get(id).is_none());
     assert!(saved["queues"].get(id).is_none());
-    let requests: Vec<Value> = std::fs::read_to_string(directory.path().join("requests.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let deletions: Vec<_> = requests
-        .iter()
+    let deletions: Vec<_> = harness_engine_requests(directory.path())
+        .into_iter()
         .filter(|request| request["method"] == "thread/delete")
         .map(|request| request["params"]["threadId"].clone())
         .collect();
@@ -2043,12 +1491,7 @@ async fn harness_service_side_persistent_setting_restart_queue_and_deletion() {
             json!(parent)
         ]
     );
-    recovered
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    recovered.engines.codex().release().await;
+    disable_and_release_codex(&recovered).await;
 }
 
 #[tokio::test]
@@ -2067,26 +1510,15 @@ async fn harness_service_side_persistent_missing_native_child_keeps_unknown_dele
         }]}))
         .await
         .unwrap();
-    let failure = controller
-        .call_authorized(
-            "deleteThread",
-            json!({"threadId":"delete-parent"}),
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    let failure = call_err(
+        &authorization,
+        "deleteThread",
+        json!({"threadId": "delete-parent"}),
+    )
+    .await;
     assert!(failure.to_string().contains("尚未确认的删除"), "{failure}");
-    assert!(
-        !std::fs::read_to_string(directory.path().join("requests.jsonl"))
-            .unwrap()
-            .contains("\"thread/delete\"")
-    );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    assert!(!has_engine_method(directory.path(), "thread/delete", None));
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
@@ -2097,64 +1529,32 @@ async fn harness_service_side_persistent_rejects_old_engine_and_uninitialized_hi
     ] {
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;
-        std::fs::write(
-            directory.path().join("side-policy.json"),
-            policy.to_string(),
+        write_side_policy(directory.path(), &policy);
+        let parent = create_thread_ok(&authorization, "project-a", "父任务").await;
+        write_persistent_sides_pref(directory.path(), true);
+        let failure = call_err(
+            &authorization,
+            "createSideThread",
+            json!({"threadId":parent}),
         )
-        .unwrap();
-        let parent = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"父任务"}),
-                &authorization,
-            )
-            .await
-            .unwrap()["threadId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        crate::storage::test_write(
-            directory.path(),
-            crate::storage::Domain::InstancePreferences,
-            r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
-        )
-        .unwrap();
-        let failure = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":parent}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
+        .await;
         if policy.get("userAgent").is_some() {
             assert!(failure.to_string().contains("升级"), "{failure}");
-            assert!(
-                !std::fs::read_to_string(directory.path().join("requests.jsonl"))
-                    .unwrap()
-                    .contains("\"thread/fork\"")
-            );
+            assert!(!has_engine_method(directory.path(), "thread/fork", None));
         } else {
             assert!(failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
-            let related = controller
-                .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-                .await
-                .unwrap();
+            let related = related_threads_ok(&authorization, &parent).await;
             let id = related["sideThreads"][0]["id"].as_str().unwrap();
-            let detail = controller
-                .call_authorized("thread", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let detail = read_thread_ok(&authorization, id).await;
             assert_eq!(detail["thread"]["readOnly"], true);
-            assert!(controller.call_authorized("send", json!({"threadId":id,"prompt":"不能发送","clientUserMessageId":"uninitialized"}),
-                &authorization).await.is_err());
+            let _ = call_err(
+                &authorization,
+                "send",
+                json!({"threadId":id,"prompt":"不能发送","clientUserMessageId":"uninitialized"}),
+            )
+            .await;
         }
-        controller
-            .engines
-            .codex()
-            .enabled
-            .store(false, Ordering::Release);
-        controller.engines.codex().release().await;
+        disable_and_release_codex(controller).await;
     }
 }
 
@@ -2162,88 +1562,52 @@ async fn harness_service_side_persistent_rejects_old_engine_and_uninitialized_hi
 async fn harness_service_side_create_send_queue_stop_close_stays_in_memory() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({
-                "projectId":"project-a","prompt":"wait parent","model":"gpt-6.1-sol"
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait parent","model":"gpt-6.1-sol"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let created = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId": parent}),
+    )
+    .await;
     let id = created["threadId"].as_str().unwrap();
     assert_ne!(id, parent);
     assert_eq!(created["thread"]["viewKind"], "side");
     assert_eq!(created["thread"]["readOnly"], false);
     assert_eq!(created["thread"]["ephemeral"], true);
-    let empty = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let empty = read_history_ok(&authorization, id).await;
     assert_eq!(empty["data"], json!([]));
     let payload =
         json!({"threadId":id,"prompt":"wait 侧边专属内容","clientUserMessageId":"side-message-1"});
-    let first = controller
-        .call_authorized("send", payload.clone(), &authorization)
-        .await
-        .unwrap();
-    let retry = controller
-        .call_authorized("send", payload.clone(), &authorization)
-        .await
-        .unwrap();
+    let first = call_ok(&authorization, "send", payload.clone()).await;
+    let retry = call_ok(&authorization, "send", payload).await;
     assert_eq!(first, retry);
     assert_eq!(first["deliveryState"], "accepted");
-    assert!(controller.call_authorized("send",json!({
-        "threadId":id,"prompt":"执行中改模型","model":"different-model","clientUserMessageId":"side-model-change"
-    }),&authorization).await.is_err());
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let _ = call_err(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"执行中改模型","model":"different-model","clientUserMessageId":"side-model-change"}),
+    )
+    .await;
+    let history = read_history_ok(&authorization, id).await;
     assert!(history.to_string().contains("侧边专属内容"));
     assert!(!history.to_string().contains("wait parent"));
     assert_eq!(history["sideHistoryVersion"], 1);
-    let queued = controller
-        .call_authorized(
-            "send",
-            json!({
-                "threadId":id,"prompt":"追加要求","clientUserMessageId":"side-message-2"
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let queued = send_message_ok(&authorization, id, "追加要求", Some("side-message-2")).await;
     assert_eq!(queued["deliveryState"], "queued");
     assert_eq!(queued["confirmed"], true);
     assert_eq!(queued["queuedMessages"].as_array().unwrap().len(), 1);
-    let queued_retry = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"追加要求","clientUserMessageId":"side-message-2"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let queued_retry =
+        send_message_ok(&authorization, id, "追加要求", Some("side-message-2")).await;
     assert_eq!(queued_retry, queued, "重复提交不能产生第二条队列消息");
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let detail = read_thread_ok(&authorization, id).await;
     assert_eq!(detail["thread"]["queuedMessages"], queued["queuedMessages"]);
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let history = read_history_ok(&authorization, id).await;
     assert!(
         !history.to_string().contains("追加要求"),
         "入队确认不能提前插入正文"
@@ -2263,43 +1627,18 @@ async fn harness_service_side_create_send_queue_stop_close_stays_in_memory() {
             "{action}"
         );
     }
-    assert!(
-        controller
-            .call_authorized(
-                "closeSideThread",
-                json!({
-                    "threadId":id,"parentThreadId":"wrong-parent"
-                }),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        controller
-            .call_authorized(
-                "closeSideThread",
-                json!({
-                    "threadId":parent,"parentThreadId":"wrong-parent"
-                }),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    controller
-        .call_authorized("stop", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    let paused = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    for bad_target in [id, parent] {
+        let _ = call_err(
+            &authorization,
+            "closeSideThread",
+            json!({"threadId": bad_target, "parentThreadId": "wrong-parent"}),
+        )
+        .await;
+    }
+    stop_thread_ok(&authorization, id).await;
+    let paused = read_queue_ok(&authorization, id).await;
     assert_eq!(paused["queuedMessages"][0]["pausedReason"], "消息已暂停");
-    let list = controller
-        .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap();
+    let list = related_threads_ok(&authorization, parent).await;
     assert_eq!(list["sideThreads"][0]["id"], id);
     assert_eq!(list["sideThreads"][0]["title"], "wait 侧边专属内容");
     assert!(
@@ -2312,62 +1651,25 @@ async fn harness_service_side_create_send_queue_stop_close_stays_in_memory() {
         list["sideThreads"][0]["scheduledMessageSummary"]["count"],
         0
     );
-    let closed = controller
-        .call_authorized(
-            "closeSideThread",
-            json!({
-                "threadId":id,"parentThreadId":parent
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let closed = close_side_ok(&authorization, id, parent).await;
     assert_eq!(closed["closed"], true);
-    assert_eq!(
-        controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        410
-    );
-    assert!(
-        controller
-            .call_authorized("thread", json!({"threadId":parent}), &authorization)
-            .await
-            .is_ok()
-    );
-    let state = crate::storage::test_read(directory.path(), crate::storage::Domain::Codex)
-        .map(|bytes| String::from_utf8(bytes).unwrap())
-        .unwrap();
+    let gone = call_err(&authorization, "history", json!({"threadId": id})).await;
+    assert_eq!(api_error_status(&gone), 410);
+    let _ = read_thread_ok(&authorization, parent).await;
+    let state = read_codex_store_text(directory.path());
     assert!(!state.contains(id));
     assert!(!state.contains("侧边专属内容"));
-    let calls: Vec<Value> = std::fs::read_to_string(directory.path().join("requests.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let calls = harness_engine_requests(directory.path());
     assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["method"] == "thread/fork")
-            .count(),
+        count_engine_method(directory.path(), "thread/fork", None),
         1
     );
     assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["method"] == "turn/start" && call["params"]["threadId"] == id)
-            .count(),
+        count_engine_method(directory.path(), "turn/start", Some(id)),
         1
     );
     assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["method"] == "turn/steer" && call["params"]["threadId"] == id)
-            .count(),
+        count_engine_method(directory.path(), "turn/steer", Some(id)),
         0
     );
     assert!(!calls.iter().any(|call| call["params"]["threadId"] == id

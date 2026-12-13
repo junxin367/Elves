@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::r02_sqlite_history_read::make_desktop_auth;
 use crate::session_deletion::{Backend as PermanentDeleteBackend, Record as DeletionRecord};
-use crate::tests::desktop_authorization;
-use crate::{Device, HarnessAuthorization, HarnessController, desktop};
-use elves_core::{now_ms, sha256_hex};
+use crate::{HarnessAuthorization, HarnessController};
 
 struct SqliteExclusiveLock {
     conn: rusqlite::Connection,
@@ -104,19 +103,142 @@ impl Drop for PostCommitSessionStoreLocker {
     }
 }
 
-async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
-    let device = Device {
-        id: "r21-two-db-device".into(),
-        name: "R21 两库写入失败测试设备".into(),
-        token_hash: sha256_hex("r21-two-db-token"),
-        client_id_hash: String::new(),
-        key_id: desktop::DEVICE_KEY_ID.into(),
-        created_at_ms: now_ms(),
-        expires_at_ms: u64::MAX,
-        last_seen_at_ms: now_ms(),
-        public_origin: None,
-    };
-    desktop_authorization(controller.authorization(device, None)).await
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R21Backend {
+    Claude,
+    Antigravity,
+}
+
+impl R21Backend {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    fn instance_id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude:local",
+            Self::Antigravity => "antigravity:local",
+        }
+    }
+
+    async fn create_and_save(
+        self,
+        ctrl: &Arc<HarnessController>,
+        id: &str,
+        native_id: &str,
+        title: &str,
+        initial_turn: Value,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Claude => {
+                ctrl.engines
+                    .claude()
+                    .test_create_conversation_and_save(id, native_id, title, initial_turn)
+                    .await
+            }
+            Self::Antigravity => {
+                ctrl.engines
+                    .antigravity()
+                    .test_create_conversation_and_save(id, native_id, title, initial_turn)
+                    .await
+            }
+        }
+    }
+
+    async fn push_turn_and_save(
+        self,
+        ctrl: &Arc<HarnessController>,
+        id: &str,
+        turn: Value,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Claude => {
+                ctrl.engines
+                    .claude()
+                    .test_push_turn_and_save(id, turn)
+                    .await
+            }
+            Self::Antigravity => {
+                ctrl.engines
+                    .antigravity()
+                    .test_push_turn_and_save(id, turn)
+                    .await
+            }
+        }
+    }
+
+    async fn mutate_turn_and_save(
+        self,
+        ctrl: &Arc<HarnessController>,
+        id: &str,
+        turn_index: usize,
+        mutate: impl FnOnce(&mut Value),
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Claude => {
+                ctrl.engines
+                    .claude()
+                    .test_mutate_turn_and_save(id, turn_index, mutate)
+                    .await
+            }
+            Self::Antigravity => {
+                ctrl.engines
+                    .antigravity()
+                    .test_mutate_turn_and_save(id, turn_index, mutate)
+                    .await
+            }
+        }
+    }
+
+    fn read_memory_summary(
+        self,
+        ctrl: &Arc<HarnessController>,
+        id: &str,
+    ) -> Option<(String, bool, Option<Vec<Value>>)> {
+        match self {
+            Self::Claude => ctrl.engines.claude().test_read_memory_summary(id),
+            Self::Antigravity => ctrl.engines.antigravity().test_read_memory_summary(id),
+        }
+    }
+
+    fn is_turns_loaded(self, ctrl: &Arc<HarnessController>, id: &str) -> Option<bool> {
+        match self {
+            Self::Claude => ctrl.engines.claude().test_is_turns_loaded(id),
+            Self::Antigravity => ctrl.engines.antigravity().test_is_turns_loaded(id),
+        }
+    }
+
+    fn is_storage_failed(self, ctrl: &Arc<HarnessController>) -> bool {
+        match self {
+            Self::Claude => ctrl.engines.claude().is_storage_failed(),
+            Self::Antigravity => ctrl.engines.antigravity().is_storage_failed(),
+        }
+    }
+
+    async fn clean_local(self, ctrl: &Arc<HarnessController>, record: &DeletionRecord) -> bool {
+        match self {
+            Self::Claude => {
+                PermanentDeleteBackend::clean_local(ctrl.engines.claude().as_ref(), record).await
+            }
+            Self::Antigravity => {
+                PermanentDeleteBackend::clean_local(ctrl.engines.antigravity().as_ref(), record)
+                    .await
+            }
+        }
+    }
+}
+
+async fn r21_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
+    make_desktop_auth(
+        controller,
+        "r21-two-db-device",
+        "R21 两库写入失败测试设备",
+        "r21-two-db-token",
+    )
+    .await
 }
 
 fn turn_json(turn_id: &str, status: &str, text: &str) -> Value {
@@ -148,6 +270,22 @@ fn turn_user_texts(turns: &[Value]) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+fn load_sqlite_turn_texts(ctrl: &Arc<HarnessController>, id: &str) -> Option<Vec<String>> {
+    ctrl.engines
+        .session_store()
+        .load_session_turns_hydrated_blocking(id)
+        .unwrap()
+        .map(|v| turn_user_texts(&v))
+}
+
+async fn restart_controller_with_auth(
+    dir: &Path,
+) -> (Arc<HarnessController>, HarnessAuthorization) {
+    let restarted = HarnessController::new(dir.to_path_buf()).unwrap();
+    let auth = r21_desktop_auth(&restarted).await;
+    (restarted, auth)
 }
 
 fn make_deletion_record(thread_id: &str, instance_id: &str, native_id: &str) -> DeletionRecord {
@@ -225,76 +363,130 @@ fn read_diagnostic_events(log_path: &Path) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test]
-async fn r21_claude_two_db_write_failure_rolls_back_and_preserves_preexisting_data() {
-    let pre_uuid = "11111111-1111-4111-8111-111111111101";
-    let pre_id = format!("claude-{pre_uuid}");
-    let new_uuid = "22222222-2222-4222-8222-222222222202";
-    let new_id = format!("claude-{new_uuid}");
-    let sib_uuid = "11111111-1111-4111-8111-111111111109";
-    let sib_id = format!("claude-{sib_uuid}");
+struct RollbackIds {
+    pre_uuid: &'static str,
+    new_uuid: &'static str,
+    sib_uuid: &'static str,
+    pre_text: &'static str,
+    new_text: &'static str,
+    append_first: &'static str,
+    append_fail: &'static str,
+    edit_before: &'static str,
+    edit_fail: &'static str,
+    cold_text: &'static str,
+    sib_text: &'static str,
+}
+
+async fn seed_pre_conversation(
+    backend: R21Backend,
+    pre_id: &str,
+    pre_uuid: &str,
+    text: &str,
+) -> (tempfile::TempDir, Arc<HarnessController>) {
+    let dir = tempfile::tempdir().unwrap();
+    let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    backend
+        .create_and_save(
+            &ctrl,
+            pre_id,
+            pre_uuid,
+            "已有会话",
+            turn_json("t0", "completed", text),
+        )
+        .await
+        .unwrap();
+    (dir, ctrl)
+}
+
+async fn assert_in_place_rollback(
+    backend: R21Backend,
+    dir: &std::path::Path,
+    ctrl: Arc<HarnessController>,
+    lock: SqliteExclusiveLock,
+    pre_id: &str,
+    expected: &str,
+    mem_msg: &str,
+    sqlite_msg: &str,
+) {
+    if backend == R21Backend::Antigravity {
+        assert!(backend.is_storage_failed(&ctrl));
+    }
+    let mem = backend.read_memory_summary(&ctrl, pre_id).unwrap();
+    assert_eq!(
+        mem.2.as_deref().map(turn_user_texts),
+        Some(vec![expected.to_owned()]),
+        "{mem_msg}"
+    );
+    assert_eq!(
+        load_sqlite_turn_texts(&ctrl, pre_id),
+        Some(vec![expected.to_owned()]),
+        "{sqlite_msg}"
+    );
+    drop(lock);
+    drop(ctrl);
+
+    let (restarted, auth) = restart_controller_with_auth(dir).await;
+    assert_eq!(
+        read_history_texts(&restarted, &auth, pre_id).await.unwrap(),
+        vec![expected.to_owned()]
+    );
+}
+
+async fn verify_two_db_write_failure_suite(backend: R21Backend, ids: &RollbackIds) {
+    let label = backend.label();
+    let pre_id = format!("{label}-{}", ids.pre_uuid);
+    let new_id = format!("{label}-{}", ids.new_uuid);
+    let sib_id = format!("{label}-{}", ids.sib_uuid);
 
     // 1. 新建会话写 `harness.db` 失败：仅删除本次新建会话，既有会话与轮次丝毫不受影响，重启完全一致
     {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .claude()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有会话",
-                turn_json("t0", "completed", "已有内容"),
-            )
-            .await
-            .unwrap();
-
+        let (dir, ctrl) = seed_pre_conversation(backend, &pre_id, ids.pre_uuid, ids.pre_text).await;
         let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
         assert!(
-            ctrl.engines
-                .claude()
-                .test_create_conversation_and_save(
+            backend
+                .create_and_save(
+                    &ctrl,
                     &new_id,
-                    new_uuid,
+                    ids.new_uuid,
                     "失败新建",
-                    turn_json("tn0", "completed", "新建内容"),
+                    turn_json("tn0", "completed", ids.new_text),
                 )
                 .await
                 .is_err()
         );
+        match backend {
+            R21Backend::Claude => assert!(
+                !backend.is_storage_failed(&ctrl),
+                "补偿回滚成功时 Claude 不应进入 storage_failed 熔断态"
+            ),
+            R21Backend::Antigravity => {
+                assert!(backend.is_storage_failed(&ctrl));
+                assert_eq!(
+                    load_sqlite_turn_texts(&ctrl, &new_id),
+                    None,
+                    "AGY 新建失败后 session-store.db 必须立即回滚删除新建会话"
+                );
+            }
+        }
         assert!(
-            ctrl.engines
-                .claude()
-                .test_read_memory_summary(&new_id)
-                .is_none(),
-            "新建失败后内存中不得残留新建会话"
+            backend.read_memory_summary(&ctrl, &new_id).is_none(),
+            "{label} 新建失败后内存中不得残留新建会话"
         );
         assert!(
-            ctrl.engines
-                .claude()
-                .test_read_memory_summary(&pre_id)
-                .is_some(),
-            "既有会话在内存中必须完好"
-        );
-        assert!(
-            !ctrl.engines.claude().is_storage_failed(),
-            "补偿回滚成功时 Claude 不应进入 storage_failed 熔断态"
+            backend.read_memory_summary(&ctrl, &pre_id).is_some(),
+            "{label} 既有会话在内存中必须完好"
         );
         drop(lock);
         drop(ctrl);
 
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
+        let (restarted, auth) = restart_controller_with_auth(dir.path()).await;
         assert_eq!(
-            list_sidebar_ids(&restarted, "claude").await,
-            vec![pre_id.clone()]
+            list_sidebar_ids(&restarted, label).await,
+            vec![pre_id.clone()],
+            "重启后失败新建的 {label} 会话不得复活"
         );
         assert_eq!(
-            restarted
-                .engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&new_id)
-                .unwrap(),
+            load_sqlite_turn_texts(&restarted, &new_id),
             None,
             "失败新建会话必须从 session-store.db 彻底回滚删除"
         );
@@ -302,120 +494,64 @@ async fn r21_claude_two_db_write_failure_rolls_back_and_preserves_preexisting_da
             read_history_texts(&restarted, &auth, &pre_id)
                 .await
                 .unwrap(),
-            vec!["已有内容".to_owned()],
+            vec![ids.pre_text.to_owned()],
             "既有会话正文必须完好无损"
         );
     }
 
     // 2. 追加轮次写 `harness.db` 失败：内存与 session-store.db 均回滚至追加前轮次，重启一致
     {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .claude()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有会话",
-                turn_json("t0", "completed", "第一轮"),
-            )
-            .await
-            .unwrap();
-
+        let (dir, ctrl) =
+            seed_pre_conversation(backend, &pre_id, ids.pre_uuid, ids.append_first).await;
         let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
         assert!(
-            ctrl.engines
-                .claude()
-                .test_push_turn_and_save(&pre_id, turn_json("t1", "completed", "失败追加第二轮"))
+            backend
+                .push_turn_and_save(
+                    &ctrl,
+                    &pre_id,
+                    turn_json("t1", "completed", ids.append_fail)
+                )
                 .await
                 .is_err()
         );
-        let mem = ctrl
-            .engines
-            .claude()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
-        assert_eq!(
-            mem.2.as_deref().map(turn_user_texts),
-            Some(vec!["第一轮".to_owned()]),
-            "追加失败后内存必须回滚至第一轮"
-        );
-        let sqlite_after_fail = ctrl
-            .engines
-            .session_store()
-            .load_session_turns_hydrated_blocking(&pre_id)
-            .unwrap()
-            .map(|v| turn_user_texts(&v));
-        assert_eq!(
-            sqlite_after_fail,
-            Some(vec!["第一轮".to_owned()]),
-            "追加失败后 session-store.db 必须同步回滚至第一轮"
-        );
-        drop(lock);
-        drop(ctrl);
-
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["第一轮".to_owned()]
-        );
+        assert_in_place_rollback(
+            backend,
+            dir.path(),
+            ctrl,
+            lock,
+            &pre_id,
+            ids.append_first,
+            &format!("{label} 追加失败后内存必须回滚至第一轮"),
+            &format!("{label} 追加失败后 session-store.db 必须同步回滚至第一轮"),
+        )
+        .await;
     }
 
     // 3. 编辑轮次写 `harness.db` 失败：内存与 session-store.db 均回滚至编辑前原文，重启一致
     {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .claude()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有会话",
-                turn_json("t0", "completed", "编辑前原文"),
-            )
-            .await
-            .unwrap();
-
+        let (dir, ctrl) =
+            seed_pre_conversation(backend, &pre_id, ids.pre_uuid, ids.edit_before).await;
         let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
+        let edit_fail = ids.edit_fail;
         assert!(
-            ctrl.engines
-                .claude()
-                .test_mutate_turn_and_save(&pre_id, 0, |turn| {
-                    turn["items"][0]["content"][0]["text"] = json!("失败的编辑内容");
+            backend
+                .mutate_turn_and_save(&ctrl, &pre_id, 0, |turn| {
+                    turn["items"][0]["content"][0]["text"] = json!(edit_fail);
                 })
                 .await
                 .is_err()
         );
-        let mem = ctrl
-            .engines
-            .claude()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
-        assert_eq!(
-            mem.2.as_deref().map(turn_user_texts),
-            Some(vec!["编辑前原文".to_owned()])
-        );
-        let sqlite_after_fail = ctrl
-            .engines
-            .session_store()
-            .load_session_turns_hydrated_blocking(&pre_id)
-            .unwrap()
-            .map(|v| turn_user_texts(&v));
-        assert_eq!(sqlite_after_fail, Some(vec!["编辑前原文".to_owned()]));
-        drop(lock);
-        drop(ctrl);
-
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["编辑前原文".to_owned()]
-        );
+        assert_in_place_rollback(
+            backend,
+            dir.path(),
+            ctrl,
+            lock,
+            &pre_id,
+            ids.edit_before,
+            &format!("{label} 编辑失败后内存必须回滚至编辑前原文"),
+            &format!("{label} 编辑失败后 session-store.db 必须同步回滚至编辑前原文"),
+        )
+        .await;
     }
 
     // 4. 删除（正文未加载冷态永久删除 `clean_local`）写 `harness.db` 失败：
@@ -424,405 +560,232 @@ async fn r21_claude_two_db_write_failure_rolls_back_and_preserves_preexisting_da
         let dir = tempfile::tempdir().unwrap();
         {
             let seed = HarnessController::new(dir.path().to_path_buf()).unwrap();
-            seed.engines
-                .claude()
-                .test_create_conversation_and_save(
+            backend
+                .create_and_save(
+                    &seed,
                     &pre_id,
-                    pre_uuid,
+                    ids.pre_uuid,
                     "待删冷会话",
-                    turn_json("t0", "completed", "冷会话原始正文"),
+                    turn_json("t0", "completed", ids.cold_text),
                 )
                 .await
                 .unwrap();
-            seed.engines
-                .claude()
-                .test_create_conversation_and_save(
+            backend
+                .create_and_save(
+                    &seed,
                     &sib_id,
-                    sib_uuid,
+                    ids.sib_uuid,
                     "兄弟保留会话",
-                    turn_json("ts0", "completed", "兄弟会话正文"),
+                    turn_json("ts0", "completed", ids.sib_text),
                 )
                 .await
                 .unwrap();
         }
         let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            ctrl.engines.claude().test_is_turns_loaded(&pre_id),
+            backend.is_turns_loaded(&ctrl, &pre_id),
             Some(false),
-            "重启后 Claude 待删会话正文应为未加载冷态"
+            "重启后 {label} 待删会话正文应为未加载冷态"
         );
-        let record = make_deletion_record(&pre_id, "claude:local", pre_uuid);
+        let record = make_deletion_record(&pre_id, backend.instance_id(), ids.pre_uuid);
 
         let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        let clean_ok =
-            PermanentDeleteBackend::clean_local(ctrl.engines.claude().as_ref(), &record).await;
-        assert!(!clean_ok, "harness.db 写锁占用时 clean_local 必须返回失败");
-        let mem = ctrl
-            .engines
-            .claude()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
+        let clean_ok = backend.clean_local(&ctrl, &record).await;
+        assert!(
+            !clean_ok,
+            "harness.db 写锁占用时 {label} clean_local 必须返回失败"
+        );
+        let mem = backend.read_memory_summary(&ctrl, &pre_id).unwrap();
         assert!(!mem.1, "删除失败后内存 deleted 标志必须保持 false");
+        if backend == R21Backend::Antigravity {
+            assert!(
+                mem.2.is_none(),
+                "冷会话删除失败后内存 turns 必须保持未加载冷态，不得被污染为 Some([])"
+            );
+        }
         assert!(
             !ctrl.engines.session_store().is_expected_deleted(&pre_id),
             "删除失败后不得提前污染 SessionStoreBridge 的 deleted 标记"
         );
-        let sqlite_after_fail = ctrl
-            .engines
-            .session_store()
-            .load_session_turns_hydrated_blocking(&pre_id)
-            .unwrap()
-            .map(|v| turn_user_texts(&v));
         assert_eq!(
-            sqlite_after_fail,
-            Some(vec!["冷会话原始正文".to_owned()]),
+            load_sqlite_turn_texts(&ctrl, &pre_id),
+            Some(vec![ids.cold_text.to_owned()]),
             "冷会话永久删除写失败时 session-store.db 原有轮次必须 100% 完好"
         );
         drop(lock);
         drop(ctrl);
 
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
+        let (restarted, auth) = restart_controller_with_auth(dir.path()).await;
         assert_eq!(
-            list_sidebar_ids(&restarted, "claude").await,
+            list_sidebar_ids(&restarted, label).await,
             vec![pre_id.clone(), sib_id.clone()]
         );
         assert_eq!(
             read_history_texts(&restarted, &auth, &pre_id)
                 .await
                 .unwrap(),
-            vec!["冷会话原始正文".to_owned()],
+            vec![ids.cold_text.to_owned()],
             "重启后冷会话历史正文不得丢失"
         );
         assert_eq!(
             read_history_texts(&restarted, &auth, &sib_id)
                 .await
                 .unwrap(),
-            vec!["兄弟会话正文".to_owned()]
+            vec![ids.sib_text.to_owned()]
         );
 
         // 解锁状态下重新执行永久删除：目标会话彻底删除，兄弟会话丝毫不受影响
-        assert!(
-            PermanentDeleteBackend::clean_local(restarted.engines.claude().as_ref(), &record).await
-        );
+        assert!(backend.clean_local(&restarted, &record).await);
+        assert_eq!(load_sqlite_turn_texts(&restarted, &pre_id), None);
         assert_eq!(
-            restarted
-                .engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&pre_id)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            restarted
-                .engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&sib_id)
-                .unwrap()
-                .map(|v| turn_user_texts(&v)),
-            Some(vec!["兄弟会话正文".to_owned()])
+            load_sqlite_turn_texts(&restarted, &sib_id),
+            Some(vec![ids.sib_text.to_owned()])
         );
     }
 }
 
 #[tokio::test]
+async fn r21_claude_two_db_write_failure_rolls_back_and_preserves_preexisting_data() {
+    verify_two_db_write_failure_suite(
+        R21Backend::Claude,
+        &RollbackIds {
+            pre_uuid: "11111111-1111-4111-8111-111111111101",
+            new_uuid: "22222222-2222-4222-8222-222222222202",
+            sib_uuid: "11111111-1111-4111-8111-111111111109",
+            pre_text: "已有内容",
+            new_text: "新建内容",
+            append_first: "第一轮",
+            append_fail: "失败追加第二轮",
+            edit_before: "编辑前原文",
+            edit_fail: "失败的编辑内容",
+            cold_text: "冷会话原始正文",
+            sib_text: "兄弟会话正文",
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn r21_antigravity_two_db_write_failure_rolls_back_and_preserves_preexisting_data() {
-    let pre_uuid = "33333333-3333-4333-8333-333333333303";
-    let pre_id = format!("antigravity-{pre_uuid}");
-    let new_uuid = "44444444-4444-4444-8444-444444444404";
-    let new_id = format!("antigravity-{new_uuid}");
-    let sib_uuid = "33333333-3333-4333-8333-333333333309";
-    let sib_id = format!("antigravity-{sib_uuid}");
+    verify_two_db_write_failure_suite(
+        R21Backend::Antigravity,
+        &RollbackIds {
+            pre_uuid: "33333333-3333-4333-8333-333333333303",
+            new_uuid: "44444444-4444-4444-8444-444444444404",
+            sib_uuid: "33333333-3333-4333-8333-333333333309",
+            pre_text: "已有 AGY 内容",
+            new_text: "新建 AGY 内容",
+            append_first: "AGY 第一轮",
+            append_fail: "AGY 失败追加第二轮",
+            edit_before: "AGY 编辑前原文",
+            edit_fail: "AGY 失败的编辑内容",
+            cold_text: "AGY 冷会话原始正文",
+            sib_text: "兄弟 AGY 正文",
+        },
+    )
+    .await;
+}
 
-    // 1. 新建会话写 `harness.db` 失败：回滚删除本次新建会话，重启不复活，既有会话完好
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .antigravity()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有 AGY 会话",
-                turn_json("t0", "completed", "已有 AGY 内容"),
-            )
-            .await
-            .unwrap();
+async fn verify_compensation_failure(backend: R21Backend, pre_uuid: &str, log_path: &Path) {
+    let label = backend.label();
+    let dir = tempfile::tempdir().unwrap();
+    let pre_id = format!("{label}-{pre_uuid}");
+    let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    ctrl.diagnostic_logger()
+        .set_path(Some(log_path.to_path_buf()));
+    backend
+        .create_and_save(
+            &ctrl,
+            &pre_id,
+            pre_uuid,
+            &format!("补偿失败测试 {label}"),
+            turn_json("t0", "completed", "第一轮"),
+        )
+        .await
+        .unwrap();
 
-        let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        assert!(
-            ctrl.engines
-                .antigravity()
-                .test_create_conversation_and_save(
-                    &new_id,
-                    new_uuid,
-                    "失败新建 AGY",
-                    turn_json("tn0", "completed", "新建 AGY 内容"),
-                )
-                .await
-                .is_err()
-        );
-        assert!(ctrl.engines.antigravity().is_storage_failed());
-        assert!(
-            ctrl.engines
-                .antigravity()
-                .test_read_memory_summary(&new_id)
-                .is_none()
-        );
-        assert!(
-            ctrl.engines
-                .antigravity()
-                .test_read_memory_summary(&pre_id)
-                .is_some()
-        );
-        assert_eq!(
-            ctrl.engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&new_id)
-                .unwrap(),
-            None,
-            "AGY 新建失败后 session-store.db 必须立即回滚删除新建会话"
-        );
-        drop(lock);
-        drop(ctrl);
+    let harness_lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
+    let post_commit_locker =
+        PostCommitSessionStoreLocker::spawn_until_session_matches(dir.path(), &pre_id, 2);
 
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            list_sidebar_ids(&restarted, "antigravity").await,
-            vec![pre_id.clone()],
-            "重启后失败新建的 AGY 会话不得复活"
-        );
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["已有 AGY 内容".to_owned()]
-        );
+    let err = backend
+        .push_turn_and_save(
+            &ctrl,
+            &pre_id,
+            turn_json("t1", "completed", "触发补偿失败的第二轮"),
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(
+        post_commit_locker.did_lock(),
+        "后台真实 SQLite 连接必须在 {label} 主写提交后、回滚前拿到 session-store.db 排他锁"
+    );
+    assert!(
+        backend.is_storage_failed(&ctrl),
+        "{label} 补偿回滚失败后必须进入 storage_failed 暂停新写入"
+    );
+
+    drop(post_commit_locker);
+    drop(harness_lock);
+
+    // 即使磁盘锁已释放，在重启前后续新写入仍必须被 storage_failed 拦截
+    let paused_err = backend
+        .push_turn_and_save(
+            &ctrl,
+            &pre_id,
+            turn_json("t2", "completed", "熔断期间不应写入"),
+        )
+        .await
+        .unwrap_err();
+    let expected_pause_msg = match backend {
+        R21Backend::Claude => "已暂停新操作",
+        R21Backend::Antigravity => "已暂停新的派发",
+    };
+    assert!(
+        paused_err.to_string().contains(expected_pause_msg),
+        "{label} 熔断期间后续写入应返回明确暂停提示，实际：{paused_err:#}"
+    );
+
+    let events = read_diagnostic_events(log_path);
+    match backend {
+        R21Backend::Claude => assert!(
+            events.iter().any(|ev| {
+                ev["event"] == "claude.storage_failed"
+                    && ev["detail"]["stage"] == "rollback_failed"
+                    && ev["detail"]["dispatchPaused"] == true
+            }),
+            "诊断日志必须记录 claude.storage_failed (stage=rollback_failed)，实际日志：{events:?}"
+        ),
+        R21Backend::Antigravity => assert!(
+            events.iter().any(|ev| {
+                ev["event"] == "antigravity.storage_failed"
+                    && ev["detail"]["rollbackAttempted"] == true
+                    && ev["detail"]["rollbackOk"] == false
+                    && ev["detail"]["rollbackError"].is_string()
+                    && ev["detail"]["dispatchPaused"] == true
+            }),
+            "诊断日志必须记录 antigravity.storage_failed 且明确回滚失败，实际日志：{events:?}"
+        ),
     }
 
-    // 2. 追加轮次写 `harness.db` 失败：内存无分裂态、SQLite 回滚至第一轮、重启一致
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .antigravity()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有 AGY 会话",
-                turn_json("t0", "completed", "AGY 第一轮"),
-            )
+    drop(ctrl);
+    // 重启后新实例恢复可写且对账正常
+    let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
+    assert!(!backend.is_storage_failed(&restarted));
+    match backend {
+        R21Backend::Claude => restarted
+            .engines
+            .claude()
+            .test_change_conversation_title(&pre_id, "重启后可正常写入")
             .await
-            .unwrap();
-
-        let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        assert!(
-            ctrl.engines
-                .antigravity()
-                .test_push_turn_and_save(
-                    &pre_id,
-                    turn_json("t1", "completed", "AGY 失败追加第二轮")
-                )
-                .await
-                .is_err()
-        );
-        assert!(ctrl.engines.antigravity().is_storage_failed());
-        let mem = ctrl
+            .unwrap(),
+        R21Backend::Antigravity => restarted
             .engines
             .antigravity()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
-        assert_eq!(
-            mem.2.as_deref().map(turn_user_texts),
-            Some(vec!["AGY 第一轮".to_owned()]),
-            "AGY 追加失败后内存不得残留失败轮次（消除分裂态）"
-        );
-        assert_eq!(
-            ctrl.engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&pre_id)
-                .unwrap()
-                .map(|v| turn_user_texts(&v)),
-            Some(vec!["AGY 第一轮".to_owned()]),
-            "AGY 追加失败后 session-store.db 必须回滚至第一轮"
-        );
-        drop(lock);
-        drop(ctrl);
-
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["AGY 第一轮".to_owned()]
-        );
-    }
-
-    // 3. 编辑轮次写 `harness.db` 失败：内存无分裂态、SQLite 回滚至编辑前原文、重启一致
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.engines
-            .antigravity()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "已有 AGY 会话",
-                turn_json("t0", "completed", "AGY 编辑前原文"),
-            )
+            .test_push_turn_and_save(&pre_id, turn_json("t3", "completed", "重启后可正常写入"))
             .await
-            .unwrap();
-
-        let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        assert!(
-            ctrl.engines
-                .antigravity()
-                .test_mutate_turn_and_save(&pre_id, 0, |turn| {
-                    turn["items"][0]["content"][0]["text"] = json!("AGY 失败的编辑内容");
-                })
-                .await
-                .is_err()
-        );
-        assert!(ctrl.engines.antigravity().is_storage_failed());
-        let mem = ctrl
-            .engines
-            .antigravity()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
-        assert_eq!(
-            mem.2.as_deref().map(turn_user_texts),
-            Some(vec!["AGY 编辑前原文".to_owned()])
-        );
-        assert_eq!(
-            ctrl.engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&pre_id)
-                .unwrap()
-                .map(|v| turn_user_texts(&v)),
-            Some(vec!["AGY 编辑前原文".to_owned()])
-        );
-        drop(lock);
-        drop(ctrl);
-
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["AGY 编辑前原文".to_owned()]
-        );
-    }
-
-    // 4. 删除（正文未加载冷态永久删除 `clean_local`）写 `harness.db` 失败：
-    //    SQLite 原文与内存冷态均完好，不污染 `deleted`；重启后历史完好，解锁再删只删目标会话
-    {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let seed = HarnessController::new(dir.path().to_path_buf()).unwrap();
-            seed.engines
-                .antigravity()
-                .test_create_conversation_and_save(
-                    &pre_id,
-                    pre_uuid,
-                    "待删 AGY 冷会话",
-                    turn_json("t0", "completed", "AGY 冷会话原始正文"),
-                )
-                .await
-                .unwrap();
-            seed.engines
-                .antigravity()
-                .test_create_conversation_and_save(
-                    &sib_id,
-                    sib_uuid,
-                    "兄弟保留 AGY 会话",
-                    turn_json("ts0", "completed", "兄弟 AGY 正文"),
-                )
-                .await
-                .unwrap();
-        }
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        assert_eq!(
-            ctrl.engines.antigravity().test_is_turns_loaded(&pre_id),
-            Some(false),
-            "重启后 AGY 待删会话正文应为未加载冷态"
-        );
-        let record = make_deletion_record(&pre_id, "antigravity:local", pre_uuid);
-
-        let lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        let clean_ok =
-            PermanentDeleteBackend::clean_local(ctrl.engines.antigravity().as_ref(), &record).await;
-        assert!(
-            !clean_ok,
-            "harness.db 写锁占用时 AGY clean_local 必须返回失败"
-        );
-        let mem = ctrl
-            .engines
-            .antigravity()
-            .test_read_memory_summary(&pre_id)
-            .unwrap();
-        assert!(!mem.1, "删除失败后内存 deleted 标志必须保持 false");
-        assert!(
-            mem.2.is_none(),
-            "冷会话删除失败后内存 turns 必须保持未加载冷态，不得被污染为 Some([])"
-        );
-        assert!(
-            !ctrl.engines.session_store().is_expected_deleted(&pre_id),
-            "删除失败后不得提前污染 SessionStoreBridge 的 deleted 标记"
-        );
-        assert_eq!(
-            ctrl.engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&pre_id)
-                .unwrap()
-                .map(|v| turn_user_texts(&v)),
-            Some(vec!["AGY 冷会话原始正文".to_owned()])
-        );
-        drop(lock);
-        drop(ctrl);
-
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        let auth = make_desktop_auth(&restarted).await;
-        assert_eq!(
-            list_sidebar_ids(&restarted, "antigravity").await,
-            vec![pre_id.clone(), sib_id.clone()]
-        );
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &pre_id)
-                .await
-                .unwrap(),
-            vec!["AGY 冷会话原始正文".to_owned()]
-        );
-        assert_eq!(
-            read_history_texts(&restarted, &auth, &sib_id)
-                .await
-                .unwrap(),
-            vec!["兄弟 AGY 正文".to_owned()]
-        );
-
-        assert!(
-            PermanentDeleteBackend::clean_local(restarted.engines.antigravity().as_ref(), &record)
-                .await
-        );
-        assert_eq!(
-            restarted
-                .engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&pre_id)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            restarted
-                .engines
-                .session_store()
-                .load_session_turns_hydrated_blocking(&sib_id)
-                .unwrap()
-                .map(|v| turn_user_texts(&v)),
-            Some(vec!["兄弟 AGY 正文".to_owned()])
-        );
+            .unwrap(),
     }
 }
 
@@ -832,158 +795,18 @@ async fn r21_compensation_failure_pauses_writes_and_logs_diagnostic_until_restar
     let log_path = log_dir.path().join("r21-diag.jsonl");
 
     // 1. Claude 真实补偿失败：主写提交 session-store.db 后 harness.db 超时，且回滚写入 session-store.db 也遇真实写锁超时
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let pre_uuid = "55555555-5555-4555-8555-555555555505";
-        let pre_id = format!("claude-{pre_uuid}");
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.diagnostic_logger().set_path(Some(log_path.clone()));
-        ctrl.engines
-            .claude()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "补偿失败测试 Claude",
-                turn_json("t0", "completed", "第一轮"),
-            )
-            .await
-            .unwrap();
-
-        let harness_lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        let post_commit_locker =
-            PostCommitSessionStoreLocker::spawn_until_session_matches(dir.path(), &pre_id, 2);
-
-        let err = ctrl
-            .engines
-            .claude()
-            .test_push_turn_and_save(
-                &pre_id,
-                turn_json("t1", "completed", "触发补偿失败的第二轮"),
-            )
-            .await
-            .unwrap_err();
-        assert!(!err.to_string().is_empty());
-        assert!(
-            post_commit_locker.did_lock(),
-            "后台真实 SQLite 连接必须在主写提交后、回滚前拿到 session-store.db 排他锁"
-        );
-        assert!(
-            ctrl.engines.claude().is_storage_failed(),
-            "Claude 补偿回滚失败后必须进入 storage_failed 暂停新写入"
-        );
-
-        drop(post_commit_locker);
-        drop(harness_lock);
-
-        // 即使磁盘锁已释放，在重启前后续新写入仍必须被 storage_failed 拦截
-        let paused_err = ctrl
-            .engines
-            .claude()
-            .test_push_turn_and_save(&pre_id, turn_json("t2", "completed", "熔断期间不应写入"))
-            .await
-            .unwrap_err();
-        assert!(
-            paused_err.to_string().contains("已暂停新操作"),
-            "熔断期间后续写入应返回明确暂停提示，实际：{paused_err:#}"
-        );
-
-        let events = read_diagnostic_events(&log_path);
-        assert!(
-            events.iter().any(|ev| {
-                ev["event"] == "claude.storage_failed"
-                    && ev["detail"]["stage"] == "rollback_failed"
-                    && ev["detail"]["dispatchPaused"] == true
-            }),
-            "诊断日志必须记录 claude.storage_failed (stage=rollback_failed)，实际日志：{events:?}"
-        );
-
-        drop(ctrl);
-        // 重启后新实例恢复可写且对账正常
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        assert!(!restarted.engines.claude().is_storage_failed());
-        restarted
-            .engines
-            .claude()
-            .test_change_conversation_title(&pre_id, "重启后可正常写入")
-            .await
-            .unwrap();
-    }
+    verify_compensation_failure(
+        R21Backend::Claude,
+        "55555555-5555-4555-8555-555555555505",
+        &log_path,
+    )
+    .await;
 
     // 2. Antigravity 真实补偿失败：记录 rollbackAttempted=true, rollbackOk=false, dispatchPaused=true 并暂停写入直到重启
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let pre_uuid = "66666666-6666-4666-8666-666666666606";
-        let pre_id = format!("antigravity-{pre_uuid}");
-        let ctrl = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        ctrl.diagnostic_logger().set_path(Some(log_path.clone()));
-        ctrl.engines
-            .antigravity()
-            .test_create_conversation_and_save(
-                &pre_id,
-                pre_uuid,
-                "补偿失败测试 AGY",
-                turn_json("t0", "completed", "AGY 第一轮"),
-            )
-            .await
-            .unwrap();
-
-        let harness_lock = SqliteExclusiveLock::acquire_harness_db(dir.path());
-        let post_commit_locker =
-            PostCommitSessionStoreLocker::spawn_until_session_matches(dir.path(), &pre_id, 2);
-
-        let err = ctrl
-            .engines
-            .antigravity()
-            .test_push_turn_and_save(
-                &pre_id,
-                turn_json("t1", "completed", "AGY 触发补偿失败的第二轮"),
-            )
-            .await
-            .unwrap_err();
-        assert!(!err.to_string().is_empty());
-        assert!(
-            post_commit_locker.did_lock(),
-            "后台真实 SQLite 连接必须在 AGY 主写提交后、回滚前拿到 session-store.db 排他锁"
-        );
-        assert!(
-            ctrl.engines.antigravity().is_storage_failed(),
-            "AGY 补偿回滚失败后必须处于 storage_failed 状态"
-        );
-
-        drop(post_commit_locker);
-        drop(harness_lock);
-
-        let paused_err = ctrl
-            .engines
-            .antigravity()
-            .test_push_turn_and_save(&pre_id, turn_json("t2", "completed", "熔断期间不应写入"))
-            .await
-            .unwrap_err();
-        assert!(
-            paused_err.to_string().contains("已暂停新的派发"),
-            "AGY 熔断期间后续写入应返回明确暂停提示，实际：{paused_err:#}"
-        );
-
-        let events = read_diagnostic_events(&log_path);
-        assert!(
-            events.iter().any(|ev| {
-                ev["event"] == "antigravity.storage_failed"
-                    && ev["detail"]["rollbackAttempted"] == true
-                    && ev["detail"]["rollbackOk"] == false
-                    && ev["detail"]["rollbackError"].is_string()
-                    && ev["detail"]["dispatchPaused"] == true
-            }),
-            "诊断日志必须记录 antigravity.storage_failed 且明确回滚失败，实际日志：{events:?}"
-        );
-
-        drop(ctrl);
-        let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-        assert!(!restarted.engines.antigravity().is_storage_failed());
-        restarted
-            .engines
-            .antigravity()
-            .test_push_turn_and_save(&pre_id, turn_json("t3", "completed", "重启后可正常写入"))
-            .await
-            .unwrap();
-    }
+    verify_compensation_failure(
+        R21Backend::Antigravity,
+        "66666666-6666-4666-8666-666666666606",
+        &log_path,
+    )
+    .await;
 }

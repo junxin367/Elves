@@ -1,9 +1,133 @@
 //! 近期优先级、连接与 Harness 诊断、存储交接、多实例只读/子代理隔离、原生置顶、Prompt 优化与 Claude Recap 测试。
 
+use super::auth_and_transport::{
+    cookie_headers, login_cookie_headers, register_test_device, test_web_state,
+};
 use super::helpers::*;
+use super::service_side_lifecycle::{api_error_status, count_engine_method, stop_thread_ok};
 use crate::http_api::*;
 use crate::*;
 use async_trait::async_trait;
+
+async fn read_response_json(response: axum::response::Response, limit: usize) -> Value {
+    let body = axum::body::to_bytes(response.into_body(), limit)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn codex_sidebar_row(
+    id: &str,
+    status_type: &str,
+    priority: Option<Value>,
+    thread_source: Option<&str>,
+) -> Value {
+    let mut row = json!({
+        "id": id,
+        "backend": "codex",
+        "instanceId": "codex:local",
+        "status": {"type": status_type},
+        "hasUnreadTurn": null,
+        "requestsKnown": true,
+        "requests": [],
+        "parentThreadId": null,
+        "attachedToThreadId": null,
+        "ephemeral": false,
+        "serviceSide": false
+    });
+    let obj = row.as_object_mut().unwrap();
+    if let Some(priority) = priority {
+        obj.insert("priority".into(), priority);
+    }
+    if let Some(source) = thread_source {
+        obj.insert("threadSource".into(), json!(source));
+    }
+    row
+}
+
+fn sidebar_base_snapshot(recent: Vec<Value>, side_threads_complete: bool) -> Value {
+    json!({
+        "ok": true,
+        "nativeBridge": "harness",
+        "complete": true,
+        "sideThreadsComplete": side_threads_complete,
+        "projects": [],
+        "pinnedThreads": [],
+        "recent": recent
+    })
+}
+
+async fn assert_subagent_actions_rejected(
+    authorization: &HarnessAuthorization,
+    actions: &[&str],
+    payload: Value,
+) {
+    for action in actions {
+        let failure = authorization
+            .controller
+            .call_backend(action, payload.clone(), authorization)
+            .await
+            .unwrap_err();
+        assert_eq!(api_error_status(&failure), 403, "{action}");
+    }
+}
+
+fn fixture_wsl_home(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    if cfg!(windows) {
+        format!("/mnt/{}/{}", text[..1].to_lowercase(), &text[3..])
+    } else {
+        text.to_owned()
+    }
+}
+
+fn fixture_claude_env(
+    id: &str,
+    user: &str,
+    home: &str,
+    configured: bool,
+) -> preferences::Environment {
+    serde_json::from_value(json!({
+        "id": id,
+        "label": "fixture",
+        "distribution": "fixture",
+        "user": user,
+        "home": home,
+        "claudeExecutable": "/fixture/claude",
+        "executables": {"claude": "/fixture/claude"},
+        "configured": configured,
+        "error": null,
+        "codexHome": "",
+        "claudeHome": home
+    }))
+    .unwrap()
+}
+
+async fn save_shared_settings_patch(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    snapshot: &Value,
+    patch: Value,
+    context: &str,
+) -> Value {
+    let response = client
+        .post(format!("{base}/api/settings/shared"))
+        .header("Origin", base)
+        .header("Cookie", cookie)
+        .json(&json!({
+            "operation": "save",
+            "expectedRevision": snapshot["revision"],
+            "base": snapshot["settings"],
+            "patch": patch
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{context}");
+    response.json::<Value>().await.unwrap()["snapshot"].clone()
+}
 
 #[tokio::test]
 async fn receipt_http_rejection_preserves_not_sent_and_unknown_evidence() {
@@ -13,10 +137,7 @@ async fn receipt_http_rejection_preserves_not_sent_and_unknown_evidence() {
             let error = ApiError::new(code, message).with_outcome_unknown(unknown);
             let response = error.into_response();
             assert_eq!(response.status().as_u16(), code);
-            let body = axum::body::to_bytes(response.into_body(), 8192)
-                .await
-                .unwrap();
-            let value: Value = serde_json::from_slice(&body).unwrap();
+            let value = read_response_json(response, 8192).await;
             assert_eq!(value["message"], message);
             assert_eq!(value["notSent"] == true, !unknown);
             assert_eq!(value["outcomeUnknown"] == true, unknown);
@@ -69,22 +190,13 @@ async fn recent_priority_is_shared_across_authorized_clients_and_preserved_when_
     ]}))));
     assert!(controller.engines.set_test_backend(catalog.clone()).is_ok());
     let query = json!({"enabledInstanceIds":["codex:local"]});
-    let local_list = controller
-        .call_authorized("sidebar", query.clone(), &local)
-        .await
-        .unwrap();
+    let local_list = call_ok(&local, "sidebar", query.clone()).await;
     assert_eq!(
         local_list["recentPriorityIds"],
         json!(["side-owner", "unread", "running"])
     );
-    controller
-        .call_authorized("markRead", json!({"threadId":"unread"}), &remote)
-        .await
-        .unwrap();
-    let reopened = controller
-        .call_authorized("sidebar", query.clone(), &remote)
-        .await
-        .unwrap();
+    call_ok(&remote, "markRead", json!({"threadId":"unread"})).await;
+    let reopened = call_ok(&remote, "sidebar", query.clone()).await;
     assert_eq!(
         reopened["recentPriorityIds"],
         local_list["recentPriorityIds"]
@@ -147,10 +259,7 @@ async fn recent_priority_is_shared_across_authorized_clients_and_preserved_when_
     );
     assert_eq!(event["params"]["originDeviceId"], remote.device.id);
     assert_eq!(event["params"]["originRequestId"], "clear-priority-test");
-    let local_list = controller
-        .call_authorized("sidebar", query, &local)
-        .await
-        .unwrap();
+    let local_list = call_ok(&local, "sidebar", query).await;
     assert_eq!(
         local_list["recentPriorityIds"],
         json!(["side-owner", "running"])
@@ -191,29 +300,20 @@ async fn recent_priority_hydrates_unknown_codex_unread_state_before_clear() {
         .diagnostic_logger()
         .set_path(Some(log_path.clone()));
     let id = "codex-unknown-unread";
-    let catalog = Arc::new(HydratingCatalog(std::sync::Mutex::new(json!({
-        "ok":true,
-        "nativeBridge":"harness",
-        "complete":true,
-        "sideThreadsComplete":true,
-        "projects":[],
-        "pinnedThreads":[],
-        "recent":[{
-            "id":id,
-            "backend":"codex",
-            "instanceId":"codex:local",
-            "status":{"type":"notLoaded"},
-            "priority":{"status":{"type":"notLoaded"},"active":false,"eligible":true,"attentionState":"idle"},
-            "hasUnreadTurn":null,
-            "requestsKnown":true,
-            "requests":[],
-            "parentThreadId":null,
-            "attachedToThreadId":null,
-            "ephemeral":false,
-            "serviceSide":false,
-            "threadSource":"user"
-        }]
-    }))));
+    let row = codex_sidebar_row(
+        id,
+        "notLoaded",
+        Some(json!({
+            "status": {"type": "notLoaded"},
+            "active": false,
+            "eligible": true,
+            "attentionState": "idle"
+        })),
+        Some("user"),
+    );
+    let catalog = Arc::new(HydratingCatalog(std::sync::Mutex::new(
+        sidebar_base_snapshot(vec![row], true),
+    )));
     assert!(controller.engines.set_test_backend(catalog).is_ok());
     controller.engines.codex().recent_priority.promote(id);
 
@@ -309,30 +409,20 @@ async fn harness_diagnostics_collects_local_runtime_priority_and_side_relationsh
     impl TestRemoteBackend for DiagnosticsCatalog {
         async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
             match action {
-                "sidebar" => Ok(json!({
-                    "ok":true,
-                    "nativeBridge":"harness",
-                    "complete":true,
-                    "sideThreadsComplete":false,
-                    "sideThreadsError":"持久侧边读取失败",
-                    "sideThreadIds":["persistent-side"],
-                    "unreadSideThreads":[{"id":"persistent-side","parentThreadId":"target-parent"}],
-                    "projects":[],
-                    "pinnedThreads":[],
-                    "recent":[{
-                        "id":"target",
-                        "backend":"codex",
-                        "instanceId":"codex:local",
-                        "status":{"type":"idle"},
-                        "hasUnreadTurn":null,
-                        "requestsKnown":true,
-                        "requests":[],
-                        "parentThreadId":null,
-                        "attachedToThreadId":null,
-                        "ephemeral":false,
-                        "serviceSide":false
-                    }]
-                })),
+                "sidebar" => {
+                    let mut snapshot = sidebar_base_snapshot(
+                        vec![codex_sidebar_row("target", "idle", None, None)],
+                        false,
+                    );
+                    let obj = snapshot.as_object_mut().unwrap();
+                    obj.insert("sideThreadsError".into(), json!("持久侧边读取失败"));
+                    obj.insert("sideThreadIds".into(), json!(["persistent-side"]));
+                    obj.insert(
+                        "unreadSideThreads".into(),
+                        json!([{"id":"persistent-side","parentThreadId":"target-parent"}]),
+                    );
+                    Ok(snapshot)
+                }
                 "thread" if payload["threadId"] == "target" => Ok(json!({
                     "ok":true,
                     "thread":{
@@ -365,14 +455,12 @@ async fn harness_diagnostics_collects_local_runtime_priority_and_side_relationsh
             .is_ok()
     );
 
-    let snapshot = controller
-        .call_authorized(
-            "harnessDiagnostics",
-            json!({"threadId":"target"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let snapshot = call_ok(
+        &authorization,
+        "harnessDiagnostics",
+        json!({"threadId":"target"}),
+    )
+    .await;
 
     assert_eq!(snapshot["ok"], true);
     assert_eq!(snapshot["runtime"]["desktop"], true);
@@ -396,17 +484,8 @@ async fn harness_diagnostics_collects_local_runtime_priority_and_side_relationsh
 #[tokio::test]
 async fn harness_diagnostics_is_rejected_for_remote_read_entry() {
     let (_directory, authorization) = harness_authorization_fixture(None).await;
-    let controller = authorization.controller.clone();
-    let state = WebState {
-        desktop: false,
-        controller,
-        settings: RemoteAccessSettings::default(),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=isolated-service-dispatch-token"),
-    );
+    let state = test_web_state(authorization.controller.clone());
+    let headers = cookie_headers("elves_device=isolated-service-dispatch-token");
 
     let error = read(
         State(state),
@@ -436,7 +515,7 @@ fn recent_priority_keeps_unknown_or_new_work_and_rejects_late_catalog_promotions
     priority.promote("active-again");
     let ids = std::collections::HashSet::from(["active-again", "done", "unknown"]);
     let stale = priority.clear(&idle, &ids, observed).unwrap_err();
-    assert_eq!(stale.downcast_ref::<ApiError>().unwrap().status_code(), 409);
+    assert_eq!(api_error_status(&stale), 409);
     let mut now = idle.clone();
     now["recent"][0]["status"]["type"] = json!("active");
     let mut incomplete = now.clone();
@@ -467,70 +546,50 @@ fn recent_priority_keeps_unknown_or_new_work_and_rejects_late_catalog_promotions
 async fn claude_subagent_write_actions_are_rejected_before_any_engine_dispatch() {
     let (_directory, authorization) = service_dispatch_fixture().await;
     let child = "claude-agent-00000000-0000-4000-8000-000000000001-agent_fixture";
-    for action in [
-        "sendText",
-        "stop",
-        "setModel",
-        "setReasoningEffort",
-        "respond",
-        "rename",
-        "delete",
-    ] {
-        let failure = authorization
-            .controller
-            .call_backend(
-                action,
-                json!({"threadId":child,"text":"不能发送","model":"test-model"}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            failure.downcast_ref::<ApiError>().unwrap().status_code(),
-            403,
-            "{action}"
-        );
-    }
+    assert_subagent_actions_rejected(
+        &authorization,
+        &[
+            "sendText",
+            "stop",
+            "setModel",
+            "setReasoningEffort",
+            "respond",
+            "rename",
+            "delete",
+        ],
+        json!({"threadId": child, "text": "不能发送", "model": "test-model"}),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn antigravity_subagent_write_actions_are_rejected_before_any_engine_dispatch() {
     let (_directory, authorization) = service_dispatch_fixture().await;
     let child = "antigravity-agent-00000000-0000-4000-8000-000000000001__00000000-0000-4000-8000-000000000002";
-    for action in [
-        "send",
-        "sendText",
-        "editQueued",
-        "stop",
-        "setModel",
-        "setReasoningEffort",
-        "setPermissions",
-        "respond",
-        "rename",
-        "delete",
-    ] {
-        let failure = authorization
-            .controller
-            .call_backend(
-                action,
-                json!({
-                    "threadId": child,
-                    "text": "不能发送",
-                    "prompt": "不能发送",
-                    "model": "test-model",
-                    "permissionMode": "auto",
-                    "files": [{ "name": "a.txt", "dataBase64": "aGVsbG8=" }]
-                }),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            failure.downcast_ref::<ApiError>().unwrap().status_code(),
-            403,
-            "{action}"
-        );
-    }
+    assert_subagent_actions_rejected(
+        &authorization,
+        &[
+            "send",
+            "sendText",
+            "editQueued",
+            "stop",
+            "setModel",
+            "setReasoningEffort",
+            "setPermissions",
+            "respond",
+            "rename",
+            "delete",
+        ],
+        json!({
+            "threadId": child,
+            "text": "不能发送",
+            "prompt": "不能发送",
+            "model": "test-model",
+            "permissionMode": "auto",
+            "files": [{ "name": "a.txt", "dataBase64": "aGVsbG8=" }]
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -582,10 +641,7 @@ async fn claude_read_only_usage_does_not_resolve_projects_or_start_cli() {
         .call_backend("claudeUsage", json!({"backend":"codex"}), &authorization)
         .await
         .unwrap_err();
-    assert_eq!(
-        failure.downcast_ref::<ApiError>().unwrap().status_code(),
-        400
-    );
+    assert_eq!(api_error_status(&failure), 400);
 }
 
 #[cfg(windows)]
@@ -682,22 +738,14 @@ async fn claude_wsl_api_end_to_end() {
     };
     controller.publish_access_policy(&settings);
     controller.tunnel.set_running(true);
-    let device = {
-        let mut auth = controller.auth.lock_state().await;
-        let device = Device {
-            id: "claude-fixture-device".into(),
-            name: "Claude 隔离联调".into(),
-            token_hash: sha256_hex("claude-fixture-cookie"),
-            client_id_hash: String::new(),
-            key_id: auth.access_key.as_ref().unwrap().id.clone(),
-            created_at_ms: now_ms(),
-            last_seen_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 3_600_000,
-            public_origin: None,
-        };
-        auth.devices.push(device.clone());
-        device
-    };
+    let device = register_test_device(
+        &controller,
+        "claude-fixture-device",
+        "Claude 隔离联调",
+        "claude-fixture-cookie",
+        3_600_000,
+    )
+    .await;
     let authorization = controller.authorization(device.clone(), Some("create"));
     let catalog = controller
         .call_backend(
@@ -1016,33 +1064,25 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
     let log_path = directory.path().join("connection-diagnostics.jsonl");
     let logger = state.controller.diagnostic_logger();
     logger.set_path(Some(log_path.clone()));
-    {
-        let mut auth = state.controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "diagnostic-fixture".into(),
-            name: "diagnostic-fixture".into(),
-            token_hash: sha256_hex("private-fixture-cookie"),
-            client_id_hash: String::new(),
-            key_id,
-            created_at_ms: now_ms(),
-            last_seen_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            public_origin: None,
-        });
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = web_router(
+    register_test_device(
+        &state.controller,
+        "diagnostic-fixture",
+        "diagnostic-fixture",
+        "private-fixture-cookie",
+        120_000,
+    )
+    .await;
+    let server = spawn_test_web_server(
         state.controller,
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        false,
+    )
+    .await;
+    let address = server.address;
+    let client = local_no_proxy_client();
     let cookie = format!("{COOKIE_NAME}=private-fixture-cookie");
     for (path, authenticated, host, expected) in [
         (
@@ -1190,8 +1230,7 @@ async fn connection_diagnostics_cover_http_boundaries_websocket_and_cancellation
             .as_u16(),
         200
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -1315,19 +1354,11 @@ async fn sidebar_requires_explicit_claude_opt_in_before_wsl_detection() {
         json!({"includeClaude":false}),
         json!({"includeClaude":"true"}),
     ] {
-        let sidebar = authorization
-            .controller
-            .call_authorized("sidebar", payload, &authorization)
-            .await
-            .unwrap();
+        let sidebar = call_ok(&authorization, "sidebar", payload).await;
         assert!(sidebar["claudeDiscoveryError"].is_null(), "{sidebar}");
         assert_eq!(sidebar["recent"].as_array().unwrap().len(), 3);
     }
-    let sidebar = authorization
-        .controller
-        .call_authorized("sidebar", json!({"includeClaude":true}), &authorization)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&authorization, "sidebar", json!({"includeClaude":true})).await;
     assert!(sidebar["claudeDiscoveryError"].is_string());
     authorization.controller.engines.codex().release().await;
 }
@@ -1379,28 +1410,18 @@ async fn session_instances_route_rejects_cross_instance_writes_and_filters_disab
         json!({"instanceId":"codex:wsl:other","prompt":"must not dispatch"}),
         json!({"instanceId":"future:local","prompt":"must not dispatch"}),
     ] {
-        assert!(
-            controller
-                .call_authorized("send", payload, &authorization)
-                .await
-                .is_err()
-        );
+        let _ = call_err(&authorization, "send", payload).await;
     }
-    let none = controller
-        .call_authorized("sidebar", json!({"enabledInstanceIds":[]}), &authorization)
-        .await
-        .unwrap();
+    let none = call_ok(&authorization, "sidebar", json!({"enabledInstanceIds":[]})).await;
     assert!(none["recent"].as_array().unwrap().is_empty());
     assert!(none["pinnedThreads"].as_array().unwrap().is_empty());
     assert!(none["claudeDiscoveryError"].is_null());
-    let local = controller
-        .call_authorized(
-            "sidebar",
-            json!({"enabledInstanceIds":["codex:local","claude:local"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let local = call_ok(
+        &authorization,
+        "sidebar",
+        json!({"enabledInstanceIds":["codex:local","claude:local"]}),
+    )
+    .await;
     assert_eq!(local["recent"].as_array().unwrap().len(), 3);
     assert!(local["claudeDiscoveryError"].is_null());
     assert!(
@@ -1417,10 +1438,7 @@ async fn session_instances_route_rejects_cross_instance_writes_and_filters_disab
 async fn harness_native_pins_restore_all_pages_and_share_desktop_mutations() {
     let (directory, authorization) = native_pin_fixture(json!({})).await;
     let controller = &authorization.controller;
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     let ids = |sidebar: &Value| {
         sidebar["pinnedThreads"]
             .as_array()
@@ -1444,61 +1462,39 @@ async fn harness_native_pins_restore_all_pages_and_share_desktop_mutations() {
             .unwrap()["pinned"],
         false
     );
-    let initial_moves = || {
-        std::fs::read_to_string(directory.path().join("requests.jsonl"))
-            .unwrap()
-            .lines()
-            .filter(|line| {
-                serde_json::from_str::<Value>(line).unwrap()["method"] == "thread/section/move"
-            })
-            .count()
-    };
-    controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":"old-a","pinned":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":"custom","pinned":false}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let initial_moves = || count_engine_method(directory.path(), "thread/section/move", None);
+    call_ok(
+        &authorization,
+        "pinThread",
+        json!({"threadId":"old-a","pinned":true}),
+    )
+    .await;
+    call_ok(
+        &authorization,
+        "pinThread",
+        json!({"threadId":"custom","pinned":false}),
+    )
+    .await;
     assert_eq!(
         initial_moves(),
         0,
         "重复置顶不重排；取消未置顶项不清除自定义分区"
     );
-    controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":"old-b","pinned":false}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "pinThread",
+        json!({"threadId":"old-b","pinned":false}),
+    )
+    .await;
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert_eq!(ids(&sidebar), ["old-a"], "取消后不能返回写入前的置顶缓存");
-    controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":"old-b","pinned":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "pinThread",
+        json!({"threadId":"old-b","pinned":true}),
+    )
+    .await;
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert_eq!(ids(&sidebar), ["old-a", "old-b"]);
     let canonical: Value =
         read_json_or_default(&directory.path().join("native-pins.json")).unwrap();
@@ -1536,15 +1532,12 @@ async fn harness_native_pins_never_hide_lookup_errors_or_invalid_pages() {
 #[tokio::test]
 async fn harness_native_pin_confirmation_failure_preserves_unknown_outcome() {
     let (directory, authorization) = native_pin_fixture(json!({"confirmFailure":true})).await;
-    let error = authorization
-        .controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":"old-b","pinned":false}),
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    let error = call_err(
+        &authorization,
+        "pinThread",
+        json!({"threadId":"old-b","pinned":false}),
+    )
+    .await;
     assert!(error.downcast_ref::<ApiError>().unwrap().outcome_unknown);
     let canonical: Value =
         read_json_or_default(&directory.path().join("native-pins.json")).unwrap();
@@ -1560,92 +1553,69 @@ async fn harness_native_pin_confirmation_failure_preserves_unknown_outcome() {
 async fn harness_goals_controls_and_workspace_preview_work() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait goal",
-        "goalMode":true,"model":"gpt-6.1-sol","reasoningEffort":"high"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let created = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait goal",
+            "goalMode":true,"model":"gpt-6.1-sol","reasoningEffort":"high"}),
+    )
+    .await;
     let id = created["threadId"].as_str().unwrap();
     assert_eq!(created["goalSubmission"]["goalSet"], "succeeded");
     for (operation, before, after) in [
         ("pause", "active", "paused"),
         ("resume", "paused", "active"),
     ] {
-        let response=controller.call_authorized("updateGoal",json!({"threadId":id,"objective":"wait goal",
-            "expectedCreatedAt":1,"expectedObjective":"wait goal","expectedStatus":before,"operation":operation}),&authorization).await.unwrap();
+        let response = call_ok(
+            &authorization,
+            "updateGoal",
+            json!({
+                "threadId": id,
+                "objective": "wait goal",
+                "expectedCreatedAt": 1,
+                "expectedObjective": "wait goal",
+                "expectedStatus": before,
+                "operation": operation
+            }),
+        )
+        .await;
         assert_eq!(response["goal"]["status"], after);
     }
+    assert_eq!(stop_thread_ok(&authorization, id).await["ok"], true);
     assert_eq!(
-        controller
-            .call_authorized("stop", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["ok"],
+        call_ok(&authorization, "compact", json!({"threadId":id})).await["ok"],
         true
     );
-    assert_eq!(
-        controller
-            .call_authorized("compact", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["ok"],
-        true
-    );
-    controller
-        .call_authorized(
-            "rename",
-            json!({"threadId":id,"title":"服务模式重命名"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized(
-            "pinThread",
-            json!({"threadId":id,"pinned":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized(
-            "pinProject",
-            json!({"projectId":"project-a","pinned":true}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    call_ok(
+        &authorization,
+        "rename",
+        json!({"threadId":id,"title":"服务模式重命名"}),
+    )
+    .await;
+    call_ok(
+        &authorization,
+        "pinThread",
+        json!({"threadId":id,"pinned":true}),
+    )
+    .await;
+    call_ok(
+        &authorization,
+        "pinProject",
+        json!({"projectId":"project-a","pinned":true}),
+    )
+    .await;
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert_eq!(sidebar["pinnedThreads"][0]["title"], "服务模式重命名");
     assert_eq!(sidebar["projects"][0]["pinned"], true);
-    let models = controller
-        .call_authorized("models", json!({}), &authorization)
-        .await
-        .unwrap();
+    let models = call_ok(&authorization, "models", json!({})).await;
     assert_eq!(models["defaultModel"], "gpt-6.1-sol");
     assert_eq!(
-        controller
-            .call_authorized("skills", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap()["data"],
+        call_ok(&authorization, "skills", json!({"threadId":id})).await["data"],
         json!([])
     );
     std::fs::write(directory.path().join("preview.txt"), "远程预览正文").unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=isolated-service-dispatch-token"),
-    );
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: RemoteAccessSettings::default(),
-    };
+    let headers = cookie_headers("elves_device=isolated-service-dispatch-token");
+    let state = test_web_state(controller.clone());
     let response = workspace::file(
         State(state),
         headers,
@@ -1658,8 +1628,19 @@ async fn harness_goals_controls_and_workspace_preview_work() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("远程预览正文"));
-    let deleted=controller.call_authorized("updateGoal",json!({"threadId":id,"objective":"wait goal",
-        "expectedCreatedAt":1,"expectedObjective":"wait goal","expectedStatus":"active","operation":"delete"}),&authorization).await.unwrap();
+    let deleted = call_ok(
+        &authorization,
+        "updateGoal",
+        json!({
+            "threadId": id,
+            "objective": "wait goal",
+            "expectedCreatedAt": 1,
+            "expectedObjective": "wait goal",
+            "expectedStatus": "active",
+            "operation": "delete"
+        }),
+    )
+    .await;
     assert!(deleted["goal"].is_null());
 }
 
@@ -1694,39 +1675,23 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
                 })
             }));
     }
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        for (id, token) in [
-            ("optimizer-a", "optimizer-cookie-a"),
-            ("optimizer-b", "optimizer-cookie-b"),
-        ] {
-            auth.devices.push(Device {
-                id: id.into(),
-                name: id.into(),
-                token_hash: sha256_hex(token),
-                client_id_hash: String::new(),
-                key_id: key_id.clone(),
-                created_at_ms: now_ms(),
-                last_seen_at_ms: now_ms(),
-                expires_at_ms: now_ms() + 120_000,
-                public_origin: None,
-            });
-        }
+    for (id, token) in [
+        ("optimizer-a", "optimizer-cookie-a"),
+        ("optimizer-b", "optimizer-cookie-b"),
+    ] {
+        register_test_device(&controller, id, id, token, 120_000).await;
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let router = web_router(
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port,
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        false,
+    )
+    .await;
+    let base = server.origin.clone();
+    let client = local_no_proxy_client();
     let post = |path: &str, request_id: &str, payload: Value, cookie: &str| {
         client
             .post(format!("{base}{path}"))
@@ -1802,101 +1767,74 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
         shared_before["snapshot"]["settings"]["promptOptimization"]["instanceId"],
         "codex:local"
     );
-    let save_resp = client
-        .post(format!("{base}/api/settings/shared"))
-        .header("Origin", &base)
-        .header("Cookie", cookie)
-        .json(&json!({
-            "operation": "save",
-            "expectedRevision": shared_before["snapshot"]["revision"],
-            "base": shared_before["snapshot"]["settings"],
-            "patch": {
-                "promptOptimization": {
-                    "instanceId": "codex:local",
-                    "model": "gpt-optimizer-fixture",
-                    "reasoningEffort": "high",
-                    "includeRecentContext": true
-                }
+    let snap1 = save_shared_settings_patch(
+        &client,
+        &base,
+        cookie,
+        &shared_before["snapshot"],
+        json!({
+            "promptOptimization": {
+                "instanceId": "codex:local",
+                "model": "gpt-optimizer-fixture",
+                "reasoningEffort": "high",
+                "includeRecentContext": true
             }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(save_resp.status(), 200);
+        }),
+        "保存选定的提示词优化模型配置",
+    )
+    .await;
     // 回归验证：大提示词模板（~141 KiB）二次修改时 POST /api/settings/shared 同时携带 base + patch（> 280 KiB），
     // 不得被 Axum 默认 256 KiB DefaultBodyLimit 413 拒收。
     let large_a = "优".repeat(16_000);
     let large_b = "化".repeat(16_000);
-    let snap1 = save_resp.json::<Value>().await.unwrap()["snapshot"].clone();
-    let save_large_1 = client
-        .post(format!("{base}/api/settings/shared"))
-        .header("Origin", &base)
-        .header("Cookie", cookie)
-        .json(&json!({
-            "operation": "save",
-            "expectedRevision": snap1["revision"],
-            "base": snap1["settings"],
-            "patch": {
-                "promptOptimization": {
-                    "prompts": {
-                        "concise": large_a,
-                        "structured": large_a,
-                        "coding": large_a
-                    }
+    let snap2 = save_shared_settings_patch(
+        &client,
+        &base,
+        cookie,
+        &snap1,
+        json!({
+            "promptOptimization": {
+                "prompts": {
+                    "concise": large_a,
+                    "structured": large_a,
+                    "coding": large_a
                 }
             }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(save_large_1.status(), 200);
-    let snap2 = save_large_1.json::<Value>().await.unwrap()["snapshot"].clone();
-    let save_large_2 = client
-        .post(format!("{base}/api/settings/shared"))
-        .header("Origin", &base)
-        .header("Cookie", cookie)
-        .json(&json!({
-            "operation": "save",
-            "expectedRevision": snap2["revision"],
-            "base": snap2["settings"],
-            "patch": {
-                "promptOptimization": {
-                    "prompts": {
-                        "concise": large_b,
-                        "structured": large_b,
-                        "coding": large_b
-                    }
+        }),
+        "首次写入大提示词模板",
+    )
+    .await;
+    let snap3 = save_shared_settings_patch(
+        &client,
+        &base,
+        cookie,
+        &snap2,
+        json!({
+            "promptOptimization": {
+                "prompts": {
+                    "concise": large_b,
+                    "structured": large_b,
+                    "coding": large_b
                 }
             }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        save_large_2.status(),
-        200,
-        "大提示词二次修改（base+patch > 256 KiB）不得触发 HTTP 413"
-    );
+        }),
+        "大提示词二次修改（base+patch > 256 KiB）不得触发 HTTP 413",
+    )
+    .await;
     // 恢复默认模板供后续优化推理断言使用
-    let snap3 = save_large_2.json::<Value>().await.unwrap()["snapshot"].clone();
-    let restore_resp = client
-        .post(format!("{base}/api/settings/shared"))
-        .header("Origin", &base)
-        .header("Cookie", cookie)
-        .json(&json!({
-            "operation": "save",
-            "expectedRevision": snap3["revision"],
-            "base": snap3["settings"],
-            "patch": {
-                "promptOptimization": {
-                    "prompts": shared_before["snapshot"]["settings"]["promptOptimization"]["prompts"]
-                }
+    let _ = save_shared_settings_patch(
+        &client,
+        &base,
+        cookie,
+        &snap3,
+        json!({
+            "promptOptimization": {
+                "prompts": shared_before["snapshot"]["settings"]["promptOptimization"]["prompts"]
             }
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(restore_resp.status(), 200);
+        }),
+        "恢复默认提示词模板",
+    )
+    .await;
     let _ = &directory;
 
     assert_eq!(
@@ -2073,7 +2011,7 @@ async fn prompt_optimization_uses_selected_instance_requires_model_and_is_device
             .status(),
         401
     );
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -2091,14 +2029,7 @@ async fn claude_recap_settings_reject_unauthorized_read_only_and_invalid_writes(
         .status_code(),
         401
     );
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&login_cookie(&response)).unwrap(),
-    );
+    let (_cookie, headers) = login_cookie_headers(&state).await;
     state.settings.read_only = true;
     assert_eq!(
         permissions::claude_recap_settings(
@@ -2149,35 +2080,16 @@ async fn claude_recap_detected_defaults_preserve_choices_and_require_write_autho
             read_only: false,
             ..RemoteAccessSettings::default()
         });
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&login_cookie(&response)).unwrap(),
-    );
+    let (_cookie, headers) = login_cookie_headers(&state).await;
     let device = authorized(&state, &headers).await.unwrap();
     let authorization = state
         .controller
         .authorization(device, Some("initializeClaudeRecap"));
     let fixture_root = std::fs::canonicalize(directory.path()).unwrap();
     let environment = |index| {
-        let path = fixture_root.join(format!("claude-{index}"));
-        let path_text = path.to_string_lossy().replace('\\', "/");
-        let path_text = path_text.strip_prefix("//?/").unwrap_or(&path_text);
-        let home = if cfg!(windows) {
-            format!("/mnt/{}/{}", path_text[..1].to_lowercase(), &path_text[3..])
-        } else {
-            path_text.to_owned()
-        };
-        serde_json::from_value::<preferences::Environment>(json!({
-            "id":format!("fixture-{index}"), "label":"fixture", "distribution":"fixture",
-            "user":format!("fixture-{index}"), "home":home, "claudeExecutable":"/fixture/claude",
-            "executables":{"claude":"/fixture/claude"}, "configured":false, "error":null,
-            "codexHome":"", "claudeHome":home
-        }))
-        .unwrap()
+        let home = fixture_wsl_home(&fixture_root.join(format!("claude-{index}")));
+        let name = format!("fixture-{index}");
+        fixture_claude_env(&name, &name, &home, false)
     };
     let environments: Vec<_> = (0..4).map(environment).collect();
     let settings = |index| {
@@ -2247,49 +2159,26 @@ async fn claude_recap_http_detection_toggle_conflict_and_revocation_roundtrip() 
     let root = std::fs::canonicalize(directory.path()).unwrap();
     let config_root = root.join("isolated-claude");
     std::fs::create_dir_all(&config_root).unwrap();
-    let text = config_root.to_string_lossy().replace('\\', "/");
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
-    let home = if cfg!(windows) {
-        format!("/mnt/{}/{}", text[..1].to_lowercase(), &text[3..])
-    } else {
-        text.to_owned()
-    };
+    let home = fixture_wsl_home(&config_root);
     let config_path = config_root.join("settings.json");
     std::fs::write(
         &config_path,
         r#"{"model":"gpt-6.1-sol","env":{"FIXTURE_SECRET":"must-not-be-returned"}}"#,
     )
     .unwrap();
-    let environment: preferences::Environment = serde_json::from_value(json!({
-        "id":"fixture", "label":"fixture", "distribution":"fixture", "user":"fixture",
-        "home":home, "claudeExecutable":"/fixture/claude",
-        "executables":{"claude":"/fixture/claude"}, "configured":true, "error":null,
-        "codexHome":"", "claudeHome":home
-    }))
-    .unwrap();
+    let environment = fixture_claude_env("fixture", "fixture", &home, true);
     let instance = instances::id("claude", "fixture", "fixture");
     preferences::fixture_environments(directory.path(), vec![environment]).await;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let settings = RemoteAccessSettings {
+    let mut settings = RemoteAccessSettings {
         enabled: true,
         read_only: false,
-        port: listener.local_addr().unwrap().port(),
         ..RemoteAccessSettings::default()
     };
+    let server = spawn_test_web_server(state.controller.clone(), settings.clone(), true).await;
+    settings.port = server.address.port();
     state.controller.publish_access_policy(&settings);
-    let router = web_router(state.controller.clone(), settings.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let base = format!("http://127.0.0.1:{}", settings.port);
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = server.origin.clone();
+    let client = local_no_proxy_client();
     let request = |path: &str, payload: Value, cookie: &str| {
         client
             .post(format!("{base}{path}"))
@@ -2406,7 +2295,7 @@ async fn claude_recap_http_detection_toggle_conflict_and_revocation_roundtrip() 
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    server.abort();
+    server.shutdown().await;
 }
 
 #[cfg(windows)]
@@ -2451,14 +2340,7 @@ async fn claude_recap_native_wsl_file_preserves_linux_permissions() {
     })).unwrap();
     preferences::fixture_environments(directory.path(), vec![environment]).await;
     let instance = instances::id("claude", claude::TEST_WSL_DISTRIBUTION, "elves-test");
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&login_cookie(&response)).unwrap(),
-    );
+    let (_cookie, headers) = login_cookie_headers(&state).await;
     let detected = preferences::environments(
         State(state.clone()),
         headers.clone(),
@@ -2466,12 +2348,7 @@ async fn claude_recap_native_wsl_file_preserves_linux_permissions() {
     )
     .await
     .unwrap();
-    let detected: Value = serde_json::from_slice(
-        &axum::body::to_bytes(detected.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let detected = read_response_json(detected, 64 * 1024).await;
     assert!(
         detected["claudeRecapDefaults"][0].get("error").is_none(),
         "{detected}"
@@ -2485,21 +2362,11 @@ async fn claude_recap_native_wsl_file_preserves_linux_permissions() {
         )
         .await
         .unwrap();
-        let read: Value = serde_json::from_slice(
-            &axum::body::to_bytes(read.into_body(), 16 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let read = read_response_json(read, 16 * 1024).await;
         let saved = permissions::claude_recap_settings(State(state.clone()), headers.clone(), Json(json!({
             "instanceId":instance,"operation":"save","enabled":enabled,"expectedRevision":read["revision"]
         }))).await.unwrap();
-        let saved: Value = serde_json::from_slice(
-            &axum::body::to_bytes(saved.into_body(), 16 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let saved = read_response_json(saved, 16 * 1024).await;
         assert_eq!(saved["enabled"], enabled);
         assert_eq!(inspect(), before, "原生 Linux 文件的权限和所有者必须保留");
     }

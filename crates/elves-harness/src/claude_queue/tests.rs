@@ -1,3 +1,4 @@
+use super::super::tests::mutate_conversation;
 use super::*;
 use base64::Engine;
 use std::collections::VecDeque;
@@ -34,34 +35,19 @@ async fn fixture() -> (
     let (auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
     c.shared = true;
     c.native_status = json!({"tempo":"active","state":"working"});
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    super::super::tests::insert_conversation(&service, &c).await;
     service
         .controller
         .set(Arc::downgrade(&auth.controller))
         .ok();
-    let channel = Arc::new(Channel {
-        live: AtomicBool::new(true),
-        generation: "queue-fixture".into(),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let (input, output) = tokio::io::duplex(64 * 1024);
-    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
-    let process = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer,
-        channel: channel.clone(),
-        shared: true,
-        stateless_reader: false,
-        catalog_epoch: 0,
-        initialization: json!({"models":[{"value":"test-model","supportedEffortLevels":["low","max"]}],
-            "commands":[{"name":"compact"}]}),
-    });
+    let (process, channel, output) = super::super::tests::mock_duplex_process(
+        "queue-fixture",
+        json!({
+            "models": [{"value": "test-model", "supportedEffortLevels": ["low", "max"]}],
+            "commands": [{"name": "compact"}]
+        }),
+        0,
+    );
     service.processes.lock().await.insert(c.id.clone(), process);
     service
         .observed
@@ -96,83 +82,61 @@ async fn fixture() -> (
                 if let Some(state @ (Reply::SyncIdle | Reply::SyncActive)) = next
                     && let Some(service) = weak.upgrade()
                 {
-                    service
-                        .change(|saved| {
-                            let c = saved.conversations.get_mut(&id).unwrap();
-                            let active = matches!(state, Reply::SyncActive);
-                            c.native_status = json!({"tempo":if active {"active"} else {"idle"}});
-                            c.turns.last_mut().unwrap()["status"] =
-                                json!(if active { "inProgress" } else { "completed" });
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
+                    let active = matches!(state, Reply::SyncActive);
+                    mutate_conversation(&service, &id, |c| {
+                        c.native_status = json!({"tempo": if active { "active" } else { "idle" }});
+                        c.turns.last_mut().unwrap()["status"] =
+                            json!(if active { "inProgress" } else { "completed" });
+                    })
+                    .await;
                 }
-                if let Some(sender) = channel
-                    .pending
-                    .lock()
-                    .await
-                    .remove(frame["request_id"].as_str().unwrap())
-                {
-                    let response = if matches!(next, Some(Reply::SyncRejected)) {
-                        // 与真实读取链路一致：保留原因并标记结果未知。发送前的查询失败仍须按未投递处理。
-                        Err(dispatched_unknown(ApiError::new(
-                            503,
-                            "Claude 控制请求失败：状态查询失败",
-                        ))
-                        .into())
-                    } else {
-                        Ok(json!({}))
-                    };
-                    let _ = sender.send(response);
-                }
+                let response = if matches!(next, Some(Reply::SyncRejected)) {
+                    // 与真实读取链路一致：保留原因并标记结果未知。发送前的查询失败仍须按未投递处理。
+                    Err(
+                        dispatched_unknown(ApiError::new(503, "Claude 控制请求失败：状态查询失败"))
+                            .into(),
+                    )
+                } else {
+                    Ok(json!({}))
+                };
+                super::super::tests::reply_pending(&channel, &frame, response).await;
                 continue;
             }
             record.lock().await.push(request.clone());
             let reply = plan.lock().await.pop_front().unwrap_or(Reply::Accepted);
-            if request["subtype"] == "shared_send"
-                && matches!(reply, Reply::Accepted)
-                && let Some(service) = weak.upgrade()
-            {
-                service
-                    .change(|saved| {
-                        let c = saved.conversations.get_mut(&id).unwrap();
-                        c.native_status = json!({"tempo":"active","state":"working"});
-                        c.queued_messages.push(json!({"id":request["client_id"],
-                        "clientUserMessageId":request["client_id"],"deliveryConfirmed":true}));
-                        Ok(())
+            if let Some(service) = weak.upgrade() {
+                if request["subtype"] == "shared_send" && matches!(reply, Reply::Accepted) {
+                    mutate_conversation(&service, &id, |c| {
+                        c.native_status = json!({"tempo": "active", "state": "working"});
+                        c.queued_messages.push(json!({
+                            "id": request["client_id"],
+                            "clientUserMessageId": request["client_id"],
+                            "deliveryConfirmed": true
+                        }));
                     })
-                    .await
-                    .unwrap();
-            }
-            if request["subtype"] == "shared_native_command"
-                && matches!(reply, Reply::Accepted)
-                && let Some(service) = weak.upgrade()
-            {
-                service
-                    .change(|saved| {
-                        let c = saved.conversations.get_mut(&id).unwrap();
-                        c.native_control = json!({"compaction":{"state":"pending"},
-                        "commands":[{"id":request["id"],"name":"compact","state":"pending"}]});
-                        Ok(())
+                    .await;
+                } else if request["subtype"] == "shared_native_command"
+                    && matches!(reply, Reply::Accepted)
+                {
+                    mutate_conversation(&service, &id, |c| {
+                        c.native_control = json!({
+                            "compaction": {"state": "pending"},
+                            "commands": [{"id": request["id"], "name": "compact", "state": "pending"}]
+                        });
                     })
-                    .await
-                    .unwrap();
-            }
-            if request["subtype"] == "shared_native_command"
-                && matches!(reply, Reply::CompletedUnknown)
-                && let Some(service) = weak.upgrade()
-            {
-                service
-                    .change(|saved| {
-                        let current = saved.conversations.get_mut(&id).unwrap();
-                        current.native_control = json!({"compaction":{"state":"idle"},
-                        "commands":[{"id":request["id"],"name":"compact","state":"completed"}],
-                        "compactionEvents":[{"id":request["id"],"status":"completed"}]});
-                        Ok(())
+                    .await;
+                } else if request["subtype"] == "shared_native_command"
+                    && matches!(reply, Reply::CompletedUnknown)
+                {
+                    mutate_conversation(&service, &id, |current| {
+                        current.native_control = json!({
+                            "compaction": {"state": "idle"},
+                            "commands": [{"id": request["id"], "name": "compact", "state": "completed"}],
+                            "compactionEvents": [{"id": request["id"], "status": "completed"}]
+                        });
                     })
-                    .await
-                    .unwrap();
+                    .await;
+                }
             }
             let response = match reply {
                 Reply::Accepted if request["subtype"] == "shared_native_command" => Ok(
@@ -208,14 +172,7 @@ async fn fixture() -> (
                         "state":"pending","reason":"原生正在等待审批"}}}})),
                 Reply::SyncIdle | Reply::SyncActive | Reply::SyncRejected => unreachable!(),
             };
-            if let Some(sender) = channel
-                .pending
-                .lock()
-                .await
-                .remove(frame["request_id"].as_str().unwrap())
-            {
-                let _ = sender.send(response);
-            }
+            super::super::tests::reply_pending(&channel, &frame, response).await;
         }
     });
     (directory, auth_directory, service, c, auth, calls, replies)
@@ -225,13 +182,150 @@ fn payload(c: &Conversation, id: &str) -> Value {
     json!({"threadId":c.id,"clientUserMessageId":id,"prompt":format!("正文-{id}")})
 }
 
+fn png_image_attachment(name: &str, bytes: &[u8]) -> Value {
+    json!({
+        "name": name,
+        "mime": "image/png",
+        "size": bytes.len(),
+        "dataUrl": format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    })
+}
+
+fn solid_png_attachment(name: &str) -> Value {
+    png_image_attachment(name, &crate::tests::encode_solid_rgb_png(1, 1))
+}
+
+fn queued_message(id: &str, prompt: &str, created_at: u64) -> Message {
+    Message {
+        native_command_id: None,
+        since: 0,
+        compact: false,
+        id: id.into(),
+        payload: json!({"prompt": prompt, "clientUserMessageId": id}),
+        created_at,
+        device_id: "device".into(),
+        key_id: "key".into(),
+        state: "queued".into(),
+        direct: false,
+        steer: false,
+        reason: String::new(),
+        manual_paused: false,
+        native_intent: None,
+        native_edit: None,
+    }
+}
+
+async fn set_conversation_idle(service: &Claude, id: &str) {
+    mutate_conversation(service, id, |current| {
+        current.native_status = json!({"tempo": "idle"});
+        current.turns.last_mut().unwrap()["status"] = json!("completed");
+    })
+    .await;
+}
+
+async fn set_conversation_idle_cleared(service: &Claude, id: &str) {
+    mutate_conversation(service, id, |current| {
+        current.native_status = json!({"tempo": "idle"});
+        current.queued_messages.clear();
+        current.turns.last_mut().unwrap()["status"] = json!("completed");
+    })
+    .await;
+}
+
+async fn enqueue_compact(service: &Arc<Claude>, id: &str, auth: &HarnessAuthorization) -> Value {
+    service
+        .command("compact", &json!({"threadId": id}), auth)
+        .await
+        .unwrap()
+}
+
+async fn enqueue_messages(
+    service: &Arc<Claude>,
+    c: &Conversation,
+    auth: &HarnessAuthorization,
+    ids: &[&str],
+) {
+    for id in ids {
+        service
+            .command("send", &payload(c, id), auth)
+            .await
+            .unwrap();
+    }
+}
+
+async fn steer_queued_cmd(
+    service: &Arc<Claude>,
+    thread_id: &str,
+    message_id: &Value,
+    auth: &HarnessAuthorization,
+) -> anyhow::Result<Value> {
+    service
+        .command(
+            "steerQueued",
+            &json!({"threadId": thread_id, "messageId": message_id}),
+            auth,
+        )
+        .await
+}
+
+async fn read_send_state(service: &Claude, thread_id: &str, client_id: &str) -> Value {
+    service
+        .queue_send_state(&json!({"threadId": thread_id, "clientUserMessageId": client_id}))
+        .await
+        .unwrap()
+}
+
+async fn complete_turn_and_observe(service: &Claude, id: &str, turn_id: &str) {
+    mutate_conversation(service, id, |current| {
+        current
+            .turns
+            .push(json!({"id": turn_id, "status": "completed", "_nativeDone": true, "items": []}));
+        current
+            .remote_queue
+            .observe_turns(&current.turns, &current.native_status);
+    })
+    .await;
+}
+
+async fn finish_current_turn_idle(service: &Claude, id: &str) {
+    mutate_conversation(service, id, |current| {
+        current.native_status = json!({"tempo": "idle"});
+        current.queued_messages.clear();
+        if let Some(client) = current.remote_queue.awaiting_turn.clone() {
+            current.turns.push(
+                json!({"id": client, "status": "completed", "_nativeDone": true, "items": []}),
+            );
+        } else {
+            current.turns.last_mut().unwrap()["status"] = json!("completed");
+        }
+        current
+            .remote_queue
+            .observe_turns(&current.turns, &current.native_status);
+    })
+    .await;
+}
+
+async fn set_idle_unknown_message(service: &Claude, id: &str, age_ms: u64, sync_created_at: bool) {
+    mutate_conversation(service, id, |current| {
+        current.native_status = json!({"tempo": "idle"});
+        current.turns[0]["status"] = json!("completed");
+        let message = &mut current.remote_queue.messages[0];
+        message.state = "unknown".into();
+        message.since = now_ms() - age_ms;
+        if sync_created_at {
+            message.created_at = message.since;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn compaction_boundary_deferred_retry_uses_the_current_device_authorization() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    let compact = service
-        .command("compact", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
+    let compact = enqueue_compact(&service, &c.id, &auth).await;
     let mut device = auth.device.clone();
     device.id = "new-compaction-device".into();
     auth.controller
@@ -243,22 +337,9 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
     let current_auth = auth
         .controller
         .authorization(device.clone(), Some("steerQueued"));
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    set_conversation_idle(&service, &c.id).await;
     replies.lock().await.push_back(Reply::SyncActive);
-    let deferred = service
-        .command(
-            "steerQueued",
-            &json!({"threadId":c.id,"messageId":compact["messageId"]}),
-            &current_auth,
-        )
+    let deferred = steer_queued_cmd(&service, &c.id, &compact["messageId"], &current_auth)
         .await
         .unwrap();
     assert_eq!(deferred["deliveryState"], "queued");
@@ -276,32 +357,18 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
         .await
         .devices
         .retain(|device| device.id != auth.device.id);
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            // 反事实核对：恢复旧版本遗留的设备绑定时，原有撤销保护会阻止续发。
-            current.remote_queue.messages[0].device_id = auth.device.id.clone();
-            Ok(())
-        })
-        .await
-        .unwrap();
+    set_conversation_idle(&service, &c.id).await;
+    mutate_conversation(&service, &c.id, |current| {
+        // 反事实核对：恢复旧版本遗留的设备绑定时，原有撤销保护会阻止续发。
+        current.remote_queue.messages[0].device_id = auth.device.id.clone();
+    })
+    .await;
     service.drain_remote_queues().await;
     assert!(calls.lock().await.is_empty());
-    service
-        .change(|saved| {
-            saved
-                .conversations
-                .get_mut(&c.id)
-                .unwrap()
-                .remote_queue
-                .messages[0]
-                .device_id = rebound.device_id;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        current.remote_queue.messages[0].device_id = rebound.device_id;
+    })
+    .await;
     service.drain_remote_queues().await;
     assert_eq!(
         calls.lock().await.len(),
@@ -314,28 +381,12 @@ async fn compaction_boundary_deferred_retry_uses_the_current_device_authorizatio
 #[tokio::test]
 async fn compaction_boundary_retry_rejects_old_attempt_completion() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    let compact = service
-        .command("compact", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let compact = enqueue_compact(&service, &c.id, &auth).await;
+    set_conversation_idle(&service, &c.id).await;
     for reply in [Reply::Rejected, Reply::Unknown] {
         replies.lock().await.push_back(reply);
         assert!(
-            service
-                .command(
-                    "steerQueued",
-                    &json!({"threadId":c.id,"messageId":compact["messageId"]}),
-                    &auth
-                )
+            steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth)
                 .await
                 .is_err()
         );
@@ -345,24 +396,20 @@ async fn compaction_boundary_retry_rejects_old_attempt_completion() {
         attempts[0]["id"], attempts[1]["id"],
         "明确重试必须取得新的原生命令身份"
     );
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current
-                .remote_queue
-                .observe_compaction(&json!({"compactionEvents":[{
-            "id":attempts[0]["id"],"status":"completed"}]}));
-            assert_eq!(current.remote_queue.messages.len(), 1);
-            current
-                .remote_queue
-                .observe_compaction(&json!({"compactionEvents":[{
-            "id":attempts[1]["id"],"status":"completed"}]}));
-            assert!(current.remote_queue.messages.is_empty());
-            assert!(current.remote_queue.paused, "核对未知回执不能解除原有暂停");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        current
+            .remote_queue
+            .observe_compaction(&json!({"compactionEvents":[{
+        "id":attempts[0]["id"],"status":"completed"}]}));
+        assert_eq!(current.remote_queue.messages.len(), 1);
+        current
+            .remote_queue
+            .observe_compaction(&json!({"compactionEvents":[{
+        "id":attempts[1]["id"],"status":"completed"}]}));
+        assert!(current.remote_queue.messages.is_empty());
+        assert!(current.remote_queue.paused, "核对未知回执不能解除原有暂停");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -370,27 +417,10 @@ async fn compaction_boundary_native_completion_precedes_unknown_reply_and_wrong_
 {
     for reply in [Reply::CompletedUnknown, Reply::WrongCommand] {
         let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-        let compact = service
-            .command("compact", &json!({"threadId":c.id}), &auth)
-            .await
-            .unwrap();
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_status = json!({"tempo":"idle"});
-                current.turns[0]["status"] = json!("completed");
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let compact = enqueue_compact(&service, &c.id, &auth).await;
+        set_conversation_idle(&service, &c.id).await;
         replies.lock().await.push_back(reply);
-        let result = service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":compact["messageId"]}),
-                &auth,
-            )
-            .await;
+        let result = steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth).await;
         let queue = service.queue(&c.id).await.unwrap();
         if matches!(reply, Reply::CompletedUnknown) {
             assert_eq!(result.unwrap()["deliveryState"], "accepted");
@@ -409,31 +439,12 @@ async fn compaction_boundary_native_completion_precedes_unknown_reply_and_wrong_
 #[tokio::test]
 async fn compaction_boundary_rejected_head_keeps_followers_paused_after_removal() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    let compact = service
-        .command("compact", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
-    service
-        .command("send", &payload(&c, "follower"), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let compact = enqueue_compact(&service, &c.id, &auth).await;
+    enqueue_messages(&service, &c, &auth, &["follower"]).await;
+    set_conversation_idle(&service, &c.id).await;
     replies.lock().await.push_back(Reply::Rejected);
     assert!(
-        service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":compact["messageId"]}),
-                &auth
-            )
+        steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth)
             .await
             .is_err()
     );
@@ -457,86 +468,55 @@ async fn compaction_boundary_rejected_head_keeps_followers_paused_after_removal(
 #[tokio::test]
 async fn compaction_boundary_unknown_result_accepts_only_the_same_native_attempt() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    let compact = service
-        .command("compact", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let compact = enqueue_compact(&service, &c.id, &auth).await;
+    set_conversation_idle(&service, &c.id).await;
     replies.lock().await.push_back(Reply::Unknown);
     assert!(
-        service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":compact["messageId"]}),
-                &auth
-            )
+        steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth)
             .await
             .is_err()
     );
     let command = calls.lock().await[0].clone();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            for control in [
-                json!({"commands":[{"id":command["id"],"name":"compact","state":"pending"}]}),
-                json!({"compactionEvents":[{"id":"other-attempt","status":"completed"}]}),
-            ] {
-                current.remote_queue.observe_compaction(&control);
-                assert_eq!(
-                    current.remote_queue.messages.len(),
-                    1,
-                    "意图或其它压缩不能确认原请求"
-                );
-            }
-            current.remote_queue.observe_compaction(&json!({
-                "compactionEvents":[{"id":command["id"],"status":"completed"}]
-            }));
-            assert!(
-                current.remote_queue.messages.is_empty(),
-                "相同原生命令的完成证据必须解除未知队列项"
+    mutate_conversation(&service, &c.id, |current| {
+        for control in [
+            json!({"commands":[{"id":command["id"],"name":"compact","state":"pending"}]}),
+            json!({"compactionEvents":[{"id":"other-attempt","status":"completed"}]}),
+        ] {
+            current.remote_queue.observe_compaction(&control);
+            assert_eq!(
+                current.remote_queue.messages.len(),
+                1,
+                "意图或其它压缩不能确认原请求"
             );
-            assert!(current.remote_queue.awaiting_compaction.is_none());
-            Ok(())
-        })
-        .await
-        .unwrap();
+        }
+        current.remote_queue.observe_compaction(&json!({
+            "compactionEvents":[{"id":command["id"],"status":"completed"}]
+        }));
+        assert!(
+            current.remote_queue.messages.is_empty(),
+            "相同原生命令的完成证据必须解除未知队列项"
+        );
+        assert!(current.remote_queue.awaiting_compaction.is_none());
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn manual_compaction_queues_with_messages_and_waits_for_its_own_terminal_status() {
     for outcome in ["completed", "failed", "interrupted", "unknown"] {
         let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
-        let compact = service
-            .command("compact", &json!({"threadId":c.id}), &auth)
-            .await
-            .unwrap();
+        let compact = enqueue_compact(&service, &c.id, &auth).await;
         assert_eq!(compact["deliveryState"], "queued");
         let queued = compact["queuedMessages"][0].clone();
         assert_eq!(queued["action"], "compact");
         assert_eq!(queued["text"], "压缩上下文");
-        service
-            .command("send", &payload(&c, "after-compact"), &auth)
-            .await
-            .unwrap();
+        enqueue_messages(&service, &c, &auth, &["after-compact"]).await;
         assert!(
             calls.lock().await.is_empty(),
             "执行中不能派发压缩或后续消息"
         );
         assert!(
-            service
-                .command(
-                    "steerQueued",
-                    &json!({"threadId":c.id,"messageId":queued["id"]}),
-                    &auth
-                )
+            steer_queued_cmd(&service, &c.id, &queued["id"], &auth)
                 .await
                 .is_err()
         );
@@ -550,15 +530,7 @@ async fn manual_compaction_queues_with_messages_and_waits_for_its_own_terminal_s
                 .await
                 .is_err()
         );
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_status = json!({"tempo":"idle"});
-                current.turns[0]["status"] = json!("completed");
-                Ok(())
-            })
-            .await
-            .unwrap();
+        set_conversation_idle(&service, &c.id).await;
         service.drain_remote_queues().await;
         service.drain_remote_queues().await;
         let command = calls.lock().await[0].clone();
@@ -569,19 +541,15 @@ async fn manual_compaction_queues_with_messages_and_waits_for_its_own_terminal_s
             1,
             "压缩仅受理或短暂空闲时不能续发"
         );
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_control = json!({"compaction":{"state":"idle"},
-                "commands":[{"id":command["id"],"state":"completed"}],
-                "compactionEvents":[{"id":command["id"],"status":outcome}]});
-                current
-                    .remote_queue
-                    .observe_compaction(&current.native_control);
-                Ok(())
-            })
-            .await
-            .unwrap();
+        mutate_conversation(&service, &c.id, |current| {
+            current.native_control = json!({"compaction":{"state":"idle"},
+            "commands":[{"id":command["id"],"state":"completed"}],
+            "compactionEvents":[{"id":command["id"],"status":outcome}]});
+            current
+                .remote_queue
+                .observe_compaction(&current.native_control);
+        })
+        .await;
         service.drain_remote_queues().await;
         assert_eq!(
             calls.lock().await.len(),
@@ -647,33 +615,16 @@ async fn manual_compaction_rechecks_running_state_after_applying_model_choice() 
 async fn manual_compaction_keeps_idle_direct_and_safe_retry() {
     for reply in [Reply::Accepted, Reply::Rejected, Reply::Unknown] {
         let (directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-        let queued = service
-            .command("compact", &json!({"threadId":c.id}), &auth)
-            .await
-            .unwrap();
+        let queued = enqueue_compact(&service, &c.id, &auth).await;
         service
             .command("stop", &json!({"threadId":c.id}), &auth)
             .await
             .unwrap();
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_status = json!({"tempo":"idle"});
-                current.turns[0]["status"] = json!("completed");
-                Ok(())
-            })
-            .await
-            .unwrap();
+        set_conversation_idle(&service, &c.id).await;
         service.drain_remote_queues().await;
         assert_eq!(calls.lock().await.len(), 1, "停止后队列保持暂停");
         replies.lock().await.push_back(reply);
-        let result = service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":queued["messageId"]}),
-                &auth,
-            )
-            .await;
+        let result = steer_queued_cmd(&service, &c.id, &queued["messageId"], &auth).await;
         let queue = service.queue(&c.id).await.unwrap();
         if matches!(reply, Reply::Accepted) {
             assert!(result.is_ok());
@@ -699,10 +650,7 @@ async fn manual_compaction_keeps_idle_direct_and_safe_retry() {
     }
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
     replies.lock().await.push_back(Reply::SyncIdle);
-    let direct = service
-        .command("compact", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
+    let direct = enqueue_compact(&service, &c.id, &auth).await;
     assert!(direct["nativeCommand"].is_object());
     assert_ne!(direct["deliveryState"], "queued");
     assert_eq!(calls.lock().await.len(), 1);
@@ -765,31 +713,26 @@ async fn permission_change_while_running_preserves_the_turn_and_reports_pending_
 
 #[test]
 fn queue_image_edit_preserves_selected_original_and_rejects_foreign_sources() {
-    let images: Vec<_> = (0..3).map(|color| {
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(1, 1, image::Rgb([color, 0, 0])))
-            .write_to(&mut png, image::ImageFormat::Png).unwrap();
-        json!({"name":format!("{color}.png"),"mime":"image/png","size":png.get_ref().len(),
-            "dataUrl":format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(png.get_ref()))})
-    }).collect();
-    let original = Message {
-        native_command_id: None,
-        since: 0,
-        compact: false,
-        id: "images".into(),
-        payload: json!({"prompt":"原图","clientUserMessageId":"images",
-        "images":[images[0],images[1]],"files":[{"kind":"file","name":"old.txt","path":"/tmp/old.txt","size":1}]}),
-        created_at: 1,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-    };
+    let images: Vec<_> = (0..3)
+        .map(|color| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+                1,
+                1,
+                image::Rgb([color, 0, 0]),
+            ))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+            png_image_attachment(&format!("{color}.png"), png.get_ref())
+        })
+        .collect();
+    let mut original = queued_message("images", "原图", 1);
+    original.payload = json!({
+        "prompt": "原图",
+        "clientUserMessageId": "images",
+        "images": [images[0], images[1]],
+        "files": [{"kind": "file", "name": "old.txt", "path": "/tmp/old.txt", "size": 1}]
+    });
     let mut queue = RemoteQueue {
         messages: vec![original.clone()],
         ..Default::default()
@@ -842,33 +785,13 @@ fn queue_image_edit_preserves_selected_original_and_rejects_foreign_sources() {
 
 #[test]
 fn editing_queue_validates_combined_retained_and_new_image_size_without_losing_original() {
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let mut bytes = png.into_inner();
+    let mut bytes = crate::tests::encode_solid_rgb_png(1, 1);
     bytes.resize(4 * 1024 * 1024, 0);
-    let image = json!({"name":"image.png","mime":"image/png","size":bytes.len(),
-        "dataUrl":format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))});
+    let image = png_image_attachment("image.png", &bytes);
     let payload = json!({"clientUserMessageId":"image-message","prompt":"原内容","images":[image.clone(),image.clone(),image.clone()]});
     super::super::super::validate_input_images(&payload).unwrap();
-    let original = Message {
-        native_command_id: None,
-        since: 0,
-        compact: false,
-        id: "image-message".into(),
-        payload: payload.clone(),
-        created_at: 1,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-    };
+    let mut original = queued_message("image-message", "原内容", 1);
+    original.payload = payload.clone();
     let mut queue = RemoteQueue {
         messages: vec![original],
         ..Default::default()
@@ -911,23 +834,7 @@ fn editing_queue_validates_combined_retained_and_new_image_size_without_losing_o
 
 #[test]
 fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_commit_or_undo() {
-    let make = |id: &str, prompt: &str, created_at: u64| Message {
-        native_command_id: None,
-        since: 0,
-        compact: false,
-        id: id.into(),
-        payload: json!({"prompt": prompt, "clientUserMessageId": id}),
-        created_at,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-    };
+    let make = queued_message;
     let mut queue = RemoteQueue {
         messages: vec![
             make("m1", "第一条", 1),
@@ -1017,14 +924,10 @@ async fn steer_queued_timing_counts_selected_claude_message() {
         .unwrap();
     let file = directory.path().join("timing-attachment.txt");
     std::fs::write(&file, b"fixture").unwrap();
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let data_url = format!(
-        "data:image/png;base64,{}",
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner())
-    );
+    let data_url = solid_png_attachment("timing.png")["dataUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let input = json!({"threadId":c.id,"prompt":"引导🙂A","clientUserMessageId":"selected",
         "images":[{"dataUrl":data_url},{"dataUrl":data_url}],
         "files":[{"kind":"file","name":"fixture","path":file,"size":7}]});
@@ -1140,32 +1043,16 @@ async fn remote_queue_holds_multiple_messages_and_steers_only_selected_message()
 #[tokio::test]
 async fn deferred_steer_keeps_next_turn_when_the_queue_retries() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "B"), &auth)
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["B"]).await;
     replies.lock().await.push_back(Reply::Deferred);
-    let result = service
-        .command(
-            "steerQueued",
-            &json!({"threadId":c.id,"messageId":"B"}),
-            &auth,
-        )
+    let result = steer_queued_cmd(&service, &c.id, &json!("B"), &auth)
         .await
         .unwrap();
     assert_eq!(result["deliveryState"], "queued");
     let queued = service.conversation(&c.id).await.unwrap();
     assert!(queued.remote_queue.messages[0].steer);
 
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    set_conversation_idle(&service, &c.id).await;
     replies.lock().await.push_back(Reply::Accepted);
     service.drain_remote_queues().await;
     let sent: Vec<_> = calls
@@ -1324,23 +1211,9 @@ fn compact_summary_completion_releases_the_real_awaiting_turn_without_pausing() 
 #[test]
 fn failed_latest_turn_pauses_queue_even_without_awaiting_turn_and_blocks_auto_send() {
     let mut queue = RemoteQueue::default();
-    queue.messages.push(Message {
-        id: "queued-1".into(),
-        payload: json!({"prompt":"下一条排队消息","clientUserMessageId":"queued-1"}),
-        compact: false,
-        created_at: 100,
-        device_id: "dev".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-        native_command_id: None,
-        since: 0,
-    });
+    let mut first_msg = queued_message("queued-1", "下一条排队消息", 100);
+    first_msg.device_id = "dev".into();
+    queue.messages.push(first_msg);
     let failed_turns = vec![json!({
         "id": "turn-err",
         "status": "failed",
@@ -1357,23 +1230,8 @@ fn failed_latest_turn_pauses_queue_even_without_awaiting_turn_and_blocks_auto_se
     // 队列仅有一条正在 editing 的消息时遇到失败轮次：应锚定 paused_error_turn_id，
     // 取消编辑时保持 paused，确认提交时解除暂停且不触发 can_auto_send 死锁。
     let mut editing_queue = RemoteQueue::default();
-    let original_msg = Message {
-        id: "queued-edit".into(),
-        payload: json!({"prompt":"原编辑草稿","clientUserMessageId":"queued-edit"}),
-        compact: false,
-        created_at: 200,
-        device_id: "dev".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-        native_command_id: None,
-        since: 0,
-    };
+    let mut original_msg = queued_message("queued-edit", "原编辑草稿", 200);
+    original_msg.device_id = "dev".into();
     editing_queue.messages.push(original_msg.clone());
     editing_queue
         .edit(
@@ -1404,22 +1262,13 @@ fn failed_latest_turn_pauses_queue_even_without_awaiting_turn_and_blocks_auto_se
 
 #[test]
 fn remote_queue_has_active_queue_covers_native_sending_and_fifo_pause_boundaries() {
-    let make = |id: &str, state: &str, direct: bool| Message {
-        id: id.into(),
-        payload: json!({"prompt": id, "clientUserMessageId": id}),
-        compact: false,
-        created_at: 100,
-        device_id: "dev".into(),
-        key_id: "key".into(),
-        state: state.into(),
-        direct,
-        steer: false,
-        reason: String::new(),
-        manual_paused: state == "paused",
-        native_intent: None,
-        native_edit: None,
-        native_command_id: None,
-        since: 0,
+    let make = |id: &str, state: &str, direct: bool| {
+        let mut msg = queued_message(id, id, 100);
+        msg.device_id = "dev".into();
+        msg.state = state.into();
+        msg.direct = direct;
+        msg.manual_paused = state == "paused";
+        msg
     };
     let mut q = RemoteQueue::default();
     assert!(!q.has_active_queue(&[]));
@@ -1509,18 +1358,10 @@ fn later_native_completion_releases_prior_request_without_resuming_paused_queue(
 #[tokio::test]
 async fn remote_queue_unknown_survives_restart_and_never_becomes_retryable() {
     let (directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "B"), &auth)
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["B"]).await;
     replies.lock().await.push_back(Reply::Unknown);
     assert!(
-        service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":"B"}),
-                &auth
-            )
+        steer_queued_cmd(&service, &c.id, &json!("B"), &auth)
             .await
             .is_err()
     );
@@ -1529,25 +1370,16 @@ async fn remote_queue_unknown_survives_restart_and_never_becomes_retryable() {
     assert_eq!(message["submission"]["status"], "outcome-unknown");
     assert_eq!(message["canSendNow"], false);
     assert!(
-        service
-            .command(
-                "steerQueued",
-                &json!({"threadId":c.id,"messageId":"B"}),
-                &auth
-            )
+        steer_queued_cmd(&service, &c.id, &json!("B"), &auth)
             .await
             .is_err()
     );
     assert_eq!(calls.lock().await.len(), 1);
-    service
-        .change(|saved| {
-            let c = saved.conversations.get_mut(&c.id).unwrap();
-            c.native_clients.insert("native-B".into(), "B".into());
-            c.remote_queue.reconcile(&c.native_clients, &[]);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |c| {
+        c.native_clients.insert("native-B".into(), "B".into());
+        c.remote_queue.reconcile(&c.native_clients, &[]);
+    })
+    .await;
     assert!(
         service
             .conversation(&c.id)
@@ -1589,31 +1421,24 @@ async fn only_confirmed_running_enqueues_new_messages() {
     ] {
         let (_directory, _auth_directory, service, c, auth, calls, _replies) = fixture().await;
         if state == "old-queue" {
-            service
-                .command("send", &payload(&c, "old"), &auth)
-                .await
-                .unwrap();
+            enqueue_messages(&service, &c, &auth, &["old"]).await;
             assert!(calls.lock().await.is_empty(), "明确执行中应入队");
         }
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_status = match state {
-                    "unknown" | "unknown-stale-history" => json!({}),
-                    "blocked" => json!({"tempo":"blocked","needs":{"kind":"clarification"}}),
-                    _ => json!({"tempo":"idle"}),
-                };
-                if !matches!(state, "stale-history" | "unknown-stale-history") {
-                    current.turns.last_mut().unwrap()["status"] = json!("completed");
-                }
-                if state == "old-queue" {
-                    current.queued_messages.push(json!({"id":"native-old"}));
-                    current.remote_queue.awaiting_turn = Some("old".into());
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
+        mutate_conversation(&service, &c.id, |current| {
+            current.native_status = match state {
+                "unknown" | "unknown-stale-history" => json!({}),
+                "blocked" => json!({"tempo":"blocked","needs":{"kind":"clarification"}}),
+                _ => json!({"tempo":"idle"}),
+            };
+            if !matches!(state, "stale-history" | "unknown-stale-history") {
+                current.turns.last_mut().unwrap()["status"] = json!("completed");
+            }
+            if state == "old-queue" {
+                current.queued_messages.push(json!({"id":"native-old"}));
+                current.remote_queue.awaiting_turn = Some("old".into());
+            }
+        })
+        .await;
         let result = service
             .command("send", &payload(&c, "new"), &auth)
             .await
@@ -1640,19 +1465,15 @@ async fn new_send_refreshes_activity_before_admission_and_query_failure_stays_un
         (Reply::SyncRejected, true, "failed"),
     ] {
         let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-        service
-            .change(|saved| {
-                let c = saved.conversations.get_mut(&c.id).unwrap();
-                c.native_status = json!({"tempo":if cached_active {"active"} else {"idle"}});
-                c.turns.last_mut().unwrap()["status"] = json!(if cached_active {
-                    "inProgress"
-                } else {
-                    "completed"
-                });
-                Ok(())
-            })
-            .await
-            .unwrap();
+        mutate_conversation(&service, &c.id, |c| {
+            c.native_status = json!({"tempo":if cached_active {"active"} else {"idle"}});
+            c.turns.last_mut().unwrap()["status"] = json!(if cached_active {
+                "inProgress"
+            } else {
+                "completed"
+            });
+        })
+        .await;
         replies.lock().await.push_back(reply);
         let input = payload(&c, "fresh-status");
         let result = service.command("send", &input, &auth).await;
@@ -1682,19 +1503,12 @@ async fn new_send_refreshes_activity_before_admission_and_query_failure_stays_un
 #[tokio::test]
 async fn idle_unknown_receipt_does_not_admit_another_waiting_message() {
     let (_directory, _auth_directory, service, c, auth, calls, _replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "old"), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.remote_queue.messages[0].state = "unknown".into();
-            Ok(())
-        })
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["old"]).await;
+    mutate_conversation(&service, &c.id, |current| {
+        current.native_status = json!({"tempo":"idle"});
+        current.remote_queue.messages[0].state = "unknown".into();
+    })
+    .await;
     assert!(
         service
             .command("send", &payload(&c, "new"), &auth)
@@ -1715,22 +1529,9 @@ async fn idle_unknown_receipt_does_not_admit_another_waiting_message() {
 async fn new_direct_send_rejection_drops_queue_entry_but_preserves_deferred_and_unknown() {
     for reply in [Reply::ControlRejected, Reply::Deferred, Reply::Unknown] {
         let (directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-        service
-            .change(|saved| {
-                let c = saved.conversations.get_mut(&c.id).unwrap();
-                c.native_status = json!({"tempo":"idle"});
-                c.turns.last_mut().unwrap()["status"] = json!("completed");
-                Ok(())
-            })
-            .await
-            .unwrap();
+        set_conversation_idle(&service, &c.id).await;
         let mut input = payload(&c, "first-direct");
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(1, 1)
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        input["images"] = json!([{"name":"fixture.png","mime":"image/png","size":png.get_ref().len(),
-            "dataUrl":format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(png.get_ref()))}]);
+        input["images"] = json!([solid_png_attachment("fixture.png")]);
         let original = input.clone();
         replies.lock().await.push_back(reply);
         let result = service.command("send", &input, &auth).await;
@@ -1785,10 +1586,7 @@ async fn new_direct_send_rejection_drops_queue_entry_but_preserves_deferred_and_
 #[tokio::test]
 async fn remote_queue_known_rejection_can_retry_but_native_busy_stays_queued() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "B"), &auth)
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["B"]).await;
     replies.lock().await.push_back(Reply::Deferred);
     let process = service.processes.lock().await[&c.id].clone();
     let result = service
@@ -1833,15 +1631,7 @@ async fn remote_queue_known_rejection_can_retry_but_native_busy_stays_queued() {
 #[tokio::test]
 async fn version_recovery_draft_pauses_queue_and_blocks_auto_retry() {
     let (_directory, _auth_directory, service, c, auth, calls, replies) = fixture().await;
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns.last_mut().unwrap()["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    set_conversation_idle(&service, &c.id).await;
     replies.lock().await.push_back(Reply::DeferredNativeDraft);
     let result = service
         .command("send", &payload(&c, "draft-blocked"), &auth)
@@ -1857,19 +1647,15 @@ async fn version_recovery_draft_pauses_queue_and_blocks_auto_retry() {
     );
     assert!(current.remote_queue.awaiting_turn.is_none());
 
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.remote_queue.paused = false;
-            current.remote_queue.messages[0].state = "queued".into();
-            current.remote_queue.messages[0].reason.clear();
-            current.native_control = json!({
-                "versionRecovery":{"state":"pending","reason":"native_draft"}
-            });
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        current.remote_queue.paused = false;
+        current.remote_queue.messages[0].state = "queued".into();
+        current.remote_queue.messages[0].reason.clear();
+        current.native_control = json!({
+            "versionRecovery":{"state":"pending","reason":"native_draft"}
+        });
+    })
+    .await;
     let mut restored = service.conversation(&c.id).await.unwrap();
     restored
         .remote_queue
@@ -1887,49 +1673,28 @@ async fn version_recovery_draft_pauses_queue_and_blocks_auto_retry() {
 #[tokio::test]
 async fn remote_queue_auto_sends_one_in_order_and_respects_stop_and_revocation() {
     let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
-    for id in ["B", "C", "D"] {
-        service
-            .command("send", &payload(&c, id), &auth)
-            .await
-            .unwrap();
-    }
-    let idle = |saved: &mut Saved| {
-        let c = saved.conversations.get_mut(&c.id).unwrap();
-        c.native_status = json!({"tempo":"idle"});
-        c.queued_messages.clear();
-        c.turns.last_mut().unwrap()["status"] = json!("completed");
-        Ok(())
-    };
-    service.change(idle).await.unwrap();
+    enqueue_messages(&service, &c, &auth, &["B", "C", "D"]).await;
+    set_conversation_idle_cleared(&service, &c.id).await;
     service.drain_remote_queues().await;
     service.drain_remote_queues().await;
     assert_eq!(calls.lock().await.len(), 1);
     assert_eq!(calls.lock().await[0]["client_id"], "B");
     assert_eq!(calls.lock().await[0]["idle_only"], true);
-    service.change(idle).await.unwrap();
+    set_conversation_idle_cleared(&service, &c.id).await;
     service.drain_remote_queues().await;
     assert_eq!(
         calls.lock().await.len(),
         1,
         "接收后短暂 idle 还不是本轮完成，不能提前续发"
     );
-    service
-        .change(|saved| {
-            let c = saved.conversations.get_mut(&c.id).unwrap();
-            c.turns
-                .push(json!({"id":"B","status":"completed","_nativeDone":true,"items":[]}));
-            c.remote_queue.observe_turns(&c.turns, &c.native_status);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    complete_turn_and_observe(&service, &c.id, "B").await;
     service.drain_remote_queues().await;
     assert_eq!(calls.lock().await[1]["client_id"], "C");
     service
         .command("stop", &json!({"threadId":c.id}), &auth)
         .await
         .unwrap();
-    service.change(idle).await.unwrap();
+    set_conversation_idle_cleared(&service, &c.id).await;
     service.drain_remote_queues().await;
     assert_eq!(
         calls.lock().await.len(),
@@ -1937,15 +1702,11 @@ async fn remote_queue_auto_sends_one_in_order_and_respects_stop_and_revocation()
         "停止后只增加停止请求，剩余队列保持暂停"
     );
     assert_eq!(calls.lock().await[2]["subtype"], "interrupt");
-    service
-        .change(|saved| {
-            let c = saved.conversations.get_mut(&c.id).unwrap();
-            c.remote_queue.paused = false;
-            c.remote_queue.awaiting_turn = None;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |c| {
+        c.remote_queue.paused = false;
+        c.remote_queue.awaiting_turn = None;
+    })
+    .await;
     auth.controller
         .auth
         .lock_state()
@@ -1970,37 +1731,13 @@ async fn remote_queue_auto_sends_one_in_order_and_respects_stop_and_revocation()
 async fn desktop_queue_auto_sends_without_remote_access_and_stops_with_desktop() {
     let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
     let auth = crate::tests::desktop_authorization(auth).await;
-    for id in ["B", "C"] {
-        service
-            .command("send", &payload(&c, id), &auth)
-            .await
-            .unwrap();
-    }
-    let idle = |saved: &mut Saved| {
-        let current = saved.conversations.get_mut(&c.id).unwrap();
-        current.native_status = json!({"tempo":"idle"});
-        current.queued_messages.clear();
-        current.turns.last_mut().unwrap()["status"] = json!("completed");
-        Ok(())
-    };
-    service.change(idle).await.unwrap();
+    enqueue_messages(&service, &c, &auth, &["B", "C"]).await;
+    set_conversation_idle_cleared(&service, &c.id).await;
     service.drain_remote_queues().await;
     assert_eq!(calls.lock().await.len(), 1);
     assert_eq!(calls.lock().await[0]["client_id"], "B");
-    service.change(idle).await.unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current
-                .turns
-                .push(json!({"id":"B","status":"completed","_nativeDone":true,"items":[]}));
-            current
-                .remote_queue
-                .observe_turns(&current.turns, &current.native_status);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    set_conversation_idle_cleared(&service, &c.id).await;
+    complete_turn_and_observe(&service, &c.id, "B").await;
     auth.controller.auth.set_desktop_running_for_test(false);
     service.drain_remote_queues().await;
     assert_eq!(calls.lock().await.len(), 1, "本机入口停止后不能继续派发");
@@ -2010,12 +1747,7 @@ async fn desktop_queue_auto_sends_without_remote_access_and_stops_with_desktop()
 async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() {
     for resend in [false, true] {
         let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
-        for id in ["B", "C", "D"] {
-            service
-                .command("send", &payload(&c, id), &auth)
-                .await
-                .unwrap();
-        }
+        enqueue_messages(&service, &c, &auth, &["B", "C", "D"]).await;
         let original = service
             .conversation(&c.id)
             .await
@@ -2032,56 +1764,22 @@ async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() 
             )
             .await
             .unwrap();
-        let finish_current = |saved: &mut Saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.queued_messages.clear();
-            if let Some(client) = current.remote_queue.awaiting_turn.clone() {
-                current
-                    .turns
-                    .push(json!({"id":client,"status":"completed","_nativeDone":true,"items":[]}));
-            } else {
-                current.turns.last_mut().unwrap()["status"] = json!("completed");
-            }
-            current
-                .remote_queue
-                .observe_turns(&current.turns, &current.native_status);
-            Ok(())
-        };
-        service.change(finish_current).await.unwrap();
+        finish_current_turn_idle(&service, &c.id).await;
         for state in ["paused", "unknown", "sending"] {
-            service
-                .change(|saved| {
-                    saved
-                        .conversations
-                        .get_mut(&c.id)
-                        .unwrap()
-                        .remote_queue
-                        .messages[1]
-                        .state = state.into();
-                    Ok(())
-                })
-                .await
-                .unwrap();
+            mutate_conversation(&service, &c.id, |current| {
+                current.remote_queue.messages[1].state = state.into();
+            })
+            .await;
             service.drain_remote_queues().await;
             assert!(
                 calls.lock().await.is_empty(),
                 "跳过编辑草稿不能跳过暂停、发送中或未知结果"
             );
         }
-        service
-            .change(|saved| {
-                saved
-                    .conversations
-                    .get_mut(&c.id)
-                    .unwrap()
-                    .remote_queue
-                    .messages[1]
-                    .state = "queued".into();
-                Ok(())
-            })
-            .await
-            .unwrap();
+        mutate_conversation(&service, &c.id, |current| {
+            current.remote_queue.messages[1].state = "queued".into();
+        })
+        .await;
         service.drain_remote_queues().await;
         assert_eq!(calls.lock().await[0]["client_id"], "C");
         assert_eq!(
@@ -2116,10 +1814,10 @@ async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() 
                     .collect::<Vec<_>>(),
                 ["B", "D"]
             );
-            service.change(finish_current).await.unwrap();
+            finish_current_turn_idle(&service, &c.id).await;
             service.drain_remote_queues().await;
         }
-        service.change(finish_current).await.unwrap();
+        finish_current_turn_idle(&service, &c.id).await;
         service.drain_remote_queues().await;
         assert_eq!(
             calls
@@ -2140,12 +1838,7 @@ async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() 
 #[tokio::test]
 async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_images() {
     let (directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let image = json!({"name":"test.png","mime":"image/png","size":png.get_ref().len(),
-        "dataUrl":format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(png.get_ref()))});
+    let image = solid_png_attachment("test.png");
     let source = image_source(&image);
     for id in ["B", "C", "D"] {
         let mut input = payload(&c, id);
@@ -2277,10 +1970,7 @@ async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_ima
         current.remote_queue.messages[1].payload
     );
     assert_eq!(
-        service
-            .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"B"}))
-            .await
-            .unwrap()["deliveryState"],
+        read_send_state(&service, &c.id, "B").await["deliveryState"],
         "queued"
     );
     assert!(calls.lock().await.is_empty());
@@ -2288,23 +1978,9 @@ async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_ima
 
 #[test]
 fn unconfirmed_intent_is_not_native_acceptance_and_dispatching_restarts_as_unknown() {
-    let message = Message {
-        native_command_id: None,
-        since: 0,
-        compact: false,
-        id: "C".into(),
-        payload: json!({"clientUserMessageId":"C","prompt":"C"}),
-        created_at: 1,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: "sending".into(),
-        direct: false,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: Some(json!({"clientUserMessageId":"C","deliveryConfirmed":false})),
-        native_edit: None,
-    };
+    let mut message = queued_message("C", "C", 1);
+    message.state = "sending".into();
+    message.native_intent = Some(json!({"clientUserMessageId":"C","deliveryConfirmed":false}));
     let mut queue = RemoteQueue {
         messages: vec![message],
         ..Default::default()
@@ -2327,19 +2003,8 @@ fn unconfirmed_intent_is_not_native_acceptance_and_dispatching_restarts_as_unkno
 #[tokio::test]
 async fn pausing_an_idle_remote_queue_does_not_interrupt_a_completed_reply_or_touch_cli() {
     let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
-    service
-        .command("send", &payload(&c, "B"), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let c = saved.conversations.get_mut(&c.id).unwrap();
-            c.native_status = json!({"tempo":"idle"});
-            c.turns[0]["status"] = json!("completed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["B"]).await;
+    set_conversation_idle(&service, &c.id).await;
     let result = service
         .command("stop", &json!({"threadId":c.id}), &auth)
         .await
@@ -2352,23 +2017,12 @@ async fn pausing_an_idle_remote_queue_does_not_interrupt_a_completed_reply_or_to
 }
 
 fn tracked(id: &str, state: &str, since: u64, compact: bool) -> Message {
-    Message {
-        native_command_id: None,
-        compact,
-        id: id.into(),
-        payload: json!({"clientUserMessageId":id,"prompt":id}),
-        created_at: since,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: state.into(),
-        direct: true,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
-        since,
-    }
+    let mut message = queued_message(id, id, since);
+    message.compact = compact;
+    message.state = state.into();
+    message.direct = true;
+    message.since = since;
+    message
 }
 
 #[test]
@@ -2399,23 +2053,11 @@ fn receipt_recovery_preserves_unknown_messages_regardless_of_age() {
 #[tokio::test]
 async fn receipt_from_legacy_timeout_is_not_proof_of_non_delivery() {
     let (_directory, _auth_directory, service, c, _auth, _calls, _replies) = fixture().await;
-    service
-        .change(|saved| {
-            saved
-                .conversations
-                .get_mut(&c.id)
-                .unwrap()
-                .remote_queue
-                .abandoned
-                .insert("old".into(), 1);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let state = service
-        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"old"}))
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        current.remote_queue.abandoned.insert("old".into(), 1);
+    })
+    .await;
+    let state = read_send_state(&service, &c.id, "old").await;
     assert_eq!(state["deliveryState"], "unknown");
     assert_eq!(state["confirmed"], false);
 }
@@ -2423,27 +2065,10 @@ async fn receipt_from_legacy_timeout_is_not_proof_of_non_delivery() {
 #[tokio::test]
 async fn an_idle_unknown_message_keeps_its_receipt_and_does_not_allow_resend() {
     let (_directory, _auth_directory, service, c, auth, calls, _replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "old"), &auth)
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["old"]).await;
     // 原生已经空闲且长期没有接收记录，仍不足以证明此消息未送达。
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            let message = &mut current.remote_queue.messages[0];
-            message.state = "unknown".into();
-            message.since = now_ms() - 1_000;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let state = service
-        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"old"}))
-        .await
-        .unwrap();
+    set_idle_unknown_message(&service, &c.id, 1_000, false).await;
+    let state = read_send_state(&service, &c.id, "old").await;
     assert_eq!(state["deliveryState"], "unknown");
     assert!(
         service
@@ -2453,21 +2078,14 @@ async fn an_idle_unknown_message_keeps_its_receipt_and_does_not_allow_resend() {
         "不能越过未知消息"
     );
 
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            // 年龄取 since 与创建时间中较晚者，两者都要调早。
-            let message = &mut current.remote_queue.messages[0];
-            message.since = now_ms() - 600_000;
-            message.created_at = message.since;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let state = service
-        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"old"}))
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        // 年龄取 since 与创建时间中较晚者，两者都要调早。
+        let message = &mut current.remote_queue.messages[0];
+        message.since = now_ms() - 600_000;
+        message.created_at = message.since;
+    })
+    .await;
+    let state = read_send_state(&service, &c.id, "old").await;
     assert_eq!(state["deliveryState"], "unknown");
     assert_eq!(state["confirmed"], false);
     let current = service.conversation(&c.id).await.unwrap();
@@ -2488,42 +2106,17 @@ async fn an_idle_unknown_message_keeps_its_receipt_and_does_not_allow_resend() {
 #[tokio::test]
 async fn a_late_native_receipt_resolves_the_original_unknown_message() {
     let (_directory, _auth_directory, service, c, auth, _calls, _replies) = fixture().await;
-    service
-        .command("send", &payload(&c, "late"), &auth)
-        .await
-        .unwrap();
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current.native_status = json!({"tempo":"idle"});
-            current.turns[0]["status"] = json!("completed");
-            let message = &mut current.remote_queue.messages[0];
-            message.state = "unknown".into();
-            message.since = now_ms() - 600_000;
-            message.created_at = message.since;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let closed = service
-        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"late"}))
-        .await
-        .unwrap();
+    enqueue_messages(&service, &c, &auth, &["late"]).await;
+    set_idle_unknown_message(&service, &c.id, 600_000, true).await;
+    let closed = read_send_state(&service, &c.id, "late").await;
     assert_eq!(closed["deliveryState"], "unknown");
-    service
-        .change(|saved| {
-            let current = saved.conversations.get_mut(&c.id).unwrap();
-            current
-                .native_clients
-                .insert("native-late".into(), "late".into());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let state = service
-        .queue_send_state(&json!({"threadId":c.id,"clientUserMessageId":"late"}))
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |current| {
+        current
+            .native_clients
+            .insert("native-late".into(), "late".into());
+    })
+    .await;
+    let state = read_send_state(&service, &c.id, "late").await;
     assert_eq!(state["deliveryState"], "accepted");
     assert_eq!(state["confirmed"], true);
 }
@@ -2549,22 +2142,11 @@ async fn a_forced_stop_is_reported_while_a_normal_stop_is_not() {
 
 #[test]
 fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fifo() {
-    let make = |id: &str, prompt: &str, created_at: u64, compact: bool, direct: bool| Message {
-        native_command_id: None,
-        since: 0,
-        compact,
-        id: id.into(),
-        payload: json!({"prompt": prompt, "clientUserMessageId": id}),
-        created_at,
-        device_id: "device".into(),
-        key_id: "key".into(),
-        state: "queued".into(),
-        direct,
-        steer: false,
-        reason: String::new(),
-        manual_paused: false,
-        native_intent: None,
-        native_edit: None,
+    let make = |id: &str, prompt: &str, created_at: u64, compact: bool, direct: bool| {
+        let mut message = queued_message(id, prompt, created_at);
+        message.compact = compact;
+        message.direct = direct;
+        message
     };
     let mut queue = RemoteQueue {
         messages: vec![
@@ -2848,12 +2430,7 @@ async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_w
             "字符串 needs='input needed' 必须判定为等待交互"
         );
     }
-    let steer_err = service
-        .command(
-            "steerQueued",
-            &json!({"threadId": c.id, "messageId": "Q1"}),
-            &auth,
-        )
+    let steer_err = steer_queued_cmd(&service, &c.id, &json!("Q1"), &auth)
         .await
         .unwrap_err();
     assert_eq!(
@@ -2878,22 +2455,16 @@ fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
         awaiting_started: true,
         ..Default::default()
     };
-    let make_msg = |id: &str, state: &str, manual: bool, reason: &str| Message {
-        compact: false,
-        id: id.into(),
-        payload: json!({"prompt": id}),
-        created_at: 1,
-        device_id: "dev-a".into(),
-        key_id: "key-a".into(),
-        state: state.into(),
-        manual_paused: manual,
-        reason: reason.into(),
-        since: 10,
-        steer: false,
-        direct: false,
-        native_intent: None,
-        native_edit: None,
-        native_command_id: None,
+    let make_msg = |id: &str, state: &str, manual: bool, reason: &str| {
+        let mut message = queued_message(id, id, 1);
+        message.payload = json!({"prompt": id});
+        message.device_id = "dev-a".into();
+        message.key_id = "key-a".into();
+        message.state = state.into();
+        message.manual_paused = manual;
+        message.reason = reason.into();
+        message.since = 10;
+        message
     };
     queue
         .messages
@@ -3027,21 +2598,9 @@ async fn restricted_steer_error_code_rolls_back_normal_steer_but_pauses_compact(
     // 1) 普通手动引导收到 409/STEER_RESTRICTED：必须无损回滚为 queued，绝不暂停整队或污染兄弟项。
     {
         let (_directory, _auth_directory, service, c, auth, _calls, replies) = fixture().await;
-        service
-            .command("send", &payload(&c, "B"), &auth)
-            .await
-            .unwrap();
-        service
-            .command("send", &payload(&c, "C"), &auth)
-            .await
-            .unwrap();
+        enqueue_messages(&service, &c, &auth, &["B", "C"]).await;
         replies.lock().await.push_back(Reply::SteerRestricted);
-        let failure = service
-            .command(
-                "steerQueued",
-                &json!({"threadId": c.id, "messageId": "B"}),
-                &auth,
-            )
+        let failure = steer_queued_cmd(&service, &c.id, &json!("B"), &auth)
             .await
             .unwrap_err();
         let api = failure.downcast_ref::<ApiError>().unwrap();
@@ -3063,30 +2622,11 @@ async fn restricted_steer_error_code_rolls_back_normal_steer_but_pauses_compact(
     // 2) compact 即使携带 STEER_RESTRICTED 或普通 409 拒绝，都必须暂停队列保护后续消息不越过压缩边界。
     for reply in [Reply::SteerRestricted, Reply::Rejected] {
         let (_directory, _auth_directory, service, c, auth, _calls, replies) = fixture().await;
-        let compact = service
-            .command("compact", &json!({"threadId": c.id}), &auth)
-            .await
-            .unwrap();
-        service
-            .command("send", &payload(&c, "follower"), &auth)
-            .await
-            .unwrap();
-        service
-            .change(|saved| {
-                let current = saved.conversations.get_mut(&c.id).unwrap();
-                current.native_status = json!({"tempo": "idle"});
-                current.turns[0]["status"] = json!("completed");
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let compact = enqueue_compact(&service, &c.id, &auth).await;
+        enqueue_messages(&service, &c, &auth, &["follower"]).await;
+        set_conversation_idle(&service, &c.id).await;
         replies.lock().await.push_back(reply);
-        let failure = service
-            .command(
-                "steerQueued",
-                &json!({"threadId": c.id, "messageId": compact["messageId"]}),
-                &auth,
-            )
+        let failure = steer_queued_cmd(&service, &c.id, &compact["messageId"], &auth)
             .await
             .unwrap_err();
         assert_eq!(

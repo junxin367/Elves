@@ -470,6 +470,10 @@ fn summary_sse(summary: &str) -> String {
         }],
         "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
     });
+    completed_sse_for(&response)
+}
+
+fn completed_sse_for(response: &Value) -> String {
     format!(
         "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
         serde_json::to_string(&json!({
@@ -478,6 +482,93 @@ fn summary_sse(summary: &str) -> String {
         }))
         .unwrap()
     )
+}
+
+fn bridge_assistant_output(text: &str) -> Value {
+    json!({
+        "id": "msg_bridge",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": text, "annotations": [] }]
+    })
+}
+
+fn bridge_default_usage() -> Value {
+    json!({ "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 })
+}
+
+fn bridge_response_json(output: Vec<Value>, usage: Option<Value>) -> Value {
+    let mut response = json!({
+        "id": "resp_bridge",
+        "object": "response",
+        "created_at": 123,
+        "status": "completed",
+        "model": "claude-sonnet-5",
+        "output": output
+    });
+    if let Some(usage) = usage {
+        response["usage"] = usage;
+    }
+    response
+}
+
+fn encode_v3_compaction_item(summary: &str, retained_tail: Vec<Value>) -> Value {
+    let payload = StructuredLocalCompactionPayload {
+        summary: summary.to_string(),
+        retained_tail,
+    };
+    synthetic_structured_compaction_item(&format!(
+        "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
+        serde_json::to_string(&payload).unwrap()
+    ))
+}
+
+fn user_image_message(text: &str, image_url: &str) -> Value {
+    let mut msg = user_message(text);
+    msg["content"].as_array_mut().unwrap().push(json!({
+        "type": "input_image",
+        "image_url": image_url
+    }));
+    msg
+}
+
+fn run_layered_v3_compaction(
+    mut input: Vec<Value>,
+    retain_tokens: u32,
+    summary: &str,
+) -> (LayeredCompactionResult, StructuredLocalCompactionPayload) {
+    input.push(compaction_prompt_item());
+    let request = json!({ "input": input });
+    let result = apply_layered_compaction_to_responses_sse(
+        &request,
+        true,
+        retain_tokens,
+        summary_sse(summary),
+    );
+    assert!(result.triggered);
+    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
+        .expect("trimmed compaction response");
+    let encoded = extract_message_text(&response).expect("structured payload text");
+    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    (result, payload)
+}
+
+fn assert_prompt_only_keeps_recent_items(trigger: Value, rewrite: impl FnOnce(&Value) -> Value) {
+    let request = json!({
+        "input": [
+            user_message("earlier request"),
+            assistant_message("recent answer"),
+            user_message("recent request"),
+            trigger
+        ]
+    });
+    let rewritten = rewrite(&request);
+    let input = rewritten["input"].as_array().unwrap();
+    assert_eq!(&input[..3], &request["input"].as_array().unwrap()[..3]);
+    assert_eq!(
+        item_text(input.last().unwrap()),
+        compaction_instruction("CUSTOM PROMPT")
+    );
 }
 
 #[test]
@@ -576,28 +667,13 @@ fn remote_compaction_v2_bridge_uses_project_default_for_blank_override() {
 
 #[test]
 fn remote_compaction_v2_response_contains_exactly_one_compaction_item() {
-    let source = json!({
-        "id": "resp_bridge",
-        "object": "response",
-        "created_at": 123,
-        "status": "completed",
-        "model": "claude-sonnet-5",
-        "output": [
-            {
-                "id": "msg_bridge",
-                "type": "message",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": "<summary>SUMMARY</summary>", "annotations": [] }]
-            },
-            {
-                "type": "function_call",
-                "call_id": "call_unexpected",
-                "name": "exec_command",
-                "arguments": "{}"
-            }
+    let source = bridge_response_json(
+        vec![
+            bridge_assistant_output("<summary>SUMMARY</summary>"),
+            function_call_item("call_unexpected", "exec_command"),
         ],
-        "usage": { "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 }
-    });
+        Some(bridge_default_usage()),
+    );
     let rewritten = rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
         .expect("V2 response should be rewritten");
     assert_eq!(rewritten["status"], "failed");
@@ -650,19 +726,10 @@ fn remote_compaction_v2_uses_layered_tail_when_enabled() {
             { "type": "compaction_trigger" }
         ]
     });
-    let source = json!({
-        "id": "resp_bridge",
-        "object": "response",
-        "created_at": 123,
-        "status": "completed",
-        "model": "claude-sonnet-5",
-        "output": [{
-            "id": "msg_bridge",
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": "<summary>SUMMARY</summary>", "annotations": [] }]
-        }]
-    });
+    let source = bridge_response_json(
+        vec![bridge_assistant_output("<summary>SUMMARY</summary>")],
+        None,
+    );
     let rewritten = rewrite_remote_compaction_v2_response_with_layered_compaction(
         &request,
         &source,
@@ -726,20 +793,10 @@ fn remote_compaction_v2_sse_emits_only_one_done_output_item() {
 
 #[test]
 fn remote_compaction_v2_without_summary_fails_closed() {
-    let source = json!({
-        "id": "resp_bridge",
-        "object": "response",
-        "created_at": 123,
-        "status": "completed",
-        "model": "claude-sonnet-5",
-        "output": [{
-            "type": "function_call",
-            "call_id": "call_only",
-            "name": "exec_command",
-            "arguments": "{}"
-        }],
-        "usage": { "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 }
-    });
+    let source = bridge_response_json(
+        vec![function_call_item("call_only", "exec_command")],
+        Some(bridge_default_usage()),
+    );
     let rewritten = rewrite_remote_compaction_v2_response(&remote_compaction_v2_request(), &source)
         .expect("V2 completed response must never fall back to ordinary outputs");
     assert_eq!(rewritten["status"], "failed");
@@ -752,28 +809,11 @@ fn remote_compaction_v2_without_summary_fails_closed() {
 
 #[test]
 fn remote_compaction_v2_sse_without_summary_emits_failed_terminal_event() {
-    let response = json!({
-        "id": "resp_bridge",
-        "object": "response",
-        "created_at": 123,
-        "status": "completed",
-        "model": "claude-sonnet-5",
-        "output": [{
-            "type": "function_call",
-            "call_id": "call_only",
-            "name": "exec_command",
-            "arguments": "{}"
-        }],
-        "usage": { "input_tokens": 100, "output_tokens": 10, "total_tokens": 110 }
-    });
-    let source = format!(
-        "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
-        serde_json::to_string(&json!({
-            "type": "response.completed",
-            "response": response
-        }))
-        .unwrap()
+    let response = bridge_response_json(
+        vec![function_call_item("call_only", "exec_command")],
+        Some(bridge_default_usage()),
     );
+    let source = completed_sse_for(&response);
     let rewritten =
         rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
             .expect("V2 SSE must fail closed");
@@ -989,45 +1029,20 @@ fn legacy_layered_request_uses_effective_prompt_and_preserves_tools() {
 
 #[test]
 fn legacy_prompt_only_keeps_recent_original_items_in_summary_request() {
-    let request = json!({
-        "input": [
-            user_message("earlier request"),
-            assistant_message("recent answer"),
-            user_message("recent request"),
-            compaction_prompt_item()
-        ]
+    assert_prompt_only_keeps_recent_items(compaction_prompt_item(), |request| {
+        prepare_legacy_layered_compaction_request_with_options(request, "CUSTOM PROMPT", false)
     });
-    let rewritten =
-        prepare_legacy_layered_compaction_request_with_options(&request, "CUSTOM PROMPT", false);
-    let input = rewritten["input"].as_array().unwrap();
-    assert_eq!(&input[..3], &request["input"].as_array().unwrap()[..3]);
-    assert_eq!(
-        item_text(input.last().unwrap()),
-        compaction_instruction("CUSTOM PROMPT")
-    );
 }
 
 #[test]
 fn bridged_remote_prompt_only_keeps_recent_original_items() {
-    let request = json!({
-        "input": [
-            user_message("earlier request"),
-            assistant_message("recent answer"),
-            user_message("recent request"),
-            { "type": "compaction_trigger" }
-        ]
+    assert_prompt_only_keeps_recent_items(json!({ "type": "compaction_trigger" }), |request| {
+        prepare_remote_compaction_v2_bridge_request_with_options(
+            request,
+            Some("CUSTOM PROMPT"),
+            false,
+        )
     });
-    let rewritten = prepare_remote_compaction_v2_bridge_request_with_options(
-        &request,
-        Some("CUSTOM PROMPT"),
-        false,
-    );
-    let input = rewritten["input"].as_array().unwrap();
-    assert_eq!(&input[..3], &request["input"].as_array().unwrap()[..3]);
-    assert_eq!(
-        item_text(input.last().unwrap()),
-        compaction_instruction("CUSTOM PROMPT")
-    );
 }
 
 #[test]
@@ -1111,13 +1126,59 @@ fn disabled_returns_unchanged() {
     assert_eq!(result.sse_text, sse);
 }
 
-fn function_call_item(call_id: &str, name: &str) -> Value {
+fn function_call_with_args(call_id: &str, name: &str, arguments: &str) -> Value {
     json!({
         "type": "function_call",
         "call_id": call_id,
         "name": name,
-        "arguments": "{}"
+        "arguments": arguments
     })
+}
+
+fn function_call_item(call_id: &str, name: &str) -> Value {
+    function_call_with_args(call_id, name, "{}")
+}
+
+fn tool_search_call_item(call_id: &str, query: &str) -> Value {
+    json!({
+        "type": "tool_search_call",
+        "call_id": call_id,
+        "status": "completed",
+        "execution": "client",
+        "arguments": { "query": query }
+    })
+}
+
+fn tool_search_output_item(
+    call_id: &str,
+    output_text: Option<&str>,
+    namespace: &str,
+    ns_desc: &str,
+    fn_name: &str,
+    fn_desc: &str,
+    parameters: Value,
+) -> Value {
+    let mut item = json!({
+        "type": "tool_search_output",
+        "call_id": call_id,
+        "status": "completed",
+        "execution": "client",
+        "tools": [{
+            "type": "namespace",
+            "name": namespace,
+            "description": ns_desc,
+            "tools": [{
+                "type": "function",
+                "name": fn_name,
+                "description": fn_desc,
+                "parameters": parameters
+            }]
+        }]
+    });
+    if let Some(text) = output_text {
+        item["output"] = json!(text);
+    }
+    item
 }
 
 fn function_call_output_item(call_id: &str, output: &str) -> Value {
@@ -1186,29 +1247,18 @@ fn structured_payload_preserves_anchor_user_and_tool_items_exactly() {
     ]);
     let call = function_call_item("call_1", "shell_command");
     let output = function_call_output_item("call_1", "probe ready");
-    let request = json!({
-        "input": [
+    let (result, payload) = run_layered_v3_compaction(
+        vec![
             user_message("更早历史"),
             anchor.clone(),
             user.clone(),
             call.clone(),
             output.clone(),
-            compaction_prompt_item()
-        ]
-    });
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         DEFAULT_RETAIN_TOKENS,
-        summary_sse("较早历史摘要"),
+        "较早历史摘要",
     );
-    assert!(result.triggered);
     assert_eq!(result.retained_items, 4);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("structured legacy response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
-
     assert_eq!(payload.summary, "较早历史摘要");
     assert_eq!(
         payload.retained_tail,
@@ -1228,27 +1278,17 @@ fn structured_payload_retains_reasoning_with_the_assistant_tail() {
     let commentary = assistant_message("正在整理结果");
     let anchor = assistant_message("上一轮回答");
     let user = user_message("继续处理");
-    let request = json!({
-        "input": [
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             user_message("更早历史"),
             reasoning.clone(),
             commentary.clone(),
             anchor.clone(),
             user.clone(),
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         DEFAULT_RETAIN_TOKENS,
-        summary_sse("较早历史摘要"),
+        "较早历史摘要",
     );
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("structured response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert!(payload.retained_tail.contains(&reasoning));
     assert_eq!(
@@ -1270,14 +1310,10 @@ fn expansion_removes_codex_user_duplicate_and_restores_original_order() {
     });
     let call = function_call_item("call_1", "shell_command");
     let output = function_call_output_item("call_1", "probe ready");
-    let payload = StructuredLocalCompactionPayload {
-        summary: "较早历史摘要".to_string(),
-        retained_tail: vec![anchor.clone(), user.clone(), call.clone(), output.clone()],
-    };
-    let item = synthetic_structured_compaction_item(&format!(
-        "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
-        serde_json::to_string(&payload).unwrap()
-    ));
+    let item = encode_v3_compaction_item(
+        "较早历史摘要",
+        vec![anchor.clone(), user.clone(), call.clone(), output.clone()],
+    );
     let request = json!({
         "input": [
             user_message("更早保留的 user"),
@@ -1304,11 +1340,7 @@ fn expansion_removes_codex_user_duplicate_and_restores_original_order() {
 
 #[test]
 fn upstream_context_expansion_prunes_old_non_gpt_users_and_images() {
-    let mut old_image = user_message("旧截图");
-    old_image["content"].as_array_mut().unwrap().push(json!({
-        "type": "input_image",
-        "image_url": "data:image/png;base64,OLD_IMAGE_BYTES"
-    }));
+    let old_image = user_image_message("旧截图", "data:image/png;base64,OLD_IMAGE_BYTES");
     let canonical_context = json!({
         "type": "message",
         "role": "user",
@@ -1347,11 +1379,7 @@ fn upstream_context_expansion_prunes_old_non_gpt_users_and_images() {
 
 #[test]
 fn upstream_assistant_expansion_keeps_only_a_text_user_anchor() {
-    let mut old_image = user_message("旧截图");
-    old_image["content"].as_array_mut().unwrap().push(json!({
-        "type": "input_image",
-        "image_url": "data:image/png;base64,OLD_IMAGE_BYTES"
-    }));
+    let old_image = user_image_message("旧截图", "data:image/png;base64,OLD_IMAGE_BYTES");
     let request = json!({
         "model": "deepseek-v4.1-flash",
         "input": [
@@ -1375,11 +1403,7 @@ fn upstream_assistant_expansion_keeps_only_a_text_user_anchor() {
 
 #[test]
 fn upstream_compaction_expansion_uses_the_same_history_as_normal_requests() {
-    let mut old_image = user_message("压缩前截图");
-    old_image["content"].as_array_mut().unwrap().push(json!({
-        "type": "input_image",
-        "image_url": "data:image/png;base64,CACHE_PREFIX_IMAGE"
-    }));
+    let old_image = user_image_message("压缩前截图", "data:image/png;base64,CACHE_PREFIX_IMAGE");
     let request = json!({
         "model": "claude-sonnet-5",
         "input": [
@@ -1539,11 +1563,7 @@ fn repeated_compaction_does_not_retain_files_from_before_the_previous_checkpoint
 
 #[test]
 fn upstream_expansion_does_not_prune_gpt_native_history() {
-    let mut old_image = user_message("GPT 历史截图");
-    old_image["content"].as_array_mut().unwrap().push(json!({
-        "type": "input_image",
-        "image_url": "data:image/png;base64,GPT_IMAGE"
-    }));
+    let old_image = user_image_message("GPT 历史截图", "data:image/png;base64,GPT_IMAGE");
     let request = json!({
         "model": "gpt-5.6-sol",
         "input": [
@@ -1570,14 +1590,7 @@ fn upstream_v3_expansion_restores_retained_tail_once_after_pruning() {
             "content_item_kinds": ["multi_agent.mode_instructions"]
         }
     });
-    let payload = StructuredLocalCompactionPayload {
-        summary: "较早历史摘要".to_string(),
-        retained_tail: vec![retained.clone()],
-    };
-    let item = synthetic_structured_compaction_item(&format!(
-        "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
-        serde_json::to_string(&payload).unwrap()
-    ));
+    let item = encode_v3_compaction_item("较早历史摘要", vec![retained.clone()]);
     let request = json!({
         "model": "claude-opus-5",
         "input": [
@@ -1606,32 +1619,22 @@ fn upstream_v3_expansion_restores_retained_tail_once_after_pruning() {
 fn oversized_text_tool_output_is_trimmed_without_breaking_pair() {
     let huge_output = format!("BEGIN\n{}\nEND", "界".repeat(30_000));
     let call = function_call_item("call_1", "shell_command");
-    let request = json!({
-        "input": [
+    let (result, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("推荐方案"),
             user_message("按推荐处理"),
             call.clone(),
             function_call_output_item("call_1", &huge_output),
-            compaction_prompt_item()
-        ]
-    });
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
     assert!(!result.sse_text.contains("response.failed"));
     assert!(
         !result
             .sse_text
             .contains("local_compaction_retained_tail_too_large")
     );
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.summary, "SUMMARY");
     assert_eq!(payload.retained_tail.len(), 4);
@@ -1643,11 +1646,7 @@ fn oversized_text_tool_output_is_trimmed_without_breaking_pair() {
         .expect("text output remains text");
     assert!(trimmed.starts_with("BEGIN"));
     assert!(trimmed.ends_with("END"));
-    let marker = trimmed
-        .lines()
-        .find(|line| line.starts_with("<truncated:"))
-        .expect("trimmed tool output must carry a short marker");
-    assert_short_marker(marker, "tool");
+    assert_short_marker(short_marker_in(trimmed), "tool");
     assert!(
         trimmed.chars().count() < huge_output.chars().count(),
         "tool output details must actually be reduced"
@@ -1680,36 +1679,20 @@ fn image_tool_output_from_failed_session_is_replaced_with_text_marker() {
         }],
         "internal_chat_message_metadata_passthrough": { "turn_id": "turn-session" }
     });
-    let request = json!({
-        "input": [
-            assistant_message("亲自验收视觉效果"),
-            user_message("继续"),
-            call.clone(),
-            output,
-            assistant_message("视觉验收通过"),
-            compaction_prompt_item()
-        ]
-    });
-
+    let input = vec![
+        assistant_message("亲自验收视觉效果"),
+        user_message("继续"),
+        call.clone(),
+        output,
+        assistant_message("视觉验收通过"),
+    ];
     assert!(
-        estimate_json_value_tokens(&Value::Array(
-            request["input"].as_array().unwrap()[..5].to_vec()
-        )) > u64::from(MIN_RETAIN_TOKENS),
+        estimate_json_value_tokens(&Value::Array(input.clone())) > u64::from(MIN_RETAIN_TOKENS),
         "fixture must reproduce an oversized retained tail"
     );
 
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
-        MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
-    );
-    assert!(result.triggered);
+    let (result, payload) = run_layered_v3_compaction(input, MIN_RETAIN_TOKENS, "SUMMARY");
     assert!(!result.sse_text.contains("response.failed"));
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail.len(), 5);
     assert_eq!(payload.retained_tail[2], call);
@@ -1750,28 +1733,17 @@ fn oversized_tool_arguments_are_preserved_even_when_tail_exceeds_target() {
         "arguments": arguments
     });
     let output = function_call_output_item("call_patch", "Done!");
-    let request = json!({
-        "input": [
+    let (result, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("开始修改"),
             user_message("继续"),
             call.clone(),
             output.clone(),
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
     assert!(!result.sse_text.contains("response.failed"));
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(
         payload.retained_tail[2], call,
@@ -1792,27 +1764,16 @@ fn oversized_legacy_tool_result_preserves_nested_tool_use_id() {
         "call_legacy",
         json!(format!("BEGIN\n{}\nEND", "界".repeat(30_000))),
     );
-    let request = json!({
-        "input": [
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("开始查询"),
             user_message("继续"),
             call.clone(),
             output,
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail[2], call);
     let trimmed_result = &payload.retained_tail[3];
@@ -1826,11 +1787,7 @@ fn oversized_legacy_tool_result_preserves_nested_tool_use_id() {
         .expect("legacy result content remains nested text");
     assert!(trimmed.starts_with("BEGIN"));
     assert!(trimmed.ends_with("END"));
-    let marker = trimmed
-        .lines()
-        .find(|line| line.starts_with("<truncated:"))
-        .expect("legacy result must carry a short marker");
-    assert_short_marker(marker, "tool");
+    assert_short_marker(short_marker_in(trimmed), "tool");
     assert!(
         estimate_json_value_tokens(&Value::Array(payload.retained_tail))
             <= u64::from(MIN_RETAIN_TOKENS)
@@ -1845,27 +1802,16 @@ fn oversized_legacy_tool_call_input_is_preserved_even_when_tail_exceeds_target()
         json!({ "query": format!("BEGIN{}END", "x".repeat(100_000)) }),
     );
     let output = legacy_tool_result_item("call_legacy", json!("found"));
-    let request = json!({
-        "input": [
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("开始查询"),
             user_message("继续"),
             call.clone(),
             output.clone(),
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(
         payload.retained_tail[2], call,
@@ -1895,51 +1841,26 @@ fn oversized_tool_search_descriptions_are_trimmed_without_losing_tool_schema() {
         "required": ["step"],
         "additionalProperties": false
     });
-    let call = json!({
-        "type": "tool_search_call",
-        "call_id": "call_search",
-        "status": "completed",
-        "execution": "client",
-        "arguments": { "query": "consensus" }
-    });
-    let output = json!({
-        "type": "tool_search_output",
-        "call_id": "call_search",
-        "status": "completed",
-        "execution": "client",
-        "tools": [{
-            "type": "namespace",
-            "name": "mcp__pal",
-            "description": format!("BEGIN_NAMESPACE{}END_NAMESPACE", "界".repeat(12_000)),
-            "tools": [{
-                "type": "function",
-                "name": "consensus",
-                "description": format!("BEGIN_TOOL{}END_TOOL", "界".repeat(12_000)),
-                "parameters": parameters.clone()
-            }]
-        }]
-    });
-    let request = json!({
-        "input": [
+    let call = tool_search_call_item("call_search", "consensus");
+    let output = tool_search_output_item(
+        "call_search",
+        None,
+        "mcp__pal",
+        &format!("BEGIN_NAMESPACE{}END_NAMESPACE", "界".repeat(12_000)),
+        "consensus",
+        &format!("BEGIN_TOOL{}END_TOOL", "界".repeat(12_000)),
+        parameters.clone(),
+    );
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("查找工具"),
             user_message("继续"),
             call.clone(),
             output,
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
 
     assert_eq!(payload.retained_tail[2], call);
     let trimmed_output = &payload.retained_tail[3];
@@ -1970,58 +1891,30 @@ fn oversized_tool_search_descriptions_are_trimmed_without_losing_tool_schema() {
 
 #[test]
 fn tool_search_output_with_output_and_tools_redacts_media_description() {
-    let call = json!({
-        "type": "tool_search_call",
-        "call_id": "call_search_media",
-        "status": "completed",
-        "execution": "client",
-        "arguments": { "query": "vision" }
-    });
-    let request = json!({
-        "input": [
+    let call = tool_search_call_item("call_search_media", "vision");
+    let output = tool_search_output_item(
+        "call_search_media",
+        Some("ok"),
+        "mcp__vision",
+        "vision namespace",
+        "inspect",
+        &format!("preview data:image/png;base64,{} done", "I".repeat(100_000)),
+        json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+    );
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("查找视觉工具"),
             user_message("继续"),
             call.clone(),
-            {
-                "type": "tool_search_output",
-                "call_id": "call_search_media",
-                "status": "completed",
-                "execution": "client",
-                "output": "ok",
-                "tools": [{
-                    "type": "namespace",
-                    "name": "mcp__vision",
-                    "description": "vision namespace",
-                    "tools": [{
-                        "type": "function",
-                        "name": "inspect",
-                        "description": format!(
-                            "preview data:image/png;base64,{} done",
-                            "I".repeat(100_000)
-                        ),
-                        "parameters": {
-                            "type": "object",
-                            "properties": {},
-                            "additionalProperties": false
-                        }
-                    }]
-                }]
-            },
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+            output,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let retained_json = serde_json::to_string(&payload.retained_tail).unwrap();
     let output = payload
         .retained_tail
@@ -2053,27 +1946,16 @@ fn embedded_data_url_tool_output_is_replaced_instead_of_partially_truncated() {
         "screenshot: data:image/png;base64,{} :done",
         "A".repeat(100_000)
     );
-    let request = json!({
-        "input": [
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("检查截图"),
             user_message("继续"),
             function_call_item("call_image", "view_image"),
             function_call_output_item("call_image", &output),
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let trimmed = payload.retained_tail[3]["output"]
         .as_str()
         .expect("media output becomes text marker");
@@ -2089,39 +1971,21 @@ fn media_output_is_redacted_but_call_arguments_stay_original() {
         "source": format!("prefix DATA:VIDEO/mp4;base64,{} suffix", "V".repeat(128))
     }))
     .unwrap();
-    let request = json!({
-        "input": [
+    let audio_out = format!("prefix data:audio/wav;base64,{} suffix", "A".repeat(128));
+    let (_, payload) = run_layered_v3_compaction(
+        vec![
             assistant_message("处理多个工具结果"),
             user_message("继续"),
             function_call_item("call_large", "shell_command"),
             function_call_output_item("call_large", &"L".repeat(100_000)),
             function_call_item("call_audio", "inspect_audio"),
-            function_call_output_item(
-                "call_audio",
-                &format!("prefix data:audio/wav;base64,{} suffix", "A".repeat(128))
-            ),
-            {
-                "type": "function_call",
-                "call_id": "call_video",
-                "name": "inspect_video",
-                "arguments": video_arguments.clone()
-            },
+            function_call_output_item("call_audio", &audio_out),
+            function_call_with_args("call_video", "inspect_video", &video_arguments),
             function_call_output_item("call_video", "ok"),
-            compaction_prompt_item()
-        ]
-    });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+        ],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     let retained_json = serde_json::to_string(&payload.retained_tail).unwrap();
 
     let audio_output = payload
@@ -2257,20 +2121,7 @@ fn multiple_large_tool_outputs_fall_back_to_marker_only_until_under_target() {
             &format!("BEGIN_{index}{}END_{index}", "界".repeat(4_000)),
         ));
     }
-    input.push(compaction_prompt_item());
-    let request = json!({ "input": input });
-
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
-        MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
-    );
-    assert!(result.triggered);
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("trimmed compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
+    let (_, payload) = run_layered_v3_compaction(input, MIN_RETAIN_TOKENS, "SUMMARY");
 
     let marker_only_outputs = payload
         .retained_tail
@@ -2386,31 +2237,17 @@ fn oversized_message_tail_redacts_images_first_and_falls_back_to_summary_only_ab
 fn oversized_non_tool_tail_uses_configured_limit_as_soft_target() {
     let anchor = assistant_message("不可裁剪的助手原文");
     let user = user_message(&"界".repeat(30_000));
-    let request = json!({
-        "input": [
-            anchor.clone(),
-            user.clone(),
-            compaction_prompt_item()
-        ]
-    });
-    let result = apply_layered_compaction_to_responses_sse(
-        &request,
-        true,
+    let (result, payload) = run_layered_v3_compaction(
+        vec![anchor.clone(), user.clone()],
         MIN_RETAIN_TOKENS,
-        summary_sse("SUMMARY"),
+        "SUMMARY",
     );
-
-    assert!(result.triggered);
     assert!(!result.sse_text.contains("response.failed"));
     assert!(
         !result
             .sse_text
             .contains("local_compaction_retained_tail_too_large")
     );
-    let response = crate::protocol_proxy::extract_terminal_response_object(&result.sse_text)
-        .expect("soft-limit compaction response");
-    let encoded = extract_message_text(&response).expect("structured payload text");
-    let payload = structured_local_compaction_payload(&encoded).expect("v3 payload should decode");
     assert_eq!(payload.retained_tail, vec![anchor, user]);
     assert!(
         estimate_json_value_tokens(&Value::Array(payload.retained_tail))
@@ -2421,17 +2258,13 @@ fn oversized_non_tool_tail_uses_configured_limit_as_soft_target() {
 
 #[test]
 fn claude_prefill_pause_depends_on_restored_tail_side() {
-    let assistant_payload = StructuredLocalCompactionPayload {
-        summary: "summary".to_string(),
-        retained_tail: vec![
+    let assistant_item = encode_v3_compaction_item(
+        "summary",
+        vec![
             user_message("按推荐处理"),
             assistant_message("已经开始执行"),
         ],
-    };
-    let assistant_item = synthetic_structured_compaction_item(&format!(
-        "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
-        serde_json::to_string(&assistant_payload).unwrap()
-    ));
+    );
     let assistant_request = json!({
         "model": "claude-sonnet-5",
         "input": [user_message("older"), assistant_item]
@@ -2465,18 +2298,14 @@ fn claude_prefill_pause_depends_on_restored_tail_side() {
         "claude-sonnet-5"
     ));
 
-    let user_payload = StructuredLocalCompactionPayload {
-        summary: "summary".to_string(),
-        retained_tail: vec![assistant_message("推荐方案"), user_message("按推荐处理")],
-    };
     let user_request = json!({
         "model": "claude-sonnet-5",
         "input": [
             user_message("older"),
-            synthetic_structured_compaction_item(&format!(
-                "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
-                serde_json::to_string(&user_payload).unwrap()
-            ))
+            encode_v3_compaction_item(
+                "summary",
+                vec![assistant_message("推荐方案"), user_message("按推荐处理")]
+            )
         ]
     });
     assert!(!local_compaction_requires_real_user(
@@ -2484,22 +2313,18 @@ fn claude_prefill_pause_depends_on_restored_tail_side() {
         "claude-sonnet-5"
     ));
 
-    let tool_payload = StructuredLocalCompactionPayload {
-        summary: "summary".to_string(),
-        retained_tail: vec![
-            user_message("按推荐处理"),
-            function_call_item("call_1", "shell_command"),
-            function_call_output_item("call_1", "ok"),
-        ],
-    };
     let tool_request = json!({
         "model": "claude-sonnet-5",
         "input": [
             user_message("older"),
-            synthetic_structured_compaction_item(&format!(
-                "{LOCAL_COMPACTION_V3_STRUCTURED_PREFIX}{}",
-                serde_json::to_string(&tool_payload).unwrap()
-            ))
+            encode_v3_compaction_item(
+                "summary",
+                vec![
+                    user_message("按推荐处理"),
+                    function_call_item("call_1", "shell_command"),
+                    function_call_output_item("call_1", "ok"),
+                ]
+            )
         ]
     });
     assert!(!local_compaction_requires_real_user(

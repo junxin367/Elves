@@ -1744,6 +1744,23 @@ mod tests {
         entry
     }
 
+    fn append_shared_index_entry(data: &Path, id: &str, summary: Value) {
+        let proto_path = data.join("jetbox_summaries_proto.pb");
+        let mut proto = fs::read(&proto_path).unwrap();
+        proto.extend(make_proto_entry(id));
+        fs::write(&proto_path, proto).unwrap();
+        let cache_path = data.join("cache/conversation_metadata.json");
+        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        cache["conversations"][id] = json!({"summary": summary});
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    }
+
+    fn set_path_readonly(path: &Path, readonly: bool) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(readonly);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
     fn build_tree_fixture(
         session_count: usize,
         steps_per_session: usize,
@@ -1752,24 +1769,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("gemini");
         let data = root.join("antigravity-cli");
-        fs::create_dir_all(data.join("conversations")).unwrap();
-        fs::create_dir_all(data.join("annotations")).unwrap();
-        fs::create_dir_all(data.join("cache")).unwrap();
+        crate::tests::init_agy_data_dirs(&data, false);
         let ids: Vec<String> = (0..session_count)
             .map(|_| uuid::Uuid::new_v4().to_string())
             .collect();
-        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                parent_conversation_id TEXT,
-                not_fully_idle INTEGER,
-                status TEXT,
-                step_count INTEGER,
-                app_data_dir TEXT
-            )",
-        )
-        .unwrap();
+        let db = crate::tests::open_agy_deletion_summaries_db(&data);
         let mut cache = json!({"version":7,"conversations":{}});
         let mut proto = Vec::new();
         for (idx, id) in ids.iter().enumerate() {
@@ -1842,14 +1846,7 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("transcript.jsonl"), b"{\"ok\":true}\n").unwrap();
         fs::write(data.join("annotations").join(format!("{id}.pbtxt")), b"a").unwrap();
-        let proto_path = data.join("jetbox_summaries_proto.pb");
-        let mut proto = fs::read(&proto_path).unwrap();
-        proto.extend(make_proto_entry(id));
-        fs::write(&proto_path, proto).unwrap();
-        let cache_path = data.join("cache/conversation_metadata.json");
-        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["conversations"][id] = json!({"summary":{"ID":id}});
-        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        append_shared_index_entry(data, id, json!({"ID": id}));
     }
 
     fn add_summary_row(data: &Path, id: &str, parent: &str) {
@@ -2076,23 +2073,40 @@ mod tests {
         assert!(data2.join("brain").join(&with_db).exists());
     }
 
+    fn substitute_fixture_ids(text: &str, ids: &serde_json::Map<String, Value>) -> String {
+        ids.iter().fold(text.to_owned(), |acc, (key, value)| {
+            acc.replace(&format!("{{{key}}}"), value.as_str().unwrap())
+        })
+    }
+
+    fn resolve_fixture_ids(list: &Value, ids: &serde_json::Map<String, Value>) -> Vec<Value> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|key| ids[key.as_str().unwrap()].clone())
+            .collect()
+    }
+
+    fn sorted_fixture_paths(list: &Value, ids: &serde_json::Map<String, Value>) -> Vec<String> {
+        let mut paths: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| substitute_fixture_ids(item.as_str().unwrap(), ids))
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// 与 `scripts/session-deletion.test.py` 读同一份夹具：本机（Rust）与 WSL（Python）两套实现
     /// 对同一目录必须给出相同的计划（ids、单文件、brain 目录）或相同的拒绝原因。
     /// 修改任一实现的计划规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
     #[test]
     fn prepare_matches_shared_fixture() {
-        let spec: Value = serde_json::from_str(include_str!(
-            "../../../../scripts/fixtures/session-deletion/agy-prepare-cases.json"
-        ))
-        .unwrap();
+        let fixture_json =
+            include_str!("../../../../scripts/fixtures/session-deletion/agy-prepare-cases.json");
+        let spec: Value = serde_json::from_str(fixture_json).unwrap();
         let ids = spec["ids"].as_object().unwrap();
-        let sub = |text: &str| {
-            let mut out = text.to_owned();
-            for (key, value) in ids {
-                out = out.replace(&format!("{{{key}}}"), value.as_str().unwrap());
-            }
-            out
-        };
         let sorted_keys = |value: &Value| -> Vec<String> {
             let mut keys: Vec<String> = value
                 .as_object()
@@ -2109,18 +2123,7 @@ mod tests {
             for (product, rows) in case["summaries"].as_object().unwrap() {
                 let dir = root.join(product);
                 fs::create_dir_all(&dir).unwrap();
-                let db = Connection::open(dir.join("conversation_summaries.db")).unwrap();
-                db.execute_batch(
-                    "CREATE TABLE conversation_summaries (
-                        conversation_id TEXT PRIMARY KEY,
-                        parent_conversation_id TEXT,
-                        not_fully_idle INTEGER,
-                        status TEXT,
-                        step_count INTEGER,
-                        app_data_dir TEXT
-                    )",
-                )
-                .unwrap();
+                let db = crate::tests::open_agy_deletion_summaries_db(&dir);
                 for row in rows.as_array().unwrap() {
                     let id = ids[row["id"].as_str().unwrap()].as_str().unwrap();
                     let parent = row["parent"]
@@ -2142,7 +2145,7 @@ mod tests {
                 }
             }
             for relative in case["files"].as_array().unwrap() {
-                let path = root.join(sub(relative.as_str().unwrap()));
+                let path = root.join(substitute_fixture_ids(relative.as_str().unwrap(), ids));
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, b"x").unwrap();
             }
@@ -2150,47 +2153,23 @@ mod tests {
                 "action": "prepare",
                 "nativeId": ids[case["target"].as_str().unwrap()],
             });
-            if let Some(extra) = case.get("extra").and_then(Value::as_array) {
-                request["extraNativeIds"] = json!(
-                    extra
-                        .iter()
-                        .map(|key| ids[key.as_str().unwrap()].clone())
-                        .collect::<Vec<_>>()
-                );
+            if let Some(extra) = case.get("extra").filter(|value| value.is_array()) {
+                request["extraNativeIds"] = json!(resolve_fixture_ids(extra, ids));
             }
             let reply = call(&root, request);
             let expect = &case["expect"];
             if expect["ok"] == true {
                 assert_eq!(reply["ok"], true, "{name}: {reply}");
-                let expected_ids: Vec<Value> = expect["ids"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|key| ids[key.as_str().unwrap()].clone())
-                    .collect();
+                let expected_ids = resolve_fixture_ids(&expect["ids"], ids);
                 assert_eq!(reply["plan"]["ids"], json!(expected_ids), "{name}");
-                let mut expected_files: Vec<String> = expect["files"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|item| sub(item.as_str().unwrap()))
-                    .collect();
-                expected_files.sort();
                 assert_eq!(
                     sorted_keys(&reply["plan"]["files"]),
-                    expected_files,
+                    sorted_fixture_paths(&expect["files"], ids),
                     "{name}"
                 );
-                let mut expected_trees: Vec<String> = expect["brainTrees"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|item| sub(item.as_str().unwrap()))
-                    .collect();
-                expected_trees.sort();
                 assert_eq!(
                     sorted_keys(&reply["plan"]["brainTrees"]),
-                    expected_trees,
+                    sorted_fixture_paths(&expect["brainTrees"], ids),
                     "{name}"
                 );
             } else {
@@ -2273,11 +2252,7 @@ mod tests {
                     b"late file",
                 )
                 .unwrap(),
-                "readonly" => {
-                    let mut perms = fs::metadata(&target_file).unwrap().permissions();
-                    perms.set_readonly(true);
-                    fs::set_permissions(&target_file, perms).unwrap();
-                }
+                "readonly" => set_path_readonly(&target_file, true),
                 _ => unreachable!(),
             }
             let failed = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
@@ -2296,9 +2271,7 @@ mod tests {
                 "{case}: staging dir must be removed"
             );
             if case == "readonly" {
-                let mut perms = fs::metadata(&target_file).unwrap().permissions();
-                perms.set_readonly(false);
-                fs::set_permissions(&target_file, perms).unwrap();
+                set_path_readonly(&target_file, false);
             }
         }
     }
@@ -2311,9 +2284,7 @@ mod tests {
             .join("brain")
             .join(&ids[0])
             .join(".system_generated/steps/0/output.txt");
-        let mut perms = fs::metadata(&ro_artifact).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&ro_artifact, perms).unwrap();
+        set_path_readonly(&ro_artifact, true);
 
         let precompact_dir = data.join("conversations_precompact");
         fs::create_dir_all(&precompact_dir).unwrap();
@@ -2391,9 +2362,7 @@ mod tests {
         let stale_file = stale_dir.join("old.txt");
         fs::write(&stale_file, b"stale").unwrap();
         // 模拟遗留暂存区中存在只读文件时仍可自愈清理，避免启动清扫永久卡死。
-        let mut perms = fs::metadata(&stale_file).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&stale_file, perms).unwrap();
+        set_path_readonly(&stale_file, true);
         fs::write(trash.join(format!("{stale}.lock")), b"").unwrap();
 
         let active = uuid::Uuid::new_v4().to_string();
@@ -2461,13 +2430,8 @@ mod tests {
         let ro_file = nested_dir.join("report.md");
         fs::write(&ro_file, b"# readonly artifact").unwrap();
 
-        let mut file_perms = fs::metadata(&ro_file).unwrap().permissions();
-        file_perms.set_readonly(true);
-        fs::set_permissions(&ro_file, file_perms).unwrap();
-
-        let mut dir_perms = fs::metadata(&nested_dir).unwrap().permissions();
-        dir_perms.set_readonly(true);
-        fs::set_permissions(&nested_dir, dir_perms).unwrap();
+        set_path_readonly(&ro_file, true);
+        set_path_readonly(&nested_dir, true);
 
         let prepared = call(&root, json!({"action": "prepare", "nativeId": id}));
         assert_eq!(prepared["ok"], true, "{prepared}");
@@ -2502,14 +2466,8 @@ mod tests {
 
         // 1) 模拟 prepare 到 execute 期间其他活跃 agy 进程并发更新共享 proto / metadata（新增无关会话条目）。
         let proto_path = data.join("jetbox_summaries_proto.pb");
-        let mut proto = fs::read(&proto_path).unwrap();
-        proto.extend(make_proto_entry(&other));
-        fs::write(&proto_path, proto).unwrap();
-
         let cache_path = data.join("cache/conversation_metadata.json");
-        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
-        cache["conversations"][&other] = json!({"summary": {"ID": other, "Title": "并发写入会话"}});
-        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        append_shared_index_entry(&data, &other, json!({"ID": other, "Title": "并发写入会话"}));
 
         // 并发更新无关会话不得中止本次删除，且必须保留并发新写入的无关会话条目。
         let deleted = call(&root, json!({"action": "delete", "plan": prepared["plan"]}));

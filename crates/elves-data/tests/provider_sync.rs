@@ -1,33 +1,148 @@
+mod common;
+
+use common::{
+    exec_batch, open_db, query_i64, query_string, query_strings, read_first_jsonl, write_jsonl,
+    write_text,
+};
 use elves_data::{
-    ProviderSyncStatus, ProviderSyncTargetSource, audit_provider_sync, load_provider_sync_targets,
-    run_provider_sync, run_provider_sync_with_target,
+    ProviderSyncResult, ProviderSyncStatus, ProviderSyncTargetSource, SessionAnomalyKind,
+    SessionRepairIssue, audit_provider_sync, load_provider_sync_targets, run_provider_sync,
+    run_provider_sync_with_target,
 };
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
-fn write_rollout(path: &Path, provider: &str, thread_id: &str, cwd: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let first = json!({
-        "type": "session_meta",
-        "payload": {
-            "id": thread_id,
-            "model_provider": provider,
-            "cwd": cwd
-        }
-    });
-    let event = json!({"type": "event_msg", "payload": {"type": "user_message"}});
-    fs::write(path, format!("{first}\n{event}\n")).unwrap();
+const UNC_WORKSPACE: &str = "\\\\?\\C:\\workspace";
+
+struct CodexHomeFixture {
+    _tmp: TempDir,
+    home: PathBuf,
 }
 
-fn write_rollout_with_providers(path: &Path, providers: &[&str], thread_id: &str, cwd: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut lines = Vec::new();
-    for provider in providers {
-        lines.push(
+impl CodexHomeFixture {
+    fn with_config(config_toml: &str) -> Self {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join(".codex");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("config.toml"), config_toml).unwrap();
+        Self { _tmp: tmp, home }
+    }
+
+    fn with_provider(provider: &str) -> Self {
+        Self::with_config(&format!("model_provider = \"{provider}\"\n"))
+    }
+
+    fn home(&self) -> &Path {
+        &self.home
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.home.join(rel)
+    }
+
+    fn state_db(&self) -> PathBuf {
+        self.home.join("state_5.sqlite")
+    }
+
+    fn create_state_db(&self) -> PathBuf {
+        let db = self.state_db();
+        create_state_db(&db);
+        db
+    }
+
+    fn write_rollout(&self, rel: &str, provider: &str, thread_id: &str, cwd: &str) -> PathBuf {
+        let path = self.path(rel);
+        write_rollout(&path, provider, thread_id, cwd);
+        path
+    }
+
+    fn write_structured_rollout(
+        &self,
+        rel: &str,
+        provider: &str,
+        thread_id: &str,
+        source: Value,
+    ) -> PathBuf {
+        let path = self.path(rel);
+        write_structured_rollout(&path, provider, thread_id, source);
+        path
+    }
+
+    fn write_global_state(&self, value: &Value) -> PathBuf {
+        let path = self.path(".codex-global-state.json");
+        fs::write(&path, value.to_string()).unwrap();
+        path
+    }
+
+    fn read_global_state(&self) -> Value {
+        let text = fs::read_to_string(self.path(".codex-global-state.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn create_stale_lock(&self) -> PathBuf {
+        let lock_dir = self.path("tmp/provider-sync.lock");
+        write_text(
+            &lock_dir.join("owner.json"),
+            &json!({"pid": u32::MAX, "startedAt": 1}).to_string(),
+        );
+        lock_dir
+    }
+
+    fn run_sync(&self) -> ProviderSyncResult {
+        run_provider_sync(Some(&self.home))
+    }
+
+    fn run_sync_with_target(&self, target: &str) -> ProviderSyncResult {
+        run_provider_sync_with_target(Some(&self.home), Some(target))
+    }
+
+    fn assert_backups_empty(&self) {
+        assert!(
+            fs::read_dir(self.path("backups_state/provider-sync"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    fn assert_synced_visibility_without_backup(&self, result: &ProviderSyncResult, db_path: &Path) {
+        assert_eq!(result.status, ProviderSyncStatus::Synced);
+        assert_eq!(result.sqlite_rows_updated, 3);
+        assert_eq!(
+            query_thread_visibility(db_path, "thread-1"),
+            ("apigather".to_string(), 1, "C:/workspace".to_string())
+        );
+        assert!(result.backup_dir.is_none());
+        self.assert_backups_empty();
+    }
+}
+
+fn session_meta_with_source(id: &str, provider: &str, source: &str) -> Value {
+    json!({
+        "type": "session_meta",
+        "payload": {
+            "id": id,
+            "model_provider": provider,
+            "source": source
+        }
+    })
+}
+
+fn user_message_event(message: &str) -> Value {
+    json!({
+        "type": "event_msg",
+        "payload": {"type": "user_message", "message": message}
+    })
+}
+
+fn write_rollout(path: &Path, provider: &str, thread_id: &str, cwd: &str) {
+    write_jsonl(
+        path,
+        &[
             json!({
                 "type": "session_meta",
                 "payload": {
@@ -35,68 +150,118 @@ fn write_rollout_with_providers(path: &Path, providers: &[&str], thread_id: &str
                     "model_provider": provider,
                     "cwd": cwd
                 }
-            })
-            .to_string(),
-        );
-        lines.push(json!({"type": "event_msg", "payload": {"type": "task_started"}}).to_string());
-    }
-    lines.push(json!({"type": "event_msg", "payload": {"type": "user_message"}}).to_string());
-    fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+            }),
+            json!({"type": "event_msg", "payload": {"type": "user_message"}}),
+        ],
+    );
 }
 
-fn write_structured_rollout(
-    path: &Path,
-    provider: &str,
-    thread_id: &str,
-    source: serde_json::Value,
-) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let records = [
-        json!({
-            "timestamp": "2026-08-06T00:00:00Z",
+fn write_rollout_with_providers(path: &Path, providers: &[&str], thread_id: &str, cwd: &str) {
+    let mut records = Vec::new();
+    for provider in providers {
+        records.push(json!({
             "type": "session_meta",
             "payload": {
                 "id": thread_id,
                 "model_provider": provider,
-                "cwd": "C:/workspace",
-                "source": source
+                "cwd": cwd
             }
-        }),
-        json!({
-            "timestamp": "2026-08-06T00:00:01Z",
-            "type": "event_msg",
-            "payload": {
-                "type": "user_message",
-                "message": "请修复历史会话"
-            }
-        }),
-    ];
-    fs::write(
-        path,
-        format!(
-            "{}\n",
-            records
-                .into_iter()
-                .map(|record| record.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
+        }));
+        records.push(json!({"type": "event_msg", "payload": {"type": "task_started"}}));
+    }
+    records.push(json!({"type": "event_msg", "payload": {"type": "user_message"}}));
+    write_jsonl(path, &records);
 }
 
-fn create_state_db(path: &Path) {
-    let db = Connection::open(path).unwrap();
+fn write_structured_rollout(path: &Path, provider: &str, thread_id: &str, source: Value) {
+    write_jsonl(
+        path,
+        &[
+            json!({
+                "timestamp": "2026-08-06T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": thread_id,
+                    "model_provider": provider,
+                    "cwd": "C:/workspace",
+                    "source": source
+                }
+            }),
+            json!({
+                "timestamp": "2026-08-06T00:00:01Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "请修复历史会话"
+                }
+            }),
+        ],
+    );
+}
+
+fn write_paginated_rollout(path: &Path, id: &str) {
+    let git_meta = json!({
+        "commit_hash": "deadbeef",
+        "branch": "main",
+        "repository_url": "https://example.com/repo.git"
+    });
+    write_jsonl(
+        path,
+        &[
+            json!({
+                "timestamp": "2026-09-22T00:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": id,
+                    "session_id": "parent-session-id",
+                    "model_provider": "old-provider",
+                    "cwd": "C:/workspace",
+                    "source": "vscode",
+                    "thread_source": "user",
+                    "history_mode": "paginated",
+                    "originator": "Codex Desktop",
+                    "cli_version": "0.155.0-alpha.9.2",
+                    "git": git_meta
+                }
+            }),
+            json!({
+                "timestamp": "2026-09-22T00:00:01Z",
+                "type": "turn_context",
+                "payload": {
+                    "model": "gpt-5.6-sol",
+                    "effort": "high",
+                    "sandbox_policy": {"type": "read-only"},
+                    "approval_policy": "on-request"
+                }
+            }),
+            json!({
+                "timestamp": "2026-09-22T00:00:02Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "分页历史会话"
+                }
+            }),
+        ],
+    );
+}
+
+fn create_state_db_with_row(path: &Path, provider: &str, has_user_event: i64, cwd: &str) {
+    let db = open_db(path);
     db.execute(
         "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, archived INTEGER, has_user_event INTEGER, cwd TEXT)",
         [],
     )
     .unwrap();
     db.execute(
-        "INSERT INTO threads VALUES ('thread-1', 'old-provider', 0, 0, 'C:/old')",
-        [],
+        "INSERT INTO threads VALUES ('thread-1', ?1, 0, ?2, ?3)",
+        (provider, has_user_event, cwd),
     )
     .unwrap();
+}
+
+fn create_state_db(path: &Path) {
+    create_state_db_with_row(path, "old-provider", 0, "C:/old");
 }
 
 fn create_state_db_with_providers(path: &Path, rows: &[(&str, &str, i64)]) {
@@ -115,13 +280,104 @@ fn create_state_db_with_providers(path: &Path, rows: &[(&str, &str, i64)]) {
     }
 }
 
+fn create_extended_threads_db(path: &Path) {
+    exec_batch(
+        path,
+        "CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT,
+            model_provider TEXT,
+            has_user_event INTEGER,
+            cwd TEXT,
+            source TEXT,
+            thread_source TEXT,
+            title TEXT
+        );",
+    );
+}
+
+fn add_abort_trigger(db_path: &Path, name: &str, event: &str) {
+    exec_batch(
+        db_path,
+        &format!(
+            "CREATE TRIGGER {name} BEFORE {event} ON threads BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+        ),
+    );
+}
+
+fn read_first_rollout_provider(path: &Path) -> String {
+    read_first_jsonl(path)["payload"]["model_provider"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn read_session_meta_providers(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["type"] == "session_meta")
+        .map(|record| {
+            record["payload"]["model_provider"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+fn query_thread_provider(db_path: &Path, thread_id: &str) -> String {
+    query_string(
+        db_path,
+        &format!("SELECT model_provider FROM threads WHERE id = '{thread_id}'"),
+    )
+}
+
+fn query_thread_cwd(db_path: &Path, thread_id: &str) -> String {
+    query_string(
+        db_path,
+        &format!("SELECT cwd FROM threads WHERE id = '{thread_id}'"),
+    )
+}
+
+fn query_thread_visibility(db_path: &Path, thread_id: &str) -> (String, i64, String) {
+    let db = Connection::open(db_path).unwrap();
+    db.query_row(
+        "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = ?1",
+        [thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn has_issue(issues: &[SessionRepairIssue], kind: SessionAnomalyKind) -> bool {
+    issues.iter().any(|issue| issue.kind == kind)
+}
+
+fn set_mtime_one_day_ago(path: &Path) {
+    let past = SystemTime::now() - Duration::from_secs(86_400);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(past))
+        .unwrap();
+}
+
+fn unc_workspace_global_state(active_roots: Value, open_in_prefs: Option<Value>) -> Value {
+    let mut state = json!({
+        "electron-saved-workspace-roots": [UNC_WORKSPACE],
+        "project-order": [UNC_WORKSPACE],
+        "active-workspace-roots": active_roots,
+        "electron-workspace-root-labels": {UNC_WORKSPACE: "Workspace"}
+    });
+    if let Some(prefs) = open_in_prefs {
+        state["open-in-target-preferences"] = prefs;
+    }
+    state
+}
+
 #[test]
 fn provider_sync_targets_merge_config_and_sqlite_without_scanning_rollouts() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(
-        home.join("config.toml"),
+    let fx = CodexHomeFixture::with_config(
         r#"model_provider = "custom"
 
 [model_providers.custom]
@@ -130,29 +386,28 @@ name = "custom"
 [model_providers.apigather]
 name = "apigather"
 "#,
-    )
-    .unwrap();
-    write_rollout(
-        &home.join("sessions/2026/rollout-openai.jsonl"),
+    );
+    fx.write_rollout(
+        "sessions/2026/rollout-openai.jsonl",
         "openai",
         "thread-openai",
         "C:/workspace/openai",
     );
-    write_rollout(
-        &home.join("archived_sessions/rollout-legacy.jsonl"),
+    fx.write_rollout(
+        "archived_sessions/rollout-legacy.jsonl",
         "legacy-provider",
         "thread-legacy",
         "C:/workspace/legacy",
     );
     create_state_db_with_providers(
-        &home.join("state_5.sqlite"),
+        &fx.state_db(),
         &[
             ("thread-sqlite", "sqlite-provider", 0),
             ("thread-openai", "openai", 1),
         ],
     );
 
-    let targets = load_provider_sync_targets(Some(&home));
+    let targets = load_provider_sync_targets(Some(fx.home()));
 
     assert_eq!(targets.current_provider, "custom");
     let ids = targets
@@ -162,7 +417,7 @@ name = "apigather"
         .collect::<Vec<_>>();
     assert_eq!(
         ids,
-        vec!["custom", "apigather", "openai", "sqlite-provider",]
+        vec!["custom", "apigather", "openai", "sqlite-provider"]
     );
     let custom = targets
         .targets
@@ -194,11 +449,7 @@ name = "apigather"
 
 #[test]
 fn provider_sync_maps_official_mixed_to_custom_provider_id() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(
-        home.join("config.toml"),
+    let fx = CodexHomeFixture::with_config(
         r#"model_provider = "custom"
 
 [model_providers.custom]
@@ -208,152 +459,89 @@ requires_openai_auth = true
 base_url = "https://example.com/v1"
 experimental_bearer_token = "sk-test"
 "#,
-    )
-    .unwrap();
-    let rollout = home.join("sessions/2026/rollout-official-mix.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-    create_state_db(&home.join("state_5.sqlite"));
+    );
+    let rollout = fx.write_rollout(
+        "sessions/2026/rollout-official-mix.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
+    let db_path = fx.create_state_db();
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.target_provider, "custom");
     assert_eq!(result.changed_session_files, 1);
     assert_eq!(result.sqlite_provider_rows_updated, 1);
-    let first: serde_json::Value = serde_json::from_str(
-        fs::read_to_string(&rollout)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(first["payload"]["model_provider"], "custom");
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let provider: String = db
-        .query_row(
-            "SELECT model_provider FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(provider, "custom");
+    assert_eq!(read_first_rollout_provider(&rollout), "custom");
+    assert_eq!(query_thread_provider(&db_path, "thread-1"), "custom");
 }
 
 #[test]
 fn provider_sync_rewrites_all_session_meta_model_providers() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-multi-meta.jsonl");
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.path("sessions/2026/rollout-multi-meta.jsonl");
     write_rollout_with_providers(
         &rollout,
         &["openai", "ccx", "Elves"],
         "thread-1",
         "C:/workspace",
     );
-    create_state_db(&home.join("state_5.sqlite"));
+    fx.create_state_db();
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.target_provider, "apigather");
     assert_eq!(result.changed_session_files, 1);
-
-    let providers = fs::read_to_string(&rollout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|record| record["type"] == "session_meta")
-        .map(|record| {
-            record["payload"]["model_provider"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(providers, vec!["apigather", "apigather", "apigather"]);
+    assert_eq!(
+        read_session_meta_providers(&rollout),
+        vec!["apigather", "apigather", "apigather"]
+    );
 }
 
 #[test]
 fn provider_sync_accepts_nested_session_meta_ids_when_filename_identifies_primary_thread() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
+    let fx = CodexHomeFixture::with_provider("custom");
     let primary_id = "019fd49e-ea36-7382-9272-20599822ff82";
     let nested_id = "019fd157-b1ec-71c3-b9ff-8f18daf0fc44";
-    let rollout = home.join(format!(
+    let rollout = fx.path(&format!(
         "sessions/2026/rollout-2026-08-06T09-10-12-{nested_id}_{primary_id}.jsonl"
     ));
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(
+    write_jsonl(
         &rollout,
-        format!(
-            "{}\n{}\n{}\n",
-            json!({
-                "type": "session_meta",
-                "payload": {
-                    "id": primary_id,
-                    "model_provider": "old-provider",
-                    "source": "vscode"
-                }
-            }),
-            json!({
-                "type": "session_meta",
-                "payload": {
-                    "id": nested_id,
-                    "model_provider": "nested-provider",
-                    "source": "vscode"
-                }
-            }),
-            json!({
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": "hello"}
-            })
-        ),
-    )
-    .unwrap();
+        &[
+            session_meta_with_source(primary_id, "old-provider", "vscode"),
+            session_meta_with_source(nested_id, "nested-provider", "vscode"),
+            user_message_event("hello"),
+        ],
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
-    assert!(
-        !result
-            .issues
-            .iter()
-            .any(|issue| issue.kind == elves_data::SessionAnomalyKind::ConflictingThreadIds)
+    assert!(!has_issue(
+        &result.issues,
+        SessionAnomalyKind::ConflictingThreadIds
+    ));
+    assert_eq!(
+        read_session_meta_providers(&rollout),
+        vec!["custom", "custom"]
     );
-    let providers = fs::read_to_string(rollout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|record| record["type"] == "session_meta")
-        .map(|record| {
-            record["payload"]["model_provider"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(providers, vec!["custom", "custom"]);
 }
 
 #[test]
 fn provider_sync_target_discovery_does_not_scan_session_rollouts() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
+    let fx = CodexHomeFixture::with_provider("custom");
     write_rollout_with_providers(
-        &home.join("sessions/2026/rollout-multi-meta.jsonl"),
+        &fx.path("sessions/2026/rollout-multi-meta.jsonl"),
         &["openai", "ccx", "Elves"],
         "thread-1",
         "C:/workspace",
     );
 
-    let targets = load_provider_sync_targets(Some(&home));
+    let targets = load_provider_sync_targets(Some(fx.home()));
     let ids = targets
         .targets
         .iter()
@@ -367,192 +555,109 @@ fn provider_sync_target_discovery_does_not_scan_session_rollouts() {
 
 #[test]
 fn provider_sync_updates_rollout_sqlite_visibility_without_persistent_backup() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-abc.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-    create_state_db(&home.join("state_5.sqlite"));
-
-    let result = run_provider_sync(Some(&home));
-
-    assert_eq!(result.status, ProviderSyncStatus::Synced);
-    assert_eq!(result.target_provider, "apigather");
-    assert_eq!(result.changed_session_files, 1);
-    assert_eq!(result.sqlite_rows_updated, 3);
-    assert_eq!(result.sqlite_provider_rows_updated, 1);
-    assert_eq!(result.sqlite_user_event_rows_updated, 1);
-    assert_eq!(result.sqlite_cwd_rows_updated, 1);
-    let first: serde_json::Value = serde_json::from_str(
-        fs::read_to_string(&rollout)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(first["payload"]["model_provider"], "apigather");
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let row = db
-        .query_row(
-            "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        row,
-        ("apigather".to_string(), 1, "C:/workspace".to_string())
-    );
-    assert!(result.backup_dir.is_none());
-    assert!(
-        fs::read_dir(home.join("backups_state/provider-sync"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
-}
-
-#[test]
-fn provider_sync_updates_new_codex_sqlite_directory_db() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    let sqlite_dir = home.join("sqlite");
-    fs::create_dir_all(&sqlite_dir).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-abc.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-    let db_path = sqlite_dir.join("codex-dev.db");
-    create_state_db(&db_path);
-
-    let result = run_provider_sync(Some(&home));
-
-    assert_eq!(result.status, ProviderSyncStatus::Synced);
-    assert_eq!(result.sqlite_rows_updated, 3);
-    let db = Connection::open(&db_path).unwrap();
-    let row = db
-        .query_row(
-            "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        row,
-        ("apigather".to_string(), 1, "C:/workspace".to_string())
-    );
-    assert!(result.backup_dir.is_none());
-    assert!(
-        fs::read_dir(home.join("backups_state/provider-sync"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
-}
-
-#[test]
-fn provider_sync_removes_successful_and_legacy_provider_sync_backups() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("sessions/rollout-backup.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.write_rollout(
+        "sessions/2026/rollout-abc.jsonl",
         "openai",
         "thread-1",
         "C:/workspace",
     );
-    create_state_db(&home.join("state_5.sqlite"));
-    let legacy_backup = home.join("backups_state/provider-sync/20260612102245");
-    fs::create_dir_all(&legacy_backup).unwrap();
-    fs::write(
-        legacy_backup.join("metadata.json"),
-        serde_json::to_vec_pretty(&json!({
+    let db_path = fx.create_state_db();
+
+    let result = fx.run_sync();
+
+    fx.assert_synced_visibility_without_backup(&result, &db_path);
+    assert_eq!(result.target_provider, "apigather");
+    assert_eq!(result.changed_session_files, 1);
+    assert_eq!(result.sqlite_provider_rows_updated, 1);
+    assert_eq!(result.sqlite_user_event_rows_updated, 1);
+    assert_eq!(result.sqlite_cwd_rows_updated, 1);
+    assert_eq!(read_first_rollout_provider(&rollout), "apigather");
+}
+
+#[test]
+fn provider_sync_updates_new_codex_sqlite_directory_db() {
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let db_path = fx.path("sqlite/codex-dev.db");
+    fx.write_rollout(
+        "sessions/2026/rollout-abc.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
+    create_state_db(&db_path);
+
+    let result = fx.run_sync();
+
+    fx.assert_synced_visibility_without_backup(&result, &db_path);
+}
+
+#[test]
+fn provider_sync_removes_successful_and_legacy_provider_sync_backups() {
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "sessions/rollout-backup.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
+    fx.create_state_db();
+    let legacy_backup = fx.path("backups_state/provider-sync/20260612102245");
+    write_text(
+        &legacy_backup.join("metadata.json"),
+        &serde_json::to_string_pretty(&json!({
             "version": 1,
             "namespace": "provider-sync",
-            "codexHome": home.to_string_lossy(),
+            "codexHome": fx.home().to_string_lossy(),
             "targetProvider": "openai",
             "changedSessionFiles": 0,
             "managedBy": "Codex++ provider sync"
         }))
         .unwrap(),
-    )
-    .unwrap();
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert!(result.backup_dir.is_none());
-    assert!(
-        fs::read_dir(home.join("backups_state/provider-sync"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    fx.assert_backups_empty();
 }
 
 #[test]
 fn provider_sync_explicit_target_overrides_config_without_switching_config() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-target.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-    create_state_db(&home.join("state_5.sqlite"));
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.write_rollout(
+        "sessions/2026/rollout-target.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
+    let db_path = fx.create_state_db();
 
-    let result = run_provider_sync_with_target(Some(&home), Some("custom"));
+    let result = fx.run_sync_with_target("custom");
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.target_provider, "custom");
     assert_eq!(
-        fs::read_to_string(home.join("config.toml")).unwrap(),
+        fs::read_to_string(fx.path("config.toml")).unwrap(),
         "model_provider = \"apigather\"\n"
     );
-    let first: serde_json::Value = serde_json::from_str(
-        fs::read_to_string(&rollout)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(first["payload"]["model_provider"], "custom");
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let provider: String = db
-        .query_row(
-            "SELECT model_provider FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(provider, "custom");
+    assert_eq!(read_first_rollout_provider(&rollout), "custom");
+    assert_eq!(query_thread_provider(&db_path, "thread-1"), "custom");
 }
 
 #[test]
 fn provider_sync_rejects_invalid_explicit_target_before_writes() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/rollout-invalid-target.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.write_rollout(
+        "sessions/rollout-invalid-target.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
     let original = fs::read_to_string(&rollout).unwrap();
 
-    let result = run_provider_sync_with_target(Some(&home), Some("bad\nprovider"));
+    let result = fx.run_sync_with_target("bad\nprovider");
 
     assert_eq!(result.status, ProviderSyncStatus::Blocked);
     assert!(result.message.contains("Invalid provider sync target"));
@@ -562,30 +667,17 @@ fn provider_sync_rejects_invalid_explicit_target_before_writes() {
 
 #[test]
 fn provider_sync_repairs_sqlite_when_rollout_provider_matches_and_normalizes_paths() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("archived_sessions/rollout-current.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "archived_sessions/rollout-current.jsonl",
         "apigather",
         "thread-1",
-        "\\\\?\\C:\\workspace",
+        UNC_WORKSPACE,
     );
-    create_state_db(&home.join("state_5.sqlite"));
-    fs::write(
-        home.join(".codex-global-state.json"),
-        json!({
-            "electron-saved-workspace-roots": ["\\\\?\\C:\\workspace"],
-            "project-order": ["\\\\?\\C:\\workspace"],
-            "active-workspace-roots": "\\\\?\\C:\\workspace",
-            "electron-workspace-root-labels": {"\\\\?\\C:\\workspace": "Workspace"}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let db_path = fx.create_state_db();
+    fx.write_global_state(&unc_workspace_global_state(json!(UNC_WORKSPACE), None));
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.changed_session_files, 0);
@@ -593,16 +685,8 @@ fn provider_sync_repairs_sqlite_when_rollout_provider_matches_and_normalizes_pat
     assert_eq!(result.sqlite_provider_rows_updated, 1);
     assert_eq!(result.sqlite_user_event_rows_updated, 1);
     assert_eq!(result.sqlite_cwd_rows_updated, 1);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let row: String = db
-        .query_row("SELECT cwd FROM threads WHERE id = 'thread-1'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(row, "C:/workspace");
-    let state: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(home.join(".codex-global-state.json")).unwrap())
-            .unwrap();
+    assert_eq!(query_thread_cwd(&db_path, "thread-1"), "C:/workspace");
+    let state = fx.read_global_state();
     assert_eq!(
         state["electron-saved-workspace-roots"],
         json!(["C:/workspace"])
@@ -617,115 +701,74 @@ fn provider_sync_repairs_sqlite_when_rollout_provider_matches_and_normalizes_pat
 
 #[test]
 fn provider_sync_does_not_restore_cwd_for_projectless_threads() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("sessions/rollout-projectless.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "sessions/rollout-projectless.jsonl",
         "apigather",
         "thread-1",
         "C:/old/project",
     );
-    create_state_db(&home.join("state_5.sqlite"));
-    fs::write(
-        home.join(".codex-global-state.json"),
-        json!({
-            "projectless-thread-ids": ["thread-1"]
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let db_path = fx.create_state_db();
+    fx.write_global_state(&json!({
+        "projectless-thread-ids": ["thread-1"]
+    }));
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.sqlite_cwd_rows_updated, 0);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let row: String = db
-        .query_row("SELECT cwd FROM threads WHERE id = 'thread-1'", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(row, "C:/old");
+    assert_eq!(query_thread_cwd(&db_path, "thread-1"), "C:/old");
 }
 
 #[test]
 fn provider_sync_normalizes_open_in_target_preferences_per_path() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("sessions/rollout-current.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "sessions/rollout-current.jsonl",
         "apigather",
         "thread-1",
-        "\\\\?\\C:\\workspace",
+        UNC_WORKSPACE,
     );
-    create_state_db(&home.join("state_5.sqlite"));
-    fs::write(
-        home.join(".codex-global-state.json"),
-        json!({
-            "electron-saved-workspace-roots": ["\\\\?\\C:\\workspace"],
-            "project-order": ["\\\\?\\C:\\workspace"],
-            "active-workspace-roots": ["\\\\?\\C:\\workspace"],
-            "electron-workspace-root-labels": {"\\\\?\\C:\\workspace": "Workspace"},
-            "open-in-target-preferences": {
-                "perPath": {
-                    "\\\\?\\C:\\workspace": "terminal"
-                }
+    fx.create_state_db();
+    fx.write_global_state(&unc_workspace_global_state(
+        json!([UNC_WORKSPACE]),
+        Some(json!({
+            "perPath": {
+                UNC_WORKSPACE: "terminal"
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        })),
+    ));
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
-    let state: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(home.join(".codex-global-state.json")).unwrap())
-            .unwrap();
+    let state = fx.read_global_state();
     assert_eq!(
         state["open-in-target-preferences"]["perPath"],
         json!({"C:/workspace": "terminal"})
     );
-    assert!(home.join(".codex-global-state.json.bak").exists());
+    assert!(fx.path(".codex-global-state.json.bak").exists());
 }
 
 #[test]
 fn provider_sync_restores_rollout_first_line_when_later_step_fails() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/rollout-needs-rewrite.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.write_rollout(
+        "sessions/rollout-needs-rewrite.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
     let original_first_line = fs::read_to_string(&rollout)
         .unwrap()
         .lines()
         .next()
         .unwrap()
         .to_string();
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, archived INTEGER, has_user_event INTEGER, cwd TEXT)",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO threads VALUES ('thread-1', 'old-provider', 0, 0, 'C:/old')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TRIGGER fail_provider_sync_update BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'boom'); END",
-        [],
-    )
-    .unwrap();
-    drop(db);
+    let db_path = fx.create_state_db();
+    add_abort_trigger(&db_path, "fail_provider_sync_update", "UPDATE");
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Failed);
     assert!(result.message.contains("Provider sync failed"));
@@ -736,102 +779,56 @@ fn provider_sync_restores_rollout_first_line_when_later_step_fails() {
         .unwrap()
         .to_string();
     assert_eq!(restored_first_line, original_first_line);
-    assert!(
-        fs::read_dir(home.join("backups_state/provider-sync"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    fx.assert_backups_empty();
 }
 
 #[test]
 fn provider_sync_rolls_back_sqlite_provider_update_when_later_update_fails() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("sessions/rollout-current.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "sessions/rollout-current.jsonl",
         "apigather",
         "thread-1",
         "C:/workspace",
     );
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, archived INTEGER, has_user_event INTEGER, cwd TEXT)",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO threads VALUES ('thread-1', 'old-provider', 0, 1, 'C:/old')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TRIGGER fail_cwd_update BEFORE UPDATE OF cwd ON threads BEGIN SELECT RAISE(ABORT, 'boom'); END",
-        [],
-    )
-    .unwrap();
-    drop(db);
+    let db_path = fx.state_db();
+    create_state_db_with_row(&db_path, "old-provider", 1, "C:/old");
+    add_abort_trigger(&db_path, "fail_cwd_update", "UPDATE OF cwd");
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Failed);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let row = db
-        .query_row(
-            "SELECT model_provider, has_user_event, cwd FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(row, ("old-provider".to_string(), 1, "C:/old".to_string()));
+    assert_eq!(
+        query_thread_visibility(&db_path, "thread-1"),
+        ("old-provider".to_string(), 1, "C:/old".to_string())
+    );
 }
 
 #[test]
 fn provider_sync_restores_global_state_when_later_step_fails() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    write_rollout(
-        &home.join("sessions/rollout-current.jsonl"),
+    let fx = CodexHomeFixture::with_provider("apigather");
+    fx.write_rollout(
+        "sessions/rollout-current.jsonl",
         "apigather",
         "thread-1",
-        "\\\\?\\C:\\workspace",
+        UNC_WORKSPACE,
     );
-    create_state_db(&home.join("state_5.sqlite"));
-    let state_path = home.join(".codex-global-state.json");
+    let db_path = fx.create_state_db();
     let original_state = json!({
-        "electron-saved-workspace-roots": ["\\\\?\\C:\\workspace"],
-        "project-order": ["\\\\?\\C:\\workspace"]
-    })
-    .to_string();
-    fs::write(&state_path, &original_state).unwrap();
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "CREATE TRIGGER fail_provider_sync_update BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'boom'); END",
-        [],
-    )
-    .unwrap();
-    drop(db);
+        "electron-saved-workspace-roots": [UNC_WORKSPACE],
+        "project-order": [UNC_WORKSPACE]
+    });
+    let state_path = fx.write_global_state(&original_state);
+    add_abort_trigger(&db_path, "fail_provider_sync_update", "UPDATE");
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Failed);
-    assert_eq!(fs::read_to_string(&state_path).unwrap(), original_state);
-    assert!(
-        fs::read_dir(home.join("backups_state/provider-sync"))
-            .unwrap()
-            .next()
-            .is_none()
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        original_state.to_string()
     );
+    fx.assert_backups_empty();
 }
 
 #[test]
@@ -841,37 +838,34 @@ fn provider_sync_skips_when_home_missing_or_lock_exists_and_cleans_legacy_backup
     let result = run_provider_sync(Some(&missing));
     assert_eq!(result.status, ProviderSyncStatus::Blocked);
 
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::create_dir_all(home.join("tmp/provider-sync.lock")).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let result = run_provider_sync(Some(&home));
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let lock_dir = fx.path("tmp/provider-sync.lock");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let result = fx.run_sync();
     assert_eq!(result.status, ProviderSyncStatus::Blocked);
     assert!(result.message.to_lowercase().contains("lock"));
 
-    fs::remove_dir_all(home.join("tmp/provider-sync.lock")).unwrap();
-    let backup_root = home.join("backups_state/provider-sync");
+    fs::remove_dir_all(&lock_dir).unwrap();
+    let backup_root = fx.path("backups_state/provider-sync");
     for index in 0..6 {
         let backup = backup_root.join(format!("2000010100000{index}"));
-        fs::create_dir_all(&backup).unwrap();
-        fs::write(
-            backup.join("metadata.json"),
-            json!({
+        write_text(
+            &backup.join("metadata.json"),
+            &json!({
                 "namespace": "provider-sync",
-                "codexHome": home.to_string_lossy(),
+                "codexHome": fx.home().to_string_lossy(),
                 "managedBy": "Codex++ provider sync"
             })
             .to_string(),
-        )
-        .unwrap();
+        );
     }
-    write_rollout(
-        &home.join("sessions/rollout-new.jsonl"),
+    fx.write_rollout(
+        "sessions/rollout-new.jsonl",
         "openai",
         "thread-1",
         "C:/workspace",
     );
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     let backups = fs::read_dir(&backup_root)
         .unwrap()
@@ -882,22 +876,17 @@ fn provider_sync_skips_when_home_missing_or_lock_exists_and_cleans_legacy_backup
 
 #[test]
 fn provider_sync_preserves_rollout_mtime() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"apigather\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-mtime.jsonl");
-    write_rollout(&rollout, "openai", "thread-1", "C:/workspace");
-
-    let past = SystemTime::now() - Duration::from_secs(86400);
-    let file = fs::File::options().write(true).open(&rollout).unwrap();
-    file.set_times(fs::FileTimes::new().set_modified(past))
-        .unwrap();
-    drop(file);
-
+    let fx = CodexHomeFixture::with_provider("apigather");
+    let rollout = fx.write_rollout(
+        "sessions/2026/rollout-mtime.jsonl",
+        "openai",
+        "thread-1",
+        "C:/workspace",
+    );
+    set_mtime_one_day_ago(&rollout);
     let mtime_before = fs::metadata(&rollout).unwrap().modified().unwrap();
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.changed_session_files, 1);
@@ -915,118 +904,55 @@ fn provider_sync_preserves_rollout_mtime() {
 
 #[test]
 fn provider_sync_rebuilds_missing_user_index() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-missing-index.jsonl");
-    write_structured_rollout(&rollout, "old-provider", "thread-missing", json!("vscode"));
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "CREATE TABLE threads (
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT,
-            model_provider TEXT,
-            has_user_event INTEGER,
-            cwd TEXT,
-            source TEXT,
-            thread_source TEXT,
-            title TEXT
-        )",
-        [],
-    )
-    .unwrap();
-    drop(db);
+    let fx = CodexHomeFixture::with_provider("custom");
+    fx.write_structured_rollout(
+        "sessions/2026/rollout-missing-index.jsonl",
+        "old-provider",
+        "thread-missing",
+        json!("vscode"),
+    );
+    let db_path = fx.state_db();
+    create_extended_threads_db(&db_path);
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.sqlite_rows_inserted, 1);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let row = db
-        .query_row(
-            "SELECT model_provider, has_user_event, source, thread_source, title
-             FROM threads WHERE id = 'thread-missing'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(row.0, "custom");
-    assert_eq!(row.1, 1);
-    assert_eq!(row.2, "vscode");
-    assert_eq!(row.3, "user");
-    assert_eq!(row.4, "请修复历史会话");
+    assert_eq!(
+        query_i64(
+            &db_path,
+            "SELECT has_user_event FROM threads WHERE id = 'thread-missing'",
+        ),
+        1
+    );
+    assert_eq!(
+        query_strings(
+            &db_path,
+            "SELECT model_provider, source, thread_source, title FROM threads WHERE id = 'thread-missing'",
+            4,
+        ),
+        vec!["custom", "vscode", "user", "请修复历史会话"]
+    );
 }
 
 #[test]
 fn provider_sync_preserves_paginated_user_event_semantics_and_current_index_metadata() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let existing_rollout = home.join("sessions/2026/rollout-paginated-existing.jsonl");
-    let missing_rollout = home.join("sessions/2026/rollout-paginated-missing.jsonl");
-    for (path, id) in [
-        (&existing_rollout, "thread-existing"),
-        (&missing_rollout, "thread-missing"),
+    let fx = CodexHomeFixture::with_provider("custom");
+    for (rel, id) in [
+        (
+            "sessions/2026/rollout-paginated-existing.jsonl",
+            "thread-existing",
+        ),
+        (
+            "sessions/2026/rollout-paginated-missing.jsonl",
+            "thread-missing",
+        ),
     ] {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            path,
-            format!(
-                "{}\n{}\n{}\n",
-                json!({
-                    "timestamp": "2026-09-22T00:00:00Z",
-                    "type": "session_meta",
-                    "payload": {
-                        "id": id,
-                        "session_id": "parent-session-id",
-                        "model_provider": "old-provider",
-                        "cwd": "C:/workspace",
-                        "source": "vscode",
-                        "thread_source": "user",
-                        "history_mode": "paginated",
-                        "originator": "Codex Desktop",
-                        "cli_version": "0.155.0-alpha.9.2",
-                        "git": {
-                            "commit_hash": "deadbeef",
-                            "branch": "main",
-                            "repository_url": "https://example.com/repo.git"
-                        }
-                    }
-                }),
-                json!({
-                    "timestamp": "2026-09-22T00:00:01Z",
-                    "type": "turn_context",
-                    "payload": {
-                        "model": "gpt-5.6-sol",
-                        "effort": "high",
-                        "sandbox_policy": {"type": "read-only"},
-                        "approval_policy": "on-request"
-                    }
-                }),
-                json!({
-                    "timestamp": "2026-09-22T00:00:02Z",
-                    "type": "event_msg",
-                    "payload": {
-                        "type": "user_message",
-                        "message": "分页历史会话"
-                    }
-                })
-            ),
-        )
-        .unwrap();
+        write_paginated_rollout(&fx.path(rel), id);
     }
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute_batch(
+    let db_path = fx.state_db();
+    exec_batch(
+        &db_path,
         "CREATE TABLE threads (
             id TEXT PRIMARY KEY,
             rollout_path TEXT NOT NULL,
@@ -1063,11 +989,9 @@ fn provider_sync_preserves_paginated_user_event_semantics_and_current_index_meta
             'thread-existing', '', 0, 0, 'vscode', 'old-provider', 'C:/old', 'Existing',
             '{}', 'on-request', 0, 0, 'PAGINATED'
         );",
-    )
-    .unwrap();
-    drop(db);
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(
         result.status,
@@ -1077,70 +1001,52 @@ fn provider_sync_preserves_paginated_user_event_semantics_and_current_index_meta
     );
     assert_eq!(result.sqlite_rows_inserted, 1);
     assert_eq!(result.sqlite_user_event_rows_updated, 0);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let existing_has_user_event: i64 = db
-        .query_row(
-            "SELECT has_user_event FROM threads WHERE id = 'thread-existing'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(existing_has_user_event, 0);
-    let inserted = db
-        .query_row(
-            "SELECT id, has_user_event, history_mode, originator, model, reasoning_effort,
-                    git_sha, git_branch, git_origin_url
-             FROM threads WHERE id = 'thread-missing'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                ))
-            },
-        )
-        .unwrap();
     assert_eq!(
-        inserted,
-        (
-            "thread-missing".to_string(),
-            0,
-            "paginated".to_string(),
-            "Codex Desktop".to_string(),
-            "gpt-5.6-sol".to_string(),
-            "high".to_string(),
-            "deadbeef".to_string(),
-            "main".to_string(),
-            "https://example.com/repo.git".to_string(),
-        )
+        query_i64(
+            &db_path,
+            "SELECT has_user_event FROM threads WHERE id = 'thread-existing'",
+        ),
+        0
     );
     assert_eq!(
-        db.query_row(
+        query_i64(
+            &db_path,
+            "SELECT has_user_event FROM threads WHERE id = 'thread-missing'",
+        ),
+        0
+    );
+    assert_eq!(
+        query_strings(
+            &db_path,
+            "SELECT id, history_mode, originator, model, reasoning_effort, git_sha, git_branch, git_origin_url
+             FROM threads WHERE id = 'thread-missing'",
+            8,
+        ),
+        vec![
+            "thread-missing",
+            "paginated",
+            "Codex Desktop",
+            "gpt-5.6-sol",
+            "high",
+            "deadbeef",
+            "main",
+            "https://example.com/repo.git",
+        ]
+    );
+    assert_eq!(
+        query_i64(
+            &db_path,
             "SELECT COUNT(*) FROM threads WHERE id = 'parent-session-id'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap(),
+        ),
         0
     );
 }
 
 #[test]
 fn provider_sync_does_not_mark_subagent_as_user_event() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-subagent.jsonl");
-    write_structured_rollout(
-        &rollout,
+    let fx = CodexHomeFixture::with_provider("custom");
+    let rollout = fx.write_structured_rollout(
+        "sessions/2026/rollout-subagent.jsonl",
         "custom",
         "thread-subagent",
         json!({
@@ -1152,7 +1058,8 @@ fn provider_sync_does_not_mark_subagent_as_user_event() {
             }
         }),
     );
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
+    let db_path = fx.state_db();
+    let db = Connection::open(&db_path).unwrap();
     db.execute(
         "CREATE TABLE threads (
             id TEXT PRIMARY KEY,
@@ -1171,34 +1078,24 @@ fn provider_sync_does_not_mark_subagent_as_user_event() {
     .unwrap();
     drop(db);
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let has_user_event: i64 = db
-        .query_row(
+    assert_eq!(
+        query_i64(
+            &db_path,
             "SELECT has_user_event FROM threads WHERE id = 'thread-subagent'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(has_user_event, 0);
+        ),
+        0
+    );
 }
 
 #[test]
 fn provider_sync_recovers_dead_owner_lock() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    let lock_dir = home.join("tmp/provider-sync.lock");
-    fs::create_dir_all(&lock_dir).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    fs::write(
-        lock_dir.join("owner.json"),
-        json!({"pid": u32::MAX, "startedAt": 1}).to_string(),
-    )
-    .unwrap();
+    let fx = CodexHomeFixture::with_provider("custom");
+    let lock_dir = fx.create_stale_lock();
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert!(!lock_dir.exists());
@@ -1206,25 +1103,21 @@ fn provider_sync_recovers_dead_owner_lock() {
 
 #[test]
 fn provider_sync_cleans_stale_atomic_replacement_artifacts() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-stale-artifact.jsonl");
-    write_rollout(&rollout, "custom", "thread-1", "C:/workspace");
+    let fx = CodexHomeFixture::with_provider("custom");
+    let rollout = fx.write_rollout(
+        "sessions/2026/rollout-stale-artifact.jsonl",
+        "custom",
+        "thread-1",
+        "C:/workspace",
+    );
     let file_name = rollout.file_name().unwrap().to_string_lossy();
-    let old_path = rollout
-        .parent()
-        .unwrap()
-        .join(format!(".{file_name}.provider-sync-deadbeef.old"));
-    let temp_path = rollout
-        .parent()
-        .unwrap()
-        .join(format!(".{file_name}.provider-sync-deadbeef.tmp"));
+    let parent = rollout.parent().unwrap();
+    let old_path = parent.join(format!(".{file_name}.provider-sync-deadbeef.old"));
+    let temp_path = parent.join(format!(".{file_name}.provider-sync-deadbeef.tmp"));
     fs::copy(&rollout, &old_path).unwrap();
     fs::copy(&rollout, &temp_path).unwrap();
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert!(!old_path.exists());
@@ -1234,121 +1127,75 @@ fn provider_sync_cleans_stale_atomic_replacement_artifacts() {
 
 #[test]
 fn provider_sync_preserves_malformed_lines_and_repairs_valid_metadata() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-malformed.jsonl");
-    fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-    fs::write(
+    let fx = CodexHomeFixture::with_provider("custom");
+    let rollout = fx.path("sessions/2026/rollout-malformed.jsonl");
+    write_text(
         &rollout,
-        format!(
+        &format!(
             "{}\nnot-json\n{}\n",
-            json!({
-                "type": "session_meta",
-                "payload": {
-                    "id": "thread-malformed",
-                    "model_provider": "old-provider",
-                    "source": "vscode"
-                }
-            }),
-            json!({
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": "hello"}
-            })
+            session_meta_with_source("thread-malformed", "old-provider", "vscode"),
+            user_message_event("hello")
         ),
-    )
-    .unwrap();
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Partial);
     let text = fs::read_to_string(&rollout).unwrap();
     assert!(text.contains("\nnot-json\n"));
-    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    assert_eq!(first["payload"]["model_provider"], "custom");
-    assert!(
-        result
-            .issues
-            .iter()
-            .any(|issue| issue.kind == elves_data::SessionAnomalyKind::MalformedJson)
-    );
+    assert_eq!(read_first_rollout_provider(&rollout), "custom");
+    assert!(has_issue(&result.issues, SessionAnomalyKind::MalformedJson));
 }
 
 #[test]
 fn provider_sync_updates_only_the_active_threads_database() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    let sqlite_dir = home.join("sqlite");
-    fs::create_dir_all(&sqlite_dir).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let stale_db = sqlite_dir.join("state_5.sqlite");
+    let fx = CodexHomeFixture::with_provider("custom");
+    let stale_db = fx.path("sqlite/state_5.sqlite");
     create_state_db(&stale_db);
-    let stale_file = fs::File::options().write(true).open(&stale_db).unwrap();
-    stale_file
-        .set_times(
-            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(86_400)),
-        )
-        .unwrap();
-    drop(stale_file);
-    let active_db = home.join("state_5.sqlite");
-    create_state_db(&active_db);
-    write_structured_rollout(
-        &home.join("sessions/2026/rollout-active-db.jsonl"),
+    set_mtime_one_day_ago(&stale_db);
+    let active_db = fx.create_state_db();
+    fx.write_structured_rollout(
+        "sessions/2026/rollout-active-db.jsonl",
         "old-provider",
         "thread-1",
         json!("vscode"),
     );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Synced);
     assert_eq!(result.active_db_path, Some(active_db.clone()));
-    let active_provider: String = Connection::open(active_db)
-        .unwrap()
-        .query_row(
-            "SELECT model_provider FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let stale_provider: String = Connection::open(stale_db)
-        .unwrap()
-        .query_row(
-            "SELECT model_provider FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(active_provider, "custom");
-    assert_eq!(stale_provider, "old-provider");
+    assert_eq!(query_thread_provider(&active_db, "thread-1"), "custom");
+    assert_eq!(query_thread_provider(&stale_db, "thread-1"), "old-provider");
 }
 
 #[test]
 fn provider_sync_isolates_duplicate_thread_ids() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let first = home.join("sessions/2026/rollout-duplicate-a.jsonl");
-    let second = home.join("sessions/2026/rollout-duplicate-b.jsonl");
-    write_structured_rollout(&first, "old-provider", "thread-duplicate", json!("vscode"));
-    write_structured_rollout(&second, "old-provider", "thread-duplicate", json!("vscode"));
+    let fx = CodexHomeFixture::with_provider("custom");
+    let first = fx.write_structured_rollout(
+        "sessions/2026/rollout-duplicate-a.jsonl",
+        "old-provider",
+        "thread-duplicate",
+        json!("vscode"),
+    );
+    let second = fx.write_structured_rollout(
+        "sessions/2026/rollout-duplicate-b.jsonl",
+        "old-provider",
+        "thread-duplicate",
+        json!("vscode"),
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Partial);
     for path in [first, second] {
-        let first_line: serde_json::Value =
-            serde_json::from_str(fs::read_to_string(path).unwrap().lines().next().unwrap())
-                .unwrap();
-        assert_eq!(first_line["payload"]["model_provider"], "old-provider");
+        assert_eq!(read_first_rollout_provider(&path), "old-provider");
     }
     assert_eq!(
         result
             .issues
             .iter()
-            .filter(|issue| issue.kind == elves_data::SessionAnomalyKind::DuplicateThreadId)
+            .filter(|issue| issue.kind == SessionAnomalyKind::DuplicateThreadId)
             .count(),
         2
     );
@@ -1356,82 +1203,69 @@ fn provider_sync_isolates_duplicate_thread_ids() {
 
 #[test]
 fn provider_sync_repairs_healthy_sessions_when_an_empty_rollout_exists() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let empty = home.join("sessions/2026/rollout-empty.jsonl");
-    fs::create_dir_all(empty.parent().unwrap()).unwrap();
-    fs::write(&empty, "").unwrap();
-    let healthy = home.join("sessions/2026/rollout-healthy.jsonl");
-    write_structured_rollout(&healthy, "old-provider", "thread-healthy", json!("vscode"));
+    let fx = CodexHomeFixture::with_provider("custom");
+    write_text(&fx.path("sessions/2026/rollout-empty.jsonl"), "");
+    let healthy = fx.write_structured_rollout(
+        "sessions/2026/rollout-healthy.jsonl",
+        "old-provider",
+        "thread-healthy",
+        json!("vscode"),
+    );
 
-    let result = run_provider_sync(Some(&home));
+    let result = fx.run_sync();
 
     assert_eq!(result.status, ProviderSyncStatus::Partial);
-    let first_line: serde_json::Value =
-        serde_json::from_str(fs::read_to_string(healthy).unwrap().lines().next().unwrap()).unwrap();
-    assert_eq!(first_line["payload"]["model_provider"], "custom");
-    assert!(
-        result
-            .issues
-            .iter()
-            .any(|issue| issue.kind == elves_data::SessionAnomalyKind::EmptyFile)
-    );
+    assert_eq!(read_first_rollout_provider(&healthy), "custom");
+    assert!(has_issue(&result.issues, SessionAnomalyKind::EmptyFile));
 }
 
 #[test]
 fn provider_sync_recovers_an_unfinished_operation_before_new_writes() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let rollout = home.join("sessions/2026/rollout-recovery.jsonl");
-    write_structured_rollout(&rollout, "old-provider", "thread-1", json!("vscode"));
-    create_state_db(&home.join("state_5.sqlite"));
+    let fx = CodexHomeFixture::with_provider("custom");
+    let rollout = fx.write_structured_rollout(
+        "sessions/2026/rollout-recovery.jsonl",
+        "old-provider",
+        "thread-1",
+        json!("vscode"),
+    );
+    let db_path = fx.create_state_db();
 
-    let first = run_provider_sync(Some(&home));
+    let first = fx.run_sync();
     assert_eq!(first.status, ProviderSyncStatus::Synced);
     assert!(first.backup_dir.is_none());
-    let first_backup = home.join("backups_state/provider-sync/20260922000000");
+
+    let first_backup = fx.path("backups_state/provider-sync/20260922000000");
     let backup_rollout = first_backup
         .join("rollouts")
-        .join(rollout.strip_prefix(&home).unwrap());
+        .join(rollout.strip_prefix(fx.home()).unwrap());
     fs::create_dir_all(backup_rollout.parent().unwrap()).unwrap();
     fs::create_dir_all(first_backup.join("db")).unwrap();
     fs::copy(&rollout, &backup_rollout).unwrap();
-    fs::copy(
-        home.join("state_5.sqlite"),
-        first_backup.join("db/state_5.sqlite"),
-    )
-    .unwrap();
-    fs::write(
-        first_backup.join("session-meta-backup.json"),
-        serde_json::to_vec_pretty(&json!([{
+    fs::copy(&db_path, first_backup.join("db/state_5.sqlite")).unwrap();
+    write_text(
+        &first_backup.join("session-meta-backup.json"),
+        &serde_json::to_string_pretty(&json!([{
             "path": rollout.to_string_lossy(),
             "backupPath": backup_rollout.to_string_lossy()
         }]))
         .unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        first_backup.join("metadata.json"),
-        serde_json::to_vec_pretty(&json!({
+    );
+    write_text(
+        &first_backup.join("metadata.json"),
+        &serde_json::to_string_pretty(&json!({
             "version": 1,
             "namespace": "provider-sync",
-            "codexHome": home.to_string_lossy(),
+            "codexHome": fx.home().to_string_lossy(),
             "targetProvider": "custom",
             "operationId": "interrupted-operation",
             "changedSessionFiles": 1,
             "managedBy": "Elves provider sync"
         }))
         .unwrap(),
-    )
-    .unwrap();
-    let operation_path = first_backup.join("operation.json");
-    fs::write(
-        &operation_path,
-        serde_json::to_vec_pretty(&json!({
+    );
+    write_text(
+        &first_backup.join("operation.json"),
+        &serde_json::to_string_pretty(&json!({
             "version": 1,
             "operationId": "interrupted-operation",
             "status": "files_applied",
@@ -1439,16 +1273,9 @@ fn provider_sync_recovers_an_unfinished_operation_before_new_writes() {
             "error": null
         }))
         .unwrap(),
-    )
-    .unwrap();
-    let mut rollout_value: serde_json::Value = serde_json::from_str(
-        fs::read_to_string(&rollout)
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
+    );
+
+    let mut rollout_value = read_first_jsonl(&rollout);
     rollout_value["payload"]["model_provider"] = json!("corrupted");
     let original_tail = fs::read_to_string(&rollout)
         .unwrap()
@@ -1457,15 +1284,12 @@ fn provider_sync_recovers_an_unfinished_operation_before_new_writes() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(&rollout, format!("{rollout_value}\n{original_tail}\n")).unwrap();
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "UPDATE threads SET model_provider = 'corrupted' WHERE id = 'thread-1'",
-        [],
-    )
-    .unwrap();
-    drop(db);
+    exec_batch(
+        &db_path,
+        "UPDATE threads SET model_provider = 'corrupted' WHERE id = 'thread-1';",
+    );
 
-    let second = run_provider_sync(Some(&home));
+    let second = fx.run_sync();
 
     assert_eq!(
         second.status,
@@ -1474,80 +1298,39 @@ fn provider_sync_recovers_an_unfinished_operation_before_new_writes() {
         second.message
     );
     assert!(!first_backup.exists());
-    let first_line: serde_json::Value =
-        serde_json::from_str(fs::read_to_string(rollout).unwrap().lines().next().unwrap()).unwrap();
-    assert_eq!(first_line["payload"]["model_provider"], "custom");
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    let provider: String = db
-        .query_row(
-            "SELECT model_provider FROM threads WHERE id = 'thread-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(provider, "custom");
+    assert_eq!(read_first_rollout_provider(&rollout), "custom");
+    assert_eq!(query_thread_provider(&db_path, "thread-1"), "custom");
 }
 
 #[test]
 fn provider_sync_audit_is_read_only_and_reports_repair_plan() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join(".codex");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "model_provider = \"custom\"\n").unwrap();
-    let user_rollout = home.join("sessions/2026/rollout-audit-user.jsonl");
-    write_structured_rollout(
-        &user_rollout,
+    let fx = CodexHomeFixture::with_provider("custom");
+    let user_rollout = fx.write_structured_rollout(
+        "sessions/2026/rollout-audit-user.jsonl",
         "old-provider",
         "thread-user",
         json!("vscode"),
     );
-    write_structured_rollout(
-        &home.join("sessions/2026/rollout-audit-subagent.jsonl"),
+    fx.write_structured_rollout(
+        "sessions/2026/rollout-audit-subagent.jsonl",
         "old-provider",
         "thread-subagent",
         json!({"subagent": {"thread_spawn": {"parent_thread_id": "thread-user"}}}),
     );
-    let empty = home.join("sessions/2026/rollout-audit-empty.jsonl");
-    fs::write(&empty, "").unwrap();
-    let db = Connection::open(home.join("state_5.sqlite")).unwrap();
-    db.execute(
-        "CREATE TABLE threads (
-            id TEXT PRIMARY KEY,
-            rollout_path TEXT,
-            model_provider TEXT,
-            has_user_event INTEGER,
-            cwd TEXT,
-            source TEXT,
-            thread_source TEXT,
-            title TEXT
-        )",
-        [],
-    )
-    .unwrap();
-    drop(db);
-    let lock_dir = home.join("tmp/provider-sync.lock");
-    fs::create_dir_all(&lock_dir).unwrap();
-    fs::write(
-        lock_dir.join("owner.json"),
-        json!({"pid": u32::MAX, "startedAt": 1}).to_string(),
-    )
-    .unwrap();
+    write_text(&fx.path("sessions/2026/rollout-audit-empty.jsonl"), "");
+    create_extended_threads_db(&fx.state_db());
+    let lock_dir = fx.create_stale_lock();
     let original = fs::read_to_string(&user_rollout).unwrap();
     let original_mtime = fs::metadata(&user_rollout).unwrap().modified().unwrap();
 
-    let audit = audit_provider_sync(Some(&home), None).unwrap();
+    let audit = audit_provider_sync(Some(fx.home()), None).unwrap();
 
     assert_eq!(audit.scanned_session_files, 3);
     assert_eq!(audit.user_sessions, 1);
     assert_eq!(audit.subagent_sessions, 1);
     assert_eq!(audit.sqlite_rows_to_insert, 1);
     assert!(audit.stale_lock_detected);
-    assert!(
-        audit
-            .issues
-            .iter()
-            .any(|issue| issue.kind == elves_data::SessionAnomalyKind::EmptyFile)
-    );
+    assert!(has_issue(&audit.issues, SessionAnomalyKind::EmptyFile));
     assert_eq!(fs::read_to_string(&user_rollout).unwrap(), original);
     assert_eq!(
         fs::metadata(&user_rollout).unwrap().modified().unwrap(),

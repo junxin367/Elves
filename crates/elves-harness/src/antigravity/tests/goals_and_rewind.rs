@@ -194,13 +194,7 @@ async fn antigravity_native_goal_plan_a_passthrough_lifecycle_and_guardrails() {
             )
             .await
     });
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while !ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_active(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     ag.confirm_active_turn_message("antigravity-audit", "first_event")
         .await;
     let set_res = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, set_task)
@@ -227,13 +221,7 @@ async fn antigravity_native_goal_plan_a_passthrough_lifecycle_and_guardrails() {
         .request_with_timeout("fixture/release", json!({}), Some(AUDIT_ACTION_TIMEOUT))
         .await
         .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let ended = ag.conversation("antigravity-audit").await.unwrap();
     assert!(ended.goal.is_null(), "本轮结束后单轮目标必须自动清除");
     assert!(ended.view(false, "audit", None, None)["goal"].is_null());
@@ -269,13 +257,7 @@ async fn antigravity_native_goal_plan_a_passthrough_lifecycle_and_guardrails() {
         )
         .await;
     assert!(slash_ok.is_ok(), "/goals 自定义技能不应被 /goal 护栏误拦");
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
 
     // 7. 服务重启恢复时清空历史残留 goal（不恢复为假 paused）。
     {
@@ -455,65 +437,42 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
     .await;
 
     // 3. 带图片/文件附件的非法 /goal 控制子命令不得穿透（send / setGoal / editQueued / deliver_queued）。
-    let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-    let send_img_err = ag
-        .command(
+    let tiny_png_owned = test_png_data_url();
+    let tiny_png = tiny_png_owned.as_str();
+    for (label, action, body) in [
+        (
+            "send 带图 /goal clear",
             "send",
-            &json!({
-                "threadId": "antigravity-audit",
+            json!({
+                "threadId": AUDIT_THREAD_ID,
                 "prompt": "/goal clear",
                 "images": [{ "dataUrl": tiny_png }]
             }),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        send_img_err
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        400
-    );
-
-    let set_img_err = ag
-        .command(
+        ),
+        (
+            "setGoal 带图 /goal pause",
             "setGoal",
-            &json!({
-                "threadId": "antigravity-audit",
+            json!({
+                "threadId": AUDIT_THREAD_ID,
                 "goalMode": true,
                 "prompt": "/goal pause",
                 "images": [{ "dataUrl": tiny_png }]
             }),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        set_img_err
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        400
-    );
-
-    let edit_q_err = ag
-        .command(
+        ),
+        (
+            "editQueued 带图 /goal resume",
             "editQueued",
-            &json!({
-                "threadId": "antigravity-audit",
+            json!({
+                "threadId": AUDIT_THREAD_ID,
                 "editId": "edit-1",
                 "prompt": "/goal resume",
                 "images": [{ "dataUrl": tiny_png }]
             }),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        edit_q_err.downcast_ref::<ApiError>().unwrap().status_code(),
-        400
-    );
+        ),
+    ] {
+        let err = ag.command(action, &body, &auth).await.unwrap_err();
+        assert_api_status(&err, 400, label);
+    }
 
     // 带图片发送合法 `/goal <objective>` 仍能正确识别为 Set。
     assert_eq!(
@@ -561,13 +520,7 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
         .await
         .unwrap();
     assert_eq!(set_res["goalSubmission"]["goalSet"], "succeeded");
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     assert!(
         ag.conversation("antigravity-audit")
             .await
@@ -610,13 +563,7 @@ async fn antigravity_native_goal_edge_cases_race_cwd_isolation_and_attachments()
         .await
         .unwrap();
     assert_eq!(leading_ws_res["confirmed"], true);
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let recorded = rt
         .client
         .request_with_timeout("fixture/prompts", json!({}), Some(AUDIT_ACTION_TIMEOUT))
@@ -658,9 +605,9 @@ async fn antigravity_last_message_edit_via_rewind_enforces_gates_and_handles_bot
     let fake_gemini = tempfile::tempdir().unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
     // 构造真实可启动的伪 ACP CLI 垫片，验证 editMessage 关闭旧连接后重新起进程执行 session/resume 与 session/new。
-    let fake_acp_js = fake_gemini.path().join("fake-acp.js");
-    std::fs::write(
-        &fake_acp_js,
+    let fake_exe = write_fake_node_wrapper(
+        fake_gemini.path(),
+        "fake-agy",
         r#"const readline=require('readline');
 let n=0;
 const rl=readline.createInterface({input:process.stdin,crlfDelay:Infinity});
@@ -684,30 +631,7 @@ rl.on('line',line=>{
   }
 });
 "#,
-    )
-    .unwrap();
-    #[cfg(windows)]
-    let fake_exe = {
-        let cmd = fake_gemini.path().join("fake-agy.cmd");
-        std::fs::write(
-            &cmd,
-            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        cmd
-    };
-    #[cfg(not(windows))]
-    let fake_exe = {
-        use std::os::unix::fs::PermissionsExt;
-        let sh = fake_gemini.path().join("fake-agy.sh");
-        std::fs::write(
-            &sh,
-            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        sh
-    };
+    );
     {
         let mut saved = ag.saved.lock().await;
         saved
@@ -722,42 +646,30 @@ rl.on('line',line=>{
         .await
         .unwrap()
         .native_id;
-    let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    let logs_dir = fake_gemini
-        .path()
-        .join("antigravity-cli")
-        .join("brain")
-        .join(&old_native_id)
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let initial_transcript = [
-        json!({
-            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-            "created_at": "2026-12-02T00:50:00Z", "content": "<USER_REQUEST>\nturn1\n</USER_REQUEST>"
-        }),
-        json!({
-            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-            "created_at": "2026-12-02T00:50:02Z", "content": "ok1"
-        }),
-        json!({
-            "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-            "created_at": "2026-12-02T00:51:00Z", "content": "<USER_REQUEST>\nturn2\n</USER_REQUEST>"
-        }),
-        json!({
-            "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-            "created_at": "2026-12-02T00:51:02Z", "content": "ok2"
-        }),
-    ]
-    .iter()
-    .map(|row| serde_json::to_string(row).unwrap())
-    .collect::<Vec<_>>()
-    .join("\n");
-    std::fs::write(
-        logs_dir.join("transcript_full.jsonl"),
-        format!("{initial_transcript}\n"),
-    )
-    .unwrap();
+    let tiny_png_owned = test_png_data_url();
+    let tiny_png = tiny_png_owned.as_str();
+    let logs_dir = transcript_logs_dir(fake_gemini.path(), &old_native_id);
+    write_jsonl_rows(
+        &logs_dir.join("transcript_full.jsonl"),
+        &[
+            json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:50:00Z", "content": "<USER_REQUEST>\nturn1\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:50:02Z", "content": "ok1"
+            }),
+            json!({
+                "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:51:00Z", "content": "<USER_REQUEST>\nturn2\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-02T00:51:02Z", "content": "ok2"
+            }),
+        ],
+    );
 
     {
         let mut saved = ag.saved.lock().await;
@@ -924,13 +836,7 @@ rl.on('line',line=>{
     assert_eq!(res_in_place["edited"], true);
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 1);
     assert_eq!(seen_expected_texts.lock().unwrap().as_slice(), ["turn2"]);
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let after_in_place = ag.conversation("antigravity-audit").await.unwrap();
     assert_eq!(
         after_in_place.native_id, old_native_id,
@@ -1065,13 +971,7 @@ rl.on('line',line=>{
         seen_expected_texts.lock().unwrap().as_slice(),
         ["turn2", "turn1"]
     );
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let after_single = ag.conversation("antigravity-audit").await.unwrap();
     assert_eq!(after_single.id, "antigravity-audit");
     assert_eq!(after_single.native_id, "native-new-after-rewind-1");
@@ -1114,7 +1014,7 @@ rl.on('line',line=>{
         .join(ext_native)
         .join(".user_uploaded");
     std::fs::create_dir_all(&ext_upload_dir).unwrap();
-    std::fs::write(ext_upload_dir.join("pic.png"), [137u8, 80, 78, 71]).unwrap();
+    std::fs::write(ext_upload_dir.join("pic.png"), crate::tests::TEST_PNG_1X1).unwrap();
     let ext_row = json!({
         "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
         "created_at": "2026-12-02T01:00:00Z", "content": "<USER_REQUEST>\n带图外部消息\n</USER_REQUEST>",
@@ -1155,19 +1055,15 @@ rl.on('line',line=>{
     std::fs::write(conv_dir.join(format!("{cur_uuid}.pb")), b"cur").unwrap();
     std::fs::write(conv_dir.join(format!("{old_uuid}.pb")), b"old").unwrap();
     std::fs::create_dir_all(brain_dir.join(old_uuid)).unwrap();
-    let summary_db =
-        rusqlite::Connection::open(prod_dir.join("conversation_summaries.db")).unwrap();
-    summary_db.execute_batch(
-        "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, app_data_dir TEXT);"
-    ).unwrap();
-    summary_db.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
-        [cur_uuid],
-    ).unwrap();
-    summary_db.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
-        [old_uuid],
-    ).unwrap();
+    let summary_db = crate::tests::open_agy_deletion_summaries_db(&prod_dir);
+    for nid in [cur_uuid, old_uuid] {
+        summary_db
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
+                [nid],
+            )
+            .unwrap();
+    }
     drop(summary_db);
     let prepared = crate::session_deletion::agy::call(
         del_root.path(),
@@ -1214,11 +1110,7 @@ async fn external_rewind_on_disk_removes_displayed_turn_and_publishes_thread_rev
     // AGY-008：外部 CLI `/rewind` 后重新发送，读取路径必须移除 Elves 已展示的旧轮次，
     // 并按“先 threadReverted、再由调用方 resync”的顺序通知前端（threadReverted 才会清掉前端缓存与已发送展示）。
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let id = "antigravity-audit";
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
+    let id = AUDIT_THREAD_ID;
     let rows = [
         json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T00:00:00Z","content":"<USER_REQUEST>\n第一轮保留\n</USER_REQUEST>"}),
         json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T00:00:03Z","model":"gemini-4-neon","content":"回答一"}),
@@ -1227,25 +1119,8 @@ async fn external_rewind_on_disk_removes_displayed_turn_and_publishes_thread_rev
         json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T00:10:00Z","content":"<USER_REQUEST>\n回退后的新第二轮\n</USER_REQUEST>"}),
         json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T00:10:03Z","model":"gemini-4-neon","content":"新回答"}),
     ];
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        format!(
-            "{}\n",
-            rows.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
-    let ts = |s: &str| {
-        u64::try_from(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .unwrap()
-                .timestamp_millis(),
-        )
-        .unwrap()
-    };
+    write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
+    let ts = rfc3339_ms;
     let old_head;
     {
         let mut saved = ag.saved.lock().await;
@@ -1309,51 +1184,7 @@ async fn external_rewind_on_disk_removes_displayed_turn_and_publishes_thread_rev
 
 /// AGY-008：用真实解析器处理含 `/rewind` 的转录，再按真实调用口径合并到已保存会话。
 fn rewind_sync_conversation(turns: Vec<Value>, discovered: bool) -> Conversation {
-    Conversation {
-        backend: antigravity_backend(),
-        id: "antigravity-rewind".into(),
-        native_id: "rewind".into(),
-        project_id: Value::Null,
-        cwd: String::new(),
-        linux_cwd: String::new(),
-        config: EnvConfig::default(),
-        title: String::new(),
-        model: String::new(),
-        effort: String::new(),
-        permission_mode: None,
-        permission_revision: 0,
-        available_modes: vec![],
-        created_at: 1_000,
-        updated_at: 1_000,
-        pinned: false,
-        unread: false,
-        deleted: false,
-        discovered,
-        history_loaded: true,
-        local_transcript_mtime_ms: 0,
-        local_transcript_len: 0,
-        local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-        observed_checkpoint_step: None,
-        observed_usage_step: None,
-        edit_history_head: "agy-head-0".into(),
-        token_usage: Value::Null,
-        goal: Value::Null,
-        supports_native_goal: None,
-        supports_native_fork: None,
-        supports_native_fork_history: None,
-        supports_native_side: None,
-        forked_from: None,
-        side: None,
-        remote_queue: AntigravityQueue::default(),
-        active_turn_id: None,
-        passive_wakeup: PassiveWakeupState::default(),
-        compaction: json!({"state":"idle"}),
-        compaction_model_restore: None,
-        superseded_native_ids: Vec::new(),
-        rewound_transcript_len: None,
-        last_turn_outcome: Value::Null,
-        turns: turns.into(),
-    }
+    sync_test_conversation("antigravity-rewind", "rewind", turns, discovered)
 }
 
 fn rewind_transcript(rows: &[(u64, &str, &str, &str)]) -> local_store::LocalTranscript {
@@ -1378,21 +1209,12 @@ fn rewind_transcript(rows: &[(u64, &str, &str, &str)]) -> local_store::LocalTran
     local_store::parse_transcript_jsonl(&text, "rewind")
 }
 
-fn rfc_ms(ts: &str) -> u64 {
-    u64::try_from(
-        chrono::DateTime::parse_from_rfc3339(ts)
-            .unwrap()
-            .timestamp_millis(),
-    )
-    .unwrap()
-}
-
 fn managed_saved_turn(id: &str, text: &str, started: &str, completed: &str) -> Value {
     json!({
         "id": id, "status": "completed",
-        "turnStartedAtMs": rfc_ms(started), "turnCompletedAtMs": rfc_ms(completed),
+        "turnStartedAtMs": rfc3339_ms(started), "turnCompletedAtMs": rfc3339_ms(completed),
         "items": [{
-            "id": format!("{id}-user"), "type": "userMessage", "sentAtMs": rfc_ms(started),
+            "id": format!("{id}-user"), "type": "userMessage", "sentAtMs": rfc3339_ms(started),
             "content": [{"type": "text", "text": text}]
         }]
     })
@@ -1440,14 +1262,15 @@ fn external_rewind_retires_displayed_managed_turn_and_appends_new_branch() {
     // 真实事故里旧托管轮次带 `_acpUsage.lastStepIndex`：旧逻辑靠它把旧轮次兜底匹配到新分支，外部新轮次因此一直追加不进来。
     conv.turns[0]["_acpUsage"] = json!({"lastStepIndex": 1});
     conv.turns[1]["_acpUsage"] = json!({"lastStepIndex": 3});
-    let parsed = rewind_transcript(&[
+    let rows = [
         (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
         (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
         (2, "USER_INPUT", "2026-12-02T00:01:00Z", "被回退的旧第二轮"),
         (3, "PLANNER_RESPONSE", "2026-12-02T00:01:03Z", "旧回答"),
         (2, "USER_INPUT", "2026-12-02T00:10:00Z", "回退后的新第二轮"),
         (3, "PLANNER_RESPONSE", "2026-12-02T00:10:03Z", "新回答"),
-    ]);
+    ];
+    let parsed = rewind_transcript(&rows);
     let old_head = conv.edit_history_head.clone();
     let outcome = sync_parsed(&mut conv, parsed);
     assert!(outcome.reverted && outcome.tail_changed);
@@ -1462,14 +1285,7 @@ fn external_rewind_retires_displayed_managed_turn_and_appends_new_branch() {
     );
 
     // 再次读到同一份转录：已稳定，不再重复判定为回退。
-    let again = rewind_transcript(&[
-        (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
-        (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
-        (2, "USER_INPUT", "2026-12-02T00:01:00Z", "被回退的旧第二轮"),
-        (3, "PLANNER_RESPONSE", "2026-12-02T00:01:03Z", "旧回答"),
-        (2, "USER_INPUT", "2026-12-02T00:10:00Z", "回退后的新第二轮"),
-        (3, "PLANNER_RESPONSE", "2026-12-02T00:10:03Z", "新回答"),
-    ]);
+    let again = rewind_transcript(&rows);
     let head_after = conv.edit_history_head.clone();
     let outcome = sync_parsed(&mut conv, again);
     assert!(!outcome.reverted && !outcome.tail_changed);
@@ -1515,7 +1331,7 @@ fn external_rewind_with_same_text_resent_still_retires_old_turn() {
     );
     assert_eq!(
         turn_start_ms(&conv.turns[1]),
-        rfc_ms("2026-12-02T00:10:00Z")
+        rfc3339_ms("2026-12-02T00:10:00Z")
     );
 }
 
@@ -1524,7 +1340,7 @@ fn external_rewind_keeps_running_and_inherited_turns_and_plain_appends() {
     // 正在执行的轮次即使内容出现在失效分支中也不移除；继承历史轮次不属于当前转录，永不移除。
     let mut conv = rewind_sync_conversation(
         vec![
-            json!({"id":"agy-turn-old","status":"completed","_agyInheritedHistory":true,"turnStartedAtMs":rfc_ms("2026-11-30T00:00:00Z"),"items":[{"id":"uo","type":"userMessage","sentAtMs":rfc_ms("2026-11-30T00:00:00Z"),"content":[{"type":"text","text":"旧历史"}]}]}),
+            json!({"id":"agy-turn-old","status":"completed","_agyInheritedHistory":true,"turnStartedAtMs":rfc3339_ms("2026-11-30T00:00:00Z"),"items":[{"id":"uo","type":"userMessage","sentAtMs":rfc3339_ms("2026-11-30T00:00:00Z"),"content":[{"type":"text","text":"旧历史"}]}]}),
             managed_saved_turn(
                 "agy-turn-1",
                 "第一轮保留",
@@ -1586,34 +1402,29 @@ fn external_rewind_replaces_longer_external_tail_without_shrink_guard() {
         )],
         false,
     );
-    let before = rewind_transcript(&[
+    let base_rows = [
         (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
         (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
         (2, "USER_INPUT", "2026-12-02T00:05:00Z", "外部旧二"),
         (3, "PLANNER_RESPONSE", "2026-12-02T00:05:03Z", "答二"),
         (4, "USER_INPUT", "2026-12-02T00:06:00Z", "外部旧三"),
         (5, "PLANNER_RESPONSE", "2026-12-02T00:06:03Z", "答三"),
-    ]);
+    ];
+    let before = rewind_transcript(&base_rows);
     assert!(sync_parsed(&mut conv, before).tail_changed);
     assert_eq!(
         turn_user_texts(&conv),
         ["第一轮保留", "外部旧二", "外部旧三"]
     );
 
-    let after = rewind_transcript(&[
-        (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
-        (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
-        (2, "USER_INPUT", "2026-12-02T00:05:00Z", "外部旧二"),
-        (3, "PLANNER_RESPONSE", "2026-12-02T00:05:03Z", "答二"),
-        (4, "USER_INPUT", "2026-12-02T00:06:00Z", "外部旧三"),
-        (5, "PLANNER_RESPONSE", "2026-12-02T00:06:03Z", "答三"),
-        (
-            2,
-            "USER_INPUT",
-            "2026-12-02T00:20:00Z",
-            "回退到第二轮后的新输入",
-        ),
-    ]);
+    let mut after_rows = base_rows.to_vec();
+    after_rows.push((
+        2,
+        "USER_INPUT",
+        "2026-12-02T00:20:00Z",
+        "回退到第二轮后的新输入",
+    ));
+    let after = rewind_transcript(&after_rows);
     let outcome = sync_parsed(&mut conv, after);
     assert!(outcome.reverted);
     assert_eq!(
@@ -1622,41 +1433,82 @@ fn external_rewind_replaces_longer_external_tail_without_shrink_guard() {
     );
 }
 
-#[tokio::test]
-async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_error() {
-    let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+async fn setup_single_turn_transcript_watermark(
+    ag: &Antigravity,
+    tid: &str,
+    created_at: &str,
+    prompt: &str,
+) -> (tempfile::TempDir, u64, u64) {
     let fake_gemini = tempfile::tempdir().unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
     let native_id = ag.conversation(tid).await.unwrap().native_id;
-    let logs_dir = fake_gemini
-        .path()
-        .join("antigravity-cli")
-        .join("brain")
-        .join(&native_id)
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript_row = json!({
-        "step_index": 0,
-        "source": "USER_EXPLICIT",
-        "type": "USER_INPUT",
-        "status": "DONE",
-        "created_at": "2026-12-04T00:00:00Z",
-        "content": "<USER_REQUEST>\ntest prompt\n</USER_REQUEST>"
-    });
-    std::fs::write(
-        logs_dir.join("transcript_full.jsonl"),
-        format!("{}\n", serde_json::to_string(&transcript_row).unwrap()),
-    )
-    .unwrap();
-    let meta = std::fs::metadata(logs_dir.join("transcript_full.jsonl")).unwrap();
+    let path = write_transcript_rows(
+        fake_gemini.path(),
+        &native_id,
+        "transcript_full.jsonl",
+        &[json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": created_at,
+            "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>")
+        })],
+    );
+    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+    let meta = std::fs::metadata(&path).unwrap();
     let mtime_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    (fake_gemini, mtime_ms, meta.len())
+}
+
+fn install_counting_rewind_override(ag: &Antigravity) -> Arc<AtomicU64> {
+    let rewind_calls = Arc::new(AtomicU64::new(0));
+    let calls_hook = rewind_calls.clone();
+    *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, _| {
+        calls_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(rewind_tui::RewindOutcome::RewoundInPlace)
+    }));
+    rewind_calls
+}
+
+async fn assert_edit_rejected_409(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    tid: &str,
+    turn_id: &str,
+    message_id: &str,
+    head: &str,
+    prompt: &str,
+    label: &str,
+) {
+    let err = ag
+        .command(
+            "editMessage",
+            &json!({
+                "threadId": tid,
+                "turnId": turn_id,
+                "messageId": message_id,
+                "historyHead": head,
+                "prompt": prompt
+            }),
+            auth,
+        )
+        .await
+        .unwrap_err();
+    assert_api_status(&err, 409, &format!("{label}应返回 409"));
+}
+
+#[tokio::test]
+async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_error() {
+    let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+    let tid = AUDIT_THREAD_ID;
+    let (_fake_gemini, mtime_ms, transcript_len) =
+        setup_single_turn_transcript_watermark(&ag, tid, "2026-12-04T00:00:00Z", "test prompt")
+            .await;
 
     // 1) 末轮 status=completed、error=null，但尾项为 ACP 拆出的 error 项：禁止编辑、视图 editableMessage 为 null、editMessage 返回 409。
     {
@@ -1673,15 +1525,10 @@ async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_err
         .into();
         c.edit_history_head = "agy-head-err".into();
         c.local_transcript_mtime_ms = mtime_ms;
-        c.local_transcript_len = meta.len();
+        c.local_transcript_len = transcript_len;
         c.history_loaded = true;
     }
-    let rewind_calls = Arc::new(AtomicU64::new(0));
-    let calls_hook = rewind_calls.clone();
-    *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, _| {
-        calls_hook.fetch_add(1, Ordering::SeqCst);
-        Ok(rewind_tui::RewindOutcome::RewoundInPlace)
-    }));
+    let rewind_calls = install_counting_rewind_override(&ag);
     let err_conv = ag.conversation(tid).await.unwrap();
     assert!(
         err_conv.editable_last_message().is_none(),
@@ -1698,25 +1545,17 @@ async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_err
         err_conv.displayed_turn(&err_conv.turns[0])["items"][0]["messageMetadata"]["editable"],
         false
     );
-    let edit_err = ag
-        .command(
-            "editMessage",
-            &json!({
-                "threadId": tid,
-                "turnId": "turn-acp-err",
-                "messageId": "user-err",
-                "historyHead": "agy-head-err",
-                "prompt": "retry prompt"
-            }),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        edit_err.downcast_ref::<ApiError>().map(|e| e.status_code()),
-        Some(409),
-        "报错末轮调用 editMessage 必须返回 409: {edit_err:#}"
-    );
+    assert_edit_rejected_409(
+        &ag,
+        &auth,
+        tid,
+        "turn-acp-err",
+        "user-err",
+        "agy-head-err",
+        "retry prompt",
+        "报错末轮调用 editMessage",
+    )
+    .await;
     assert_eq!(rewind_calls.load(Ordering::SeqCst), 0);
 
     // 2) 中途出现 ACP error 项但尾项为正常助手回复的已完成末轮：仍允许编辑。
@@ -1755,36 +1594,11 @@ async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_err
 #[tokio::test]
 async fn editable_last_message_allows_native_cancelled_last_turn() {
     let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     // editMessage 在门禁前会先同步本地转录，必须有与已保存水位一致的转录文件，否则返回的是“找不到转录”而不是门禁错误。
-    let fake_gemini = tempfile::tempdir().unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
-    let native_id = ag.conversation(tid).await.unwrap().native_id;
-    let logs_dir = fake_gemini
-        .path()
-        .join("antigravity-cli")
-        .join("brain")
-        .join(&native_id)
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript_row = json!({
-        "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
-        "created_at": "2026-12-06T00:00:00Z", "content": "<USER_REQUEST>\n写一篇长文\n</USER_REQUEST>"
-    });
-    std::fs::write(
-        logs_dir.join("transcript_full.jsonl"),
-        format!("{}\n", serde_json::to_string(&transcript_row).unwrap()),
-    )
-    .unwrap();
-    let meta = std::fs::metadata(logs_dir.join("transcript_full.jsonl")).unwrap();
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let transcript_len = meta.len();
+    let (_fake_gemini, mtime_ms, transcript_len) =
+        setup_single_turn_transcript_watermark(&ag, tid, "2026-12-06T00:00:00Z", "写一篇长文")
+            .await;
     let user = |id: &str| json!({ "id": id, "type": "userMessage", "content": [{ "type": "text", "text": "写一篇长文" }] });
     let set_last_turn = |turn: Value| {
         let ag = ag.clone();
@@ -1832,12 +1646,7 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
     );
 
     // 3) 其余中断/失败来源继续拒绝，并且 editMessage 在触发 /rewind 前返回 409。
-    let rewind_calls = Arc::new(AtomicU64::new(0));
-    let calls_hook = rewind_calls.clone();
-    *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, _| {
-        calls_hook.fetch_add(1, Ordering::SeqCst);
-        Ok(rewind_tui::RewindOutcome::RewoundInPlace)
-    }));
+    let rewind_calls = install_counting_rewind_override(&ag);
     for (label, turn) in [
         (
             "服务重启补记的中断（带 error）",
@@ -1869,19 +1678,17 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
             false,
             "{label}"
         );
-        let err = ag
-            .command(
-                "editMessage",
-                &json!({ "threadId": tid, "turnId": turn_id, "messageId": message_id, "historyHead": "agy-head-stop", "prompt": "改一下" }),
-                &auth,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<ApiError>().map(|e| e.status_code()),
-            Some(409),
-            "{label}应返回 409: {err:#}"
-        );
+        assert_edit_rejected_409(
+            &ag,
+            &auth,
+            tid,
+            &turn_id,
+            &message_id,
+            "agy-head-stop",
+            "改一下",
+            label,
+        )
+        .await;
     }
     assert_eq!(
         rewind_calls.load(Ordering::SeqCst),
@@ -1972,25 +1779,17 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
             false,
             "{label}"
         );
-        let err = ag
-            .command(
-                "editMessage",
-                &json!({
-                    "threadId": tid,
-                    "turnId": "turn-stopped-with-queue",
-                    "messageId": "user-stopped-q",
-                    "historyHead": "agy-head-stop",
-                    "prompt": "改一下"
-                }),
-                &auth,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<ApiError>().map(|e| e.status_code()),
-            Some(409),
-            "{label}应返回 409: {err:#}"
-        );
+        assert_edit_rejected_409(
+            &ag,
+            &auth,
+            tid,
+            "turn-stopped-with-queue",
+            "user-stopped-q",
+            "agy-head-stop",
+            "改一下",
+            label,
+        )
+        .await;
     }
     assert_eq!(
         rewind_calls.load(Ordering::SeqCst),

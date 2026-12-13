@@ -2454,38 +2454,116 @@ mod tests {
         value.to_string()
     }
 
+    fn session_meta_line(thread_id: &str) -> String {
+        rollout_line(&json!({
+            "type": "session_meta",
+            "payload": {"id": thread_id, "cwd": "/tmp/project"}
+        }))
+    }
+
+    fn turn_context_line(turn_id: &str) -> String {
+        rollout_line(&json!({
+            "type": "turn_context",
+            "payload": {"turn_id": turn_id}
+        }))
+    }
+
+    fn task_event_line(timestamp: &str, event_type: &str, turn_id: &str) -> String {
+        rollout_line(&json!({
+            "type": "event_msg",
+            "timestamp": timestamp,
+            "payload": {"type": event_type, "turn_id": turn_id}
+        }))
+    }
+
+    fn token_count_line(timestamp: &str, last: (u64, u64, u64), total: (u64, u64, u64)) -> String {
+        rollout_line(&json!({
+            "type": "event_msg",
+            "timestamp": timestamp,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {
+                        "input_tokens": last.0,
+                        "output_tokens": last.1,
+                        "total_tokens": last.2
+                    },
+                    "total_token_usage": {
+                        "input_tokens": total.0,
+                        "output_tokens": total.1,
+                        "total_tokens": total.2
+                    }
+                }
+            }
+        }))
+    }
+
+    fn write_sample_tail_rollout(
+        dir: &Path,
+        filename: &str,
+        thread_id: &str,
+        completed: bool,
+    ) -> PathBuf {
+        let rollout = dir.join(filename);
+        let mut lines = vec![
+            session_meta_line(thread_id),
+            turn_context_line("turn-1"),
+            task_event_line("2026-08-28T01:00:00.000Z", "task_started", "turn-1"),
+            token_count_line("2026-08-28T01:00:05.000Z", (10, 5, 15), (100, 50, 150)),
+        ];
+        if completed {
+            lines.push(task_event_line(
+                "2026-08-28T01:00:10.000Z",
+                "task_complete",
+                "turn-1",
+            ));
+        }
+        fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
+        rollout
+    }
+
+    fn append_rollout_line(path: &Path, line: &str) {
+        let mut content = fs::read_to_string(path).unwrap();
+        content.push_str(line);
+        content.push('\n');
+        fs::write(path, content).unwrap();
+    }
+
+    fn seed_items_db(db_path: &Path, initial_label: Option<&str>) {
+        let seed = Connection::open(db_path).unwrap();
+        seed.execute(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+            [],
+        )
+        .unwrap();
+        if let Some(label) = initial_label {
+            seed.execute("INSERT INTO items (id, label) VALUES (1, ?1)", [label])
+                .unwrap();
+        }
+    }
+
+    fn assert_sqlite_pragmas(conn: &Connection, expected_query_only: i64) {
+        let query_only: i64 = conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, expected_query_only);
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    fn query_item_label(conn: &Connection) -> String {
+        conn.query_row("SELECT label FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn tail_scan_summary_reports_running_and_cumulative_total() {
         let dir = tempfile::tempdir().unwrap();
-        let rollout = dir.path().join("rollout-tail-running.jsonl");
         let thread_id = "t-tail-running";
-        let lines = [
-            rollout_line(&json!({
-                "type": "session_meta",
-                "payload": {"id": thread_id, "cwd": "/tmp/project"}
-            })),
-            rollout_line(&json!({
-                "type": "turn_context",
-                "payload": {"turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:00.000Z",
-                "payload": {"type": "task_started", "turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:05.000Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-                        "total_token_usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
-                    }
-                }
-            })),
-        ];
-        fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
+        let rollout =
+            write_sample_tail_rollout(dir.path(), "rollout-tail-running.jsonl", thread_id, false);
 
         let report = read_rollout_usage_report(
             &rollout, thread_id, false, /* tail_scan_min_file_bytes */ 1,
@@ -2506,61 +2584,24 @@ mod tests {
         let rollout = dir.path().join("rollout-tail-long-running.jsonl");
         let thread_id = "t-tail-long-running";
         let mut content = [
-            rollout_line(&json!({
-                "type": "session_meta",
-                "payload": {"id": thread_id, "cwd": "/tmp/project"}
-            })),
-            rollout_line(&json!({
-                "type": "turn_context",
-                "payload": {"turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-31T01:00:00.000Z",
-                "payload": {"type": "task_started", "turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-31T01:00:05.000Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
-                        "total_token_usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
-                    }
-                }
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-31T01:00:10.000Z",
-                "payload": {"type": "task_complete", "turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-31T01:01:00.000Z",
-                "payload": {"type": "task_started", "turn_id": "turn-2"}
-            })),
-            rollout_line(&json!({
-                "type": "turn_context",
-                "payload": {"turn_id": "turn-2"}
-            })),
+            session_meta_line(thread_id),
+            turn_context_line("turn-1"),
+            task_event_line("2026-08-31T01:00:00.000Z", "task_started", "turn-1"),
+            token_count_line("2026-08-31T01:00:05.000Z", (100, 50, 150), (100, 50, 150)),
+            task_event_line("2026-08-31T01:00:10.000Z", "task_complete", "turn-1"),
+            task_event_line("2026-08-31T01:01:00.000Z", "task_started", "turn-2"),
+            turn_context_line("turn-2"),
         ]
         .join("\n");
         content.push('\n');
         let padding_line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"content\":\"padding\"}}\n";
         let padding_count = (ROLLOUT_SUMMARY_TAIL_SCAN_BYTES as usize / padding_line.len()) + 1024;
         content.push_str(&padding_line.repeat(padding_count));
-        content.push_str(&rollout_line(&json!({
-            "type": "event_msg",
-            "timestamp": "2026-08-31T01:02:00.000Z",
-            "payload": {
-                "type": "token_count",
-                "info": {
-                    "last_token_usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
-                    "total_token_usage": {"input_tokens": 300, "output_tokens": 100, "total_tokens": 400}
-                }
-            }
-        })));
+        content.push_str(&token_count_line(
+            "2026-08-31T01:02:00.000Z",
+            (200, 50, 250),
+            (300, 100, 400),
+        ));
         content.push('\n');
         fs::write(&rollout, content).unwrap();
 
@@ -2574,14 +2615,10 @@ mod tests {
         assert_eq!(running.last_turn_usage.total_tokens, 250);
         assert_eq!(running.total_usage.total_tokens, 400);
 
-        let mut completed = fs::read_to_string(&rollout).unwrap();
-        completed.push_str(&rollout_line(&json!({
-            "type": "event_msg",
-            "timestamp": "2026-08-31T01:02:05.000Z",
-            "payload": {"type": "task_complete", "turn_id": "turn-2"}
-        })));
-        completed.push('\n');
-        fs::write(&rollout, completed).unwrap();
+        append_rollout_line(
+            &rollout,
+            &task_event_line("2026-08-31T01:02:05.000Z", "task_complete", "turn-2"),
+        );
 
         let completed = read_rollout_usage_report(
             &rollout, thread_id, false, /* tail_scan_min_file_bytes */ 1,
@@ -2597,40 +2634,9 @@ mod tests {
     #[test]
     fn tail_scan_summary_caches_until_file_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let rollout = dir.path().join("rollout-tail-cache.jsonl");
         let thread_id = "t-tail-cache";
-        let lines = [
-            rollout_line(&json!({
-                "type": "session_meta",
-                "payload": {"id": thread_id, "cwd": "/tmp/project"}
-            })),
-            rollout_line(&json!({
-                "type": "turn_context",
-                "payload": {"turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:00.000Z",
-                "payload": {"type": "task_started", "turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:05.000Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-                        "total_token_usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
-                    }
-                }
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:10.000Z",
-                "payload": {"type": "task_complete", "turn_id": "turn-1"}
-            })),
-        ];
-        fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
+        let rollout =
+            write_sample_tail_rollout(dir.path(), "rollout-tail-cache.jsonl", thread_id, true);
 
         let first = read_rollout_usage_tail_report(&rollout, thread_id).unwrap();
         assert!(!first.task_running);
@@ -2638,14 +2644,10 @@ mod tests {
         assert_eq!(cached.total_usage.total_tokens, 150);
         assert!(!cached.task_running);
 
-        let mut appended = fs::read_to_string(&rollout).unwrap();
-        appended.push_str(&rollout_line(&json!({
-            "type": "event_msg",
-            "timestamp": "2026-08-28T01:05:00.000Z",
-            "payload": {"type": "task_started", "turn_id": "turn-2"}
-        })));
-        appended.push('\n');
-        fs::write(&rollout, appended).unwrap();
+        append_rollout_line(
+            &rollout,
+            &task_event_line("2026-08-28T01:05:00.000Z", "task_started", "turn-2"),
+        );
 
         let updated = read_rollout_usage_tail_report(&rollout, thread_id).unwrap();
         assert!(updated.task_running);
@@ -2655,40 +2657,9 @@ mod tests {
     #[test]
     fn tail_scan_summary_reports_completed_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let rollout = dir.path().join("rollout-tail-completed.jsonl");
         let thread_id = "t-tail-completed";
-        let lines = [
-            rollout_line(&json!({
-                "type": "session_meta",
-                "payload": {"id": thread_id, "cwd": "/tmp/project"}
-            })),
-            rollout_line(&json!({
-                "type": "turn_context",
-                "payload": {"turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:00.000Z",
-                "payload": {"type": "task_started", "turn_id": "turn-1"}
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:05.000Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-                        "total_token_usage": {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
-                    }
-                }
-            })),
-            rollout_line(&json!({
-                "type": "event_msg",
-                "timestamp": "2026-08-28T01:00:10.000Z",
-                "payload": {"type": "task_complete", "turn_id": "turn-1"}
-            })),
-        ];
-        fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
+        let rollout =
+            write_sample_tail_rollout(dir.path(), "rollout-tail-completed.jsonl", thread_id, true);
 
         let report = read_rollout_usage_report(
             &rollout, thread_id, false, /* tail_scan_min_file_bytes */ 1,
@@ -2754,31 +2725,11 @@ mod tests {
     fn open_readonly_sqlite_sets_query_only_and_busy_timeout_and_rejects_writes() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("readonly-check.sqlite");
-        {
-            let seed = Connection::open(&db_path).unwrap();
-            seed.execute(
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
-                [],
-            )
-            .unwrap();
-            seed.execute("INSERT INTO items (id, label) VALUES (1, 'ok')", [])
-                .unwrap();
-        }
+        seed_items_db(&db_path, Some("ok"));
 
         let conn = open_readonly_sqlite(&db_path).unwrap();
-        let query_only: i64 = conn
-            .pragma_query_value(None, "query_only", |row| row.get(0))
-            .unwrap();
-        let busy_timeout: i64 = conn
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .unwrap();
-        let label: String = conn
-            .query_row("SELECT label FROM items WHERE id = 1", [], |row| row.get(0))
-            .unwrap();
-
-        assert_eq!(query_only, 1);
-        assert_eq!(busy_timeout, 5000);
-        assert_eq!(label, "ok");
+        assert_sqlite_pragmas(&conn, 1);
+        assert_eq!(query_item_label(&conn), "ok");
 
         let write_err = conn.execute("INSERT INTO items (id, label) VALUES (2, 'no')", []);
         assert!(write_err.is_err(), "只读连接必须拒绝写操作");
@@ -2815,30 +2766,13 @@ mod tests {
         );
 
         let db_path = dir.path().join("readwrite-check.sqlite");
-        {
-            let seed = Connection::open(&db_path).unwrap();
-            seed.execute(
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
-                [],
-            )
-            .unwrap();
-        }
+        seed_items_db(&db_path, None);
 
         let conn = open_readwrite_sqlite(&db_path).unwrap();
-        let query_only: i64 = conn
-            .pragma_query_value(None, "query_only", |row| row.get(0))
-            .unwrap();
-        let busy_timeout: i64 = conn
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .unwrap();
-        assert_eq!(query_only, 0);
-        assert_eq!(busy_timeout, 5000);
+        assert_sqlite_pragmas(&conn, 0);
 
         conn.execute("INSERT INTO items (id, label) VALUES (1, 'written')", [])
             .unwrap();
-        let label: String = conn
-            .query_row("SELECT label FROM items WHERE id = 1", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(label, "written");
+        assert_eq!(query_item_label(&conn), "written");
     }
 }

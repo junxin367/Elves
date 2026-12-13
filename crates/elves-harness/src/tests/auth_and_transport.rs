@@ -4,6 +4,156 @@ use super::helpers::*;
 use crate::http_api::*;
 use crate::*;
 
+pub(super) async fn register_test_device(
+    controller: &HarnessController,
+    id: &str,
+    name: &str,
+    token: &str,
+    ttl_ms: u64,
+) -> Device {
+    let mut auth = controller.auth.lock_state().await;
+    let key_id = auth.access_key.as_ref().unwrap().id.clone();
+    let device = Device {
+        id: id.into(),
+        name: name.into(),
+        token_hash: sha256_hex(token),
+        client_id_hash: String::new(),
+        key_id,
+        created_at_ms: now_ms(),
+        last_seen_at_ms: now_ms(),
+        expires_at_ms: now_ms() + ttl_ms,
+        public_origin: None,
+    };
+    auth.devices.push(device.clone());
+    device
+}
+
+pub(super) fn cookie_headers(cookie: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+    headers
+}
+
+pub(super) async fn login_cookie_headers(state: &WebState) -> (String, HeaderMap) {
+    let response = login_lock_attempt(state, LOGIN_TEST_KEY, "192.0.2.1:1000")
+        .await
+        .unwrap();
+    let cookie = login_cookie(&response);
+    let headers = cookie_headers(&cookie);
+    (cookie, headers)
+}
+
+pub(super) fn test_web_state(controller: Arc<HarnessController>) -> WebState {
+    WebState {
+        desktop: false,
+        controller,
+        settings: RemoteAccessSettings::default(),
+    }
+}
+
+async fn spawn_offline_reconciled_server(
+    state_dir: &std::path::Path,
+) -> (Arc<HarnessController>, RemoteAccessSettings, String) {
+    let controller =
+        HarnessController::with_test_backend(Arc::new(OfflineTestBackend), state_dir.to_path_buf())
+            .unwrap();
+    let port = reserve_loopback_port();
+    let settings = RemoteAccessSettings {
+        enabled: true,
+        port,
+        ..RemoteAccessSettings::default()
+    };
+    controller.reconcile(settings.clone()).await;
+    let base_url = format!("http://127.0.0.1:{port}");
+    (controller, settings, base_url)
+}
+
+async fn setup_connected_device_fixture(
+    device_id: &str,
+    token: &str,
+) -> (tempfile::TempDir, Arc<HarnessController>, String) {
+    let (directory, state) = login_lock_test_state();
+    let controller = state.controller;
+    controller.tunnel.set_running(true);
+    controller.engines.set_harness_connected(true);
+    controller
+        .auth
+        .update_access_policy_for_test(|policy| policy.enabled = true);
+    register_test_device(&controller, device_id, device_id, token, 120_000).await;
+    let cookie = format!("{COOKIE_NAME}={token}");
+    (directory, controller, cookie)
+}
+
+type TestWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_ws_with_headers(url: &str, origin: Option<&str>, cookie: &str) -> TestWsStream {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut ws_req = url.into_client_request().unwrap();
+    if let Some(origin) = origin {
+        ws_req
+            .headers_mut()
+            .insert("origin", origin.parse().unwrap());
+    }
+    ws_req
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    ws
+}
+
+async fn ws_send_json(ws: &mut TestWsStream, frame: Value) {
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        frame.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+async fn ws_send_rpc(ws: &mut TestWsStream, id: &str, action: &str, payload: Value) {
+    ws_send_json(
+        ws,
+        json!({ "type": "rpc", "id": id, "action": action, "payload": payload }),
+    )
+    .await;
+}
+
+async fn ws_recv_json(ws: &mut TestWsStream) -> Value {
+    use futures_util::StreamExt;
+    use std::io::Read;
+    let msg = ws.next().await.unwrap().unwrap();
+    match msg {
+        tokio_tungstenite::tungstenite::Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
+            assert_eq!(bytes[0], WS_BINARY_GZIP_MAGIC);
+            assert_eq!(bytes[1], WS_BINARY_GZIP_KIND_JSON);
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(&bytes[WS_BINARY_GZIP_HEADER_LEN..])
+                .read_to_string(&mut decoded)
+                .unwrap();
+            serde_json::from_str(&decoded).unwrap()
+        }
+        other => panic!("unexpected ws frame: {other:?}"),
+    }
+}
+
+async fn fetch_channels_discovery(
+    client: &reqwest::Client,
+    address: SocketAddr,
+    cookie: &str,
+) -> Value {
+    client
+        .get(format!("http://{address}/api/channels"))
+        .header("Host", "channel-test.shares.zrok.io")
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
 #[test]
 fn channel_journal_replays_in_order_and_reports_expired_cursors() {
     let directory = tempfile::tempdir().unwrap();
@@ -47,10 +197,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let (_directory, state) = login_lock_test_state();
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let cookie = login_cookie(&response);
+    let (cookie, _) = login_cookie_headers(&state).await;
     let controller = state.controller.clone();
     let primary = "https://channel-test.shares.zrok.io";
     let secondary = "https://channel-test.ngrok-free.app";
@@ -59,35 +206,18 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
         .tunnel
         .set_public_origin_for_test(Some(primary.into()));
     *controller.tunnel.channels().secondary.write().unwrap() = Some(secondary.into());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = web_router(
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
             ..Default::default()
         },
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let discovery: Value = client
-        .get(format!("http://{address}/api/channels"))
-        .header("Host", "channel-test.shares.zrok.io")
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        true,
+    )
+    .await;
+    let address = server.address;
+    let client = local_no_proxy_client();
+    let discovery = fetch_channels_discovery(&client, address, &cookie).await;
     assert_eq!(discovery["ok"], true);
     assert_eq!(discovery["origins"], json!([primary, secondary]));
     assert_eq!(discovery["requestRoutingVersion"], 2);
@@ -193,7 +323,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
         reqwest::StatusCode::BAD_REQUEST
     );
     let image_path = _directory.path().join("channel.png");
-    image::RgbaImage::new(4, 4).save(&image_path).unwrap();
+    std::fs::write(&image_path, encode_solid_rgb_png(4, 4)).unwrap();
     let image_id = controller.workspace.register_image_for_test(image_path);
     let image_url = format!("http://{address}/api/images/{image_id}?channel_token={media_token}");
     let image = client
@@ -216,34 +346,32 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
             .unwrap();
         assert!(matches!(denied_media_api.status().as_u16(), 401 | 403));
     }
-    let api_token_media_link = client
-        .get(format!(
-            "http://{address}/api/images/{image_id}?channel_token={token}"
-        ))
-        .header("Host", "channel-test.ngrok-free.app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        api_token_media_link.status(),
-        reqwest::StatusCode::UNAUTHORIZED
-    );
-    let token_on_api = client
-        .get(format!(
-            "http://{address}/api/session?channel_token={token}"
-        ))
-        .header("Host", "channel-test.ngrok-free.app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(token_on_api.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let duplicate_token = client
-        .get(format!("{image_url}&channel_token={token}"))
-        .header("Host", "channel-test.ngrok-free.app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(duplicate_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+    for (label, url) in [
+        (
+            "api_token_media_link",
+            format!("http://{address}/api/images/{image_id}?channel_token={token}"),
+        ),
+        (
+            "token_on_api",
+            format!("http://{address}/api/session?channel_token={token}"),
+        ),
+        (
+            "duplicate_token",
+            format!("{image_url}&channel_token={token}"),
+        ),
+    ] {
+        let denied = client
+            .get(url)
+            .header("Host", "channel-test.ngrok-free.app")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "场景 `{label}` 应返回 401"
+        );
+    }
     let mut first_request = format!("ws://{address}/api/events/ws")
         .into_client_request()
         .unwrap();
@@ -256,8 +384,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     let (mut first, _) = tokio_tungstenite::connect_async(first_request)
         .await
         .unwrap();
-    let ready: Value =
-        serde_json::from_str(first.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let ready = ws_recv_json(&mut first).await;
     assert_eq!(ready["method"], "remote/streamReady");
     let initial_cursor = ready["cursor"].as_u64().unwrap();
     let mut second_request = format!(
@@ -285,28 +412,16 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     second.next().await.unwrap().unwrap();
     for sequence in 1..=3 {
         controller.publish_event(json!({"method":"test/event","value":sequence}));
-        let one: Value =
-            serde_json::from_str(first.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let two: Value =
-            serde_json::from_str(second.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let one = ws_recv_json(&mut first).await;
+        let two = ws_recv_json(&mut second).await;
         assert_eq!(one, two);
         assert_eq!(one["channelSequence"], initial_cursor + sequence);
     }
     controller.configure_secondary_channel(false);
-    let changed: Value =
-        serde_json::from_str(first.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let changed = ws_recv_json(&mut first).await;
     assert_eq!(changed["method"], "remote/channelsChanged");
     assert_eq!(changed["params"]["secondaryEnabled"], false);
-    let closed_discovery: Value = client
-        .get(format!("http://{address}/api/channels"))
-        .header("Host", "channel-test.shares.zrok.io")
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let closed_discovery = fetch_channels_discovery(&client, address, &cookie).await;
     assert_eq!(closed_discovery["origins"], json!([primary]));
     assert_eq!(closed_discovery["secondaryEnabled"], false);
     assert!(
@@ -330,7 +445,7 @@ async fn channel_ticket_cors_websockets_and_revocation_share_one_device() {
     assert_eq!(revoked_image.status(), reqwest::StatusCode::UNAUTHORIZED);
     first.close(None).await.unwrap();
     second.close(None).await.unwrap();
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -346,24 +461,15 @@ async fn channel_ngrok_live_token_validation() {
     .unwrap();
     let (_directory, state) = login_lock_test_state();
     let controller = state.controller.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = web_router(
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
             ..Default::default()
         },
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
+        true,
+    )
+    .await;
     let result = controller
         .tunnel
         .lock_live()
@@ -371,7 +477,7 @@ async fn channel_ngrok_live_token_validation() {
         .ngrok
         .save_and_test(
             config["agent"]["authtoken"].as_str().unwrap(),
-            &format!("http://{address}"),
+            &server.origin,
         )
         .await;
     let verified = async {
@@ -379,8 +485,7 @@ async fn channel_ngrok_live_token_validation() {
         let login = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
             .await
             .map_err(|_| anyhow::anyhow!("隔离设备登录失败"))?;
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, login_cookie(&login).parse()?);
+        let headers = cookie_headers(&login_cookie(&login));
         let discovery = channels::discover(State(state.clone()), headers)
             .await
             .map_err(|_| anyhow::anyhow!("双通道发现失败"))?
@@ -424,7 +529,7 @@ async fn channel_ngrok_live_token_validation() {
     }
     .await;
     controller.tunnel.lock_live().await.ngrok.stop().await;
-    server.abort();
+    server.shutdown().await;
     verified.unwrap();
 }
 
@@ -456,9 +561,11 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
         .await
         .unwrap();
         let cookie = login_cookie(&response);
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
-        let device = state.controller.authorize(&headers).await.unwrap();
+        let device = state
+            .controller
+            .authorize(&cookie_headers(&cookie))
+            .await
+            .unwrap();
         (device.id, cookie)
     }
     let (_directory, state) = login_lock_test_state();
@@ -479,9 +586,13 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
         .unwrap();
     let (renewed, _) = attempt(&state, Some(&client), "").await;
     assert_ne!(renewed, id);
-    let mut old = HeaderMap::new();
-    old.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    assert!(state.controller.authorize(&old).await.is_none());
+    assert!(
+        state
+            .controller
+            .authorize(&cookie_headers(&cookie))
+            .await
+            .is_none()
+    );
     {
         let mut auth = state.controller.auth.lock_state().await;
         let template = auth.devices[0].clone();
@@ -502,12 +613,11 @@ async fn login_client_identity_reuses_cookie_and_never_revives_revoked_device() 
         state.controller.auth.lock_state().await.devices.len(),
         MAX_DEVICES
     );
-    let headers = HeaderMap::new();
     let failure = connect(
         State(state.clone()),
         ConnectInfo("192.0.2.1:1000".parse().unwrap()),
         Extension(RequestTrustContext::default()),
-        headers,
+        HeaderMap::new(),
         Json(json!({"key":LOGIN_TEST_KEY,"clientId":uuid::Uuid::new_v4().to_string()})),
     )
     .await
@@ -601,13 +711,8 @@ async fn login_lock_success_resets_counter_and_preserves_existing_device() {
             401
         );
     }
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let cookie = login_cookie(&response);
+    let (_, headers) = login_cookie_headers(&state).await;
     assert_eq!(login_failure_count(directory.path()), 0);
-    let mut headers = HeaderMap::new();
-    headers.insert(header::COOKIE, HeaderValue::from_str(&cookie).unwrap());
     for index in 0..4 {
         let error = login_lock_attempt(&state, "wrong-login-key", "192.0.2.2:2000")
             .await
@@ -735,14 +840,7 @@ async fn login_lock_survives_restart_settings_reads_and_saving_same_key() {
 #[tokio::test]
 async fn login_lock_write_failure_is_durable_and_does_not_revoke_devices() {
     let (directory, state) = login_lock_test_state();
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&login_cookie(&response)).unwrap(),
-    );
+    let (_, headers) = login_cookie_headers(&state).await;
     for _ in 0..3 {
         let _ = login_lock_attempt(&state, "wrong-login-key", "192.0.2.1:1000").await;
     }
@@ -792,14 +890,7 @@ async fn login_lock_write_failure_is_durable_and_does_not_revoke_devices() {
 #[tokio::test]
 async fn login_lock_corrupt_counter_refuses_new_authorization_until_key_rotation() {
     let (directory, state) = login_lock_test_state();
-    let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
-        .await
-        .unwrap();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_str(&login_cookie(&response)).unwrap(),
-    );
+    let (_, headers) = login_cookie_headers(&state).await;
     let path = directory.path().join("remote-access-key.json");
     let mut stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     stored["login_failures"] = json!(5);
@@ -946,22 +1037,10 @@ async fn login_lock_cancelled_request_still_records_completed_key_verification()
 
 #[tokio::test]
 async fn login_lock_public_routes_report_lock_without_secrets_or_new_cookie() {
-    let (_directory, mut state) = login_lock_test_state();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    state.settings.port = listener.local_addr().unwrap().port();
-    let base_url = format!("http://127.0.0.1:{}", state.settings.port);
-    let router = web_router(state.controller.clone(), state.settings);
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (_directory, state) = login_lock_test_state();
+    let server = spawn_test_web_server(state.controller.clone(), state.settings, true).await;
+    let base_url = server.origin.clone();
+    let client = local_no_proxy_client();
     let response = client
         .get(format!("{base_url}/api/login-status"))
         .send()
@@ -1029,19 +1108,14 @@ async fn login_lock_public_routes_report_lock_without_secrets_or_new_cookie() {
             .status(),
         reqwest::StatusCode::OK
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn ngrok_switch_preserves_web_listener_and_authorization() {
     let (directory, state) = login_lock_test_state();
     let controller = state.controller;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = reserve_loopback_port();
     let mut settings = RemoteAccessSettings {
         enabled: true,
         port,
@@ -1054,7 +1128,7 @@ async fn ngrok_switch_preserves_web_listener_and_authorization() {
         .generation
         .load(Ordering::SeqCst);
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = local_no_proxy_client();
     let response = client
         .post(format!("{base}/api/connect"))
         .header(reqwest::header::ORIGIN, &base)
@@ -1118,24 +1192,8 @@ async fn ngrok_switch_preserves_web_listener_and_authorization() {
 #[tokio::test]
 async fn missing_credentials_allow_listener_but_reject_session_access() {
     let state_dir = tempfile::tempdir().unwrap();
-    let controller = HarnessController::with_test_backend(
-        Arc::new(OfflineTestBackend),
-        state_dir.path().to_path_buf(),
-    )
-    .unwrap();
-    let port = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let settings = RemoteAccessSettings {
-        enabled: true,
-        port,
-        ..RemoteAccessSettings::default()
-    };
-
-    controller.reconcile(settings.clone()).await;
+    let (controller, settings, base_url) = spawn_offline_reconciled_server(state_dir.path()).await;
     let status = controller.admin_status(&settings).await;
-    let base_url = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
     let root_status = client
         .get(format!("{base_url}/"))
@@ -1176,24 +1234,8 @@ async fn short_keys_saved_after_startup_take_effect_without_restart() {
         .prefix("remote-key-test-")
         .tempdir_in(temp_root)
         .unwrap();
-    let controller = HarnessController::with_test_backend(
-        Arc::new(OfflineTestBackend),
-        state_dir.path().to_path_buf(),
-    )
-    .unwrap();
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let settings = RemoteAccessSettings {
-        enabled: true,
-        port,
-        ..RemoteAccessSettings::default()
-    };
-    controller.reconcile(settings).await;
-    let base_url = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (controller, _settings, base_url) = spawn_offline_reconciled_server(state_dir.path()).await;
+    let client = local_no_proxy_client();
     let first_key = "firstkey";
     let second_key = "next-key9";
 
@@ -1223,13 +1265,14 @@ async fn short_keys_saved_after_startup_take_effect_without_restart() {
             .as_str()
             .is_some_and(|value| !value.is_empty())
     );
-    let first_login = client
-        .post(format!("{base_url}/api/connect"))
-        .header(reqwest::header::ORIGIN, &base_url)
-        .json(&json!({"key":first_key}))
-        .send()
-        .await
-        .unwrap();
+    let post_connect = |key: &str| {
+        client
+            .post(format!("{base_url}/api/connect"))
+            .header(reqwest::header::ORIGIN, &base_url)
+            .json(&json!({"key": key}))
+            .send()
+    };
+    let first_login = post_connect(first_key).await.unwrap();
     assert_eq!(first_login.status(), reqwest::StatusCode::OK);
     let first_cookie = first_login.headers()[reqwest::header::SET_COOKIE]
         .to_str()
@@ -1254,21 +1297,9 @@ async fn short_keys_saved_after_startup_take_effect_without_restart() {
         .await
         .unwrap();
     assert_eq!(old_session.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let old_login = client
-        .post(format!("{base_url}/api/connect"))
-        .header(reqwest::header::ORIGIN, &base_url)
-        .json(&json!({"key":first_key}))
-        .send()
-        .await
-        .unwrap();
+    let old_login = post_connect(first_key).await.unwrap();
     assert_eq!(old_login.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let new_login = client
-        .post(format!("{base_url}/api/connect"))
-        .header(reqwest::header::ORIGIN, &base_url)
-        .json(&json!({"key":second_key}))
-        .send()
-        .await
-        .unwrap();
+    let new_login = post_connect(second_key).await.unwrap();
     assert_eq!(new_login.status(), reqwest::StatusCode::OK);
     controller.reconcile(RemoteAccessSettings::default()).await;
 }
@@ -1328,24 +1359,7 @@ fn app_resource_version_is_stable_and_changes_with_resource_content() {
 #[tokio::test]
 async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary() {
     let state_dir = tempfile::tempdir().unwrap();
-    let controller = HarnessController::with_test_backend(
-        Arc::new(OfflineTestBackend),
-        state_dir.path().to_path_buf(),
-    )
-    .unwrap();
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let settings = RemoteAccessSettings {
-        enabled: true,
-        port,
-        ..RemoteAccessSettings::default()
-    };
-    controller.reconcile(settings).await;
-
-    let base_url = format!("http://127.0.0.1:{port}");
+    let (controller, _settings, base_url) = spawn_offline_reconciled_server(state_dir.path()).await;
     // 禁用 reqwest 自动 gzip 解压，避免透明剥离 Content-Encoding: gzip 响应头干扰压缩协商断言。
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1604,28 +1618,8 @@ async fn app_resource_manifest_matches_public_routes_and_preserves_api_boundary(
 
 #[tokio::test]
 async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_polling_delay() {
-    let (_directory, state) = login_lock_test_state();
-    let controller = state.controller;
-    controller.tunnel.set_running(true);
-    controller.engines.set_harness_connected(true);
-    controller
-        .auth
-        .update_access_policy_for_test(|policy| policy.enabled = true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "sse-device".into(),
-            name: "sse-device".into(),
-            token_hash: sha256_hex("sse-cookie-token"),
-            client_id_hash: String::new(),
-            key_id,
-            created_at_ms: now_ms(),
-            last_seen_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            public_origin: None,
-        });
-    }
+    let (_directory, controller, cookie) =
+        setup_connected_device_fixture("sse-device", "sse-cookie-token").await;
 
     // 1) 验证 CodexHarness 投影推入即刻触发 event_notify 且 drain_events 零 RPC 直接排空
     let init = controller.engines.codex().drain_events(0, "").await;
@@ -1652,21 +1646,19 @@ async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_pol
     assert_eq!(batch["events"][0]["params"]["delta"], "fast");
 
     // 2) 验证 /api/events SSE 响应头携带 x-accel-buffering: no
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = web_router(
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        false,
+    )
+    .await;
+    let client = local_no_proxy_client();
     let response = client
-        .get(format!("http://{address}/api/events"))
-        .header("Cookie", format!("{COOKIE_NAME}=sse-cookie-token"))
+        .get(format!("{}/api/events", server.origin))
+        .header("Cookie", &cookie)
         .send()
         .await
         .unwrap();
@@ -1678,51 +1670,27 @@ async fn sse_events_disables_proxy_buffering_and_codex_notify_drains_without_pol
             .and_then(|value| value.to_str().ok()),
         Some("no")
     );
-    server.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn ws_read_mux_and_server_timing_work_end_to_end() {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let (_directory, state) = login_lock_test_state();
-    let controller = state.controller;
-    controller.tunnel.set_running(true);
-    controller.engines.set_harness_connected(true);
-    controller
-        .auth
-        .update_access_policy_for_test(|policy| policy.enabled = true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "ws-rpc-device".into(),
-            name: "ws-rpc-device".into(),
-            token_hash: sha256_hex("ws-rpc-cookie-token"),
-            client_id_hash: String::new(),
-            key_id,
-            created_at_ms: now_ms(),
-            last_seen_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            public_origin: None,
-        });
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = web_router(
+    let (_directory, controller, cookie) =
+        setup_connected_device_fixture("ws-rpc-device", "ws-rpc-cookie-token").await;
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let cookie = format!("{COOKIE_NAME}=ws-rpc-cookie-token");
+        false,
+    )
+    .await;
+    let address = server.address;
+    let origin = server.origin.clone();
 
     // 1) HTTP 只读接口返回标准 Server-Timing 头（如 /api/read/scheduledMessages）。
-    let origin = format!("http://{address}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = local_no_proxy_client();
     let http_res = client
         .post(format!("{origin}/api/read/scheduledMessages"))
         .header("Origin", &origin)
@@ -1743,55 +1711,31 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
     );
 
     // 2) /api/events/ws 复用通道处理只读 rpc 帧、未知动作返回 404、非桌面端 scheduledTasks 保持 403 边界。
-    let mut ws_req = format!("ws://{address}/api/events/ws")
-        .into_client_request()
-        .unwrap();
-    ws_req
-        .headers_mut()
-        .insert("origin", origin.parse().unwrap());
-    ws_req
-        .headers_mut()
-        .insert("cookie", cookie.parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
-    let ready: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let mut ws = connect_ws_with_headers(
+        &format!("ws://{address}/api/events/ws"),
+        Some(&origin),
+        &cookie,
+    )
+    .await;
+    let ready = ws_recv_json(&mut ws).await;
     assert_eq!(ready["method"], "remote/streamReady");
     assert_eq!(ready["pingSupported"], true);
 
     // 轻量应用层 ping/pong 探测：立刻回带同 id 的 remote/pong；500ms 内连续重复 ping 被静默节流且不中断后续 RPC。
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "ping", "id": "probe-1" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let pong_reply: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    ws_send_json(&mut ws, json!({ "type": "ping", "id": "probe-1" })).await;
+    let pong_reply = ws_recv_json(&mut ws).await;
     assert_eq!(pong_reply["method"], "remote/pong");
     assert_eq!(pong_reply["id"], "probe-1");
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "ping", "id": "probe-throttled" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
+    ws_send_json(&mut ws, json!({ "type": "ping", "id": "probe-throttled" })).await;
 
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({
-            "type": "rpc",
-            "id": "r-ok-1",
-            "action": "scheduledMessages",
-            "payload": { "threadId": "thread-timing-check" }
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
-    let ok_reply: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    ws_send_rpc(
+        &mut ws,
+        "r-ok-1",
+        "scheduledMessages",
+        json!({ "threadId": "thread-timing-check" }),
+    )
+    .await;
+    let ok_reply = ws_recv_json(&mut ws).await;
     assert_eq!(ok_reply["method"], "remote/rpcResult");
     assert_eq!(ok_reply["id"], "r-ok-1");
     assert_eq!(ok_reply["status"], 200);
@@ -1803,40 +1747,24 @@ async fn ws_read_mux_and_server_timing_work_end_to_end() {
     );
 
     // 桌面专属动作在远程 WS 上仍必须保持 403 边界。
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "rpc", "id": "r-forbid-1", "action": "scheduledTasks", "payload": {} })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let forbid_reply: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    ws_send_rpc(&mut ws, "r-forbid-1", "scheduledTasks", json!({})).await;
+    let forbid_reply = ws_recv_json(&mut ws).await;
     assert_eq!(forbid_reply["method"], "remote/rpcResult");
     assert_eq!(forbid_reply["id"], "r-forbid-1");
     assert_eq!(forbid_reply["status"], 403);
 
     // 不支持的动作返回 404，且 rpcCancel 不得中断连接。
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "rpcCancel", "id": "r-nonexistent" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "rpc", "id": "r-404", "action": "doesNotExist", "payload": {} })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-    let not_found_reply: Value =
-        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    ws_send_json(
+        &mut ws,
+        json!({ "type": "rpcCancel", "id": "r-nonexistent" }),
+    )
+    .await;
+    ws_send_rpc(&mut ws, "r-404", "doesNotExist", json!({})).await;
+    let not_found_reply = ws_recv_json(&mut ws).await;
     assert_eq!(not_found_reply["id"], "r-404");
     assert_eq!(not_found_reply["status"], 404);
 
-    server.abort();
+    server.shutdown().await;
 }
 
 #[test]
@@ -1940,6 +1868,15 @@ fn ws_binary_gzip_framing_thresholds_header_and_wire_cap() {
         WsOutboundFrame::Text(_) => panic!("4 KiB 以上可压缩 JSON 应编码为二进制 gzip 帧"),
     }
 
+    let assert_413_text_frame = |frame: WsOutboundFrame, binary_err: &str| match frame {
+        WsOutboundFrame::Text(text) => {
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["status"], 413);
+            assert_eq!(parsed["body"]["wsPayloadTooLarge"], true);
+        }
+        WsOutboundFrame::Binary(_) => panic!("{binary_err}"),
+    };
+
     // 3) 禁用二进制 gzip（或客户端未协商 bin=1）时超过 256 KiB 回 413 引导改走 HTTP
     let over_plain = "a".repeat(MAX_WS_RPC_RESPONSE_BYTES + 1024);
     let large_reply = json!({
@@ -1948,15 +1885,10 @@ fn ws_binary_gzip_framing_thresholds_header_and_wire_cap() {
         "status": 200,
         "body": { "ok": true, "text": over_plain }
     });
-    let disabled_frame = encode_ws_rpc_frame(&large_reply, "l1", false).unwrap();
-    match disabled_frame {
-        WsOutboundFrame::Text(text) => {
-            let parsed: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed["status"], 413);
-            assert_eq!(parsed["body"]["wsPayloadTooLarge"], true);
-        }
-        WsOutboundFrame::Binary(_) => panic!("未开启 gzip 时不得发送二进制帧"),
-    }
+    assert_413_text_frame(
+        encode_ws_rpc_frame(&large_reply, "l1", false).unwrap(),
+        "未开启 gzip 时不得发送二进制帧",
+    );
     // 开启 gzip 后高重复 257 KiB JSON 可压缩至数 KiB 成功通过二进制帧发送
     assert!(matches!(
         encode_ws_rpc_frame(&large_reply, "l1", true).unwrap(),
@@ -1971,51 +1903,27 @@ fn ws_binary_gzip_framing_thresholds_header_and_wire_cap() {
         "status": 200,
         "body": { "ok": true, "text": huge }
     });
-    match encode_ws_rpc_frame(&huge_reply, "h1", true).unwrap() {
-        WsOutboundFrame::Text(text) => {
-            let parsed: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(parsed["status"], 413);
-            assert_eq!(parsed["body"]["wsPayloadTooLarge"], true);
-        }
-        WsOutboundFrame::Binary(_) => panic!("超过 8 MiB 硬上限不得通过 WS 发送"),
-    }
+    assert_413_text_frame(
+        encode_ws_rpc_frame(&huge_reply, "h1", true).unwrap(),
+        "超过 8 MiB 硬上限不得通过 WS 发送",
+    );
 }
 
 #[tokio::test]
 async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use futures_util::StreamExt;
+    use http_body_util::BodyExt;
 
-    let (_directory, state) = login_lock_test_state();
-    let controller = state.controller;
-    controller.tunnel.set_running(true);
-    controller.engines.set_harness_connected(true);
-    controller
-        .auth
-        .update_access_policy_for_test(|policy| policy.enabled = true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "ws-h2-device".into(),
-            name: "ws-h2-device".into(),
-            token_hash: sha256_hex("ws-h2-cookie-token"),
-            client_id_hash: String::new(),
-            key_id,
-            created_at_ms: now_ms(),
-            last_seen_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            public_origin: None,
-        });
-    }
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_directory, controller, cookie) =
+        setup_connected_device_fixture("ws-h2-device", "ws-h2-cookie-token").await;
+    let (listener, port) = bind_loopback_std_listener();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let router = web_router(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port: address.port(),
+            port,
             ..RemoteAccessSettings::default()
         },
     );
@@ -2029,12 +1937,9 @@ async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
             .serve(router.into_make_service_with_connect_info::<SocketAddr>())
             .await;
     });
-
     let origin = format!("http://{address}");
-    let cookie = format!("{COOKIE_NAME}=ws-h2-cookie-token");
 
     // 1) 真实 HTTP/2（仅带 :authority 伪头无 Host 头，且按 RFC 9113 §8.2.3 拆分多条 cookie 头）必须返回 200
-    use http_body_util::BodyExt;
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http2::handshake(
         hyper_util::rt::TokioExecutor::new(),
@@ -2062,16 +1967,12 @@ async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
     h2_conn_task.abort();
 
     // 2) WS 协商 ?bin=1 扩展读取 /api/settings/*、拦截写载荷与桌面专属接口
-    let mut ws_req = format!("ws://{address}/api/events/ws?bin=1")
-        .into_client_request()
-        .unwrap();
-    ws_req
-        .headers_mut()
-        .insert("origin", origin.parse().unwrap());
-    ws_req
-        .headers_mut()
-        .insert("cookie", cookie.parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let mut ws = connect_ws_with_headers(
+        &format!("ws://{address}/api/events/ws?bin=1"),
+        Some(&origin),
+        &cookie,
+    )
+    .await;
     let first_msg = ws.next().await.unwrap().unwrap();
     assert!(matches!(
         first_msg,
@@ -2079,128 +1980,112 @@ async fn http2_prior_knowledge_and_expanded_ws_rpc_enforce_boundaries() {
             | tokio_tungstenite::tungstenite::Message::Binary(_)
     ));
 
-    async fn recv_rpc_json(
-        ws: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    ) -> Value {
-        use std::io::Read;
-        let msg = ws.next().await.unwrap().unwrap();
-        match msg {
-            tokio_tungstenite::tungstenite::Message::Text(text) => {
-                serde_json::from_str(&text).unwrap()
-            }
-            tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
-                assert_eq!(bytes[0], WS_BINARY_GZIP_MAGIC);
-                assert_eq!(bytes[1], WS_BINARY_GZIP_KIND_JSON);
-                let mut decoded = String::new();
-                flate2::read::GzDecoder::new(&bytes[WS_BINARY_GZIP_HEADER_LEN..])
-                    .read_to_string(&mut decoded)
-                    .unwrap();
-                serde_json::from_str(&decoded).unwrap()
-            }
-            other => panic!("unexpected ws frame: {other:?}"),
-        }
-    }
-
-    // 2a) GET 类只读设置经 WS 返回 200
-    for (id, action) in [
-        ("set-shared", "settings/shared"),
-        ("set-naming", "settings/conversation-naming"),
-        ("set-opt", "settings/prompt-optimization"),
-    ] {
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "type": "rpc", "id": id, "action": action, "payload": {} })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let reply = recv_rpc_json(&mut ws).await;
-        assert_eq!(reply["id"], id);
-        assert_eq!(reply["status"], 200);
-        assert_eq!(reply["body"]["ok"], true);
-    }
-
-    // 2b) 混合读写设置端点携带写参数经 WS 必须返回 400 拒绝
-    for (id, action, payload) in [
+    // 2a/2b/2c) 统一表格验证 GET 只读(200)、混合端点写操作(400)、桌面专属端点(403)
+    let ws_cases = [
+        (
+            "set-shared",
+            "settings/shared",
+            json!({}),
+            200,
+            "只读共享设置",
+        ),
+        (
+            "set-naming",
+            "settings/conversation-naming",
+            json!({}),
+            200,
+            "只读命名设置",
+        ),
+        (
+            "set-opt",
+            "settings/prompt-optimization",
+            json!({}),
+            200,
+            "只读优化设置",
+        ),
         (
             "w-perm",
             "settings/permissions",
             json!({"instanceId": "codex:local", "operation": "save", "settings": {}}),
+            400,
+            "settings/permissions 写操作经 WS 必须被拒绝",
         ),
         (
             "w-inst",
             "settings/instructions",
             json!({"instanceId": "codex:local", "content": "forbid"}),
+            400,
+            "settings/instructions 写操作经 WS 必须被拒绝",
         ),
         (
             "w-recap",
             "settings/claude-recap",
             json!({"instanceId": "claude:x", "operation": "save", "enabled": true}),
+            400,
+            "settings/claude-recap 写操作经 WS 必须被拒绝",
         ),
         (
             "w-inst-set",
             "settings/instance",
             json!({"instanceId": "codex:local", "operation": "save", "settings": {}}),
+            400,
+            "settings/instance 写操作经 WS 必须被拒绝",
         ),
-    ] {
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "type": "rpc", "id": id, "action": action, "payload": payload })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let reply = recv_rpc_json(&mut ws).await;
-        assert_eq!(reply["id"], id);
-        assert_eq!(reply["status"], 400, "{action} 写操作经 WS 必须被拒绝");
-    }
-
-    // 2c) 桌面专属接口在远程 WS 上必须返回 403
-    for (id, action, payload) in [
         (
             "d-api",
             "settings/instance-api",
             json!({"instanceId": "codex:local", "operation": "read"}),
+            403,
+            "settings/instance-api 在远程 WS 上必须保持 403",
         ),
         (
             "d-openin",
             "workspace/open-in-targets",
             json!({"threadId": "t-1"}),
+            403,
+            "workspace/open-in-targets 在远程 WS 上必须保持 403",
         ),
-    ] {
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "type": "rpc", "id": id, "action": action, "payload": payload })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let reply = recv_rpc_json(&mut ws).await;
-        assert_eq!(reply["id"], id);
-        assert_eq!(reply["status"], 403, "{action} 在远程 WS 上必须保持 403");
+    ];
+    for (id, action, payload, expected_status, label) in ws_cases {
+        ws_send_rpc(&mut ws, id, action, payload).await;
+        let reply = ws_recv_json(&mut ws).await;
+        assert_eq!(reply["id"], id, "{label}");
+        assert_eq!(reply["status"], expected_status, "{label}");
+        if expected_status == 200 {
+            assert_eq!(reply["body"]["ok"], true, "{label}");
+        }
     }
 
     handle.shutdown();
     server.abort();
 }
 
+fn queued_image_msg(id: &str, text: Option<&str>, img_str: &str, with_file: bool) -> Value {
+    let mut ctx = json!({ "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] });
+    if with_file {
+        ctx["fileAttachments"] =
+            json!([{ "kind": "file", "name": "notes.md", "source": "a".repeat(64) }]);
+    }
+    let mut msg = json!({ "id": id, "context": ctx });
+    if let Some(t) = text {
+        msg["text"] = json!(t);
+    }
+    msg
+}
+
+fn queued_edit_entry(edit_id: &str, msg_id: &str, img_str: &str) -> Value {
+    json!({
+        "editId": edit_id,
+        "state": "editing",
+        "message": queued_image_msg(msg_id, None, img_str, false)
+    })
+}
+
 #[test]
 fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigravity() {
     let directory = tempfile::tempdir().unwrap();
     let img_path = directory.path().join("queued-shot.png");
-    std::fs::write(
-        &img_path,
-        [
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
-            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ],
-    )
-    .unwrap();
+    std::fs::write(&img_path, TEST_PNG_1X1).unwrap();
     let img_str = img_path.to_string_lossy().into_owned();
     let controller = HarnessController::with_test_backend(
         Arc::new(OfflineTestBackend),
@@ -2214,6 +2099,8 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
         ("claude", "claude-00000000-0000-4000-8000-000000000001"),
         ("antigravity", "antigravity-queue-img-1"),
     ] {
+        let queued_msg = queued_image_msg("m-1", Some("带图排队消息"), &img_str, true);
+        let queued_edit = queued_edit_entry("e-1", "m-2", &img_str);
         controller.publish_backend_event(
             source,
             json!({
@@ -2222,24 +2109,8 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
                     "threadId": thread_id,
                     "queueEpoch": "ep-1",
                     "queueRevision": 1,
-                    "queuedMessages": [{
-                        "id": "m-1",
-                        "text": "带图排队消息",
-                        "context": {
-                            "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }],
-                            "fileAttachments": [{ "kind": "file", "name": "notes.md", "source": "a".repeat(64) }]
-                        }
-                    }],
-                    "queuedEdits": [{
-                        "editId": "e-1",
-                        "state": "editing",
-                        "message": {
-                            "id": "m-2",
-                            "context": {
-                                "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }]
-                            }
-                        }
-                    }]
+                    "queuedMessages": [queued_msg],
+                    "queuedEdits": [queued_edit]
                 }
             }),
         );
@@ -2262,34 +2133,27 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
     }
 
     // 2) claude/history/updated 嵌套在 /params/thread/queued* 与 /params/turns[*]/items[*] 的图片也要登记。
+    let thread_obj = json!({
+        "id": "claude-00000000-0000-4000-8000-000000000002",
+        "queuedMessages": [queued_image_msg("m-h1", None, &img_str, false)],
+        "queuedEdits": [queued_edit_entry("e-h1", "m-h2", &img_str)]
+    });
+    let turns = json!([{
+        "id": "turn-1",
+        "items": [{
+            "id": "u-1",
+            "type": "userMessage",
+            "content": [{ "type": "localImage", "path": img_str }]
+        }]
+    }]);
     controller.publish_backend_event(
         "claude",
         json!({
             "method": "claude/history/updated",
             "params": {
                 "threadId": "claude-00000000-0000-4000-8000-000000000002",
-                "thread": {
-                    "id": "claude-00000000-0000-4000-8000-000000000002",
-                    "queuedMessages": [{
-                        "id": "m-h1",
-                        "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
-                    }],
-                    "queuedEdits": [{
-                        "editId": "e-h1",
-                        "message": {
-                            "id": "m-h2",
-                            "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
-                        }
-                    }]
-                },
-                "turns": [{
-                    "id": "turn-1",
-                    "items": [{
-                        "id": "u-1",
-                        "type": "userMessage",
-                        "content": [{ "type": "localImage", "path": img_str }]
-                    }]
-                }]
+                "thread": thread_obj,
+                "turns": turns
             }
         }),
     );
@@ -2308,17 +2172,12 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
     );
 
     // 3) Antigravity 入队回执顶层 /queuedMessage 也要登记 remoteImages。
+    let agy_msg = queued_image_msg("m-agy-1", None, &img_str, false);
     let mut agy_response = json!({
         "ok": true,
         "queued": true,
-        "queuedMessage": {
-            "id": "m-agy-1",
-            "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
-        },
-        "queuedMessages": [{
-            "id": "m-agy-1",
-            "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
-        }]
+        "queuedMessage": agy_msg.clone(),
+        "queuedMessages": [agy_msg]
     });
     controller.attach_response_images(&mut agy_response);
     assert_eq!(

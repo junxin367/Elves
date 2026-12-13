@@ -1,41 +1,96 @@
 //! 主会话队列、压缩边界与手动压缩恢复、空闲直发、服务派发授权边界、队列输入指纹与发送模式校验测试。
 
 use super::helpers::*;
+use super::service_side_lifecycle::{
+    api_error_status, count_engine_method, disable_and_release_codex, finish_codex_turn,
+    has_engine_method, read_codex_store_json, read_codex_store_text, read_history_ok,
+    stop_thread_ok,
+};
 use crate::http_api::*;
 use crate::*;
+
+fn write_fast_policy(dir: &std::path::Path, policy: &Value) {
+    std::fs::write(dir.join("fast-policy.json"), policy.to_string()).unwrap();
+}
+
+fn append_task_complete_rollout(rollout: &std::path::Path, turn_id: &str) {
+    use std::io::Write;
+    let record = json!({
+        "timestamp": chrono::DateTime::from_timestamp_millis(now_ms() as i64)
+            .unwrap()
+            .to_rfc3339(),
+        "type": "event_msg",
+        "payload": { "type": "task_complete", "turn_id": turn_id }
+    });
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(rollout)
+            .unwrap(),
+        "{record}"
+    )
+    .unwrap();
+}
+
+async fn wait_send_accepted(
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+    client_id: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let state = call_ok(
+                auth,
+                "sendState",
+                json!({"threadId": thread_id, "clientUserMessageId": client_id}),
+            )
+            .await;
+            if state["deliveryState"] == "accepted" {
+                break;
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    })
+    .await
+}
+
+fn count_turn_starts_for_client(dir: &std::path::Path, client_id: &str) -> usize {
+    harness_engine_requests(dir)
+        .iter()
+        .filter(|request| {
+            request["method"] == "turn/start"
+                && request["params"]["clientUserMessageId"] == client_id
+        })
+        .count()
+}
 
 #[tokio::test]
 async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
     for read_after_completion in [false, true] {
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;
-        let created = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait initial"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let id = created["threadId"].as_str().unwrap();
+        let id = create_thread_ok(&authorization, "project-a", "wait initial").await;
         let mut compact = json!({"id":"native-compact","status":"inProgress","itemsView":"full","items":[
             {"id":"native-compact-item","type":"contextCompaction"}]});
         // 模拟重装后已接回原生任务，但新连接没有收到此前的 item/started。
         controller
             .engines
             .codex()
-            .seed_test_history(json!({"threadId":id,"turns":[compact]}))
+            .seed_test_history(json!({"threadId": id, "turns": [compact]}))
             .await
             .unwrap();
-        let running = controller
-            .call_authorized("thread", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let running = read_thread_ok(&authorization, &id).await;
         assert_eq!(running["thread"]["compaction"]["state"], "running");
         assert_eq!(running["thread"]["priority"]["active"], true);
-        let queued = controller.call_authorized("send",
-            json!({"threadId":id,"prompt":"wait queued","clientUserMessageId":"during-compaction"}),
-            &authorization).await.unwrap();
+        let queued = send_message_ok(
+            &authorization,
+            &id,
+            "wait queued",
+            Some("during-compaction"),
+        )
+        .await;
         assert_eq!(queued["deliveryState"], "queued");
 
         compact["status"] = json!("completed");
@@ -43,37 +98,32 @@ async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
         controller
             .engines
             .codex()
-            .seed_test_history(json!({"threadId":id,"turns":[compact]}))
+            .seed_test_history(json!({"threadId": id, "turns": [compact]}))
             .await
             .unwrap();
         if read_after_completion {
-            let idle = controller
-                .call_authorized("thread", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let idle = read_thread_ok(&authorization, &id).await;
             assert_eq!(idle["thread"]["compaction"]["state"], "idle");
             assert_eq!(idle["thread"]["priority"]["active"], false);
         }
-        let sent = controller.call_authorized("send",
-            json!({"threadId":id,"prompt":"wait explicit-new","clientUserMessageId":"after-compaction"}),
-            &authorization).await.unwrap();
+        let sent = send_message_ok(
+            &authorization,
+            &id,
+            "wait explicit-new",
+            Some("after-compaction"),
+        )
+        .await;
         assert_eq!(
             sent["deliveryState"], "accepted",
             "已空闲时新消息应直接发送"
         );
-        let requests = harness_engine_requests(directory.path());
         assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r["method"] == "turn/start")
-                .count(),
+            count_engine_method(directory.path(), "turn/start", None),
             2,
             "只发送首条与新的显式消息；缺少正常完成回执时不自动重发旧队列"
         );
         assert!(
-            !requests
-                .iter()
-                .any(|r| r["method"] == "thread/compact/start"),
+            !has_engine_method(directory.path(), "thread/compact/start", None),
             "恢复显示不能重新发起压缩"
         );
         controller.engines.codex().release().await;
@@ -84,27 +134,13 @@ async fn harness_restart_compaction_snapshot_recovers_display_and_new_send() {
 async fn harness_compaction_history_reopens_without_sending_another_message() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"ready"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "ready").await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    controller
-        .call_authorized("compact", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    call_ok(&authorization, "compact", json!({"threadId": id})).await;
     let history = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             // 每次读取都模拟重新进入会话；fixture 的持久化历史没有压缩轮，必须从真实事件恢复。
-            let history = controller
-                .call_authorized("history", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let history = read_history_ok(&authorization, &id).await;
             if history["transcriptEvents"][0]["item"]["completed"] == true {
                 break history;
             }
@@ -120,77 +156,45 @@ async fn harness_compaction_history_reopens_without_sending_another_message() {
             .iter()
             .any(|turn| turn["id"] == "compact")
     );
-    let thread = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let thread = read_thread_ok(&authorization, &id).await;
     assert_eq!(thread["thread"]["compaction"]["state"], "idle");
     assert_eq!(
         thread["thread"]["transcriptEvents"][0]["item"]["completed"],
         true
     );
-    let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
-    let methods: Vec<_> = requests
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect();
+    assert_eq!(count_engine_method(directory.path(), "turn/start", None), 1);
     assert_eq!(
-        methods
-            .iter()
-            .filter(|frame| frame["method"] == "turn/start")
-            .count(),
+        count_engine_method(directory.path(), "thread/compact/start", None),
         1
     );
-    assert_eq!(
-        methods
-            .iter()
-            .filter(|frame| frame["method"] == "thread/compact/start")
-            .count(),
-        1
-    );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_session_queue_and_approval_share_one_runtime() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait approval"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let created = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"wait approval"}),
+    )
+    .await;
     let id = created["threadId"].as_str().unwrap();
     assert_eq!(created["ok"], true);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let thread = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let thread = read_thread_ok(&authorization, id).await;
     let request = thread["thread"]["requests"][0].clone();
     assert_eq!(request["method"], "item/commandExecution/requestApproval");
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut png, ImageFormat::Png)
-        .unwrap();
-    let data_url = format!("data:image/png;base64,{}", STANDARD.encode(png.get_ref()));
-    let mut queued = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"queued text","clientUserMessageId":"client-a",
-                "images":[{"name":"test.png","mime":"image/png","dataUrl":data_url,"size":png.get_ref().len()}]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let png = encode_solid_rgb_png(1, 1);
+    let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+    let mut queued = call_ok(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"queued text","clientUserMessageId":"client-a",
+            "images":[{"name":"test.png","mime":"image/png","dataUrl":data_url,"size":png.len()}]}),
+    )
+    .await;
     controller.attach_response_images(&mut queued);
     let message = queued["queuedMessages"][0].clone();
     let source = message["remoteImages"][0]["source"].clone();
@@ -198,76 +202,53 @@ async fn harness_session_queue_and_approval_share_one_runtime() {
     let edit = json!({"threadId":id,"messageId":message["id"],"editId":"edit-a","originalText":"queued text",
         "clientUserMessageId":"client-a","createdAt":message["createdAt"],"expectedImageSources":[source]});
     assert_eq!(
-        controller
-            .call_authorized("beginQueuedEdit", edit, &authorization)
-            .await
-            .unwrap()["editState"],
+        call_ok(&authorization, "beginQueuedEdit", edit).await["editState"],
         "editing"
     );
-    assert_eq!(controller.call_authorized("editQueued",json!({"threadId":id,"editId":"edit-a","prompt":"edited text","retainedImageSources":[source],"images":[]}),&authorization).await.unwrap()["editState"],"committed");
-    assert!(controller.call_authorized("editQueued",json!({"threadId":id,"editId":"edit-a","prompt":"different text","retainedImageSources":[source],"images":[]}),&authorization).await.is_err());
+    assert_eq!(
+        call_ok(
+            &authorization,
+            "editQueued",
+            json!({"threadId":id,"editId":"edit-a","prompt":"edited text","retainedImageSources":[source],"images":[]}),
+        )
+        .await["editState"],
+        "committed"
+    );
+    let _ = call_err(
+        &authorization,
+        "editQueued",
+        json!({"threadId":id,"editId":"edit-a","prompt":"different text","retainedImageSources":[source],"images":[]}),
+    )
+    .await;
     let approve = controller.authorization(authorization.device.clone(), Some("approve"));
     assert_eq!(
-        controller
-            .call_authorized(
-                "approve",
-                json!({"threadId":id,"requestId":request["id"],
-        "method":request["method"],"decision":"accept"}),
-                &approve
-            )
-            .await
-            .unwrap()["ok"],
+        call_ok(
+            &approve,
+            "approve",
+            json!({"threadId":id,"requestId":request["id"],"method":request["method"],"decision":"accept"}),
+        )
+        .await["ok"],
         true
     );
-    let delivered = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let sent = controller
-                .call_authorized(
-                    "sendState",
-                    json!({"threadId":id,"clientUserMessageId":"client-a"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            if sent["deliveryState"] == "accepted" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+    let delivered = wait_send_accepted(
+        &authorization,
+        id,
+        "client-a",
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+    )
     .await;
     assert!(
         delivered.is_ok(),
         "queue did not complete; state={}, methods={}",
-        crate::storage::test_read(directory.path(), crate::storage::Domain::Codex)
-            .map(|bytes| String::from_utf8(bytes).unwrap())
-            .unwrap(),
+        read_codex_store_text(directory.path()),
         std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap()
     );
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let history = read_history_ok(&authorization, id).await;
     assert_eq!(history["data"].as_array().unwrap().len(), 2);
-    let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
-    let frames: Vec<Value> = requests
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|f| f["method"] == "initialize")
-            .count(),
-        1
-    );
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|f| f["method"] == "turn/start")
-            .count(),
-        2
-    );
+    let frames = harness_engine_requests(directory.path());
+    assert_eq!(count_engine_method(directory.path(), "initialize", None), 1);
+    assert_eq!(count_engine_method(directory.path(), "turn/start", None), 2);
     assert!(
         frames.iter().any(
             |f| f["method"] == "turn/start" && f["params"]["input"][0]["text"] == "edited text"
@@ -290,37 +271,18 @@ async fn harness_desktop_queue_dispatches_with_remote_access_disabled() {
     let (directory, authorization) = harness_fixture().await;
     let authorization = desktop_authorization(authorization).await;
     let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait desktop first"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    let queued = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"desktop followup","clientUserMessageId":"desktop-queued"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "wait desktop first").await;
+    let queued = send_message_ok(
+        &authorization,
+        &id,
+        "desktop followup",
+        Some("desktop-queued"),
+    )
+    .await;
     assert_eq!(queued["deliveryState"], "queued");
-    controller
-        .engines
-        .codex()
-        .seed_test_history(json!({"threadId":id,"finish":true}))
-        .await
-        .unwrap();
-    harness_wait_side_starts(directory.path(), id, 2).await;
-    assert!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "turn/start"
-                && frame["params"]["clientUserMessageId"] == "desktop-queued")
-    );
+    finish_codex_turn(&authorization, &id).await;
+    harness_wait_side_starts(directory.path(), &id, 2).await;
+    assert!(count_turn_starts_for_client(directory.path(), "desktop-queued") > 0);
     assert!(controller.auth.lock_state().await.devices.is_empty());
     controller.engines.codex().release().await;
 }
@@ -330,39 +292,27 @@ async fn harness_queue_edit_is_unsent_and_resend_preserves_remaining_order() {
     for resend in [false, true] {
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;
-        let created = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait approval active"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let id = created["threadId"].as_str().unwrap();
+        let id = create_thread_ok(&authorization, "project-a", "wait approval active").await;
         let mut first = Value::Null;
         for client in ["B", "C", "D"] {
-            let queued = controller
-                .call_authorized(
-                    "send",
-                    json!({"threadId":id,"prompt":format!("wait approval {client}"),
-                        "clientUserMessageId":client}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
+            let queued = send_message_ok(
+                &authorization,
+                &id,
+                &format!("wait approval {client}"),
+                Some(client),
+            )
+            .await;
             if client == "B" {
                 first = queued["queuedMessages"][0].clone();
             }
         }
-        let taken = controller
-            .call_authorized(
-                "beginQueuedEdit",
-                json!({"threadId":id,"messageId":first["id"],"editId":"draft-B",
-                    "originalText":first["text"],"clientUserMessageId":"B","createdAt":first["createdAt"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let taken = call_ok(
+            &authorization,
+            "beginQueuedEdit",
+            json!({"threadId":id,"messageId":first["id"],"editId":"draft-B",
+                "originalText":first["text"],"clientUserMessageId":"B","createdAt":first["createdAt"]}),
+        )
+        .await;
         assert_eq!(
             taken["queuedMessages"]
                 .as_array()
@@ -376,10 +326,7 @@ async fn harness_queue_edit_is_unsent_and_resend_preserves_remaining_order() {
             let approve = controller.authorization(authorization.device.clone(), Some("approve"));
             let request = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let detail = controller
-                        .call_authorized("thread", json!({"threadId":id}), &authorization)
-                        .await
-                        .unwrap();
+                    let detail = read_thread_ok(&authorization, &id).await;
                     if let Some(request) = detail["thread"]["requests"]
                         .as_array()
                         .and_then(|requests| requests.first())
@@ -391,60 +338,41 @@ async fn harness_queue_edit_is_unsent_and_resend_preserves_remaining_order() {
             })
             .await
             .unwrap();
-            controller
-                .call_authorized(
-                    "approve",
-                    json!({"threadId":id,"requestId":request["id"],
-                        "method":request["method"],"decision":"accept"}),
-                    &approve,
-                )
-                .await
-                .unwrap();
+            call_ok(
+                &approve,
+                "approve",
+                json!({"threadId":id,"requestId":request["id"],
+                    "method":request["method"],"decision":"accept"}),
+            )
+            .await;
         };
-        let wait_authorization = &authorization;
-        let delivered = |client: &'static str| async move {
-            tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    let result = controller
-                        .call_authorized(
-                            "sendState",
-                            json!({"threadId":id,"clientUserMessageId":client}),
-                            wait_authorization,
-                        )
-                        .await
-                        .unwrap();
-                    if result["deliveryState"] == "accepted" {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
+        let delivered = |client: &'static str| async {
+            wait_send_accepted(
+                &authorization,
+                &id,
+                client,
+                Duration::from_secs(15),
+                Duration::from_millis(25),
+            )
             .await
             .expect("取回编辑的草稿不应阻塞后续队列");
         };
         approve_current().await;
         delivered("C").await;
-        let saved: Value = serde_json::from_slice(
-            &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
-        )
-        .unwrap();
+        let saved = read_codex_store_json(directory.path());
         assert_eq!(saved["edits"]["draft-B"]["state"], "editing");
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "turn/start"
-                    && frame["params"]["clientUserMessageId"] == "B"),
+        assert_eq!(
+            count_turn_starts_for_client(directory.path(), "B"),
+            0,
             "取回后未点击发送，不能自动恢复或派发原消息"
         );
         if resend {
-            let restored = controller
-                .call_authorized(
-                    "editQueued",
-                    json!({"threadId":id,"editId":"draft-B","prompt":"wait approval B edited"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
+            let restored = call_ok(
+                &authorization,
+                "editQueued",
+                json!({"threadId":id,"editId":"draft-B","prompt":"wait approval B edited"}),
+            )
+            .await;
             assert_eq!(
                 restored["queuedMessages"]
                     .as_array()
@@ -491,51 +419,27 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
         let completed = mode == "before-restart";
         let (original_dir, original_auth) = harness_fixture().await;
         let original = &original_auth.controller;
-        let created = original
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait original"}),
-                &original_auth,
-            )
-            .await
-            .unwrap();
+        let created = call_ok(
+            &original_auth,
+            "create",
+            json!({"projectId":"project-a","prompt":"wait original"}),
+        )
+        .await;
         let id = created["threadId"].as_str().unwrap();
         let old_turn = created["turnId"].as_str().unwrap();
         let mut old_messages = Value::Null;
         for client in ["B", "C"] {
-            let queued = original
-                .call_authorized(
-                    "send",
-                    json!({
-                        "threadId":id,"prompt":format!("wait {client}"),"clientUserMessageId":client
-                    }),
-                    &original_auth,
-                )
-                .await
-                .unwrap();
+            let queued =
+                send_message_ok(&original_auth, id, &format!("wait {client}"), Some(client)).await;
             old_messages = queued["queuedMessages"].clone();
         }
-        let saved: Value = serde_json::from_slice(
-            &crate::storage::test_read(original_dir.path(), crate::storage::Domain::Codex).unwrap(),
-        )
-        .unwrap();
+        let saved = read_codex_store_json(original_dir.path());
         let device = original_auth.device.clone();
         let key = original.auth.lock_state().await.access_key.clone();
         original.engines.codex().release().await;
         let rollout = original_dir.path().join(format!("{id}.jsonl"));
         if completed {
-            use std::io::Write;
-            let record = json!({"timestamp":chrono::DateTime::from_timestamp_millis(now_ms() as i64)
-                .unwrap().to_rfc3339(),"type":"event_msg",
-                "payload":{"type":"task_complete","turn_id":old_turn}});
-            writeln!(
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&rollout)
-                    .unwrap(),
-                "{record}"
-            )
-            .unwrap();
+            append_task_complete_rollout(&rollout, old_turn);
         }
         let (recovered_dir, recovered_auth) = harness_fixture_with_store(Some(saved)).await;
         let controller = &recovered_auth.controller;
@@ -563,18 +467,11 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
         }],"loaded":[]})).await.unwrap();
         // 恢复读取故意返回 completed；没有原生结束记录时，不能据此认定异常前任务已完成。
         for action in ["thread", "history", "queue"] {
-            controller
-                .call_authorized(action, json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            call_ok(&authorization, action, json!({"threadId": id})).await;
         }
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let state: Value = serde_json::from_slice(
-                    &crate::storage::test_read(recovered_dir.path(), crate::storage::Domain::Codex)
-                        .unwrap(),
-                )
-                .unwrap();
+                let state = read_codex_store_json(recovered_dir.path());
                 if completed {
                     if state["sent"]
                         .as_object()
@@ -610,10 +507,7 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
                 frame["method"].as_str(),
                 Some("thread/resume" | "turn/steer")
             )));
-            let queue = controller
-                .call_authorized("queue", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let queue = read_queue_ok(&authorization, id).await;
             assert_eq!(
                 queue["queuedMessages"]
                     .as_array()
@@ -636,52 +530,25 @@ async fn harness_queue_recovery_requires_normal_completion_and_keeps_manual_retr
             );
             if mode == "after-reconnect" {
                 // 临时连接丢失后，迟到的真实完成记录仍应自然释放原队列。
-                use std::io::Write;
-                let record = json!({"timestamp":chrono::DateTime::from_timestamp_millis(now_ms() as i64)
-                    .unwrap().to_rfc3339(),"type":"event_msg",
-                    "payload":{"type":"task_complete","turn_id":old_turn}});
-                writeln!(
-                    std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(&rollout)
-                        .unwrap(),
-                    "{record}"
+                append_task_complete_rollout(&rollout, old_turn);
+                wait_send_accepted(
+                    &authorization,
+                    id,
+                    "B",
+                    Duration::from_secs(30),
+                    Duration::from_millis(25),
                 )
-                .unwrap();
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        let state = controller
-                            .call_authorized(
-                                "sendState",
-                                json!({"threadId":id,"clientUserMessageId":"B"}),
-                                &authorization,
-                            )
-                            .await
-                            .unwrap();
-                        if state["deliveryState"] == "accepted" {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                })
                 .await
                 .unwrap();
             } else {
-                controller
-                    .call_authorized(
-                        "steerQueued",
-                        json!({
-                            "threadId":id,"messageId":queue["queuedMessages"][0]["id"]
-                        }),
-                        &authorization,
-                    )
-                    .await
-                    .unwrap();
+                call_ok(
+                    &authorization,
+                    "steerQueued",
+                    json!({"threadId": id, "messageId": queue["queuedMessages"][0]["id"]}),
+                )
+                .await;
             }
-            let queue = controller
-                .call_authorized("queue", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let queue = read_queue_ok(&authorization, id).await;
             assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
             assert_eq!(queue["queuedMessages"][0]["clientUserMessageId"], "C");
             assert_eq!(
@@ -708,26 +575,15 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
         };
         let (directory, authorization) = harness_fixture().await;
         let controller = &authorization.controller;
-        let created = controller
-            .call_authorized(
-                "create",
-                json!({"projectId":"project-a","prompt":"wait upstream"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let created = call_ok(
+            &authorization,
+            "create",
+            json!({"projectId":"project-a","prompt":"wait upstream"}),
+        )
+        .await;
         let id = created["threadId"].as_str().unwrap();
         let turn = created["turnId"].as_str().unwrap();
-        controller
-            .call_authorized(
-                "send",
-                json!({
-                    "threadId":id,"prompt":"wait queued","clientUserMessageId":"retry-queue"
-                }),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        send_message_ok(&authorization, id, "wait queued", Some("retry-queue")).await;
         controller
             .engines
             .codex()
@@ -739,19 +595,13 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
             .unwrap();
         // 队列每 750 毫秒检查一次，额外留 100 毫秒观察重试期间是否误派发。
         tokio::time::sleep(Duration::from_millis(850)).await;
-        let queue = controller
-            .call_authorized("queue", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let queue = read_queue_ok(&authorization, id).await;
         assert!(
             queue["queuedMessages"][0]["pausedReason"].is_null(),
             "模型重试中不能暂停队列"
         );
         assert_eq!(
-            harness_engine_requests(directory.path())
-                .iter()
-                .filter(|frame| frame["method"] == "turn/start")
-                .count(),
+            count_engine_method(directory.path(), "turn/start", None),
             1,
             "重试期间不重放外层执行请求"
         );
@@ -767,10 +617,7 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
             .unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let queue = controller
-                    .call_authorized("queue", json!({"threadId":id}), &authorization)
-                    .await
-                    .unwrap();
+                let queue = read_queue_ok(&authorization, id).await;
                 if outcome == "completed" && queue["queuedMessages"].as_array().unwrap().is_empty()
                     || outcome != "completed"
                         && queue["queuedMessages"][0]["pausedReason"].is_string()
@@ -782,11 +629,10 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
         })
         .await
         .unwrap();
-        let starts = harness_engine_requests(directory.path())
-            .into_iter()
-            .filter(|frame| frame["method"] == "turn/start")
-            .collect::<Vec<_>>();
-        assert_eq!(starts.len(), if outcome == "completed" { 2 } else { 1 });
+        assert_eq!(
+            count_engine_method(directory.path(), "turn/start", None),
+            if outcome == "completed" { 2 } else { 1 }
+        );
         controller.engines.codex().release().await;
     }
 }
@@ -794,84 +640,44 @@ async fn harness_queue_waits_for_upstream_retry_then_respects_the_real_terminal_
 #[tokio::test]
 async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
     for side in [false, true] {
-        let (directory, authorization, id) = if side {
-            harness_active_side_fixture().await
-        } else {
-            let (directory, authorization) = harness_fixture().await;
-            let created = authorization
-                .controller
-                .call_authorized(
-                    "create",
-                    json!({"projectId":"project-a","prompt":"wait reject compact"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            (
-                directory,
-                authorization,
-                created["threadId"].as_str().unwrap().to_owned(),
-            )
-        };
+        let (directory, authorization, id) =
+            harness_active_thread_fixture(side, "wait reject compact").await;
         let controller = &authorization.controller;
         controller
             .engines
             .codex()
             .enabled
             .store(false, Ordering::Release);
-        let compact = controller
-            .call_authorized("compact", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"wait follower",
-            "clientUserMessageId":"reject-follower"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        std::fs::write(
-            directory.path().join("fast-policy.json"),
-            br#"{"compactReject":true}"#,
+        let compact = call_ok(&authorization, "compact", json!({"threadId": id})).await;
+        send_message_ok(
+            &authorization,
+            &id,
+            "wait follower",
+            Some("reject-follower"),
         )
-        .unwrap();
-        controller
-            .engines
-            .codex()
-            .seed_test_history(json!({"threadId":id,"finish":true}))
-            .await
-            .unwrap();
+        .await;
+        write_fast_policy(directory.path(), &json!({"compactReject": true}));
+        finish_codex_turn(&authorization, &id).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            controller
-                .call_authorized(
-                    "steerQueued",
-                    json!({"threadId":id,"messageId":compact["messageId"]}),
-                    &authorization
-                )
-                .await
-                .is_err()
-        );
-        controller
-            .call_authorized(
-                "removeQueued",
-                json!({"threadId":id,"messageId":compact["messageId"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let _ = call_err(
+            &authorization,
+            "steerQueued",
+            json!({"threadId": id, "messageId": compact["messageId"]}),
+        )
+        .await;
+        call_ok(
+            &authorization,
+            "removeQueued",
+            json!({"threadId": id, "messageId": compact["messageId"]}),
+        )
+        .await;
         controller
             .engines
             .codex()
             .enabled
             .store(true, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(850)).await;
-        let queue = controller
-            .call_authorized("queue", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let queue = read_queue_ok(&authorization, &id).await;
         assert_eq!(
             queue["queuedMessages"].as_array().unwrap().len(),
             1,
@@ -886,30 +692,12 @@ async fn harness_compaction_boundary_rejected_head_keeps_followers_paused() {
 async fn harness_compaction_boundary_completion_during_admission_does_not_strand_the_request() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait admission boundary"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    std::fs::write(
-        directory.path().join("fast-policy.json"),
-        br#"{"finishCompactionRead":true}"#,
-    )
-    .unwrap();
-    controller
-        .call_authorized("compact", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "wait admission boundary").await;
+    write_fast_policy(directory.path(), &json!({"finishCompactionRead": true}));
+    call_ok(&authorization, "compact", json!({"threadId": id})).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/compact/start")
-            {
+            if has_engine_method(directory.path(), "thread/compact/start", None) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -918,10 +706,7 @@ async fn harness_compaction_boundary_completion_during_admission_does_not_strand
     .await
     .expect("任务在准入期间正常结束后，压缩仍必须执行");
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/compact/start")
-            .count(),
+        count_engine_method(directory.path(), "thread/compact/start", None),
         1
     );
     controller.engines.codex().release().await;
@@ -931,56 +716,27 @@ async fn harness_compaction_boundary_completion_during_admission_does_not_strand
 async fn harness_compaction_boundary_native_turn_lifecycle_preserves_two_compactions_and_fifo() {
     for side in [false, true] {
         for reply_first in [false, true] {
-            let (directory, authorization, id) = if side {
-                harness_active_side_fixture().await
-            } else {
-                let (directory, authorization) = harness_fixture().await;
-                let created = authorization
-                    .controller
-                    .call_authorized(
-                        "create",
-                        json!({"projectId":"project-a","prompt":"wait native compactions"}),
-                        &authorization,
-                    )
-                    .await
-                    .unwrap();
-                (
-                    directory,
-                    authorization,
-                    created["threadId"].as_str().unwrap().to_owned(),
-                )
-            };
+            let (directory, authorization, id) =
+                harness_active_thread_fixture(side, "wait native compactions").await;
             let controller = &authorization.controller;
-            std::fs::write(directory.path().join("fast-policy.json"), serde_json::to_vec(&json!({
-                "nativeCompactionTurns":true,"compactReplyFirst":reply_first,"compactDelayMs":200
-            })).unwrap()).unwrap();
+            write_fast_policy(
+                directory.path(),
+                &json!({"nativeCompactionTurns": true, "compactReplyFirst": reply_first, "compactDelayMs": 200}),
+            );
             for _ in 0..2 {
-                controller
-                    .call_authorized("compact", json!({"threadId":id}), &authorization)
-                    .await
-                    .unwrap();
+                call_ok(&authorization, "compact", json!({"threadId": id})).await;
             }
-            controller
-                .call_authorized(
-                    "send",
-                    json!({"threadId":id,"prompt":"wait native follower",
-                "clientUserMessageId":"native-follower"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            controller
-                .engines
-                .codex()
-                .seed_test_history(json!({"threadId":id,"finish":true}))
-                .await
-                .unwrap();
+            send_message_ok(
+                &authorization,
+                &id,
+                "wait native follower",
+                Some("native-follower"),
+            )
+            .await;
+            finish_codex_turn(&authorization, &id).await;
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    let queue = controller
-                        .call_authorized("queue", json!({"threadId":id}), &authorization)
-                        .await
-                        .unwrap();
+                    let queue = read_queue_ok(&authorization, &id).await;
                     assert!(
                         queue["queuedMessages"]
                             .as_array()
@@ -1021,62 +777,31 @@ async fn harness_compaction_boundary_native_turn_lifecycle_preserves_two_compact
 async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paused() {
     for side in [false, true] {
         for stop in [false, true] {
-            let (directory, authorization, id) = if side {
-                harness_active_side_fixture().await
-            } else {
-                let (directory, authorization) = harness_fixture().await;
-                let created = authorization
-                    .controller
-                    .call_authorized(
-                        "create",
-                        json!({"projectId":"project-a","prompt":"wait native terminal boundary"}),
-                        &authorization,
-                    )
-                    .await
-                    .unwrap();
-                (
-                    directory,
-                    authorization,
-                    created["threadId"].as_str().unwrap().to_owned(),
-                )
-            };
+            let (directory, authorization, id) =
+                harness_active_thread_fixture(side, "wait native terminal boundary").await;
             let controller = &authorization.controller;
-            std::fs::write(
-                directory.path().join("fast-policy.json"),
-                serde_json::to_vec(&json!({
-                    "nativeCompactionTurns":true,"compactReplyFirst":true,
-                    "compactDelayMs":if stop {5000} else {200},
-                    "compactOutcome":if stop {"completed"} else {"failed"}
-                }))
-                .unwrap(),
+            write_fast_policy(
+                directory.path(),
+                &json!({
+                    "nativeCompactionTurns": true,
+                    "compactReplyFirst": true,
+                    "compactDelayMs": if stop { 5000 } else { 200 },
+                    "compactOutcome": if stop { "completed" } else { "failed" }
+                }),
+            );
+            call_ok(&authorization, "compact", json!({"threadId": id})).await;
+            send_message_ok(
+                &authorization,
+                &id,
+                "wait terminal follower",
+                Some("terminal-follower"),
             )
-            .unwrap();
-            controller
-                .call_authorized("compact", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
-            controller
-                .call_authorized(
-                    "send",
-                    json!({"threadId":id,"prompt":"wait terminal follower",
-                "clientUserMessageId":"terminal-follower"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            controller
-                .engines
-                .codex()
-                .seed_test_history(json!({"threadId":id,"finish":true}))
-                .await
-                .unwrap();
+            .await;
+            finish_codex_turn(&authorization, &id).await;
             if stop {
                 let compact = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        let view = controller
-                            .call_authorized("thread", json!({"threadId":id}), &authorization)
-                            .await
-                            .unwrap();
+                        let view = read_thread_ok(&authorization, &id).await;
                         if view["thread"]["compaction"]["state"] == "running" {
                             break view["thread"]["compaction"].clone();
                         }
@@ -1085,10 +810,7 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
                 })
                 .await
                 .unwrap();
-                controller
-                    .call_authorized("stop", json!({"threadId":id}), &authorization)
-                    .await
-                    .unwrap();
+                stop_thread_ok(&authorization, &id).await;
                 assert!(
                     harness_engine_requests(directory.path())
                         .iter()
@@ -1098,10 +820,7 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
             }
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let queue = controller
-                        .call_authorized("queue", json!({"threadId":id}), &authorization)
-                        .await
-                        .unwrap();
+                    let queue = read_queue_ok(&authorization, &id).await;
                     if queue["queuedMessages"].as_array().unwrap().len() == 1
                         && queue["queuedMessages"][0]["pausedReason"].is_string()
                     {
@@ -1112,16 +831,11 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
             })
             .await
             .unwrap();
-            assert!(
-                !harness_engine_requests(directory.path())
-                    .iter()
-                    .any(|request| request["method"] == "turn/start"
-                        && request["params"]["clientUserMessageId"] == "terminal-follower")
+            assert_eq!(
+                count_turn_starts_for_client(directory.path(), "terminal-follower"),
+                0
             );
-            let view = controller
-                .call_authorized("thread", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let view = read_thread_ok(&authorization, &id).await;
             assert_eq!(view["thread"]["compaction"]["state"], "idle");
             controller.engines.codex().release().await;
         }
@@ -1131,98 +845,51 @@ async fn harness_compaction_boundary_native_failure_and_stop_keep_followers_paus
 #[tokio::test]
 async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() {
     for side in [false, true] {
-        let (directory, authorization, id) = if side {
-            harness_active_side_fixture().await
-        } else {
-            let (directory, authorization) = harness_fixture().await;
-            let created = authorization
-                .controller
-                .call_authorized(
-                    "create",
-                    json!({"projectId":"project-a","prompt":"wait manual compact"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            (
-                directory,
-                authorization,
-                created["threadId"].as_str().unwrap().to_owned(),
-            )
-        };
+        let (directory, authorization, id) =
+            harness_active_thread_fixture(side, "wait manual compact").await;
         let controller = &authorization.controller;
-        std::fs::write(
-            directory.path().join("fast-policy.json"),
-            br#"{"compactDelayMs":1500}"#,
+        write_fast_policy(directory.path(), &json!({"compactDelayMs": 1500}));
+        send_message_ok(
+            &authorization,
+            &id,
+            "wait before manual compact",
+            Some("before-manual-compact"),
         )
-        .unwrap();
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"wait before manual compact",
-            "clientUserMessageId":"before-manual-compact"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let queued = controller
-            .call_authorized("compact", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        .await;
+        let queued = call_ok(&authorization, "compact", json!({"threadId": id})).await;
         assert_eq!(queued["deliveryState"], "queued");
         assert_eq!(queued["queuedMessages"][1]["action"], "compact");
         let compact = queued["queuedMessages"][1].clone();
-        assert!(
-            controller
-                .call_authorized(
-                    "steerQueued",
-                    json!({"threadId":id,"messageId":compact["id"]}),
-                    &authorization
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            controller
-                .call_authorized(
-                    "beginQueuedEdit",
-                    json!({"threadId":id,
-            "messageId":compact["id"],"editId":"compact-edit","originalText":compact["text"],
-            "clientUserMessageId":compact["clientUserMessageId"],"createdAt":compact["createdAt"]}),
-                    &authorization
-                )
-                .await
-                .is_err()
-        );
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"wait after manual compact",
-            "clientUserMessageId":"after-manual-compact"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/compact/start")
-        );
-        controller
-            .engines
-            .codex()
-            .seed_test_history(json!({"threadId":id,"finish":true}))
-            .await
-            .unwrap();
+        let _ = call_err(
+            &authorization,
+            "steerQueued",
+            json!({"threadId": id, "messageId": compact["id"]}),
+        )
+        .await;
+        let _ = call_err(
+            &authorization,
+            "beginQueuedEdit",
+            json!({"threadId":id,"messageId":compact["id"],"editId":"compact-edit",
+                "originalText":compact["text"],"clientUserMessageId":compact["clientUserMessageId"],
+                "createdAt":compact["createdAt"]}),
+        )
+        .await;
+        send_message_ok(
+            &authorization,
+            &id,
+            "wait after manual compact",
+            Some("after-manual-compact"),
+        )
+        .await;
+        assert!(!has_engine_method(
+            directory.path(),
+            "thread/compact/start",
+            None
+        ));
+        finish_codex_turn(&authorization, &id).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if harness_engine_requests(directory.path())
-                    .iter()
-                    .any(|frame| {
-                        frame["method"] == "turn/start"
-                            && frame["params"]["clientUserMessageId"] == "before-manual-compact"
-                    })
-                {
+                if count_turn_starts_for_client(directory.path(), "before-manual-compact") > 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1231,31 +898,11 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
         .await
         .unwrap();
         assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/compact/start"),
+            !has_engine_method(directory.path(), "thread/compact/start", None),
             "压缩不能越过前面的排队消息"
         );
-        controller
-            .engines
-            .codex()
-            .seed_test_history(json!({"threadId":id,"finish":true}))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let queue = controller
-                    .call_authorized("queue", json!({"threadId":id}), &authorization)
-                    .await
-                    .unwrap();
-                if queue["queuedMessages"].as_array().unwrap().is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
+        finish_codex_turn(&authorization, &id).await;
+        wait_until_queue_empty(&authorization, &id, Duration::from_secs(30)).await;
         let requests = harness_engine_requests(directory.path());
         let compact_calls: Vec<_> = requests
             .iter()
@@ -1271,15 +918,9 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
             })
             .unwrap();
         assert!(compact_calls[0].0 < after, "后续消息不能越过压缩");
-        let view = controller
-            .call_authorized("thread", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let view = read_thread_ok(&authorization, &id).await;
         assert_eq!(view["thread"]["compaction"]["state"], "idle");
-        let history = controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let history = read_history_ok(&authorization, &id).await;
         assert!(
             history["transcriptEvents"]
                 .as_array()
@@ -1295,65 +936,31 @@ async fn harness_manual_compaction_queues_in_order_for_main_and_side_sessions() 
 #[tokio::test]
 async fn harness_manual_compaction_keeps_stop_pause_and_allows_idle_retry_of_the_same_item() {
     for side in [false, true] {
-        let (directory, authorization, id) = if side {
-            harness_active_side_fixture().await
-        } else {
-            let (directory, authorization) = harness_fixture().await;
-            let created = authorization
-                .controller
-                .call_authorized(
-                    "create",
-                    json!({"projectId":"project-a","prompt":"wait stopped compact"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            (
-                directory,
-                authorization,
-                created["threadId"].as_str().unwrap().to_owned(),
-            )
-        };
+        let (directory, authorization, id) =
+            harness_active_thread_fixture(side, "wait stopped compact").await;
         let controller = &authorization.controller;
-        let compact = controller
-            .call_authorized("compact", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
-        controller
-            .call_authorized("stop", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let compact = call_ok(&authorization, "compact", json!({"threadId": id})).await;
+        stop_thread_ok(&authorization, &id).await;
         tokio::time::sleep(Duration::from_millis(850)).await;
-        let queue = controller
-            .call_authorized("queue", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let queue = read_queue_ok(&authorization, &id).await;
         assert!(queue["queuedMessages"][0]["pausedReason"].is_string());
-        assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "thread/compact/start")
-        );
-        controller
-            .call_authorized(
-                "steerQueued",
-                json!({"threadId":id,"messageId":compact["messageId"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        assert!(!has_engine_method(
+            directory.path(),
+            "thread/compact/start",
+            None
+        ));
+        call_ok(
+            &authorization,
+            "steerQueued",
+            json!({"threadId": id, "messageId": compact["messageId"]}),
+        )
+        .await;
         assert_eq!(
-            harness_engine_requests(directory.path())
-                .iter()
-                .filter(|frame| frame["method"] == "thread/compact/start")
-                .count(),
+            count_engine_method(directory.path(), "thread/compact/start", None),
             1
         );
         assert!(
-            controller
-                .call_authorized("queue", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap()["queuedMessages"]
+            read_queue_ok(&authorization, &id).await["queuedMessages"]
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -1367,26 +974,11 @@ async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() 
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
     // 隔离引擎保留 2 秒压缩窗口，供真实只读及入队 RPC 完成，不依赖事件竞速。
-    std::fs::write(
-        directory.path().join("fast-policy.json"),
-        br#"{"compactDelayMs":2000}"#,
-    )
-    .unwrap();
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"initial"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    write_fast_policy(directory.path(), &json!({"compactDelayMs": 2000}));
+    let id = create_thread_ok(&authorization, "project-a", "initial").await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let detail = controller
-                .call_authorized("thread", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let detail = read_thread_ok(&authorization, &id).await;
             if detail["thread"]["priority"]["active"] == false {
                 break;
             }
@@ -1395,113 +987,52 @@ async fn harness_queue_normal_compaction_completion_still_dispatches_in_order() 
     })
     .await
     .unwrap();
-    controller
-        .call_authorized("compact", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    let queued = controller
-        .call_authorized(
-            "send",
-            json!({
-                "threadId":id,"prompt":"wait after compact","clientUserMessageId":"after-compact"
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    assert_eq!(queued["deliveryState"], "queued");
-    let state: Value = serde_json::from_slice(
-        &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
+    call_ok(&authorization, "compact", json!({"threadId": id})).await;
+    let queued = send_message_ok(
+        &authorization,
+        &id,
+        "wait after compact",
+        Some("after-compact"),
     )
-    .unwrap();
-    assert_eq!(state["queueGates"][id]["kind"], "compaction");
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let sent = controller
-                .call_authorized(
-                    "sendState",
-                    json!({"threadId":id,"clientUserMessageId":"after-compact"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            if sent["deliveryState"] == "accepted" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
+    .await;
+    assert_eq!(queued["deliveryState"], "queued");
+    let state = read_codex_store_json(directory.path());
+    assert_eq!(state["queueGates"][&id]["kind"], "compaction");
+    wait_send_accepted(
+        &authorization,
+        &id,
+        "after-compact",
+        Duration::from_secs(30),
+        Duration::from_millis(25),
+    )
     .await
     .unwrap();
-    assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "turn/start")
-            .count(),
-        2
-    );
+    assert_eq!(count_engine_method(directory.path(), "turn/start", None), 2);
     controller.engines.codex().release().await;
 }
 
 #[tokio::test]
 async fn harness_idle_send_bypasses_old_queue_and_deduplicates_success() {
     let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    let old = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"old waiting","clientUserMessageId":"old-waiting"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "wait").await;
+    let old = send_message_ok(&authorization, &id, "old waiting", Some("old-waiting")).await;
     assert_eq!(old["deliveryState"], "queued", "明确执行中才入队");
-    controller
-        .call_authorized("stop", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    stop_thread_ok(&authorization, &id).await;
     let input = json!({"threadId":id,"prompt":"direct now","clientUserMessageId":"new-direct"});
-    let sent = controller
-        .call_authorized("send", input.clone(), &authorization)
-        .await
-        .unwrap();
+    let sent = call_ok(&authorization, "send", input.clone()).await;
     assert_eq!(
         sent["deliveryState"], "accepted",
         "旧队列不能让空闲普通消息继续入队"
     );
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert_eq!(
         queue["queuedMessages"][0]["clientUserMessageId"],
         "old-waiting"
     );
+    assert_eq!(call_ok(&authorization, "send", input).await, sent);
     assert_eq!(
-        controller
-            .call_authorized("send", input, &authorization)
-            .await
-            .unwrap(),
-        sent
-    );
-    let frames = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
-    assert_eq!(
-        frames
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|request| request["method"] == "turn/start"
-                && request["params"]["clientUserMessageId"] == "new-direct")
-            .count(),
+        count_turn_starts_for_client(directory.path(), "new-direct"),
         1
     );
 }
@@ -1509,56 +1040,27 @@ async fn harness_idle_send_bypasses_old_queue_and_deduplicates_success() {
 #[tokio::test]
 async fn harness_idle_direct_unknown_is_hidden_and_recovers_without_replay() {
     let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"initial"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "initial").await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let input =
         json!({"threadId":id,"prompt":"uncertain direct","clientUserMessageId":"direct-unknown"});
-    assert!(
-        controller
-            .call_authorized("send", input.clone(), &authorization)
-            .await
-            .is_err()
-    );
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let _ = call_err(&authorization, "send", input.clone()).await;
+    let queue = read_queue_ok(&authorization, &id).await;
     assert!(
         queue["queuedMessages"].as_array().unwrap().is_empty(),
         "直接发送的未知意图不能展示为等待队列"
     );
-    let state = controller
-        .call_authorized("sendState", input.clone(), &authorization)
-        .await
-        .unwrap();
+    let state = call_ok(&authorization, "sendState", input.clone()).await;
     assert_eq!(
         state["deliveryState"], "accepted",
         "只能通过相同原生消息身份核对成功"
     );
     assert_eq!(
-        controller
-            .call_authorized("send", input, &authorization)
-            .await
-            .unwrap()["deliveryState"],
+        call_ok(&authorization, "send", input).await["deliveryState"],
         "accepted"
     );
-    let frames = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
     assert_eq!(
-        frames
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|request| request["method"] == "turn/start"
-                && request["params"]["clientUserMessageId"] == "direct-unknown")
-            .count(),
+        count_turn_starts_for_client(directory.path(), "direct-unknown"),
         1
     );
 }
@@ -1566,57 +1068,27 @@ async fn harness_idle_direct_unknown_is_hidden_and_recovers_without_replay() {
 #[tokio::test]
 async fn harness_uncertain_send_recovers_from_history_without_duplicate_turn() {
     let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
     // 本用例验证排队消息派发后结果未知、再从历史恢复的路径：发送时首轮必须仍在执行才会入队。
     // 模拟引擎默认 20 毫秒结束一轮，机器繁忙时“创建返回到再次发送”可能超过 20 毫秒，消息改走直接发送并报错
     // （2026-11-29 全量测试中出现；6 份并行时改动前的版本也失败 5 次）。`linger` 让首轮保持 500 毫秒。
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"initial linger"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    let id = create_thread_ok(&authorization, "project-a", "initial linger").await;
     let payload = json!({"threadId":id,"prompt":"uncertain","clientUserMessageId":"uncertain-a"});
-    controller
-        .call_authorized("send", payload.clone(), &authorization)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let state = controller
-                .call_authorized(
-                    "sendState",
-                    json!({"threadId":id,"clientUserMessageId":"uncertain-a"}),
-                    &authorization,
-                )
-                .await
-                .unwrap();
-            if state["deliveryState"] == "accepted" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
+    call_ok(&authorization, "send", payload.clone()).await;
+    wait_send_accepted(
+        &authorization,
+        &id,
+        "uncertain-a",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+    )
     .await
     .unwrap();
-    let repeated = controller
-        .call_authorized("send", payload, &authorization)
-        .await
-        .unwrap();
+    let repeated = call_ok(&authorization, "send", payload).await;
     assert_eq!(repeated["deliveryState"], "accepted");
-    let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
-    let count = requests
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|request| {
-            request["method"] == "turn/start"
-                && request["params"]["clientUserMessageId"] == "uncertain-a"
-        })
-        .count();
-    assert_eq!(count, 1);
+    assert_eq!(
+        count_turn_starts_for_client(directory.path(), "uncertain-a"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1637,7 +1109,7 @@ async fn service_dispatch_rechecks_revocation_and_expiry_after_preflight() {
         let Err(error) = result else {
             panic!("预检之后失效的授权不得取得 service 派发许可");
         };
-        assert_eq!(error.downcast_ref::<ApiError>().unwrap().status_code(), 401);
+        assert_eq!(api_error_status(&error), 401);
     }
 }
 
@@ -1671,7 +1143,7 @@ async fn service_dispatch_rechecks_policy_at_the_queue_commit_boundary() {
         )
         .unwrap_err();
         assert_eq!(
-            error.downcast_ref::<ApiError>().unwrap().status_code(),
+            api_error_status(&error),
             match change {
                 "readonly" => 403,
                 "stop" | "closing" => 503,
@@ -1749,8 +1221,7 @@ fn queue_input_edit_roundtrips_skills_files_and_rejects_foreign_retention() {
         }
         let cleared = queue_input::edit_content(
             &updated,
-            &json!({"prompt":"只剩正文",
-            "skills":[],"files":[],"retainedFileSources":[]}),
+            &json!({"prompt":"只剩正文","skills":[],"files":[],"retainedFileSources":[]}),
             native,
         )
         .unwrap();
@@ -1802,11 +1273,7 @@ fn queue_input_fingerprint_covers_skill_and_file_changes_and_survives_path_mappi
 
 #[test]
 fn remote_input_images_keep_eight_for_both_backends_and_reject_the_ninth() {
-    let mut encoded = Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut encoded, ImageFormat::Png)
-        .unwrap();
-    let bytes = encoded.into_inner();
+    let bytes = encode_solid_rgb_png(1, 1);
     let image = json!({"name":"test.png","mime":"image/png","size":bytes.len(),
         "dataUrl":format!("data:image/png;base64,{}", STANDARD.encode(&bytes))});
     for backend in ["codex", "claude"] {
@@ -1844,80 +1311,81 @@ fn remote_input_images_keep_eight_for_both_backends_and_reject_the_ninth() {
 
 #[test]
 fn validate_send_mode_payload_enforces_enum_and_action_boundaries() {
-    // 1) 未传或 null 放行（兼容旧客户端与定时消息内部 send）
-    assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "prompt": "hi"})).is_ok());
-    assert!(
-        validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": null})).is_ok()
-    );
-
-    // 2) 合法枚举在普通 send 中放行
-    assert!(
-        validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "queue"})).is_ok()
-    );
-    assert!(
-        validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "steer"})).is_ok()
-    );
-    assert!(
-        validate_send_mode_payload(
-            "send",
-            &json!({"threadId": "t1", "sendMode": "queue", "queueOnly": true})
-        )
-        .is_ok()
-    );
-    assert!(
-        validate_send_mode_payload(
-            "send",
-            &json!({"threadId": "t1", "sendMode": "queue", "goalMode": true})
-        )
-        .is_ok()
-    );
-
-    // 3) 非普通 send 动作、非法枚举及 steer 与 queueOnly / goalMode 互斥一律 400 拒绝
-    assert_eq!(
-        validate_send_mode_payload("create", &json!({"prompt": "hi", "sendMode": "steer"}))
-            .unwrap_err()
-            .status_code(),
-        400
-    );
-    assert_eq!(
-        validate_send_mode_payload(
-            "editQueued",
-            &json!({"threadId": "t1", "sendMode": "steer"})
-        )
-        .unwrap_err()
-        .status_code(),
-        400
-    );
-    for bad in [
-        json!(""),
-        json!("direct"),
-        json!("auto"),
-        json!(true),
-        json!(1),
+    // 1) 未传、null 及合法枚举放行（兼容旧客户端与定时消息内部 send）
+    for (case, payload) in [
+        (
+            "missing_sendMode",
+            json!({"threadId": "t1", "prompt": "hi"}),
+        ),
+        ("null_sendMode", json!({"threadId": "t1", "sendMode": null})),
+        ("queue_mode", json!({"threadId": "t1", "sendMode": "queue"})),
+        ("steer_mode", json!({"threadId": "t1", "sendMode": "steer"})),
+        (
+            "queue_with_queueOnly",
+            json!({"threadId": "t1", "sendMode": "queue", "queueOnly": true}),
+        ),
+        (
+            "queue_with_goalMode",
+            json!({"threadId": "t1", "sendMode": "queue", "goalMode": true}),
+        ),
     ] {
-        assert_eq!(
-            validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": bad}))
-                .unwrap_err()
-                .status_code(),
-            400
+        assert!(
+            validate_send_mode_payload("send", &payload).is_ok(),
+            "场景 `{case}` 应被放行"
         );
     }
-    assert_eq!(
-        validate_send_mode_payload(
+
+    // 2) 非普通 send 动作、非法枚举及 steer 与 queueOnly / goalMode 互斥一律 400 拒绝
+    let rejected = [
+        (
+            "non_send_create",
+            "create",
+            json!({"prompt": "hi", "sendMode": "steer"}),
+        ),
+        (
+            "non_send_editQueued",
+            "editQueued",
+            json!({"threadId": "t1", "sendMode": "steer"}),
+        ),
+        (
+            "empty_str",
             "send",
-            &json!({"threadId": "t1", "sendMode": "steer", "queueOnly": true})
-        )
-        .unwrap_err()
-        .status_code(),
-        400
-    );
-    assert_eq!(
-        validate_send_mode_payload(
+            json!({"threadId": "t1", "sendMode": ""}),
+        ),
+        (
+            "direct_str",
             "send",
-            &json!({"threadId": "t1", "sendMode": "steer", "goalMode": true})
-        )
-        .unwrap_err()
-        .status_code(),
-        400
-    );
+            json!({"threadId": "t1", "sendMode": "direct"}),
+        ),
+        (
+            "auto_str",
+            "send",
+            json!({"threadId": "t1", "sendMode": "auto"}),
+        ),
+        (
+            "bool_val",
+            "send",
+            json!({"threadId": "t1", "sendMode": true}),
+        ),
+        ("num_val", "send", json!({"threadId": "t1", "sendMode": 1})),
+        (
+            "steer_with_queueOnly",
+            "send",
+            json!({"threadId": "t1", "sendMode": "steer", "queueOnly": true}),
+        ),
+        (
+            "steer_with_goalMode",
+            "send",
+            json!({"threadId": "t1", "sendMode": "steer", "goalMode": true}),
+        ),
+    ];
+    for (case, action, payload) in rejected {
+        assert_eq!(
+            validate_send_mode_payload(action, &payload)
+                .unwrap_err()
+                .status_code(),
+            400,
+            "场景 `{case}` 应返回 400"
+        );
+    }
 }

@@ -4,20 +4,28 @@
 //! 2. 冷会话经 `/api/read/history`（及 Read-Over-WS 同名动作）惰性导入并分页读取时不唤醒 `OnceLock`；
 //! 3. 长会话首屏响应字节下降幅度实测。
 
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::storage::{Database, Domain};
 use crate::tests::desktop_authorization;
 use crate::{Device, HarnessAuthorization, HarnessController, desktop};
 use elves_core::{now_ms, sha256_hex};
 
-async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
+pub(super) async fn make_desktop_auth(
+    controller: &Arc<HarnessController>,
+    id: &str,
+    name: &str,
+    token: &str,
+) -> HarnessAuthorization {
     let device = Device {
-        id: "r02-desktop-device".into(),
-        name: "R02 阶段 A 测试设备".into(),
-        token_hash: sha256_hex("r02-desktop-device-token"),
+        id: id.into(),
+        name: name.into(),
+        token_hash: sha256_hex(token),
         client_id_hash: String::new(),
         key_id: desktop::DEVICE_KEY_ID.into(),
         created_at_ms: now_ms(),
@@ -29,17 +37,13 @@ async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthor
 }
 
 /// 递归扫描历史响应中的全部 `deferOutput` 存根，并经真实 `/api/read/hydrateOutput` 端点逐条还原原文。
-async fn hydrate_all_deferred_stubs(
-    controller: &Arc<HarnessController>,
-    thread_id: &str,
-    auth: &HarnessAuthorization,
-    value: &mut Value,
-) -> usize {
-    let mut hydrated_count = 0usize;
-    let mut stack: Vec<*mut Value> = vec![value as *mut Value];
-    while let Some(ptr) = stack.pop() {
-        // SAFETY: 每个可变指针均指向当前独占拥有的 `value` 树中的互不重叠节点，且在单线程循环内顺序消费。
-        let node = unsafe { &mut *ptr };
+pub(super) fn hydrate_all_deferred_stubs<'a>(
+    controller: &'a Arc<HarnessController>,
+    thread_id: &'a str,
+    auth: &'a HarnessAuthorization,
+    node: &'a mut Value,
+) -> Pin<Box<dyn Future<Output = usize> + 'a>> {
+    Box::pin(async move {
         if let Some(blob_id) = elves_session_store::deferred_stub_blob_id(node).map(str::to_owned) {
             let resp = controller
                 .read_hydrate_output(&json!({ "threadId": thread_id, "blobId": blob_id }), auth)
@@ -51,27 +55,259 @@ async fn hydrate_all_deferred_stubs(
                 .expect("hydrateOutput 应返回字符串原文")
                 .to_owned();
             *node = Value::String(content);
-            hydrated_count += 1;
-            continue;
+            return 1;
         }
+        let mut count = 0usize;
         match node {
             Value::Array(items) => {
                 for item in items.iter_mut() {
-                    stack.push(item as *mut Value);
+                    count += hydrate_all_deferred_stubs(controller, thread_id, auth, item).await;
                 }
             }
             Value::Object(map) => {
                 for child in map.values_mut() {
-                    stack.push(child as *mut Value);
+                    count += hydrate_all_deferred_stubs(controller, thread_id, auth, child).await;
                 }
             }
             _ => {}
         }
+        count
+    })
+}
+
+pub(super) fn user_msg_item(id: &str, text: &str, sent_at_ms: Option<i64>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("type".into(), json!("userMessage"));
+    if let Some(ts) = sent_at_ms {
+        obj.insert("sentAtMs".into(), json!(ts));
     }
-    hydrated_count
+    obj.insert("content".into(), json!([{ "type": "text", "text": text }]));
+    Value::Object(obj)
+}
+
+pub(super) fn cmd_exec_item(
+    id: &str,
+    status: &str,
+    command: Option<&str>,
+    output_key: &str,
+    output: &str,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("type".into(), json!("commandExecution"));
+    obj.insert("status".into(), json!(status));
+    if let Some(cmd) = command {
+        obj.insert("command".into(), json!(cmd));
+    }
+    obj.insert(output_key.into(), json!(output));
+    Value::Object(obj)
+}
+
+fn file_change_item(id: &str, path: &str, diff: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "fileChange",
+        "status": "completed",
+        "changes": [{ "path": path, "diff": diff }]
+    })
+}
+
+pub(super) fn agent_msg_item(id: &str, text: &str, completed_at_ms: Option<i64>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("type".into(), json!("agentMessage"));
+    if let Some(ts) = completed_at_ms {
+        obj.insert("completedAtMs".into(), json!(ts));
+    }
+    obj.insert("text".into(), json!(text));
+    Value::Object(obj)
+}
+
+fn base_conv_meta(
+    backend: &str,
+    id: &str,
+    native_id: &str,
+    workspace: &str,
+    executable: &str,
+    title: &str,
+    model: &str,
+    created_at: u64,
+    updated_at: u64,
+) -> Map<String, Value> {
+    let mut obj = Map::new();
+    obj.insert("backend".into(), json!(backend));
+    obj.insert("id".into(), json!(id));
+    obj.insert("nativeId".into(), json!(native_id));
+    obj.insert("projectId".into(), Value::Null);
+    obj.insert("cwd".into(), json!(format!("E:/workspace/{workspace}")));
+    obj.insert(
+        "linuxCwd".into(),
+        json!(format!("/mnt/e/workspace/{workspace}")),
+    );
+    obj.insert(
+        "config".into(),
+        json!({ "distribution": "", "user": "", "executable": executable }),
+    );
+    obj.insert("title".into(), json!(title));
+    obj.insert("model".into(), json!(model));
+    obj.insert("effort".into(), json!("high"));
+    obj.insert("createdAt".into(), json!(created_at));
+    obj.insert("updatedAt".into(), json!(updated_at));
+    obj.insert("pinned".into(), json!(false));
+    obj.insert("unread".into(), json!(false));
+    obj.insert("deleted".into(), json!(false));
+    obj
+}
+
+pub(super) fn claude_conv_meta(
+    id: &str,
+    native_id: &str,
+    workspace: &str,
+    title: &str,
+    created_at: u64,
+    updated_at: u64,
+    last_turn_status: &str,
+    queued_messages: Option<Value>,
+) -> Value {
+    let mut obj = base_conv_meta(
+        "claude",
+        id,
+        native_id,
+        workspace,
+        "C:/bin/claude.exe",
+        title,
+        "claude-sonnet-4-5",
+        created_at,
+        updated_at,
+    );
+    obj.insert("resumed".into(), json!(true));
+    obj.insert("discovered".into(), json!(false));
+    obj.insert("lastTurnStatus".into(), json!(last_turn_status));
+    obj.insert("turns".into(), json!([]));
+    obj.insert("shared".into(), json!(true));
+    if let Some(queued) = queued_messages {
+        obj.insert("queuedMessages".into(), queued);
+    }
+    Value::Object(obj)
+}
+
+pub(super) fn agy_conv_meta(
+    id: &str,
+    native_id: &str,
+    workspace: &str,
+    title: &str,
+    model: &str,
+    created_at: u64,
+    updated_at: u64,
+    local_projection_version: Option<u32>,
+    last_turn_status: Option<&str>,
+    side_parent_id: Option<&str>,
+) -> Value {
+    let mut obj = base_conv_meta(
+        "antigravity",
+        id,
+        native_id,
+        workspace,
+        "C:/bin/agy.exe",
+        title,
+        model,
+        created_at,
+        updated_at,
+    );
+    obj.insert("discovered".into(), json!(false));
+    obj.insert("historyLoaded".into(), json!(true));
+    if let Some(version) = local_projection_version {
+        obj.insert("localProjectionVersion".into(), json!(version));
+    }
+    if let Some(status) = last_turn_status {
+        obj.insert("lastTurnStatus".into(), json!(status));
+    }
+    if let Some(parent_id) = side_parent_id {
+        obj.insert(
+            "side".into(),
+            json!({ "parentId": parent_id, "ephemeral": false }),
+        );
+    }
+    obj.insert("turns".into(), json!([]));
+    Value::Object(obj)
+}
+
+pub(super) fn write_turns_files(dir: &Path, subdir: &str, files: &[(&str, &[Value])]) {
+    let turns_dir = dir.join(subdir);
+    std::fs::create_dir_all(&turns_dir).unwrap();
+    for (id, turns) in files {
+        std::fs::write(
+            turns_dir.join(format!("{id}.json")),
+            serde_json::to_vec(turns).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn new_reference_claude(dir: &Path) -> Arc<crate::claude::Claude> {
+    crate::claude::Claude::new_with_session_store(
+        dir,
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap()
+}
+
+fn new_reference_agy(dir: &Path) -> Arc<crate::antigravity::Antigravity> {
+    crate::antigravity::Antigravity::new_with_session_store(
+        dir,
+        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
+    )
+    .unwrap()
+}
+
+async fn new_r02_phase_a_desktop_controller(
+    dir: &Path,
+) -> (Arc<HarnessController>, HarnessAuthorization) {
+    let controller = HarnessController::new(dir.to_path_buf()).unwrap();
+    let auth = make_desktop_auth(
+        &controller,
+        "r02-desktop-device",
+        "R02 阶段 A 测试设备",
+        "r02-desktop-device-token",
+    )
+    .await;
+    (controller, auth)
 }
 
 fn build_claude_scenario_turns(huge_cmd: &str, huge_diff: &str, branch_tag: &str) -> Vec<Value> {
+    let t0_items = vec![
+        user_msg_item("cu-0", &format!("[{branch_tag}] 第一轮排查"), None),
+        cmd_exec_item(
+            "cmd-0",
+            "completed",
+            Some("cargo check"),
+            "aggregatedOutput",
+            huge_cmd,
+        ),
+        file_change_item("fc-0", "crates/elves-harness/src/claude.rs", huge_diff),
+        agent_msg_item("ca-0", "第一轮已完成排查", None),
+    ];
+    let t2_items = vec![
+        user_msg_item("cu-2", "委托子智能体检查日志", None),
+        json!({
+            "id": "sub-2",
+            "type": "collabAgentToolCall",
+            "tool": "Agent",
+            "status": "completed",
+            "output": huge_cmd
+        }),
+        agent_msg_item("ca-2", "子智能体检查完成", None),
+    ];
+    let t3_items = vec![
+        user_msg_item("cu-3", "执行大范围扫描", None),
+        cmd_exec_item("cmd-3", "interrupted", None, "output", huge_cmd),
+    ];
+    let t4_items = vec![
+        user_msg_item("cu-4", "继续总结结论", None),
+        agent_msg_item("ca-4", "全部检查通过", None),
+    ];
+
     vec![
         // 轮 0：带历史 plan 与大输出命令/变更（验证较早轮次 plan 透传与大输出拆离补水）
         json!({
@@ -83,74 +319,26 @@ fn build_claude_scenario_turns(huge_cmd: &str, huge_diff: &str, branch_tag: &str
                 { "id": "todo-0", "subject": "核对架构基线", "status": "completed" },
                 { "id": "todo-1", "subject": "切换 SQLite 读路径", "status": "in_progress" }
             ],
-            "items": [
-                {
-                    "id": "cu-0",
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": format!("[{branch_tag}] 第一轮排查") }]
-                },
-                {
-                    "id": "cmd-0",
-                    "type": "commandExecution",
-                    "status": "completed",
-                    "command": "cargo check",
-                    "aggregatedOutput": huge_cmd
-                },
-                {
-                    "id": "fc-0",
-                    "type": "fileChange",
-                    "status": "completed",
-                    "changes": [
-                        { "path": "crates/elves-harness/src/claude.rs", "diff": huge_diff }
-                    ]
-                },
-                {
-                    "id": "ca-0",
-                    "type": "agentMessage",
-                    "text": "第一轮已完成排查"
-                }
-            ]
+            "items": t0_items
         }),
         // 轮 1：压缩轮（contextCompaction）
         json!({
             "id": format!("cl-{branch_tag}-t1-compact"),
             "status": "completed",
             "createdAtMs": 1_700_000_010_000i64,
-            "items": [
-                {
-                    "id": "cc-1",
-                    "type": "contextCompaction",
-                    "summary": "已自动压缩早期上下文"
-                }
-            ]
+            "items": [{
+                "id": "cc-1",
+                "type": "contextCompaction",
+                "summary": "已自动压缩早期上下文"
+            }]
         }),
         // 轮 2：子智能体调用 + 显式更新后的空 plan（校验 sessionPlan 尊重最后一次显式快照）
         json!({
             "id": format!("cl-{branch_tag}-t2-subagent"),
             "status": "completed",
             "createdAtMs": 1_700_000_020_000i64,
-            "plan": [
-                { "id": "todo-2", "subject": "验证子智能体汇总", "status": "completed" }
-            ],
-            "items": [
-                {
-                    "id": "cu-2",
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": "委托子智能体检查日志" }]
-                },
-                {
-                    "id": "sub-2",
-                    "type": "collabAgentToolCall",
-                    "tool": "Agent",
-                    "status": "completed",
-                    "output": huge_cmd
-                },
-                {
-                    "id": "ca-2",
-                    "type": "agentMessage",
-                    "text": "子智能体检查完成"
-                }
-            ]
+            "plan": [{ "id": "todo-2", "subject": "验证子智能体汇总", "status": "completed" }],
+            "items": t2_items
         }),
         // 轮 3：停止/中断轮（interrupted + error）
         json!({
@@ -158,19 +346,7 @@ fn build_claude_scenario_turns(huge_cmd: &str, huge_diff: &str, branch_tag: &str
             "status": "interrupted",
             "createdAtMs": 1_700_000_030_000i64,
             "error": { "message": "用户主动停止" },
-            "items": [
-                {
-                    "id": "cu-3",
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": "执行大范围扫描" }]
-                },
-                {
-                    "id": "cmd-3",
-                    "type": "commandExecution",
-                    "status": "interrupted",
-                    "output": huge_cmd
-                }
-            ]
+            "items": t3_items
         }),
         // 轮 4：带排队/引导状态的最新轮
         json!({
@@ -178,18 +354,7 @@ fn build_claude_scenario_turns(huge_cmd: &str, huge_diff: &str, branch_tag: &str
             "status": "completed",
             "createdAtMs": 1_700_000_040_000i64,
             "_nativeEditable": true,
-            "items": [
-                {
-                    "id": "cu-4",
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": "继续总结结论" }]
-                },
-                {
-                    "id": "ca-4",
-                    "type": "agentMessage",
-                    "text": "全部检查通过"
-                }
-            ]
+            "items": t4_items
         }),
     ]
 }
@@ -200,74 +365,63 @@ fn build_agy_scenario_turns(
     branch_tag: &str,
     subagent_native_id: &str,
 ) -> Vec<Value> {
+    let t0_items = vec![
+        user_msg_item(
+            "au-0",
+            &format!("[{branch_tag}] 检查核心构建"),
+            Some(1_700_000_000_000),
+        ),
+        cmd_exec_item("acmd-0", "completed", None, "aggregatedOutput", huge_cmd),
+        file_change_item(
+            "afc-0",
+            "crates/elves-harness/src/antigravity/mod.rs",
+            huge_diff,
+        ),
+        json!({
+            "id": "acp-0",
+            "type": "contextCompaction",
+            "nativeCheckpointStep": 4u64,
+            "summary": "检查点自动压缩"
+        }),
+        agent_msg_item("aa-0", "构建与压缩检查完成", Some(1_700_000_005_000)),
+    ];
+    let t1_items = vec![
+        user_msg_item("au-1", "启动子智能体核对", Some(1_700_000_010_000)),
+        json!({
+            "id": "asub-1",
+            "type": "collabAgentToolCall",
+            "tool": "invoke_subagent",
+            "status": "completed",
+            "_agySubagentNativeId": subagent_native_id,
+            "output": huge_cmd
+        }),
+        agent_msg_item("aa-1", "子智能体核对完成", Some(1_700_000_015_000)),
+    ];
+    let mut t2_user = user_msg_item("au-2", "暂停长耗时扫描", Some(1_700_000_020_000));
+    t2_user["pendingSteering"] = json!(true);
+    let t2_items = vec![
+        t2_user,
+        cmd_exec_item("acmd-2", "interrupted", None, "stdout", huge_cmd),
+    ];
+    let t3_items = vec![
+        user_msg_item("au-3", "给出最终结论", Some(1_700_000_030_000)),
+        agent_msg_item("aa-3", "最终结论已整理完毕", Some(1_700_000_035_000)),
+    ];
+
     vec![
         // 轮 0：检查点 + 压缩 + 大工具输出 + 文件 diff
         json!({
             "id": format!("agy-{branch_tag}-t0"),
             "status": "completed",
             "turnStartedAtMs": 1_700_000_000_000i64,
-            "items": [
-                {
-                    "id": "au-0",
-                    "type": "userMessage",
-                    "sentAtMs": 1_700_000_000_000i64,
-                    "content": [{ "type": "text", "text": format!("[{branch_tag}] 检查核心构建") }]
-                },
-                {
-                    "id": "acmd-0",
-                    "type": "commandExecution",
-                    "status": "completed",
-                    "aggregatedOutput": huge_cmd
-                },
-                {
-                    "id": "afc-0",
-                    "type": "fileChange",
-                    "status": "completed",
-                    "changes": [
-                        { "path": "crates/elves-harness/src/antigravity/mod.rs", "diff": huge_diff }
-                    ]
-                },
-                {
-                    "id": "acp-0",
-                    "type": "contextCompaction",
-                    "nativeCheckpointStep": 4u64,
-                    "summary": "检查点自动压缩"
-                },
-                {
-                    "id": "aa-0",
-                    "type": "agentMessage",
-                    "completedAtMs": 1_700_000_005_000i64,
-                    "text": "构建与压缩检查完成"
-                }
-            ]
+            "items": t0_items
         }),
         // 轮 1：子智能体卡片（携带内部 `_agySubagentNativeId` 供 `decorate_turn_with_native` 生成 `agentThreadId`）
         json!({
             "id": format!("agy-{branch_tag}-t1-subagent"),
             "status": "completed",
             "turnStartedAtMs": 1_700_000_010_000i64,
-            "items": [
-                {
-                    "id": "au-1",
-                    "type": "userMessage",
-                    "sentAtMs": 1_700_000_010_000i64,
-                    "content": [{ "type": "text", "text": "启动子智能体核对" }]
-                },
-                {
-                    "id": "asub-1",
-                    "type": "collabAgentToolCall",
-                    "tool": "invoke_subagent",
-                    "status": "completed",
-                    "_agySubagentNativeId": subagent_native_id,
-                    "output": huge_cmd
-                },
-                {
-                    "id": "aa-1",
-                    "type": "agentMessage",
-                    "completedAtMs": 1_700_000_015_000i64,
-                    "text": "子智能体核对完成"
-                }
-            ]
+            "items": t1_items
         }),
         // 轮 2：停止/中断 + 遗留 pendingSteering 剥离校验
         json!({
@@ -275,41 +429,14 @@ fn build_agy_scenario_turns(
             "status": "interrupted",
             "turnStartedAtMs": 1_700_000_020_000i64,
             "error": { "message": "手动中断执行" },
-            "items": [
-                {
-                    "id": "au-2",
-                    "type": "userMessage",
-                    "sentAtMs": 1_700_000_020_000i64,
-                    "pendingSteering": true,
-                    "content": [{ "type": "text", "text": "暂停长耗时扫描" }]
-                },
-                {
-                    "id": "acmd-2",
-                    "type": "commandExecution",
-                    "status": "interrupted",
-                    "stdout": huge_cmd
-                }
-            ]
+            "items": t2_items
         }),
         // 轮 3：最新可编辑终态轮（验证 SQLite 读路径精准算出 editable: true）
         json!({
             "id": format!("agy-{branch_tag}-t3-editable"),
             "status": "completed",
             "turnStartedAtMs": 1_700_000_030_000i64,
-            "items": [
-                {
-                    "id": "au-3",
-                    "type": "userMessage",
-                    "sentAtMs": 1_700_000_030_000i64,
-                    "content": [{ "type": "text", "text": "给出最终结论" }]
-                },
-                {
-                    "id": "aa-3",
-                    "type": "agentMessage",
-                    "completedAtMs": 1_700_000_035_000i64,
-                    "text": "最终结论已整理完毕"
-                }
-            ]
+            "items": t3_items
         }),
     ]
 }
@@ -342,84 +469,46 @@ async fn r02_phase_a_claude_sqlite_history_matches_legacy_field_for_field_across
 
     {
         let db = Database::open(dir.path()).unwrap();
-        db.write(
-            Domain::Claude,
-            &json!({
-                "conversations": {
-                    &main_id: {
-                        "backend": "claude",
-                        "id": &main_id,
-                        "nativeId": main_uuid,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02",
-                        "linuxCwd": "/mnt/e/workspace/r02",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                        "title": "Claude 多场景主会话",
-                        "model": "claude-sonnet-4-5",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_040_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "resumed": true,
-                        "discovered": false,
-                        "lastTurnStatus": "completed",
-                        "turns": [],
-                        "shared": true,
-                        "queuedMessages": [
-                            { "id": "q-1", "text": "下一条排队消息", "state": "queued" }
-                        ]
-                    },
-                    &fork_id: {
-                        "backend": "claude",
-                        "id": &fork_id,
-                        "nativeId": fork_uuid,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02",
-                        "linuxCwd": "/mnt/e/workspace/r02",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                        "title": "Claude 分叉会话",
-                        "model": "claude-sonnet-4-5",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_020_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "resumed": true,
-                        "discovered": false,
-                        "lastTurnStatus": "completed",
-                        "turns": [],
-                        "shared": true
-                    }
-                }
-            }),
-        )
-        .unwrap();
+        let mut conversations = Map::new();
+        conversations.insert(
+            main_id.clone(),
+            claude_conv_meta(
+                &main_id,
+                main_uuid,
+                "r02",
+                "Claude 多场景主会话",
+                1_700_000_000_000,
+                1_700_000_040_000,
+                "completed",
+                Some(json!([{ "id": "q-1", "text": "下一条排队消息", "state": "queued" }])),
+            ),
+        );
+        conversations.insert(
+            fork_id.clone(),
+            claude_conv_meta(
+                &fork_id,
+                fork_uuid,
+                "r02",
+                "Claude 分叉会话",
+                1_700_000_000_000,
+                1_700_000_020_000,
+                "completed",
+                None,
+            ),
+        );
+        db.write(Domain::Claude, &json!({ "conversations": conversations }))
+            .unwrap();
     }
-    let turns_dir = dir.path().join("claude-session-turns");
-    std::fs::create_dir_all(&turns_dir).unwrap();
-    std::fs::write(
-        turns_dir.join(format!("{main_id}.json")),
-        serde_json::to_vec(&main_turns).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        turns_dir.join(format!("{fork_id}.json")),
-        serde_json::to_vec(&fork_turns).unwrap(),
-    )
-    .unwrap();
+    write_turns_files(
+        dir.path(),
+        "claude-session-turns",
+        &[(&main_id, &main_turns), (&fork_id, &fork_turns)],
+    );
 
     // 独立内存 SQLite 对照实例（用于读取未拆离 deferOutput 的全量内存投影，不与主控争用目录 session-store.db）。
-    let reference_claude = crate::claude::Claude::new_with_session_store(
-        dir.path(),
-        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
-    )
-    .unwrap();
+    let reference_claude = new_reference_claude(dir.path());
     // 新路径：完整 HarnessController（已挂载 SessionStoreBridge，默认 SQLite 主读路径）
-    let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&controller).await;
+    let (controller, auth) = new_r02_phase_a_desktop_controller(dir.path()).await;
 
     assert_eq!(
         controller.engines.claude().test_is_turns_loaded(&main_id),
@@ -528,110 +617,70 @@ async fn r02_phase_a_antigravity_sqlite_history_matches_legacy_field_for_field_a
 
     {
         let db = Database::open(dir.path()).unwrap();
+        let mut conversations = Map::new();
+        conversations.insert(
+            main_id.into(),
+            agy_conv_meta(
+                main_id,
+                main_native,
+                "r02",
+                "AGY 多场景主会话",
+                "gemini-3-pro",
+                1_700_000_000_000,
+                1_700_000_035_000,
+                Some(2),
+                Some("completed"),
+                None,
+            ),
+        );
+        conversations.insert(
+            side_id.into(),
+            agy_conv_meta(
+                side_id,
+                side_native,
+                "r02",
+                "AGY 侧边会话",
+                "gemini-3-pro",
+                1_700_000_000_000,
+                1_700_000_015_000,
+                Some(1),
+                Some("completed"),
+                Some(main_id),
+            ),
+        );
+        conversations.insert(
+            fork_id.into(),
+            agy_conv_meta(
+                fork_id,
+                fork_native,
+                "r02",
+                "AGY 分叉会话",
+                "gemini-3-pro",
+                1_700_000_000_000,
+                1_700_000_020_000,
+                Some(2),
+                Some("completed"),
+                None,
+            ),
+        );
         db.write(
             Domain::Antigravity,
-            &json!({
-                "conversations": {
-                    main_id: {
-                        "backend": "antigravity",
-                        "id": main_id,
-                        "nativeId": main_native,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02",
-                        "linuxCwd": "/mnt/e/workspace/r02",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 多场景主会话",
-                        "model": "gemini-3-pro",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_035_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "localProjectionVersion": 2u32,
-                        "lastTurnStatus": "completed",
-                        "turns": []
-                    },
-                    side_id: {
-                        "backend": "antigravity",
-                        "id": side_id,
-                        "nativeId": side_native,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02",
-                        "linuxCwd": "/mnt/e/workspace/r02",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 侧边会话",
-                        "model": "gemini-3-pro",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_015_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "localProjectionVersion": 1u32,
-                        "lastTurnStatus": "completed",
-                        "side": {
-                            "parentId": main_id,
-                            "ephemeral": false
-                        },
-                        "turns": []
-                    },
-                    fork_id: {
-                        "backend": "antigravity",
-                        "id": fork_id,
-                        "nativeId": fork_native,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02",
-                        "linuxCwd": "/mnt/e/workspace/r02",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 分叉会话",
-                        "model": "gemini-3-pro",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_020_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "localProjectionVersion": 2u32,
-                        "lastTurnStatus": "completed",
-                        "turns": []
-                    }
-                }
-            }),
+            &json!({ "conversations": conversations }),
         )
         .unwrap();
     }
-    let turns_dir = dir.path().join("antigravity-session-turns");
-    std::fs::create_dir_all(&turns_dir).unwrap();
-    std::fs::write(
-        turns_dir.join(format!("{main_id}.json")),
-        serde_json::to_vec(&main_turns).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        turns_dir.join(format!("{side_id}.json")),
-        serde_json::to_vec(&side_turns).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        turns_dir.join(format!("{fork_id}.json")),
-        serde_json::to_vec(&fork_turns).unwrap(),
-    )
-    .unwrap();
-
-    let reference_agy = crate::antigravity::Antigravity::new_with_session_store(
+    write_turns_files(
         dir.path(),
-        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
-    )
-    .unwrap();
-    let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&controller).await;
+        "antigravity-session-turns",
+        &[
+            (main_id, &main_turns),
+            (side_id, &side_turns),
+            (fork_id, &fork_turns),
+        ],
+    );
+
+    let reference_agy = new_reference_agy(dir.path());
+    let (controller, auth) = new_r02_phase_a_desktop_controller(dir.path()).await;
 
     assert_eq!(
         controller
@@ -703,122 +752,70 @@ async fn r02_phase_a_long_session_first_page_payload_shrink_benchmark() {
         .map(|i| {
             let big_cmd = format!("turn-{i:02}-cmd-").repeat(1200); // ~16.8 KiB
             let big_diff = format!("@@ -1,2 +1,2 @@\n+turn-{i:02}-line-\n").repeat(450); // ~14.4 KiB
+            let ts = 1_700_000_000_000i64 + (i as i64) * 1000;
+            let items = vec![
+                user_msg_item(&format!("u-{i:02}"), &format!("第 {i} 轮分析请求"), None),
+                cmd_exec_item(
+                    &format!("cmd-{i:02}"),
+                    "completed",
+                    None,
+                    "aggregatedOutput",
+                    &big_cmd,
+                ),
+                file_change_item(&format!("fc-{i:02}"), &format!("src/mod_{i}.rs"), &big_diff),
+                agent_msg_item(&format!("a-{i:02}"), &format!("第 {i} 轮处理完成"), None),
+            ];
             json!({
                 "id": format!("bench-turn-{i:02}"),
                 "status": "completed",
-                "createdAtMs": 1_700_000_000_000i64 + (i as i64) * 1000,
-                "turnStartedAtMs": 1_700_000_000_000i64 + (i as i64) * 1000,
-                "items": [
-                    {
-                        "id": format!("u-{i:02}"),
-                        "type": "userMessage",
-                        "content": [{ "type": "text", "text": format!("第 {i} 轮分析请求") }]
-                    },
-                    {
-                        "id": format!("cmd-{i:02}"),
-                        "type": "commandExecution",
-                        "status": "completed",
-                        "aggregatedOutput": big_cmd
-                    },
-                    {
-                        "id": format!("fc-{i:02}"),
-                        "type": "fileChange",
-                        "status": "completed",
-                        "changes": [{ "path": format!("src/mod_{i}.rs"), "diff": big_diff }]
-                    },
-                    {
-                        "id": format!("a-{i:02}"),
-                        "type": "agentMessage",
-                        "text": format!("第 {i} 轮处理完成")
-                    }
-                ]
+                "createdAtMs": ts,
+                "turnStartedAtMs": ts,
+                "items": items
             })
         })
         .collect();
 
     {
         let db = Database::open(dir.path()).unwrap();
+        let cl_meta = claude_conv_meta(
+            &claude_id,
+            claude_uuid,
+            "bench",
+            "Claude 40轮基准",
+            1_700_000_000_000,
+            1_700_000_050_000,
+            "completed",
+            None,
+        );
+        let agy_meta = agy_conv_meta(
+            agy_id,
+            "agy-bench-native-40",
+            "bench",
+            "AGY 40轮基准",
+            "gemini-3-pro",
+            1_700_000_000_000,
+            1_700_000_050_000,
+            Some(1),
+            Some("completed"),
+            None,
+        );
         db.write(
             Domain::Claude,
-            &json!({
-                "conversations": {
-                    &claude_id: {
-                        "backend": "claude",
-                        "id": &claude_id,
-                        "nativeId": claude_uuid,
-                        "projectId": null,
-                        "cwd": "E:/workspace/bench",
-                        "linuxCwd": "/mnt/e/workspace/bench",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                        "title": "Claude 40轮基准",
-                        "model": "claude-sonnet-4-5",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_050_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "resumed": true,
-                        "discovered": false,
-                        "lastTurnStatus": "completed",
-                        "turns": [],
-                        "shared": true
-                    }
-                }
-            }),
+            &json!({ "conversations": { &claude_id: cl_meta } }),
         )
         .unwrap();
         db.write(
             Domain::Antigravity,
-            &json!({
-                "conversations": {
-                    agy_id: {
-                        "backend": "antigravity",
-                        "id": agy_id,
-                        "nativeId": "agy-bench-native-40",
-                        "projectId": null,
-                        "cwd": "E:/workspace/bench",
-                        "linuxCwd": "/mnt/e/workspace/bench",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 40轮基准",
-                        "model": "gemini-3-pro",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_050_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "localProjectionVersion": 1u32,
-                        "lastTurnStatus": "completed",
-                        "turns": []
-                    }
-                }
-            }),
+            &json!({ "conversations": { agy_id: agy_meta } }),
         )
         .unwrap();
     }
-    let claude_dir = dir.path().join("claude-session-turns");
-    let agy_dir = dir.path().join("antigravity-session-turns");
-    std::fs::create_dir_all(&claude_dir).unwrap();
-    std::fs::create_dir_all(&agy_dir).unwrap();
-    let turns_bytes = serde_json::to_vec(&turns).unwrap();
-    std::fs::write(claude_dir.join(format!("{claude_id}.json")), &turns_bytes).unwrap();
-    std::fs::write(agy_dir.join(format!("{agy_id}.json")), &turns_bytes).unwrap();
+    write_turns_files(dir.path(), "claude-session-turns", &[(&claude_id, &turns)]);
+    write_turns_files(dir.path(), "antigravity-session-turns", &[(agy_id, &turns)]);
 
-    let reference_claude = crate::claude::Claude::new_with_session_store(
-        dir.path(),
-        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
-    )
-    .unwrap();
-    let reference_agy = crate::antigravity::Antigravity::new_with_session_store(
-        dir.path(),
-        Arc::new(crate::session_store_bridge::SessionStoreBridge::new_in_memory().unwrap()),
-    )
-    .unwrap();
-    let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&controller).await;
+    let reference_claude = new_reference_claude(dir.path());
+    let reference_agy = new_reference_agy(dir.path());
+    let (controller, auth) = new_r02_phase_a_desktop_controller(dir.path()).await;
 
     for (label, tid, is_claude) in [
         ("claude", claude_id.as_str(), true),

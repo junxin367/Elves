@@ -1,24 +1,88 @@
 //! 服务侧边会话队列、压缩联动、异步回答/审批、过期与真实 app-server 生命周期验收测试。
 
 use super::helpers::*;
+use super::service_side_lifecycle::{
+    age_and_release_idle_sides, api_error_status, close_side_ok, count_engine_method,
+    disable_and_release_codex, finish_codex_turn, has_engine_method, install_codex_process,
+    read_codex_store_text, read_history_ok, recover_codex_controller, related_threads_ok,
+    stop_thread_ok, wait_async_user_input_request, write_persistent_sides_pref,
+};
 use crate::*;
+
+fn thread_turn_starts(dir: &std::path::Path, id: &str) -> Vec<Value> {
+    harness_engine_requests(dir)
+        .into_iter()
+        .filter(|frame| frame["method"] == "turn/start" && frame["params"]["threadId"] == id)
+        .collect()
+}
+
+async fn reorder_edit_and_remove_three_queued(
+    auth: &HarnessAuthorization,
+    id: &str,
+    messages: &[Value],
+    edit_id: &str,
+    edited_prompt: &str,
+    expected_draft: Option<&str>,
+    with_images: bool,
+) -> Value {
+    let ids: Vec<_> = messages.iter().map(|msg| msg["id"].clone()).collect();
+    call_ok(
+        auth,
+        "reorderQueued",
+        json!({"threadId": id, "messageIds": [ids[2], ids[1], ids[0]], "expectedMessageIds": ids}),
+    )
+    .await;
+    let message = &messages[2];
+    let editing = call_ok(
+        auth,
+        "beginQueuedEdit",
+        json!({
+            "threadId": id,
+            "editId": edit_id,
+            "messageId": message["id"],
+            "originalText": message["text"],
+            "clientUserMessageId": message["clientUserMessageId"],
+            "createdAt": message["createdAt"],
+        }),
+    )
+    .await;
+    assert_eq!(editing["editState"], "editing");
+    if let Some(expected_draft_text) = expected_draft {
+        let draft = call_ok(
+            auth,
+            "queueEdit",
+            json!({"threadId": id, "editId": edit_id}),
+        )
+        .await;
+        assert_eq!(draft["draftText"], expected_draft_text);
+    }
+    let mut edit_payload = json!({"threadId": id, "editId": edit_id, "prompt": edited_prompt});
+    if with_images {
+        edit_payload["images"] = json!([]);
+    }
+    let edited = call_ok(auth, "editQueued", edit_payload).await;
+    if expected_draft.is_some() {
+        assert_eq!(edited["editState"], "committed");
+    }
+    assert_eq!(edited["queuedMessages"][0]["text"], edited_prompt);
+    call_ok(
+        auth,
+        "removeQueued",
+        json!({"threadId": id, "messageId": messages[1]["id"]}),
+    )
+    .await
+}
 
 #[tokio::test]
 async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_without_model_options()
 {
     let (directory, authorization, id) = harness_active_side_fixture().await;
     let controller = &authorization.controller;
-    let cursor = controller
-        .call_authorized("events", json!({}), &authorization)
-        .await
-        .unwrap();
+    let cursor = call_ok(&authorization, "events", json!({})).await;
     for index in 0..2 {
         let payload = json!({"threadId":id,"prompt":format!("wait queued {index}"),
             "clientUserMessageId":format!("queued-{index}"),"model":"gpt-6.1-sol","reasoningEffort":"high"});
-        let queued = controller
-            .call_authorized("send", payload.clone(), &authorization)
-            .await
-            .unwrap();
+        let queued = call_ok(&authorization, "send", payload.clone()).await;
         assert_eq!(queued["deliveryState"], "queued");
         assert_eq!(
             queued["queuedMessages"].as_array().unwrap().len(),
@@ -26,22 +90,14 @@ async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_wit
         );
         assert!(queued["queuedMessages"][index]["submissionOptions"]["model"].is_null());
         assert!(queued["queuedMessages"][index]["submissionOptions"]["reasoningEffort"].is_null());
-        assert_eq!(
-            controller
-                .call_authorized("send", payload, &authorization)
-                .await
-                .unwrap(),
-            queued
-        );
+        assert_eq!(call_ok(&authorization, "send", payload).await, queued);
     }
-    let events = controller
-        .call_authorized(
-            "events",
-            json!({"epoch":cursor["epoch"],"cursor":cursor["cursor"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let events = call_ok(
+        &authorization,
+        "events",
+        json!({"epoch": cursor["epoch"], "cursor": cursor["cursor"]}),
+    )
+    .await;
     assert!(events["events"].as_array().unwrap().iter().any(|frame| {
         frame["method"] == "thread/queue/changed"
             && frame["params"]["threadId"] == id
@@ -49,22 +105,11 @@ async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_wit
                 .as_array()
                 .is_some_and(|queue| queue.len() == 2)
     }));
-    let starts = || {
-        harness_engine_requests(directory.path())
-            .into_iter()
-            .filter(|frame| frame["method"] == "turn/start" && frame["params"]["threadId"] == id)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(starts().len(), 1);
+    assert_eq!(thread_turn_starts(directory.path(), &id).len(), 1);
     for expected in 2..=3 {
-        controller
-            .engines
-            .codex()
-            .seed_test_history(json!({"threadId":id,"finish":true}))
-            .await
-            .unwrap();
+        finish_codex_turn(&authorization, &id).await;
         harness_wait_side_starts(directory.path(), &id, expected).await;
-        let frames = starts();
+        let frames = thread_turn_starts(directory.path(), &id);
         assert_eq!(frames.len(), expected);
         assert_eq!(
             frames[expected - 1]["params"]["clientUserMessageId"],
@@ -79,17 +124,12 @@ async fn harness_service_side_queue_waits_for_completion_and_dispatches_fifo_wit
             "排队续发也必须显式保留侧边模式和自身模型、深度"
         );
     }
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "turn/steer" && frame["params"]["threadId"] == id)
-    );
-    assert!(
-        !crate::storage::test_read(directory.path(), crate::storage::Domain::Codex)
-            .map(|bytes| String::from_utf8(bytes).unwrap())
-            .unwrap()
-            .contains(&id)
-    );
+    assert!(!has_engine_method(
+        directory.path(),
+        "turn/steer",
+        Some(&id)
+    ));
+    assert!(!read_codex_store_text(directory.path()).contains(&id));
     controller.engines.codex().release().await;
 }
 
@@ -99,97 +139,48 @@ async fn harness_service_side_queue_supports_edit_reorder_remove_and_manual_retr
     let controller = &authorization.controller;
     let mut messages = Vec::new();
     for index in 0..3 {
-        let queued = controller.call_authorized("send", json!({"threadId":id,
-            "prompt":format!("wait queued {index}"),"clientUserMessageId":format!("queued-{index}")}),
-            &authorization).await.unwrap();
+        let queued = send_message_ok(
+            &authorization,
+            &id,
+            &format!("wait queued {index}"),
+            Some(&format!("queued-{index}")),
+        )
+        .await;
         messages.push(queued["queuedMessages"][index].clone());
     }
-    let ids: Vec<_> = messages
-        .iter()
-        .map(|message| message["id"].clone())
-        .collect();
-    controller
-        .call_authorized(
-            "reorderQueued",
-            json!({"threadId":id,
-        "messageIds":[ids[2],ids[1],ids[0]],"expectedMessageIds":ids}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let message = &messages[2];
-    let editing = controller
-        .call_authorized(
-            "beginQueuedEdit",
-            json!({"threadId":id,
-        "editId":"side-edit","messageId":message["id"],"originalText":message["text"],
-        "clientUserMessageId":message["clientUserMessageId"],"createdAt":message["createdAt"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    assert_eq!(editing["editState"], "editing");
-    let draft = controller
-        .call_authorized(
-            "queueEdit",
-            json!({"threadId":id,"editId":"side-edit"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    assert_eq!(draft["draftText"], "wait queued 2");
-    let edited = controller
-        .call_authorized(
-            "editQueued",
-            json!({"threadId":id,"editId":"side-edit","prompt":"wait edited","images":[]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    assert_eq!(edited["editState"], "committed");
-    assert_eq!(edited["queuedMessages"][0]["text"], "wait edited");
-    controller
-        .call_authorized(
-            "removeQueued",
-            json!({"threadId":id,"messageId":messages[1]["id"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    controller
-        .call_authorized("stop", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    reorder_edit_and_remove_three_queued(
+        &authorization,
+        &id,
+        &messages,
+        "side-edit",
+        "wait edited",
+        Some("wait queued 2"),
+        true,
+    )
+    .await;
+    stop_thread_ok(&authorization, &id).await;
     tokio::time::sleep(Duration::from_millis(850)).await;
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 2);
     assert_eq!(queue["queuedMessages"][0]["pausedReason"], "消息已暂停");
     assert_eq!(queue["queuedMessages"][1]["pausedReason"], "消息已暂停");
-    let starts = harness_engine_requests(directory.path())
-        .into_iter()
-        .filter(|frame| frame["method"] == "turn/start" && frame["params"]["threadId"] == id)
-        .count();
-    assert_eq!(starts, 1, "停止之后不能自动发送剩余队列");
-    let retried = controller
-        .call_authorized(
-            "steerQueued",
-            json!({"threadId":id,"messageId":messages[2]["id"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        count_engine_method(directory.path(), "turn/start", Some(&id)),
+        1,
+        "停止之后不能自动发送剩余队列"
+    );
+    let retried = call_ok(
+        &authorization,
+        "steerQueued",
+        json!({"threadId": id, "messageId": messages[2]["id"]}),
+    )
+    .await;
     assert!(
         retried["turnId"].is_string(),
         "手动重试回执保留实际接收轮次"
     );
     harness_wait_side_starts(directory.path(), &id, 2).await;
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert!(
         !queue["queuedMessages"][0]["pausedReason"].is_null(),
@@ -203,33 +194,22 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
     for active in [false, true] {
         let (directory, authorization, id) = harness_active_side_fixture().await;
         let controller = &authorization.controller;
-        let history = controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let history = read_history_ok(&authorization, &id).await;
         let turn = history["data"][0]["id"].as_str().unwrap();
         if !active {
-            controller
-                .engines
-                .codex()
-                .seed_test_history(json!({"threadId":id,"finish":true}))
-                .await
-                .unwrap();
+            finish_codex_turn(&authorization, &id).await;
         }
         controller
             .engines
             .codex()
             .seed_test_history(json!({"threadId":id,"events":[{
-            "method":"item/started","params":{"threadId":id,"turnId":turn,
-                "item":{"id":"compact-side","type":"contextCompaction"}}}]}))
+                "method":"item/started","params":{"threadId":id,"turnId":turn,
+                    "item":{"id":"compact-side","type":"contextCompaction"}}}]}))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let view = controller
-                    .call_authorized("thread", json!({"threadId":id}), &authorization)
-                    .await
-                    .unwrap();
+                let view = read_thread_ok(&authorization, &id).await;
                 if view["thread"]["compaction"]["state"] == "running" {
                     break;
                 }
@@ -242,139 +222,77 @@ async fn harness_service_side_compaction_allows_queue_changes_and_resumes_fifo()
         for index in 0..3 {
             let payload = json!({"threadId":id,"prompt":format!("wait compact queued {index}"),
                 "clientUserMessageId":format!("compact-queued-{index}"),"queueOnly":true});
-            let queued = controller
-                .call_authorized("send", payload.clone(), &authorization)
-                .await
-                .unwrap();
+            let queued = call_ok(&authorization, "send", payload.clone()).await;
             assert_eq!(queued["deliveryState"], "queued");
             assert_eq!(
                 queued["queuedMessages"].as_array().unwrap().len(),
                 index + 1
             );
             assert_eq!(
-                controller
-                    .call_authorized("send", payload, &authorization)
-                    .await
-                    .unwrap(),
+                call_ok(&authorization, "send", payload).await,
                 queued,
                 "压缩期间重复提交不能生成第二份队列消息"
             );
             messages.push(queued["queuedMessages"][index].clone());
         }
-        let ids: Vec<_> = messages
-            .iter()
-            .map(|message| message["id"].clone())
-            .collect();
-        controller
-            .call_authorized(
-                "reorderQueued",
-                json!({"threadId":id,
-            "messageIds":[ids[2],ids[1],ids[0]],"expectedMessageIds":ids}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        let message = &messages[2];
-        let editing = controller
-            .call_authorized(
-                "beginQueuedEdit",
-                json!({"threadId":id,
-            "editId":"compact-edit","messageId":message["id"],"originalText":message["text"],
-            "clientUserMessageId":message["clientUserMessageId"],"createdAt":message["createdAt"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        assert_eq!(editing["editState"], "editing");
-        let edited = controller
-            .call_authorized(
-                "editQueued",
-                json!({"threadId":id,
-            "editId":"compact-edit","prompt":"wait edited during compaction"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            edited["queuedMessages"][0]["text"],
-            "wait edited during compaction"
-        );
-        let removed = controller
-            .call_authorized(
-                "removeQueued",
-                json!({"threadId":id,
-            "messageId":messages[1]["id"]}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        let removed = reorder_edit_and_remove_three_queued(
+            &authorization,
+            &id,
+            &messages,
+            "compact-edit",
+            "wait edited during compaction",
+            None,
+            false,
+        )
+        .await;
         assert_eq!(removed["queuedMessages"].as_array().unwrap().len(), 2);
-        let failure = controller
-            .call_authorized(
-                "steerQueued",
-                json!({"threadId":id,
-            "messageId":messages[0]["id"]}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
+        let failure = call_err(
+            &authorization,
+            "steerQueued",
+            json!({"threadId": id, "messageId": messages[0]["id"]}),
+        )
+        .await;
         assert!(failure.to_string().contains("压缩期间不能引导"));
         tokio::time::sleep(Duration::from_millis(350)).await;
-        let starts = || {
-            harness_engine_requests(directory.path())
-                .into_iter()
-                .filter(|frame| {
-                    frame["method"] == "turn/start" && frame["params"]["threadId"] == id
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(starts().len(), 1, "压缩期间不能派发排队消息");
+        assert_eq!(
+            thread_turn_starts(directory.path(), &id).len(),
+            1,
+            "压缩期间不能派发排队消息"
+        );
         controller
             .engines
             .codex()
             .seed_test_history(json!({"threadId":id,"events":[{
-            "method":"item/completed","params":{"threadId":id,"turnId":turn,
-                "item":{"id":"compact-side","type":"contextCompaction","status":"completed"}}}]}))
+                "method":"item/completed","params":{"threadId":id,"turnId":turn,
+                    "item":{"id":"compact-side","type":"contextCompaction","status":"completed"}}}]}))
             .await
             .unwrap();
         if active {
-            controller
-                .engines
-                .codex()
-                .seed_test_history(json!({"threadId":id,"finish":true}))
-                .await
-                .unwrap();
+            finish_codex_turn(&authorization, &id).await;
         }
         harness_wait_side_starts(directory.path(), &id, 2).await;
+        let starts = thread_turn_starts(directory.path(), &id);
         assert_eq!(
-            starts()[1]["params"]["clientUserMessageId"],
+            starts[1]["params"]["clientUserMessageId"],
             "compact-queued-2"
         );
         assert_eq!(
-            starts()[1]["params"]["input"][0]["text"],
+            starts[1]["params"]["input"][0]["text"],
             "wait edited during compaction"
         );
-        controller
-            .engines
-            .codex()
-            .seed_test_history(json!({"threadId":id,"finish":true}))
-            .await
-            .unwrap();
+        finish_codex_turn(&authorization, &id).await;
         harness_wait_side_starts(directory.path(), &id, 3).await;
         assert_eq!(
-            starts()[2]["params"]["clientUserMessageId"],
+            thread_turn_starts(directory.path(), &id)[2]["params"]["clientUserMessageId"],
             "compact-queued-0"
         );
+        assert!(!has_engine_method(
+            directory.path(),
+            "turn/steer",
+            Some(&id)
+        ));
         assert!(
-            !harness_engine_requests(directory.path())
-                .iter()
-                .any(|frame| frame["method"] == "turn/steer" && frame["params"]["threadId"] == id)
-        );
-        assert!(
-            !crate::storage::test_read(directory.path(), crate::storage::Domain::Codex)
-                .map(|bytes| String::from_utf8(bytes).unwrap())
-                .unwrap()
-                .contains(&id),
+            !read_codex_store_text(directory.path()).contains(&id),
             "侧边压缩队列仍只保留在内存"
         );
         controller.engines.codex().release().await;
@@ -389,28 +307,12 @@ async fn harness_service_side_queue_unknown_delivery_pauses_followers_without_re
         ("uncertain-side-queued", "uncertain queued"),
         ("follower", "wait follower"),
     ] {
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,
-            "prompt":prompt,"clientUserMessageId":client}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        send_message_ok(&authorization, &id, prompt, Some(client)).await;
     }
-    controller
-        .engines
-        .codex()
-        .seed_test_history(json!({"threadId":id,"finish":true}))
-        .await
-        .unwrap();
+    finish_codex_turn(&authorization, &id).await;
     harness_wait_side_starts(directory.path(), &id, 2).await;
     tokio::time::sleep(Duration::from_millis(850)).await;
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(
         queue["queuedMessages"][0]["submission"]["status"],
         "outcome-unknown"
@@ -427,23 +329,17 @@ async fn harness_service_side_queue_unknown_delivery_pauses_followers_without_re
     );
     assert!(!calls.iter().any(|frame| frame["method"] == "turn/start"
         && frame["params"]["clientUserMessageId"] == "follower"));
-    let state = controller
-        .call_authorized(
-            "sendState",
-            json!({"threadId":id,
-        "clientUserMessageId":"uncertain-side-queued"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let state = call_ok(
+        &authorization,
+        "sendState",
+        json!({"threadId": id, "clientUserMessageId": "uncertain-side-queued"}),
+    )
+    .await;
     assert_eq!(
         state["deliveryState"], "accepted",
         "只读原生证据可以确认已接收的同一消息"
     );
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert!(!queue["queuedMessages"][0]["pausedReason"].is_null());
     controller.engines.codex().release().await;
@@ -453,65 +349,49 @@ async fn harness_service_side_queue_unknown_delivery_pauses_followers_without_re
 async fn harness_service_side_concurrent_queue_and_fast_operations_keep_sessions_independent() {
     let (_directory, authorization, first_id) = harness_active_side_fixture().await;
     let controller = &authorization.controller;
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":first_id}), &authorization)
-        .await
-        .unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":detail["thread"]["parentThreadId"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let second_id = created["threadId"].as_str().unwrap();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":second_id,"prompt":"wait second",
-        "clientUserMessageId":"second-first"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let detail = read_thread_ok(&authorization, &first_id).await;
+    let parent_id = detail["thread"]["parentThreadId"].as_str().unwrap();
+    let second_id = create_side_thread_ok(&authorization, parent_id).await;
+    send_message_ok(
+        &authorization,
+        &second_id,
+        "wait second",
+        Some("second-first"),
+    )
+    .await;
     let fast_authorization =
         controller.authorization(authorization.device.clone(), Some("setFast"));
     let (first, fast, second) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(
-            controller.call_authorized(
-                "send",
-                json!({"threadId":first_id,
-                "prompt":"wait queued one","clientUserMessageId":"concurrent-one"}),
-                &authorization
+            send_message_ok(
+                &authorization,
+                &first_id,
+                "wait queued one",
+                Some("concurrent-one")
             ),
-            controller.call_authorized(
+            call_ok(
+                &fast_authorization,
                 "setFast",
-                json!({"threadId":second_id,
-                "model":"gpt-6.1-sol","enabled":true}),
-                &fast_authorization
+                json!({"threadId": second_id, "model": "gpt-6.1-sol", "enabled": true}),
             ),
-            controller.call_authorized(
-                "send",
-                json!({"threadId":second_id,
-                "prompt":"wait queued two","clientUserMessageId":"concurrent-two"}),
-                &authorization
+            send_message_ok(
+                &authorization,
+                &second_id,
+                "wait queued two",
+                Some("concurrent-two")
             ),
         )
     })
     .await
     .expect("不同侧边的入队与 Fast 操作不能交叉持锁等待");
-    assert_eq!(first.unwrap()["deliveryState"], "queued");
-    assert_eq!(fast.unwrap()["enabled"], true);
-    assert_eq!(second.unwrap()["deliveryState"], "queued");
+    assert_eq!(first["deliveryState"], "queued");
+    assert_eq!(fast["enabled"], true);
+    assert_eq!(second["deliveryState"], "queued");
     for (id, client) in [
         (first_id.as_str(), "concurrent-one"),
-        (second_id, "concurrent-two"),
+        (second_id.as_str(), "concurrent-two"),
     ] {
-        let queue = controller
-            .call_authorized("queue", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        let queue = read_queue_ok(&authorization, id).await;
         assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
         assert_eq!(queue["queuedMessages"][0]["clientUserMessageId"], client);
     }
@@ -522,19 +402,8 @@ async fn harness_service_side_concurrent_queue_and_fast_operations_keep_sessions
 async fn harness_service_side_async_answer_steers_waiting_turn_without_consuming_queue() {
     let (directory, authorization, id) = harness_active_side_fixture().await;
     let controller = &authorization.controller;
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait queued",
-        "clientUserMessageId":"queued"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    send_message_ok(&authorization, &id, "wait queued", Some("queued")).await;
+    let history = read_history_ok(&authorization, &id).await;
     let turn = &history["data"][0]["id"];
     controller
         .engines
@@ -546,50 +415,23 @@ async fn harness_service_side_async_answer_steers_waiting_turn_without_consuming
         ]}))
         .await
         .unwrap();
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let detail = controller
-                .call_authorized("thread", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
-            if let Some(request) = detail["thread"]["requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|request| request["method"] == "remote/requestUserInputAsync")
-            {
-                break request.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let request = wait_async_user_input_request(&authorization, &id).await;
     let mut response = json!({"answers":{}});
     response["answers"][request["params"]["questions"][0]["id"].as_str().unwrap()] =
         json!({"answers":["第一种"]});
-    controller
-        .call_authorized(
-            "answer",
-            json!({"threadId":id,"method":request["method"],
-        "requestId":request["id"],"response":response}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let calls = harness_engine_requests(directory.path());
+    call_ok(
+        &authorization,
+        "answer",
+        json!({"threadId":id,"method":request["method"],
+            "requestId":request["id"],"response":response}),
+    )
+    .await;
     assert_eq!(
-        calls
-            .iter()
-            .filter(|frame| frame["method"] == "turn/steer" && frame["params"]["threadId"] == id)
-            .count(),
+        count_engine_method(directory.path(), "turn/steer", Some(&id)),
         1,
         "询问答案需要立即补充到等待中的任务"
     );
-    let queue = controller
-        .call_authorized("queue", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let queue = read_queue_ok(&authorization, &id).await;
     assert_eq!(queue["queuedMessages"].as_array().unwrap().len(), 1);
     assert_eq!(queue["queuedMessages"][0]["clientUserMessageId"], "queued");
     controller.engines.codex().release().await;
@@ -600,15 +442,7 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
     for revoke in [false, true] {
         let (directory, authorization, id) = harness_active_side_fixture().await;
         let controller = &authorization.controller;
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"wait queued",
-            "clientUserMessageId":"queued"}),
-                &authorization,
-            )
-            .await
-            .unwrap();
+        send_message_ok(&authorization, &id, "wait queued", Some("queued")).await;
         if revoke {
             controller.auth.lock_state().await.devices.clear();
         }
@@ -616,7 +450,7 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
             .engines
             .codex()
             .seed_test_history(json!({"threadId":id,"finish":true,
-            "status":if revoke {"completed"} else {"failed"}}))
+                "status":if revoke {"completed"} else {"failed"}}))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -627,10 +461,7 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
                     && frame["params"]["clientUserMessageId"] == "queued")
         );
         if !revoke {
-            let queue = controller
-                .call_authorized("queue", json!({"threadId":id}), &authorization)
-                .await
-                .unwrap();
+            let queue = read_queue_ok(&authorization, &id).await;
             assert!(!queue["queuedMessages"][0]["pausedReason"].is_null());
         }
         controller.engines.codex().release().await;
@@ -641,47 +472,24 @@ async fn harness_service_side_queue_failed_turn_and_revoked_device_do_not_dispat
 async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and_close() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"parent","model":"gpt-6.1-sol"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"projectId":"project-a","prompt":"parent","model":"gpt-6.1-sol"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait side",
-            "clientUserMessageId":"expiry-input"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let pending = controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,
-        "prompt":"wait expired queued","clientUserMessageId":"expiry-queued"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let id = create_side_thread_ok(&authorization, parent).await;
+    send_message_ok(&authorization, &id, "wait side", Some("expiry-input")).await;
+    let pending = send_message_ok(
+        &authorization,
+        &id,
+        "wait expired queued",
+        Some("expiry-queued"),
+    )
+    .await;
     assert_eq!(pending["deliveryState"], "queued");
-    let history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let history = read_history_ok(&authorization, &id).await;
     let turn = history["data"][0]["id"].as_str().unwrap();
     controller.engines.codex().seed_test_history(json!({"threadId":id,"events":[
         {"method":"item/completed","params":{"threadId":id,"turnId":turn,
@@ -691,10 +499,7 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
     ]})).await.unwrap();
     let mut detail = Value::Null;
     for _ in 0..100 {
-        detail = controller
-            .call_authorized("thread", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap();
+        detail = read_thread_ok(&authorization, &id).await;
         if detail["thread"]["sideThreadExpired"] == true {
             break;
         }
@@ -708,85 +513,36 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
         json!([]),
         "侧边过期时释放待发队列"
     );
-    let retained = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let retained = read_history_ok(&authorization, &id).await;
     assert!(retained.to_string().contains("过期前的最终回复"));
     assert!(retained.to_string().contains("wait side"));
     assert_eq!(detail["thread"]["hasUnreadTurn"], true);
-    let list = controller
-        .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap();
+    let list = related_threads_ok(&authorization, parent).await;
     assert_eq!(list["sideThreads"][0]["id"], id);
     assert_eq!(list["sideThreads"][0]["hasUnreadTurn"], true);
-    assert!(
-        controller
-            .call_authorized(
-                "send",
-                json!({"threadId":id,"prompt":"不能重启",
-        "clientUserMessageId":"expired-send"}),
-                &authorization
-            )
-            .await
-            .is_err()
-    );
-    controller
-        .call_authorized("markRead", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    let list = controller
-        .call_authorized("relatedThreads", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap();
+    let _ = call_err(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"不能重启","clientUserMessageId":"expired-send"}),
+    )
+    .await;
+    call_ok(&authorization, "markRead", json!({"threadId": id})).await;
+    let list = related_threads_ok(&authorization, parent).await;
     assert_eq!(list["sideThreads"][0]["hasUnreadTurn"], false);
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert_eq!(sidebar["unreadSideThreads"], json!([]));
     // 引擎已退出时仍须读回同一份最终正文，已读与主动关闭都不能等待或重启引擎。
     controller.engines.codex().release().await;
-    let offline_history = controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    assert_eq!(offline_history, retained);
-    let offline_detail = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    assert_eq!(read_history_ok(&authorization, &id).await, retained);
+    let offline_detail = read_thread_ok(&authorization, &id).await;
     assert_eq!(offline_detail["thread"]["sideThreadExpired"], true);
-    controller
-        .call_authorized("markRead", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
-    let closed = controller
-        .call_authorized(
-            "closeSideThread",
-            json!({"threadId":id,"parentThreadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    call_ok(&authorization, "markRead", json!({"threadId": id})).await;
+    let closed = close_side_ok(&authorization, &id, parent).await;
     assert_eq!(closed["closed"], true);
-    assert!(
-        controller
-            .call_authorized("history", json!({"threadId":id}), &authorization)
-            .await
-            .is_err()
-    );
-    let calls = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
-    let calls: Vec<Value> = calls
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let _ = call_err(&authorization, "history", json!({"threadId": id})).await;
+    let calls = harness_engine_requests(directory.path());
     assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["method"] == "turn/start" && call["params"]["threadId"] == id)
-            .count(),
+        count_engine_method(directory.path(), "turn/start", Some(&id)),
         1
     );
     assert!(!calls.iter().any(|call| call["params"]["threadId"] == id
@@ -801,84 +557,44 @@ async fn harness_service_side_expiry_keeps_final_history_and_allows_read_ack_and
 async fn harness_service_side_unknown_send_is_not_replayed_and_approval_is_bound() {
     let (directory, authorization) = harness_fixture().await;
     let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait parent"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":main["threadId"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
+    let (_parent, id) = create_main_and_side_threads(&authorization, "wait parent").await;
     let payload =
         json!({"threadId":id,"prompt":"uncertain side","clientUserMessageId":"unknown-side"});
-    assert!(
-        controller
-            .call_authorized("send", payload.clone(), &authorization)
-            .await
-            .is_err()
-    );
-    let retry = controller
-        .call_authorized("send", payload, &authorization)
-        .await
-        .unwrap();
+    let _ = call_err(&authorization, "send", payload.clone()).await;
+    let retry = call_ok(&authorization, "send", payload).await;
     assert_eq!(retry["outcomeUnknown"], true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     // 未知送达结果尚未核对前，新发送必须被 409 拒绝；经 sendState 确认后再继续发送。
-    let blocked = controller
-        .call_authorized(
-            "send",
-            json!({
-                "threadId":id,"prompt":"approval side","clientUserMessageId":"approval-side"
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    let blocked = call_err(
+        &authorization,
+        "send",
+        json!({"threadId":id,"prompt":"approval side","clientUserMessageId":"approval-side"}),
+    )
+    .await;
     let blocked_api = blocked.downcast_ref::<ApiError>().unwrap();
     assert_eq!(blocked_api.status_code(), 409);
     assert_eq!(blocked_api.message, "请先核对尚未确认的消息");
-    let state = controller
-        .call_authorized(
-            "sendState",
-            json!({"threadId":id,"clientUserMessageId":"unknown-side"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let state = call_ok(
+        &authorization,
+        "sendState",
+        json!({"threadId": id, "clientUserMessageId": "unknown-side"}),
+    )
+    .await;
     assert_eq!(state["deliveryState"], "accepted");
     assert_eq!(state["confirmed"], true);
-    controller
-        .call_authorized(
-            "send",
-            json!({
-                "threadId":id,"prompt":"approval side","clientUserMessageId":"approval-side"
-            }),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let detail = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    send_message_ok(&authorization, &id, "approval side", Some("approval-side")).await;
+    let detail = read_thread_ok(&authorization, &id).await;
     let request = &detail["thread"]["requests"][0];
     assert!(request["id"].is_number());
-    controller.call_authorized("approve",json!({
-        "threadId":id,"method":request["method"],"requestId":request["id"],"decision":"accept"
-    }),&authorization).await.unwrap();
-    let log = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
+    call_ok(
+        &authorization,
+        "approve",
+        json!({"threadId":id,"method":request["method"],"requestId":request["id"],"decision":"accept"}),
+    )
+    .await;
     assert_eq!(
-        log.lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        harness_engine_requests(directory.path())
+            .iter()
             .filter(|call| call["method"] == "turn/start"
                 && call["params"]["clientUserMessageId"] == "unknown-side")
             .count(),
@@ -950,8 +666,8 @@ async fn check_service_side_real_app_server_lifecycle() {
                 format!("event: {}\ndata: {frame}\n\n",frame["type"].as_str().unwrap())).collect::<String>())
         }
     )).with_state((requests.clone(),delay.clone()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, address) = bind_loopback_tokio_listener().await;
+    let port = address.port();
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -968,13 +684,7 @@ async fn check_service_side_real_app_server_lifecycle() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    controller
-        .engines
-        .codex()
-        .install_test_process(
-            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
-        )
-        .await;
+    install_codex_process(controller, &mut command).await;
     controller.engines.codex().prepare().await.unwrap();
     eprintln!("原生侧边验收：开始主会话和侧边轮次");
     async fn completed(auth: &HarnessAuthorization, id: &str) -> Value {
@@ -996,14 +706,12 @@ async fn check_service_side_real_app_server_lifecycle() {
         .await
         .expect("隔离会话未完成")
     }
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"prompt":"PARENT_NATIVE_CONTEXT","model":"gpt-6-astra"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let main = call_ok(
+        &authorization,
+        "create",
+        json!({"prompt":"PARENT_NATIVE_CONTEXT","model":"gpt-6-astra"}),
+    )
+    .await;
     let parent = main["threadId"].as_str().unwrap();
     completed(&authorization, parent).await;
     controller
@@ -1018,24 +726,19 @@ async fn check_service_side_real_app_server_lifecycle() {
         .await
         .unwrap();
     completed(&authorization, parent).await;
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    controller.call_authorized("send",json!({"threadId":id,"prompt":"SIDE_NATIVE_INPUT","clientUserMessageId":"native-side-send"}),&authorization).await.unwrap();
-    let history = completed(&authorization, id).await;
+    let id = create_side_thread_ok(&authorization, parent).await;
+    send_message_ok(
+        &authorization,
+        &id,
+        "SIDE_NATIVE_INPUT",
+        Some("native-side-send"),
+    )
+    .await;
+    let history = completed(&authorization, &id).await;
     assert!(history.to_string().contains("SIDE_NATIVE_INPUT"));
     assert!(history.to_string().contains("SIDE_NATIVE_REPLY"));
     assert!(!history.to_string().contains("PARENT_NATIVE_CONTEXT"));
-    let side_usage = controller
-        .call_authorized("sessionMetrics", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let side_usage = call_ok(&authorization, "sessionMetrics", json!({"threadId": id})).await;
     assert_eq!(side_usage["metrics"]["source"], "codex-side");
     assert_eq!(side_usage["metrics"]["steps"], 1);
     assert_eq!(side_usage["metrics"]["turnTokens"], 20);
@@ -1096,49 +799,24 @@ async fn check_service_side_real_app_server_lifecycle() {
         }
     }
     eprintln!("原生侧边验收：Plan 继承及目标工具隔离通过");
-    controller
-        .call_authorized("compact", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    call_ok(&authorization, "compact", json!({"threadId": id})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    controller
-        .call_authorized("history", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    read_history_ok(&authorization, &id).await;
     delay.store(5000, Ordering::SeqCst);
-    controller.call_authorized("send",json!({"threadId":id,"prompt":"CLOSE_RUNNING_SIDE","clientUserMessageId":"native-side-stop"}),&authorization).await.unwrap();
-    let closed = controller
-        .call_authorized(
-            "closeSideThread",
-            json!({"threadId":id,"parentThreadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    assert_eq!(closed["closed"], true);
-    assert_eq!(
-        controller
-            .call_authorized("thread", json!({"threadId":id}), &authorization)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        410
-    );
-    assert!(
-        controller
-            .call_authorized("thread", json!({"threadId":parent}), &authorization)
-            .await
-            .is_ok()
-    );
-    delay.store(0, Ordering::SeqCst);
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::InstancePreferences,
-        r#"{"instances":{"codex:local":{"persistentSideThreads":true}}}"#,
+    send_message_ok(
+        &authorization,
+        &id,
+        "CLOSE_RUNNING_SIDE",
+        Some("native-side-stop"),
     )
-    .unwrap();
+    .await;
+    let closed = close_side_ok(&authorization, &id, parent).await;
+    assert_eq!(closed["closed"], true);
+    let gone = call_err(&authorization, "thread", json!({"threadId": id})).await;
+    assert_eq!(api_error_status(&gone), 410);
+    let _ = read_thread_ok(&authorization, parent).await;
+    delay.store(0, Ordering::SeqCst);
+    write_persistent_sides_pref(directory.path(), true);
     if controller
         .engines
         .codex()
@@ -1146,45 +824,34 @@ async fn check_service_side_real_app_server_lifecycle() {
         .await
         .is_err()
     {
-        let failure = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":parent}),
-                &authorization,
-            )
-            .await
-            .unwrap_err();
+        let failure = call_err(
+            &authorization,
+            "createSideThread",
+            json!({"threadId": parent}),
+        )
+        .await;
         assert!(failure.to_string().contains("升级"), "{failure}");
-        controller
-            .engines
-            .codex()
-            .enabled
-            .store(false, Ordering::Release);
-        controller.engines.codex().release().await;
+        disable_and_release_codex(controller).await;
         server.abort();
         let _ = server.await;
         eprintln!("原生侧边验收：旧引擎临时侧边通过，持久侧边在创建前提示升级");
         return;
     }
-    let persistent = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let persistent = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId": parent}),
+    )
+    .await;
     let persistent_id = persistent["threadId"].as_str().unwrap();
     assert_eq!(persistent["thread"]["ephemeral"], false);
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":persistent_id,"prompt":"PERSISTENT_NATIVE_INPUT",
-        "clientUserMessageId":"persistent-native-first"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    send_message_ok(
+        &authorization,
+        persistent_id,
+        "PERSISTENT_NATIVE_INPUT",
+        Some("persistent-native-first"),
+    )
+    .await;
     let persistent_history = completed(&authorization, persistent_id).await;
     assert!(
         persistent_history
@@ -1196,60 +863,19 @@ async fn check_service_side_real_app_server_lifecycle() {
             .to_string()
             .contains("PARENT_NATIVE_CONTEXT")
     );
-    let unsent = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let unsent_id = unsent["threadId"].as_str().unwrap();
-    let closed = controller
-        .call_authorized(
-            "closeSideThread",
-            json!({"threadId":persistent_id,"parentThreadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let unsent_id = create_side_thread_ok(&authorization, parent).await;
+    let closed = close_side_ok(&authorization, persistent_id, parent).await;
     assert_eq!(closed["historyRetained"], true);
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(controller).await;
     eprintln!("原生侧边验收：重启独立服务，恢复已发送和未发送的持久侧边");
-    let recovered = HarnessController::new(directory.path().to_owned()).unwrap();
-    recovered.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..Default::default()
-    });
-    recovered.tunnel.set_running(true);
-    recovered
-        .auth
-        .lock_state()
-        .await
-        .devices
-        .push(authorization.device.clone());
-    let recovered_auth =
-        recovered.authorization(authorization.device.clone(), Some("persistent-restart"));
-    recovered
-        .engines
-        .codex()
-        .install_test_process(
-            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap(),
-        )
-        .await;
-    let related = recovered
-        .call_authorized(
-            "relatedThreads",
-            json!({"threadId":parent}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    let (recovered, recovered_auth) = recover_codex_controller(
+        directory.path(),
+        &authorization.device,
+        "persistent-restart",
+    )
+    .await;
+    install_codex_process(&recovered, &mut command).await;
+    let related = related_threads_ok(&recovered_auth, parent).await;
     assert!(
         related["sideThreads"]
             .as_array()
@@ -1264,33 +890,21 @@ async fn check_service_side_real_app_server_lifecycle() {
             .iter()
             .any(|row| row["id"] == unsent_id)
     );
-    let history = recovered
-        .call_authorized(
-            "history",
-            json!({"threadId":persistent_id}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    let history = read_history_ok(&recovered_auth, persistent_id).await;
     assert!(history.to_string().contains("PERSISTENT_NATIVE_INPUT"));
     assert!(!history.to_string().contains("PARENT_NATIVE_CONTEXT"));
     assert_eq!(
-        recovered
-            .call_authorized("history", json!({"threadId":unsent_id}), &recovered_auth)
-            .await
-            .unwrap()["data"],
+        read_history_ok(&recovered_auth, &unsent_id).await["data"],
         json!([])
     );
-    recovered
-        .call_authorized(
-            "send",
-            json!({"threadId":unsent_id,"prompt":"UNSENT_AFTER_RESTART",
-        "clientUserMessageId":"unsent-after-restart"}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
-    completed(&recovered_auth, unsent_id).await;
+    send_message_ok(
+        &recovered_auth,
+        &unsent_id,
+        "UNSENT_AFTER_RESTART",
+        Some("unsent-after-restart"),
+    )
+    .await;
+    completed(&recovered_auth, &unsent_id).await;
     {
         let captured = requests.lock().await;
         for marker in ["PERSISTENT_NATIVE_INPUT", "UNSENT_AFTER_RESTART"] {
@@ -1316,74 +930,45 @@ async fn check_service_side_real_app_server_lifecycle() {
             }
         }
     }
-    let metrics = recovered
-        .call_authorized(
-            "sessionMetrics",
-            json!({"threadId":persistent_id}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    let metrics = call_ok(
+        &recovered_auth,
+        "sessionMetrics",
+        json!({"threadId": persistent_id}),
+    )
+    .await;
     assert_eq!(metrics["metrics"]["source"], "codex-side");
     assert_eq!(
         metrics["metrics"]["totalTokens"], 20,
         "持久侧边统计不能累加父会话用量"
     );
     // 重启后只读不会加载线程；先明确执行一轮，确保下面验收的确是“加载后闲置退订”，而非原本就 notLoaded。
-    recovered
-        .call_authorized(
-            "send",
-            json!({"threadId":persistent_id,"prompt":"PERSISTENT_BEFORE_IDLE",
-        "clientUserMessageId":"persistent-before-idle"}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    send_message_ok(
+        &recovered_auth,
+        persistent_id,
+        "PERSISTENT_BEFORE_IDLE",
+        Some("persistent-before-idle"),
+    )
+    .await;
     completed(&recovered_auth, persistent_id).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let before_idle = recovered
-        .call_authorized("thread", json!({"threadId":persistent_id}), &recovered_auth)
-        .await
-        .unwrap();
+    let before_idle = read_thread_ok(&recovered_auth, persistent_id).await;
     assert_eq!(before_idle["thread"]["status"]["type"], "idle");
-    recovered
-        .engines
-        .codex()
-        .age_side_for_test(persistent_id, 10801)
-        .await;
-    recovered
-        .engines
-        .codex()
-        .release_idle_sides_for_test()
-        .await;
-    let unloaded = recovered
-        .call_authorized("thread", json!({"threadId":persistent_id}), &recovered_auth)
-        .await
-        .unwrap();
+    age_and_release_idle_sides(&recovered_auth, persistent_id, 10801).await;
+    let unloaded = read_thread_ok(&recovered_auth, persistent_id).await;
     assert_eq!(unloaded["thread"]["status"]["type"], "notLoaded");
     assert_ne!(unloaded["thread"]["sideThreadExpired"], true);
-    recovered
-        .call_authorized(
-            "send",
-            json!({"threadId":persistent_id,"prompt":"PERSISTENT_AFTER_IDLE",
-        "clientUserMessageId":"persistent-after-idle"}),
-            &recovered_auth,
-        )
-        .await
-        .unwrap();
+    send_message_ok(
+        &recovered_auth,
+        persistent_id,
+        "PERSISTENT_AFTER_IDLE",
+        Some("persistent-after-idle"),
+    )
+    .await;
     let resumed = completed(&recovered_auth, persistent_id).await;
     assert!(resumed.to_string().contains("PERSISTENT_AFTER_IDLE"));
     assert!(resumed.to_string().contains("PERSISTENT_NATIVE_INPUT"));
-    recovered
-        .call_authorized("deleteThread", json!({"threadId":parent}), &recovered_auth)
-        .await
-        .unwrap();
-    recovered
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    recovered.engines.codex().release().await;
+    call_ok(&recovered_auth, "deleteThread", json!({"threadId": parent})).await;
+    disable_and_release_codex(&recovered).await;
     server.abort();
     let _ = server.await;
     eprintln!("原生侧边验收：临时及持久侧边、重启恢复和删除均已通过");

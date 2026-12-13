@@ -3,40 +3,57 @@
 use super::super::*;
 use super::helpers::*;
 
+async fn seed_completed_passive_turn(ag: &Antigravity, tid: &str, turn: Value) {
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(tid).unwrap();
+    c.turns = vec![turn].into();
+    c.active_turn_id = None;
+    c.passive_wakeup.reset_all();
+    ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+}
+
+async fn resume_all_queued(ag: &Antigravity, tid: &str) {
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(tid).unwrap();
+    c.remote_queue.paused = false;
+    for m in &mut c.remote_queue.messages {
+        m.state = "queued".into();
+    }
+}
+
+fn passive_settle_gen_of(ag: &Antigravity, tid: &str) -> u64 {
+    ag.passive_settle_gen
+        .lock()
+        .unwrap()
+        .get(tid)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn allow_once_request(rpc_id: u64, tool_call_id: &str, title: &str) -> AcpIncomingRequest {
+    permission_request(json!(rpc_id), tool_call_id, title, "allow_once", "允许一次")
+}
+
 #[tokio::test]
 async fn passive_wakeup_enters_active_guards_send_and_steer_and_settles_on_yielded_transcript() {
     let (dir, ag, auth, _rt) = audit_fixture("", false, true).await;
-    let tid = "antigravity-audit";
-    let gemini_root = dir.path().join("gemini-passive");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
+    let tid = AUDIT_THREAD_ID;
+    let logs_dir = bind_gemini_logs_dir(&ag, dir.path().join("gemini-passive"), "audit");
     let transcript_path = logs_dir.join("transcript.jsonl");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
 
     // 初始化一个已完成的托管末轮（模拟 400 错误后 session/prompt 提前返回，active_turn_id = None）。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-completed",
-            "status": "completed",
-            "turnStartedAtMs": 1_000,
-            "completedAt": 2_000,
-            "items": [
+    seed_completed_passive_turn(
+        &ag,
+        tid,
+        completed_turn_with_items(
+            "agy-turn-completed",
+            json!([
                 { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] },
                 { "id": "agy-msg-1", "type": "agentMessage", "status": "completed", "text": "⚠ FAILED_PRECONDITION" }
-            ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.passive_wakeup.clear_active();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+            ]),
+        ),
+    )
+    .await;
     ag.published_events.lock().unwrap().clear();
 
     // 1) 空闲态下单独收到 usage_update 或已终态 tool_call_update 不得误进入被动活跃态。
@@ -151,13 +168,7 @@ async fn passive_wakeup_enters_active_guards_send_and_steer_and_settles_on_yield
         &json!({ "sessionUpdate": "usage_update", "used": 3000, "size": 1000000 }),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while ag.conversation(tid).await.unwrap().active() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("被动唤醒应在转录确认 DONE 后收敛回 idle");
+    wait_until_inactive(&ag, tid, Duration::from_secs(2)).await;
 
     let settled = ag.conversation(tid).await.unwrap();
     assert_eq!(settled.passive_wakeup.turn_id, None);
@@ -179,62 +190,33 @@ async fn passive_wakeup_enters_active_guards_send_and_steer_and_settles_on_yield
 
 #[tokio::test]
 async fn passive_wakeup_stop_sends_session_cancel_and_disconnect_finalizes_non_subagent_tools() {
-    let dir = tempfile::tempdir().unwrap();
-    let cancel_marker = dir.path().join("cancel-called.txt");
-    let marker_js = serde_json::to_string(&cancel_marker.to_string_lossy().into_owned()).unwrap();
-    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let ag = Antigravity::open_for_test(dir.path()).unwrap();
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            &format!(
-                "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);if(q.method==='session/cancel'){{fs.writeFileSync({marker_js},q.params?.sessionId||'ok');return;}}if(q.id===undefined)return;if(q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
-            ),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
-    client
-        .request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
     let tid = "antigravity-passive-stop";
-    let rt = Arc::new(ActiveRuntime::standalone(
-        client,
-        "passive-stop-native".into(),
-        None,
-        Value::Null,
-        false,
-        true,
-        false,
-    ));
-    let c: Conversation = serde_json::from_value(json!({
-        "id": tid, "nativeId": "passive-stop-native", "projectId": null,
-        "cwd": dir.path(), "linuxCwd": "",
-        "config": { "executable": dir.path().join("missing-agy.exe") },
-        "title": "被动唤醒停止测试", "model": "test-model", "effort": "high",
-        "permissionMode": "default", "createdAt": 1, "updatedAt": 1,
-        "pinned": false, "unread": false, "deleted": false, "historyLoaded": true,
-        "activeTurnId": null,
-        "turns": [{
-            "id": "agy-turn-1", "status": "completed", "turnStartedAtMs": 1000, "completedAt": 2000,
-            "items": [{
+    let (dir, ag, auth, _rt) = audit_fixture_with_dir_script(
+        |root| {
+            let marker_js = serde_json::to_string(
+                &root.join("cancel-called.txt").to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            format!(
+                "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);if(q.method==='session/cancel'){{fs.writeFileSync({marker_js},q.params?.sessionId||'ok');return;}}if(q.id===undefined)return;if(q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
+            )
+        },
+        tid,
+        "passive-stop-native",
+        "被动唤醒停止测试",
+        vec![completed_turn_with_items(
+            "agy-turn-1",
+            json!([{
                 "id": "agy-tool-sub-1", "type": "collabAgentToolCall", "source": "antigravity",
                 "status": "inProgress", "_agySpawnAccepted": true
-            }]
-        }]
-    }))
-    .unwrap();
-    ag.saved.lock().await.conversations.insert(c.id.clone(), c);
-    {
-        let mut saved = ag.saved.lock().await;
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
-    ag.runtimes.lock().await.insert(tid.into(), rt.clone());
-    ag.spawn_runtime_pumps(tid.into(), rt.clone(), channels);
+            }]),
+        )],
+        None,
+        true,
+        false,
+    )
+    .await;
+    let cancel_marker = dir.path().join("cancel-called.txt");
 
     // 收到进行中的非子代理工具调用，进入被动活跃态。
     ag.handle_session_update(
@@ -301,84 +283,28 @@ async fn passive_wakeup_stop_sends_session_cancel_and_disconnect_finalizes_non_s
     )
     .await;
     assert!(ag.conversation(tid).await.unwrap().active());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while ag.conversation(tid).await.unwrap().active() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("无转录时看门狗必须自动收敛回 idle");
+    wait_until_inactive(&ag, tid, Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
 async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_afterstop_and_recovery()
  {
-    let dir = tempfile::tempdir().unwrap();
-    let cancel_log = dir.path().join("rpc-log.jsonl");
-    let log_js = serde_json::to_string(&cancel_log.to_string_lossy().into_owned()).unwrap();
-    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let ag = Antigravity::open_for_test(dir.path()).unwrap();
-    let gemini_root = dir.path().join("gemini-r1");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("passive-r1-native")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript_path = logs_dir.join("transcript.jsonl");
-    // 先在磁盘预埋旧轮遗留的 PLANNER_RESPONSE(DONE, step_index=5)
-    std::fs::write(
-        &transcript_path,
-        r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
-    )
-    .unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
-
-    let mut command = crate::process::hidden_tokio_command("node");
-    command
-        .args([
-            "-e",
-            &format!(
-                "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);fs.appendFileSync({log_js},line+'\\n');if(q.id!==undefined&&q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
-            ),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
-    client
-        .request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10)))
-        .await
-        .unwrap();
-
     let tid = "antigravity-passive-r1";
-    let rt = Arc::new(ActiveRuntime::standalone(
-        client,
-        "passive-r1-native".into(),
-        None,
-        Value::Null,
-        false,
-        true,
-        false,
-    ));
-    let baseline_snap = local_store::read_local_transcript_tail_snapshot(
-        &dir.path().join("gemini-r1"),
+    // 构造一个因 400 失败的末轮（status = "failed"，随后绑定 last_known_tail = step 5）
+    let (dir, ag, auth, rt) = audit_fixture_with_dir_script(
+        |root| {
+            let log_js = serde_json::to_string(
+                &root.join("rpc-log.jsonl").to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            format!(
+                "const fs=require('fs');require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);fs.appendFileSync({log_js},line+'\\n');if(q.id!==undefined&&q.method==='fixture/ready'){{console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));return;}}}});"
+            )
+        },
+        tid,
         "passive-r1-native",
-    );
-    assert_eq!(baseline_snap.step_index, Some(5));
-
-    // 构造一个因 400 失败的末轮（status = "failed"，且 last_known_tail = step 5）
-    let mut c: Conversation = serde_json::from_value(json!({
-        "id": tid, "nativeId": "passive-r1-native", "projectId": null,
-        "cwd": dir.path(), "linuxCwd": "",
-        "config": { "executable": dir.path().join("missing-agy.exe") },
-        "title": "Round1回归测试", "model": "test-model", "effort": "high",
-        "permissionMode": "default", "createdAt": 1, "updatedAt": 1,
-        "pinned": false, "unread": false, "deleted": false, "historyLoaded": true,
-        "activeTurnId": null,
-        "turns": [{
+        "Round1回归测试",
+        vec![json!({
             "id": "agy-turn-failed", "status": "failed",
             "error": { "source": "antigravity", "message": "HTTP 400" },
             "turnStartedAtMs": 1000, "completedAt": 2000,
@@ -386,17 +312,32 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
                 { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] },
                 { "id": "agy-tool-sub-keep", "type": "collabAgentToolCall", "source": "antigravity", "status": "inProgress" }
             ]
-        }]
-    }))
+        })],
+        None,
+        true,
+        false,
+    )
+    .await;
+    let gemini_root = dir.path().join("gemini-r1");
+    let logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "passive-r1-native");
+    let transcript_path = logs_dir.join("transcript.jsonl");
+    // 先在磁盘预埋旧轮遗留的 PLANNER_RESPONSE(DONE, step_index=5)
+    std::fs::write(
+        &transcript_path,
+        r#"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮完成"}"#,
+    )
     .unwrap();
-    c.passive_wakeup.last_known_tail = Some(baseline_snap.cursor());
-    ag.saved.lock().await.conversations.insert(c.id.clone(), c);
-    {
-        let mut saved = ag.saved.lock().await;
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
-    ag.runtimes.lock().await.insert(tid.into(), rt.clone());
-    ag.spawn_runtime_pumps(tid.into(), rt.clone(), channels);
+    let baseline_snap =
+        local_store::read_local_transcript_tail_snapshot(&gemini_root, "passive-r1-native");
+    assert_eq!(baseline_snap.step_index, Some(5));
+    ag.saved
+        .lock()
+        .await
+        .conversations
+        .get_mut(tid)
+        .unwrap()
+        .passive_wakeup
+        .last_known_tail = Some(baseline_snap.cursor());
     ag.published_events.lock().unwrap().clear();
 
     // 1) 推送思考后紧跟工具调用：验证进入被动活跃态携带 passiveActiveTurnId，且前序 reasoning 同步发 item/updated(completed)（Frontend P2-5）
@@ -435,19 +376,8 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
     }
 
     // 2) P0-1：failed 末轮的被动唤醒期间，合法 session/request_permission 不得被旧 failed 终态自动取消
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(901),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r1", "title": "cargo test" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
+    ag.handle_incoming_request(tid, &rt, allow_once_request(901, "cmd-r1", "cargo test"))
+        .await;
     let pending_req_id = {
         let reqs = ag.requests.lock().await;
         let map = reqs
@@ -526,19 +456,8 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
         .await;
     }
     // 验证被动停止后迟到的新审批请求会被立即自动取消（P0-1 对称路径）
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(902),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r2", "title": "long_task" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
+    ag.handle_incoming_request(tid, &rt, allow_once_request(902, "cmd-r2", "long_task"))
+        .await;
     assert!(
         ag.requests
             .lock()
@@ -547,13 +466,7 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
             .is_none_or(|m| m.is_empty()),
         "被动停止后迟到的审批必须自动取消，不能残留僵尸等待"
     );
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while ag.conversation(tid).await.unwrap().active() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("点停后即便有残余更新帧也必须在 AfterStop 截止上限内收敛回 idle");
+    wait_until_inactive(&ag, tid, Duration::from_secs(2)).await;
     let settled = ag.conversation(tid).await.unwrap();
     let items = settled.turns[0]["items"].as_array().unwrap();
     assert_eq!(
@@ -615,11 +528,11 @@ async fn passive_wakeup_round1_regressions_failed_turn_permission_stale_done_aft
 async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_error_pause_and_isolation()
  {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
+    let tid = AUDIT_THREAD_ID;
+    seed_completed_passive_turn(
+        &ag,
+        tid,
+        json!({
             "id": "agy-turn-failed-r2",
             "status": "failed",
             "error": { "source": "antigravity", "message": "HTTP 400" },
@@ -628,12 +541,9 @@ async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_
             "items": [
                 { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "继续检查" }] }
             ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.passive_wakeup.reset_all();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+        }),
+    )
+    .await;
     ag.published_events.lock().unwrap().clear();
 
     // 1) R2-4：failed 末轮在尚未收到 updates 通道激活帧时，requests 通道抢先送来合法审批：
@@ -641,14 +551,7 @@ async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_
     ag.handle_incoming_request(
         tid,
         &rt,
-        acp::AcpIncomingRequest {
-            id: json!(910),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-first", "title": "run_command" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
+        allow_once_request(910, "cmd-first", "run_command"),
     )
     .await;
     let req_id = {
@@ -759,39 +662,24 @@ async fn passive_wakeup_round2_regressions_cross_channel_request_cooldown_merge_
 #[tokio::test]
 async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_owner_guard() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = _dir.path().join("gemini-r3");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
+    let logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit");
     let transcript_path = logs_dir.join("transcript.jsonl");
     std::fs::write(
         &transcript_path,
         r#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"第一轮完成"}"#,
     )
     .unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
 
+    seed_completed_passive_turn(&ag, tid, completed_user_turn("agy-turn-r3", "u1", "首轮")).await;
     {
         let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r3",
-            "status": "completed",
-            "turnStartedAtMs": 1_000,
-            "completedAt": 2_000,
-            "items": [
-                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "首轮" }] }
-            ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.local_transcript_mtime_ms = 1_000;
-        c.passive_wakeup.reset_all();
+        saved
+            .conversations
+            .get_mut(tid)
+            .unwrap()
+            .local_transcript_mtime_ms = 1_000;
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
 
@@ -885,19 +773,8 @@ async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_
     ag.settle_passive_active(tid, None, true, None, false).await;
     assert!(!ag.conversation(tid).await.unwrap().active());
     // 先记录 stop 仅命中待审批请求时的冷却戳逻辑：先放入一条无活跃轮次的请求再 stop，随后尾帧不得唤醒。
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(920),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r3", "title": "check" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
+    ag.handle_incoming_request(tid, &rt, allow_once_request(920, "cmd-r3", "check"))
+        .await;
     // 模拟会话虽无 active_turn_id 且 passive_wakeup 已清，但 requests 仍非空时执行 stop。
     {
         let mut saved = ag.saved.lock().await;
@@ -930,19 +807,8 @@ async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_
             .recent_stopped_at_ms = None;
     }
     ag.runtimes.lock().await.remove(tid);
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(921),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-stale", "title": "stale" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
+    ag.handle_incoming_request(tid, &rt, allow_once_request(921, "cmd-stale", "stale"))
+        .await;
     assert!(
         !ag.conversation(tid).await.unwrap().active(),
         "已从 runtimes 摘除的旧 runtime 回调不得把会话拉进幽灵被动活跃态"
@@ -953,40 +819,29 @@ async fn passive_wakeup_round3_regressions_queue_409_stale_baseline_and_request_
 async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_file_and_stale_tail_clear()
  {
     let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
-    let gemini_root = _dir.path().join("gemini-r4");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+    let tid = AUDIT_THREAD_ID;
+    let logs_dir = bind_gemini_logs_dir(&ag, _dir.path().join("gemini-r4"), "audit");
 
+    seed_completed_passive_turn(
+        &ag,
+        tid,
+        completed_user_turn("agy-turn-r4", "u1", "执行检查"),
+    )
+    .await;
     {
         let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r4",
-            "status": "completed",
-            "turnStartedAtMs": 1_000,
-            "completedAt": 2_000,
-            "items": [
-                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] }
-            ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(local_store::TranscriptTailCursor {
+        saved
+            .conversations
+            .get_mut(tid)
+            .unwrap()
+            .passive_wakeup
+            .last_known_tail = Some(local_store::TranscriptTailCursor {
             mtime_ms: 1_000,
             file_len: 100,
             step_index: Some(5),
             is_compact: true,
             from_canonical_watermark: false,
         });
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
 
     // 1) R4-1：dispatch_turn_releasing 在 pre-commit 409 失败时必须保留调用方传入的 thread_lock 与 lifecycle_gate，
@@ -1052,13 +907,7 @@ async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_fil
         ag.conversation(tid).await.unwrap().active(),
         "第 1 次看门狗周期内仍在进行中的工具应允许顺延一次"
     );
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while ag.conversation(tid).await.unwrap().active() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("孤悬工具超过最大顺延次数后必须自动收敛回 idle，绝不永久卡死");
+    wait_until_inactive(&ag, tid, Duration::from_secs(2)).await;
     let settled = ag.conversation(tid).await.unwrap();
     assert!(
         settled.passive_wakeup.last_known_tail.is_none() && settled.passive_wakeup.dirty_since_sync,
@@ -1102,24 +951,13 @@ async fn passive_wakeup_round4_regressions_tool_watchdog_bound_rewound_cross_fil
 #[tokio::test]
 async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and_compaction_stop() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r5",
-            "status": "completed",
-            "turnStartedAtMs": 1_000,
-            "completedAt": 2_000,
-            "items": [
-                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "执行检查" }] }
-            ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.passive_wakeup.reset_all();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    let tid = AUDIT_THREAD_ID;
+    seed_completed_passive_turn(
+        &ag,
+        tid,
+        completed_user_turn("agy-turn-r5", "u1", "执行检查"),
+    )
+    .await;
 
     // 1) R5-3c：正常静默仅将 agentMessage 收尾为 completed 时，不得误暂停后续排队消息。
     ag.handle_session_update(
@@ -1159,14 +997,7 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
     );
 
     // 3) R5-3b：被动唤醒看门狗强制将进行中非子代理工具标为 interrupted 时，必须暂停队列。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.remote_queue.paused = false;
-        for m in &mut c.remote_queue.messages {
-            m.state = "queued".into();
-        }
-    }
+    resume_all_queued(&ag, tid).await;
     ag.handle_session_update(
         tid,
         &json!({
@@ -1185,26 +1016,9 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
     );
 
     // 4) R5-2：approve 必须在移除请求前先递增 passive_settle_gen，防止旧看门狗抢先结算。
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(950),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r5-approve", "title": "run" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
-    let gen_before_approve = ag
-        .passive_settle_gen
-        .lock()
-        .unwrap()
-        .get(tid)
-        .copied()
-        .unwrap_or(0);
+    ag.handle_incoming_request(tid, &rt, allow_once_request(950, "cmd-r5-approve", "run"))
+        .await;
+    let gen_before_approve = passive_settle_gen_of(&ag, tid);
     let req_id = ag
         .requests
         .lock()
@@ -1222,13 +1036,7 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
     )
     .await
     .unwrap();
-    let gen_after_approve = ag
-        .passive_settle_gen
-        .lock()
-        .unwrap()
-        .get(tid)
-        .copied()
-        .unwrap_or(0);
+    let gen_after_approve = passive_settle_gen_of(&ag, tid);
     assert!(
         gen_after_approve > gen_before_approve,
         "approve 必须刷新 passive_settle_gen 使旧看门狗失效"
@@ -1282,13 +1090,10 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
     );
 
     // 6) R5-3d：服务重启自愈收尾 completed 末轮中的进行中非子代理工具时，同样必须暂停已有排队消息。
+    resume_all_queued(&ag, tid).await;
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.remote_queue.paused = false;
-        for m in &mut c.remote_queue.messages {
-            m.state = "queued".into();
-        }
         c.turns.last_mut().unwrap()["status"] = json!("completed");
         c.turns.last_mut().unwrap()["items"]
             .as_array_mut()
@@ -1313,22 +1118,15 @@ async fn passive_wakeup_round5_regressions_abnormal_settle_pause_approve_gen_and
 async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconnect_cancel_req_and_requests_guard()
  {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = _dir.path().join("gemini-r6");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
+    let logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit");
     let transcript_path = logs_dir.join("transcript.jsonl");
     std::fs::write(
         &transcript_path,
         r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮1完成"}"#,
     )
     .unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
     let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
     assert_eq!(old_snap.step_index, Some(2));
 
@@ -1440,26 +1238,9 @@ async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconne
     );
 
     // 4) R6-5：Agent 经 $/cancel_request 主动取消被动唤醒中的待处理请求时，必须先递增 passive_settle_gen。
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(960),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r6-cancel", "title": "check" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
-    let gen_before_cancel = ag
-        .passive_settle_gen
-        .lock()
-        .unwrap()
-        .get(tid)
-        .copied()
-        .unwrap_or(0);
+    ag.handle_incoming_request(tid, &rt, allow_once_request(960, "cmd-r6-cancel", "check"))
+        .await;
+    let gen_before_cancel = passive_settle_gen_of(&ag, tid);
     ag.handle_incoming_request(
         tid,
         &rt,
@@ -1470,13 +1251,7 @@ async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconne
         },
     )
     .await;
-    let gen_after_cancel = ag
-        .passive_settle_gen
-        .lock()
-        .unwrap()
-        .get(tid)
-        .copied()
-        .unwrap_or(0);
+    let gen_after_cancel = passive_settle_gen_of(&ag, tid);
     assert!(
         gen_after_cancel > gen_before_cancel,
         "$/cancel_request 移除被动唤醒挂起请求前必须递增 passive_settle_gen 防止旧看门狗误结算"
@@ -1498,19 +1273,8 @@ async fn passive_wakeup_round6_regressions_stale_tail_capture_old_error_disconne
     ag.settle_passive_active(tid, None, true, None, false).await;
 
     // 5) R6-6：空闲会话仍存在挂起请求时，setPermissions 切换 bypassPermissions 不得误杀承载该请求的存活连接。
-    ag.handle_incoming_request(
-        tid,
-        &rt,
-        acp::AcpIncomingRequest {
-            id: json!(961),
-            method: "session/request_permission".into(),
-            params: json!({
-                "toolCall": { "toolCallId": "cmd-r6-perm", "title": "perm" },
-                "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "允许一次" }]
-            }),
-        },
-    )
-    .await;
+    ag.handle_incoming_request(tid, &rt, allow_once_request(961, "cmd-r6-perm", "perm"))
+        .await;
     {
         let mut saved = ag.saved.lock().await;
         saved

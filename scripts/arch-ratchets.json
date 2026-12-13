@@ -195,8 +195,8 @@
       "maxByScope": {
         "frontend-prod": 1065,
         "frontend-test": 11728,
-        "rust-prod": 10199,
-        "rust-test": 7233
+        "rust-prod": 9262,
+        "rust-test": 843
       },
       "metricCommit": "b60a43cce14e98fdcc983a1ea21293f18ea5b7dd",
       "metricSpec": "ARCH-R23: jscpd 4.3.0 四范围重复行数（--min-tokens 50 --min-lines 5 --max-lines 200000 --max-size 20mb，Rust 生产口径按 jscpd 行为包含生产文件内联 #[cfg(test)] 模块；frontend-test 基线由 b60a43cce 的 12157 随 R23 单测共享辅助函数单调收紧至 12116），各范围单独设基线只降不升"

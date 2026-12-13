@@ -1031,11 +1031,11 @@ mod tests {
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
 
-    async fn read_ws_turn_frames(
-        ws_stream: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    ) -> Vec<Value> {
+    type TestWsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn read_ws_turn_frames(ws_stream: &mut TestWsClient) -> Vec<Value> {
         let mut frames = Vec::new();
         while let Some(Ok(msg)) = ws_stream.next().await {
             let ClientWsMessage::Text(txt) = msg else {
@@ -1058,10 +1058,20 @@ mod tests {
         frames
     }
 
-    #[tokio::test]
-    async fn downstream_ws_handles_local_compaction_and_wait_for_user_without_502() {
+    async fn send_ws_turn(ws_stream: &mut TestWsClient, payload: Value) -> Vec<Value> {
+        ws_stream
+            .send(ClientWsMessage::Text(payload.to_string().into()))
+            .await
+            .unwrap();
+        read_ws_turn_frames(ws_stream).await
+    }
+
+    async fn spawn_single_json_http_upstream(
+        resp_json: Value,
+    ) -> (u16, oneshot::Receiver<(String, Value)>) {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let (req_tx, req_rx) = oneshot::channel::<(String, Value)>();
         tokio::spawn(async move {
             let (mut stream, _) = upstream_listener.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1077,6 +1087,14 @@ mod tests {
                 }
             };
             let head = String::from_utf8_lossy(&buf[..header_end]);
+            let request_path = head
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
             let content_len = head
                 .lines()
                 .find_map(|line| {
@@ -1093,20 +1111,11 @@ mod tests {
                 }
                 buf.extend_from_slice(&tmp[..n]);
             }
-            let resp_body = serde_json::to_vec(&json!({
-                "id": "resp_ws_cmp_1",
-                "object": "response",
-                "status": "completed",
-                "model": "gpt-5.6",
-                "output": [{
-                    "id": "msg_ws_cmp_1",
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "<summary>WS 压缩摘要成功</summary>"}]
-                }]
-            }))
-            .unwrap();
+            let body_slice = &buf[header_end..buf.len().min(header_end + content_len)];
+            let captured_body = serde_json::from_slice::<Value>(body_slice).unwrap_or(Value::Null);
+            let _ = req_tx.send((request_path, captured_body));
+
+            let resp_body = serde_json::to_vec(&resp_json).unwrap();
             let reply = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 resp_body.len()
@@ -1115,17 +1124,23 @@ mod tests {
             let _ = stream.write_all(&resp_body).await;
             let _ = stream.shutdown().await;
         });
+        (upstream_port, req_rx)
+    }
 
+    async fn spawn_downstream_ws_client(
+        upstream_port: u16,
+        layered_compaction_enabled: bool,
+    ) -> (tempfile::TempDir, tokio::task::JoinHandle<()>, TestWsClient) {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::new(dir.path().join("settings.json"));
         let settings = BackendSettings {
             relay_profiles_enabled: true,
-            layered_compaction_enabled: true,
+            layered_compaction_enabled,
             active_relay_id: "r1".to_string(),
             relay_profiles: vec![RelayProfile {
                 id: "r1".to_string(),
                 name: "Test".to_string(),
-                base_url: format!("http://127.0.0.1:{}/v1", upstream_addr.port()),
+                base_url: format!("http://127.0.0.1:{upstream_port}/v1"),
                 api_key: "sk-test".to_string(),
                 enabled: true,
                 ..RelayProfile::default()
@@ -1161,29 +1176,44 @@ mod tests {
             let _ = axum::serve(ws_listener, app).await;
         });
 
-        let (mut client, _) =
-            connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
-                .await
-                .unwrap();
-
-        // 1) 下游 WS 触发本地压缩，应按 SSE 逐帧返回 completed 且不报 502。
-        client
-            .send(ClientWsMessage::Text(
-                json!({
-                    "type": "response.create",
-                    "model": "gpt-5.6",
-                    "input": [
-                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "旧任务"}]},
-                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "旧回复"}]},
-                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("{}. Summarize.", crate::layered_compaction::COMPACTION_PROMPT_PREFIX)}]}
-                    ]
-                })
-                .to_string()
-                .into(),
-            ))
+        let (client, _) = connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
             .await
             .unwrap();
-        let cmp_frames = read_ws_turn_frames(&mut client).await;
+        (dir, server_task, client)
+    }
+
+    #[tokio::test]
+    async fn downstream_ws_handles_local_compaction_and_wait_for_user_without_502() {
+        let (upstream_port, _req_rx) = spawn_single_json_http_upstream(json!({
+            "id": "resp_ws_cmp_1",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [{
+                "id": "msg_ws_cmp_1",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "<summary>WS 压缩摘要成功</summary>"}]
+            }]
+        }))
+        .await;
+        let (_dir, server_task, mut client) = spawn_downstream_ws_client(upstream_port, true).await;
+
+        // 1) 下游 WS 触发本地压缩，应按 SSE 逐帧返回 completed 且不报 502。
+        let cmp_frames = send_ws_turn(
+            &mut client,
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.6",
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "旧任务"}]},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "旧回复"}]},
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("{}. Summarize.", crate::layered_compaction::COMPACTION_PROMPT_PREFIX)}]}
+                ]
+            }),
+        )
+        .await;
         assert!(cmp_frames.iter().all(|f| f["type"] != "error"));
         let cmp_terminal = cmp_frames.last().unwrap();
         assert_eq!(cmp_terminal["type"], "response.completed");
@@ -1191,40 +1221,32 @@ mod tests {
         assert!(!cmp_resp_id.is_empty());
 
         // 2) 使用上一轮压缩响应的 id 作为 previous_response_id，验证 held_turns 已更新。
-        client
-            .send(ClientWsMessage::Text(
-                json!({
-                    "type": "response.create",
-                    "model": "gpt-5.6",
-                    "previous_response_id": cmp_resp_id,
-                    "generate": false,
-                    "input": []
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let warmup_frames = read_ws_turn_frames(&mut client).await;
+        let warmup_frames = send_ws_turn(
+            &mut client,
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.6",
+                "previous_response_id": cmp_resp_id,
+                "generate": false,
+                "input": []
+            }),
+        )
+        .await;
         assert!(warmup_frames.iter().all(|f| f["type"] != "error"));
         assert_eq!(warmup_frames.last().unwrap()["type"], "response.completed");
 
         // 3) 下游 WS 触发 Claude wait-for-user，应返回空 completed 而非 502。
-        client
-            .send(ClientWsMessage::Text(
-                json!({
-                    "type": "response.create",
-                    "model": "claude-sonnet-4-6",
-                    "input": [
-                        {"type": "compaction", "encrypted_content": "elves-compaction-v2:交接摘要"}
-                    ]
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let wait_frames = read_ws_turn_frames(&mut client).await;
+        let wait_frames = send_ws_turn(
+            &mut client,
+            json!({
+                "type": "response.create",
+                "model": "claude-sonnet-4-6",
+                "input": [
+                    {"type": "compaction", "encrypted_content": "elves-compaction-v2:交接摘要"}
+                ]
+            }),
+        )
+        .await;
         assert!(wait_frames.iter().all(|f| f["type"] != "error"));
         let wait_terminal = wait_frames.last().unwrap();
         assert_eq!(wait_terminal["type"], "response.completed");
@@ -1301,161 +1323,51 @@ mod tests {
             vec![single_trigger.clone()]
         );
 
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let (req_tx, req_rx) = oneshot::channel::<(String, Value)>();
-        tokio::spawn(async move {
-            let (mut stream, _) = upstream_listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break buf.len();
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&buf[..header_end]);
-            let request_path = head
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_string();
-            let content_len = head
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            while buf.len().saturating_sub(header_end) < content_len {
-                let n = stream.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body_slice = &buf[header_end..buf.len().min(header_end + content_len)];
-            let captured_body = serde_json::from_slice::<Value>(body_slice).unwrap_or(Value::Null);
-            let _ = req_tx.send((request_path, captured_body));
-
-            let resp_body = serde_json::to_vec(&json!({
-                "id": "msg_ws_single_obj_1",
-                "type": "message",
-                "role": "assistant",
-                "model": "claude-sonnet-4-6",
-                "stop_reason": "end_turn",
-                "content": [{
-                    "type": "text",
-                    "text": "<summary>单对象触发摘要</summary>"
-                }],
-                "usage": {"input_tokens": 60, "output_tokens": 15}
-            }))
-            .unwrap();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                resp_body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.write_all(&resp_body).await;
-            let _ = stream.shutdown().await;
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = SettingsStore::new(dir.path().join("settings.json"));
-        let settings = BackendSettings {
-            relay_profiles_enabled: true,
-            layered_compaction_enabled: false,
-            active_relay_id: "r1".to_string(),
-            relay_profiles: vec![RelayProfile {
-                id: "r1".to_string(),
-                name: "Test".to_string(),
-                base_url: format!("http://127.0.0.1:{}/v1", upstream_addr.port()),
-                api_key: "sk-test".to_string(),
-                enabled: true,
-                ..RelayProfile::default()
+        let (upstream_port, req_rx) = spawn_single_json_http_upstream(json!({
+            "id": "msg_ws_single_obj_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [{
+                "type": "text",
+                "text": "<summary>单对象触发摘要</summary>"
             }],
-            ..BackendSettings::default()
-        };
-        store.save(&settings).unwrap();
-
-        let gateway = Gateway::with_config(store, UpstreamWsConfig::default(), false);
-        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ws_addr = ws_listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/v1/responses",
-            get({
-                let gateway = Arc::clone(&gateway);
-                move |ws: WebSocketUpgrade| {
-                    let gateway = Arc::clone(&gateway);
-                    async move {
-                        ws.on_upgrade(move |socket| {
-                            handle_downstream_websocket(
-                                socket,
-                                gateway,
-                                "/v1/responses".to_string(),
-                                HeaderMap::new(),
-                                None,
-                            )
-                        })
-                    }
-                }
-            }),
-        );
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(ws_listener, app).await;
-        });
-
-        let (mut client, _) =
-            connect_async(format!("ws://127.0.0.1:{}/v1/responses", ws_addr.port()))
-                .await
-                .unwrap();
+            "usage": {"input_tokens": 60, "output_tokens": 15}
+        }))
+        .await;
+        let (_dir, server_task, mut client) =
+            spawn_downstream_ws_client(upstream_port, false).await;
 
         // 先通过 generate:false 登记上一轮上下文，再以单对象 input 发送 compaction_trigger。
-        client
-            .send(ClientWsMessage::Text(
-                json!({
-                    "type": "response.create",
-                    "model": "claude-sonnet-4-6",
-                    "generate": false,
-                    "input": [
-                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "历史需求"}]},
-                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "历史答复"}]}
-                    ]
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let warmup_frames = read_ws_turn_frames(&mut client).await;
+        let warmup_frames = send_ws_turn(
+            &mut client,
+            json!({
+                "type": "response.create",
+                "model": "claude-sonnet-4-6",
+                "generate": false,
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "历史需求"}]},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "历史答复"}]}
+                ]
+            }),
+        )
+        .await;
         let warmup_id = warmup_frames.last().unwrap()["response"]["id"]
             .as_str()
             .unwrap()
             .to_string();
 
-        client
-            .send(ClientWsMessage::Text(
-                json!({
-                    "type": "response.create",
-                    "model": "claude-sonnet-4-6",
-                    "previous_response_id": warmup_id,
-                    "input": single_trigger
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let cmp_frames = read_ws_turn_frames(&mut client).await;
+        let cmp_frames = send_ws_turn(
+            &mut client,
+            json!({
+                "type": "response.create",
+                "model": "claude-sonnet-4-6",
+                "previous_response_id": warmup_id,
+                "input": single_trigger
+            }),
+        )
+        .await;
         assert!(cmp_frames.iter().all(|f| f["type"] != "error"));
         let terminal = cmp_frames.last().unwrap();
         assert_eq!(terminal["type"], "response.completed");

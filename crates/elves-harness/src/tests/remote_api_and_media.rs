@@ -1,8 +1,157 @@
 //! 远程 API 路由与载荷校验：关联线程、工作区标识、上下文用量、删除/Fast/目标编排路由、图片预览缓存与响应压缩。
 
+use super::auth_and_transport::{cookie_headers, register_test_device, test_web_state};
 use super::helpers::*;
 use crate::http_api::*;
 use crate::*;
+
+struct RecordingActionBridge {
+    calls: Mutex<Vec<(String, Value)>>,
+    result: Mutex<Value>,
+}
+
+#[async_trait::async_trait]
+impl TestRemoteBackend for RecordingActionBridge {
+    async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
+        self.calls.lock().await.push((action.to_string(), payload));
+        Ok(self.result.lock().await.clone())
+    }
+}
+
+struct RouteFixture {
+    _dir: tempfile::TempDir,
+    native: Arc<RecordingActionBridge>,
+    controller: Arc<HarnessController>,
+    state: WebState,
+    headers: HeaderMap,
+}
+
+async fn setup_recording_route_fixture_in_dir(
+    dir: tempfile::TempDir,
+    result: Value,
+    device_id: &str,
+    device_name: &str,
+    cookie_token: &str,
+    read_only: bool,
+    harness_connected: bool,
+    idempotency_key: Option<&str>,
+) -> RouteFixture {
+    install_test_access_key(dir.path());
+    let native = Arc::new(RecordingActionBridge {
+        calls: Mutex::new(Vec::new()),
+        result: Mutex::new(result),
+    });
+    let controller =
+        HarnessController::with_test_backend(native.clone(), dir.path().to_path_buf()).unwrap();
+    controller.publish_access_policy(&RemoteAccessSettings {
+        enabled: true,
+        read_only,
+        ..RemoteAccessSettings::default()
+    });
+    controller.tunnel.set_running(true);
+    if harness_connected {
+        controller.engines.set_harness_connected(true);
+    }
+    register_test_device(&controller, device_id, device_name, cookie_token, 60_000).await;
+    let state = test_web_state(controller.clone());
+    let mut headers = cookie_headers(&format!("{COOKIE_NAME}={cookie_token}"));
+    if let Some(key) = idempotency_key {
+        headers.insert("idempotency-key", HeaderValue::from_str(key).unwrap());
+    }
+    RouteFixture {
+        _dir: dir,
+        native,
+        controller,
+        state,
+        headers,
+    }
+}
+
+async fn setup_recording_route_fixture(
+    prefix: &str,
+    result: Value,
+    device_id: &str,
+    device_name: &str,
+    cookie_token: &str,
+    harness_connected: bool,
+    idempotency_key: Option<&str>,
+) -> RouteFixture {
+    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(temp_root)
+        .unwrap();
+    setup_recording_route_fixture_in_dir(
+        dir,
+        result,
+        device_id,
+        device_name,
+        cookie_token,
+        false,
+        harness_connected,
+        idempotency_key,
+    )
+    .await
+}
+
+async fn call_action_ok(
+    name: &str,
+    state: &WebState,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Value {
+    action(
+        State(state.clone()),
+        Path(name.to_string()),
+        headers.clone(),
+        Json(payload.clone()),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+async fn call_action_err_code(
+    name: &str,
+    state: &WebState,
+    headers: HeaderMap,
+    payload: Value,
+) -> u16 {
+    action(
+        State(state.clone()),
+        Path(name.to_string()),
+        headers,
+        Json(payload),
+    )
+    .await
+    .unwrap_err()
+    .status_code()
+}
+
+async fn assert_action_auth_readonly_and_idempotency_guards(
+    name: &str,
+    state: &WebState,
+    headers: &HeaderMap,
+    payload: &Value,
+) {
+    assert_eq!(
+        call_action_err_code(name, state, HeaderMap::new(), payload.clone()).await,
+        401
+    );
+    let mut read_only = state.clone();
+    read_only.settings.read_only = true;
+    assert_eq!(
+        call_action_err_code(name, &read_only, headers.clone(), payload.clone()).await,
+        403
+    );
+    let mut no_id = headers.clone();
+    no_id.remove("idempotency-key");
+    assert_eq!(
+        call_action_err_code(name, state, no_id, payload.clone()).await,
+        400
+    );
+}
 
 #[test]
 fn related_threads_payload_rejects_extra_fields_and_parent_self_close() {
@@ -82,53 +231,16 @@ fn related_threads_payload_rejects_extra_fields_and_parent_self_close() {
 
 #[tokio::test]
 async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
-    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
-    std::fs::create_dir_all(&temp_root).unwrap();
-    let state_dir = tempfile::Builder::new()
-        .prefix("related-route-")
-        .tempdir_in(temp_root)
-        .unwrap();
-    install_test_access_key(state_dir.path());
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(json!({"ok":true,"threadId":"side-1","parentThreadId":"parent-1"})),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), state_dir.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..RemoteAccessSettings::default()
-    });
-    controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "related-device".into(),
-            name: "关联会话隔离验证".into(),
-            token_hash: sha256_hex("related-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 60_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: RemoteAccessSettings::default(),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=related-cookie"),
-    );
-    let invoke = |name: &str, state, headers, payload| {
-        action(State(state), Path(name.to_string()), headers, Json(payload))
-    };
+    let mut fx = setup_recording_route_fixture(
+        "related-route-",
+        json!({"ok":true,"threadId":"side-1","parentThreadId":"parent-1"}),
+        "related-device",
+        "关联会话隔离验证",
+        "related-cookie",
+        false,
+        None,
+    )
+    .await;
     for (index, (name, payload)) in [
         ("createSideThread", json!({"threadId":"parent-1"})),
         (
@@ -140,51 +252,23 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
     .enumerate()
     {
         let id = format!("related-{index}");
-        headers.insert("idempotency-key", HeaderValue::from_str(&id).unwrap());
-        assert_eq!(
-            invoke(name, state.clone(), HeaderMap::new(), payload.clone())
-                .await
-                .unwrap_err()
-                .status_code(),
-            401
-        );
-        let mut read_only = state.clone();
-        read_only.settings.read_only = true;
-        assert_eq!(
-            invoke(name, read_only, headers.clone(), payload.clone())
-                .await
-                .unwrap_err()
-                .status_code(),
-            403
-        );
-        let mut no_id = headers.clone();
-        no_id.remove("idempotency-key");
-        assert_eq!(
-            invoke(name, state.clone(), no_id, payload.clone())
-                .await
-                .unwrap_err()
-                .status_code(),
-            400
-        );
-        assert_eq!(native.calls.lock().await.len(), index);
-        let first = invoke(name, state.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap()
-            .0;
+        fx.headers
+            .insert("idempotency-key", HeaderValue::from_str(&id).unwrap());
+        assert_action_auth_readonly_and_idempotency_guards(name, &fx.state, &fx.headers, &payload)
+            .await;
+        assert_eq!(fx.native.calls.lock().await.len(), index);
+        let first = call_action_ok(name, &fx.state, &fx.headers, &payload).await;
         assert_eq!(first["state"], "completed");
         assert_eq!(
-            invoke(name, state.clone(), headers.clone(), payload)
-                .await
-                .unwrap()
-                .0,
+            call_action_ok(name, &fx.state, &fx.headers, &payload).await,
             first
         );
-        assert_eq!(native.calls.lock().await.len(), index + 1);
+        assert_eq!(fx.native.calls.lock().await.len(), index + 1);
     }
     let list_payload = json!({"threadId":"parent-1"});
     assert_eq!(
         read(
-            State(state.clone()),
+            State(fx.state.clone()),
             Path("relatedThreads".into()),
             HeaderMap::new(),
             Json(list_payload.clone())
@@ -194,15 +278,15 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         .status_code(),
         401
     );
-    let mut read_only = state.clone();
+    let mut read_only = fx.state.clone();
     read_only.settings.read_only = true;
-    *native.result.lock().await = json!({"ok":true,"threadId":"parent-1","subagents":[],
+    *fx.native.result.lock().await = json!({"ok":true,"threadId":"parent-1","subagents":[],
         "completedSubagentCount":0,"sideThreads":[]});
     assert_eq!(
         read(
             State(read_only),
             Path("relatedThreads".into()),
-            headers.clone(),
+            fx.headers.clone(),
             Json(list_payload)
         )
         .await
@@ -210,21 +294,19 @@ async fn related_threads_routes_preserve_auth_read_only_and_idempotency() {
         .status(),
         StatusCode::OK
     );
-    assert_eq!(native.calls.lock().await.len(), 3);
-    controller.auth.lock_state().await.devices.clear();
+    assert_eq!(fx.native.calls.lock().await.len(), 3);
+    fx.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
-        invoke(
+        call_action_err_code(
             "createSideThread",
-            state,
-            headers,
+            &fx.state,
+            fx.headers,
             json!({"threadId":"parent-1"})
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         401
     );
-    assert_eq!(native.calls.lock().await.len(), 3);
+    assert_eq!(fx.native.calls.lock().await.len(), 3);
 }
 
 #[test]
@@ -369,9 +451,9 @@ fn context_usage_skips_fake_events_and_missing_measurements() {
         format!(
             "{}\n{}\n{}\n",
             json!({"type":"response_item","payload":{"type":"token_count","info":{
-            "last_token_usage":{"total_tokens":50},"model_context_window":100}}}),
+                "last_token_usage":{"total_tokens":50},"model_context_window":100}}}),
             json!({"type":"event_msg","payload":{"type":"token_count","info":{
-            "total_token_usage":{"total_tokens":50},"model_context_window":100}}}),
+                "total_token_usage":{"total_tokens":50},"model_context_window":100}}}),
             context_usage_event(100, 0)
         ),
     )
@@ -416,49 +498,26 @@ fn context_usage_tail_expands_past_large_trailing_records() {
 #[tokio::test]
 async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
     let (directory, _) = context_usage_fixture();
-    install_test_access_key(directory.path());
     SettingsStore::new(directory.path().join("settings.json"))
         .save(&crate::settings::BackendSettings {
             codex_home_path: directory.path().to_string_lossy().into_owned(),
             ..Default::default()
         })
         .unwrap();
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(json!({"ok":true,"thread":{"id":"thread-1","tokenUsage":null}})),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), directory.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        read_only: true,
-        ..Default::default()
-    });
-    controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "context-device".into(),
-            name: "上下文验证".into(),
-            token_hash: sha256_hex("context-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 60_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: Default::default(),
-    };
+    let fx = setup_recording_route_fixture_in_dir(
+        directory,
+        json!({"ok":true,"thread":{"id":"thread-1","tokenUsage":null}}),
+        "context-device",
+        "上下文验证",
+        "context-cookie",
+        true,
+        false,
+        None,
+    )
+    .await;
     let invoke = |headers| {
         read(
-            State(state.clone()),
+            State(fx.state.clone()),
             Path("thread".into()),
             headers,
             Json(json!({"threadId":"thread-1"})),
@@ -468,13 +527,8 @@ async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
         invoke(HeaderMap::new()).await.unwrap_err().status_code(),
         401
     );
-    assert!(native.calls.lock().await.is_empty());
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        "elves_device=context-cookie".parse().unwrap(),
-    );
-    let response = invoke(headers.clone()).await.unwrap();
+    assert!(fx.native.calls.lock().await.is_empty());
+    let response = invoke(fx.headers.clone()).await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .unwrap();
@@ -483,9 +537,9 @@ async fn context_usage_route_keeps_authorization_and_works_in_read_only_mode() {
         value["thread"]["tokenUsage"]["last"]["totalTokens"],
         175_828
     );
-    controller.auth.lock_state().await.devices.clear();
-    assert_eq!(invoke(headers).await.unwrap_err().status_code(), 401);
-    assert_eq!(native.calls.lock().await.len(), 1);
+    fx.controller.auth.lock_state().await.devices.clear();
+    assert_eq!(invoke(fx.headers).await.unwrap_err().status_code(), 401);
+    assert_eq!(fx.native.calls.lock().await.len(), 1);
 }
 
 #[test]
@@ -523,19 +577,6 @@ fn delete_thread_payload_requires_a_single_real_thread_uuid() {
                 .status_code(),
             400
         );
-    }
-}
-
-struct RecordingActionBridge {
-    calls: Mutex<Vec<(String, Value)>>,
-    result: Mutex<Value>,
-}
-
-#[async_trait::async_trait]
-impl TestRemoteBackend for RecordingActionBridge {
-    async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
-        self.calls.lock().await.push((action.to_string(), payload));
-        Ok(self.result.lock().await.clone())
     }
 }
 
@@ -616,66 +657,22 @@ fn remote_fast_payload_requires_model_identity_and_explicit_boolean() {
 
 #[tokio::test]
 async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
-    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
-    std::fs::create_dir_all(&temp_root).unwrap();
-    let state_dir = tempfile::Builder::new()
-        .prefix("fast-route-")
-        .tempdir_in(temp_root)
-        .unwrap();
-    install_test_access_key(state_dir.path());
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(json!({"ok":true,"threadId":"thread-1",
-            "model":"gpt-fixture","supported":true,"enabled":true})),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), state_dir.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..RemoteAccessSettings::default()
-    });
-    controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "fast-device".into(),
-            name: "Fast 隔离验证".into(),
-            token_hash: sha256_hex("fast-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 60_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: RemoteAccessSettings::default(),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=fast-cookie"),
-    );
-    headers.insert("idempotency-key", HeaderValue::from_static("fast-1"));
+    let fx = setup_recording_route_fixture(
+        "fast-route-",
+        json!({"ok":true,"threadId":"thread-1","model":"gpt-fixture","supported":true,"enabled":true}),
+        "fast-device",
+        "Fast 隔离验证",
+        "fast-cookie",
+        false,
+        Some("fast-1"),
+    )
+    .await;
     let payload = json!({"threadId":"thread-1","model":"gpt-fixture","enabled":true});
-    let invoke = |state, headers, payload| {
-        action(State(state), Path("setFast".into()), headers, Json(payload))
-    };
-    assert_eq!(
-        invoke(state.clone(), HeaderMap::new(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        401
-    );
+    assert_action_auth_readonly_and_idempotency_guards("setFast", &fx.state, &fx.headers, &payload)
+        .await;
     assert_eq!(
         read(
-            State(state.clone()),
+            State(fx.state.clone()),
             Path("fast".into()),
             HeaderMap::new(),
             Json(json!({"model":"gpt-fixture"}))
@@ -685,40 +682,21 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         .status_code(),
         401
     );
-    let mut read_only = state.clone();
-    read_only.settings.read_only = true;
     assert_eq!(
-        invoke(read_only.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        403
-    );
-    let mut no_id = headers.clone();
-    no_id.remove("idempotency-key");
-    assert_eq!(
-        invoke(state.clone(), no_id, payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        400
-    );
-    assert_eq!(
-        invoke(
-            state.clone(),
-            headers.clone(),
+        call_action_err_code(
+            "setFast",
+            &fx.state,
+            fx.headers.clone(),
             json!({"threadId":"thread-1","model":"gpt-fixture","enabled":"true"})
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         400
     );
     assert_eq!(
         read(
-            State(state.clone()),
+            State(fx.state.clone()),
             Path("fast".into()),
-            headers.clone(),
+            fx.headers.clone(),
             Json(json!({"model":"gpt-fixture","threadId":"../other"}))
         )
         .await
@@ -726,12 +704,14 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         .status_code(),
         400
     );
-    assert!(native.calls.lock().await.is_empty());
+    assert!(fx.native.calls.lock().await.is_empty());
+    let mut read_only = fx.state.clone();
+    read_only.settings.read_only = true;
     assert_eq!(
         read(
             State(read_only),
             Path("fast".into()),
-            headers.clone(),
+            fx.headers.clone(),
             Json(json!({"model":"gpt-fixture"}))
         )
         .await
@@ -739,60 +719,47 @@ async fn remote_fast_routes_preserve_authorization_read_only_and_idempotency() {
         .status(),
         StatusCode::OK
     );
-    controller.publish_access_policy(&RemoteAccessSettings {
+    fx.controller.publish_access_policy(&RemoteAccessSettings {
         enabled: true,
         read_only: true,
         ..RemoteAccessSettings::default()
     });
     assert_eq!(
-        invoke(state.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
+        call_action_err_code("setFast", &fx.state, fx.headers.clone(), payload.clone()).await,
         403,
         "运行时只读策略也必须阻止 Fast 写入"
     );
-    assert_eq!(native.calls.lock().await.len(), 1);
-    controller.publish_access_policy(&RemoteAccessSettings {
+    assert_eq!(fx.native.calls.lock().await.len(), 1);
+    fx.controller.publish_access_policy(&RemoteAccessSettings {
         enabled: true,
         ..RemoteAccessSettings::default()
     });
-    let first = invoke(state.clone(), headers.clone(), payload.clone())
-        .await
-        .unwrap()
-        .0;
+    let first = call_action_ok("setFast", &fx.state, &fx.headers, &payload).await;
     assert_eq!(first["state"], "completed");
     assert_eq!(
-        invoke(state.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap()
-            .0,
+        call_action_ok("setFast", &fx.state, &fx.headers, &payload).await,
         first
     );
     assert_eq!(
-        invoke(
-            state.clone(),
-            headers.clone(),
+        call_action_err_code(
+            "setFast",
+            &fx.state,
+            fx.headers.clone(),
             json!({"threadId":"thread-1","model":"gpt-fixture","enabled":false})
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         409
     );
-    let calls = native.calls.lock().await.clone();
+    let calls = fx.native.calls.lock().await.clone();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, "fast");
     assert_eq!(calls[1], ("setFast".into(), payload.clone()));
-    controller.auth.lock_state().await.devices.clear();
+    fx.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
-        invoke(state, headers, payload)
-            .await
-            .unwrap_err()
-            .status_code(),
+        call_action_err_code("setFast", &fx.state, fx.headers, payload).await,
         401
     );
-    assert_eq!(native.calls.lock().await.len(), 2);
+    assert_eq!(fx.native.calls.lock().await.len(), 2);
 }
 
 #[test]
@@ -813,13 +780,9 @@ fn image_preview_preserves_alpha_and_bounded_cache() {
     let decoded = image::load_from_memory(&preview.bytes).unwrap();
     assert_eq!(decoded.dimensions(), (256, 171));
     assert_eq!(decoded.to_rgba8().get_pixel(100, 80)[3], 96);
-    let mut small = Cursor::new(Vec::new());
-    image::RgbaImage::new(50, 50)
-        .write_to(&mut small, ImageFormat::Png)
-        .unwrap();
     assert!(
         image_preview::thumbnail(&LoadedImage {
-            bytes: small.into_inner(),
+            bytes: encode_solid_rgb_png(50, 50),
             mime: "image/png",
         })
         .is_none()
@@ -850,21 +813,14 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         ..RemoteAccessSettings::default()
     });
     controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "image-cache-device".into(),
-            name: "图片缓存回归".into(),
-            token_hash: sha256_hex("image-cache-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
+    register_test_device(
+        &controller,
+        "image-cache-device",
+        "图片缓存回归",
+        "image-cache-cookie",
+        120_000,
+    )
+    .await;
     let source_path = directory.path().join("image.png");
     let write_source = |seed: u32| {
         image::RgbaImage::from_fn(1200, 800, |x, y| {
@@ -882,19 +838,18 @@ async fn image_http_cache_revalidates_content_and_authorization() {
     let image_id = controller
         .workspace
         .register_image_for_test(source_path.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let router = web_router(
+    let server = spawn_test_web_server(
         controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port,
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let base = format!("http://127.0.0.1:{port}/api/images/{image_id}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        false,
+    )
+    .await;
+    let origin = server.origin.clone();
+    let base = format!("{origin}/api/images/{image_id}");
+    let client = local_no_proxy_client();
     let request = |url: String| {
         client
             .get(url)
@@ -965,7 +920,7 @@ async fn image_http_cache_revalidates_content_and_authorization() {
     let fresh_path = reread["data"][0]["remoteImages"][0]["url"]
         .as_str()
         .expect("重读原消息应登记新的受鉴权图片地址");
-    let base = format!("http://127.0.0.1:{port}{fresh_path}");
+    let base = format!("{origin}{fresh_path}");
     let image_id = fresh_path.rsplit('/').next().unwrap().to_owned();
     let restored = request(base.clone()).send().await.unwrap();
     assert_eq!(restored.status(), reqwest::StatusCode::OK);
@@ -981,12 +936,9 @@ async fn image_http_cache_revalidates_content_and_authorization() {
         "no-store"
     );
     controller.auth.lock_state().await.devices.clear();
-    for (index, url) in [
-        base,
-        format!("http://127.0.0.1:{port}/api/images/{image_id}/thumbnail"),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, url) in [base, format!("{origin}/api/images/{image_id}/thumbnail")]
+        .into_iter()
+        .enumerate()
     {
         let revoked = request(url)
             .header(reqwest::header::IF_NONE_MATCH, &etags[index])
@@ -1006,14 +958,11 @@ async fn image_http_cache_revalidates_content_and_authorization() {
             .image_preview_available_permits_for_test(),
         2
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn read_response_compression_preserves_auth_and_private_payloads() {
-    let state_dir = tempfile::tempdir().unwrap();
-    install_test_access_key(state_dir.path());
     let expected = json!({
         "ok": true,
         "data": [{
@@ -1026,45 +975,27 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
         }]
     });
     let original_bytes = serde_json::to_vec(&expected).unwrap();
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(expected.clone()),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), state_dir.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..RemoteAccessSettings::default()
-    });
-    controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "compression-device".into(),
-            name: "隔离传输验证".into(),
-            token_hash: sha256_hex("compression-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 120_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let router = web_router(
-        controller,
+    let fx = setup_recording_route_fixture_in_dir(
+        tempfile::tempdir().unwrap(),
+        expected.clone(),
+        "compression-device",
+        "隔离传输验证",
+        "compression-cookie",
+        false,
+        false,
+        None,
+    )
+    .await;
+    let server = spawn_test_web_server(
+        fx.controller.clone(),
         RemoteAccessSettings {
             enabled: true,
-            port,
             ..RemoteAccessSettings::default()
         },
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let base_url = format!("http://127.0.0.1:{port}");
+        false,
+    )
+    .await;
+    let base_url = server.origin.clone();
     // 禁用 reqwest 自动 gzip 解压，由测试显式校验 Content-Encoding: gzip 响应头并用 GzDecoder 验证正文。
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1081,7 +1012,7 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
     };
     let denied = request("gzip").send().await.unwrap();
     assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
-    assert!(native.calls.lock().await.is_empty());
+    assert!(fx.native.calls.lock().await.is_empty());
     for (encoding, compressed) in [
         ("gzip", true),
         ("identity", false),
@@ -1127,7 +1058,7 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
             "压缩与未压缩响应必须保留完整相同的 JSON 正文"
         );
     }
-    *native.result.lock().await = json!({"ok":true,"data":[]});
+    *fx.native.result.lock().await = json!({"ok":true,"data":[]});
     let small = request("gzip")
         .header(reqwest::header::COOKIE, "elves_device=compression-cookie")
         .send()
@@ -1143,194 +1074,106 @@ async fn read_response_compression_preserves_auth_and_private_payloads() {
         small.json::<Value>().await.unwrap(),
         json!({"ok":true,"data":[],"scheduledMessagesError":null})
     );
-    assert_eq!(native.calls.lock().await.len(), 4);
-    server.abort();
-    let _ = server.await;
+    assert_eq!(fx.native.calls.lock().await.len(), 4);
+    server.shutdown().await;
 }
 
 #[tokio::test]
 async fn delete_thread_action_preserves_auth_read_only_and_idempotency() {
-    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
-    std::fs::create_dir_all(&temp_root).unwrap();
-    let state_dir = tempfile::Builder::new()
-        .prefix("delete-route-")
-        .tempdir_in(temp_root)
-        .unwrap();
-    install_test_access_key(state_dir.path());
     let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(
-            json!({"ok":true,"threadId":thread_id,"deleted":true,"status":"local_deleted"}),
-        ),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), state_dir.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..RemoteAccessSettings::default()
-    });
-    controller.tunnel.set_running(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "test-device".into(),
-            name: "隔离删除测试".into(),
-            token_hash: sha256_hex("test-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 60_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: RemoteAccessSettings::default(),
-    };
+    let mut fx = setup_recording_route_fixture(
+        "delete-route-",
+        json!({"ok":true,"threadId":thread_id,"deleted":true,"status":"local_deleted"}),
+        "test-device",
+        "隔离删除测试",
+        "test-cookie",
+        false,
+        Some("delete-1"),
+    )
+    .await;
     let payload = json!({"threadId":thread_id});
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=test-cookie"),
-    );
-    headers.insert("idempotency-key", HeaderValue::from_static("delete-1"));
-    let invoke = |state, headers, payload| {
-        action(
-            State(state),
-            Path("deleteThread".to_string()),
-            headers,
-            Json(payload),
-        )
-    };
+    assert_action_auth_readonly_and_idempotency_guards(
+        "deleteThread",
+        &fx.state,
+        &fx.headers,
+        &payload,
+    )
+    .await;
     assert_eq!(
-        invoke(state.clone(), HeaderMap::new(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        401
-    );
-    let mut read_only = state.clone();
-    read_only.settings.read_only = true;
-    assert_eq!(
-        invoke(read_only, headers.clone(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        403
-    );
-    assert_eq!(
-        invoke(
-            state.clone(),
-            headers.clone(),
+        call_action_err_code(
+            "deleteThread",
+            &fx.state,
+            fx.headers.clone(),
             json!({"threadId":"client-new-thread-1"})
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         400
     );
-    let mut no_id = headers.clone();
-    no_id.remove("idempotency-key");
+    assert!(fx.native.calls.lock().await.is_empty());
     assert_eq!(
-        invoke(state.clone(), no_id, payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        400
-    );
-    assert!(native.calls.lock().await.is_empty());
-    assert_eq!(
-        action(
-            State(state.clone()),
-            Path("deleteLocalThread".to_string()),
-            headers.clone(),
-            Json(payload.clone()),
+        call_action_err_code(
+            "deleteLocalThread",
+            &fx.state,
+            fx.headers.clone(),
+            payload.clone()
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         404,
         "本机管理器的删除入口不能通过远程 HTTP 调用"
     );
-    assert!(native.calls.lock().await.is_empty());
-    let first = invoke(state.clone(), headers.clone(), payload.clone())
-        .await
-        .unwrap()
-        .0;
+    assert!(fx.native.calls.lock().await.is_empty());
+    let first = call_action_ok("deleteThread", &fx.state, &fx.headers, &payload).await;
     assert_eq!(first["state"], "completed");
     assert_eq!(first["result"]["deleted"], true);
     assert_eq!(
-        invoke(state.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap()
-            .0,
+        call_action_ok("deleteThread", &fx.state, &fx.headers, &payload).await,
         first
     );
     assert_eq!(
-        invoke(
-            state.clone(),
-            headers.clone(),
+        call_action_err_code(
+            "deleteThread",
+            &fx.state,
+            fx.headers.clone(),
             json!({"threadId":"fedcba98-7654-4321-8abc-0123456789ab"})
         )
-        .await
-        .unwrap_err()
-        .status_code(),
+        .await,
         409
     );
     assert_eq!(
-        *native.calls.lock().await,
+        *fx.native.calls.lock().await,
         vec![("deleteThread".to_string(), payload.clone())]
     );
-    *native.result.lock().await = json!({"ok":false,"threadId":thread_id,"outcomeUnknown":true});
-    headers.insert("idempotency-key", HeaderValue::from_static("delete-2"));
-    let unknown = invoke(state.clone(), headers.clone(), payload.clone())
-        .await
-        .unwrap()
-        .0;
+    *fx.native.result.lock().await = json!({"ok":false,"threadId":thread_id,"outcomeUnknown":true});
+    fx.headers
+        .insert("idempotency-key", HeaderValue::from_static("delete-2"));
+    let unknown = call_action_ok("deleteThread", &fx.state, &fx.headers, &payload).await;
     assert_eq!(unknown["state"], "unknown");
     assert_eq!(
-        invoke(state.clone(), headers.clone(), payload.clone())
-            .await
-            .unwrap()
-            .0,
+        call_action_ok("deleteThread", &fx.state, &fx.headers, &payload).await,
         unknown
     );
-    assert_eq!(native.calls.lock().await.len(), 2);
-    *native.result.lock().await = json!({"ok":true,"threadId":thread_id,"deleted":true,"status":"partial","message":"mock 最近列表更新失败"});
-    headers.insert("idempotency-key", HeaderValue::from_static("delete-3"));
-    let partial = invoke(state.clone(), headers.clone(), payload.clone())
-        .await
-        .unwrap()
-        .0;
+    assert_eq!(fx.native.calls.lock().await.len(), 2);
+    *fx.native.result.lock().await = json!({"ok":true,"threadId":thread_id,"deleted":true,"status":"partial","message":"mock 最近列表更新失败"});
+    fx.headers
+        .insert("idempotency-key", HeaderValue::from_static("delete-3"));
+    let partial = call_action_ok("deleteThread", &fx.state, &fx.headers, &payload).await;
     assert_eq!(partial["state"], "completed");
     assert_eq!(partial["result"]["status"], "partial");
-    controller.auth.lock_state().await.devices.clear();
+    fx.controller.auth.lock_state().await.devices.clear();
     assert_eq!(
-        invoke(state, headers, payload)
-            .await
-            .unwrap_err()
-            .status_code(),
+        call_action_err_code("deleteThread", &fx.state, fx.headers, payload).await,
         401
     );
-    assert_eq!(native.calls.lock().await.len(), 3);
+    assert_eq!(fx.native.calls.lock().await.len(), 3);
 }
 
 #[test]
 fn claude_question_answer_images_use_authorized_image_urls() {
     let directory = tempfile::tempdir().unwrap();
     let controller = HarnessController::new(directory.path().to_owned()).unwrap();
-    let mut encoded = Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut encoded, ImageFormat::Png)
-        .unwrap();
     let data_url = format!(
         "data:image/png;base64,{}",
-        STANDARD.encode(encoded.get_ref())
+        STANDARD.encode(encode_solid_rgb_png(1, 1))
     );
     let question = |tool: &str| {
         json!({"scope":"items","data":[{"id":"q1","type":"dynamicToolCall","source":"claude",
@@ -1417,13 +1260,9 @@ fn goal_composer_payload_requires_explicit_mode_and_validated_inputs() {
             "field: {field}"
         );
     }
-    let mut image_bytes = Cursor::new(Vec::new());
-    image::RgbaImage::new(1, 1)
-        .write_to(&mut image_bytes, ImageFormat::Png)
-        .unwrap();
-    let bytes = image_bytes.into_inner();
+    let bytes = encode_solid_rgb_png(1, 1);
     let image = json!({"name":"sample.png","mime":"image/png","size":bytes.len(),
-        "dataUrl":format!("data:image/png;base64,{}",STANDARD.encode(bytes))});
+        "dataUrl":format!("data:image/png;base64,{}", STANDARD.encode(bytes))});
     let mut images_only =
         json!({"threadId":"existing-thread","goalMode":true,"prompt":"","images":[image]});
     assert!(validate_goal_composer_payload("setGoal", &images_only).is_ok());
@@ -1438,99 +1277,29 @@ fn goal_composer_payload_requires_explicit_mode_and_validated_inputs() {
 
 #[tokio::test]
 async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_receipts() {
-    let temp_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
-    std::fs::create_dir_all(&temp_root).unwrap();
-    let directory = tempfile::Builder::new()
-        .prefix("goal-composer-route-")
-        .tempdir_in(temp_root)
-        .unwrap();
-    install_test_access_key(directory.path());
-    let native = Arc::new(RecordingActionBridge {
-        calls: Mutex::new(Vec::new()),
-        result: Mutex::new(json!({
+    let mut fx = setup_recording_route_fixture(
+        "goal-composer-route-",
+        json!({
             "ok":true,"threadId":"existing-thread",
             "goalSubmission":{"action":"setGoal","phase":"complete","threadId":"existing-thread",
                 "firstTurnAccepted":false,"goalSet":"succeeded"}
-        })),
-    });
-    let controller =
-        HarnessController::with_test_backend(native.clone(), directory.path().to_path_buf())
-            .unwrap();
-    controller.publish_access_policy(&RemoteAccessSettings {
-        enabled: true,
-        ..RemoteAccessSettings::default()
-    });
-    controller.tunnel.set_running(true);
-    controller.engines.set_harness_connected(true);
-    {
-        let mut auth = controller.auth.lock_state().await;
-        let key_id = auth.access_key.as_ref().unwrap().id.clone();
-        auth.devices.push(Device {
-            id: "goal-test-device".into(),
-            name: "隔离目标测试".into(),
-            token_hash: sha256_hex("goal-test-cookie"),
-            client_id_hash: String::new(),
-            created_at_ms: now_ms(),
-            expires_at_ms: now_ms() + 60_000,
-            last_seen_at_ms: now_ms(),
-            key_id,
-            public_origin: None,
-        });
-    }
-    let state = WebState {
-        desktop: false,
-        controller: controller.clone(),
-        settings: RemoteAccessSettings::default(),
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::COOKIE,
-        HeaderValue::from_static("elves_device=goal-test-cookie"),
-    );
-    headers.insert("idempotency-key", HeaderValue::from_static("goal-1"));
+        }),
+        "goal-test-device",
+        "隔离目标测试",
+        "goal-test-cookie",
+        true,
+        Some("goal-1"),
+    )
+    .await;
     let payload = json!({"threadId":"existing-thread","prompt":"完成目标","goalMode":true});
-    let invoke = |state, action_name: &str, headers, payload| {
-        action(
-            State(state),
-            Path(action_name.to_string()),
-            headers,
-            Json(payload),
-        )
-    };
+    assert_action_auth_readonly_and_idempotency_guards("setGoal", &fx.state, &fx.headers, &payload)
+        .await;
     assert_eq!(
-        invoke(state.clone(), "setGoal", HeaderMap::new(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        401
-    );
-    let mut read_only = state.clone();
-    read_only.settings.read_only = true;
-    assert_eq!(
-        invoke(read_only, "setGoal", headers.clone(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        403
-    );
-    assert_eq!(
-        invoke(state.clone(), "send", headers.clone(), payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
+        call_action_err_code("send", &fx.state, fx.headers.clone(), payload.clone()).await,
         400
     );
-    let mut no_id = headers.clone();
-    no_id.remove("idempotency-key");
-    assert_eq!(
-        invoke(state.clone(), "setGoal", no_id, payload.clone())
-            .await
-            .unwrap_err()
-            .status_code(),
-        400
-    );
-    assert!(native.calls.lock().await.is_empty());
-    let capabilities = session(State(state.clone()), headers.clone())
+    assert!(fx.native.calls.lock().await.is_empty());
+    let capabilities = session(State(fx.state.clone()), fx.headers.clone())
         .await
         .unwrap()
         .0;
@@ -1539,59 +1308,45 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
     assert!(capabilities["toolRuntime"]["verification"].is_string());
     assert!(capabilities["toolRuntime"]["paths"].is_object());
     assert_eq!(capabilities["toolRuntime"]["available"]["nodeRepl"], true);
-    let completed = invoke(state.clone(), "setGoal", headers.clone(), payload.clone())
-        .await
-        .unwrap()
-        .0;
+    let completed = call_action_ok("setGoal", &fx.state, &fx.headers, &payload).await;
     assert_eq!(completed["state"], "completed");
     assert_eq!(
-        invoke(state.clone(), "setGoal", headers.clone(), payload.clone())
-            .await
-            .unwrap()
-            .0,
+        call_action_ok("setGoal", &fx.state, &fx.headers, &payload).await,
         completed
     );
     let mut changed = payload.clone();
     changed["prompt"] = json!("另一个目标");
     assert_eq!(
-        invoke(state.clone(), "setGoal", headers.clone(), changed)
-            .await
-            .unwrap_err()
-            .status_code(),
+        call_action_err_code("setGoal", &fx.state, fx.headers.clone(), changed).await,
         409
     );
-    assert_eq!(native.calls.lock().await.len(), 1);
+    assert_eq!(fx.native.calls.lock().await.len(), 1);
     let unknown = json!({
         "ok":false,"outcomeUnknown":true,"threadId":"new-thread",
         "goalSubmission":{"action":"create","phase":"goalSet","threadId":"new-thread",
             "firstTurnAccepted":true,"goalSet":"unknown"}
     });
-    *native.result.lock().await = unknown.clone();
-    headers.insert("idempotency-key", HeaderValue::from_static("goal-2"));
+    *fx.native.result.lock().await = unknown.clone();
+    fx.headers
+        .insert("idempotency-key", HeaderValue::from_static("goal-2"));
     let creating = json!({"projectId":"project1","prompt":"新目标","goalMode":true});
-    let first = invoke(state.clone(), "create", headers.clone(), creating.clone())
-        .await
-        .unwrap()
-        .0;
+    let first = call_action_ok("create", &fx.state, &fx.headers, &creating).await;
     assert_eq!(first["state"], "unknown");
     assert_eq!(first["result"], unknown);
     assert_eq!(
-        invoke(state.clone(), "create", headers.clone(), creating)
-            .await
-            .unwrap()
-            .0,
+        call_action_ok("create", &fx.state, &fx.headers, &creating).await,
         first
     );
     let reread = receipt(
-        State(state.clone()),
+        State(fx.state.clone()),
         Path("goal-2".to_owned()),
-        headers.clone(),
+        fx.headers.clone(),
     )
     .await
     .unwrap()
     .0;
     assert_eq!(reread, first);
-    assert_eq!(native.calls.lock().await.len(), 2);
+    assert_eq!(fx.native.calls.lock().await.len(), 2);
     let control = json!({"threadId":"existing-thread","objective":"完成目标",
         "expectedCreatedAt":123,"expectedObjective":"完成目标","expectedStatus":"active",
         "operation":"pause"});
@@ -1607,15 +1362,12 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
         let mut invalid = control.clone();
         invalid[field] = value;
         assert_eq!(
-            invoke(state.clone(), "updateGoal", headers.clone(), invalid)
-                .await
-                .unwrap_err()
-                .status_code(),
+            call_action_err_code("updateGoal", &fx.state, fx.headers.clone(), invalid).await,
             400,
             "invalid goal control: {field}"
         );
     }
-    assert_eq!(native.calls.lock().await.len(), 2);
+    assert_eq!(fx.native.calls.lock().await.len(), 2);
     for (index, (operation, status)) in [
         ("edit", "active"),
         ("pause", "active"),
@@ -1629,35 +1381,19 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
         let mut payload = control.clone();
         payload["operation"] = json!(operation);
         payload["expectedStatus"] = json!(status);
-        *native.result.lock().await = json!({"ok":true,"threadId":"existing-thread",
+        *fx.native.result.lock().await = json!({"ok":true,"threadId":"existing-thread",
             "goal":if operation == "delete" { Value::Null } else { json!({"status":status}) }});
-        headers.insert(
+        fx.headers.insert(
             "idempotency-key",
             HeaderValue::from_str(&format!("goal-control-{index}")).unwrap(),
         );
-        let completed = invoke(
-            state.clone(),
-            "updateGoal",
-            headers.clone(),
-            payload.clone(),
-        )
-        .await
-        .unwrap()
-        .0;
+        let completed = call_action_ok("updateGoal", &fx.state, &fx.headers, &payload).await;
         assert_eq!(completed["state"], "completed", "{operation}");
         assert_eq!(
-            invoke(
-                state.clone(),
-                "updateGoal",
-                headers.clone(),
-                payload.clone()
-            )
-            .await
-            .unwrap()
-            .0,
+            call_action_ok("updateGoal", &fx.state, &fx.headers, &payload).await,
             completed
         );
-        let calls = native.calls.lock().await;
+        let calls = fx.native.calls.lock().await;
         assert_eq!(calls.len(), index + 3);
         assert_eq!(calls.last().unwrap(), &("updateGoal".to_string(), payload));
     }

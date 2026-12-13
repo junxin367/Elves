@@ -1,6 +1,8 @@
 //! 多协议聚合网关集成测试：覆盖四协议并发探测、同协议透传、跨协议流式/非流式翻译、
 //! Claude `MessagesFirst`、`unfit` 单请求内自动降级、聚合故障转移、429 原样透传与 `/v1/models` 聚合。
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -8,43 +10,145 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use elves_core::gateway::Gateway;
-use elves_core::gateway::detect::probe_upstream_protocols;
-use elves_core::gateway::upstream_ws::UpstreamWsConfig;
-use elves_core::protocol_server::{LocalProxyRuntime, start_with_gateway_on_port};
-use elves_core::settings::{
-    AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, BackendSettings,
-    DetectedProtocolEndpoint, RelayProfile, RelayProtocol, SettingsStore,
+use axum::routing::{MethodRouter, get, post};
+use common::{
+    anthropic_error_response, anthropic_message_json, chat_completion_json, detected_endpoint,
+    failover_aggregate_settings, local_test_client, post_json, relay_profile,
+    responses_completed_json, responses_user_msg, single_relay_settings, spawn_mock_upstream,
+    spawn_test_gateway,
 };
+use elves_core::gateway::anthropic::{
+    AnthropicStreamDecoder, AnthropicStreamEncoder, decode_anthropic_usage,
+    decode_request as decode_anthropic_request, encode_request as encode_anthropic_request,
+};
+use elves_core::gateway::chat::{
+    ChatStreamDecoder, decode_request as decode_chat_request, encode_request as encode_chat_request,
+};
+use elves_core::gateway::detect::probe_upstream_protocols;
+use elves_core::gateway::gemini::{
+    GeminiStreamDecoder, decode_response as decode_gemini_response,
+    encode_request as encode_gemini_request,
+};
+use elves_core::gateway::ir::{
+    IrEvent, IrMessage, IrPart, IrRequest, IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool,
+    IrToolResultContent, IrUsage, ProtocolCodecContext, remember_gemini_thought_signature,
+};
+use elves_core::gateway::responses::{
+    ResponsesStreamDecoder, ResponsesStreamEncoder, decode_request as decode_responses_request,
+    encode_request as encode_responses_request, encode_response_with_context,
+    encode_responses_usage,
+};
+use elves_core::settings::RelayProtocol;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-fn local_test_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().unwrap()
+fn ir_text_msg(role: IrRole, text: &str) -> IrMessage {
+    IrMessage {
+        role,
+        parts: vec![IrPart::Text {
+            text: text.into(),
+            cache_control: None,
+        }],
+    }
 }
 
-async fn spawn_mock_upstream(router: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+fn ir_request_with_effort(model: &str, effort: &str, messages: Vec<IrMessage>) -> IrRequest {
+    IrRequest {
+        model: model.into(),
+        reasoning_effort: Some(effort.into()),
+        messages,
+        ..Default::default()
+    }
+}
+
+fn empty_obj_schema() -> Value {
+    json!({"type": "object", "properties": {}})
+}
+
+fn fn_tool_json(name: &str, parameters: Value) -> Value {
+    json!({"type": "function", "name": name, "parameters": parameters})
+}
+
+fn custom_tool_json(name: &str, description: &str) -> Value {
+    json!({"type": "custom", "name": name, "description": description})
+}
+
+fn namespace_tool_json(name: &str, description: Option<&str>, tools: Vec<Value>) -> Value {
+    let mut obj = json!({"type": "namespace", "name": name, "tools": tools});
+    if let Some(desc) = description {
+        obj["description"] = json!(desc);
+    }
+    obj
+}
+
+fn input_file_part(filename: &str, file_data: &str) -> Value {
+    json!({"type": "input_file", "filename": filename, "file_data": file_data})
+}
+
+fn encode_responses_effort_to_chat(model: &str, effort: &str) -> Value {
+    let ir = decode_responses_request(&json!({
+        "model": model,
+        "reasoning": {"effort": effort},
+        "input": "hi"
+    }))
+    .unwrap();
+    encode_chat_request(&ir)
+}
+
+async fn post_simple_anthropic_message(
+    client: &reqwest::Client,
+    proxy_base: &str,
+    content: &str,
+) -> reqwest::Response {
+    post_json(
+        client,
+        &format!("{proxy_base}/v1/messages"),
+        &json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": content}]
+        }),
+    )
+    .await
+}
+
+async fn post_responses_text_turn(
+    client: &reqwest::Client,
+    proxy_base: &str,
+    model: &str,
+    effort: Option<&str>,
+    tools: Option<Value>,
+) -> reqwest::Response {
+    let mut body = json!({
+        "model": model,
+        "input": [responses_user_msg("hi")],
+        "stream": false
     });
-    (format!("http://{addr}"), handle)
+    if let Some(effort) = effort {
+        body["reasoning"] = json!({"effort": effort});
+    }
+    if let Some(tools) = tools {
+        body["tools"] = tools;
+    }
+    post_json(client, &format!("{proxy_base}/v1/responses"), &body).await
 }
 
-async fn spawn_test_gateway(
-    settings: BackendSettings,
-) -> (tempfile::TempDir, String, Arc<Gateway>, LocalProxyRuntime) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SettingsStore::new(dir.path().join("settings.json"));
-    store.save(&settings).unwrap();
-    let gateway = Gateway::with_config(store, UpstreamWsConfig::default(), false);
-    let runtime = start_with_gateway_on_port(&settings, 0, Arc::clone(&gateway))
-        .await
-        .unwrap();
-    let proxy_base = format!("http://{}", runtime.bound_addr());
-    (dir, proxy_base, gateway, runtime)
+fn recording_post_route<F>(
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    path: &'static str,
+    responder: F,
+) -> MethodRouter
+where
+    F: Fn(Value) -> Response + Clone + Send + Sync + 'static,
+{
+    post(move |axum::Json(body): axum::Json<Value>| {
+        let seen = seen.clone();
+        let responder = responder.clone();
+        async move {
+            seen.lock().await.push((path.to_string(), body.clone()));
+            responder(body)
+        }
+    })
 }
 
 #[tokio::test]
@@ -110,15 +214,13 @@ async fn concurrent_four_protocol_probe_normalizes_paths_retries_v1_and_rejects_
         );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let profile = RelayProfile {
-        id: "probe-relay".into(),
-        name: "探测测试".into(),
-        base_url: format!("{origin}/proxy"),
-        api_key: "sk-probe".into(),
-        enabled: true,
-        weight: 1,
-        ..RelayProfile::default()
-    };
+    let profile = relay_profile(
+        "probe-relay",
+        "探测测试",
+        format!("{origin}/proxy"),
+        "sk-probe",
+        Vec::new(),
+    );
 
     let results = probe_upstream_protocols(&profile, None).await.unwrap();
     assert_eq!(results.len(), 4);
@@ -160,15 +262,13 @@ async fn anthropic_inbound_passthrough_and_count_tokens_work_end_to_end() {
                         {
                             guard.push(("anthropic-beta".into(), v.into()));
                         }
-                        axum::Json(json!({
-                            "id": "msg_pass_1",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": body["model"],
-                            "content": [{"type": "text", "text": "hello from anthropic"}],
-                            "stop_reason": "end_turn",
-                            "usage": {"input_tokens": 12, "output_tokens": 5}
-                        }))
+                        axum::Json(anthropic_message_json(
+                            "msg_pass_1",
+                            Some(body["model"].clone()),
+                            "hello from anthropic",
+                            12,
+                            5,
+                        ))
                     }
                 },
             ),
@@ -179,18 +279,13 @@ async fn anthropic_inbound_passthrough_and_count_tokens_work_end_to_end() {
         );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "ant".into(),
-            name: "Anthropic 渠道".into(),
-            base_url: format!("{origin}/v1"),
-            api_key: "sk-ant-secret".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "ant".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "ant",
+        "Anthropic 渠道",
+        format!("{origin}/v1"),
+        "sk-ant-secret",
+        Vec::new(),
+    );
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
     let client = local_test_client();
@@ -270,32 +365,21 @@ async fn claude_on_responses_inbound_auto_routes_to_anthropic_and_translates_sse
     );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "multi".into(),
-            name: "多协议渠道".into(),
-            base_url: origin,
-            api_key: "sk-multi".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "multi".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings("multi", "多协议渠道", origin, "sk-multi", Vec::new());
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = local_test_client()
-        .post(format!("{proxy_base}/v1/responses"))
-        .json(&json!({
+    let resp = post_json(
+        &local_test_client(),
+        &format!("{proxy_base}/v1/responses"),
+        &json!({
             "model": "claude-opus-4-6",
             "instructions": "Be concise.",
             "input": [{"role": "user", "content": [{"type": "input_text", "text": "Say hi"}]}],
             "reasoning": {"effort": "high"},
             "stream": true
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
 
     assert_eq!(resp.status().as_u16(), 200);
     let sse_text = resp.text().await.unwrap();
@@ -336,31 +420,20 @@ async fn responses_to_gemini_4_neon_maps_xhigh_thinking_level_and_streams_sse() 
     );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "gem".into(),
-            name: "Gemini 渠道".into(),
-            base_url: origin,
-            api_key: "sk-gem".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "gem".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings("gem", "Gemini 渠道", origin, "sk-gem", Vec::new());
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = local_test_client()
-        .post(format!("{proxy_base}/v1/responses"))
-        .json(&json!({
+    let resp = post_json(
+        &local_test_client(),
+        &format!("{proxy_base}/v1/responses"),
+        &json!({
             "model": "gemini-4-neon",
             "input": "hello",
             "reasoning": {"effort": "xhigh"},
             "stream": true
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(resp.status().as_u16(), 200);
     let text = resp.text().await.unwrap();
     assert!(text.contains("deep thought"));
@@ -425,33 +498,28 @@ async fn wrong_endpoint_marks_unfit_and_switches_protocol_within_same_request() 
         );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "relay-1".into(),
-            name: "自动降级测试".into(),
-            base_url: format!("{origin}/v1"),
-            api_key: "sk-1".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "relay-1".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "relay-1",
+        "自动降级测试",
+        format!("{origin}/v1"),
+        "sk-1",
+        Vec::new(),
+    );
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
     let client = local_test_client();
 
     // 第一次请求：Chat 入站 -> Chat 上游返回 WrongEndpoint -> 单次请求内自动切 Responses 并翻译回 Chat JSON！
-    let first = client
-        .post(format!("{proxy_base}/v1/chat/completions"))
-        .json(&json!({
+    let first = post_json(
+        &client,
+        &format!("{proxy_base}/v1/chat/completions"),
+        &json!({
             "model": "custom-model",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(first.status().as_u16(), 200);
     let first_json: Value = first.json().await.unwrap();
     assert_eq!(
@@ -462,16 +530,16 @@ async fn wrong_endpoint_marks_unfit_and_switches_protocol_within_same_request() 
     assert_eq!(responses_hits.load(Ordering::SeqCst), 1);
 
     // 第二次请求：Chat 已在 unfit 表中，应直接跳过 Chat，直奔 Responses！
-    let second = client
-        .post(format!("{proxy_base}/v1/chat/completions"))
-        .json(&json!({
+    let second = post_json(
+        &client,
+        &format!("{proxy_base}/v1/chat/completions"),
+        &json!({
             "model": "custom-model",
             "messages": [{"role": "user", "content": "hi again"}],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(second.status().as_u16(), 200);
     assert_eq!(chat_hits.load(Ordering::SeqCst), 1);
     assert_eq!(responses_hits.load(Ordering::SeqCst), 2);
@@ -557,60 +625,36 @@ async fn aggregate_fails_over_on_503_but_passes_through_429_untouched_and_merges
 
     let (p_origin, _p_task) = spawn_mock_upstream(primary_router).await;
     let (b_origin, _b_task) = spawn_mock_upstream(backup_router).await;
-
-    let settings = BackendSettings {
-        relay_profiles: vec![
-            RelayProfile {
-                id: "p1".into(),
-                name: "主渠道".into(),
-                base_url: format!("{p_origin}/v1"),
-                api_key: "sk-1".into(),
-                enabled: true,
-                detected_protocols: vec![DetectedProtocolEndpoint {
-                    protocol: RelayProtocol::Responses,
-                    base_url: format!("{p_origin}/v1"),
-                    supported: true,
-                    status_code: Some(200),
-                    latency_ms: Some(10),
-                    message: String::new(),
-                }],
-                ..RelayProfile::default()
-            },
-            RelayProfile {
-                id: "p2".into(),
-                name: "备渠道".into(),
-                base_url: format!("{b_origin}/v1"),
-                api_key: "sk-2".into(),
-                enabled: true,
-                detected_protocols: vec![DetectedProtocolEndpoint {
-                    protocol: RelayProtocol::Responses,
-                    base_url: format!("{b_origin}/v1"),
-                    supported: true,
-                    status_code: Some(200),
-                    latency_ms: Some(10),
-                    message: String::new(),
-                }],
-                ..RelayProfile::default()
-            },
+    let p_base = format!("{p_origin}/v1");
+    let b_base = format!("{b_origin}/v1");
+    let settings = failover_aggregate_settings(
+        "agg-1",
+        "主备聚合",
+        vec![
+            relay_profile(
+                "p1",
+                "主渠道",
+                &p_base,
+                "sk-1",
+                vec![detected_endpoint(
+                    RelayProtocol::Responses,
+                    &p_base,
+                    Some(10),
+                )],
+            ),
+            relay_profile(
+                "p2",
+                "备渠道",
+                &b_base,
+                "sk-2",
+                vec![detected_endpoint(
+                    RelayProtocol::Responses,
+                    &b_base,
+                    Some(10),
+                )],
+            ),
         ],
-        aggregate_relay_profiles: vec![AggregateRelayProfile {
-            id: "agg-1".into(),
-            name: "主备聚合".into(),
-            strategy: AggregateRelayStrategy::Failover,
-            members: vec![
-                AggregateRelayMember {
-                    relay_id: "p1".into(),
-                    weight: 1,
-                },
-                AggregateRelayMember {
-                    relay_id: "p2".into(),
-                    weight: 1,
-                },
-            ],
-        }],
-        active_aggregate_relay_id: "agg-1".into(),
-        ..BackendSettings::default()
-    };
+    );
 
     let (_dir, proxy_base, gw, runtime) = spawn_test_gateway(settings).await;
     let client = reqwest::Client::builder()
@@ -724,34 +768,25 @@ async fn stale_detected_protocols_are_ignored_after_base_url_change() {
     let (new_origin, _t2) = spawn_mock_upstream(new_router).await;
 
     // 模拟用户改了 base_url 到 new_origin，但配置文件里残留了指向 old_origin 的旧 detected_protocols。
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "edited".into(),
-            name: "已改地址渠道".into(),
-            base_url: format!("{new_origin}/v1"),
-            api_key: "sk-new-secret".into(),
-            enabled: true,
-            detected_protocols: vec![DetectedProtocolEndpoint {
-                protocol: RelayProtocol::Responses,
-                base_url: format!("{old_origin}/v1"),
-                supported: true,
-                status_code: Some(200),
-                latency_ms: Some(10),
-                message: String::new(),
-            }],
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "edited".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "edited",
+        "已改地址渠道",
+        format!("{new_origin}/v1"),
+        "sk-new-secret",
+        vec![detected_endpoint(
+            RelayProtocol::Responses,
+            format!("{old_origin}/v1"),
+            Some(10),
+        )],
+    );
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = local_test_client()
-        .post(format!("{proxy_base}/v1/responses"))
-        .json(&json!({"model": "gpt-5.4", "input": "ping", "stream": false}))
-        .send()
-        .await
-        .unwrap();
+    let resp = post_json(
+        &local_test_client(),
+        &format!("{proxy_base}/v1/responses"),
+        &json!({"model": "gpt-5.4", "input": "ping", "stream": false}),
+    )
+    .await;
     assert_eq!(resp.status().as_u16(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["output"][0]["content"][0]["text"], "NEW");
@@ -780,25 +815,20 @@ async fn unprobed_chat_only_relay_recovers_from_404_and_gemini_never_sends_autho
         }),
     );
     let (chat_origin, _t1) = spawn_mock_upstream(chat_only_router).await;
-    let settings_chat = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "unprobed-chat".into(),
-            name: "未探测纯 Chat 中转".into(),
-            base_url: format!("{chat_origin}/v1"),
-            api_key: "sk-chat".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "unprobed-chat".into(),
-        ..BackendSettings::default()
-    };
+    let settings_chat = single_relay_settings(
+        "unprobed-chat",
+        "未探测纯 Chat 中转",
+        format!("{chat_origin}/v1"),
+        "sk-chat",
+        Vec::new(),
+    );
     let (_d1, proxy_chat, _gw1, rt1) = spawn_test_gateway(settings_chat).await;
-    let r = local_test_client()
-        .post(format!("{proxy_chat}/v1/responses"))
-        .json(&json!({"model": "gpt-5.4", "input": "hi", "stream": false}))
-        .send()
-        .await
-        .unwrap();
+    let r = post_json(
+        &local_test_client(),
+        &format!("{proxy_chat}/v1/responses"),
+        &json!({"model": "gpt-5.4", "input": "hi", "stream": false}),
+    )
+    .await;
     assert_eq!(r.status().as_u16(), 200);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["output"][0]["content"][0]["text"], "ok-from-chat");
@@ -831,33 +861,20 @@ async fn unprobed_chat_only_relay_recovers_from_404_and_gemini_never_sends_autho
         }),
     );
     let (gem_origin, _t2) = spawn_mock_upstream(gemini_router).await;
-    let settings_gem = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "gem-auth".into(),
-            name: "Gemini 认证".into(),
-            base_url: gem_origin,
-            api_key: "AIza-test".into(),
-            enabled: true,
-            detected_protocols: vec![DetectedProtocolEndpoint {
-                protocol: RelayProtocol::Gemini,
-                base_url: String::new(),
-                supported: true,
-                status_code: Some(200),
-                latency_ms: Some(5),
-                message: String::new(),
-            }],
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "gem-auth".into(),
-        ..BackendSettings::default()
-    };
+    let settings_gem = single_relay_settings(
+        "gem-auth",
+        "Gemini 认证",
+        gem_origin,
+        "AIza-test",
+        vec![detected_endpoint(RelayProtocol::Gemini, "", Some(5))],
+    );
     let (_d2, proxy_gem, _gw2, rt2) = spawn_test_gateway(settings_gem).await;
-    let gr = local_test_client()
-        .post(format!("{proxy_gem}/v1/chat/completions"))
-        .json(&json!({"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
-        .send()
-        .await
-        .unwrap();
+    let gr = post_json(
+        &local_test_client(),
+        &format!("{proxy_gem}/v1/chat/completions"),
+        &json!({"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}], "stream": false}),
+    )
+    .await;
     assert_eq!(gr.status().as_u16(), 200);
     assert_eq!(saw_auth_header.load(Ordering::SeqCst), 0);
     assert_eq!(saw_goog_key.load(Ordering::SeqCst), 1);
@@ -878,64 +895,42 @@ async fn anthropic_both_auth_refused_auto_falls_back_to_api_key_only_and_caches(
                 let has_auth = headers.contains_key("authorization");
                 sa.lock().await.push((has_key, has_auth));
                 if has_key && has_auth {
-                    return (
+                    return anthropic_error_response(
                         StatusCode::UNAUTHORIZED,
-                        axum::Json(json!({
-                            "type": "error",
-                            "error": {
-                                "type": "authentication_error",
-                                "message": "Cannot use both Authorization header and x-api-key"
-                            }
-                        })),
-                    )
-                        .into_response();
+                        "authentication_error",
+                        "Cannot use both Authorization header and x-api-key",
+                    );
                 }
-                axum::Json(json!({
-                    "id": "msg_single_auth",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": "auth-ok"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 5, "output_tokens": 3}
-                }))
+                axum::Json(anthropic_message_json(
+                    "msg_single_auth",
+                    None,
+                    "auth-ok",
+                    5,
+                    3,
+                ))
                 .into_response()
             }
         }),
     );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "strict-ant".into(),
-            name: "严格认证 Anthropic 中转".into(),
-            base_url: origin,
-            api_key: "sk-ant-only".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "strict-ant".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "strict-ant",
+        "严格认证 Anthropic 中转",
+        origin,
+        "sk-ant-only",
+        Vec::new(),
+    );
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
     let client = local_test_client();
 
     // 第 1 次请求：双头被拒 401 -> 自动切换为仅 `x-api-key` 重试成功并缓存。
-    let r1 = client
-        .post(format!("{proxy_base}/v1/messages"))
-        .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
-        .send()
-        .await
-        .unwrap();
+    let r1 = post_simple_anthropic_message(&client, &proxy_base, "hi").await;
     assert_eq!(r1.status().as_u16(), 200);
 
     // 第 2 次请求：命中缓存，首跳即仅发 `x-api-key`，不再触发 401！
-    let r2 = client
-        .post(format!("{proxy_base}/v1/messages"))
-        .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "again"}]}))
-        .send()
-        .await
-        .unwrap();
+    let r2 = post_simple_anthropic_message(&client, &proxy_base, "again").await;
     assert_eq!(r2.status().as_u16(), 200);
 
     let attempts = seen_attempts.lock().await;
@@ -980,31 +975,25 @@ async fn inbound_gzip_zstd_double_v1_count_tokens_fallback_and_stream_required_s
         .route(
             "/v1/messages",
             post(|| async {
-                axum::Json(json!({
-                    "id": "msg_double_v1",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": "double-v1-ok"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 3, "output_tokens": 2}
-                }))
+                axum::Json(anthropic_message_json(
+                    "msg_double_v1",
+                    None,
+                    "double-v1-ok",
+                    3,
+                    2,
+                ))
             }),
         );
     // 故意不注册 `/v1/messages/count_tokens`（返回 404），验证本地估算兜底。
 
     let (origin, _up) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "combo".into(),
-            name: "组合边界测试".into(),
-            base_url: format!("{origin}/v1"),
-            api_key: "sk-combo".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "combo".into(),
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "combo",
+        "组合边界测试",
+        format!("{origin}/v1"),
+        "sk-combo",
+        Vec::new(),
+    );
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
     let client = local_test_client();
 
@@ -1109,67 +1098,29 @@ async fn aggregate_fails_over_on_401_and_preserves_429_ratelimit_headers() {
 
     let (o1, _t1) = spawn_mock_upstream(p1_router).await;
     let (o2, _t2) = spawn_mock_upstream(p2_router).await;
-    let settings = BackendSettings {
-        relay_profiles: vec![
-            RelayProfile {
-                id: "bad-key".into(),
-                name: "失效 Key".into(),
-                base_url: o1,
-                api_key: "sk-dead".into(),
-                enabled: true,
-                detected_protocols: vec![DetectedProtocolEndpoint {
-                    protocol: RelayProtocol::Anthropic,
-                    base_url: String::new(),
-                    supported: true,
-                    status_code: Some(200),
-                    latency_ms: Some(5),
-                    message: String::new(),
-                }],
-                ..RelayProfile::default()
-            },
-            RelayProfile {
-                id: "rate-limited".into(),
-                name: "限流备渠道".into(),
-                base_url: o2,
-                api_key: "sk-ok".into(),
-                enabled: true,
-                detected_protocols: vec![DetectedProtocolEndpoint {
-                    protocol: RelayProtocol::Anthropic,
-                    base_url: String::new(),
-                    supported: true,
-                    status_code: Some(200),
-                    latency_ms: Some(5),
-                    message: String::new(),
-                }],
-                ..RelayProfile::default()
-            },
+    let settings = failover_aggregate_settings(
+        "agg-401",
+        "401 容灾",
+        vec![
+            relay_profile(
+                "bad-key",
+                "失效 Key",
+                o1,
+                "sk-dead",
+                vec![detected_endpoint(RelayProtocol::Anthropic, "", Some(5))],
+            ),
+            relay_profile(
+                "rate-limited",
+                "限流备渠道",
+                o2,
+                "sk-ok",
+                vec![detected_endpoint(RelayProtocol::Anthropic, "", Some(5))],
+            ),
         ],
-        aggregate_relay_profiles: vec![AggregateRelayProfile {
-            id: "agg-401".into(),
-            name: "401 容灾".into(),
-            strategy: AggregateRelayStrategy::Failover,
-            members: vec![
-                AggregateRelayMember {
-                    relay_id: "bad-key".into(),
-                    weight: 1,
-                },
-                AggregateRelayMember {
-                    relay_id: "rate-limited".into(),
-                    weight: 1,
-                },
-            ],
-        }],
-        active_aggregate_relay_id: "agg-401".into(),
-        ..BackendSettings::default()
-    };
+    );
 
     let (_dir, proxy_base, _gw, runtime) = spawn_test_gateway(settings).await;
-    let resp = local_test_client()
-        .post(format!("{proxy_base}/v1/messages"))
-        .json(&json!({"model": "claude-sonnet-4-6", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
-        .send()
-        .await
-        .unwrap();
+    let resp = post_simple_anthropic_message(&local_test_client(), &proxy_base, "hi").await;
     // p1 返回 401 -> 聚合自动容灾到 p2 -> p2 返回 429 原样透传并保留 retry-after 与 anthropic-ratelimit-*！
     assert_eq!(resp.status().as_u16(), 429);
     assert_eq!(resp.headers().get("retry-after").unwrap(), "23");
@@ -1184,20 +1135,6 @@ async fn aggregate_fails_over_on_401_and_preserves_429_ratelimit_headers() {
 
 #[test]
 fn four_protocol_codec_edge_cases_custom_tools_gemini_schema_anthropic_stream_and_sig_isolation() {
-    use elves_core::gateway::anthropic::{
-        AnthropicStreamEncoder, encode_request as encode_anthropic_request,
-    };
-    use elves_core::gateway::chat::ChatStreamDecoder;
-    use elves_core::gateway::gemini::encode_request as encode_gemini_request;
-    use elves_core::gateway::ir::{
-        IrEvent, IrMessage, IrPart, IrRequest, IrRole, IrStopReason, IrSystemBlock, IrTool,
-        IrToolResultContent, IrUsage, remember_gemini_thought_signature,
-    };
-    use elves_core::gateway::responses::{
-        ResponsesStreamEncoder, decode_request as decode_responses_request,
-        encode_request as encode_responses_request,
-    };
-
     // 1) Codex `custom` (`apply_patch`) 工具跨协议包装与流式还原为 `custom_tool_call` + `response.custom_tool_call_input.done`。
     let custom_req_json = json!({
         "model": "claude-sonnet-4-5",
@@ -1512,63 +1449,54 @@ fn four_protocol_codec_edge_cases_custom_tools_gemini_schema_anthropic_stream_an
 
 #[test]
 fn codex_namespace_collaboration_long_names_tool_search_and_allowed_tools_roundtrip() {
-    use elves_core::gateway::anthropic::encode_request as encode_anthropic_request;
-    use elves_core::gateway::chat::encode_request as encode_chat_request;
-    use elves_core::gateway::gemini::encode_request as encode_gemini_request;
-    use elves_core::gateway::ir::{
-        IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext,
-    };
-    use elves_core::gateway::responses::{
-        decode_request as decode_responses_request, encode_response_with_context,
-    };
-
     let long_name = format!("mcp_super_long_tool_name_{}", "x".repeat(55));
+    let collab_params = json!({
+        "type": "object",
+        "properties": {
+            "message": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}, "encrypted": {"type": "string"}},
+                "required": ["text", "encrypted"]
+            }
+        }
+    });
+    let tools = vec![
+        namespace_tool_json(
+            "mcp__alpha",
+            None,
+            vec![fn_tool_json("search", empty_obj_schema())],
+        ),
+        namespace_tool_json(
+            "mcp__beta",
+            None,
+            vec![fn_tool_json("search", empty_obj_schema())],
+        ),
+        namespace_tool_json(
+            "mcp__editor",
+            None,
+            vec![custom_tool_json("apply_patch", "Edit patch")],
+        ),
+        namespace_tool_json(
+            "collaboration",
+            None,
+            vec![fn_tool_json("spawn_agent", collab_params)],
+        ),
+        fn_tool_json(&long_name, empty_obj_schema()),
+        json!({"type": "tool_search"}),
+    ];
+    let input = vec![
+        responses_user_msg("find and run"),
+        json!({"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": {"query": "extra"}}),
+        json!({
+            "type": "tool_search_output",
+            "call_id": "ts_1",
+            "tools": [fn_tool_json("dynamic_loaded_tool", empty_obj_schema())]
+        }),
+    ];
     let req_json = json!({
         "model": "claude-sonnet-4-6",
-        "tools": [
-            {
-                "type": "namespace",
-                "name": "mcp__alpha",
-                "tools": [{"type": "function", "name": "search", "parameters": {"type": "object", "properties": {}}}]
-            },
-            {
-                "type": "namespace",
-                "name": "mcp__beta",
-                "tools": [{"type": "function", "name": "search", "parameters": {"type": "object", "properties": {}}}]
-            },
-            {
-                "type": "namespace",
-                "name": "mcp__editor",
-                "tools": [{"type": "custom", "name": "apply_patch", "description": "Edit patch"}]
-            },
-            {
-                "type": "namespace",
-                "name": "collaboration",
-                "tools": [{
-                    "type": "function",
-                    "name": "spawn_agent",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "message": {
-                                "type": "object",
-                                "properties": {"text": {"type": "string"}, "encrypted": {"type": "string"}},
-                                "required": ["text", "encrypted"]
-                            }
-                        }
-                    }
-                }]
-            },
-            {"type": "function", "name": long_name, "parameters": {"type": "object", "properties": {}}},
-            {"type": "tool_search"}
-        ],
-        "input": [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "find and run"}]},
-            {"type": "tool_search_call", "call_id": "ts_1", "execution": "client", "arguments": {"query": "extra"}},
-            {"type": "tool_search_output", "call_id": "ts_1", "tools": [
-                {"type": "function", "name": "dynamic_loaded_tool", "parameters": {"type": "object", "properties": {}}}
-            ]}
-        ],
+        "tools": tools,
+        "input": input,
         "tool_choice": {
             "type": "allowed_tools",
             "mode": "required",
@@ -1695,18 +1623,6 @@ fn codex_namespace_collaboration_long_names_tool_search_and_allowed_tools_roundt
 
 #[test]
 fn web_search_all_directions_codex_to_anthropic_chat_and_claude_to_responses() {
-    use elves_core::gateway::anthropic::{
-        decode_request as decode_anthropic_request, encode_request as encode_anthropic_request,
-    };
-    use elves_core::gateway::chat::encode_request as encode_chat_request;
-    use elves_core::gateway::ir::{
-        IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext,
-    };
-    use elves_core::gateway::responses::{
-        decode_request as decode_responses_request, encode_request as encode_responses_request,
-        encode_response_with_context,
-    };
-
     // 1) Codex -> Claude（无 MCP fallback）：映射为原生 `web_search_20250305`，且强制 `tool_choice: web_search` 降级为 `auto`。
     let codex_no_mcp = json!({
         "model": "claude-sonnet-4-6",
@@ -1793,37 +1709,28 @@ fn web_search_all_directions_codex_to_anthropic_chat_and_claude_to_responses() {
 
 #[test]
 fn pdf_documents_all_directions_and_strict_file_id_and_server_state_guards() {
-    use elves_core::gateway::anthropic::{
-        decode_request as decode_anthropic_request, encode_request as encode_anthropic_request,
-    };
-    use elves_core::gateway::chat::encode_request as encode_chat_request;
-    use elves_core::gateway::gemini::encode_request as encode_gemini_request;
-    use elves_core::gateway::responses::{
-        decode_request as decode_responses_request, encode_request as encode_responses_request,
-    };
-
     // 1) Codex `input_file` PDF（消息 + 工具结果）-> Anthropic `document` + Gemini `inlineData` + Chat `file`
+    let user_with_pdf = json!({
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "summarize"},
+            input_file_part("report.pdf", "data:application/pdf;base64,JVBERi0xLjQ=")
+        ]
+    });
+    let tool_pdf_out = json!({
+        "type": "function_call_output",
+        "call_id": "fc_pdf",
+        "output": [input_file_part("tool.pdf", "data:application/pdf;base64,JVBERi0xLjU=")]
+    });
     let pdf_req = json!({
         "model": "claude-sonnet-4-6",
         "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "summarize"},
-                    {"type": "input_file", "filename": "report.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjQ="}
-                ]
-            },
+            user_with_pdf,
             {"type": "function_call", "call_id": "fc_pdf", "name": "fetch_pdf", "arguments": "{}"},
-            {
-                "type": "function_call_output",
-                "call_id": "fc_pdf",
-                "output": [
-                    {"type": "input_file", "filename": "tool.pdf", "file_data": "data:application/pdf;base64,JVBERi0xLjU="}
-                ]
-            }
+            tool_pdf_out
         ],
-        "tools": [{"type": "function", "name": "fetch_pdf", "parameters": {"type": "object"}}]
+        "tools": [fn_tool_json("fetch_pdf", json!({"type": "object"}))]
     });
     let ir = decode_responses_request(&pdf_req).unwrap();
     let ant = encode_anthropic_request(&ir).unwrap();
@@ -1891,19 +1798,6 @@ fn pdf_documents_all_directions_and_strict_file_id_and_server_state_guards() {
 
 #[test]
 fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage_ttl() {
-    use elves_core::gateway::anthropic::{
-        AnthropicStreamDecoder, decode_anthropic_usage, encode_request as encode_anthropic_request,
-    };
-    use elves_core::gateway::chat::{ChatStreamDecoder, encode_request as encode_chat_request};
-    use elves_core::gateway::gemini::{
-        GeminiStreamDecoder, decode_response as decode_gemini_response,
-        encode_request as encode_gemini_request,
-    };
-    use elves_core::gateway::ir::{IrEvent, IrMessage, IrPart, IrRequest, IrRole, IrStopReason};
-    use elves_core::gateway::responses::{
-        ResponsesStreamDecoder, ResponsesStreamEncoder, encode_responses_usage,
-    };
-
     // 1) 四协议异常断流（无终态标志提前 EOF）必须返回 IrEvent::Error，绝不伪造 Done！
     let mut ant_eof = AnthropicStreamDecoder::default();
     ant_eof.decode_frame(
@@ -2085,63 +1979,41 @@ fn stream_truncation_pause_turn_premature_eof_chat_split_tool_dialects_and_usage
         }
     ));
 
-    let carbon_body = encode_gemini_request(&IrRequest {
-        model: "gemini-4-carbon".into(),
-        reasoning_effort: Some("xhigh".into()),
-        messages: vec![IrMessage {
-            role: IrRole::User,
-            parts: vec![IrPart::Text {
-                text: "hi".into(),
-                cache_control: None,
-            }],
-        }],
-        ..Default::default()
-    });
-    assert_eq!(
-        carbon_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "HIGH"
-    );
-
-    let pro31_body = encode_gemini_request(&IrRequest {
-        model: "gemini-3.1-pro".into(),
-        reasoning_effort: Some("medium".into()),
-        messages: vec![IrMessage {
-            role: IrRole::User,
-            parts: vec![IrPart::Text {
-                text: "hi".into(),
-                cache_control: None,
-            }],
-        }],
-        ..Default::default()
-    });
-    assert_eq!(
-        pro31_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-        "MEDIUM"
-    );
+    for (case_name, model, effort, expected_level) in [
+        (
+            "gemini-4-carbon 钳位 xhigh",
+            "gemini-4-carbon",
+            "xhigh",
+            "HIGH",
+        ),
+        (
+            "gemini-3.1-pro 保留 medium",
+            "gemini-3.1-pro",
+            "medium",
+            "MEDIUM",
+        ),
+    ] {
+        let body = encode_gemini_request(&ir_request_with_effort(
+            model,
+            effort,
+            vec![ir_text_msg(IrRole::User, "hi")],
+        ));
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected_level,
+            "场景 {case_name} thinkingLevel 不匹配"
+        );
+    }
 
     // GLM-5.2 发往 Anthropic 端点按兼容规则发送纯 adaptive（不带 Claude 4.6+ 专属 display）且 xhigh -> max；
     // 发往 Chat 带 thinking.enabled + reasoning_effort: max，且中途 system 转 user！
-    let glm_ir = IrRequest {
-        model: "glm-5.2".into(),
-        reasoning_effort: Some("xhigh".into()),
-        messages: vec![
-            IrMessage {
-                role: IrRole::User,
-                parts: vec![IrPart::Text {
-                    text: "hi".into(),
-                    cache_control: None,
-                }],
-            },
-            IrMessage {
-                role: IrRole::System,
-                parts: vec![IrPart::Text {
-                    text: "mid rule".into(),
-                    cache_control: None,
-                }],
-            },
+    let glm_ir = ir_request_with_effort(
+        "glm-5.2",
+        "xhigh",
+        vec![
+            ir_text_msg(IrRole::User, "hi"),
+            ir_text_msg(IrRole::System, "mid rule"),
         ],
-        ..Default::default()
-    };
+    );
     let glm_ant = encode_anthropic_request(&glm_ir).unwrap();
     assert_eq!(glm_ant["thinking"], json!({"type": "adaptive"}));
     assert_eq!(glm_ant["output_config"]["effort"], "max");
@@ -2177,13 +2049,11 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
             let so = so.clone();
             async move {
                 so.lock().await.push(body);
-                axum::Json(json!({
-                    "id": "resp_gpt_clean",
-                    "object": "response",
-                    "status": "completed",
-                    "model": "gpt-5.4",
-                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "clean"}]}]
-                }))
+                axum::Json(responses_completed_json(
+                    "resp_gpt_clean",
+                    Some(json!("gpt-5.4")),
+                    "clean",
+                ))
             }
         }),
     );
@@ -2204,44 +2074,30 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
                     })
                 });
                 if has_thinking_block {
-                    return (
+                    return anthropic_error_response(
                         StatusCode::BAD_REQUEST,
-                        axum::Json(json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "Invalid signature in thinking block"
-                            }
-                        })),
-                    )
-                        .into_response();
+                        "invalid_request_error",
+                        "Invalid signature in thinking block",
+                    );
                 }
                 if body
                     .pointer("/output_config/effort")
                     .and_then(Value::as_str)
                     == Some("xhigh")
                 {
-                    return (
+                    return anthropic_error_response(
                         StatusCode::BAD_REQUEST,
-                        axum::Json(json!({
-                            "type": "error",
-                            "error": {
-                                "type": "invalid_request_error",
-                                "message": "Invalid output_config.effort: xhigh is not supported"
-                            }
-                        })),
-                    )
-                        .into_response();
+                        "invalid_request_error",
+                        "Invalid output_config.effort: xhigh is not supported",
+                    );
                 }
-                axum::Json(json!({
-                    "id": "msg_healed",
-                    "type": "message",
-                    "role": "assistant",
-                    "model": body["model"],
-                    "content": [{"type": "text", "text": "healed-ok"}],
-                    "stop_reason": "end_turn",
-                    "usage": {"input_tokens": 10, "output_tokens": 5}
-                }))
+                axum::Json(anthropic_message_json(
+                    "msg_healed",
+                    Some(body["model"].clone()),
+                    "healed-ok",
+                    10,
+                    5,
+                ))
                 .into_response()
             }
         }),
@@ -2251,35 +2107,30 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
     let (a_origin, _t2) = spawn_mock_upstream(anthropic_router).await;
 
     // 1) Responses 透传自动剥离 `elves-sig-v1:` 思考项并将 `gpt-5.4` 越界 `ultra` 钳位回 `xhigh`！
-    let settings_o = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "o1".into(),
-            name: "OpenAI 透传".into(),
-            base_url: format!("{o_origin}/v1"),
-            api_key: "sk-o".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "o1".into(),
-        ..BackendSettings::default()
-    };
+    let settings_o = single_relay_settings(
+        "o1",
+        "OpenAI 透传",
+        format!("{o_origin}/v1"),
+        "sk-o",
+        Vec::new(),
+    );
     let (_d1, proxy_o, _gw1, rt1) = spawn_test_gateway(settings_o).await;
-    let r_o = local_test_client()
-        .post(format!("{proxy_o}/v1/responses"))
-        .json(&json!({
+    let r_o = post_json(
+        &local_test_client(),
+        &format!("{proxy_o}/v1/responses"),
+        &json!({
             "model": "gpt-5.4",
             "reasoning": {"effort": "ultra"},
             "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                responses_user_msg("hi"),
                 {"type": "reasoning", "summary": [], "encrypted_content": "elves-sig-v1:{\"signature\":\"stale\"}"},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "prev"}]},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}
+                responses_user_msg("next")
             ],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(r_o.status().as_u16(), 200);
     let sent_o = seen_openai_bodies.lock().await;
     assert!(!sent_o[0].to_string().contains("elves-sig-v1:"));
@@ -2287,52 +2138,41 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
     rt1.shutdown().await;
 
     // 2) Anthropic 400 无效签名自动剥离思考重试 + 400 拒绝 `xhigh` 自动降档 `high` 重试并缓存！
-    let settings_a = BackendSettings {
-        relay_profiles: vec![RelayProfile {
-            id: "a1".into(),
-            name: "Anthropic 自愈".into(),
-            base_url: a_origin,
-            api_key: "sk-a".into(),
-            enabled: true,
-            ..RelayProfile::default()
-        }],
-        active_relay_id: "a1".into(),
-        ..BackendSettings::default()
-    };
+    let settings_a = single_relay_settings("a1", "Anthropic 自愈", a_origin, "sk-a", Vec::new());
     let (_d2, proxy_a, _gw2, rt2) = spawn_test_gateway(settings_a).await;
     let client = local_test_client();
-    let r_a1 = client
-        .post(format!("{proxy_a}/v1/responses"))
-        .json(&json!({
+    let r_a1 = post_json(
+        &client,
+        &format!("{proxy_a}/v1/responses"),
+        &json!({
             "model": "claude-opus-4-7",
             "reasoning": {"effort": "xhigh"},
             "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q1"}]},
+                responses_user_msg("q1"),
                 {"type": "reasoning", "summary": [{"type": "summary_text", "text": "old"}], "encrypted_content": "elves-sig-v1:{\"text\":\"old\",\"signature\":\"bad_sig\"}"},
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a1"}]},
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q2"}]}
+                responses_user_msg("q2")
             ],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(r_a1.status().as_u16(), 200);
     let r_a1_json: Value = r_a1.json().await.unwrap();
     assert_eq!(r_a1_json["output"][0]["content"][0]["text"], "healed-ok");
 
     // 第 2 次同模型请求应命中缓存直接发 `high`，1 次即成功！
-    let r_a2 = client
-        .post(format!("{proxy_a}/v1/responses"))
-        .json(&json!({
+    let r_a2 = post_json(
+        &client,
+        &format!("{proxy_a}/v1/responses"),
+        &json!({
             "model": "claude-opus-4-7",
             "reasoning": {"effort": "xhigh"},
             "input": "q3",
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(r_a2.status().as_u16(), 200);
     let attempts = ant_attempts.lock().await;
     assert_eq!(attempts.len(), 4); // 第 1 次：坏签名400 -> 剥离后 xhigh 400 -> 降档 high 200；第 2 次：直接 high 200！
@@ -2342,52 +2182,44 @@ async fn passthrough_strips_local_signatures_and_anthropic_400_self_heals_signat
 
 #[test]
 fn apply_patch_five_actions_builtin_tools_and_raw_custom_isolation_across_all_protocols() {
-    use elves_core::gateway::anthropic::encode_request as encode_anthropic_request;
-    use elves_core::gateway::chat::encode_request as encode_chat_request;
-    use elves_core::gateway::gemini::encode_request as encode_gemini_request;
-    use elves_core::gateway::ir::{
-        IrEvent, IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext,
-    };
-    use elves_core::gateway::responses::{
-        ResponsesStreamEncoder, decode_request as decode_responses_request,
-        encode_response_with_context,
-    };
-
     // 1) 命名空间内 `apply_patch` + 普通 `custom` + 内置代理 `local_shell` + `allowed_tools` 展开
+    let tools = vec![
+        namespace_tool_json(
+            "codex",
+            Some("Workspace tools"),
+            vec![
+                custom_tool_json("apply_patch", "Apply structured file patches"),
+                custom_tool_json("raw_script", "Run raw text"),
+            ],
+        ),
+        json!({"type": "local_shell", "description": "Execute shell"}),
+    ];
+    let patch_call = json!({
+        "type": "custom_tool_call",
+        "id": "ctc_patch_replace_file_call_h1",
+        "call_id": "call_h1",
+        "namespace": "codex",
+        "name": "apply_patch",
+        "input": "*** Begin Patch\n*** Add File: src/a.rs\n+fn a() {}\n*** End Patch"
+    });
+    let raw_call = json!({
+        "type": "custom_tool_call",
+        "call_id": "call_h2",
+        "namespace": "codex",
+        "name": "raw_script",
+        "input": "  *** Begin Patch\nnot a patch  "
+    });
+    let input = vec![
+        responses_user_msg("edit files"),
+        patch_call,
+        json!({"type": "custom_tool_call_output", "call_id": "call_h1", "output": "applied"}),
+        raw_call,
+        json!({"type": "custom_tool_call_output", "call_id": "call_h2", "output": "ok"}),
+    ];
     let req_json = json!({
         "model": "claude-sonnet-4-6",
-        "tools": [
-            {
-                "type": "namespace",
-                "name": "codex",
-                "description": "Workspace tools",
-                "tools": [
-                    {"type": "custom", "name": "apply_patch", "description": "Apply structured file patches"},
-                    {"type": "custom", "name": "raw_script", "description": "Run raw text"}
-                ]
-            },
-            {"type": "local_shell", "description": "Execute shell"}
-        ],
-        "input": [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "edit files"}]},
-            {
-                "type": "custom_tool_call",
-                "id": "ctc_patch_replace_file_call_h1",
-                "call_id": "call_h1",
-                "namespace": "codex",
-                "name": "apply_patch",
-                "input": "*** Begin Patch\n*** Add File: src/a.rs\n+fn a() {}\n*** End Patch"
-            },
-            {"type": "custom_tool_call_output", "call_id": "call_h1", "output": "applied"},
-            {
-                "type": "custom_tool_call",
-                "call_id": "call_h2",
-                "namespace": "codex",
-                "name": "raw_script",
-                "input": "  *** Begin Patch\nnot a patch  "
-            },
-            {"type": "custom_tool_call_output", "call_id": "call_h2", "output": "ok"}
-        ],
+        "tools": tools,
+        "input": input,
         "tool_choice": {
             "type": "allowed_tools",
             "mode": "required",
@@ -2552,18 +2384,6 @@ fn apply_patch_five_actions_builtin_tools_and_raw_custom_isolation_across_all_pr
 
 #[test]
 fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_directions() {
-    use elves_core::gateway::anthropic::encode_request as encode_anthropic_request;
-    use elves_core::gateway::chat::{
-        decode_request as decode_chat_request, encode_request as encode_chat_request,
-    };
-    use elves_core::gateway::ir::{
-        IrEvent, IrPart, IrResponse, IrStopReason, IrUsage, ProtocolCodecContext,
-    };
-    use elves_core::gateway::responses::{
-        ResponsesStreamEncoder, decode_request as decode_responses_request,
-        encode_request as encode_responses_request, encode_response_with_context,
-    };
-
     // 1) Kimi：Chat 保留 xhigh/max 且带 thinking.enabled；显式 none 发 thinking.disabled；
     //    Anthropic 走纯 adaptive + output_config.effort、声明客户端 web_search（绝不发 web_search_20250305）、
     //    仅在当前工具轮次保留无签名 thinking 块！
@@ -2700,53 +2520,73 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
     );
 
     // 3) 全家族 Chat 思考方言与显式关闭 + Chat 入站反向识别
-    let kimi_off = encode_chat_request(
-        &decode_responses_request(
-            &json!({"model": "kimi-k2.5", "reasoning": {"effort": "none"}, "input": "hi"}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(kimi_off["thinking"], json!({"type": "disabled"}));
-    assert!(kimi_off.get("reasoning_effort").is_none());
-
-    let qwen_on = encode_chat_request(
-        &decode_responses_request(&json!({"model": "bailian/qwen3-coder", "reasoning": {"effort": "high"}, "input": "hi"})).unwrap(),
-    );
-    assert_eq!(qwen_on["enable_thinking"], json!(true));
-    assert!(qwen_on.get("reasoning_effort").is_none());
-    let qwen_off = encode_chat_request(
-        &decode_responses_request(
-            &json!({"model": "bailian/qwen3-coder", "reasoning": {"effort": "off"}, "input": "hi"}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(qwen_off["enable_thinking"], json!(false));
-
-    let minimax_on = encode_chat_request(
-        &decode_responses_request(
-            &json!({"model": "minimax-m2", "reasoning": {"effort": "high"}, "input": "hi"}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(minimax_on["reasoning_split"], json!(true));
-    assert!(minimax_on.get("reasoning_effort").is_none());
-
-    let step_chat = encode_chat_request(
-        &decode_responses_request(
-            &json!({"model": "step-3.5-flash", "reasoning": {"effort": "high"}, "input": "hi"}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(step_chat["reasoning_effort"], "high");
-
-    let or_on = encode_chat_request(
-        &decode_responses_request(&json!({"model": "openrouter/deepseek-r1", "reasoning": {"effort": "max"}, "input": "hi"})).unwrap(),
-    );
-    assert_eq!(or_on["reasoning"], json!({"effort": "xhigh"}));
-    let or_off = encode_chat_request(
-        &decode_responses_request(&json!({"model": "openrouter/deepseek-r1", "reasoning": {"effort": "none"}, "input": "hi"})).unwrap(),
-    );
-    assert_eq!(or_off["reasoning"], json!({"effort": "none"}));
+    for (case_name, model, effort, key, expected, forbid_reasoning_effort) in [
+        (
+            "kimi-k2.5 关闭思考",
+            "kimi-k2.5",
+            "none",
+            "thinking",
+            json!({"type": "disabled"}),
+            true,
+        ),
+        (
+            "qwen3-coder 开启思考",
+            "bailian/qwen3-coder",
+            "high",
+            "enable_thinking",
+            json!(true),
+            true,
+        ),
+        (
+            "qwen3-coder 关闭思考",
+            "bailian/qwen3-coder",
+            "off",
+            "enable_thinking",
+            json!(false),
+            false,
+        ),
+        (
+            "minimax-m2 开启思考",
+            "minimax-m2",
+            "high",
+            "reasoning_split",
+            json!(true),
+            true,
+        ),
+        (
+            "step-3.5-flash 透传 reasoning_effort",
+            "step-3.5-flash",
+            "high",
+            "reasoning_effort",
+            json!("high"),
+            false,
+        ),
+        (
+            "openrouter deepseek max 映射 xhigh",
+            "openrouter/deepseek-r1",
+            "max",
+            "reasoning",
+            json!({"effort": "xhigh"}),
+            false,
+        ),
+        (
+            "openrouter deepseek none 透传",
+            "openrouter/deepseek-r1",
+            "none",
+            "reasoning",
+            json!({"effort": "none"}),
+            false,
+        ),
+    ] {
+        let encoded = encode_responses_effort_to_chat(model, effort);
+        assert_eq!(encoded[key], expected, "场景 {case_name} 字段 {key} 不匹配");
+        if forbid_reasoning_effort {
+            assert!(
+                encoded.get("reasoning_effort").is_none(),
+                "场景 {case_name} 不应携带 reasoning_effort"
+            );
+        }
+    }
 
     // Chat 入站反向识别 `thinking.disabled` 与 `enable_thinking: true`
     let chat_in_off = decode_chat_request(&json!({
@@ -2775,153 +2615,97 @@ fn special_models_kimi_deepseek_glm_swe_qwen_minimax_stepfun_openrouter_all_dire
 async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_positional_sig_strip()
  {
     let seen_paths = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    let sp = seen_paths.clone();
 
     let router = Router::new()
         .route(
             "/v1/messages",
-            post({
-                let sp = sp.clone();
-                move |axum::Json(body): axum::Json<Value>| {
-                    let sp = sp.clone();
-                    async move {
-                        sp.lock().await.push(("/v1/messages".to_string(), body.clone()));
-                        let model = body["model"].as_str().unwrap_or_default();
-                        if model.contains("deepseek") {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                axum::Json(json!({
-                                    "type": "error",
-                                    "error": {
-                                        "type": "invalid_request_error",
-                                        "message": "The `reasoning_content` in the thinking mode must be passed back to the API."
-                                    }
-                                })),
-                            )
-                                .into_response();
-                        }
-                        let msg2_has_thinking = body["messages"]
-                            .as_array()
-                            .and_then(|m| m.get(2))
-                            .and_then(|m| m["content"].as_array())
-                            .is_some_and(|bs| bs.iter().any(|b| b["type"] == "thinking"));
-                        if msg2_has_thinking {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                axum::Json(json!({
-                                    "type": "error",
-                                    "error": {
-                                        "type": "invalid_request_error",
-                                        "message": "messages.2.content.0: Invalid signature in thinking block"
-                                    }
-                                })),
-                            )
-                                .into_response();
-                        }
-                        if body.pointer("/output_config/effort").and_then(Value::as_str)
-                            == Some("xhigh")
-                        {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                axum::Json(json!({
-                                    "type": "error",
-                                    "error": {
-                                        "type": "invalid_request_error",
-                                        "message": "effort 'xhigh' is not supported; valid levels are low, medium"
-                                    }
-                                })),
-                            )
-                                .into_response();
-                        }
-                        (
-                            StatusCode::OK,
-                            axum::Json(json!({
-                                "id": "msg_ok",
-                                "type": "message",
-                                "role": "assistant",
-                                "model": model,
-                                "content": [{"type": "text", "text": "claude ok"}],
-                                "stop_reason": "end_turn",
-                                "usage": {"input_tokens": 10, "output_tokens": 4}
-                            })),
-                        )
-                            .into_response()
-                    }
+            recording_post_route(seen_paths.clone(), "/v1/messages", |body| {
+                let model = body["model"].as_str().unwrap_or_default();
+                if model.contains("deepseek") {
+                    return anthropic_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "The `reasoning_content` in the thinking mode must be passed back to the API.",
+                    );
                 }
+                let msg2_has_thinking = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.get(2))
+                    .and_then(|m| m["content"].as_array())
+                    .is_some_and(|bs| bs.iter().any(|b| b["type"] == "thinking"));
+                if msg2_has_thinking {
+                    return anthropic_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "messages.2.content.0: Invalid signature in thinking block",
+                    );
+                }
+                if body.pointer("/output_config/effort").and_then(Value::as_str) == Some("xhigh") {
+                    return anthropic_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "effort 'xhigh' is not supported; valid levels are low, medium",
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(anthropic_message_json(
+                        "msg_ok",
+                        Some(json!(model)),
+                        "claude ok",
+                        10,
+                        4,
+                    )),
+                )
+                    .into_response()
             }),
         )
         .route(
             "/v1/chat/completions",
-            post({
-                let sp = sp.clone();
-                move |axum::Json(body): axum::Json<Value>| {
-                    let sp = sp.clone();
-                    async move {
-                        sp.lock()
-                            .await
-                            .push(("/v1/chat/completions".to_string(), body.clone()));
-                        (
-                            StatusCode::OK,
-                            axum::Json(json!({
-                                "id": "chatcmpl_ds",
-                                "object": "chat.completion",
-                                "model": body["model"],
-                                "choices": [{
-                                    "index": 0,
-                                    "message": {"role": "assistant", "content": "deepseek chat ok"},
-                                    "finish_reason": "stop"
-                                }],
-                                "usage": {"prompt_tokens": 20, "completion_tokens": 6}
-                            })),
-                        )
-                            .into_response()
-                    }
-                }
+            recording_post_route(seen_paths.clone(), "/v1/chat/completions", |body| {
+                let mut payload = chat_completion_json(
+                    "chatcmpl_ds",
+                    Some(body["model"].clone()),
+                    "deepseek chat ok",
+                );
+                payload["usage"] = json!({"prompt_tokens": 20, "completion_tokens": 6});
+                (StatusCode::OK, axum::Json(payload)).into_response()
             }),
         );
 
     let (upstream_base, _handle) = spawn_mock_upstream(router).await;
-    let settings = BackendSettings {
-        active_relay_id: "relay-mixed".to_string(),
-        relay_profiles: vec![RelayProfile {
-            id: "relay-mixed".to_string(),
-            name: "Mixed Relay".to_string(),
-            base_url: upstream_base.clone(),
-            api_key: "sk-mixed".to_string(),
-            enabled: true,
-            detected_protocols: vec![DetectedProtocolEndpoint {
-                protocol: RelayProtocol::Anthropic,
-                base_url: upstream_base.clone(),
-                supported: true,
-                status_code: Some(200),
-                latency_ms: Some(10),
-                message: String::new(),
-            }],
-            ..RelayProfile::default()
-        }],
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "relay-mixed",
+        "Mixed Relay",
+        &upstream_base,
+        "sk-mixed",
+        vec![detected_endpoint(
+            RelayProtocol::Anthropic,
+            &upstream_base,
+            Some(10),
+        )],
+    );
     let (_dir, proxy, _gw, rt) = spawn_test_gateway(settings).await;
     let client = local_test_client();
 
     // 1) DeepSeek 带工具历史经 Anthropic 被拒 `reasoning_content` -> 自动切一次 Chat 回放真实 reasoning_content 并保留 effort
-    let ds_resp = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
+    let ds_resp = post_json(
+        &client,
+        &format!("{proxy}/v1/responses"),
+        &json!({
             "model": "deepseek-reasoner",
             "reasoning": {"effort": "high"},
-            "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}}],
+            "tools": [fn_tool_json("read_file", json!({"type": "object"}))],
             "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check"}]},
+                responses_user_msg("check"),
                 {"type": "reasoning", "summary": [{"type": "summary_text", "text": "real deepseek thought"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "content"}
             ],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(ds_resp.status().as_u16(), 200);
     let ds_json: Value = ds_resp.json().await.unwrap();
     assert_eq!(
@@ -3016,198 +2800,110 @@ async fn deepseek_anthropic_400_replays_on_chat_and_primary_claude_1h_cache_and_
 #[tokio::test]
 async fn non_gpt_models_on_responses_inbound_prefer_native_translation_over_relay_responses_shim() {
     let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    let s1 = seen.clone();
-    let s2 = seen.clone();
-    let s3 = seen.clone();
 
     let router = Router::new()
         .route(
             "/v1/responses",
-            post(move |axum::Json(body): axum::Json<Value>| {
-                let s1 = s1.clone();
-                async move {
-                    s1.lock().await.push(("/v1/responses".into(), body.clone()));
-                    axum::Json(json!({
-                        "id": "resp_gpt",
-                        "object": "response",
-                        "status": "completed",
-                        "model": body["model"],
-                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "from-responses"}]}]
-                    }))
-                }
+            recording_post_route(seen.clone(), "/v1/responses", |body| {
+                axum::Json(responses_completed_json(
+                    "resp_gpt",
+                    Some(body["model"].clone()),
+                    "from-responses",
+                ))
+                .into_response()
             }),
         )
         .route(
             "/v1/messages",
-            post(move |axum::Json(body): axum::Json<Value>| {
-                let s2 = s2.clone();
-                async move {
-                    s2.lock().await.push(("/v1/messages".into(), body.clone()));
-                    axum::Json(json!({
-                        "id": "msg_ant",
-                        "type": "message",
-                        "role": "assistant",
-                        "model": body["model"],
-                        "content": [{"type": "text", "text": "from-anthropic"}],
-                        "stop_reason": "end_turn",
-                        "usage": {"input_tokens": 10, "output_tokens": 5}
-                    }))
-                }
+            recording_post_route(seen.clone(), "/v1/messages", |body| {
+                axum::Json(anthropic_message_json(
+                    "msg_ant",
+                    Some(body["model"].clone()),
+                    "from-anthropic",
+                    10,
+                    5,
+                ))
+                .into_response()
             }),
         )
         .route(
             "/v1/chat/completions",
-            post(move |axum::Json(body): axum::Json<Value>| {
-                let s3 = s3.clone();
-                async move {
-                    s3.lock()
-                        .await
-                        .push(("/v1/chat/completions".into(), body.clone()));
-                    axum::Json(json!({
-                        "id": "chat_ok",
-                        "object": "chat.completion",
-                        "model": body["model"],
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-chat"}, "finish_reason": "stop"}]
-                    }))
-                }
+            recording_post_route(seen.clone(), "/v1/chat/completions", |body| {
+                axum::Json(chat_completion_json(
+                    "chat_ok",
+                    Some(body["model"].clone()),
+                    "from-chat",
+                ))
+                .into_response()
             }),
         );
 
     let (origin, _up) = spawn_mock_upstream(router).await;
     // 模拟已通过四协议全探测的多协议中转站（如 CPA）
     let detected = vec![
-        DetectedProtocolEndpoint {
-            protocol: RelayProtocol::Responses,
-            base_url: format!("{origin}/v1"),
-            supported: true,
-            status_code: Some(200),
-            latency_ms: Some(10),
-            message: String::new(),
-        },
-        DetectedProtocolEndpoint {
-            protocol: RelayProtocol::ChatCompletions,
-            base_url: format!("{origin}/v1"),
-            supported: true,
-            status_code: Some(200),
-            latency_ms: Some(10),
-            message: String::new(),
-        },
-        DetectedProtocolEndpoint {
-            protocol: RelayProtocol::Anthropic,
-            base_url: origin.clone(),
-            supported: true,
-            status_code: Some(200),
-            latency_ms: Some(10),
-            message: String::new(),
-        },
-        DetectedProtocolEndpoint {
-            protocol: RelayProtocol::Gemini,
-            base_url: format!("{origin}/v1beta"),
-            supported: true,
-            status_code: Some(200),
-            latency_ms: Some(10),
-            message: String::new(),
-        },
+        detected_endpoint(RelayProtocol::Responses, format!("{origin}/v1"), Some(10)),
+        detected_endpoint(
+            RelayProtocol::ChatCompletions,
+            format!("{origin}/v1"),
+            Some(10),
+        ),
+        detected_endpoint(RelayProtocol::Anthropic, origin.clone(), Some(10)),
+        detected_endpoint(RelayProtocol::Gemini, format!("{origin}/v1beta"), Some(10)),
     ];
-    let settings = BackendSettings {
-        active_relay_id: "cpa-all4".into(),
-        relay_profiles: vec![RelayProfile {
-            id: "cpa-all4".into(),
-            name: "四协议多模型中转".into(),
-            base_url: format!("{origin}/v1"),
-            api_key: "sk-all4".into(),
-            enabled: true,
-            detected_protocols: detected,
-            ..RelayProfile::default()
-        }],
-        ..BackendSettings::default()
-    };
+    let settings = single_relay_settings(
+        "cpa-all4",
+        "四协议多模型中转",
+        format!("{origin}/v1"),
+        "sk-all4",
+        detected,
+    );
     let (_dir, proxy, _gw, rt) = spawn_test_gateway(settings).await;
     let client = local_test_client();
 
     // 1) Kimi on Responses inbound -> 优先走 Anthropic，抑制 web_search 并展开 apply_patch 五动作
-    let r_kimi = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
-            "model": "kimi-k3.1-pro",
-            "reasoning": {"effort": "xhigh"},
-            "tools": [
-                {"type": "web_search"},
-                {"type": "custom", "name": "apply_patch", "description": "patch"}
-            ],
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+    let r_kimi = post_responses_text_turn(
+        &client,
+        &proxy,
+        "kimi-k3.1-pro",
+        Some("xhigh"),
+        Some(json!([
+            {"type": "web_search"},
+            custom_tool_json("apply_patch", "patch")
+        ])),
+    )
+    .await;
     assert_eq!(r_kimi.status().as_u16(), 200);
 
-    // 2) DeepSeek on Responses inbound -> 优先走 Anthropic，xhigh -> max
-    let r_ds = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
-            "model": "deepseek-v4.1-flash",
-            "reasoning": {"effort": "xhigh"},
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ds.status().as_u16(), 200);
-
-    // 3) Qwen / OpenRouter on Responses inbound -> 优先走 ChatCompletions
-    let r_qwen = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
-            "model": "qwen3-coder",
-            "reasoning": {"effort": "high"},
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_qwen.status().as_u16(), 200);
-
-    let r_or = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
-            "model": "openrouter/deepseek-r1",
-            "reasoning": {"effort": "high"},
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_or.status().as_u16(), 200);
-
-    // 4) GPT on Responses inbound -> 保持 Responses 透传
-    let r_gpt = client
-        .post(format!("{proxy}/v1/responses"))
-        .json(&json!({
-            "model": "gpt-6.1-sol",
-            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_gpt.status().as_u16(), 200);
+    // 2) DeepSeek / Qwen / OpenRouter / GPT on Responses inbound
+    for (case_name, model, effort) in [
+        (
+            "DeepSeek 优先 Anthropic",
+            "deepseek-v4.1-flash",
+            Some("xhigh"),
+        ),
+        ("Qwen 优先 Chat", "qwen3-coder", Some("high")),
+        (
+            "OpenRouter 优先 Chat",
+            "openrouter/deepseek-r1",
+            Some("high"),
+        ),
+        ("GPT 保持 Responses 透传", "gpt-6.1-sol", None),
+    ] {
+        let resp = post_responses_text_turn(&client, &proxy, model, effort, None).await;
+        assert_eq!(resp.status().as_u16(), 200, "场景 {case_name} 状态码非 200");
+    }
 
     // 5) Kimi on Chat inbound -> 保持 Chat 同协议零损耗透传
-    let r_kimi_chat = client
-        .post(format!("{proxy}/v1/chat/completions"))
-        .json(&json!({
+    let r_kimi_chat = post_json(
+        &client,
+        &format!("{proxy}/v1/chat/completions"),
+        &json!({
             "model": "kimi-k3.1-pro",
             "messages": [{"role": "user", "content": "hi"}],
             "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
+        }),
+    )
+    .await;
     assert_eq!(r_kimi_chat.status().as_u16(), 200);
 
     let log = seen.lock().await;

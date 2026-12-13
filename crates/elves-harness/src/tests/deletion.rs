@@ -1,6 +1,10 @@
 //! 会话删除测试：永久删除（Antigravity/WSL 副本索引与数据库校验）与原生删除生命周期。
 
 use super::helpers::*;
+use super::service_side_lifecycle::{
+    api_error_status, count_engine_method, disable_and_release_codex, has_engine_method,
+    read_codex_store_json, stop_thread_ok,
+};
 use crate::*;
 
 fn permanent_proto_entry(id: &str) -> Vec<u8> {
@@ -12,45 +16,73 @@ fn permanent_proto_entry(id: &str) -> Vec<u8> {
     entry
 }
 
-fn permanent_agy_fixture(product: &str) -> (tempfile::TempDir, PathBuf, [String; 3]) {
+fn write_agy_steps_db(path: &std::path::Path, statuses: &[Option<i64>], wal_mode: bool) {
+    let _ = std::fs::remove_file(path);
+    let db = rusqlite::Connection::open(path).unwrap();
+    if wal_mode {
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+    }
+    db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER)")
+        .unwrap();
+    for (idx, status) in statuses.iter().enumerate() {
+        db.execute(
+            "INSERT INTO steps (idx, status) VALUES (?, ?)",
+            rusqlite::params![idx as i64, status],
+        )
+        .unwrap();
+    }
+}
+
+fn build_agy_fixture(
+    root_name: &str,
+    product: &str,
+    status: &str,
+    step_count: i64,
+    terminal_steps: bool,
+) -> (tempfile::TempDir, PathBuf, [String; 3]) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("gemini");
+    let root = temp.path().join(root_name);
     let data = root.join(product);
-    std::fs::create_dir_all(data.join("conversations")).unwrap();
-    std::fs::create_dir_all(data.join("annotations")).unwrap();
-    std::fs::create_dir_all(data.join("cache")).unwrap();
+    init_agy_data_dirs(&data, false);
     let ids = [
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
     ];
-    let db = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE conversation_summaries (
-            conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,not_fully_idle INTEGER,
-            status TEXT,step_count INTEGER,app_data_dir TEXT)",
-    )
-    .unwrap();
+    let db = open_agy_deletion_summaries_db(&data);
     let mut cache = json!({"version":7,"conversations":{}});
     let mut proto = Vec::new();
     for (index, id) in ids.iter().enumerate() {
         db.execute(
-            "INSERT INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,?)",
-            rusqlite::params![id, if index == 1 { ids[0].as_str() } else { "" }, product],
+            "INSERT INTO conversation_summaries VALUES (?,?,0,?,?,?)",
+            rusqlite::params![
+                id,
+                if index == 1 { ids[0].as_str() } else { "" },
+                status,
+                step_count,
+                product
+            ],
         )
         .unwrap();
-        std::fs::write(
-            data.join("conversations").join(format!("{id}.db")),
-            format!("native history {id}"),
-        )
-        .unwrap();
+        let db_path = data.join("conversations").join(format!("{id}.db"));
+        if terminal_steps {
+            write_agy_steps_db(
+                &db_path,
+                &[Some(3), Some(4), Some(5), Some(6), Some(7), Some(12)],
+                true,
+            );
+            cache["conversations"][id] = json!({"summary":{"ID":id,"NumSteps":step_count}});
+        } else {
+            std::fs::write(&db_path, format!("native history {id}")).unwrap();
+            cache["conversations"][id] = json!({"summary":{"ID":id,"Title":"保留原字段"}});
+        }
         let brain = data.join("brain").join(id);
         std::fs::create_dir_all(&brain).unwrap();
         std::fs::write(brain.join("transcript.jsonl"), format!("message {id}")).unwrap();
         std::fs::write(data.join("annotations").join(format!("{id}.pbtxt")), id).unwrap();
-        cache["conversations"][id] = json!({"summary":{"ID":id,"Title":"保留原字段"}});
         proto.extend(permanent_proto_entry(id));
     }
+    drop(db);
     std::fs::write(data.join("jetbox_summaries_proto.pb"), proto).unwrap();
     std::fs::write(
         data.join("cache/conversation_metadata.json"),
@@ -60,6 +92,35 @@ fn permanent_agy_fixture(product: &str) -> (tempfile::TempDir, PathBuf, [String;
     std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
     std::fs::write(temp.path().join("workspace/keep.txt"), b"project unchanged").unwrap();
     (temp, root, ids)
+}
+
+fn permanent_agy_fixture(product: &str) -> (tempfile::TempDir, PathBuf, [String; 3]) {
+    build_agy_fixture("gemini", product, "CASCADE_RUN_STATUS_IDLE", 2, false)
+}
+
+fn empty_owner_status_agy_fixture(
+    child_steps: Option<&[Option<i64>]>,
+) -> (tempfile::TempDir, PathBuf, PathBuf, [String; 3]) {
+    let (temp, root, ids) = permanent_agy_fixture("antigravity-cli");
+    let data = root.join("antigravity-cli");
+    let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
+    summary
+        .execute("UPDATE conversation_summaries SET status=''", [])
+        .unwrap();
+    drop(summary);
+    write_agy_steps_db(
+        &data.join("conversations").join(format!("{}.db", ids[0])),
+        &[Some(3)],
+        true,
+    );
+    if let Some(steps) = child_steps {
+        write_agy_steps_db(
+            &data.join("conversations").join(format!("{}.db", ids[1])),
+            steps,
+            true,
+        );
+    }
+    (temp, root, data, ids)
 }
 
 fn permanent_agy_replica(
@@ -77,6 +138,34 @@ fn permanent_agy_replica(
     rusqlite::Connection::open(target.join("conversation_summaries.db")).unwrap()
 }
 
+fn agy_action(root: &std::path::Path, action: &str, native_id: &str) -> Value {
+    session_deletion::agy::call(root, json!({"action": action, "nativeId": native_id}))
+}
+
+fn agy_plan_action(root: &std::path::Path, action: &str, plan: &Value) -> Value {
+    session_deletion::agy::call(root, json!({"action": action, "plan": plan}))
+}
+
+async fn execute_delete_thread(
+    auth: &HarnessAuthorization,
+    request_id: &str,
+    thread_id: &str,
+) -> Value {
+    auth.controller
+        .execute(
+            auth.device.clone(),
+            request_id.into(),
+            "deleteThread".into(),
+            json!({"threadId": thread_id}),
+        )
+        .await
+        .unwrap()
+}
+
+fn write_delete_policy(dir: &std::path::Path, policy: &Value) {
+    std::fs::write(dir.join("delete-policy.json"), policy.to_string()).unwrap();
+}
+
 #[test]
 fn permanent_deletion_replica_indexes_follow_owner_and_preserve_unrelated_rows() {
     for (owner, mirror) in [
@@ -92,29 +181,37 @@ fn permanent_deletion_replica_indexes_follow_owner_and_preserve_unrelated_rows()
             )
             .unwrap();
         // 无关会话的副本关联不同，不能阻止本次目标；原生目标的实际数据仍只有一个所属目录。
-        replica.execute("UPDATE conversation_summaries SET parent_conversation_id=?,not_fully_idle=1 WHERE conversation_id=?",
-            rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[2]]).unwrap();
-        let before: (String, i64) = replica.query_row(
-            "SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?",
-            [&ids[2]], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        replica
+            .execute(
+                "UPDATE conversation_summaries SET parent_conversation_id=?,not_fully_idle=1 WHERE conversation_id=?",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[2]],
+            )
+            .unwrap();
+        let read_summary = || -> (String, i64) {
+            replica
+                .query_row(
+                    "SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?",
+                    [&ids[2]],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let before = read_summary();
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(prepared["ok"], true, "{prepared}");
         assert_eq!(prepared["plan"]["ids"].as_array().unwrap().len(), 2);
         assert_eq!(prepared["plan"]["busyIds"], json!([]));
-        let deleted =
-            session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        let deleted = agy_plan_action(&root, "delete", &prepared["plan"]);
         assert_eq!(deleted["ok"], true, "{deleted}");
         assert_eq!(
             replica
-                .query_row("SELECT count(*) FROM conversation_summaries", [], |r| r
-                    .get::<_, i64>(0))
+                .query_row("SELECT count(*) FROM conversation_summaries", [], |r| {
+                    r.get::<_, i64>(0)
+                })
                 .unwrap(),
             1
         );
-        let after: (String, i64) = replica.query_row(
-            "SELECT parent_conversation_id,step_count FROM conversation_summaries WHERE conversation_id=?",
-            [&ids[2]], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        let after = read_summary();
         assert_eq!(after, before);
         assert!(
             root.join(owner)
@@ -142,8 +239,12 @@ fn permanent_deletion_replica_indexes_keep_relation_ownership_and_activity_guard
             rusqlite::Connection::open(root.join("antigravity/conversation_summaries.db")).unwrap();
         match case {
             "parent" => {
-                replica.execute("UPDATE conversation_summaries SET parent_conversation_id=? WHERE conversation_id=?",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[1]]).unwrap();
+                replica
+                    .execute(
+                        "UPDATE conversation_summaries SET parent_conversation_id=? WHERE conversation_id=?",
+                        rusqlite::params![uuid::Uuid::new_v4().to_string(), ids[1]],
+                    )
+                    .unwrap();
             }
             "missing-owner" => {
                 owner
@@ -159,13 +260,28 @@ fn permanent_deletion_replica_indexes_keep_relation_ownership_and_activity_guard
                 std::fs::write(path.join(format!("{}.db", ids[0])), b"ambiguous").unwrap();
             }
             "owner-source" => {
-                owner.execute("UPDATE conversation_summaries SET app_data_dir='antigravity-cli' WHERE conversation_id=?", [&ids[0]]).unwrap();
+                owner
+                    .execute(
+                        "UPDATE conversation_summaries SET app_data_dir='antigravity-cli' WHERE conversation_id=?",
+                        [&ids[0]],
+                    )
+                    .unwrap();
             }
             "mirror-busy" => {
-                replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap();
+                replica
+                    .execute(
+                        "UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?",
+                        [&ids[1]],
+                    )
+                    .unwrap();
             }
             "mirror-status" => {
-                replica.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id=?", [&ids[1]]).unwrap();
+                replica
+                    .execute(
+                        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id=?",
+                        [&ids[1]],
+                    )
+                    .unwrap();
             }
             "owner-unknown" => {
                 owner
@@ -177,13 +293,11 @@ fn permanent_deletion_replica_indexes_keep_relation_ownership_and_activity_guard
             }
             _ => unreachable!(),
         }
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(prepared["ok"], false, "{case}: {prepared}");
         assert_eq!(prepared["changed"], false);
         if matches!(case, "mirror-busy" | "mirror-status" | "owner-unknown") {
-            let discovered =
-                session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+            let discovered = agy_action(&root, "discover", &ids[0]);
             assert_eq!(discovered["ok"], true, "{case}: {discovered}");
             assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]));
         }
@@ -205,8 +319,7 @@ fn permanent_deletion_replica_activity_is_rechecked_before_any_mutation() {
             [],
         )
         .unwrap();
-    let prepared =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+    let prepared = agy_action(&root, "prepare", &ids[0]);
     assert_eq!(prepared["ok"], true, "{prepared}");
     replica
         .execute(
@@ -215,8 +328,7 @@ fn permanent_deletion_replica_activity_is_rechecked_before_any_mutation() {
         )
         .unwrap();
     let before = std::fs::read(root.join("antigravity/jetbox_summaries_proto.pb")).unwrap();
-    let deleted =
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+    let deleted = agy_plan_action(&root, "delete", &prepared["plan"]);
     assert_eq!(deleted["ok"], false, "{deleted}");
     assert_eq!(deleted["changed"], false);
     assert_eq!(
@@ -235,15 +347,12 @@ fn permanent_deletion_removes_native_tree_and_preserves_unrelated_data() {
     for product in ["antigravity-cli", "antigravity", "antigravity-ide"] {
         let (temp, root, ids) = permanent_agy_fixture(product);
         let data = root.join(product);
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(prepared["ok"], true, "{prepared}");
         assert_eq!(prepared["plan"]["ids"].as_array().unwrap().len(), 2);
-        let deleted =
-            session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        let deleted = agy_plan_action(&root, "delete", &prepared["plan"]);
         assert_eq!(deleted["ok"], true, "{deleted}");
-        let checked =
-            session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+        let checked = agy_plan_action(&root, "verify", &prepared["plan"]);
         assert_eq!(checked["deleted"], true, "{checked}");
         for id in &ids[..2] {
             assert!(!data.join("conversations").join(format!("{id}.db")).exists());
@@ -280,8 +389,7 @@ fn permanent_deletion_removes_native_tree_and_preserves_unrelated_data() {
         )
         .unwrap();
         assert_eq!(
-            session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))
-                ["deleted"],
+            agy_plan_action(&root, "verify", &prepared["plan"])["deleted"],
             true
         );
         std::fs::write(
@@ -289,8 +397,7 @@ fn permanent_deletion_removes_native_tree_and_preserves_unrelated_data() {
             b"leftover",
         )
         .unwrap();
-        let residual =
-            session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+        let residual = agy_plan_action(&root, "verify", &prepared["plan"]);
         assert_eq!(residual["deleted"], false);
         assert_eq!(
             residual["remainingPath"],
@@ -309,27 +416,20 @@ fn permanent_deletion_rejects_busy_children_changed_files_and_invalid_scope() {
         [&ids[1]],
     )
     .unwrap();
-    assert_eq!(
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["ok"],
-        false
-    );
-    let discovery =
-        session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+    assert_eq!(agy_action(&root, "prepare", &ids[0])["ok"], false);
+    let discovery = agy_action(&root, "discover", &ids[0]);
     assert_eq!(discovery["ok"], true);
     assert_eq!(discovery["plan"]["busyIds"], json!([ids[1]]));
-    let blocked =
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":discovery["plan"]}));
+    let blocked = agy_plan_action(&root, "delete", &discovery["plan"]);
     assert_eq!(blocked["ok"], false);
     assert_eq!(blocked["changed"], false);
     db.execute("UPDATE conversation_summaries SET not_fully_idle=0", [])
         .unwrap();
     drop(db);
-    let plan =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"]
-            .clone();
+    let plan = agy_action(&root, "prepare", &ids[0])["plan"].clone();
     let changed = data.join("brain").join(&ids[1]).join("transcript.jsonl");
     std::fs::write(&changed, b"new child activity").unwrap();
-    let reply = session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}));
+    let reply = agy_plan_action(&root, "delete", &plan);
     assert_eq!(reply["ok"], false);
     assert_eq!(reply["changed"], false);
     assert!(
@@ -337,19 +437,11 @@ fn permanent_deletion_rejects_busy_children_changed_files_and_invalid_scope() {
             .join(format!("{}.db", ids[0]))
             .exists()
     );
-    let mut plan =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"]
-            .clone();
+    let mut plan = agy_action(&root, "prepare", &ids[0])["plan"].clone();
     plan["paths"] = json!(["../workspace/keep.txt"]);
-    assert_eq!(
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}))["ok"],
-        false
-    );
+    assert_eq!(agy_plan_action(&root, "delete", &plan)["ok"], false);
     std::fs::write(data.join("jetbox_summaries_proto.pb"), [0xff, 0xff]).unwrap();
-    assert_eq!(
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["ok"],
-        false
-    );
+    assert_eq!(agy_action(&root, "prepare", &ids[0])["ok"], false);
 }
 
 #[cfg(windows)]
@@ -358,16 +450,14 @@ fn permanent_deletion_holds_windows_handles_before_any_history_mutation() {
     use std::os::windows::fs::OpenOptionsExt;
     let (_temp, root, ids) = permanent_agy_fixture("antigravity");
     let data = root.join("antigravity");
-    let plan =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}))["plan"]
-            .clone();
+    let plan = agy_action(&root, "prepare", &ids[0])["plan"].clone();
     let before = std::fs::read(data.join("jetbox_summaries_proto.pb")).unwrap();
     let held = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(data.join("conversations").join(format!("{}.db", ids[1])))
         .unwrap();
-    let result = session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}));
+    let result = agy_plan_action(&root, "delete", &plan);
     assert_eq!(result["ok"], false, "{result}");
     assert_eq!(result["changed"], false);
     assert_eq!(
@@ -375,98 +465,26 @@ fn permanent_deletion_holds_windows_handles_before_any_history_mutation() {
         before
     );
     drop(held);
-    assert_eq!(
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":plan}))["ok"],
-        true
-    );
-}
-
-fn write_agy_steps_db(path: &std::path::Path, statuses: &[Option<i64>], wal_mode: bool) {
-    let _ = std::fs::remove_file(path);
-    let db = rusqlite::Connection::open(path).unwrap();
-    if wal_mode {
-        db.pragma_update(None, "journal_mode", "WAL").unwrap();
-    }
-    db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER)")
-        .unwrap();
-    for (idx, status) in statuses.iter().enumerate() {
-        db.execute(
-            "INSERT INTO steps (idx, status) VALUES (?, ?)",
-            rusqlite::params![idx as i64, status],
-        )
-        .unwrap();
-    }
+    assert_eq!(agy_plan_action(&root, "delete", &plan)["ok"], true);
 }
 
 #[test]
 fn permanent_deletion_empty_owner_status_accepts_verified_terminal_sqlite_db() {
-    let temp = tempfile::tempdir().unwrap();
     // 路径包含空格与 #，验证 SQLite URI 编码与 WAL 只读零副作用。
-    let root = temp.path().join("gemini #1");
-    let data = root.join("antigravity-cli");
-    std::fs::create_dir_all(data.join("conversations")).unwrap();
-    std::fs::create_dir_all(data.join("annotations")).unwrap();
-    std::fs::create_dir_all(data.join("cache")).unwrap();
-    let ids = [
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().to_string(),
-    ];
-    let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-    summary
-        .execute_batch(
-            "CREATE TABLE conversation_summaries (
-            conversation_id TEXT PRIMARY KEY,parent_conversation_id TEXT,not_fully_idle INTEGER,
-            status TEXT,step_count INTEGER,app_data_dir TEXT)",
-        )
-        .unwrap();
-    let mut cache = json!({"version":7,"conversations":{}});
-    let mut proto = Vec::new();
-    for (index, id) in ids.iter().enumerate() {
-        summary
-            .execute(
-                "INSERT INTO conversation_summaries VALUES (?,?,0,'',6,'antigravity-cli')",
-                rusqlite::params![id, if index == 1 { ids[0].as_str() } else { "" }],
-            )
-            .unwrap();
-        let db_path = data.join("conversations").join(format!("{id}.db"));
-        write_agy_steps_db(
-            &db_path,
-            &[Some(3), Some(4), Some(5), Some(6), Some(7), Some(12)],
-            true,
-        );
-        let brain = data.join("brain").join(id);
-        std::fs::create_dir_all(&brain).unwrap();
-        std::fs::write(brain.join("transcript.jsonl"), format!("message {id}")).unwrap();
-        std::fs::write(data.join("annotations").join(format!("{id}.pbtxt")), id).unwrap();
-        cache["conversations"][id] = json!({"summary":{"ID":id,"NumSteps":6}});
-        proto.extend(permanent_proto_entry(id));
-    }
-    drop(summary);
-    std::fs::write(data.join("jetbox_summaries_proto.pb"), proto).unwrap();
-    std::fs::write(
-        data.join("cache/conversation_metadata.json"),
-        serde_json::to_vec(&cache).unwrap(),
-    )
-    .unwrap();
-
-    let conv_dir = data.join("conversations");
-    let discovered =
-        session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+    let (_temp, root, ids) = build_agy_fixture("gemini #1", "antigravity-cli", "", 6, true);
+    let conv_dir = root.join("antigravity-cli").join("conversations");
+    let discovered = agy_action(&root, "discover", &ids[0]);
     assert_eq!(discovered["ok"], true, "{discovered}");
     assert_eq!(discovered["plan"]["busyIds"], json!([]));
     // WAL 只读核验不得在原目录残留新建的 -wal / -shm 文件。
     assert!(!conv_dir.join(format!("{}.db-shm", ids[0])).exists());
     assert!(!conv_dir.join(format!("{}.db-wal", ids[0])).exists());
 
-    let prepared =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+    let prepared = agy_action(&root, "prepare", &ids[0]);
     assert_eq!(prepared["ok"], true, "{prepared}");
-    let deleted =
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+    let deleted = agy_plan_action(&root, "delete", &prepared["plan"]);
     assert_eq!(deleted["ok"], true, "{deleted}");
-    let checked =
-        session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+    let checked = agy_plan_action(&root, "verify", &prepared["plan"]);
     assert_eq!(checked["deleted"], true, "{checked}");
     assert!(conv_dir.join(format!("{}.db", ids[2])).exists());
 }
@@ -483,29 +501,12 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
         Some(99),
         None,
     ] {
-        let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
-        let data = root.join("antigravity-cli");
-        let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-        summary
-            .execute("UPDATE conversation_summaries SET status=''", [])
-            .unwrap();
-        drop(summary);
-        write_agy_steps_db(
-            &data.join("conversations").join(format!("{}.db", ids[0])),
-            &[Some(3)],
-            true,
-        );
-        write_agy_steps_db(
-            &data.join("conversations").join(format!("{}.db", ids[1])),
-            &[Some(3), bad_status],
-            true,
-        );
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let (_temp, root, _data, ids) =
+            empty_owner_status_agy_fixture(Some(&[Some(3), bad_status]));
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(prepared["ok"], false, "status={bad_status:?}: {prepared}");
         assert_eq!(prepared["changed"], false);
-        let discovered =
-            session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        let discovered = agy_action(&root, "discover", &ids[0]);
         assert_eq!(discovered["ok"], true);
         assert_eq!(
             discovered["plan"]["busyIds"],
@@ -516,24 +517,16 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
 
     // 未 checkpoint 的 -wal 中含非终态步骤时必须拦截，且不污染原目录。
     {
-        let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
-        let data = root.join("antigravity-cli");
-        let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-        summary
-            .execute("UPDATE conversation_summaries SET status=''", [])
-            .unwrap();
-        drop(summary);
-        write_agy_steps_db(
-            &data.join("conversations").join(format!("{}.db", ids[0])),
-            &[Some(3)],
-            true,
-        );
+        let (_temp, root, data, ids) = empty_owner_status_agy_fixture(None);
         let wal_src = tempfile::tempdir().unwrap();
         let src_db = wal_src.path().join("child.db");
         let conn = rusqlite::Connection::open(&src_db).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        conn.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (0, 3);").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER); INSERT INTO steps VALUES (0, 3);",
+        )
+        .unwrap();
         conn.execute("INSERT INTO steps VALUES (1, 2)", []).unwrap();
         let dst_db = data.join("conversations").join(format!("{}.db", ids[1]));
         let dst_wal = data
@@ -542,8 +535,7 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
         std::fs::copy(&src_db, &dst_db).unwrap();
         std::fs::copy(wal_src.path().join("child.db-wal"), &dst_wal).unwrap();
         drop(conn);
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(
             prepared["ok"], false,
             "wal non-terminal should fail: {prepared}"
@@ -558,23 +550,7 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
 
     // 空 steps 表、仅 .pb 文件、副本忙碌、presence 锁占用均必须拒绝。
     for case in ["empty-steps", "pb-only", "replica-busy", "presence-lock"] {
-        let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
-        let data = root.join("antigravity-cli");
-        let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-        summary
-            .execute("UPDATE conversation_summaries SET status=''", [])
-            .unwrap();
-        drop(summary);
-        write_agy_steps_db(
-            &data.join("conversations").join(format!("{}.db", ids[0])),
-            &[Some(3)],
-            true,
-        );
-        write_agy_steps_db(
-            &data.join("conversations").join(format!("{}.db", ids[1])),
-            &[Some(3)],
-            true,
-        );
+        let (_temp, root, data, ids) = empty_owner_status_agy_fixture(Some(&[Some(3)]));
         let mut _held_lock = None;
         match case {
             "empty-steps" => write_agy_steps_db(
@@ -593,7 +569,12 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
             }
             "replica-busy" => {
                 let replica = permanent_agy_replica(&root, "antigravity-cli", "antigravity");
-                replica.execute("UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?", [&ids[1]]).unwrap();
+                replica
+                    .execute(
+                        "UPDATE conversation_summaries SET not_fully_idle=1 WHERE conversation_id=?",
+                        [&ids[1]],
+                    )
+                    .unwrap();
             }
             "presence-lock" => {
                 let presence_dir = data.join("presence");
@@ -610,11 +591,9 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
             }
             _ => unreachable!(),
         }
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        let prepared = agy_action(&root, "prepare", &ids[0]);
         assert_eq!(prepared["ok"], false, "{case}: {prepared}");
-        let discovered =
-            session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+        let discovered = agy_action(&root, "discover", &ids[0]);
         assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]), "{case}");
     }
 }
@@ -623,23 +602,7 @@ fn permanent_deletion_empty_owner_status_rejects_active_steps_wal_locks_and_inva
 #[test]
 fn permanent_deletion_empty_owner_status_detects_open_windows_db_handle() {
     use std::os::windows::fs::OpenOptionsExt;
-    let (_temp, root, ids) = permanent_agy_fixture("antigravity-cli");
-    let data = root.join("antigravity-cli");
-    let summary = rusqlite::Connection::open(data.join("conversation_summaries.db")).unwrap();
-    summary
-        .execute("UPDATE conversation_summaries SET status=''", [])
-        .unwrap();
-    drop(summary);
-    write_agy_steps_db(
-        &data.join("conversations").join(format!("{}.db", ids[0])),
-        &[Some(3)],
-        true,
-    );
-    write_agy_steps_db(
-        &data.join("conversations").join(format!("{}.db", ids[1])),
-        &[Some(3)],
-        true,
-    );
+    let (_temp, root, data, ids) = empty_owner_status_agy_fixture(Some(&[Some(3)]));
     // 模拟外部 agy 进程以常规读写共享模式打开子会话 .db（对应运行中或外部打开的会话）。
     let held = std::fs::OpenOptions::new()
         .read(true)
@@ -647,19 +610,16 @@ fn permanent_deletion_empty_owner_status_detects_open_windows_db_handle() {
         .share_mode(0x1 | 0x2)
         .open(data.join("conversations").join(format!("{}.db", ids[1])))
         .unwrap();
-    let discovered =
-        session_deletion::agy::call(&root, json!({"action":"discover","nativeId":ids[0]}));
+    let discovered = agy_action(&root, "discover", &ids[0]);
     assert_eq!(discovered["ok"], true, "{discovered}");
     assert_eq!(discovered["plan"]["busyIds"], json!([ids[1]]));
-    let prepared =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+    let prepared = agy_action(&root, "prepare", &ids[0]);
     assert_eq!(prepared["ok"], false, "{prepared}");
     drop(held);
-    let prepared =
-        session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+    let prepared = agy_action(&root, "prepare", &ids[0]);
     assert_eq!(prepared["ok"], true, "{prepared}");
     assert_eq!(
-        session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}))["ok"],
+        agy_plan_action(&root, "delete", &prepared["plan"])["ok"],
         true
     );
 }
@@ -813,8 +773,7 @@ async fn permanent_deletion_native_agy_end_to_end() {
             .as_str()
             .unwrap()
             .to_owned();
-        let observed =
-            session_deletion::agy::call(&root, json!({"action":"discover","nativeId":target}));
+        let observed = agy_action(&root, "discover", &target);
         assert_eq!(observed["ok"], true, "{observed}");
         assert!(
             observed["plan"]["ids"]
@@ -826,11 +785,9 @@ async fn permanent_deletion_native_agy_end_to_end() {
         client.session_close(&target).await.unwrap();
         client.session_close(&control).await.unwrap();
         client.close_idle_for_deletion().await.unwrap();
-        let prepared =
-            session_deletion::agy::call(&root, json!({"action":"prepare","nativeId":target}));
+        let prepared = agy_action(&root, "prepare", &target);
         assert_eq!(prepared["ok"], true, "{prepared}");
-        let reply =
-            session_deletion::agy::call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        let reply = agy_plan_action(&root, "delete", &prepared["plan"]);
         assert_eq!(reply["ok"], true, "{reply}");
         for _ in 0..2 {
             let (fresh, _channels) = connect(&executable, &root, &project, product).await;
@@ -859,10 +816,7 @@ async fn permanent_deletion_native_agy_end_to_end() {
                 .unwrap();
             fresh.close_idle_for_deletion().await.unwrap();
             assert_eq!(
-                session_deletion::agy::call(
-                    &root,
-                    json!({"action":"verify","plan":prepared["plan"]})
-                )["deleted"],
+                agy_plan_action(&root, "verify", &prepared["plan"])["deleted"],
                 true
             );
         }
@@ -873,88 +827,47 @@ async fn permanent_deletion_native_agy_end_to_end() {
     }
 }
 
+async fn deletion_fixture() -> (tempfile::TempDir, HarnessAuthorization, String) {
+    let (directory, authorization) = harness_fixture().await;
+    let id = create_thread_ok(&authorization, "project-a", "ready").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    (directory, authorization, id)
+}
+
 #[tokio::test]
 async fn harness_delete_receipt_confirms_success_and_replays_without_deleting_again() {
-    let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"ready"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let delete = || {
-        controller.execute(
-            authorization.device.clone(),
-            "delete-service".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-    };
-    let first = delete().await.unwrap();
+    let (directory, authorization, id) = deletion_fixture().await;
+    let first = execute_delete_thread(&authorization, "delete-service", &id).await;
     assert_eq!(first["state"], "completed");
     assert_eq!(first["result"]["ok"], true);
     assert_eq!(first["result"]["threadId"], id);
     assert_eq!(first["result"]["deleted"], true);
     assert_eq!(first["result"]["status"], "local_deleted");
-    assert_eq!(delete().await.unwrap(), first);
+    assert_eq!(
+        execute_delete_thread(&authorization, "delete-service", &id).await,
+        first
+    );
     // 回执先追加到日志、定期合并进主存档；按重启后的加载方式读取磁盘上的回执。
     let persisted = receipts::persisted(directory.path());
     let key = format!("{}:delete-service", authorization.device.id);
     assert_eq!(persisted[&key]["result"]["deleted"], true);
-    let requests = std::fs::read_to_string(directory.path().join("requests.jsonl")).unwrap();
     assert_eq!(
-        requests
-            .lines()
-            .filter(
-                |line| serde_json::from_str::<Value>(line).unwrap()["method"] == "thread/delete"
-            )
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(&authorization.controller).await;
 }
 
 #[tokio::test]
 async fn harness_delete_failure_is_not_upgraded_to_success() {
-    let (_directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"ready"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    controller
-        .call_authorized(
-            "rename",
-            json!({"threadId":id,"title":"reject-delete"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let receipt = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-rejected".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    let (_directory, authorization, id) = deletion_fixture().await;
+    call_ok(
+        &authorization,
+        "rename",
+        json!({"threadId": id, "title": "reject-delete"}),
+    )
+    .await;
+    let receipt = execute_delete_thread(&authorization, "delete-rejected", &id).await;
     assert_eq!(receipt["state"], "unknown");
     assert_ne!(receipt["result"]["deleted"], true);
     assert_eq!(receipt["result"]["outcomeUnknown"], true);
@@ -962,17 +875,9 @@ async fn harness_delete_failure_is_not_upgraded_to_success() {
     assert!(message.contains("删除结果尚未确认"));
     assert!(message.contains("fixture deletion rejected"));
     assert!(!message.contains("发送"));
-    let thread = controller
-        .call_authorized("thread", json!({"threadId":id}), &authorization)
-        .await
-        .unwrap();
+    let thread = read_thread_ok(&authorization, &id).await;
     assert_eq!(thread["thread"]["id"], id);
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(&authorization.controller).await;
 }
 
 #[tokio::test]
@@ -991,15 +896,7 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
         }]}))
         .await
         .unwrap();
-    let delete = |request_id: &str| {
-        controller.execute(
-            authorization.device.clone(),
-            request_id.to_owned(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-    };
-    let rejected = delete("delete-owned").await.unwrap();
+    let rejected = execute_delete_thread(&authorization, "delete-owned", &id).await;
     assert_eq!(rejected["state"], "failed");
     assert_eq!(rejected["result"]["code"], 409);
     assert_eq!(rejected["result"]["notSent"], true);
@@ -1007,28 +904,29 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
         rejected["result"]["message"],
         "该会话由其他 Codex 持有，当前无法删除。"
     );
-    assert_eq!(delete("delete-owned").await.unwrap(), rejected);
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        execute_delete_thread(&authorization, "delete-owned", &id).await,
+        rejected
+    );
+    assert_eq!(
+        count_engine_method(directory.path(), "thread/delete", None),
         1,
         "核对原拒绝回执不能重复派发删除"
     );
     // 模拟持有者释放；只允许用户使用新的请求标识明确再次删除，旧失败回执保持原样。
-    controller
-        .call_authorized(
-            "rename",
-            json!({"threadId":id,"title":"released"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let completed = delete("delete-released").await.unwrap();
+    call_ok(
+        &authorization,
+        "rename",
+        json!({"threadId": id, "title": "released"}),
+    )
+    .await;
+    let completed = execute_delete_thread(&authorization, "delete-released", &id).await;
     assert_eq!(completed["state"], "completed");
     assert_eq!(completed["result"]["deleted"], true);
-    assert_eq!(delete("delete-owned").await.unwrap(), rejected);
+    assert_eq!(
+        execute_delete_thread(&authorization, "delete-owned", &id).await,
+        rejected
+    );
     let audit = controller.engines.codex().audit.snapshot();
     let records: Vec<_> = audit["records"]
         .as_array()
@@ -1041,73 +939,26 @@ async fn harness_delete_unloaded_thread_uses_only_app_server_and_keeps_rejection
         assert_eq!(record["transports"], json!(["app-server-stdio"]));
     }
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         2
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
-}
-
-async fn deletion_fixture() -> (tempfile::TempDir, HarnessAuthorization, String) {
-    let (directory, authorization) = harness_fixture().await;
-    let created = authorization
-        .controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"ready"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    (
-        directory,
-        authorization,
-        created["threadId"].as_str().unwrap().to_owned(),
-    )
+    disable_and_release_codex(controller).await;
 }
 
 #[tokio::test]
 async fn harness_delete_parent_closes_idle_service_sides() {
     let (directory, authorization, parent) = deletion_fixture().await;
-    let controller = &authorization.controller;
     let mut sides = Vec::new();
     for _ in 0..2 {
-        let created = controller
-            .call_authorized(
-                "createSideThread",
-                json!({"threadId":parent}),
-                &authorization,
-            )
-            .await
-            .unwrap();
-        sides.push(created["threadId"].as_str().unwrap().to_owned());
+        sides.push(create_side_thread_ok(&authorization, &parent).await);
     }
-    let receipt = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-parent-with-sides".into(),
-            "deleteThread".into(),
-            json!({"threadId":parent}),
-        )
-        .await
-        .unwrap();
+    let receipt = execute_delete_thread(&authorization, "delete-parent-with-sides", &parent).await;
     assert_eq!(receipt["state"], "completed");
     assert_eq!(receipt["result"]["deleted"], true);
     assert_eq!(receipt["result"]["threadId"], parent);
     for side in &sides {
-        let error = controller
-            .call_authorized("thread", json!({"threadId":side}), &authorization)
-            .await
-            .unwrap_err();
-        assert_eq!(error.downcast_ref::<ApiError>().unwrap().status_code(), 410);
+        let error = call_err(&authorization, "thread", json!({"threadId": side})).await;
+        assert_eq!(api_error_status(&error), 410);
     }
 
     let requests = harness_engine_requests(directory.path());
@@ -1125,52 +976,26 @@ async fn harness_delete_parent_closes_idle_service_sides() {
         assert!(closed < deleted, "侧边必须先于主会话完成原生关闭");
     }
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(&authorization.controller).await;
 }
 
 #[tokio::test]
 async fn harness_delete_running_side_is_rejected_until_explicitly_stopped() {
     let (directory, authorization, parent) = deletion_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let side = created["threadId"].as_str().unwrap().to_owned();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":side,"prompt":"wait running side",
-                "clientUserMessageId":"running-side-delete-block"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let delete = |request_id: &str| {
-        controller.execute(
-            authorization.device.clone(),
-            request_id.into(),
-            "deleteThread".into(),
-            json!({"threadId":parent}),
-        )
-    };
+    let side = create_side_thread_ok(&authorization, &parent).await;
+    send_message_ok(
+        &authorization,
+        &side,
+        "wait running side",
+        Some("running-side-delete-block"),
+    )
+    .await;
 
-    let rejected = delete("delete-running-side-rejected").await.unwrap();
+    let rejected =
+        execute_delete_thread(&authorization, "delete-running-side-rejected", &parent).await;
     assert_eq!(rejected["state"], "failed");
     assert_eq!(rejected["result"]["code"], 409);
     assert_eq!(rejected["result"]["notSent"], true);
@@ -1185,79 +1010,38 @@ async fn harness_delete_running_side_is_rejected_until_explicitly_stopped() {
                 )
             })
     );
-    let retained = controller
-        .call_authorized("thread", json!({"threadId":side}), &authorization)
-        .await
-        .unwrap();
+    let retained = read_thread_ok(&authorization, &side).await;
     assert_eq!(retained["thread"]["sideThreadClosed"], false);
 
-    controller
-        .call_authorized("stop", json!({"threadId":side}), &authorization)
-        .await
-        .unwrap();
+    stop_thread_ok(&authorization, &side).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let completed = delete("delete-running-side-after-stop").await.unwrap();
+    let completed =
+        execute_delete_thread(&authorization, "delete-running-side-after-stop", &parent).await;
     assert_eq!(completed["state"], "completed");
     assert_eq!(completed["result"]["deleted"], true);
-    let requests = harness_engine_requests(directory.path());
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| {
-                frame["method"] == "turn/interrupt" && frame["params"]["threadId"] == side
-            })
-            .count(),
+        count_engine_method(directory.path(), "turn/interrupt", Some(&side)),
         1,
         "只有用户显式停止侧边才允许发送中断"
     );
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| {
-                frame["method"] == "thread/unsubscribe" && frame["params"]["threadId"] == side
-            })
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", Some(&side)),
         1
     );
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(&authorization.controller).await;
 }
 
 #[tokio::test]
 async fn harness_delete_side_close_failure_keeps_parent_and_allows_retry() {
     let (directory, authorization, parent) = deletion_fixture().await;
-    let controller = &authorization.controller;
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":parent}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let side = created["threadId"].as_str().unwrap().to_owned();
+    let side = create_side_thread_ok(&authorization, &parent).await;
     let policy = directory.path().join("side-policy.json");
     std::fs::write(&policy, json!({"unsubscribeError":-32600}).to_string()).unwrap();
-    let failed = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-side-close-failure".into(),
-            "deleteThread".into(),
-            json!({"threadId":parent}),
-        )
-        .await
-        .unwrap();
+    let failed = execute_delete_thread(&authorization, "delete-side-close-failure", &parent).await;
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["result"]["notSent"], true);
     assert!(
@@ -1266,107 +1050,64 @@ async fn harness_delete_side_close_failure_keeps_parent_and_allows_retry() {
             .unwrap()
             .contains("主会话未删除")
     );
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/delete")
+    assert!(!has_engine_method(directory.path(), "thread/delete", None));
+    assert_eq!(
+        read_thread_ok(&authorization, &parent).await["thread"]["id"],
+        parent
     );
-    let retained = controller
-        .call_authorized("thread", json!({"threadId":parent}), &authorization)
-        .await
-        .unwrap();
-    assert_eq!(retained["thread"]["id"], parent);
 
     std::fs::remove_file(&policy).unwrap();
-    let completed = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-side-close-retry".into(),
-            "deleteThread".into(),
-            json!({"threadId":parent}),
-        )
-        .await
-        .unwrap();
+    let completed = execute_delete_thread(&authorization, "delete-side-close-retry", &parent).await;
     assert_eq!(completed["state"], "completed");
     assert_eq!(completed["result"]["deleted"], true);
-    let requests = harness_engine_requests(directory.path());
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| {
-                frame["method"] == "thread/unsubscribe" && frame["params"]["threadId"] == side
-            })
-            .count(),
+        count_engine_method(directory.path(), "thread/unsubscribe", Some(&side)),
         2
     );
     assert_eq!(
-        requests
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    controller
-        .engines
-        .codex()
-        .enabled
-        .store(false, Ordering::Release);
-    controller.engines.codex().release().await;
+    disable_and_release_codex(&authorization.controller).await;
 }
 
 #[tokio::test]
 async fn harness_delete_concurrent_new_requests_delete_once_and_never_resume() {
     let (directory, authorization, id) = deletion_fixture().await;
-    std::fs::write(
-        directory.path().join("delete-policy.json"),
-        r#"{"delayMs":150,"notification":true}"#,
-    )
-    .unwrap();
-    let controller = &authorization.controller;
-    let remove = |request: &str| {
-        controller.execute(
-            authorization.device.clone(),
-            request.into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-    };
-    let (first, second) = tokio::join!(remove("delete-first"), remove("delete-second"));
-    assert_eq!(first.unwrap()["result"]["deleted"], true);
-    assert_eq!(second.unwrap()["result"]["deleted"], true);
-    let writes = harness_engine_requests(directory.path());
+    write_delete_policy(
+        directory.path(),
+        &json!({"delayMs": 150, "notification": true}),
+    );
+    let (first, second) = tokio::join!(
+        execute_delete_thread(&authorization, "delete-first", &id),
+        execute_delete_thread(&authorization, "delete-second", &id)
+    );
+    assert_eq!(first["result"]["deleted"], true);
+    assert_eq!(second["result"]["deleted"], true);
     assert_eq!(
-        writes
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    assert!(!writes.iter().any(|frame| matches!(
-        frame["method"].as_str(),
-        Some("thread/resume" | "thread/unsubscribe")
-    )));
-    controller.engines.codex().release().await;
+    assert!(
+        !harness_engine_requests(directory.path())
+            .iter()
+            .any(|frame| matches!(
+                frame["method"].as_str(),
+                Some("thread/resume" | "thread/unsubscribe")
+            ))
+    );
+    authorization.controller.engines.codex().release().await;
 }
 
 #[tokio::test]
 async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
     let (directory, authorization, id) = deletion_fixture().await;
     let controller = &authorization.controller;
-    std::fs::write(
-        directory.path().join("delete-policy.json"),
-        r#"{"error":{"code":-32603,"message":"lost deletion result"}}"#,
-    )
-    .unwrap();
-    let first = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-unknown".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    write_delete_policy(
+        directory.path(),
+        &json!({"error": {"code": -32603, "message": "lost deletion result"}}),
+    );
+    let first = execute_delete_thread(&authorization, "delete-unknown", &id).await;
     assert_eq!(first["state"], "unknown");
     let mut other_device = authorization.device.clone();
     other_device.id = "delete-other-device".into();
@@ -1381,7 +1122,7 @@ async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
             other_device,
             "delete-new".into(),
             "deleteThread".into(),
-            json!({"threadId":id}),
+            json!({"threadId": id}),
         )
         .await
         .unwrap();
@@ -1412,15 +1153,16 @@ async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
     assert_eq!(harness_engine_requests(directory.path()).len(), before);
     let reopened = codex::CodexHarness::new(directory.path()).unwrap();
     let rejected = reopened
-        .call("deleteThread", json!({"threadId":id}), Some(&authorization))
+        .call(
+            "deleteThread",
+            json!({"threadId": id}),
+            Some(&authorization),
+        )
         .await
         .unwrap_err();
     assert!(rejected.to_string().contains("尚未确认"));
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
     controller.engines.codex().release().await;
@@ -1429,24 +1171,8 @@ async fn harness_delete_unknown_blocks_new_ids_writes_and_survives_restart() {
 #[tokio::test]
 async fn harness_delete_busy_and_preflight_failures_never_dispatch_delete() {
     let (directory, authorization, id) = deletion_fixture().await;
-    let controller = &authorization.controller;
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait","clientUserMessageId":"wait-delete"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let busy = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-running".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    send_message_ok(&authorization, &id, "wait", Some("wait-delete")).await;
+    let busy = execute_delete_thread(&authorization, "delete-running", &id).await;
     assert_eq!(busy["state"], "failed");
     assert_eq!(busy["result"]["notSent"], true);
     assert!(
@@ -1455,15 +1181,12 @@ async fn harness_delete_busy_and_preflight_failures_never_dispatch_delete() {
             .unwrap()
             .contains("本次未删除")
     );
-    let missing = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-missing".into(),
-            "deleteThread".into(),
-            json!({"threadId":uuid::Uuid::new_v4().to_string()}),
-        )
-        .await
-        .unwrap();
+    let missing = execute_delete_thread(
+        &authorization,
+        "delete-missing",
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
     assert_eq!(missing["state"], "failed");
     assert_eq!(missing["result"]["notSent"], true);
     assert!(
@@ -1480,7 +1203,7 @@ async fn harness_delete_busy_and_preflight_failures_never_dispatch_delete() {
                 Some("thread/delete" | "thread/unsubscribe" | "turn/interrupt")
             ))
     );
-    controller.engines.codex().release().await;
+    authorization.controller.engines.codex().release().await;
 }
 
 #[tokio::test]
@@ -1495,15 +1218,7 @@ async fn harness_delete_accepts_thread_left_in_system_error() {
         .seed_test_history(json!({"threadId":id,"nativeStatus":{"type":"systemError"}}))
         .await
         .unwrap();
-    let deleted = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-system-error".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    let deleted = execute_delete_thread(&authorization, "delete-system-error", &id).await;
     assert_eq!(deleted["state"], "completed", "{deleted}");
     assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
     controller.engines.codex().release().await;
@@ -1513,29 +1228,10 @@ async fn harness_delete_accepts_thread_left_in_system_error() {
 async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_target() {
     let (directory, authorization, id) = deletion_fixture().await;
     let controller = &authorization.controller;
-    let control = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"control"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let control_id = create_thread_ok(&authorization, "project-a", "control").await;
     tokio::time::sleep(Duration::from_millis(60)).await;
-    std::fs::write(
-        directory.path().join("delete-policy.json"),
-        r#"{"blockStore":true}"#,
-    )
-    .unwrap();
-    let first = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-cleanup".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    write_delete_policy(directory.path(), &json!({"blockStore": true}));
+    let first = execute_delete_thread(&authorization, "delete-cleanup", &id).await;
     assert_eq!(first["state"], "completed");
     assert_eq!(first["result"]["deleted"], true);
     assert_eq!(first["result"]["status"], "partial");
@@ -1568,7 +1264,11 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
     reopened.attach(Arc::downgrade(controller));
     assert_eq!(
         reopened
-            .call("deleteThread", json!({"threadId":id}), Some(&authorization))
+            .call(
+                "deleteThread",
+                json!({"threadId": id}),
+                Some(&authorization)
+            )
             .await
             .unwrap()["deleted"],
         true
@@ -1579,20 +1279,9 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
         .await;
     assert_eq!(restored["state"], "completed");
     assert_eq!(restored["result"]["deleted"], true);
-    let again = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-cleanup-new".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    let again = execute_delete_thread(&authorization, "delete-cleanup-new", &id).await;
     assert_eq!(again["result"]["status"], "local_deleted");
-    let state: Value = serde_json::from_slice(
-        &crate::storage::test_read(directory.path(), crate::storage::Domain::Codex).unwrap(),
-    )
-    .unwrap();
+    let state = read_codex_store_json(directory.path());
     assert!(state["settings"].get(&id).is_none());
     assert!(state["threadDevices"].get(&id).is_none());
     assert!(
@@ -1603,16 +1292,9 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
             .any(|key| key.starts_with(&format!("{id}:")))
     );
     assert_eq!(state["deletions"][&id]["state"], "deleted");
-    assert!(
-        state["settings"]
-            .get(control["threadId"].as_str().unwrap())
-            .is_some()
-    );
+    assert!(state["settings"].get(&control_id).is_some());
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
     controller.engines.codex().release().await;
@@ -1622,20 +1304,11 @@ async fn harness_delete_native_success_survives_cleanup_failure_and_clears_only_
 async fn harness_delete_late_native_confirmation_recovers_only_original_receipt() {
     let (directory, authorization, id) = deletion_fixture().await;
     let controller = &authorization.controller;
-    std::fs::write(
-        directory.path().join("delete-policy.json"),
-        r#"{"malformed":true}"#,
-    )
-    .unwrap();
-    let remove = || {
-        controller.execute(
-            authorization.device.clone(),
-            "delete-late".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-    };
-    assert_eq!(remove().await.unwrap()["state"], "unknown");
+    write_delete_policy(directory.path(), &json!({"malformed": true}));
+    assert_eq!(
+        execute_delete_thread(&authorization, "delete-late", &id).await["state"],
+        "unknown"
+    );
     controller
         .engines
         .codex()
@@ -1646,7 +1319,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
         .unwrap();
     let recovered = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let receipt = remove().await.unwrap();
+            let receipt = execute_delete_thread(&authorization, "delete-late", &id).await;
             if receipt["state"] == "completed" {
                 break receipt;
             }
@@ -1680,10 +1353,7 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
         {"method":"thread/started","params":{"thread":{"id":id,"ephemeral":false,"source":"appServer","threadSource":"user","cwd":directory.path()}}},
         {"method":"thread/status/changed","params":{"threadId":id,"status":{"type":"active"}}}
     ]})).await.unwrap();
-    let sidebar = controller
-        .call_authorized("sidebar", json!({}), &authorization)
-        .await
-        .unwrap();
+    let sidebar = call_ok(&authorization, "sidebar", json!({})).await;
     assert!(
         !sidebar["recent"]
             .as_array()
@@ -1692,16 +1362,17 @@ async fn harness_delete_late_native_confirmation_recovers_only_original_receipt(
             .any(|row| row["id"] == id)
     );
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
     let reopened = codex::CodexHarness::new(directory.path()).unwrap();
     assert_eq!(
         reopened
-            .call("deleteThread", json!({"threadId":id}), Some(&authorization))
+            .call(
+                "deleteThread",
+                json!({"threadId": id}),
+                Some(&authorization)
+            )
             .await
             .unwrap()["deleted"],
         true
@@ -1720,103 +1391,48 @@ async fn harness_delete_unsupported_is_known_failure_but_descendant_errors_are_u
         ),
     ] {
         let (directory, authorization, id) = deletion_fixture().await;
-        std::fs::write(
-            directory.path().join("delete-policy.json"),
-            json!({"error":{"code":engine_code,"message":message}}).to_string(),
-        )
-        .unwrap();
-        let controller = &authorization.controller;
-        let result = controller
-            .execute(
-                authorization.device.clone(),
-                "delete-error".into(),
-                "deleteThread".into(),
-                json!({"threadId":id}),
-            )
-            .await
-            .unwrap();
+        write_delete_policy(
+            directory.path(),
+            &json!({"error": {"code": engine_code, "message": message}}),
+        );
+        let result = execute_delete_thread(&authorization, "delete-error", &id).await;
         assert_eq!(result["state"], expected_state);
         assert_ne!(result["result"]["deleted"], true);
-        controller.engines.codex().release().await;
+        authorization.controller.engines.codex().release().await;
     }
 }
 
 #[tokio::test]
 async fn harness_delete_intent_persistence_failure_does_not_dispatch() {
     let (directory, authorization, id) = deletion_fixture().await;
-    let controller = &authorization.controller;
     let blocker =
         crate::storage::block_domain_for_tests(directory.path(), crate::storage::Domain::Codex);
-    let result = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-no-storage".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    let result = execute_delete_thread(&authorization, "delete-no-storage", &id).await;
     assert_eq!(result["state"], "failed");
     assert_eq!(result["result"]["notSent"], true);
-    assert!(
-        !harness_engine_requests(directory.path())
-            .iter()
-            .any(|frame| frame["method"] == "thread/delete")
-    );
+    assert!(!has_engine_method(directory.path(), "thread/delete", None));
     drop(blocker);
     assert_eq!(
-        controller
-            .execute(
-                authorization.device.clone(),
-                "delete-storage-restored".into(),
-                "deleteThread".into(),
-                json!({"threadId":id})
-            )
-            .await
-            .unwrap()["result"]["deleted"],
+        execute_delete_thread(&authorization, "delete-storage-restored", &id).await["result"]["deleted"],
         true
     );
-    controller.engines.codex().release().await;
+    authorization.controller.engines.codex().release().await;
 }
 
 #[tokio::test]
 async fn harness_delete_disconnect_retains_protection_without_reconnecting_to_delete() {
     let (directory, authorization, id) = deletion_fixture().await;
-    let controller = &authorization.controller;
-    std::fs::write(
-        directory.path().join("delete-policy.json"),
-        r#"{"disconnect":true}"#,
-    )
-    .unwrap();
-    let result = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-disconnect".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    write_delete_policy(directory.path(), &json!({"disconnect": true}));
+    let result = execute_delete_thread(&authorization, "delete-disconnect", &id).await;
     assert_eq!(result["state"], "unknown");
-    let repeated = controller
-        .execute(
-            authorization.device.clone(),
-            "delete-after-disconnect".into(),
-            "deleteThread".into(),
-            json!({"threadId":id}),
-        )
-        .await
-        .unwrap();
+    let repeated = execute_delete_thread(&authorization, "delete-after-disconnect", &id).await;
     assert_eq!(repeated["state"], "failed");
     assert_eq!(repeated["result"]["notSent"], true);
     assert_eq!(
-        harness_engine_requests(directory.path())
-            .iter()
-            .filter(|frame| frame["method"] == "thread/delete")
-            .count(),
+        count_engine_method(directory.path(), "thread/delete", None),
         1
     );
-    controller.engines.codex().release().await;
+    authorization.controller.engines.codex().release().await;
 }
 
 #[test]

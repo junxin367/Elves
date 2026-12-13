@@ -1325,34 +1325,119 @@ impl permanent::Backend for Antigravity {
 mod tests {
     use rusqlite::{Connection, params};
     use serde_json::json;
+    use std::path::PathBuf;
 
     use super::*;
     use crate::antigravity::acp::AcpClient;
     use crate::antigravity::acp_pool::{AcpHost, HostKey, HostState, ReadyHostBundle};
     use crate::antigravity::tests::audit_fixture;
+    use crate::tests::{init_agy_data_dirs, open_agy_deletion_summaries_db};
 
     const QUIET_FIXTURE: &str =
         r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#;
 
+    struct DeferredDeletionFixture {
+        _dir: tempfile::TempDir,
+        _gemini_dir: tempfile::TempDir,
+        service: Arc<Antigravity>,
+        auth: HarnessAuthorization,
+        gemini_root: PathBuf,
+        nids: Vec<String>,
+    }
+
+    impl DeferredDeletionFixture {
+        async fn new(native_count: usize) -> Self {
+            let (_dir, service, auth, initial_rt) =
+                audit_fixture(QUIET_FIXTURE, false, false).await;
+            initial_rt.client.close().await;
+            service.runtimes.lock().await.clear();
+
+            let gemini_dir = tempfile::tempdir().unwrap();
+            let gemini_root = gemini_dir.path().join(".gemini");
+            let nids: Vec<String> = (0..native_count)
+                .map(|_| uuid::Uuid::new_v4().to_string())
+                .collect();
+            let nid_refs: Vec<&str> = nids.iter().map(String::as_str).collect();
+            seed_local_agy_store(&gemini_root, &nid_refs);
+            *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+            Self {
+                _dir,
+                _gemini_dir: gemini_dir,
+                service,
+                auth,
+                gemini_root,
+                nids,
+            }
+        }
+
+        fn cli_dir(&self) -> PathBuf {
+            self.gemini_root.join("antigravity-cli")
+        }
+
+        fn db_path(&self, nid: &str) -> PathBuf {
+            self.cli_dir()
+                .join("conversations")
+                .join(format!("{nid}.db"))
+        }
+
+        fn brain_dir(&self, nid: &str) -> PathBuf {
+            self.cli_dir().join("brain").join(nid)
+        }
+
+        fn summary_db(&self) -> Connection {
+            Connection::open(self.cli_dir().join("conversation_summaries.db")).unwrap()
+        }
+
+        async fn spawn_shared_host(
+            &self,
+            db_nid: &str,
+            cwd: &str,
+            sessions: &[(&str, bool)],
+        ) -> Arc<AcpHost> {
+            let db_path = self.db_path(db_nid);
+            spawn_db_holding_shared_host(&db_path, &self.service, cwd, sessions).await
+        }
+
+        async fn delete_permanent(&self, tid: &str) -> anyhow::Result<Value> {
+            let conv = self.service.conversation(tid).await.unwrap();
+            self.service
+                .delete_permanently(
+                    &conv,
+                    &json!({"threadId": tid, "permanent": true}),
+                    &self.auth,
+                )
+                .await
+        }
+
+        async fn detach_and_wait_exit(&self, host: &Arc<AcpHost>, busy_nid: &str) {
+            self.service.acp_pool.detach_session(host, busy_nid);
+            wait_host_exited(host, "Draining 宿主归零后应自动退出").await;
+        }
+
+        async fn start_deferred_and_wait_exit(
+            cwd: &str,
+        ) -> (Self, String, String, PathBuf, Conversation) {
+            let fx = Self::new(2).await;
+            let nid_del = fx.nids[0].clone();
+            let nid_busy = fx.nids[1].clone();
+            let db_del = fx.db_path(&nid_del);
+            let host = fx
+                .spawn_shared_host(&nid_del, cwd, &[(&nid_del, false), (&nid_busy, true)])
+                .await;
+            let tid_del = format!("antigravity-{nid_del}");
+            let conv_del = fx.service.conversation(&tid_del).await.unwrap();
+            let res = fx.delete_permanent(&tid_del).await.unwrap();
+            assert_eq!(res["deferredNativeCleanup"], true);
+            fx.detach_and_wait_exit(&host, &nid_busy).await;
+            (fx, nid_del, tid_del, db_del, conv_del)
+        }
+    }
+
     fn seed_local_agy_store(gemini_root: &std::path::Path, native_ids: &[&str]) {
         let data = gemini_root.join("antigravity-cli");
-        std::fs::create_dir_all(data.join("conversations")).unwrap();
-        std::fs::create_dir_all(data.join("brain")).unwrap();
-        std::fs::create_dir_all(data.join("annotations")).unwrap();
-        std::fs::create_dir_all(data.join("presence")).unwrap();
-        std::fs::create_dir_all(data.join("cache")).unwrap();
-        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                parent_conversation_id TEXT,
-                not_fully_idle INTEGER,
-                status TEXT,
-                step_count INTEGER,
-                app_data_dir TEXT
-            )",
-        )
-        .unwrap();
+        init_agy_data_dirs(&data, true);
+        let db = open_agy_deletion_summaries_db(&data);
         for id in native_ids {
             db.execute(
                 "INSERT INTO conversation_summaries VALUES (?,'',0,'CASCADE_RUN_STATUS_IDLE',2,'antigravity-cli')",
@@ -1370,12 +1455,48 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_side_conv(
+        base: &Conversation,
+        tid_side: &str,
+        nid_side: &str,
+        parent_tid: &str,
+        parent_nid: &str,
+        ephemeral: bool,
+        closed_and_expired: bool,
+        native_cleaned: bool,
+        forked_at_ms: u64,
+    ) -> Conversation {
+        let mut side_conv = base.clone();
+        side_conv.id = tid_side.to_owned();
+        side_conv.native_id = nid_side.to_owned();
+        side_conv.active_turn_id = None;
+        side_conv.turns.clear();
+        side_conv.side = Some(crate::antigravity::sides::SideConversationState {
+            parent_id: parent_tid.to_owned(),
+            parent_native_id: Some(parent_nid.to_owned()),
+            ephemeral,
+            anchor_user_turns: Some(1),
+            boundary_injected: true,
+            fork_parent_latest_turn_ms: None,
+            forked_at_ms,
+            closed: closed_and_expired,
+            expired: closed_and_expired,
+            idle_released: false,
+            idle_release_unknown: false,
+            native_cleaned,
+            initial_title_applied: true,
+            default_title_fallback: None,
+        });
+        side_conv
+    }
+
     async fn spawn_db_holding_shared_host(
         db_path: &std::path::Path,
         service: &Arc<Antigravity>,
         cwd: &str,
         sessions: &[(&str, bool)],
-    ) -> Arc<crate::antigravity::acp_pool::AcpHost> {
+    ) -> Arc<AcpHost> {
         let mut command = crate::process::hidden_tokio_command("node");
         command
             .args([
@@ -1491,58 +1612,41 @@ mod tests {
     #[tokio::test]
     async fn deferred_deletion_hides_immediately_drains_busy_host_and_sweeps_disk_after_host_exits()
     {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
+        let fx = DeferredDeletionFixture::new(2).await;
+        let (nid_del, nid_busy) = (&fx.nids[0], &fx.nids[1]);
+        let db_del = fx.db_path(nid_del);
+        let brain_del = fx.brain_dir(nid_del);
 
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_del = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_del, &nid_busy]);
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-
-        let db_del = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_del}.db"));
-        let brain_del = gemini_root
-            .join("antigravity-cli")
-            .join("brain")
-            .join(&nid_del);
-
-        let host = spawn_db_holding_shared_host(
-            &db_del,
-            &service,
-            "e:\\deferred-del-proj",
-            &[(&nid_del, false), (&nid_busy, true)],
-        )
-        .await;
+        let host = fx
+            .spawn_shared_host(
+                nid_del,
+                "e:\\deferred-del-proj",
+                &[(nid_del, false), (nid_busy, true)],
+            )
+            .await;
 
         let tid_del = format!("antigravity-{nid_del}");
-        let conv_del = service.conversation(&tid_del).await.unwrap();
-        let inst_id = conv_del.config.instance_id();
+        let inst_id = fx
+            .service
+            .conversation(&tid_del)
+            .await
+            .unwrap()
+            .config
+            .instance_id();
 
         // 1) 同宿主有忙会话 nid_busy：删除 nid_del 走路线 2，立即逻辑隐藏、落盘 deferred、标宿主 Draining 且绝不打断忙会话。
-        let res = service
-            .delete_permanently(
-                &conv_del,
-                &json!({"threadId": tid_del, "permanent": true}),
-                &auth,
-            )
-            .await
-            .unwrap();
+        let res = fx.delete_permanent(&tid_del).await.unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["deleted"], true);
         assert_eq!(res["deferredNativeCleanup"], true);
         assert!(
-            service.saved.read_snapshot().conversations[&tid_del].deleted,
+            fx.service.saved.read_snapshot().conversations[&tid_del].deleted,
             "路线 2 删除必须立即逻辑隐藏本地会话"
         );
-        let rec = service.deletions.get(&tid_del).unwrap();
+        let rec = fx.service.deletions.get(&tid_del).unwrap();
         assert_eq!(rec.state, "deferred");
         assert!(
-            service.deletions.deleted(&inst_id, &nid_del),
+            fx.service.deletions.deleted(&inst_id, nid_del),
             "deferred 记录必须立即阻止发现重导入"
         );
         assert_eq!(
@@ -1556,15 +1660,14 @@ mod tests {
         );
         assert!(db_del.exists(), "宿主未退出前磁盘 .db 仍保持存在");
         assert_eq!(
-            service.sweep_deferred_deletions().await,
+            fx.service.sweep_deferred_deletions().await,
             0,
             "宿主尚未退出时补扫不得提前尝试删盘"
         );
 
         // 2) 同宿主忙会话结束后分离，Draining 宿主自动优雅退出释放句柄，随后补扫彻底物理清盘并流转为 cleaned。
-        service.acp_pool.detach_session(&host, &nid_busy);
-        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
-        let swept = service.sweep_deferred_deletions().await;
+        fx.detach_and_wait_exit(&host, nid_busy).await;
+        let swept = fx.service.sweep_deferred_deletions().await;
         assert_eq!(swept, 1, "旧宿主退出后补扫应完成 1 条延迟物理删盘");
         assert!(!db_del.exists(), "延迟补删完成后 .db 必须已从磁盘物理删除");
         assert!(
@@ -1572,7 +1675,7 @@ mod tests {
             "延迟补删完成后 brain 目录必须已物理删除"
         );
         assert_eq!(
-            service.deletions.get(&tid_del).unwrap().state,
+            fx.service.deletions.get(&tid_del).unwrap().state,
             "cleaned",
             "补删完成后记录状态应流转为 cleaned"
         );
@@ -1581,30 +1684,18 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn deferred_deletion_rejects_when_external_process_also_holds_session_db() {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
-
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_ext = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_ext, &nid_busy]);
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-
-        let db_ext = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_ext}.db"));
+        let fx = DeferredDeletionFixture::new(2).await;
+        let (nid_ext, nid_busy) = (&fx.nids[0], &fx.nids[1]);
+        let db_ext = fx.db_path(nid_ext);
 
         // 1) 自家忙共享宿主握着句柄
-        let host = spawn_db_holding_shared_host(
-            &db_ext,
-            &service,
-            "e:\\deferred-ext-proj",
-            &[(&nid_ext, false), (&nid_busy, true)],
-        )
-        .await;
+        let host = fx
+            .spawn_shared_host(
+                nid_ext,
+                "e:\\deferred-ext-proj",
+                &[(nid_ext, false), (nid_busy, true)],
+            )
+            .await;
 
         // 2) 同时由一个完全外部的进程打开同一 .db（模拟外部 Antigravity App / 终端 CLI 同时占用）
         let mut ext_cmd = crate::process::hidden_tokio_command("node");
@@ -1624,8 +1715,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let holders = crate::antigravity::local_store::probe_windows_session_db_holders(
-                &gemini_root,
-                &nid_ext,
+                &fx.gemini_root,
+                nid_ext,
             )
             .ok()
             .flatten()
@@ -1638,21 +1729,16 @@ mod tests {
         }
 
         let tid_ext = format!("antigravity-{nid_ext}");
-        let conv_ext = service.conversation(&tid_ext).await.unwrap();
-        let err = service
-            .delete_permanently(
-                &conv_ext,
-                &json!({"threadId": tid_ext, "permanent": true}),
-                &auth,
-            )
+        let err = fx
+            .delete_permanent(&tid_ext)
             .await
             .expect_err("存在外部进程同时占用 .db 时必须 Fail-Closed 拒绝，绝不可走路线 2 隐藏");
         assert!(
             format!("{err:#}").contains("占用"),
             "报错应明确指出外部占用：{err:#}"
         );
-        assert!(service.deletions.get(&tid_ext).is_none());
-        assert!(!service.saved.read_snapshot().conversations[&tid_ext].deleted);
+        assert!(fx.service.deletions.get(&tid_ext).is_none());
+        assert!(!fx.service.saved.read_snapshot().conversations[&tid_ext].deleted);
         assert!(db_ext.exists());
 
         let _ = ext_child.kill().await;
@@ -1661,37 +1747,28 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_deletion_with_native_subagent_and_blank_status_completes_sweep() {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
-
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_main = uuid::Uuid::new_v4().to_string();
-        let nid_sub = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_main, &nid_sub, &nid_busy]);
+        let fx = DeferredDeletionFixture::new(3).await;
+        let (nid_main, nid_sub, nid_busy) = (&fx.nids[0], &fx.nids[1], &fx.nids[2]);
 
         // 1) 将 nid_main 的摘要 status 置空并用合法 SQLite steps（终态 status=3）验证空白摘要也能进入路线 2；
         //    同时将 nid_sub 挂为 nid_main 的原生子智能体（parent_conversation_id = nid_main）。
-        let cli_dir = gemini_root.join("antigravity-cli");
         {
-            let summary = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+            let summary = fx.summary_db();
             summary
                 .execute(
                     "UPDATE conversation_summaries SET status = '' WHERE conversation_id = ?",
-                    params![&nid_main],
+                    params![nid_main],
                 )
                 .unwrap();
             summary
                 .execute(
                     "UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?",
-                    params![&nid_main, &nid_sub],
+                    params![nid_main, nid_sub],
                 )
                 .unwrap();
         }
-        let db_main = cli_dir.join("conversations").join(format!("{nid_main}.db"));
-        let db_sub = cli_dir.join("conversations").join(format!("{nid_sub}.db"));
+        let db_main = fx.db_path(nid_main);
+        let db_sub = fx.db_path(nid_sub);
         std::fs::remove_file(&db_main).unwrap();
         {
             let conn = Connection::open(&db_main).unwrap();
@@ -1702,94 +1779,49 @@ mod tests {
             .unwrap();
         }
 
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-        let host = spawn_db_holding_shared_host(
-            &db_main,
-            &service,
-            "e:\\deferred-subagent-proj",
-            &[(&nid_main, false), (&nid_busy, true)],
-        )
-        .await;
+        let host = fx
+            .spawn_shared_host(
+                nid_main,
+                "e:\\deferred-subagent-proj",
+                &[(nid_main, false), (nid_busy, true)],
+            )
+            .await;
 
         let tid_main = format!("antigravity-{nid_main}");
-        let conv_main = service.conversation(&tid_main).await.unwrap();
-        let res = service
-            .delete_permanently(
-                &conv_main,
-                &json!({"threadId": tid_main, "permanent": true}),
-                &auth,
-            )
-            .await
-            .unwrap();
+        let res = fx.delete_permanent(&tid_main).await.unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["deferredNativeCleanup"], true);
-        let rec = service.deletions.get(&tid_main).unwrap();
+        let rec = fx.service.deletions.get(&tid_main).unwrap();
         assert_eq!(rec.state, "deferred");
         assert_eq!(
             rec.root_native_ids,
             vec![nid_main.clone()],
             "root_native_ids 只能保存顶层根 ID，不能混入原生子智能体导致补扫 prepare BFS 报重复"
         );
-        assert!(rec.native_ids.contains(&nid_main));
-        assert!(rec.native_ids.contains(&nid_sub));
+        assert!(rec.native_ids.contains(nid_main));
+        assert!(rec.native_ids.contains(nid_sub));
 
         // 2) 忙会话结束并分离，Draining 宿主退出后补扫应将主会话与原生子智能体一并物理删除。
-        service.acp_pool.detach_session(&host, &nid_busy);
-        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
-        let swept = service.sweep_deferred_deletions().await;
+        fx.detach_and_wait_exit(&host, nid_busy).await;
+        let swept = fx.service.sweep_deferred_deletions().await;
         assert_eq!(swept, 1, "含原生子智能体的延迟删除必须成功补扫");
         assert!(!db_main.exists(), "主会话 .db 必须已删除");
         assert!(!db_sub.exists(), "原生子智能体 .db 必须随补扫一并删除");
-        assert_eq!(service.deletions.get(&tid_main).unwrap().state, "cleaned");
+        assert_eq!(
+            fx.service.deletions.get(&tid_main).unwrap().state,
+            "cleaned"
+        );
     }
 
     #[tokio::test]
     async fn deferred_deletion_sweep_aborts_if_session_externally_continued() {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
-
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_del = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_del, &nid_busy]);
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-
-        let db_del = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_del}.db"));
-        let host = spawn_db_holding_shared_host(
-            &db_del,
-            &service,
-            "e:\\deferred-ext-continue",
-            &[(&nid_del, false), (&nid_busy, true)],
-        )
-        .await;
-
-        let tid_del = format!("antigravity-{nid_del}");
-        let conv_del = service.conversation(&tid_del).await.unwrap();
-        let res = service
-            .delete_permanently(
-                &conv_del,
-                &json!({"threadId": tid_del, "permanent": true}),
-                &auth,
-            )
-            .await
-            .unwrap();
-        assert_eq!(res["deferredNativeCleanup"], true);
+        let (fx, nid_del, tid_del, db_del, _conv_del) =
+            DeferredDeletionFixture::start_deferred_and_wait_exit("e:\\deferred-ext-continue")
+                .await;
 
         // 宿主退出后，模拟外部 CLI 续聊使摘要中的 step_count 从 2 增长为 5。
-        service.acp_pool.detach_session(&host, &nid_busy);
-        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
         {
-            let summary = Connection::open(
-                gemini_root
-                    .join("antigravity-cli")
-                    .join("conversation_summaries.db"),
-            )
-            .unwrap();
+            let summary = fx.summary_db();
             summary
                 .execute(
                     "UPDATE conversation_summaries SET step_count = 5 WHERE conversation_id = ?",
@@ -1799,56 +1831,26 @@ mod tests {
         }
 
         // 补扫必须拦截并保留磁盘数据，严禁静默抹掉外部续聊新增轮次。
-        let swept = service.sweep_deferred_deletions().await;
+        let swept = fx.service.sweep_deferred_deletions().await;
         assert_eq!(swept, 0, "检测到外部续聊 step_count 增长时必须中止补扫");
         assert!(db_del.exists(), "外部续聊后的磁盘 .db 必须完整保留");
-        assert_eq!(service.deletions.get(&tid_del).unwrap().state, "deferred");
+        assert_eq!(
+            fx.service.deletions.get(&tid_del).unwrap().state,
+            "deferred"
+        );
     }
 
     #[tokio::test]
     async fn deferred_deletion_sweep_with_existing_plan_only_verifies_and_never_redispatches_delete()
      {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
-
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_del = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_del, &nid_busy]);
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-
-        let db_del = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_del}.db"));
-        let host = spawn_db_holding_shared_host(
-            &db_del,
-            &service,
-            "e:\\deferred-existing-plan",
-            &[(&nid_del, false), (&nid_busy, true)],
-        )
-        .await;
-
-        let tid_del = format!("antigravity-{nid_del}");
-        let conv_del = service.conversation(&tid_del).await.unwrap();
-        let res = service
-            .delete_permanently(
-                &conv_del,
-                &json!({"threadId": tid_del, "permanent": true}),
-                &auth,
-            )
-            .await
-            .unwrap();
-        assert_eq!(res["deferredNativeCleanup"], true);
-
-        service.acp_pool.detach_session(&host, &nid_busy);
-        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
+        let (fx, nid_del, tid_del, db_del, conv_del) =
+            DeferredDeletionFixture::start_deferred_and_wait_exit("e:\\deferred-existing-plan")
+                .await;
 
         // 模拟上次补扫已持久化 plan 并在派发 delete 后崩溃/超时（文件仍残留磁盘）：
         // 补扫必须只执行只读 verify，严禁重算 prepare 或再次派发 delete。
-        let prepared = service
+        let prepared = fx
+            .service
             .native_delete_call(
                 &conv_del.config,
                 json!({
@@ -1860,11 +1862,11 @@ mod tests {
             .await
             .and_then(permanent::checked)
             .unwrap();
-        let mut rec = service.deletions.get(&tid_del).unwrap();
+        let mut rec = fx.service.deletions.get(&tid_del).unwrap();
         rec.plan = prepared.clone();
-        service.deletions.save_async(rec).await.unwrap();
+        fx.service.deletions.save_async(rec).await.unwrap();
 
-        let swept = service.sweep_deferred_deletions().await;
+        let swept = fx.service.sweep_deferred_deletions().await;
         assert_eq!(
             swept, 0,
             "已有未确认 plan 且磁盘仍残留时，必须只做只读核对绝不二次派发 delete"
@@ -1873,7 +1875,7 @@ mod tests {
             db_del.exists(),
             "不得在已有未确认 plan 时二次派发 delete 删盘"
         );
-        let after = service.deletions.get(&tid_del).unwrap();
+        let after = fx.service.deletions.get(&tid_del).unwrap();
         assert_eq!(after.state, "deferred");
         assert_eq!(after.plan, prepared, "原核对 plan 必须完整保留");
         assert!(after.deferred_blocked_logged, "应立即记录阻断诊断日志");
@@ -1881,30 +1883,21 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_deletion_with_blank_status_wal_and_subagent_and_ephemeral_side_sweep() {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
+        let fx = DeferredDeletionFixture::new(4).await;
+        let (nid_main, nid_sub, nid_side, nid_busy) =
+            (&fx.nids[0], &fx.nids[1], &fx.nids[2], &fx.nids[3]);
 
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_main = uuid::Uuid::new_v4().to_string();
-        let nid_sub = uuid::Uuid::new_v4().to_string();
-        let nid_side = uuid::Uuid::new_v4().to_string();
-        let nid_busy = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_main, &nid_sub, &nid_side, &nid_busy]);
-
-        let cli_dir = gemini_root.join("antigravity-cli");
         {
-            let summary = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+            let summary = fx.summary_db();
             summary
                 .execute(
                     "UPDATE conversation_summaries SET status = '', parent_conversation_id = ? WHERE conversation_id = ?",
-                    params![&nid_main, &nid_sub],
+                    params![nid_main, nid_sub],
                 )
                 .unwrap();
         }
         // 用真实 WAL 模式（且保留未 checkpoint 的 .db-wal）写入终态 steps，验证临时副本读写打开重放 WAL 不会报 SQLITE_READONLY_RECOVERY。
-        let db_sub = cli_dir.join("conversations").join(format!("{nid_sub}.db"));
+        let db_sub = fx.db_path(nid_sub);
         std::fs::remove_file(&db_sub).unwrap();
         {
             let conn = Connection::open(&db_sub).unwrap();
@@ -1917,7 +1910,8 @@ mod tests {
             .unwrap();
             // 拷贝未 checkpoint 时的 .db 与 .db-wal 快照并在关闭 conn 后还原（无 -shm），
             // 确保 `steps` 仅存在于 `-wal` 中，严格验证临时副本读写打开重放 WAL 不触发 SQLITE_READONLY_RECOVERY。
-            let wal_src = cli_dir
+            let wal_src = fx
+                .cli_dir()
                 .join("conversations")
                 .join(format!("{nid_sub}.db-wal"));
             let db_bytes = std::fs::read(&db_sub).unwrap();
@@ -1931,68 +1925,42 @@ mod tests {
             std::fs::write(&wal_src, wal_bytes).unwrap();
         }
 
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
         // 共享宿主同时握着 subagent .db 句柄与忙会话 nid_busy，且 nid_main 在 loaded_history 中：
         // 验证空白状态子智能体不会在 delete_permanently 误报 409，并走路线 2 补删成功。
-        let host = spawn_db_holding_shared_host(
-            &db_sub,
-            &service,
-            "e:\\deferred-sub-wal",
-            &[(&nid_main, false), (&nid_busy, true)],
-        )
-        .await;
+        let host = fx
+            .spawn_shared_host(
+                nid_sub,
+                "e:\\deferred-sub-wal",
+                &[(nid_main, false), (nid_busy, true)],
+            )
+            .await;
 
         let tid_main = format!("antigravity-{nid_main}");
-        let conv_main = service.conversation(&tid_main).await.unwrap();
-        let res = service
-            .delete_permanently(
-                &conv_main,
-                &json!({"threadId": tid_main, "permanent": true}),
-                &auth,
-            )
-            .await
-            .unwrap();
+        let res = fx.delete_permanent(&tid_main).await.unwrap();
         assert_eq!(res["deferredNativeCleanup"], true);
 
         // 同时构造一个因共享宿主忙碌而被推迟清盘的已关闭临时侧边，验证宿主退出后 sweep_pending_ephemeral_sides 及时补清。
-        let db_side = cli_dir.join("conversations").join(format!("{nid_side}.db"));
+        let db_side = fx.db_path(nid_side);
         let tid_side = format!("antigravity-{nid_side}");
-        host.record_loaded_native(&nid_side);
+        let tid_busy = format!("antigravity-{nid_busy}");
+        host.record_loaded_native(nid_side);
         {
-            let mut saved = service.saved.lock().await;
-            let mut side_conv = saved.conversations[&format!("antigravity-{nid_busy}")].clone();
-            side_conv.id = tid_side.clone();
-            side_conv.native_id = nid_side.clone();
-            side_conv.active_turn_id = None;
-            side_conv.turns.clear();
-            side_conv.side = Some(crate::antigravity::sides::SideConversationState {
-                parent_id: format!("antigravity-{nid_busy}"),
-                parent_native_id: Some(nid_busy.clone()),
-                ephemeral: true,
-                anchor_user_turns: Some(1),
-                boundary_injected: true,
-                fork_parent_latest_turn_ms: None,
-                forked_at_ms: 1,
-                closed: true,
-                expired: true,
-                idle_released: false,
-                idle_release_unknown: false,
-                native_cleaned: false,
-                initial_title_applied: true,
-                default_title_fallback: None,
-            });
+            let mut saved = fx.service.saved.lock().await;
+            let base = saved.conversations[&tid_busy].clone();
+            let side_conv = build_side_conv(
+                &base, &tid_side, nid_side, &tid_busy, nid_busy, true, true, false, 1,
+            );
             saved.conversations.insert(tid_side.clone(), side_conv);
         }
         assert_eq!(
-            service.sweep_pending_ephemeral_sides().await,
+            fx.service.sweep_pending_ephemeral_sides().await,
             0,
             "宿主未退出时临时侧边补清应跳过并等待"
         );
 
-        service.acp_pool.detach_session(&host, &nid_busy);
-        wait_host_exited(&host, "Draining 宿主归零后应自动退出").await;
+        fx.detach_and_wait_exit(&host, nid_busy).await;
         assert_eq!(
-            service.sweep_deferred_native_cleanups().await,
+            fx.service.sweep_deferred_native_cleanups().await,
             (1, 1),
             "统一延迟清盘入口应一次推进延迟删盘记录与推迟清盘的临时侧边"
         );
@@ -2001,53 +1969,34 @@ mod tests {
             "含 WAL 的空白状态子智能体应随路线 2 补扫彻底物理删除"
         );
         assert!(!db_side.exists(), "临时侧边 .db 必须已被补清");
-        assert!(service.saved.read_snapshot().conversations[&tid_side].deleted);
+        assert!(fx.service.saved.read_snapshot().conversations[&tid_side].deleted);
     }
 
     #[tokio::test]
     async fn delete_permanently_rejects_concurrent_side_created_during_discover() {
-        let (_dir, service, auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
-        initial_rt.client.close().await;
-        service.runtimes.lock().await.clear();
-
-        let gemini_dir = tempfile::tempdir().unwrap();
-        let gemini_root = gemini_dir.path().join(".gemini");
-        let nid_main = uuid::Uuid::new_v4().to_string();
-        let nid_late_side = uuid::Uuid::new_v4().to_string();
-        seed_local_agy_store(&gemini_root, &[&nid_main, &nid_late_side]);
-        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+        let fx = DeferredDeletionFixture::new(2).await;
+        let (nid_main, nid_late_side) = (&fx.nids[0], &fx.nids[1]);
 
         let tid_main = format!("antigravity-{nid_main}");
         let tid_side = format!("antigravity-{nid_late_side}");
         let inst_id = EnvConfig::default().instance_id();
 
         let make_side_conv = |base: &Conversation, native_cleaned: bool| {
-            let mut side_conv = base.clone();
-            side_conv.id = tid_side.clone();
-            side_conv.native_id = nid_late_side.clone();
-            side_conv.active_turn_id = None;
-            side_conv.turns.clear();
-            side_conv.side = Some(crate::antigravity::sides::SideConversationState {
-                parent_id: tid_main.clone(),
-                parent_native_id: Some(nid_main.clone()),
-                ephemeral: false,
-                anchor_user_turns: Some(1),
-                boundary_injected: true,
-                fork_parent_latest_turn_ms: None,
-                forked_at_ms: 100,
-                closed: false,
-                expired: false,
-                idle_released: false,
-                idle_release_unknown: false,
+            build_side_conv(
+                base,
+                &tid_side,
+                nid_late_side,
+                &tid_main,
+                nid_main,
+                false,
+                false,
                 native_cleaned,
-                initial_title_applied: true,
-                default_title_fallback: None,
-            });
-            side_conv
+                100,
+            )
         };
 
         let base_main = {
-            let mut saved = service.saved.lock().await;
+            let mut saved = fx.service.saved.lock().await;
             let mut main_conv = saved.conversations["antigravity-audit"].clone();
             main_conv.id = tid_main.clone();
             main_conv.native_id = nid_main.clone();
@@ -2063,11 +2012,15 @@ mod tests {
         //    discover 前冻结的快照为空时，即便新侧边在 discover 期间抢先写入 saved（早于 affected 拼装），
         //    matches_saved 仍必须返回 false；既有侧边的 native_cleaned 或 superseded_native_ids 变化同样拦截。
         let empty_snapshot = DeletionSideSnapshot::from_children(&[]);
-        assert!(empty_snapshot.matches_saved(&service.saved.read_snapshot(), &tid_main, &inst_id));
+        assert!(empty_snapshot.matches_saved(
+            &fx.service.saved.read_snapshot(),
+            &tid_main,
+            &inst_id
+        ));
         let side_v1 = make_side_conv(&base_main, false);
         let one_side_snapshot = DeletionSideSnapshot::from_children(std::slice::from_ref(&side_v1));
         {
-            let mut saved = service.saved.lock().await;
+            let mut saved = fx.service.saved.lock().await;
             saved
                 .conversations
                 .insert(tid_side.clone(), side_v1.clone());
@@ -2093,11 +2046,11 @@ mod tests {
 
         // 2) 端到端并发竞态：先持有 discover:<inst_id> 锁卡住 delete_permanently 在加锁前完成 discover，
         //    再在放锁前模拟并发 create_side_thread 写入新侧边，确认 delete_permanently 严格返回 409 且零删盘、零孤儿侧边。
-        let discovery_gate = service.lock(&format!("discover:{inst_id}")).await;
+        let discovery_gate = fx.service.lock(&format!("discover:{inst_id}")).await;
         let discovery_guard = discovery_gate.lock_owned().await;
-        let svc_del = service.clone();
-        let conv_main = service.conversation(&tid_main).await.unwrap();
-        let auth_del = auth.clone();
+        let svc_del = fx.service.clone();
+        let conv_main = fx.service.conversation(&tid_main).await.unwrap();
+        let auth_del = fx.auth.clone();
         let tid_main_c = tid_main.clone();
         let del_task = tokio::spawn(async move {
             svc_del
@@ -2111,7 +2064,7 @@ mod tests {
         // 等待 delete_permanently 越过前置 discover 并卡在 discovery_gate.lock() 上。
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
-            let mut saved = service.saved.lock().await;
+            let mut saved = fx.service.saved.lock().await;
             saved
                 .conversations
                 .insert(tid_side.clone(), make_side_conv(&base_main, false));
@@ -2127,19 +2080,13 @@ mod tests {
             .expect("应返回结构化 409 ApiError");
         assert_eq!(api_err.status_code(), 409);
 
-        let db_main = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_main}.db"));
-        let db_side = gemini_root
-            .join("antigravity-cli")
-            .join("conversations")
-            .join(format!("{nid_late_side}.db"));
+        let db_main = fx.db_path(nid_main);
+        let db_side = fx.db_path(nid_late_side);
         assert!(db_main.exists(), "409 拒绝后主会话 .db 不得被删除");
         assert!(
             db_side.exists(),
             "409 拒绝后新侧边 .db 不得成为孤儿或被误删"
         );
-        assert!(!service.saved.read_snapshot().conversations[&tid_side].deleted);
+        assert!(!fx.service.saved.read_snapshot().conversations[&tid_side].deleted);
     }
 }

@@ -387,6 +387,185 @@ fn fixture_web_state(repo: &Repository) -> (WebState, HeaderMap) {
     (state, headers)
 }
 
+fn read_preview_window(
+    state: &WebState,
+    headers: &HeaderMap,
+    path: &str,
+    window: Value,
+) -> impl std::future::Future<Output = Result<axum::response::Response, ApiError>> + use<> {
+    preview::read(
+        State(state.clone()),
+        headers.clone(),
+        Json(json!({"threadId": "t", "path": path, "window": window})),
+    )
+}
+
+async fn spawn_workspace_http_server(state: &WebState) -> crate::tests::SpawnedTestWebServer {
+    let mut settings = state.settings.clone();
+    settings.enabled = true;
+    crate::tests::spawn_test_web_server(state.controller.clone(), settings, true).await
+}
+
+async fn git_commit_tree_to_head(root: &Path, message: &str, no_deref: bool) -> String {
+    let tree = git_unchecked(root, &["write-tree"], 16 * 1024)
+        .await
+        .unwrap();
+    assert!(tree.success);
+    let tree = String::from_utf8(tree.bytes).unwrap();
+    let commit = git_unchecked(
+        root,
+        &[
+            "-c",
+            "user.name=Workspace tests",
+            "-c",
+            "user.email=workspace@example.invalid",
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            message,
+        ],
+        16 * 1024,
+    )
+    .await
+    .unwrap();
+    assert!(commit.success);
+    let commit = String::from_utf8(commit.bytes).unwrap().trim().to_owned();
+    let update_args: Vec<&str> = if no_deref {
+        vec!["update-ref", "--no-deref", "HEAD", &commit]
+    } else {
+        vec!["update-ref", "HEAD", &commit]
+    };
+    assert!(
+        git_unchecked(root, &update_args, 16 * 1024)
+            .await
+            .unwrap()
+            .success
+    );
+    commit
+}
+
+async fn git_commit_all(root: &Path, message: &str) {
+    assert!(
+        git_unchecked(root, &["add", "."], 16 * 1024)
+            .await
+            .unwrap()
+            .success
+    );
+    assert!(
+        git_unchecked(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                message,
+            ],
+            16 * 1024,
+        )
+        .await
+        .unwrap()
+        .success
+    );
+}
+
+async fn git_status_snapshot(root: &Path) -> Snapshot {
+    let output = git_unchecked(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        MAX_STATUS_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(output.success);
+    parse_status(&output.bytes, output.truncated).unwrap()
+}
+
+async fn run_isolated_home_child_test(test_name: &str, root_env: &str, failure_label: &str) {
+    let fixture = fixture_dir();
+    let mut child = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
+        .env(root_env, fixture.path())
+        .env("HOME", fixture.path().join("home"))
+        .env("USERPROFILE", fixture.path().join("home"))
+        .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(60), child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{failure_label}：\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_linked_dir_preview_search_and_harness_target(root: &Path) {
+    let linked_dir_preview = preview::inspect_default_for_test(root, "link-dir", true).unwrap();
+    assert_eq!(linked_dir_preview["kind"], "directory");
+    let linked_child =
+        preview::inspect_default_for_test(root, "link-dir/inner/deep.txt", true).unwrap();
+    assert_eq!(linked_child["kind"], "text");
+    assert_eq!(linked_child["text"], "deep text");
+    assert!(open_in_file_path(root, "link-dir/inner/deep.txt").is_ok());
+
+    let search = project_search(root, "deep.txt").unwrap();
+    assert!(
+        search["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["path"] == "link-dir/inner/deep.txt")
+    );
+    // 引擎目录根本身为链接/联接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
+    let logical_harness_root = root.join("link-dir");
+    let requested = display_project_path(&logical_harness_root.join("inner"));
+    let (resolved_root, resolved_rel) =
+        harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
+    assert_eq!(resolved_root, logical_harness_root);
+    assert_eq!(resolved_rel, "inner");
+    let preview = preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
+    assert_eq!(preview["root"], display_project_path(&logical_harness_root));
+    let drill_target = format!(
+        "{}/{}",
+        preview["root"].as_str().unwrap(),
+        preview["files"][0]["path"].as_str().unwrap()
+    );
+    assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
+}
+
+/// 合法 >256 KiB 且带 EXIF 标志的 Extended WebP (VP8X 800×600，前 30 字节可读出宽高)。
+fn test_extended_webp_800x600() -> Vec<u8> {
+    let mut ext_webp = vec![0u8; 300 * 1024];
+    let riff_len = (ext_webp.len() - 8) as u32;
+    ext_webp[0..4].copy_from_slice(b"RIFF");
+    ext_webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    ext_webp[8..12].copy_from_slice(b"WEBP");
+    ext_webp[12..16].copy_from_slice(b"VP8X");
+    ext_webp[16..20].copy_from_slice(&10u32.to_le_bytes());
+    ext_webp[20] = 0x08; // EXIF flag
+    // 800x600 -> width-1=799 (0x031f), height-1=599 (0x0257)
+    ext_webp[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
+    ext_webp[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+    ext_webp
+}
+
+fn utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 async fn fixture_response_json(response: Response) -> Value {
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -425,13 +604,7 @@ async fn workspace_preview_windows_read_head_tail_bom_and_replace() {
     use std::io::{Seek, SeekFrom, Write};
     let (_root, _data, repo) = fixture_repo().await;
     let (s, h) = fixture_web_state(&repo);
-    let read = |path: &str, w: Value| {
-        preview::read(
-            State(s.clone()),
-            h.clone(),
-            Json(json!({"threadId":"t","path":path,"window":w})),
-        )
-    };
+    let read = |path: &str, w: Value| read_preview_window(&s, &h, path, w);
     let mut f = File::create(repo.root.join("big.log")).unwrap();
     f.write_all(b"start").unwrap();
     f.set_len(200 * 1024 * 1024).unwrap();
@@ -596,23 +769,10 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
     f.seek(SeekFrom::End(-4)).unwrap();
     f.write_all(b"TAIL").unwrap();
     drop(f);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut settings = state.settings.clone();
-    settings.port = addr.port();
-    settings.enabled = true;
-    let router = crate::web_router(state.controller.clone(), settings);
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
-    let base = format!("http://{addr}");
+    let server = spawn_workspace_http_server(&state).await;
+    let base = server.origin.clone();
     let url = format!("{base}/api/workspace/preview");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = crate::tests::local_no_proxy_client();
     let post = |v: Value| {
         client
             .post(&url)
@@ -874,8 +1034,7 @@ async fn workspace_preview_remote_http_scope_ranges_and_revocation() {
         .status_code(),
         409
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 async fn fixture_child_repo(root: &Path, relative: &str, text: &str) -> PathBuf {
@@ -943,40 +1102,8 @@ async fn workspace_branch_context_tracks_unborn_switch_detached_and_authorizatio
     assert_ne!(changed["revision"], listing["revision"]);
     assert_ne!(changed["notModified"], true);
 
-    let tree = git_unchecked(&repo.root, &["write-tree"], 256)
-        .await
-        .unwrap();
-    assert!(tree.success);
-    let tree = String::from_utf8(tree.bytes).unwrap();
     // 只在自动清理的夹具仓库创建提交对象，验证分离 HEAD，不提交当前工作仓库。
-    let commit = git_unchecked(
-        &repo.root,
-        &[
-            "-c",
-            "user.name=Workspace tests",
-            "-c",
-            "user.email=workspace@example.invalid",
-            "commit-tree",
-            tree.trim(),
-            "-m",
-            "Workspace branch fixture",
-        ],
-        256,
-    )
-    .await
-    .unwrap();
-    assert!(commit.success);
-    let commit = String::from_utf8(commit.bytes).unwrap().trim().to_owned();
-    assert!(
-        git_unchecked(
-            &repo.root,
-            &["update-ref", "--no-deref", "HEAD", &commit],
-            256,
-        )
-        .await
-        .unwrap()
-        .success
-    );
+    let commit = git_commit_tree_to_head(&repo.root, "Workspace branch fixture", true).await;
     let detached = fixture_response_json(
         context(State(state.clone()), headers.clone(), Json(request.clone()))
             .await
@@ -1586,33 +1713,7 @@ async fn project_files_mark_repository_roots_and_invalidate_directory_cache() {
     assert_eq!(switched["git"]["branch"], "workspace-main");
 
     // 仅在自动清理的夹具中生成提交对象，验证仓库行的分离 HEAD，不提交当前工作仓库。
-    let tree = git_unchecked(&core, &["write-tree"], 256).await.unwrap();
-    assert!(tree.success);
-    let tree = String::from_utf8(tree.bytes).unwrap();
-    let commit = git_unchecked(
-        &core,
-        &[
-            "-c",
-            "user.name=Workspace tests",
-            "-c",
-            "user.email=workspace@example.invalid",
-            "commit-tree",
-            tree.trim(),
-            "-m",
-            "Repository branch fixture",
-        ],
-        256,
-    )
-    .await
-    .unwrap();
-    assert!(commit.success);
-    let commit = String::from_utf8(commit.bytes).unwrap().trim().to_owned();
-    assert!(
-        git_unchecked(&core, &["update-ref", "--no-deref", "HEAD", &commit], 256,)
-            .await
-            .unwrap()
-            .success
-    );
+    let commit = git_commit_tree_to_head(&core, "Repository branch fixture", true).await;
     conditional["ifRevision"] = switched["revision"].clone();
     let detached = fixture_response_json(
         files(State(state.clone()), headers.clone(), Json(conditional))
@@ -1754,24 +1855,11 @@ async fn project_file_browser_view_serves_sandboxed_html() {
     std::fs::write(repo.root.join("docs/style.css"), "body{color:green}").unwrap();
     std::fs::write(repo.root.join("docs/script.js"), "window.preview=true").unwrap();
     let (state, headers) = fixture_web_state(&repo);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let mut settings = state.settings.clone();
-    settings.port = address.port();
-    settings.enabled = true;
     // 安卓文件必须经过完整中间件后仍保留内联样式、脚本及沙箱；
     // 直接调用 view 会漏掉全局 CSP 对文件响应的二次覆盖。
-    let router = crate::web_router(state.controller.clone(), settings);
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap()
-    });
-    let base = format!("http://{address}");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let server = spawn_workspace_http_server(&state).await;
+    let base = server.origin.clone();
+    let client = crate::tests::local_no_proxy_client();
     let file_url = format!("{base}/api/workspace/view/thread-1/docs/index.html");
     let response = client
         .get(&file_url)
@@ -1887,8 +1975,7 @@ async fn project_file_browser_view_serves_sandboxed_html() {
         .await
         .is_err()
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -2226,13 +2313,7 @@ async fn workspace_preview_remote_document_archive_and_image_limits() {
     use std::io::{Cursor, Write};
     let (_fixture, _dir, repo) = fixture_repo().await;
     let (s, h) = fixture_web_state(&repo);
-    let get = |path: &str, w: Value| {
-        preview::read(
-            State(s.clone()),
-            h.clone(),
-            Json(json!({"threadId":"t","path":path,"window":w})),
-        )
-    };
+    let get = |path: &str, w: Value| read_preview_window(&s, &h, path, w);
     let zip = office_fixture(&[]);
     std::fs::write(repo.root.join("empty.zip"), zip).unwrap();
     let empty = fixture_response_json(get("empty.zip", json!({})).await.unwrap()).await;
@@ -2311,12 +2392,11 @@ async fn workspace_preview_remote_document_archive_and_image_limits() {
             .unwrap()
             .starts_with("data:image/webp;base64,")
     );
-    let mut oversized = png.get_ref().clone();
-    oversized[16..20].copy_from_slice(&16_385_u32.to_be_bytes());
-    let mut crc = flate2::Crc::new();
-    crc.update(&oversized[12..29]);
-    oversized[29..33].copy_from_slice(&crc.sum().to_be_bytes());
-    std::fs::write(repo.root.join("oversize.png"), oversized).unwrap();
+    std::fs::write(
+        repo.root.join("oversize.png"),
+        crate::tests::test_png_with_dimensions(16_385, 2),
+    )
+    .unwrap();
     let large_image = fixture_response_json(get("oversize.png", json!({})).await.unwrap()).await;
     assert_eq!(large_image["kind"], "unsupported");
     assert!(large_image.get("resource").is_none());
@@ -2895,33 +2975,12 @@ fn workspace_git_path_config_preserves_priority_empty_values_and_path_text() {
 
 #[tokio::test]
 async fn workspace_global_ignores_match_git_in_an_isolated_home() {
-    let fixture = fixture_dir();
-    let mut child = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
-    child
-        .args([
-            "--exact",
-            "workspace::tests::workspace_global_ignore_fixture_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("ELVES_WORKSPACE_IGNORE_TEST_ROOT", fixture.path())
-        .env("HOME", fixture.path().join("home"))
-        .env("USERPROFILE", fixture.path().join("home"))
-        .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(60), child.output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "隔离忽略规则回归失败：\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_isolated_home_child_test(
+        "workspace::tests::workspace_global_ignore_fixture_child",
+        "ELVES_WORKSPACE_IGNORE_TEST_ROOT",
+        "隔离忽略规则回归失败",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -3204,32 +3263,7 @@ async fn workspace_lists_omit_permission_only_modifications() {
         let output = git_unchecked(&repo.root, args, 16 * 1024).await.unwrap();
         assert!(output.success);
         if args[0] == "write-tree" {
-            let tree = String::from_utf8(output.bytes).unwrap();
-            let commit = git_unchecked(
-                &repo.root,
-                &[
-                    "-c",
-                    "user.name=Workspace tests",
-                    "-c",
-                    "user.email=workspace@example.invalid",
-                    "commit-tree",
-                    tree.trim(),
-                    "-m",
-                    "Workspace fixture",
-                ],
-                16 * 1024,
-            )
-            .await
-            .unwrap();
-            assert!(commit.success);
-            let commit = String::from_utf8(commit.bytes).unwrap().trim().to_owned();
-            assert!(
-                git_unchecked(&repo.root, &["update-ref", "HEAD", &commit], 16 * 1024)
-                    .await
-                    .unwrap()
-                    .success
-            );
-            repo.head = Some(commit);
+            repo.head = Some(git_commit_tree_to_head(&repo.root, "Workspace fixture", false).await);
         }
     }
     std::fs::write(repo.root.join("mode-and-content.sh"), b"after\n").unwrap();
@@ -3560,14 +3594,7 @@ async fn workspace_git_empty_head_index_and_literal_paths() {
     assert!(output.success);
     let name = "中文 [1] name.txt";
     std::fs::write(root.join(name), b"before\n").unwrap();
-    let output = git_unchecked(
-        &root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        MAX_STATUS_BYTES,
-    )
-    .await
-    .unwrap();
-    let snapshot = parse_status(&output.bytes, output.truncated).unwrap();
+    let snapshot = git_status_snapshot(&root).await;
     assert_eq!(snapshot.files[0].path, name);
     assert_eq!(snapshot.files[0].section, "untracked");
     let output = git_unchecked(&root, &["add", "--", name], 16 * 1024)
@@ -3590,15 +3617,7 @@ async fn workspace_git_empty_head_index_and_literal_paths() {
             .unwrap();
         assert!(output.success);
     }
-    let output = git_unchecked(
-        &root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        MAX_STATUS_BYTES,
-    )
-    .await
-    .unwrap();
-    assert!(output.success);
-    let snapshot = parse_status(&output.bytes, output.truncated).unwrap();
+    let snapshot = git_status_snapshot(&root).await;
     assert!(
         snapshot
             .files
@@ -3632,14 +3651,7 @@ async fn workspace_git_empty_head_index_and_literal_paths() {
         original_index
     );
     std::fs::remove_file(root.join(name)).unwrap();
-    let output = git_unchecked(
-        &root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        MAX_STATUS_BYTES,
-    )
-    .await
-    .unwrap();
-    let snapshot = parse_status(&output.bytes, output.truncated).unwrap();
+    let snapshot = git_status_snapshot(&root).await;
     assert!(
         snapshot
             .files
@@ -3927,24 +3939,10 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
                 .iter()
                 .any(|item| item["name"] == "guide.md" && item["kind"] == "file")
         );
-        let linked_dir_preview =
-            preview::inspect_default_for_test(&root, "link-dir", true).unwrap();
-        assert_eq!(linked_dir_preview["kind"], "directory");
-        let linked_child =
-            preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true).unwrap();
-        assert_eq!(linked_child["kind"], "text");
-        assert_eq!(linked_child["text"], "deep text");
 
         // 5. project_search 跟随合法符号链接并防环，且任意深度常规目录均优先于浅层符号链接（避免 latest -> docs/sub 抢占原路径）。
         symlink(root.join("docs/sub"), root.join("latest-sub")).unwrap();
-        let search = project_search(&root, "deep.txt").unwrap();
-        assert!(
-            search["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["path"] == "link-dir/inner/deep.txt")
-        );
+        assert_linked_dir_preview_search_and_harness_target(&root);
         let regular_search = project_search(&root, "docs/sub/note.txt").unwrap();
         assert!(
             regular_search["files"]
@@ -3954,22 +3952,6 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
                 .any(|item| item["path"] == "docs/sub/note.txt"),
             "浅层符号链接不得抢占深层常规目录的搜索路径"
         );
-        // 引擎目录根本身为符号链接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
-        let logical_harness_root = root.join("link-dir");
-        let requested = display_project_path(&logical_harness_root.join("inner"));
-        let (resolved_root, resolved_rel) =
-            harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
-        assert_eq!(resolved_root, logical_harness_root);
-        assert_eq!(resolved_rel, "inner");
-        let preview =
-            preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
-        assert_eq!(preview["root"], display_project_path(&logical_harness_root));
-        let drill_target = format!(
-            "{}/{}",
-            preview["root"].as_str().unwrap(),
-            preview["files"][0]["path"].as_str().unwrap()
-        );
-        assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
 
         // 6. 指向 .git 的符号链接仍严格 403，断链返回 404。
         assert_eq!(open_local(&root, "link-git-config").unwrap_err().code, 403);
@@ -4031,40 +4013,7 @@ fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_uns
                 .expect("missing link-dir");
             assert_eq!(entry["kind"], "directory");
 
-            let linked_dir_preview =
-                preview::inspect_default_for_test(&root, "link-dir", true).unwrap();
-            assert_eq!(linked_dir_preview["kind"], "directory");
-
-            let linked_child =
-                preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true).unwrap();
-            assert_eq!(linked_child["kind"], "text");
-            assert_eq!(linked_child["text"], "deep text");
-            assert!(open_in_file_path(&root, "link-dir/inner/deep.txt").is_ok());
-
-            let search = project_search(&root, "deep.txt").unwrap();
-            assert!(
-                search["files"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["path"] == "link-dir/inner/deep.txt")
-            );
-            // 引擎目录根本身为目录联接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
-            let logical_harness_root = root.join("link-dir");
-            let requested = display_project_path(&logical_harness_root.join("inner"));
-            let (resolved_root, resolved_rel) =
-                harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
-            assert_eq!(resolved_root, logical_harness_root);
-            assert_eq!(resolved_rel, "inner");
-            let preview =
-                preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
-            assert_eq!(preview["root"], display_project_path(&logical_harness_root));
-            let drill_target = format!(
-                "{}/{}",
-                preview["root"].as_str().unwrap(),
-                preview["files"][0]["path"].as_str().unwrap()
-            );
-            assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
+            assert_linked_dir_preview_search_and_harness_target(&root);
 
             let _ = std::fs::remove_dir(&back_loop);
             let _ = std::fs::remove_dir(&link_dir);
@@ -4724,33 +4673,12 @@ fn dubious_ownership_detection_distinguishes_ownership_from_non_git() {
 
 #[tokio::test]
 async fn workspace_safe_directory_whitelist_and_filter_isolation_in_isolated_home() {
-    let fixture = fixture_dir();
-    let mut child = crate::process::hidden_tokio_command(std::env::current_exe().unwrap());
-    child
-        .args([
-            "--exact",
-            "workspace::tests::workspace_safe_directory_fixture_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT", fixture.path())
-        .env("HOME", fixture.path().join("home"))
-        .env("USERPROFILE", fixture.path().join("home"))
-        .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(60), child.output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "safe.directory 隔离测试失败：\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_isolated_home_child_test(
+        "workspace::tests::workspace_safe_directory_fixture_child",
+        "ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT",
+        "safe.directory 隔离测试失败",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -4947,13 +4875,7 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     let dir = fixture_dir();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     // 最小合法 1×1 PNG
-    let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
+    let valid_png = crate::tests::TEST_PNG_1X1;
     let valid_zip = office_fixture(&[("hello.txt", "world")]);
     let valid_xlsx = office_fixture(&[
         ("_rels/.rels", "<Relationships/>"),
@@ -4962,35 +4884,17 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
     ]);
     let fake_xlsx = office_fixture(&[("[Content_Types].xml", "<Types/>")]);
     // 合法 5000×4000（2000 万像素 > 16MP 解码预算，但文件头与 IHDR CRC 有效且体积很小）的 PNG
-    let mut highres_png = valid_png.to_vec();
-    highres_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
-    highres_png[20..24].copy_from_slice(&4000u32.to_be_bytes());
-    let mut crc = flate2::Crc::new();
-    crc.update(&highres_png[12..29]);
-    highres_png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+    let highres_png = crate::tests::test_png_with_dimensions(5000, 4000);
     // 合法 ZIP 封装但单成员解压超过 16 MiB 办公预算的 .docx
     let huge_docx = office_fixture(&[("word/document.xml", &"x".repeat(16 * 1024 * 1024 + 1))]);
 
     // 合法 >256 KiB 且带 EXIF 标志的 Extended WebP (VP8X，图像数据后才是 EXIF，截断前 256 KiB 仍可从前 30 字节读出宽高)
-    let mut ext_webp = vec![0u8; 300 * 1024];
-    let riff_len = (ext_webp.len() - 8) as u32;
-    ext_webp[0..4].copy_from_slice(b"RIFF");
-    ext_webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
-    ext_webp[8..12].copy_from_slice(b"WEBP");
-    ext_webp[12..16].copy_from_slice(b"VP8X");
-    ext_webp[16..20].copy_from_slice(&10u32.to_le_bytes());
-    ext_webp[20] = 0x08; // EXIF flag
-    // 800x600 -> width-1=799 (0x031f), height-1=599 (0x0257)
-    ext_webp[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
-    ext_webp[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+    let ext_webp = test_extended_webp_800x600();
     // >4 MiB 含 ANSI ESC 的大日志
     let mut big_ansi_log = b"\x1b[32mINFO\x1b[0m start\n".to_vec();
     big_ansi_log.resize(MAX_TEXT_BYTES + 256, b'a');
     // <=4 MiB 有效 UTF-16LE BOM HTML 与 TXT
-    let mut utf16_html = vec![0xff, 0xfe];
-    for unit in "<!doctype html><p>hi</p>".encode_utf16() {
-        utf16_html.extend_from_slice(&unit.to_le_bytes());
-    }
+    let utf16_html = utf16le_bom("<!doctype html><p>hi</p>");
     // 含 NUL 字节的伪 CSV 与伪 SVG
     let nul_csv = b"a,b\n1,\x002\n";
     let nul_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">\x00</svg>";
@@ -5288,13 +5192,7 @@ fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
 async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     let (_fixture, _state, repo) = fixture_repo().await;
     let root = &repo.root;
-    let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
+    let valid_png = crate::tests::TEST_PNG_1X1;
     let valid_xlsx = office_fixture(&[
         ("_rels/.rels", "<Relationships/>"),
         ("[Content_Types].xml", "<Types/>"),
@@ -5309,30 +5207,7 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     .unwrap();
     std::fs::write(root.join("removed.ts"), "old text\n").unwrap();
     std::fs::write(root.join("removed.bin"), b"\x00\x01\x02\x03").unwrap();
-    assert!(
-        git_unchecked(root, &["add", "."], 16 * 1024)
-            .await
-            .unwrap()
-            .success
-    );
-    assert!(
-        git_unchecked(
-            root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "init",
-            ],
-            16 * 1024,
-        )
-        .await
-        .unwrap()
-        .success
-    );
+    git_commit_all(root, "init").await;
 
     // 修改文本、把小 SVG 改成超过 4 MiB 的超大 SVG、新增 Office 二进制、删除文本与删除二进制
     std::fs::write(root.join("code.ts"), "const a = 2;\n").unwrap();
@@ -5391,11 +5266,7 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
     );
 
     // 直接核验 file_capabilities_value 的越界 400 归一化、projectId 屏蔽 Android 浏览器及互斥参数拒绝
-    let web_state = WebState {
-        desktop: false,
-        controller: repo.authorization.controller.clone(),
-        settings: super::super::RemoteAccessSettings::default(),
-    };
+    let (web_state, _) = fixture_web_state(&repo);
     let device = repo.authorization.device.clone();
     for bad_path in ["../escape.html", ".git/config"] {
         let res = file_capabilities_value(
@@ -5535,41 +5406,14 @@ async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
 fn ui005_probe_and_inspect_agree_across_disk_formats() {
     let dir = fixture_dir();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
-    let mut highres_png = valid_png.to_vec();
-    highres_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
-    highres_png[20..24].copy_from_slice(&4000u32.to_be_bytes());
-    let mut crc = flate2::Crc::new();
-    crc.update(&highres_png[12..29]);
-    highres_png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
-
-    let mut ext_webp = vec![0u8; 300 * 1024];
-    let riff_len = (ext_webp.len() - 8) as u32;
-    ext_webp[0..4].copy_from_slice(b"RIFF");
-    ext_webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
-    ext_webp[8..12].copy_from_slice(b"WEBP");
-    ext_webp[12..16].copy_from_slice(b"VP8X");
-    ext_webp[16..20].copy_from_slice(&10u32.to_le_bytes());
-    ext_webp[20] = 0x08;
-    ext_webp[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
-    ext_webp[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+    let valid_png = crate::tests::TEST_PNG_1X1;
+    let highres_png = crate::tests::test_png_with_dimensions(5000, 4000);
+    let ext_webp = test_extended_webp_800x600();
 
     let mut big_ansi_log = b"\x1b[32mINFO\x1b[0m start\n".to_vec();
     big_ansi_log.resize(MAX_TEXT_BYTES + 256, b'a');
-    let mut utf16_html = vec![0xff, 0xfe];
-    for unit in "<!doctype html><p>hi</p>".encode_utf16() {
-        utf16_html.extend_from_slice(&unit.to_le_bytes());
-    }
-    let mut utf16_csv = vec![0xff, 0xfe];
-    for unit in "a,b\n1,2\n".encode_utf16() {
-        utf16_csv.extend_from_slice(&unit.to_le_bytes());
-    }
+    let utf16_html = utf16le_bom("<!doctype html><p>hi</p>");
+    let utf16_csv = utf16le_bom("a,b\n1,2\n");
     let valid_zip = office_fixture(&[("hello.txt", "world")]);
     let fake_xlsx = office_fixture(&[("[Content_Types].xml", "<Types/>")]);
     let huge_docx = office_fixture(&[("word/document.xml", &"x".repeat(16 * 1024 * 1024 + 1))]);
@@ -5734,14 +5578,7 @@ async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
     }
 
     // 3. P1：带 pathBase="cwd" 预览光栅图并回查注册的 media 资源不返 400/409
-    let valid_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
-    std::fs::write(root.join("shot.png"), valid_png).unwrap();
+    std::fs::write(root.join("shot.png"), crate::tests::TEST_PNG_1X1).unwrap();
     let preview_png = preview::read_value(
         &state,
         repo.authorization.device.clone(),
@@ -5812,11 +5649,7 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     )
     .unwrap();
 
-    let web_state = WebState {
-        desktop: false,
-        controller: repo.authorization.controller.clone(),
-        settings: super::super::RemoteAccessSettings::default(),
-    };
+    let (web_state, _) = fixture_web_state(&repo);
     let device = repo.authorization.device.clone();
 
     // 真实创建工作区外文件与引擎目录文件，验证不泄露工作区外存在性且相对路径绝不落入引擎目录
@@ -6157,30 +5990,7 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     .unwrap();
 
     // 提交初始文件后单独修改 src/main.rs，验证 Git 变更项在空查询优先排在最前
-    assert!(
-        git_unchecked(root, &["add", "."], 16 * 1024)
-            .await
-            .unwrap()
-            .success
-    );
-    assert!(
-        git_unchecked(
-            root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-m",
-                "init",
-            ],
-            16 * 1024,
-        )
-        .await
-        .unwrap()
-        .success
-    );
+    git_commit_all(root, "init").await;
     std::fs::write(
         root.join("src").join("main.rs"),
         "fn main() { println!(\"changed\"); }\n",
@@ -6196,11 +6006,7 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     #[cfg(windows)]
     let symlink_created = std::os::windows::fs::symlink_file(&outside_file, &escape_link).is_ok();
 
-    let web_state = WebState {
-        desktop: false,
-        controller: repo.authorization.controller.clone(),
-        settings: super::super::RemoteAccessSettings::default(),
-    };
+    let (web_state, _) = fixture_web_state(&repo);
     let device = repo.authorization.device.clone();
 
     // 1) 空查询：Git 变更文件优先，再列工作区顶层目录/文件，且不含 .git / node_modules / 越界软链接

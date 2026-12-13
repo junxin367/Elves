@@ -106,6 +106,189 @@ async fn image_payload_at_http_limit_keeps_room_for_the_internal_json_envelope()
     }
 }
 
+pub(super) fn mock_duplex_process(
+    generation: &str,
+    initialization: Value,
+    catalog_epoch: u64,
+) -> (Arc<Process>, Arc<Channel>, tokio::io::DuplexStream) {
+    let channel = Arc::new(Channel {
+        live: AtomicBool::new(true),
+        generation: generation.into(),
+        pending: Mutex::new(HashMap::new()),
+    });
+    let (input, output) = tokio::io::duplex(64 * 1024);
+    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
+    let process = Arc::new(Process {
+        _child: Mutex::new(None),
+        writer,
+        channel: channel.clone(),
+        shared: true,
+        initialization,
+        stateless_reader: false,
+        catalog_epoch,
+    });
+    (process, channel, output)
+}
+
+pub(super) fn mock_passive_process(generation: &str) -> Arc<Process> {
+    let (writer, _) = mpsc::channel(1);
+    Arc::new(Process {
+        _child: Mutex::new(None),
+        writer,
+        channel: Arc::new(Channel {
+            live: AtomicBool::new(true),
+            generation: generation.into(),
+            pending: Mutex::new(HashMap::new()),
+        }),
+        shared: true,
+        initialization: json!({}),
+        stateless_reader: false,
+        catalog_epoch: 0,
+    })
+}
+
+pub(super) async fn reply_pending(
+    channel: &Channel,
+    frame: &Value,
+    response: anyhow::Result<Value>,
+) {
+    if let Some(sender) = channel
+        .pending
+        .lock()
+        .await
+        .remove(frame["request_id"].as_str().unwrap())
+    {
+        let _ = sender.send(response);
+    }
+}
+
+pub(super) async fn insert_conversation(service: &Claude, c: &Conversation) {
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+pub(super) async fn put_saved_conversation(service: &Claude, c: &Conversation) {
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(c.id.clone(), c.clone());
+}
+
+pub(super) async fn mutate_conversation(
+    service: &Claude,
+    id: &str,
+    mutate: impl FnOnce(&mut Conversation),
+) {
+    service
+        .change(|saved| {
+            mutate(saved.conversations.get_mut(id).unwrap());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn shared_discovery_fixture(
+    native_status: Option<Value>,
+) -> (
+    tempfile::TempDir,
+    Arc<Claude>,
+    Conversation,
+    Arc<Mutex<Vec<Value>>>,
+) {
+    let (directory, service, mut c) = fixture();
+    c.shared = true;
+    if let Some(status) = native_status {
+        c.native_status = status;
+    }
+    put_saved_conversation(&service, &c).await;
+    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    (directory, service, c, calls)
+}
+
+async fn shared_empty_fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
+    let (directory, service, mut c) = fixture();
+    c.shared = true;
+    c.turns.clear();
+    insert_conversation(&service, &c).await;
+    (directory, service, c)
+}
+
+async fn subscribed_fixture() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Arc<Claude>,
+    Conversation,
+    HarnessAuthorization,
+    tokio::sync::broadcast::Receiver<Value>,
+) {
+    let (directory, service, c) = fixture();
+    let (auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
+    let _ = service.controller.set(Arc::downgrade(&auth.controller));
+    let events = auth.controller.tunnel.subscribe_events();
+    (directory, auth_directory, service, c, auth, events)
+}
+
+async fn apply_and_assert_unread(
+    service: &Arc<Claude>,
+    id: &str,
+    frame: &Value,
+    auth: &HarnessAuthorization,
+    msg: &str,
+) {
+    service
+        .apply_shared_snapshot(id, "reconnected", frame, json!({}), true)
+        .await
+        .unwrap();
+    assert!(service.conversation(id).await.unwrap().unread, "{msg}");
+    service
+        .command("markRead", &json!({"threadId": id}), auth)
+        .await
+        .unwrap();
+}
+
+async fn first_turn_items(service: &Arc<Claude>, id: &str) -> Vec<Value> {
+    service.history(&json!({"threadId": id})).await.unwrap()["data"][0]["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn merged_sidebar_first_recent(service: &Arc<Claude>) -> Value {
+    let mut sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
+    service.merge_sidebar(&mut sidebar).await;
+    sidebar["recent"][0].clone()
+}
+
+fn test_environment(
+    id: &str,
+    label: &str,
+    distribution: &str,
+    user: &str,
+    home: &str,
+) -> crate::preferences::Environment {
+    crate::preferences::Environment {
+        id: id.into(),
+        label: label.into(),
+        distribution: distribution.into(),
+        user: user.into(),
+        home: home.into(),
+        claude_executable: String::new(),
+        executables: BTreeMap::new(),
+        configured: false,
+        error: None,
+        codex_home: String::new(),
+        claude_home: String::new(),
+    }
+}
+
 pub(super) fn fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
     std::fs::create_dir_all(&root).unwrap();
@@ -180,23 +363,13 @@ async fn claude_history_returns_session_plan_outside_page_and_after_revert() {
         assert!(history["data"].as_array().unwrap().len() <= 10);
     }
     c.turns[24]["plan"] = json!([]);
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
+    put_saved_conversation(&service, &c).await;
     assert_eq!(
         service.history(&json!({"threadId":c.id})).await.unwrap()["sessionPlan"],
         json!([])
     );
     c.turns.truncate(1);
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
+    put_saved_conversation(&service, &c).await;
     assert_eq!(
         service.history(&json!({"threadId":c.id})).await.unwrap()["sessionPlan"],
         c.turns[0]["plan"]
@@ -209,22 +382,7 @@ async fn scripted_process(
     id: &str,
     answers: Value,
 ) -> Arc<Mutex<Vec<Value>>> {
-    let channel = Arc::new(Channel {
-        live: AtomicBool::new(true),
-        generation: "scripted-process".into(),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let (input, output) = tokio::io::duplex(64 * 1024);
-    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
-    let process = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer,
-        channel: channel.clone(),
-        shared: true,
-        initialization: json!({}),
-        stateless_reader: false,
-        catalog_epoch: 0,
-    });
+    let (process, channel, output) = mock_duplex_process("scripted-process", json!({}), 0);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let record = calls.clone();
     tokio::spawn(async move {
@@ -238,14 +396,7 @@ async fn scripted_process(
                 .and_then(|subtype| answers.get(subtype))
                 .cloned()
                 .unwrap_or_else(|| panic!("测试进程收到未预期的请求：{request}"));
-            if let Some(sender) = channel
-                .pending
-                .lock()
-                .await
-                .remove(frame["request_id"].as_str().unwrap())
-            {
-                let _ = sender.send(Ok(answer));
-            }
+            reply_pending(&channel, &frame, Ok(answer)).await;
         }
     });
     service.processes.lock().await.insert(id.into(), process);
@@ -255,15 +406,7 @@ async fn scripted_process(
 #[tokio::test]
 async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
     use super::super::open_in::Occupancy;
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, mut c, _calls) = shared_discovery_fixture(None).await;
 
     // 没有任何进程持有：直接可打开；Claude 会话不再有可 attach 的后台任务，一律按原生会话 ID resume。
     let (session, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
@@ -359,12 +502,7 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
 
     // 别的应用持有时优先报告，即使 Elves 的 CLI 也在。
     c.native_status = json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
+    put_saved_conversation(&service, &c).await;
     *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
     let (_, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
     assert_eq!(occupancy, Occupancy::External);
@@ -373,16 +511,8 @@ async fn open_in_wsl_session_resumes_exact_history_and_reports_who_holds_it() {
 
 #[tokio::test]
 async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_refused() {
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    c.native_status = json!({"tempo":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, c, _calls) =
+        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
 
     let free = service.detail(&c.id).await.unwrap();
     assert_eq!(free["thread"]["externalWriter"], false);
@@ -423,16 +553,8 @@ async fn thread_read_marks_a_session_held_by_another_app_read_only_and_send_is_r
 
 #[tokio::test]
 async fn thread_read_lists_who_holds_the_session_without_leaking_process_details() {
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    c.native_status = json!({"tempo":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, c, _calls) =
+        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
 
     assert!(
         service.detail(&c.id).await.unwrap()["thread"]
@@ -459,16 +581,8 @@ async fn thread_read_lists_who_holds_the_session_without_leaking_process_details
 
 #[tokio::test]
 async fn release_external_holders_stops_only_foreign_processes_for_every_device_kind() {
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    c.native_status = json!({"tempo":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, c, calls) =
+        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
     let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
 
     // 本程序自己的宿主/CLI（mine）不受影响，终端里的 claude 被结束。
@@ -521,16 +635,8 @@ async fn release_external_holders_stops_only_foreign_processes_for_every_device_
 
 #[tokio::test]
 async fn release_external_holders_reports_stubborn_processes_to_remote_and_local_devices() {
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    c.native_status = json!({"tempo":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, c, calls) =
+        shared_discovery_fixture(Some(json!({"tempo":"idle"}))).await;
     let (_authorization_directory, remote) = crate::tests::service_dispatch_fixture().await;
 
     // 进程不肯退出：不报告成功，说明还剩几个，网页保留占用提示；远程设备和本机客户端得到同样的结果，
@@ -565,16 +671,10 @@ async fn release_external_holders_reports_stubborn_processes_to_remote_and_local
 
 #[tokio::test]
 async fn release_for_terminal_stops_only_an_idle_cli_and_waits_for_the_registration_to_clear() {
-    let (_directory, service, mut c) = fixture();
-    c.shared = true;
-    c.native_status = json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"});
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
-    let _calls = discovery_fixture(&service, json!([]), json!({})).await;
+    let (_directory, service, c, _calls) = shared_discovery_fixture(Some(
+        json!({"tempo":"idle","sessionAlive":true,"sessionStatus":"idle"}),
+    ))
+    .await;
 
     // 执行中：拒绝关闭，不中断任务，也不等待登记。
     let busy = scripted_process(
@@ -631,22 +731,7 @@ async fn discovery_fixture_response(
     rows: Value,
     snapshot: Result<Value, (u16, String)>,
 ) -> Arc<Mutex<Vec<Value>>> {
-    let channel = Arc::new(Channel {
-        live: AtomicBool::new(true),
-        generation: "discovery-fixture".into(),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let (input, output) = tokio::io::duplex(64 * 1024);
-    let (writer, _) = spawn_writer(input, WRITE_TIMEOUT);
-    let process = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer,
-        channel: channel.clone(),
-        shared: true,
-        initialization: json!({}),
-        stateless_reader: false,
-        catalog_epoch: 0,
-    });
+    let (process, channel, output) = mock_duplex_process("discovery-fixture", json!({}), 0);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let record = calls.clone();
     let weak = Arc::downgrade(service);
@@ -710,14 +795,7 @@ async fn discovery_fixture_response(
                     .map_err(|(code, message)| error(code, message)),
                 _ => panic!("只读测试不能启动模型、恢复任务或发送消息"),
             };
-            if let Some(sender) = channel
-                .pending
-                .lock()
-                .await
-                .remove(frame["request_id"].as_str().unwrap())
-            {
-                let _ = sender.send(response);
-            }
+            reply_pending(&channel, &frame, response).await;
         }
     });
     *service
@@ -1061,13 +1139,7 @@ async fn discovered_model_choices_use_the_bound_instance_catalog_without_resumin
     c.model = "history-haiku".into();
     c.effort = "high".into();
     c.turns[0]["status"] = json!("completed");
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     let unrelated = json!({"data":[{"model":"another-instance-model"}]});
     service
         .catalog_store
@@ -1255,13 +1327,7 @@ async fn native_discovered_history_without_job_is_read_only_paginated_and_keeps_
 #[tokio::test]
 async fn claude_restart_preserves_native_identity_project_and_wsl_without_replaying() {
     let (directory, service, c) = fixture();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     let restored = Claude::open_for_test(directory.path()).unwrap();
     let identity = restored.conversation(&c.id).await.unwrap();
     assert_eq!(identity.native_id, c.native_id);
@@ -1274,13 +1340,7 @@ async fn claude_restart_preserves_native_identity_project_and_wsl_without_replay
 #[tokio::test]
 async fn claude_old_process_result_cannot_complete_the_current_turn() {
     let (_directory, service, c) = fixture();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     service
         .ingest(
             &c.id,
@@ -1305,13 +1365,7 @@ async fn claude_old_process_result_cannot_complete_the_current_turn() {
 async fn claude_sidebar_uses_the_existing_project_in_recent_and_project_views() {
     let (_directory, service, mut c) = fixture();
     c.pinned = true;
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     let mut sidebar = json!({"recent":[{"id":"codex-existing"}],"pinnedThreads":[],
         "projects":[{"id":"shared-project","name":"原项目","threads":[{"id":"codex-existing"}]}]});
     service.merge_sidebar(&mut sidebar).await;
@@ -1327,12 +1381,7 @@ async fn claude_sidebar_projects_external_ownership_and_release_without_opening_
     let (_directory, service, mut c) = fixture();
     c.resumed = true;
     c.pinned = true;
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
+    put_saved_conversation(&service, &c).await;
     let calls = discovery_fixture(&service, json!([]), json!({})).await;
     for (holders, expected) in [
         (vec![json!({"pid":7,"mine":true})], false),
@@ -1775,33 +1824,9 @@ fn claude_permission_requests_preserve_native_questions_and_only_offer_once() {
 
 #[tokio::test]
 async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections() {
-    let (directory, service, mut c) = fixture();
+    let (directory, service, c) = shared_empty_fixture().await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    c.shared = true;
-    c.turns.clear();
-    let process = |generation: &str| {
-        let (writer, _) = mpsc::channel(1);
-        Arc::new(Process {
-            _child: Mutex::new(None),
-            writer,
-            channel: Arc::new(Channel {
-                live: AtomicBool::new(true),
-                generation: generation.into(),
-                pending: Mutex::new(HashMap::new()),
-            }),
-            shared: true,
-            initialization: json!({}),
-            stateless_reader: false,
-            catalog_epoch: 0,
-        })
-    };
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let process = mock_passive_process;
     service
         .processes
         .lock()
@@ -1903,17 +1928,8 @@ async fn shared_unread_tracks_new_content_not_previews_status_or_reconnections()
 
 #[tokio::test]
 async fn shared_unread_background_state_changes_remain_read_after_restart() {
-    let (directory, service, mut c) = fixture();
+    let (directory, service, c) = shared_empty_fixture().await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    c.shared = true;
-    c.turns.clear();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
     let mut frame = json!({"native_id":c.native_id,"job_id":&c.native_id[..8],
     "native_status":{"tempo":"idle","sessionAlive":true},
     "clients":{"native-user":"web-client"},"pending":[],"requests":{},
@@ -1962,35 +1978,27 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
     assert!(!online.unread, "重启后恢复后台运行状态仍须保持已读");
 
     frame["messages"][2]["message"]["content"][0]["content"] = json!("后台构建新增输出");
-    restored
-        .apply_shared_snapshot(&c.id, "reconnected", &frame, json!({}), true)
-        .await
-        .unwrap();
-    assert!(
-        restored.conversation(&c.id).await.unwrap().unread,
-        "真正新增工具输出仍须提示未读"
-    );
-    restored
-        .command("markRead", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
+    apply_and_assert_unread(
+        &restored,
+        &c.id,
+        &frame,
+        &auth,
+        "真正新增工具输出仍须提示未读",
+    )
+    .await;
     frame["messages"].as_array_mut().unwrap().push(json!({
         "type":"user","uuid":"task-notification","timestampMs":20,
         "nativeTaskNotification":{"taskId":"bg1","toolUseId":"background-command",
             "status":"completed","summary":"后台构建完成"}
     }));
-    restored
-        .apply_shared_snapshot(&c.id, "reconnected", &frame, json!({}), true)
-        .await
-        .unwrap();
-    assert!(
-        restored.conversation(&c.id).await.unwrap().unread,
-        "新的后台任务完成通知仍须提示未读"
-    );
-    restored
-        .command("markRead", &json!({"threadId":c.id}), &auth)
-        .await
-        .unwrap();
+    apply_and_assert_unread(
+        &restored,
+        &c.id,
+        &frame,
+        &auth,
+        "新的后台任务完成通知仍须提示未读",
+    )
+    .await;
     restored
         .change(|saved| {
             let c = saved.conversations.get_mut(&c.id).unwrap();
@@ -2042,33 +2050,12 @@ async fn shared_unread_background_state_changes_remain_read_after_restart() {
 #[tokio::test]
 async fn shared_preview_survives_metadata_snapshots_without_persisting_or_reviving_after_canonical_text()
  {
-    let (directory, service, mut c) = fixture();
-    c.shared = true;
-    c.turns.clear();
-    let (writer, _) = mpsc::channel(1);
-    service.processes.lock().await.insert(
-        c.id.clone(),
-        Arc::new(Process {
-            _child: Mutex::new(None),
-            writer,
-            shared: true,
-            initialization: json!({}),
-            stateless_reader: false,
-            catalog_epoch: 0,
-            channel: Arc::new(Channel {
-                live: AtomicBool::new(true),
-                generation: "preview-fixture".into(),
-                pending: Mutex::new(HashMap::new()),
-            }),
-        }),
-    );
+    let (directory, service, c) = shared_empty_fixture().await;
     service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
+        .processes
+        .lock()
         .await
-        .unwrap();
+        .insert(c.id.clone(), mock_passive_process("preview-fixture"));
     let mut frame = json!({"type":"shared_snapshot","native_id":c.native_id,
         "job_id":&c.native_id[..8],"native_status":{"tempo":"active"},
         "clients":{"native-user":"client"},"pending":[],"requests":{},
@@ -2083,16 +2070,14 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .ingest_shared_preview(&c.id, "preview-fixture", &preview)
         .await
         .unwrap();
-    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
-    assert_eq!(history["data"][0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first_turn_items(&service, &c.id).await.len(), 2);
     frame["native_status"]["detail"] = json!("metadata changed");
     service
         .ingest_shared(&c.id, "preview-fixture", &frame)
         .await
         .unwrap();
-    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
     assert_eq!(
-        history["data"][0]["items"].as_array().unwrap().len(),
+        first_turn_items(&service, &c.id).await.len(),
         2,
         "正式正文尚未变化时，状态快照不能反复删除预览"
     );
@@ -2102,21 +2087,12 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .await
         .unwrap();
     assert_eq!(
-        service.history(&json!({"threadId":c.id})).await.unwrap()["data"][0]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
+        first_turn_items(&service, &c.id).await.len(),
         2,
         "短暂空闲且没有结束证据时，已经展示的预览也不能消失"
     );
     frame["native_status"]["tempo"] = json!("active");
-    service
-        .change(|saved| {
-            saved.conversations.get_mut(&c.id).unwrap().pinned = true;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &c.id, |conv| conv.pinned = true).await;
     let stored: Value = serde_json::from_slice(
         &crate::storage::test_read(directory.path(), crate::storage::Domain::Claude).unwrap(),
     )
@@ -2181,10 +2157,10 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .ingest_shared_preview(&c.id, "preview-fixture", &preview)
         .await
         .unwrap();
-    let history = service.history(&json!({"threadId":c.id})).await.unwrap();
-    assert_eq!(history["data"][0]["items"].as_array().unwrap().len(), 2);
+    let items = first_turn_items(&service, &c.id).await;
+    assert_eq!(items.len(), 2);
     assert_eq!(
-        history["data"][0]["items"][1]["text"], "partial **response** complete",
+        items[1]["text"], "partial **response** complete",
         "正式 Markdown 接替后，迟到终端预览不能复活"
     );
     let next_preview = json!({"native_user_id":"native-user",
@@ -2205,13 +2181,7 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
         .ingest_shared_preview(&c.id, "preview-fixture", &next_preview)
         .await
         .unwrap();
-    assert_eq!(
-        service.history(&json!({"threadId":c.id})).await.unwrap()["data"][0]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(first_turn_items(&service, &c.id).await.len(), 3);
     frame["messages"]
         .as_array_mut()
         .unwrap()
@@ -2235,18 +2205,10 @@ async fn shared_preview_survives_metadata_snapshots_without_persisting_or_revivi
 
 #[tokio::test]
 async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pending_replay() {
-    let (_dir, service, mut c) = fixture();
-    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut rx = auth.controller.tunnel.subscribe_events();
+    let (_dir, _auth_dir, service, mut c, _auth, mut rx) = subscribed_fixture().await;
     c.shared = true;
     c.turns.clear();
-    service
-        .saved
-        .lock()
-        .await
-        .conversations
-        .insert(c.id.clone(), c.clone());
+    put_saved_conversation(&service, &c).await;
     scripted_process(&service, &c.id, json!({})).await;
     let generation = "scripted-process";
     let mut rows = vec![];
@@ -2369,35 +2331,12 @@ async fn compaction_start_reaches_the_client_without_the_large_history_or_a_pend
 
 #[tokio::test]
 async fn shared_usage_persists_notifies_and_updates_after_compaction_without_native_commands() {
-    let (directory, service, mut c) = fixture();
-    let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut events = auth.controller.tunnel.subscribe_events();
+    let (directory, _auth_directory, service, mut c, _auth, mut events) =
+        subscribed_fixture().await;
     c.shared = true;
     c.turns.clear();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let process = |generation: &str| {
-        let (writer, _) = mpsc::channel(1);
-        Arc::new(Process {
-            _child: Mutex::new(None),
-            writer,
-            shared: true,
-            stateless_reader: false,
-            catalog_epoch: 0,
-            initialization: json!({}),
-            channel: Arc::new(Channel {
-                live: AtomicBool::new(true),
-                generation: generation.into(),
-                pending: Mutex::new(HashMap::new()),
-            }),
-        })
-    };
+    insert_conversation(&service, &c).await;
+    let process = mock_passive_process;
     service
         .processes
         .lock()
@@ -2981,28 +2920,38 @@ fn native_controls_compaction_lifecycle_reuses_one_row_at_the_original_position(
 fn manual_compaction_boundary_before_summary_stays_after_the_completed_reply() {
     // Claude 2.1.325 实际日志把 compact_boundary 写在 compact summary 前；
     // 压缩是在上一轮已返回后手动触发时，状态行必须仍落在该回复之后。
-    let frame = json!({"messages":[
-        {"type":"user","uuid":"question","timestamp":"2026-11-14T05:40:00Z",
-            "message":{"content":"问题"}},
-        {"type":"assistant","uuid":"reply","timestamp":"2026-11-14T05:40:10Z",
-            "message":{"id":"reply","content":[{"type":"text","text":"已完成回复"}]}},
-        {"type":"system","uuid":"turn-end","subtype":"turn_duration",
-            "timestamp":"2026-11-14T05:40:11Z"},
-        {"type":"system","uuid":"boundary","subtype":"compact_boundary",
+    let messages = vec![
+        json!({"type":"user","uuid":"question","timestamp":"2026-11-14T05:40:00Z",
+            "message":{"content":"问题"}}),
+        json!({"type":"assistant","uuid":"reply","timestamp":"2026-11-14T05:40:10Z",
+            "message":{"id":"reply","content":[{"type":"text","text":"已完成回复"}]}}),
+        json!({"type":"system","uuid":"turn-end","subtype":"turn_duration",
+            "timestamp":"2026-11-14T05:40:11Z"}),
+        json!({"type":"system","uuid":"boundary","subtype":"compact_boundary",
             "timestamp":"2026-11-14T05:46:27Z",
-            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}},
-        {"type":"user","uuid":"summary","parentUuid":"boundary","isCompactSummary":true,
+            "compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":100}}),
+        json!({"type":"user","uuid":"summary","parentUuid":"boundary","isCompactSummary":true,
             "isVisibleInTranscriptOnly":true,
-            "message":{"content":"This session is being continued from a previous conversation."}},
-        {"type":"user","uuid":"compact-command","parentUuid":"summary","nativeControlCommand":{"name":"compact","value":""},
-            "message":{"content":"<command-name>/compact</command-name><command-message>compact</command-message><command-args></command-args>"}},
-        {"type":"user","uuid":"compact-output","parentUuid":"compact-command",
+            "message":{"content":"This session is being continued from a previous conversation."}}),
+        json!({"type":"user","uuid":"compact-command","parentUuid":"summary","nativeControlCommand":{"name":"compact","value":""},
+            "message":{"content":"<command-name>/compact</command-name><command-message>compact</command-message><command-args></command-args>"}}),
+        json!({"type":"user","uuid":"compact-output","parentUuid":"compact-command",
             "nativeControlOutput":{"name":"compact","value":""},
-            "message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}
-    ],"native_control":{"compactionEvents":[
-        {"id":"operation","status":"completed","nativeId":"boundary","source":"manual",
-            "afterUuid":"turn-end","completedAtMs":2000}
-    ]}});
+            "message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}),
+    ];
+    let frame = json!({
+        "messages": messages,
+        "native_control": {
+            "compactionEvents": [{
+                "id": "operation",
+                "status": "completed",
+                "nativeId": "boundary",
+                "source": "manual",
+                "afterUuid": "turn-end",
+                "completedAtMs": 2000
+            }]
+        }
+    });
     let turns = project_shared_history(&frame, "manual-after-reply");
     assert_eq!(turns.len(), 1);
     let items = turns[0]["items"].as_array().unwrap();
@@ -3974,16 +3923,7 @@ fn history_edit_metadata_supports_earlier_messages_and_requires_native_idle() {
 
 #[tokio::test]
 async fn history_edit_retires_old_turns_and_preserves_consumed_metrics_after_restart() {
-    let (directory, service, mut c) = fixture();
-    c.shared = true;
-    c.turns.clear();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (directory, service, c) = shared_empty_fixture().await;
     let frame = |messages: Value, head: &str| {
         json!({
             "native_id":c.native_id,"job_id":"","history_head":head,
@@ -4060,13 +4000,7 @@ async fn shared_queue_is_sendable_while_running_and_preserves_native_identity_on
     assert!(!c.active());
     c.turns[0]["status"] = json!("inProgress");
     assert!(c.active());
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&c.id).await.unwrap();
     assert_eq!(restored.native_id, c.native_id);
@@ -4092,10 +4026,19 @@ fn shared_pair(c: &Conversation) -> (Conversation, Conversation) {
     (a, b)
 }
 
-#[tokio::test]
-async fn durable_change_does_not_rewrite_other_conversations_turns() {
+async fn shared_single_fixture() -> (tempfile::TempDir, Arc<Claude>, Conversation) {
     let (directory, service, c) = fixture();
-    let (a, b) = shared_pair(&c);
+    let (a, _) = shared_pair(&c);
+    insert_conversation(&service, &a).await;
+    (directory, service, a)
+}
+
+async fn shared_pair_fixture(
+    unread_a: bool,
+) -> (tempfile::TempDir, Arc<Claude>, Conversation, Conversation) {
+    let (directory, service, c) = fixture();
+    let (mut a, b) = shared_pair(&c);
+    a.unread = unread_a;
     service
         .change(|saved| {
             saved.conversations.insert(a.id.clone(), a.clone());
@@ -4104,32 +4047,44 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
         })
         .await
         .unwrap();
+    (directory, service, a, b)
+}
+
+async fn set_lazy_failed_turn(service: &Claude, id: &str, mark_unread: bool) {
+    service
+        .change_lazy(|saved| {
+            let conv = saved.conversations.get_mut(id).unwrap();
+            if mark_unread {
+                conv.unread = true;
+            }
+            conv.turns
+                .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn durable_change_does_not_rewrite_other_conversations_turns() {
+    let (directory, service, a, b) = shared_pair_fixture(false).await;
     assert!(
         !turns_file(directory.path(), &a).exists() && !turns_file(directory.path(), &b).exists(),
         "SQLite 主存储不再写入旧侧文件"
     );
     let b_gen_before = service.session_store.expected_content_generation(&b.id);
     assert!(b_gen_before > 0);
-    service
-        .change(|saved| {
-            saved.conversations.get_mut(&a.id).unwrap().pinned = true;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &a.id, |conv| conv.pinned = true).await;
     assert_eq!(
         service.session_store.expected_content_generation(&b.id),
         b_gen_before,
         "只改 A 的元数据，不能重写 B 的正文"
     );
 
-    service
-        .change(|saved| {
-            saved.conversations.get_mut(&a.id).unwrap().turns[0]["status"] = json!("failed");
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &a.id, |conv| {
+        conv.turns[0]["status"] = json!("failed");
+    })
+    .await;
     let stored = service
         .session_store
         .load_session_turns_hydrated_blocking(&a.id)
@@ -4146,15 +4101,7 @@ async fn durable_change_does_not_rewrite_other_conversations_turns() {
 
 #[tokio::test]
 async fn failed_durable_write_rolls_back_memory_and_reports_the_error() {
-    let (directory, service, c) = fixture();
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (directory, service, a) = shared_single_fixture().await;
     // 让主存档写入必然失败（临时文件名每次唯一，不能再靠占住固定临时路径）。
     let blocker = crate::storage::block_writes_for_tests(directory.path());
     let failure = service
@@ -4175,13 +4122,7 @@ async fn failed_durable_write_rolls_back_memory_and_reports_the_error() {
     assert_eq!(service.saved.lock().await.conversations.len(), 1);
 
     drop(blocker);
-    service
-        .change(|saved| {
-            saved.conversations.get_mut(&a.id).unwrap().pinned = true;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    mutate_conversation(&service, &a.id, |conv| conv.pinned = true).await;
     service.flush().await.unwrap();
     let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&a.id).await.unwrap();
@@ -4194,15 +4135,7 @@ async fn failed_durable_write_rolls_back_memory_and_reports_the_error() {
 
 #[tokio::test]
 async fn failed_change_closure_leaves_state_untouched() {
-    let (_directory, service, c) = fixture();
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (_directory, service, a) = shared_single_fixture().await;
     let failure = service
         .change(|saved| -> anyhow::Result<()> {
             saved.conversations.get_mut(&a.id).unwrap().title = "半途修改".into();
@@ -4215,27 +4148,8 @@ async fn failed_change_closure_leaves_state_untouched() {
 
 #[tokio::test]
 async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
-    let (directory, service, c) = fixture();
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service
-        .change_lazy(|saved| {
-            saved
-                .conversations
-                .get_mut(&a.id)
-                .unwrap()
-                .turns
-                .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (directory, service, a) = shared_single_fixture().await;
+    set_lazy_failed_turn(&service, &a.id, false).await;
     let on_disk = || -> Vec<Value> {
         service
             .session_store
@@ -4262,28 +4176,9 @@ async fn lazy_changes_wait_for_flush_and_flush_is_idempotent() {
 
 #[tokio::test(start_paused = true)]
 async fn lazy_changes_are_written_by_the_background_flush() {
-    let (_directory, service, c) = fixture();
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (_directory, service, a) = shared_single_fixture().await;
     for _ in 0..3 {
-        service
-            .change_lazy(|saved| {
-                saved
-                    .conversations
-                    .get_mut(&a.id)
-                    .unwrap()
-                    .turns
-                    .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
-                Ok(())
-            })
-            .await
-            .unwrap();
+        set_lazy_failed_turn(&service, &a.id, false).await;
     }
     tokio::time::sleep(LAZY_FLUSH_MIN + Duration::from_millis(100)).await;
     let read = || -> Vec<Value> {
@@ -4323,28 +4218,8 @@ fn lazy_flush_interval_grows_with_the_cost_of_the_last_flush() {
 
 #[tokio::test]
 async fn release_writes_pending_lazy_changes() {
-    let (directory, service, c) = fixture();
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service
-        .change_lazy(|saved| {
-            saved.conversations.get_mut(&a.id).unwrap().unread = true;
-            saved
-                .conversations
-                .get_mut(&a.id)
-                .unwrap()
-                .turns
-                .set(vec![json!({"id":"turn-a","status":"failed","items":[]})]);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (directory, service, a) = shared_single_fixture().await;
+    set_lazy_failed_turn(&service, &a.id, true).await;
     service.release().await;
     let restored = Claude::open_for_test(directory.path()).unwrap();
     let restored = restored.conversation(&a.id).await.unwrap();
@@ -4399,17 +4274,7 @@ async fn unchanged_discovery_does_not_rewrite_the_archive_but_new_sessions_persi
 
 #[tokio::test]
 async fn mark_read_writes_the_archive_without_rewriting_unrelated_turns() {
-    let (directory, service, c) = fixture();
-    let (mut a, b) = shared_pair(&c);
-    a.unread = true;
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            saved.conversations.insert(b.id.clone(), b.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    let (directory, service, a, b) = shared_pair_fixture(true).await;
     let b_gen_before = service.session_store.expected_content_generation(&b.id);
     assert!(!turns_file(directory.path(), &b).exists());
     let observed = service.conversation(&a.id).await.unwrap();
@@ -4447,17 +4312,8 @@ async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
 
 #[tokio::test]
 async fn metadata_actions_and_reads_do_not_wait_for_a_long_session_operation() {
-    let (_directory, service, c) = fixture();
+    let (_directory, service, a, _) = shared_pair_fixture(true).await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let (mut a, _) = shared_pair(&c);
-    a.unread = true;
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
     // 模拟一次持续数十秒的发送冷启动：会话锁一直被占着。
     let lock = service.lock(&a.id).await;
     let _long_running = lock.lock().await;
@@ -4497,16 +4353,8 @@ async fn metadata_actions_and_reads_do_not_wait_for_a_long_session_operation() {
 
 #[tokio::test]
 async fn metadata_actions_keep_their_error_semantics_without_the_session_lock() {
-    let (_directory, service, c) = fixture();
+    let (_directory, service, a) = shared_single_fixture().await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let (a, _) = shared_pair(&c);
-    service
-        .change(|saved| {
-            saved.conversations.insert(a.id.clone(), a.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
     let missing = service
         .command(
             "pinThread",
@@ -4586,13 +4434,7 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
     // 保存前启动的 CLI 进程目录是旧的，不能再把它写成实例共享目录。
     let (_directory, service, mut c) = fixture();
     c.turns[0]["status"] = json!("completed");
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     let key = c.config.instance_id();
     let old = json!({"models":[{"value":"old-model","supportedEffortLevels":["high"]}]});
     let new = json!({"models":[{"value":"new-model","supportedEffortLevels":["high"]}]});
@@ -4611,29 +4453,15 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
             Instant::now() + MODEL_CATALOG_TTL,
         )
         .await;
-    let process_with = |service: &Arc<Claude>, initialization: Value, epoch: u64| {
-        let (writer_end, _host_end) = tokio::io::duplex(1 << 16);
-        let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
-        let _ = service;
-        Arc::new(Process {
-            _child: Mutex::new(None),
-            writer,
-            channel: Arc::new(Channel {
-                live: AtomicBool::new(true),
-                generation: "fake".into(),
-                pending: Mutex::new(HashMap::new()),
-            }),
-            shared: true,
-            initialization,
-            stateless_reader: false,
-            catalog_epoch: epoch,
-        })
+    let process_with = |initialization: Value, epoch: u64| {
+        let (process, _channel, _host_end) = mock_duplex_process("fake", initialization, epoch);
+        process
     };
     service
         .processes
         .lock()
         .await
-        .insert(c.id.clone(), process_with(&service, old.clone(), 0));
+        .insert(c.id.clone(), process_with(old.clone(), 0));
 
     service.invalidate_models_cache(&key).await;
     assert!(!service.catalog_store.contains_key_for_test(&key).await);
@@ -4655,7 +4483,7 @@ async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs()
         .processes
         .lock()
         .await
-        .insert(c.id.clone(), process_with(&service, new.clone(), epoch));
+        .insert(c.id.clone(), process_with(new.clone(), epoch));
     let fresh = service.session_models(&c.id, true, false).await.unwrap();
     assert_eq!(fresh["data"][0]["model"], "new-model");
     assert_eq!(
@@ -4670,22 +4498,7 @@ async fn fake_process(
     id: &str,
     reply: Value,
 ) -> Arc<std::sync::Mutex<Vec<Value>>> {
-    let (writer_end, host_end) = tokio::io::duplex(1 << 16);
-    let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
-    let channel = Arc::new(Channel {
-        live: AtomicBool::new(true),
-        generation: "fake".into(),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let process = Arc::new(Process {
-        _child: Mutex::new(None),
-        writer,
-        channel: channel.clone(),
-        shared: true,
-        initialization: json!({}),
-        stateless_reader: false,
-        catalog_epoch: 0,
-    });
+    let (process, channel, host_end) = mock_duplex_process("fake", json!({}), 0);
     service.processes.lock().await.insert(id.into(), process);
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
@@ -4694,17 +4507,23 @@ async fn fake_process(
         while let Ok(Some(text)) = lines.next_line().await {
             let frame: Value = serde_json::from_str(&text).unwrap();
             log.lock().unwrap().push(frame["request"].clone());
-            if let Some(sender) = channel
-                .pending
-                .lock()
-                .await
-                .remove(frame["request_id"].as_str().unwrap())
-            {
-                let _ = sender.send(Ok(reply.clone()));
-            }
+            reply_pending(&channel, &frame, Ok(reply.clone())).await;
         }
     });
     seen
+}
+
+async fn warm_with_fake_process(
+    service: &Arc<Claude>,
+    id: &str,
+    auth: &HarnessAuthorization,
+) -> (Value, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let seen = fake_process(service, id, json!({"warm": true})).await;
+    let reply = service
+        .command("warmSession", &json!({"threadId": id}), auth)
+        .await
+        .unwrap();
+    (reply, seen)
 }
 
 #[tokio::test]
@@ -4736,11 +4555,7 @@ async fn warming_asks_the_connected_process_to_start_its_cli_only_for_idle_resum
         })
         .await
         .unwrap();
-    let seen = fake_process(&service, &idle.id, json!({"warm":true})).await;
-    let reply = service
-        .command("warmSession", &json!({"threadId":idle.id}), &auth)
-        .await
-        .unwrap();
+    let (reply, seen) = warm_with_fake_process(&service, &idle.id, &auth).await;
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["warm"], true);
     assert_eq!(
@@ -4750,11 +4565,7 @@ async fn warming_asks_the_connected_process_to_start_its_cli_only_for_idle_resum
 
     // 执行中、没有原生会话、旧版非共享会话：静默跳过，不向任何进程发请求，也不尝试启动。
     for skipped in [&busy, &unresumed, &legacy] {
-        let others = fake_process(&service, &skipped.id, json!({"warm":true})).await;
-        let reply = service
-            .command("warmSession", &json!({"threadId":skipped.id}), &auth)
-            .await
-            .unwrap();
+        let (reply, others) = warm_with_fake_process(&service, &skipped.id, &auth).await;
         assert_eq!(reply["warm"], false);
         assert_eq!(reply["reason"], "not-idle");
         assert!(others.lock().unwrap().is_empty());
@@ -4763,25 +4574,14 @@ async fn warming_asks_the_connected_process_to_start_its_cli_only_for_idle_resum
 
 #[tokio::test]
 async fn warming_does_not_take_over_a_session_held_by_another_application() {
-    let (_directory, service, c) = fixture();
+    let (_directory, service, mut idle) = shared_single_fixture().await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
-    let (mut idle, _) = shared_pair(&c);
     idle.native_status = json!({"tempo":"idle"});
-    service
-        .change(|saved| {
-            saved.conversations.insert(idle.id.clone(), idle.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &idle).await;
     // 假读取器报告别的应用持有这个原生会话：预热静默跳过，也不向本程序的进程发请求。
     let _reader = discovery_fixture(&service, json!([]), json!({})).await;
     *service.test_holders.lock().unwrap() = vec![json!({"pid":4242,"mine":false})];
-    let seen = fake_process(&service, &idle.id, json!({"warm":true})).await;
-    let reply = service
-        .command("warmSession", &json!({"threadId":idle.id}), &auth)
-        .await
-        .unwrap();
+    let (reply, seen) = warm_with_fake_process(&service, &idle.id, &auth).await;
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["warm"], false);
     assert_eq!(reply["reason"], "held-elsewhere");
@@ -4805,13 +4605,7 @@ async fn history_turn_items_scope_returns_single_turn_and_validates_cursor() {
         }]
     })]
     .into();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
 
     let res = service
         .history(&json!({"threadId": c.id, "turnId": "claude-turn-1", "itemCursor": null}))
@@ -4849,17 +4643,9 @@ async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags()
         "error": { "source": "claude", "statusCode": 429, "message": "rate_limit_error" }
     })]
     .into();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
 
-    let mut sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
-    service.merge_sidebar(&mut sidebar).await;
-    let row = &sidebar["recent"][0];
+    let row = merged_sidebar_first_recent(&service).await;
     assert_eq!(row["lastTurnOutcome"]["status"], "failed");
     assert_eq!(row["lastTurnOutcome"]["kind"], "rateLimit");
     assert_eq!(row["priority"]["attentionState"], "error");
@@ -4873,9 +4659,7 @@ async fn claude_sidebar_projects_persistent_error_rate_limit_and_waiting_flags()
             json!({ "id": "req-1", "method": "item/tool/requestUserInput" }),
         )]),
     );
-    let mut waiting_sidebar = json!({"recent": [], "pinnedThreads": [], "projects": []});
-    service.merge_sidebar(&mut waiting_sidebar).await;
-    let waiting_row = &waiting_sidebar["recent"][0];
+    let waiting_row = merged_sidebar_first_recent(&service).await;
     assert_eq!(waiting_row["status"]["type"], "waiting");
     assert_eq!(
         waiting_row["status"]["activeFlags"],
@@ -5073,32 +4857,14 @@ async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
             .unwrap();
     }
     let environments = vec![
-        crate::preferences::Environment {
-            id: "local".into(),
-            label: "本机".into(),
-            distribution: String::new(),
-            user: String::new(),
-            home: "C:\\Users\\junes".into(),
-            claude_executable: String::new(),
-            executables: BTreeMap::new(),
-            configured: false,
-            error: None,
-            codex_home: String::new(),
-            claude_home: String::new(),
-        },
-        crate::preferences::Environment {
-            id: "wsl:wsl-cc-us".into(),
-            label: "WSL · wsl-cc-us".into(),
-            distribution: "wsl-cc-us".into(),
-            user: "junes".into(),
-            home: "/home/junes".into(),
-            claude_executable: String::new(),
-            executables: BTreeMap::new(),
-            configured: false,
-            error: None,
-            codex_home: String::new(),
-            claude_home: String::new(),
-        },
+        test_environment("local", "本机", "", "", "C:\\Users\\junes"),
+        test_environment(
+            "wsl:wsl-cc-us",
+            "WSL · wsl-cc-us",
+            "wsl-cc-us",
+            "junes",
+            "/home/junes",
+        ),
     ];
     let mut instances = crate::instances::catalog(&environments);
     service
@@ -5212,57 +4978,55 @@ async fn stopped_wsl_skips_claude_discovery_and_sidebar_holders_and_idle_reclaim
 
 #[tokio::test]
 async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys() {
-    let (_dir, service, mut c) = fixture();
-    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
-    let _ = service.controller.set(Arc::downgrade(&auth.controller));
-    let mut rx = auth.controller.tunnel.subscribe_events();
+    let (_dir, _auth_dir, service, mut c, _auth, mut rx) = subscribed_fixture().await;
 
     c.shared = true;
-    let raw_turn = json!({
+    let user_item = json!({
+        "id": "u-1",
+        "type": "userMessage",
+        "content": [{
+            "type": "image",
+            "url": "/api/images/demo",
+            "_nativePath": "/home/elves-test/secret.png"
+        }]
+    });
+    let agent_item = json!({
+        "id": "a-1",
+        "type": "agentMessage",
+        "status": "inProgress",
+        "text": "hello",
+        "_nativePreview": true,
+        "_sdkTaskResult": { "raw": true },
+        "_claudeAgentId": "agent-secret"
+    });
+    let mut raw_turn = json!({
         "id": "turn-leak-check",
         "status": "inProgress",
-        "_nativeUserId": "u-native-1",
-        "_nativeDone": false,
-        "_process": "gen-1",
-        "_nativeEndedWithoutReply": false,
-        "_claudeAutoTurn": false,
-        "_nativeWithdrawn": false,
-        "_nativePreviewBasis": "basis-1",
-        "_meta": { "trace": "ok" },
-        "_metricsRequests": [{ "id": "req-m1" }],
-        "_metricsFirstTokenObservedAtMs": 1000,
-        "_metricsLlmDurationMs": 200,
-        "_metricsGenerationRequests": 1,
-        "_metricsVersion": 2,
-        "_claudePlanCalls": [],
-        "_claudeTasks": [],
-        "_claudeTaskSeed": [],
-        "_stopRequested": false,
-        "_nativeEditable": true,
-        "_claudeMessage": "msg-internal",
-        "items": [
-            {
-                "id": "u-1",
-                "type": "userMessage",
-                "content": [
-                    {
-                        "type": "image",
-                        "url": "/api/images/demo",
-                        "_nativePath": "/home/elves-test/secret.png"
-                    }
-                ]
-            },
-            {
-                "id": "a-1",
-                "type": "agentMessage",
-                "status": "inProgress",
-                "text": "hello",
-                "_nativePreview": true,
-                "_sdkTaskResult": { "raw": true },
-                "_claudeAgentId": "agent-secret"
-            }
-        ]
+        "items": [user_item, agent_item]
     });
+    for (key, value) in [
+        ("_nativeUserId", json!("u-native-1")),
+        ("_nativeDone", json!(false)),
+        ("_process", json!("gen-1")),
+        ("_nativeEndedWithoutReply", json!(false)),
+        ("_claudeAutoTurn", json!(false)),
+        ("_nativeWithdrawn", json!(false)),
+        ("_nativePreviewBasis", json!("basis-1")),
+        ("_meta", json!({ "trace": "ok" })),
+        ("_metricsRequests", json!([{ "id": "req-m1" }])),
+        ("_metricsFirstTokenObservedAtMs", json!(1000)),
+        ("_metricsLlmDurationMs", json!(200)),
+        ("_metricsGenerationRequests", json!(1)),
+        ("_metricsVersion", json!(2)),
+        ("_claudePlanCalls", json!([])),
+        ("_claudeTasks", json!([])),
+        ("_claudeTaskSeed", json!([])),
+        ("_stopRequested", json!(false)),
+        ("_nativeEditable", json!(true)),
+        ("_claudeMessage", json!("msg-internal")),
+    ] {
+        raw_turn[key] = value;
+    }
 
     // 1) displayed_turn 必须剥离 6 类内部泄漏字段并保留 8 个前端契约键与 editable 投影。
     let shown = c.displayed_turn(&raw_turn);
@@ -5305,13 +5069,7 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
     // 3) finish 推送 turn/completed 与 requests_changed 推送 remote/requestsChanged 均无内部键泄漏。
     c.shared = false;
     c.turns = vec![raw_turn].into();
-    service
-        .change(|saved| {
-            saved.conversations.insert(c.id.clone(), c.clone());
-            Ok(())
-        })
-        .await
-        .unwrap();
+    insert_conversation(&service, &c).await;
     service
         .requests
         .lock()

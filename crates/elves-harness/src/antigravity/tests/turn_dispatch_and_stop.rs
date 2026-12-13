@@ -3,6 +3,89 @@
 use super::super::*;
 use super::helpers::*;
 
+async fn enqueue_and_steer_default(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+) -> anyhow::Result<Value> {
+    enqueue_audit_message(
+        ag,
+        AUDIT_THREAD_ID,
+        json!({"clientUserMessageId": "queued-1", "prompt": "queued"}),
+        1,
+    )
+    .await;
+    ag.command(
+        "steerQueued",
+        &json!({"threadId": AUDIT_THREAD_ID, "messageId": "queued-1"}),
+        auth,
+    )
+    .await
+}
+
+async fn seed_audit_transcript_path(dir: &Path, rt: &ActiveRuntime) {
+    let path = transcript_logs_dir(dir, "audit").join("transcript_full.jsonl");
+    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
+    rt.client
+        .request_with_timeout(
+            "fixture/path",
+            json!({ "path": path }),
+            Some(AUDIT_ACTION_TIMEOUT),
+        )
+        .await
+        .unwrap();
+}
+
+fn collect_agent_text(conv: &Conversation) -> String {
+    conv.turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "agentMessage")
+        .map(|item| item["text"].as_str().unwrap_or(""))
+        .collect()
+}
+
+async fn seed_queued_and_active_goal(ag: &Antigravity) {
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
+    c.remote_queue.enqueue(
+        json!({"clientUserMessageId": "queued-1", "prompt": "queued"}),
+        1,
+    );
+    c.goal = json!({"status": "active", "objective": "continue"});
+}
+
+fn prompt_chunks_script(chunks_js: &str) -> String {
+    format!(
+        r#"if(q.method==="session/prompt"){{
+            for(const text of {chunks_js})
+                console.log(JSON.stringify({{method:"session/update",params:{{sessionId:"audit",update:{{
+                    sessionUpdate:"agent_message_chunk",content:{{type:"text",text}}}}}}}}));
+            console.log(JSON.stringify({{id:q.id,result:{{stopReason:"end_turn"}}}}));
+        }} else {{console.log(JSON.stringify({{id:q.id,result:{{}}}}));}}"#
+    )
+}
+
+async fn dispatch_expect_accepted(
+    ag: &Arc<Antigravity>,
+    rt: &Arc<ActiveRuntime>,
+    payload: &Value,
+    expect_msg: &str,
+) -> (Value, Value) {
+    let result = tokio::time::timeout(
+        AUDIT_ACTION_TIMEOUT,
+        ag.dispatch_turn(AUDIT_THREAD_ID, rt, payload),
+    )
+    .await
+    .expect(expect_msg)
+    .unwrap();
+    let state = ag.queue_send_state(payload).await.unwrap();
+    assert_eq!(state["deliveryState"], "accepted");
+    assert_eq!(state["confirmed"], true);
+    assert_eq!(state["turnId"], result["turnId"]);
+    (result, state)
+}
+
 #[tokio::test]
 async fn audit_rejected_options_do_not_claim_applied() {
     let script = r#"const reject=q.method==="session/set_mode"||q.params.value==="max";
@@ -59,33 +142,14 @@ async fn audit_idle_bypass_transition_releases_runtime_without_deadlock() {
 #[tokio::test]
 async fn audit_rejected_steering_does_not_claim_success() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_REJECT, true, true).await;
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
-    let result = ag
-        .command(
-            "steerQueued",
-            &json!({
-                "threadId":"antigravity-audit","messageId":"queued-1"
-            }),
-            &auth,
-        )
-        .await;
+    let result = enqueue_and_steer_default(&ag, &auth).await;
     rt.client.close().await;
     assert!(
         result.is_err(),
         "引导 RPC 被拒绝时不得立即返回 steered=true"
     );
     assert_eq!(
-        ag.conversation("antigravity-audit")
+        ag.conversation(AUDIT_THREAD_ID)
             .await
             .unwrap()
             .remote_queue
@@ -98,27 +162,8 @@ async fn audit_rejected_steering_does_not_claim_success() {
 #[tokio::test]
 async fn audit_unsupported_steering_preserves_running_turn() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, false).await;
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
-    let result = ag
-        .command(
-            "steerQueued",
-            &json!({
-                "threadId":"antigravity-audit","messageId":"queued-1"
-            }),
-            &auth,
-        )
-        .await;
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let result = enqueue_and_steer_default(&ag, &auth).await;
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     rt.client.close().await;
     assert!(result.is_err(), "不支持引导时不能取消原任务另开一轮");
     assert_eq!(c.active_turn_id.as_deref(), Some("turn-1"));
@@ -130,20 +175,14 @@ async fn audit_rejected_send_does_not_insert_user_message() {
     let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_REJECT, false, true).await;
     let result = ag
         .dispatch_turn(
-            "antigravity-audit",
+            AUDIT_THREAD_ID,
             &rt,
             &json!({
                 "prompt":"direct","clientUserMessageId":"direct-1"
             }),
         )
         .await;
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let c = ag.conversation("antigravity-audit").await.unwrap();
     rt.client.close().await;
     assert!(result.is_err());
@@ -199,13 +238,10 @@ async fn audit_send_confirms_on_native_activity_before_completion() {
 // 修复前结束回执会先拿到锁并收尾，第二帧随后落成新的 agentMessage。
 #[tokio::test]
 async fn audit_reply_tail_chunks_are_processed_before_turn_finishes() {
-    let script = r#"if(q.method==="session/prompt"){
-            for(const text of ["前半段 [构建信息](file:///E:/dist/Elves-1.0.0-windows","-x64-build-info.json)"])
-                console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
-                    sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}}));
-            console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
-        } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
-    let (_dir, ag, _auth, rt) = audit_fixture(script, true, false).await;
+    let script = prompt_chunks_script(
+        r#"["前半段 [构建信息](file:///E:/dist/Elves-1.0.0-windows","-x64-build-info.json)"]"#,
+    );
+    let (_dir, ag, _auth, rt) = audit_fixture(&script, true, false).await;
     let held = ag.saved.lock().await;
     let service = ag.clone();
     let runtime = rt.clone();
@@ -278,12 +314,8 @@ async fn audit_prompt_barrier_is_released_when_update_pump_exits() {
 // 泵恢复后积压的通知仍会被处理，不丢帧、不报错。
 #[tokio::test]
 async fn audit_prompt_barrier_times_out_when_update_pump_is_stalled() {
-    let script = r#"if(q.method==="session/prompt"){
-            console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
-                sessionUpdate:"agent_message_chunk",content:{type:"text",text:"尾帧"}}}}));
-            console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
-        } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
-    let (_dir, ag, _auth, rt) = audit_fixture(script, true, false).await;
+    let script = prompt_chunks_script(r#"["尾帧"]"#);
+    let (_dir, ag, _auth, rt) = audit_fixture(&script, true, false).await;
     let held = ag.saved.lock().await;
     let started = Instant::now();
     // 外层 8 秒只是防止修复失效时测试挂死；正常应在约 2 秒屏障上限处放行。
@@ -355,14 +387,7 @@ async fn audit_concurrent_prompts_each_wait_for_their_own_preceding_updates() {
         .await
         .unwrap();
     assert!(first.unwrap().is_ok());
-    let at_first_return: String =
-        ag.conversation("antigravity-audit").await.unwrap().turns[0]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item["type"] == "agentMessage")
-            .map(|item| item["text"].as_str().unwrap_or(""))
-            .collect();
+    let at_first_return = collect_agent_text(&ag.conversation(AUDIT_THREAD_ID).await.unwrap());
     assert!(
         at_first_return.starts_with('甲'),
         "第一个回执返回时，它之前的通知必须已处理，实际 {at_first_return:?}"
@@ -371,15 +396,9 @@ async fn audit_concurrent_prompts_each_wait_for_their_own_preceding_updates() {
         .await
         .unwrap();
     assert!(second.unwrap().is_ok());
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     rt.client.close().await;
-    let text: String = c.turns[0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["type"] == "agentMessage")
-        .map(|item| item["text"].as_str().unwrap_or(""))
-        .collect();
+    let text = collect_agent_text(&c);
     assert_eq!(text, "甲乙", "两个回执返回时，各自之前的通知都已处理");
 }
 
@@ -429,31 +448,10 @@ async fn audit_send_confirms_new_native_input_without_waiting_for_output() {
             if(q.method==='fixture/reject'){console.log(JSON.stringify({id:globalThis.promptId,error:{code:-32603,message:'fixture native failure'}}));
                 console.log(JSON.stringify({id:q.id,result:{}}));}"#;
     let (dir, ag, _auth, rt) = audit_fixture(script, false, false).await;
-    let path = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs/transcript_full.jsonl");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-    rt.client
-        .request_with_timeout(
-            "fixture/path",
-            json!({"path":path}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
+    seed_audit_transcript_path(dir.path(), &rt).await;
     let payload = json!({"threadId":"antigravity-audit","clientUserMessageId":"client-native","prompt":"精确核对\n第二行"});
-    let result = tokio::time::timeout(
-        AUDIT_ACTION_TIMEOUT,
-        ag.dispatch_turn("antigravity-audit", &rt, &payload),
-    )
-    .await
-    .expect("原生输入已落盘，无需等首条输出")
-    .unwrap();
-    let state = ag.queue_send_state(&payload).await.unwrap();
-    assert_eq!(state["deliveryState"], "accepted");
-    assert_eq!(state["confirmed"], true);
-    assert_eq!(state["turnId"], result["turnId"]);
+    let (result, state) =
+        dispatch_expect_accepted(&ag, &rt, &payload, "原生输入已落盘，无需等首条输出").await;
     assert_eq!(state["messageId"], result["item"]["id"]);
     let c = ag.conversation("antigravity-audit").await.unwrap();
     assert!(c.active());
@@ -466,14 +464,8 @@ async fn audit_send_confirms_new_native_input_without_waiting_for_output() {
         .request_with_timeout("fixture/reject", json!({}), Some(AUDIT_ACTION_TIMEOUT))
         .await
         .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     assert_eq!(
         c.turns[0]["error"]["nativeMessage"],
         "fixture native failure"
@@ -507,43 +499,27 @@ async fn audit_send_confirms_text_with_images_via_native_transcript_without_wait
     ag.runtimes
         .lock()
         .await
-        .insert("antigravity-audit".into(), rt.clone());
-    let path = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs/transcript_full.jsonl");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-    rt.client
-        .request_with_timeout(
-            "fixture/path",
-            json!({"path":path}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        .insert(AUDIT_THREAD_ID.into(), rt.clone());
+    seed_audit_transcript_path(dir.path(), &rt).await;
+    let tiny_png = test_png_data_url();
     let payload = json!({
-        "threadId": "antigravity-audit",
+        "threadId": AUDIT_THREAD_ID,
         "clientUserMessageId": "client-img-2",
         "prompt": "优化 / 菜单",
         "images": [
-            {"dataUrl": tiny_png},
-            {"dataUrl": tiny_png}
+            {"dataUrl": &tiny_png},
+            {"dataUrl": &tiny_png}
         ]
     });
-    let result = tokio::time::timeout(
-        AUDIT_ACTION_TIMEOUT,
-        ag.dispatch_turn("antigravity-audit", &rt, &payload),
+    let _ = dispatch_expect_accepted(
+        &ag,
+        &rt,
+        &payload,
+        "带图片原生输入落盘后应直接确认送达，不等待首段输出",
     )
-    .await
-    .expect("带图片原生输入落盘后应直接确认送达，不等待首段输出")
-    .unwrap();
-    let state = ag.queue_send_state(&payload).await.unwrap();
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    .await;
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     rt.client.close().await;
-    assert_eq!(state["deliveryState"], "accepted");
-    assert_eq!(state["confirmed"], true);
-    assert_eq!(state["turnId"], result["turnId"]);
     assert!(c.active());
     assert_eq!(c.turns[0]["items"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -563,7 +539,7 @@ async fn audit_send_confirms_repeated_text_after_completed_turn_without_waiting_
     let (dir, ag, _auth, rt) = audit_fixture(script, false, false).await;
     {
         let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut("antigravity-audit").unwrap();
+        let c = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
         c.turns.push(json!({
             "id": "turn-prev",
             "status": "completed",
@@ -571,90 +547,40 @@ async fn audit_send_confirms_repeated_text_after_completed_turn_without_waiting_
             "items": [{"id": "prev-u", "type": "userMessage", "content": [{"type": "text", "text": "提交相关代码"}]}]
         }));
     }
-    let path = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs/transcript_full.jsonl");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-    rt.client
-        .request_with_timeout(
-            "fixture/path",
-            json!({"path":path}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    let payload = json!({"threadId":"antigravity-audit","clientUserMessageId":"repeat-2","prompt":"提交相关代码"});
-    let result = tokio::time::timeout(
-        AUDIT_ACTION_TIMEOUT,
-        ag.dispatch_turn("antigravity-audit", &rt, &payload),
+    seed_audit_transcript_path(dir.path(), &rt).await;
+    let payload = json!({"threadId": AUDIT_THREAD_ID, "clientUserMessageId": "repeat-2", "prompt": "提交相关代码"});
+    let _ = dispatch_expect_accepted(
+        &ag,
+        &rt,
+        &payload,
+        "已完成历史后的同文指令仍可通过基线后新增转录快速确认",
     )
-    .await
-    .expect("已完成历史后的同文指令仍可通过基线后新增转录快速确认")
-    .unwrap();
-    let state = ag.queue_send_state(&payload).await.unwrap();
+    .await;
     rt.client.close().await;
-    assert_eq!(state["deliveryState"], "accepted");
-    assert_eq!(state["confirmed"], true);
-    assert_eq!(state["turnId"], result["turnId"]);
 }
 
 #[tokio::test]
 async fn audit_slow_send_without_transcript_releases_locks_for_stop_and_shutdown() {
     let spawn_hold = |cancel_replies: bool| async move {
-        let (dir, auth) = crate::tests::service_dispatch_fixture().await;
-        let ag = Antigravity::open_for_test(dir.path()).unwrap();
-        let mut command = crate::process::hidden_tokio_command("node");
         let on_cancel = if cancel_replies {
             "if(q.method==='session/cancel'&&globalThis.promptId!==undefined){console.log(JSON.stringify({id:globalThis.promptId,result:{stopReason:'cancelled'}}));return;}"
         } else {
             ""
         };
-        command
-            .args(["-e", &format!(
-                "require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);{on_cancel}if(q.id===undefined)return;if(q.method==='session/prompt'){{globalThis.promptId=q.id;return;}}console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));}});"
-            )])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
-        client
-            .request_with_timeout("fixture/ready", json!({}), Some(Duration::from_secs(10)))
-            .await
-            .unwrap();
-        let rt = Arc::new(ActiveRuntime::standalone(
-            client,
-            "audit".into(),
+        let script = format!(
+            "require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{const q=JSON.parse(line);{on_cancel}if(q.id===undefined)return;if(q.method==='session/prompt'){{globalThis.promptId=q.id;return;}}console.log(JSON.stringify({{id:q.id,result:{{ready:true}}}}));}});"
+        );
+        audit_fixture_with_dir_script(
+            move |_| script,
+            AUDIT_THREAD_ID,
+            "audit",
+            "隔离协议验证",
+            Vec::new(),
             None,
-            Value::Null,
             false,
             false,
-            false,
-        ));
-        let c: Conversation = serde_json::from_value(json!({
-            "id":"antigravity-audit", "nativeId":"audit", "projectId":null,
-            "cwd":dir.path(), "linuxCwd":"",
-            "config":{"executable":dir.path().join("missing-agy.exe")},
-            "title":"隔离协议验证", "model":"test-model", "effort":"high",
-            "permissionMode":"default", "createdAt":1, "updatedAt":1,
-            "pinned":false, "unread":false, "deleted":false, "historyLoaded":true,
-            "activeTurnId":null, "turns":[]
-        }))
-        .unwrap();
-        ag.saved.lock().await.conversations.insert(c.id.clone(), c);
-        {
-            let mut saved = ag.saved.lock().await;
-            ag.persist_locked(&mut saved, Some("antigravity-audit"))
-                .await
-                .unwrap();
-        }
-        ag.runtimes
-            .lock()
-            .await
-            .insert("antigravity-audit".into(), rt.clone());
-        ag.spawn_runtime_pumps("antigravity-audit".into(), rt.clone(), channels);
-        (dir, ag, auth, rt)
+        )
+        .await
     };
 
     // 1) 无快速转录且首包未到达时：不阻塞停止，停止取消原 prompt 后可干净结案。
@@ -662,25 +588,20 @@ async fn audit_slow_send_without_transcript_releases_locks_for_stop_and_shutdown
     let send_ag = ag1.clone();
     let send_auth = auth1.clone();
     let send = tokio::spawn(async move {
-        send_ag.command("send", &json!({
-            "threadId": "antigravity-audit", "clientUserMessageId": "slow-1", "prompt": "/slow"
-        }), &send_auth).await
-    });
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while !ag1
-            .conversation("antigravity-audit")
+        send_ag
+            .command(
+                "send",
+                &json!({
+                    "threadId": AUDIT_THREAD_ID, "clientUserMessageId": "slow-1", "prompt": "/slow"
+                }),
+                &send_auth,
+            )
             .await
-            .unwrap()
-            .active()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    });
+    wait_until_active(&ag1, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     let stop = tokio::time::timeout(
         AUDIT_ACTION_TIMEOUT,
-        ag1.command("stop", &json!({"threadId": "antigravity-audit"}), &auth1),
+        ag1.command("stop", &json!({"threadId": AUDIT_THREAD_ID}), &auth1),
     )
     .await
     .expect("等待确认不得持有会话锁阻塞停止")
@@ -698,22 +619,17 @@ async fn audit_slow_send_without_transcript_releases_locks_for_stop_and_shutdown
     let send_ag2 = ag2.clone();
     let send_auth2 = auth2.clone();
     let send2 = tokio::spawn(async move {
-        send_ag2.command("send", &json!({
-            "threadId": "antigravity-audit", "clientUserMessageId": "slow-2", "prompt": "/slow"
-        }), &send_auth2).await
-    });
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while !ag2
-            .conversation("antigravity-audit")
+        send_ag2
+            .command(
+                "send",
+                &json!({
+                    "threadId": AUDIT_THREAD_ID, "clientUserMessageId": "slow-2", "prompt": "/slow"
+                }),
+                &send_auth2,
+            )
             .await
-            .unwrap()
-            .active()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    });
+    wait_until_active(&ag2, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, ag2.release())
         .await
         .expect("等待确认不得持有生命周期锁阻塞服务释放");
@@ -769,26 +685,7 @@ async fn audit_send_state_does_not_confirm_placeholders_or_uncertain_queue() {
 #[tokio::test]
 async fn audit_steering_disconnect_is_unknown_and_not_retryable() {
     let (_dir, ag, auth, rt) = audit_fixture("process.exit(0);", true, true).await;
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
-    let result = ag
-        .command(
-            "steerQueued",
-            &json!({
-                "threadId":"antigravity-audit","messageId":"queued-1"
-            }),
-            &auth,
-        )
-        .await;
+    let result = enqueue_and_steer_default(&ag, &auth).await;
     rt.client.close().await;
     assert!(
         result
@@ -797,7 +694,7 @@ async fn audit_steering_disconnect_is_unknown_and_not_retryable() {
             .unwrap()
             .outcome_unknown
     );
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     assert_eq!(c.remote_queue.messages[0].state, "unknown");
     assert!(c.remote_queue.ready_by_id("queued-1").is_err());
     assert!(c.remote_queue.next_ready().is_none());
@@ -811,17 +708,13 @@ async fn audit_pending_steering_does_not_block_stop_or_finish_original_early() {
         true,
     )
     .await;
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
+    enqueue_audit_message(
+        &ag,
+        AUDIT_THREAD_ID,
+        json!({"clientUserMessageId": "queued-1", "prompt": "queued"}),
+        1,
+    )
+    .await;
     let service = ag.clone();
     let steering_auth = auth.clone();
     let send = tokio::spawn(async move {
@@ -878,15 +771,7 @@ async fn audit_pending_steering_does_not_block_stop_or_finish_original_early() {
 async fn audit_stop_disconnected_or_missing_runtime_preserves_native_state() {
     for remove_runtime in [false, true] {
         let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-        {
-            let mut saved = ag.saved.lock().await;
-            let c = saved.conversations.get_mut("antigravity-audit").unwrap();
-            c.remote_queue.enqueue(
-                json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-                1,
-            );
-            c.goal = json!({"status":"active","objective":"continue"});
-        }
+        seed_queued_and_active_goal(&ag).await;
         rt.client.close().await;
         if remove_runtime {
             ag.runtimes.lock().await.remove("antigravity-audit");
@@ -992,21 +877,16 @@ async fn audit_stop_cancels_pending_and_late_permissions_without_touching_next_t
             console.log(JSON.stringify({id:q.id,result:q.method==="fixture/replies"?(globalThis.replies??[]):{}}));
         "#;
     let (_dir, ag, auth, rt) = audit_fixture(script, true, true).await;
-    let permission = |id: &str| AcpIncomingRequest {
-        id: json!(id),
-        method: "session/request_permission".into(),
-        params: json!({"toolCall":{"toolCallId":id,"title":"执行命令"},
-            "options":[{"optionId":"allow","kind":"allow_once","name":"允许"}]}),
-    };
-    ag.handle_incoming_request("antigravity-audit", &rt, permission("before-stop"))
+    let perm = |id: &str| permission_request(json!(id), id, "执行命令", "allow", "允许");
+    ag.handle_incoming_request(AUDIT_THREAD_ID, &rt, perm("before-stop"))
         .await;
-    ag.command("stop", &json!({"threadId":"antigravity-audit"}), &auth)
+    ag.command("stop", &json!({"threadId": AUDIT_THREAD_ID}), &auth)
         .await
         .unwrap();
-    ag.handle_incoming_request("antigravity-audit", &rt, permission("after-stop"))
+    ag.handle_incoming_request(AUDIT_THREAD_ID, &rt, perm("after-stop"))
         .await;
-    assert!(ag.requests.lock().await["antigravity-audit"].is_empty());
-    assert!(ag.conversation("antigravity-audit").await.unwrap().active());
+    assert!(ag.requests.lock().await[AUDIT_THREAD_ID].is_empty());
+    assert!(ag.conversation(AUDIT_THREAD_ID).await.unwrap().active());
     let replies = rt
         .client
         .request_with_timeout("fixture/replies", json!({}), Some(AUDIT_ACTION_TIMEOUT))
@@ -1023,21 +903,15 @@ async fn audit_stop_cancels_pending_and_late_permissions_without_touching_next_t
             .all(|reply| reply["result"]["outcome"]["outcome"] == "cancelled")
     );
     ag.finish_turn(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         "turn-1",
         Ok(json!({"stopReason":"cancelled"})),
     )
     .await;
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut("antigravity-audit").unwrap();
-        c.turns
-            .push(json!({"id":"turn-2","status":"inProgress","items":[]}));
-        c.active_turn_id = Some("turn-2".into());
-    }
-    ag.handle_incoming_request("antigravity-audit", &rt, permission("next-turn"))
+    start_audit_turn(&ag, AUDIT_THREAD_ID, "turn-2").await;
+    ag.handle_incoming_request(AUDIT_THREAD_ID, &rt, perm("next-turn"))
         .await;
-    assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
+    assert_eq!(ag.requests.lock().await[AUDIT_THREAD_ID].len(), 1);
     rt.client.close().await;
 }
 
@@ -1045,14 +919,9 @@ async fn audit_stop_cancels_pending_and_late_permissions_without_touching_next_t
 async fn audit_stop_failed_permission_reply_keeps_pending_request() {
     let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
     ag.handle_incoming_request(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         &rt,
-        AcpIncomingRequest {
-            id: json!("pending"),
-            method: "session/request_permission".into(),
-            params: json!({"toolCall":{"toolCallId":"pending","title":"确认"},
-            "options":[{"optionId":"allow","kind":"allow_once","name":"允许"}]}),
-        },
+        permission_request(json!("pending"), "pending", "确认", "allow", "允许"),
     )
     .await;
     let unavailable = Arc::new(ActiveRuntime::standalone(
@@ -1090,23 +959,15 @@ async fn audit_stop_failed_permission_reply_keeps_pending_request() {
 #[tokio::test]
 async fn audit_stop_idle_session_only_pauses_future_dispatch() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut("antigravity-audit").unwrap();
-        c.remote_queue.enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
-        c.goal = json!({"status":"active","objective":"continue"});
-    }
-    ag.runtimes.lock().await.remove("antigravity-audit");
+    seed_queued_and_active_goal(&ag).await;
+    ag.runtimes.lock().await.remove(AUDIT_THREAD_ID);
     rt.client.close().await;
     let response = ag
-        .command("stop", &json!({"threadId":"antigravity-audit"}), &auth)
+        .command("stop", &json!({"threadId": AUDIT_THREAD_ID}), &auth)
         .await
         .unwrap();
     assert_eq!(response["stopped"], true);
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     assert!(c.remote_queue.paused);
     assert!(
         c.goal.is_null(),
@@ -1118,26 +979,26 @@ async fn audit_stop_idle_session_only_pauses_future_dispatch() {
 #[tokio::test]
 async fn audit_failed_answer_keeps_request() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    let params = json!({"toolCall":{"toolCallId":"interaction_1","title":"选择"},
-        "options":[{"optionId":"one","kind":"allow_once","name":"第一项"}]});
     ag.handle_incoming_request(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         &rt,
-        AcpIncomingRequest {
-            id: json!("rpc-1"),
-            method: "session/request_permission".into(),
-            params,
-        },
+        permission_request(json!("rpc-1"), "interaction_1", "选择", "one", "第一项"),
     )
     .await;
-    let request_id = ag.requests.lock().await["antigravity-audit"]
+    let request_id = ag.requests.lock().await[AUDIT_THREAD_ID]
         .keys()
         .next()
         .unwrap()
         .clone();
-    let invalid = ag.command("answer", &json!({"threadId":"antigravity-audit",
-        "requestId":request_id,"response":{"answers":{"interaction_1":{"answers":["not-an-option"]}}}}), &auth).await;
-    let retained = ag.requests.lock().await["antigravity-audit"].contains_key(&request_id);
+    let invalid = ag
+        .command(
+            "answer",
+            &json!({"threadId": AUDIT_THREAD_ID,
+            "requestId": request_id, "response": {"answers": {"interaction_1": {"answers": ["not-an-option"]}}}}),
+            &auth,
+        )
+        .await;
+    let retained = ag.requests.lock().await[AUDIT_THREAD_ID].contains_key(&request_id);
     rt.client.close().await;
     assert!(invalid.is_err());
     assert!(retained);
@@ -1147,14 +1008,9 @@ async fn audit_failed_answer_keeps_request() {
 async fn audit_completion_clears_pending_approval_without_deadlock() {
     let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
     ag.handle_incoming_request(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         &rt,
-        AcpIncomingRequest {
-            id: json!("rpc-1"),
-            method: "session/request_permission".into(),
-            params: json!({"toolCall":{"toolCallId":"tool","title":"审批"},
-            "options":[{"optionId":"allow","kind":"allow_once","name":"允许"}]}),
-        },
+        permission_request(json!("rpc-1"), "tool", "审批", "allow", "允许"),
     )
     .await;
     let finished = tokio::time::timeout(

@@ -576,23 +576,107 @@ async fn storage_handoff_failed_naming_resume_does_not_queue_later_generation() 
     assert_eq!(generation.inputs.lock().unwrap().len(), inputs_before);
 }
 
+fn insert_record(service: &ConversationNaming, id: &str, record: Record, persist: bool) {
+    let mut state = service.runtime.lock().unwrap();
+    state.saved.records.insert(id.into(), record);
+    if persist {
+        service.persist(&state).unwrap();
+    }
+}
+
+fn settled_main_record() -> Record {
+    Record {
+        first_prompt: Some("原主需求".into()),
+        generated_title: Some("原主标题".into()),
+        active_task_anchor: Some("原主需求".into()),
+        first_turn_settled: true,
+        ..Default::default()
+    }
+}
+
+fn write_naming_settings(dir: &std::path::Path, revision: u64, settings: Settings) {
+    crate::storage::test_write(
+        dir,
+        crate::storage::Domain::SharedSettings,
+        &serde_json::to_vec(&json!({
+            "revision": revision,
+            "values": { "conversationNaming": settings }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn fixture_settings(enabled: bool, refresh_enabled: bool) -> Settings {
+    Settings {
+        enabled,
+        model: "fixture-model".into(),
+        refresh_enabled,
+        ..Default::default()
+    }
+}
+
+fn make_generation(text: &str, blocked: bool) -> TestGeneration {
+    TestGeneration {
+        text: text.into(),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: blocked.then(|| Arc::new(tokio::sync::Notify::new())),
+        inputs: Arc::default(),
+    }
+}
+
+fn set_generation_text(service: &ConversationNaming, base: &TestGeneration, text: &str) {
+    *service.test_generation.lock().unwrap() = Some(TestGeneration {
+        text: text.into(),
+        ..base.clone()
+    });
+}
+
+async fn notify_preferences_and_wait(service: &Arc<ConversationNaming>) {
+    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+    wait_idle(service).await;
+}
+
+async fn trigger_retry_now(service: &Arc<ConversationNaming>, id: &str) {
+    {
+        let mut state = service.runtime.lock().unwrap();
+        state.saved.records.get_mut(id).unwrap().retry_at = Some(0);
+    }
+    notify_preferences_and_wait(service).await;
+}
+
+async fn wait_started_and_idle(service: &ConversationNaming, started: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    wait_idle(service).await;
+}
+
+fn drain_naming_events(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event["method"] == "remote/conversationNaming" {
+            out.push(event);
+        }
+    }
+    out
+}
+
 #[test]
 fn storage_handoff_naming_revision_limit_keeps_the_original_record() {
     let directory = tempfile::tempdir().unwrap();
     let service = ConversationNaming::new(directory.path()).unwrap();
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "fixture".into(),
-            Record {
-                revision: u64::MAX,
-                phase: "queued".into(),
-                force: true,
-                ..Default::default()
-            },
-        );
-        service.persist(&state).unwrap();
-    }
+    insert_record(
+        &service,
+        "fixture",
+        Record {
+            revision: u64::MAX,
+            phase: "queued".into(),
+            force: true,
+            ..Default::default()
+        },
+        true,
+    );
     let before = serde_json::to_value(&service.runtime.lock().unwrap().saved).unwrap();
     assert!(service.manual("fixture").is_err());
     assert_eq!(
@@ -606,7 +690,9 @@ fn storage_handoff_naming_revision_limit_keeps_the_original_record() {
     );
 }
 
-async fn naming_fixture(
+async fn naming_fixture_with(
+    text: &str,
+    prompt: &str,
     blocked: bool,
     desktop: bool,
 ) -> (
@@ -620,24 +706,8 @@ async fn naming_fixture(
         authorization = super::super::tests::desktop_authorization(authorization).await;
     }
     std::fs::write(directory.path().join("naming-fixture"), b"").unwrap();
-    let settings = Settings {
-        enabled: true,
-        model: "fixture-model".into(),
-        ..Default::default()
-    };
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
-            .unwrap(),
-    )
-    .unwrap();
-    let generation = TestGeneration {
-        text: r#"{"title":"首条自动标题","description":"命名回归"}"#.into(),
-        started: Arc::new(tokio::sync::Notify::new()),
-        release: blocked.then(|| Arc::new(tokio::sync::Notify::new())),
-        inputs: Arc::default(),
-    };
+    write_naming_settings(directory.path(), 1, fixture_settings(true, true));
+    let generation = make_generation(text, blocked);
     let controller = &authorization.controller;
     *controller
         .engines
@@ -648,19 +718,45 @@ async fn naming_fixture(
     let created = controller
         .call_authorized(
             "create",
-            json!({"projectId":"project-a","prompt":"wait 验证首条自动命名"}),
+            json!({"projectId":"project-a","prompt":prompt}),
             &authorization,
         )
         .await
         .unwrap();
     let id = created["threadId"].as_str().unwrap().to_owned();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        generation.started.notified(),
+    tokio::time::timeout(Duration::from_secs(5), generation.started.notified())
+        .await
+        .unwrap();
+    (directory, authorization, id, generation)
+}
+
+async fn naming_fixture(
+    blocked: bool,
+    desktop: bool,
+) -> (
+    tempfile::TempDir,
+    super::super::HarnessAuthorization,
+    String,
+    TestGeneration,
+) {
+    naming_fixture_with(
+        r#"{"title":"首条自动标题","description":"命名回归"}"#,
+        "wait 验证首条自动命名",
+        blocked,
+        desktop,
     )
     .await
-    .unwrap();
-    (directory, authorization, id, generation)
+}
+
+async fn idle_naming_fixture() -> (
+    tempfile::TempDir,
+    super::super::HarnessAuthorization,
+    String,
+    TestGeneration,
+) {
+    let fixture = naming_fixture(false, false).await;
+    wait_idle(&fixture.1.controller.engines.conversation_naming()).await;
+    fixture
 }
 
 async fn wait_idle(service: &ConversationNaming) {
@@ -736,65 +832,29 @@ async fn accepted_without_wait(
 
 #[tokio::test]
 async fn conversation_naming_first_failure_does_not_consume_initial_generation() {
-    let (directory, auth) = super::super::tests::harness_fixture().await;
-    std::fs::write(directory.path().join("naming-fixture"), b"").unwrap();
-    let settings = Settings {
-        enabled: true,
-        model: "fixture-model".into(),
-        ..Default::default()
-    };
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({"revision":1,"values":{"conversationNaming":settings}}))
-            .unwrap(),
-    )
-    .unwrap();
-    let generation = TestGeneration {
-        text: "invalid-json".into(),
-        started: Arc::new(tokio::sync::Notify::new()),
-        release: None,
-        inputs: Arc::default(),
-    };
+    let (directory, auth, id, generation) =
+        naming_fixture_with("invalid-json", "wait 首次命名重试", false, false).await;
     let service = &auth.controller.engines.conversation_naming();
-    *service.test_generation.lock().unwrap() = Some(generation.clone());
-    let created = auth
-        .controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait 首次命名重试"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        generation.started.notified(),
-    )
-    .await
-    .unwrap();
     wait_idle(service).await;
     let reopened = ConversationNaming::new(directory.path()).unwrap();
     assert_eq!(
-        reopened.runtime.lock().unwrap().saved.records[id].phase,
+        reopened.runtime.lock().unwrap().saved.records[&id].phase,
         "retry"
     );
     {
         let mut state = service.runtime.lock().unwrap();
-        let record = state.saved.records.get_mut(id).unwrap();
+        let record = state.saved.records.get_mut(&id).unwrap();
         assert!(record.attempted);
         assert!(record.generated_title.is_none());
         assert_eq!(record.checked_messages, 0);
-        record.retry_at = Some(0);
     }
-    *service.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: r#"{"title":"首次命名恢复成功","description":"恢复"}"#.into(),
-        ..generation.clone()
-    });
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
-    assert_eq!(native_title(&auth, id).await, "首次命名恢复成功");
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"title":"首次命名恢复成功","description":"恢复"}"#,
+    );
+    trigger_retry_now(service, &id).await;
+    assert_eq!(native_title(&auth, &id).await, "首次命名恢复成功");
     assert_eq!(generation.inputs.lock().unwrap().len(), 2);
     release_engine(&auth).await;
 }
@@ -867,20 +927,13 @@ async fn conversation_naming_unknown_write_reconciles_without_repeating_inferenc
         });
         record.clone()
     };
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
+    notify_preferences_and_wait(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
         service.runtime.lock().unwrap().saved.records[&id].phase,
         "idle"
     );
-    service
-        .runtime
-        .lock()
-        .unwrap()
-        .saved
-        .records
-        .insert(id.clone(), interrupted);
+    insert_record(service, &id, interrupted, false);
     service.failed(&auth.controller, &id, &anyhow::anyhow!("只读核对临时失败"));
     assert_eq!(
         service.runtime.lock().unwrap().saved.records[&id].phase,
@@ -891,8 +944,7 @@ async fn conversation_naming_unknown_write_reconciles_without_repeating_inferenc
             .attempt
             .is_some()
     );
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
+    notify_preferences_and_wait(service).await;
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
         service.runtime.lock().unwrap().saved.records[&id].phase,
@@ -1037,12 +1089,12 @@ async fn conversation_naming_confirmed_failure_keeps_progress_and_retries() {
         assert!(record.retry_at.is_some_and(|at| at > elves_core::now_ms()));
         record.retry_at = Some(0);
     }
-    *service.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: r#"{"title":"新的任务标题","description":"新任务"}"#.into(),
-        ..generation.clone()
-    });
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"title":"新的任务标题","description":"新任务"}"#,
+    );
+    notify_preferences_and_wait(service).await;
     assert_eq!(native_title(&auth, &id).await, "新的任务标题");
     assert_eq!(generation.inputs.lock().unwrap().len(), 3);
     let state = service.runtime.lock().unwrap();
@@ -1104,10 +1156,9 @@ async fn conversation_naming_explicit_regeneration_preserves_manual_protection_u
 
 #[tokio::test]
 async fn conversation_naming_names_side_once_without_compaction_refresh() {
-    let (directory, authorization, parent, _generation) = naming_fixture(false, false).await;
+    let (directory, authorization, parent, _generation) = idle_naming_fixture().await;
     let controller = &authorization.controller;
     let service = &controller.engines.conversation_naming();
-    wait_idle(service).await;
     std::fs::write(
         directory.path().join("side-policy.json"),
         serde_json::to_vec(
@@ -1116,12 +1167,10 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
         .unwrap(),
     )
     .unwrap();
-    let side_generation = TestGeneration {
-        text: r#"{"title":"侧边自动标题","description":"侧边命名"}"#.into(),
-        started: Arc::new(tokio::sync::Notify::new()),
-        release: None,
-        inputs: Arc::default(),
-    };
+    let side_generation = make_generation(
+        r#"{"title":"侧边自动标题","description":"侧边命名"}"#,
+        false,
+    );
     *service.test_generation.lock().unwrap() = Some(side_generation.clone());
     let side = controller
         .call_authorized(
@@ -1140,13 +1189,7 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        side_generation.started.notified(),
-    )
-    .await
-    .unwrap();
-    wait_idle(service).await;
+    wait_started_and_idle(service, &side_generation.started).await;
     assert_eq!(native_title(&authorization, &side_id).await, "侧边自动标题");
     assert_eq!(side_generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
@@ -1190,16 +1233,13 @@ async fn conversation_naming_names_side_once_without_compaction_refresh() {
 
 #[tokio::test]
 async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_resume() {
-    let (directory, authorization, parent, _) = naming_fixture(false, false).await;
+    let (directory, authorization, parent, _) = idle_naming_fixture().await;
     let controller = &authorization.controller;
     let service = &controller.engines.conversation_naming();
-    wait_idle(service).await;
-    let generation = TestGeneration {
-        text: r#"{"title":"恢复侧边自动命名","description":"侧边命名恢复"}"#.into(),
-        started: Arc::new(tokio::sync::Notify::new()),
-        release: None,
-        inputs: Arc::default(),
-    };
+    let generation = make_generation(
+        r#"{"title":"恢复侧边自动命名","description":"侧边命名恢复"}"#,
+        false,
+    );
     *service.test_generation.lock().unwrap() = Some(generation.clone());
     for (index, legacy) in [false, true].into_iter().enumerate() {
         let side = controller
@@ -1212,15 +1252,15 @@ async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_
             .unwrap();
         let id = side["threadId"].as_str().unwrap();
         if legacy {
-            let mut state = service.runtime.lock().unwrap();
-            state.saved.records.insert(
-                id.into(),
+            insert_record(
+                service,
+                id,
                 serde_json::from_value(json!({
                     "manual":true,"side":true,"attempted":false,"owner":authorization.device.id
                 }))
                 .unwrap(),
+                true,
             );
-            service.persist(&state).unwrap();
         } else {
             controller
                 .call_authorized(
@@ -1267,10 +1307,7 @@ async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), generation.started.notified())
-            .await
-            .unwrap();
-        wait_idle(service).await;
+        wait_started_and_idle(service, &generation.started).await;
         assert_eq!(native_title(&authorization, id).await, "恢复侧边自动命名");
         assert_eq!(generation.inputs.lock().unwrap().len(), index + 1);
         assert!(!service.runtime.lock().unwrap().saved.records[id].manual);
@@ -1280,10 +1317,9 @@ async fn conversation_naming_side_manual_and_legacy_protection_require_explicit_
 
 #[tokio::test]
 async fn conversation_naming_persistent_side_waits_for_first_text_without_protection() {
-    let (directory, authorization, parent, _) = naming_fixture(false, false).await;
+    let (directory, authorization, parent, _) = idle_naming_fixture().await;
     let controller = &authorization.controller;
     let service = &controller.engines.conversation_naming();
-    wait_idle(service).await;
     crate::storage::test_write(
         directory.path(),
         crate::storage::Domain::InstancePreferences,
@@ -1292,12 +1328,10 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
     .unwrap();
     let policy = directory.path().join("side-policy.json");
     std::fs::write(&policy, r#"{"sideUserMessagePending":true}"#).unwrap();
-    let generation = TestGeneration {
-        text: r#"{"title":"持久侧边自动标题","description":"首条正文同步后重试"}"#.into(),
-        started: Arc::new(tokio::sync::Notify::new()),
-        release: None,
-        inputs: Arc::default(),
-    };
+    let generation = make_generation(
+        r#"{"title":"持久侧边自动标题","description":"首条正文同步后重试"}"#,
+        false,
+    );
     *service.test_generation.lock().unwrap() = Some(generation.clone());
     let side = controller
         .call_authorized(
@@ -1359,10 +1393,7 @@ async fn conversation_naming_persistent_side_waits_for_first_text_without_protec
         .unwrap()
         .retry_at = None;
     accepted_for_test(&authorization, id, "persistent-first", prompt).await;
-    tokio::time::timeout(Duration::from_secs(5), generation.started.notified())
-        .await
-        .unwrap();
-    wait_idle(service).await;
+    wait_started_and_idle(service, &generation.started).await;
     assert_eq!(native_title(&authorization, id).await, "持久侧边自动标题");
     assert_eq!(generation.inputs.lock().unwrap().len(), 1);
     assert_eq!(
@@ -1445,18 +1476,7 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
             .configuration
             .write()
             .await;
-        let settings = Settings {
-            enabled: false,
-            model: "fixture-model".into(),
-            ..Default::default()
-        };
-        crate::storage::test_write(
-            directory.path(),
-            crate::storage::Domain::SharedSettings,
-            &serde_json::to_vec(&json!({"revision":2,"values":{"conversationNaming":settings}}))
-                .unwrap(),
-        )
-        .unwrap();
+        write_naming_settings(directory.path(), 2, fixture_settings(false, true));
     }
     generation.release.unwrap().notify_one();
     wait_idle(&controller.engines.conversation_naming()).await;
@@ -1478,16 +1498,12 @@ async fn conversation_naming_disabled_during_generation_discards_late_result() {
 
 #[tokio::test]
 async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifies_once() {
-    let (_directory, auth, id, generation) = naming_fixture(false, false).await;
+    let (_directory, auth, id, generation) = idle_naming_fixture().await;
     let service = &auth.controller.engines.conversation_naming();
-    wait_idle(service).await;
     let mut events = auth.controller.tunnel.subscribe_events();
 
     // 1) 后台自动命名失败：只记盘/进入静默重试，不得广播 remote/conversationNaming 失败提醒事件
-    *service.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: "not-json".into(),
-        ..generation.clone()
-    });
+    set_generation_text(service, &generation, "not-json");
     accepted_for_test(
         &auth,
         &id,
@@ -1504,44 +1520,27 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         assert_eq!(state.saved.status["state"], "failed");
         assert_eq!(state.saved.status["manual"], false);
     }
-    let mut naming_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            naming_events.push(event);
-        }
-    }
+    let naming_events = drain_naming_events(&mut events);
     assert!(
         naming_events.is_empty(),
         "后台自动命名失败不得广播前端提醒事件，实际收到: {naming_events:?}"
     );
 
     // 2) 模型返回带反引号和换行的有效标题：清理后静默更新成功，只广播 completed 事件
-    *service.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: r#"{"title":"修复 `<br>`\n表格换行","description":"表格换行"}"#.into(),
-        ..generation.clone()
-    });
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
-    }
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
+    set_generation_text(
+        service,
+        &generation,
+        r#"{"title":"修复 `<br>`\n表格换行","description":"表格换行"}"#,
+    );
+    trigger_retry_now(service, &id).await;
     assert_eq!(native_title(&auth, &id).await, "修复 <br> 表格换行");
-    let mut completed_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            completed_events.push(event);
-        }
-    }
+    let completed_events = drain_naming_events(&mut events);
     assert_eq!(completed_events.len(), 1);
     assert_eq!(completed_events[0]["params"]["state"], "completed");
     assert_eq!(completed_events[0]["params"]["title"], "修复 <br> 表格换行");
 
     // 3) 用户显式触发“重新生成标题”：首次立即失败通知一次（manual=true），后续后台自动重试静默不通知
-    *service.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: "still-not-json".into(),
-        ..generation.clone()
-    });
+    set_generation_text(service, &generation, "still-not-json");
     auth.controller
         .call_authorized(
             "nameConversation",
@@ -1551,12 +1550,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         .await
         .unwrap();
     wait_idle(service).await;
-    let mut manual_fail_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            manual_fail_events.push(event);
-        }
-    }
+    let manual_fail_events = drain_naming_events(&mut events);
     assert_eq!(manual_fail_events.len(), 1);
     assert_eq!(manual_fail_events[0]["params"]["state"], "failed");
     assert_eq!(manual_fail_events[0]["params"]["manual"], true);
@@ -1567,18 +1561,8 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
     );
 
     // 触发后续后台重试再次失败：必须静默，不得重复广播提醒
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
-    }
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
-    let mut retry_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            retry_events.push(event);
-        }
-    }
+    trigger_retry_now(service, &id).await;
+    let retry_events = drain_naming_events(&mut events);
     assert!(
         retry_events.is_empty(),
         "显式重生成后的后台自动重试失败必须静默，不得再次提醒: {retry_events:?}"
@@ -1594,12 +1578,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         .await
         .unwrap();
     wait_idle(service).await;
-    let mut resume_fail_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            resume_fail_events.push(event);
-        }
-    }
+    let resume_fail_events = drain_naming_events(&mut events);
     assert_eq!(resume_fail_events.len(), 1);
     assert_eq!(resume_fail_events[0]["params"]["state"], "failed");
     assert_eq!(resume_fail_events[0]["params"]["manual"], true);
@@ -1620,12 +1599,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         &workflow::unknown("重命名写回超时"),
         true,
     );
-    let mut unknown_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            unknown_events.push(event);
-        }
-    }
+    let unknown_events = drain_naming_events(&mut events);
     assert_eq!(unknown_events.len(), 1);
     assert_eq!(unknown_events[0]["params"]["state"], "unknown");
     assert_eq!(unknown_events[0]["params"]["manual"], true);
@@ -1636,12 +1610,7 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
         &anyhow::anyhow!("只读核对失败"),
         true,
     );
-    let mut reconcile_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            reconcile_events.push(event);
-        }
-    }
+    let reconcile_events = drain_naming_events(&mut events);
     assert!(
         reconcile_events.is_empty(),
         "unknown 只读核对失败必须静默: {reconcile_events:?}"
@@ -1677,56 +1646,22 @@ async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifie
             "旧 revision 失败不得消费新请求的 notify_manual_failure"
         );
     }
-    let mut stale_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            stale_events.push(event);
-        }
-    }
+    let stale_events = drain_naming_events(&mut events);
     assert!(
         stale_events.is_empty(),
         "旧 revision 失败不得触发前端提醒: {stale_events:?}"
     );
 
     // 6) 关闭自动命名后再以同配置重开：未消耗的 notify_manual_failure 必须清零，后续配置补查失败静默
-    let settings_off = Settings {
-        enabled: false,
-        model: "fixture-model".into(),
-        ..Default::default()
-    };
-    crate::storage::test_write(
-        _directory.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({"revision":2,"values":{"conversationNaming":settings_off}}))
-            .unwrap(),
-    )
-    .unwrap();
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
+    write_naming_settings(_directory.path(), 2, fixture_settings(false, true));
+    notify_preferences_and_wait(service).await;
     assert!(
         !service.runtime.lock().unwrap().saved.records[&id].notify_manual_failure,
         "关闭自动命名后必须清零未消耗的 notify_manual_failure"
     );
-    let settings_on = Settings {
-        enabled: true,
-        model: "fixture-model".into(),
-        ..Default::default()
-    };
-    crate::storage::test_write(
-        _directory.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({"revision":3,"values":{"conversationNaming":settings_on}}))
-            .unwrap(),
-    )
-    .unwrap();
-    service.observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
-    wait_idle(service).await;
-    let mut reopen_events = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if event["method"] == "remote/conversationNaming" {
-            reopen_events.push(event);
-        }
-    }
+    write_naming_settings(_directory.path(), 3, fixture_settings(true, true));
+    notify_preferences_and_wait(service).await;
+    let reopen_events = drain_naming_events(&mut events);
     assert!(
         reopen_events.is_empty(),
         "关闭再同配置重开后的补查失败必须静默: {reopen_events:?}"
@@ -2199,18 +2134,17 @@ fn conversation_naming_r2_bugfixes_regression() {
     // R2 Bug #8: Codex 同轮流式 item/completed 超过 8 条 steering 时优先移除免疫词并保留本轮首条换题需求
     let directory = tempfile::tempdir().unwrap();
     let service = ConversationNaming::new(directory.path()).unwrap();
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "codex-steer".into(),
-            Record {
-                first_prompt: Some("原需求".into()),
-                generated_title: Some("原标题".into()),
-                first_turn_settled: true,
-                ..Default::default()
-            },
-        );
-    }
+    insert_record(
+        &service,
+        "codex-steer",
+        Record {
+            first_prompt: Some("原需求".into()),
+            generated_title: Some("原标题".into()),
+            first_turn_settled: true,
+            ..Default::default()
+        },
+        false,
+    );
     service.observe(&json!({"method": "turn/started", "params": {"threadId": "codex-steer", "turn": {"id": "ts-1"}}}));
     service.observe(&json!({"method": "item/completed", "params": {"threadId": "codex-steer", "turnId": "ts-1", "item": {"type": "userMessage", "text": "接下来重构消息引用与预览体系"}}}));
     for i in 1..=9 {
@@ -2246,20 +2180,9 @@ fn conversation_naming_r2_bugfixes_regression() {
     assert!(settled_cmp.is_empty());
     assert_eq!(compactions, vec!["cmp-10"]);
 
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "claude-r2".into(),
-            Record {
-                first_prompt: Some("原主需求".into()),
-                generated_title: Some("原主标题".into()),
-                active_task_anchor: Some("原主需求".into()),
-                first_turn_settled: true,
-                last_observed_turn_id: "ct-10".into(),
-                ..Default::default()
-            },
-        );
-    }
+    let mut r2_rec = settled_main_record();
+    r2_rec.last_observed_turn_id = "ct-10".into();
+    insert_record(&service, "claude-r2", r2_rec, false);
     for cmp in compactions {
         service.on_standalone_compaction("claude-r2", &cmp);
     }
@@ -2366,19 +2289,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
     }
 
     // 空闲态独立手动 /compact（无活跃 turn/started）立即持久化 pending_boundary 且跨重启保留
-    {
-        let mut state = service.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "codex-compact".into(),
-            Record {
-                first_prompt: Some("原主需求".into()),
-                generated_title: Some("原主标题".into()),
-                active_task_anchor: Some("原主需求".into()),
-                first_turn_settled: true,
-                ..Default::default()
-            },
-        );
-    }
+    insert_record(&service, "codex-compact", settled_main_record(), false);
     service.observe(&json!({
         "method": "item/completed",
         "params": {
@@ -2410,19 +2321,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
 
     // 2) R4 Bug #1 & #2: Claude 同帧 [T_n(completed, git commit), T_{n+1}(inProgress)] 不串轮；
     //    以及同帧双终态 [T_n(completed, git commit), T_{n+1}(completed, 新需求)] 按正序逐轮结算精准触发 closure_boundary
-    {
-        let mut state = reopened.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "claude-multi".into(),
-            Record {
-                first_prompt: Some("原主需求".into()),
-                generated_title: Some("原主标题".into()),
-                active_task_anchor: Some("原主需求".into()),
-                first_turn_settled: true,
-                ..Default::default()
-            },
-        );
-    }
+    insert_record(&reopened, "claude-multi", settled_main_record(), false);
     let before = vec![json!({"id": "ct-1", "status": "inProgress", "items": [
         {"type": "userMessage", "text": "提交相关代码"}
     ]})];
@@ -2453,19 +2352,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
     }
 
     // 另一会话测试同帧双终态 [T_n(completed), T_{n+1}(completed)] 按时间正序逐轮结算
-    {
-        let mut state = reopened.runtime.lock().unwrap();
-        state.saved.records.insert(
-            "claude-double".into(),
-            Record {
-                first_prompt: Some("原主需求".into()),
-                generated_title: Some("原主标题".into()),
-                active_task_anchor: Some("原主需求".into()),
-                first_turn_settled: true,
-                ..Default::default()
-            },
-        );
-    }
+    insert_record(&reopened, "claude-double", settled_main_record(), false);
     let double_final = vec![
         mid_frame[0].clone(),
         json!({"id": "ct-2", "status": "completed", "items": [
@@ -2590,21 +2477,10 @@ async fn conversation_naming_r3_and_architecture_regression() {
         !reopened.runtime.lock().unwrap().saved.records["pure-quoted-first"].pending_refresh,
         "纯引用首条在空失败重试后第 1 轮结束仍不应误触发二次 refresh"
     );
-    {
-        let mut state = reopened.runtime.lock().unwrap();
-        let old_ended = elves_core::now_ms().saturating_sub(signals::IDLE_RESUME_MS + 60_000);
-        state.saved.records.insert(
-            "idle-retry".into(),
-            Record {
-                first_prompt: Some("原主需求".into()),
-                generated_title: Some("原主标题".into()),
-                active_task_anchor: Some("原主需求".into()),
-                first_turn_settled: true,
-                turn_ended_at: old_ended,
-                ..Default::default()
-            },
-        );
-    }
+    let mut idle_retry_rec = settled_main_record();
+    idle_retry_rec.turn_ended_at =
+        elves_core::now_ms().saturating_sub(signals::IDLE_RESUME_MS + 60_000);
+    insert_record(&reopened, "idle-retry", idle_retry_rec, false);
     let prev_ended = reopened.runtime.lock().unwrap().saved.records["idle-retry"].turn_ended_at;
     reopened.on_turn_settled(
         "idle-retry",
@@ -2643,16 +2519,15 @@ async fn conversation_naming_r3_and_architecture_regression() {
     }
 
     // 4) R3 Bug #3b: SharedSettings 已有记录时 remote/settingsChanged 同步刷新 settings_flags
-    crate::storage::test_write(
+    write_naming_settings(
         dir.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({
-            "revision": 1,
-            "values": {"conversationNaming": Settings { enabled: false, refresh_enabled: false, ..Default::default() }}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+        1,
+        Settings {
+            enabled: false,
+            refresh_enabled: false,
+            ..Default::default()
+        },
+    );
     reopened
         .observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
     assert_eq!(
@@ -2663,9 +2538,8 @@ async fn conversation_naming_r3_and_architecture_regression() {
 
     // 5) R3 Bug #1 + R4 Bug #3: 关开关与存量升级残留（enabled=true, refreshEnabled=true, pendingRefresh=false, phase=retry）
     //    经 run() 均必须收敛回 idle 且清零 retry_at，彻底消除 5 秒空转
-    let (directory, auth, id, generation) = naming_fixture(false, false).await;
+    let (directory, auth, id, generation) = idle_naming_fixture().await;
     let naming = &auth.controller.engines.conversation_naming();
-    wait_idle(naming).await;
     // 模拟升级存量记录：enabled/refresh_enabled 均为 true，但 pending_refresh=false 且 phase="retry"
     {
         let mut state = naming.runtime.lock().unwrap();
@@ -2676,8 +2550,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
         rec.retry_at = Some(0);
         naming.persist(&state).unwrap();
     }
-    naming.observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
-    wait_idle(naming).await;
+    notify_preferences_and_wait(naming).await;
     {
         let state = naming.runtime.lock().unwrap();
         let rec = &state.saved.records[&id];
@@ -2690,10 +2563,7 @@ async fn conversation_naming_r3_and_architecture_regression() {
     }
 
     // 再验证刷新失败进入 retry 后关闭 refreshEnabled 同样立即收敛回 idle
-    *naming.test_generation.lock().unwrap() = Some(TestGeneration {
-        text: "invalid-json".into(),
-        ..generation.clone()
-    });
+    set_generation_text(naming, &generation, "invalid-json");
     accepted_for_test(&auth, &id, "r3-fail", "接下来处理 OPT-888 重试收敛回归").await;
     auth.controller
         .publish_event(completed_turn(&id, "turn-r3-fail"));
@@ -2703,21 +2573,8 @@ async fn conversation_naming_r3_and_architecture_regression() {
         "retry"
     );
 
-    let off_refresh = Settings {
-        enabled: true,
-        model: "fixture-model".into(),
-        refresh_enabled: false,
-        ..Default::default()
-    };
-    crate::storage::test_write(
-        directory.path(),
-        crate::storage::Domain::SharedSettings,
-        &serde_json::to_vec(&json!({"revision": 2, "values": {"conversationNaming": off_refresh}}))
-            .unwrap(),
-    )
-    .unwrap();
-    naming.observe(&json!({"method": "remote/settingsChanged", "params": {"kind": "preferences"}}));
-    wait_idle(naming).await;
+    write_naming_settings(directory.path(), 2, fixture_settings(true, false));
+    notify_preferences_and_wait(naming).await;
     {
         let state = naming.runtime.lock().unwrap();
         let rec = &state.saved.records[&id];

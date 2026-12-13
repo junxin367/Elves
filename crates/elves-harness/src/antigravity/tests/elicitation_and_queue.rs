@@ -3,18 +3,105 @@
 use super::super::*;
 use super::helpers::*;
 
-#[tokio::test]
-async fn agy_elicitation_roundtrip_uses_original_rpc_and_typed_answers() {
-    let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
-    rt.client.initialize().await.unwrap();
-    emit_elicitation(&rt, vec![elicitation_frame(json!("native-question"))]).await;
-    wait_elicitations(&ag, 1).await;
-    let request = ag.requests.lock().await["antigravity-audit"]
+fn form_elicitation_frame(id: &str, message: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "elicitation/create",
+        "params": {
+            "sessionId": "audit",
+            "mode": "form",
+            "message": message,
+            "requestedSchema": { "type": "object", "properties": properties, "required": required }
+        }
+    })
+}
+
+async fn emit_and_first_request(ag: &Antigravity, rt: &Arc<ActiveRuntime>, frame: Value) -> Value {
+    emit_elicitation(rt, vec![frame]).await;
+    wait_elicitations(ag, 1).await;
+    ag.requests.lock().await[AUDIT_THREAD_ID]
         .values()
         .next()
         .unwrap()
         .view()
-        .clone();
+        .clone()
+}
+
+async fn wait_elicitation_replies(rt: &ActiveRuntime, expected: usize) -> Value {
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        loop {
+            let state = elicitation_state(rt).await;
+            if state["replies"].as_array().unwrap().len() == expected {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn assert_only_request_rpc_id(ag: &Antigravity, expected: &str) {
+    let reqs = ag.requests.lock().await;
+    let map = &reqs[AUDIT_THREAD_ID];
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.values().next().unwrap().rpc_id, expected);
+}
+
+fn collect_ask_items(conv: &Conversation) -> Vec<&Value> {
+    conv.turns[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["tool"] == "ask_question" || item.get("questionAnswers").is_some())
+        .collect()
+}
+
+async fn seed_queued_entries(ag: &Antigravity, tid: &str, entries: &[(&str, &str, u64)]) {
+    let mut saved = ag.saved.lock().await;
+    let conv = saved.conversations.get_mut(tid).unwrap();
+    for (msg_id, prompt, created_at) in entries {
+        conv.remote_queue.enqueue(
+            json!({"threadId": tid, "prompt": prompt, "clientUserMessageId": msg_id}),
+            *created_at,
+        );
+    }
+    ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+}
+
+async fn assert_idempotent_queue_toggle(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    tid: &str,
+    action: &str,
+    msg_id: &str,
+) {
+    ag.published_events.lock().unwrap().clear();
+    let first = ag
+        .command(action, &json!({"threadId": tid, "messageId": msg_id}), auth)
+        .await
+        .unwrap();
+    assert_eq!(first["messageId"], msg_id);
+    assert!(has_published_event(ag, "thread/queue/changed"));
+    ag.published_events.lock().unwrap().clear();
+    let second = ag
+        .command(action, &json!({"threadId": tid, "messageId": msg_id}), auth)
+        .await
+        .unwrap();
+    assert_eq!(second["messageId"], msg_id);
+    assert!(
+        ag.published_events.lock().unwrap().is_empty(),
+        "重复 {action} 必须幂等跳过广播"
+    );
+}
+
+#[tokio::test]
+async fn agy_elicitation_roundtrip_uses_original_rpc_and_typed_answers() {
+    let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
+    rt.client.initialize().await.unwrap();
+    let request =
+        emit_and_first_request(&ag, &rt, elicitation_frame(json!("native-question"))).await;
     assert_eq!(request["method"], "item/tool/requestUserInput");
     assert_eq!(request["params"]["nativeForm"], true);
     emit_elicitation(&rt, vec![elicitation_frame(json!("native-question"))]).await;
@@ -39,49 +126,31 @@ async fn agy_elicitation_roundtrip_uses_original_rpc_and_typed_answers() {
 async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_completion() {
     let (dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
     rt.client.initialize().await.unwrap();
-    let paired_frame = json!({
-        "jsonrpc": "2.0",
-        "id": "native-bubble-1",
-        "method": "elicitation/create",
-        "params": {
-            "sessionId": "audit",
-            "mode": "form",
-            "message": "The agent has 2 questions.",
-            "requestedSchema": {
-                "type": "object",
-                "properties": {
-                    "q1": {
-                        "type": "string",
-                        "title": "优先解决哪项体验问题？",
-                        "oneOf": [
-                            {"const": "1", "title": "统一弹窗样式"},
-                            {"const": "2", "title": "补齐回答气泡"}
-                        ]
-                    },
-                    "q1_other": { "type": "string", "title": "Other" },
-                    "q2": {
-                        "type": "array",
-                        "title": "需要覆盖哪些场景？",
-                        "items": {
-                            "anyOf": [
-                                {"const": "1", "title": "实时问答"},
-                                {"const": "2", "title": "历史记录"}
-                            ]
-                        }
-                    }
-                },
-                "required": ["q1", "q2"]
-            }
+    let q1 = json!({
+        "type": "string",
+        "title": "优先解决哪项体验问题？",
+        "oneOf": [
+            {"const": "1", "title": "统一弹窗样式"},
+            {"const": "2", "title": "补齐回答气泡"}
+        ]
+    });
+    let q2 = json!({
+        "type": "array",
+        "title": "需要覆盖哪些场景？",
+        "items": {
+            "anyOf": [
+                {"const": "1", "title": "实时问答"},
+                {"const": "2", "title": "历史记录"}
+            ]
         }
     });
-    emit_elicitation(&rt, vec![paired_frame]).await;
-    wait_elicitations(&ag, 1).await;
-    let request = ag.requests.lock().await["antigravity-audit"]
-        .values()
-        .next()
-        .unwrap()
-        .view()
-        .clone();
+    let paired_frame = form_elicitation_frame(
+        "native-bubble-1",
+        "The agent has 2 questions.",
+        json!({ "q1": q1, "q1_other": { "type": "string", "title": "Other" }, "q2": q2 }),
+        &["q1", "q2"],
+    );
+    let request = emit_and_first_request(&ag, &rt, paired_frame).await;
     let payload = json!({
         "threadId": "antigravity-audit",
         "requestId": request["id"],
@@ -157,13 +226,8 @@ async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_comple
         "rawOutput": "A1: 补齐回答气泡, 同时兼容手机端\nA2: 1, 2"
     })).await;
 
-    let conv_after = ag.conversation("antigravity-audit").await.unwrap();
-    let ask_items: Vec<&Value> = conv_after.turns[0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["tool"] == "ask_question")
-        .collect();
+    let conv_after = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    let ask_items = collect_ask_items(&conv_after);
     assert_eq!(
         ask_items.len(),
         1,
@@ -178,39 +242,23 @@ async fn agy_elicitation_accept_emits_question_answers_and_dedups_on_tool_comple
 async fn agy_elicitation_answer_race_with_native_completion_avoids_duplicate_bubble() {
     let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
     rt.client.initialize().await.unwrap();
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": "race-1",
-        "method": "elicitation/create",
-        "params": {
-            "sessionId": "audit",
-            "mode": "form",
-            "message": "请选择",
-            "requestedSchema": {
-                "type": "object",
-                "properties": {
-                    "q1": {
-                        "type": "string",
-                        "title": "竞态确认题？",
-                        "oneOf": [{"const": "1", "title": "保留原生"}]
-                    }
-                },
-                "required": ["q1"]
+    let frame = form_elicitation_frame(
+        "race-1",
+        "请选择",
+        json!({
+            "q1": {
+                "type": "string",
+                "title": "竞态确认题？",
+                "oneOf": [{"const": "1", "title": "保留原生"}]
             }
-        }
-    });
-    emit_elicitation(&rt, vec![frame]).await;
-    wait_elicitations(&ag, 1).await;
-    let request = ag.requests.lock().await["antigravity-audit"]
-        .values()
-        .next()
-        .unwrap()
-        .view()
-        .clone();
+        }),
+        &["q1"],
+    );
+    let request = emit_and_first_request(&ag, &rt, frame).await;
 
     // 模拟后台 handle_session_update 在 command("answer") 拿 saved 锁前抢先落位原生已完成 ask_question。
     ag.handle_session_update(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         &json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": "tc-race-1",
@@ -225,7 +273,7 @@ async fn agy_elicitation_answer_race_with_native_completion_avoids_duplicate_bub
     ag.command(
         "answer",
         &json!({
-            "threadId": "antigravity-audit",
+            "threadId": AUDIT_THREAD_ID,
             "requestId": request["id"],
             "response": { "action": "accept", "content": { "q1": "1" } }
         }),
@@ -234,13 +282,8 @@ async fn agy_elicitation_answer_race_with_native_completion_avoids_duplicate_bub
     .await
     .unwrap();
 
-    let conv = ag.conversation("antigravity-audit").await.unwrap();
-    let ask_items: Vec<&Value> = conv.turns[0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["tool"] == "ask_question")
-        .collect();
+    let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    let ask_items = collect_ask_items(&conv);
     assert_eq!(
         ask_items.len(),
         1,
@@ -295,18 +338,12 @@ async fn agy_elicitation_decline_and_cancel_do_not_create_question_reply_item() 
     let (_dir, ag, auth, rt) = audit_fixture(ELICITATION_AUDIT, true, true).await;
     rt.client.initialize().await.unwrap();
     for (idx, action) in ["decline", "cancel"].iter().enumerate() {
-        emit_elicitation(&rt, vec![elicitation_frame(json!(format!("skip-{idx}")))]).await;
-        wait_elicitations(&ag, 1).await;
-        let request = ag.requests.lock().await["antigravity-audit"]
-            .values()
-            .next()
-            .unwrap()
-            .view()
-            .clone();
+        let request =
+            emit_and_first_request(&ag, &rt, elicitation_frame(json!(format!("skip-{idx}")))).await;
         ag.command(
             "answer",
             &json!({
-                "threadId": "antigravity-audit",
+                "threadId": AUDIT_THREAD_ID,
                 "requestId": request["id"],
                 "response": { "action": action }
             }),
@@ -315,14 +352,11 @@ async fn agy_elicitation_decline_and_cancel_do_not_create_question_reply_item() 
         .await
         .unwrap();
     }
-    let conv = ag.conversation("antigravity-audit").await.unwrap();
-    let ask_items: Vec<&Value> = conv.turns[0]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["tool"] == "ask_question" || item.get("questionAnswers").is_some())
-        .collect();
-    assert!(ask_items.is_empty(), "拒绝或取消问答时不得伪造用户回答气泡");
+    let conv = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
+    assert!(
+        collect_ask_items(&conv).is_empty(),
+        "拒绝或取消问答时不得伪造用户回答气泡"
+    );
     rt.client.close().await;
 }
 
@@ -370,17 +404,7 @@ async fn agy_elicitation_ordered_cancel_and_invalid_schema_release_waiting_gate(
         ],
     )
     .await;
-    let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        loop {
-            let state = elicitation_state(&rt).await;
-            if state["replies"].as_array().unwrap().len() == 2 {
-                break state;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let state = wait_elicitation_replies(&rt, 2).await;
     assert_eq!(state["replies"][0]["result"]["action"], "cancel");
     assert_eq!(state["replies"][1]["error"]["code"], -32602);
     wait_elicitations(&ag, 0).await;
@@ -452,31 +476,17 @@ async fn agy_elicitation_turn_completion_keeps_forms_and_isolates_new_turn() {
         Ok(json!({"stopReason":"end_turn"})),
     )
     .await;
-    assert!(ag.has_pending_form("antigravity-audit").await);
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut("antigravity-audit").unwrap();
-        c.turns
-            .push(json!({"id":"turn-2","status":"inProgress","items":[]}));
-        c.active_turn_id = Some("turn-2".into());
-    }
+    assert!(ag.has_pending_form(AUDIT_THREAD_ID).await);
+    start_audit_turn(&ag, AUDIT_THREAD_ID, "turn-2").await;
     emit_elicitation(&rt, vec![elicitation_frame(json!("second"))]).await;
     wait_elicitations(&ag, 2).await;
     ag.finish_turn(
-        "antigravity-audit",
+        AUDIT_THREAD_ID,
         "turn-1",
         Err(anyhow::anyhow!("late failure")),
     )
     .await;
-    assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
-    assert_eq!(
-        ag.requests.lock().await["antigravity-audit"]
-            .values()
-            .next()
-            .unwrap()
-            .rpc_id,
-        "second"
-    );
+    assert_only_request_rpc_id(&ag, "second").await;
     ag.finish_turn(
         "antigravity-audit",
         "turn-2",
@@ -540,16 +550,8 @@ async fn agy_elicitation_disconnect_expires_only_the_owning_runtime() {
         },
     )
     .await;
-    ag.expire_runtime_requests("antigravity-audit", &rt).await;
-    assert_eq!(ag.requests.lock().await["antigravity-audit"].len(), 1);
-    assert_eq!(
-        ag.requests.lock().await["antigravity-audit"]
-            .values()
-            .next()
-            .unwrap()
-            .rpc_id,
-        "new"
-    );
+    ag.expire_runtime_requests(AUDIT_THREAD_ID, &rt).await;
+    assert_only_request_rpc_id(&ag, "new").await;
     ag.expire_runtime_requests("antigravity-audit", &replacement)
         .await;
     rt.client.close().await;
@@ -579,17 +581,7 @@ async fn agy_elicitation_after_cancelled_turn_is_cancelled_without_reopening_que
     )
     .await;
     emit_elicitation(&rt, vec![elicitation_frame(json!("late"))]).await;
-    let state = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        loop {
-            let state = elicitation_state(&rt).await;
-            if state["replies"].as_array().unwrap().len() == 1 {
-                break state;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let state = wait_elicitation_replies(&rt, 1).await;
     assert_eq!(state["replies"][0]["result"]["action"], "cancel");
     wait_elicitations(&ag, 0).await;
     rt.client.close().await;
@@ -755,28 +747,22 @@ async fn failed_business_commit_restores_queue_and_pauses_further_dispatch() {
 #[tokio::test]
 async fn audit_queued_preparation_failure_preserves_message() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"image",
-            "images":[{"dataUrl":"data:image/png;base64,AQ=="}]}),
-            1,
-        );
+    enqueue_audit_message(
+        &ag,
+        AUDIT_THREAD_ID,
+        json!({"clientUserMessageId": "queued-1", "prompt": "image",
+            "images": [{"dataUrl": "data:image/png;base64,AQ=="}]}),
+        1,
+    )
+    .await;
     let result = ag
         .command(
             "steerQueued",
-            &json!({
-                "threadId":"antigravity-audit","messageId":"queued-1"
-            }),
+            &json!({"threadId": AUDIT_THREAD_ID, "messageId": "queued-1"}),
             &auth,
         )
         .await;
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     rt.client.close().await;
     assert!(result.is_err());
     assert_eq!(c.remote_queue.messages.len(), 1, "图片预检失败不能丢失队列");
@@ -788,17 +774,13 @@ async fn audit_automatic_queue_runtime_failure_preserves_message() {
     let (_dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
     rt.client.close().await;
     ag.runtimes.lock().await.clear();
-    ag.saved
-        .lock()
-        .await
-        .conversations
-        .get_mut("antigravity-audit")
-        .unwrap()
-        .remote_queue
-        .enqueue(
-            json!({"clientUserMessageId":"queued-1","prompt":"queued"}),
-            1,
-        );
+    enqueue_audit_message(
+        &ag,
+        AUDIT_THREAD_ID,
+        json!({"clientUserMessageId": "queued-1", "prompt": "queued"}),
+        1,
+    )
+    .await;
     ag.drain_queues().await;
     let c = ag.conversation("antigravity-audit").await.unwrap();
     assert_eq!(
@@ -939,85 +921,12 @@ fn queue_supports_enqueue_reorder_edit_and_pause() {
 #[tokio::test]
 async fn command_queue_actions_characterization_via_entry() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, false).await;
-    let tid = "antigravity-audit";
-    {
-        let mut saved = ag.saved.lock().await;
-        let conv = saved.conversations.get_mut(tid).unwrap();
-        conv.remote_queue.enqueue(
-            json!({"threadId": tid, "prompt": "第一条", "clientUserMessageId": "q-1"}),
-            100,
-        );
-        conv.remote_queue.enqueue(
-            json!({"threadId": tid, "prompt": "第二条", "clientUserMessageId": "q-2"}),
-            200,
-        );
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    let tid = AUDIT_THREAD_ID;
+    seed_queued_entries(&ag, tid, &[("q-1", "第一条", 100), ("q-2", "第二条", 200)]).await;
 
-    // pauseQueued：首次暂停写盘并广播；重复暂停幂等跳过广播。
-    ag.published_events.lock().unwrap().clear();
-    let paused = ag
-        .command(
-            "pauseQueued",
-            &json!({"threadId": tid, "messageId": "q-1"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert_eq!(paused["messageId"], "q-1");
-    assert!(
-        ag.published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e["method"] == "thread/queue/changed")
-    );
-    ag.published_events.lock().unwrap().clear();
-    let paused_again = ag
-        .command(
-            "pauseQueued",
-            &json!({"threadId": tid, "messageId": "q-1"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert_eq!(paused_again["messageId"], "q-1");
-    assert!(
-        ag.published_events.lock().unwrap().is_empty(),
-        "重复 pauseQueued 必须幂等跳过广播"
-    );
-
-    // resumeQueued：恢复手动暂停并广播；重复恢复幂等不广播。
-    ag.published_events.lock().unwrap().clear();
-    let resumed = ag
-        .command(
-            "resumeQueued",
-            &json!({"threadId": tid, "messageId": "q-1"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert_eq!(resumed["messageId"], "q-1");
-    assert!(
-        ag.published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e["method"] == "thread/queue/changed")
-    );
-    ag.published_events.lock().unwrap().clear();
-    let _ = ag
-        .command(
-            "resumeQueued",
-            &json!({"threadId": tid, "messageId": "q-1"}),
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert!(
-        ag.published_events.lock().unwrap().is_empty(),
-        "重复 resumeQueued 必须幂等跳过广播"
-    );
+    // pauseQueued / resumeQueued：首次写盘并广播；重复调用幂等跳过广播。
+    assert_idempotent_queue_toggle(&ag, &auth, tid, "pauseQueued", "q-1").await;
+    assert_idempotent_queue_toggle(&ag, &auth, tid, "resumeQueued", "q-1").await;
 
     // reorderQueued：缺 messageIds 返回 400；expectedMessageIds 冲突返回 409；匹配时成功重排。
     let missing_err = ag
@@ -1125,20 +1034,13 @@ async fn command_queue_actions_characterization_via_entry() {
 #[tokio::test]
 async fn command_queue_edit_actions_characterization_via_entry() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, false).await;
-    let tid = "antigravity-audit";
-    {
-        let mut saved = ag.saved.lock().await;
-        let conv = saved.conversations.get_mut(tid).unwrap();
-        conv.remote_queue.enqueue(
-            json!({"threadId": tid, "prompt": "原始草稿", "clientUserMessageId": "qe-1"}),
-            100,
-        );
-        conv.remote_queue.enqueue(
-            json!({"threadId": tid, "prompt": "待取消草稿", "clientUserMessageId": "qe-2"}),
-            200,
-        );
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    let tid = AUDIT_THREAD_ID;
+    seed_queued_entries(
+        &ag,
+        tid,
+        &[("qe-1", "原始草稿", 100), ("qe-2", "待取消草稿", 200)],
+    )
+    .await;
 
     // beginQueuedEdit：合并 editId/editState 并附带 messageId，同 editId+messageId 幂等。
     let begin_1 = json!({

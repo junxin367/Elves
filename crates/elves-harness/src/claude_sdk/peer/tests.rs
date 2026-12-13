@@ -66,6 +66,39 @@ fn failure(id: &Value, message: &str) -> Value {
     json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":message}})
 }
 
+fn duplex_io(writer: tokio::io::DuplexStream, reader: tokio::io::DuplexStream) -> Io {
+    Io {
+        writer: Box::new(writer),
+        reader: Box::new(reader),
+        stderr: None,
+        guard: Box::new(()),
+    }
+}
+
+async fn write_frames(out: &mut tokio::io::DuplexStream, frames: &[Value]) {
+    for frame in frames {
+        let _ = out.write_all(&line(frame)).await;
+    }
+}
+
+/// 收到用户消息后立即回答完并回到空闲（供空闲回收与热编辑测试复用）。
+fn finishing_cli(frame: &Value) -> Vec<Value> {
+    let mut out = standard_cli(frame);
+    if frame["type"] == "user" {
+        out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
+    }
+    out
+}
+
+fn interrupt_script(handler: impl Fn(&Value) -> Vec<Value> + Send + Sync + 'static) -> Script {
+    Arc::new(move |frame| {
+        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
+            return handler(frame);
+        }
+        standard_cli(frame)
+    })
+}
+
 /// 贴近真实 CLI 的最小行为：控制请求成功回执；用户消息先回 queued，再进入 running。
 fn standard_cli(frame: &Value) -> Vec<Value> {
     match frame["type"].as_str() {
@@ -133,12 +166,7 @@ impl Backend for Fake {
         let (mut cli_out, reader) = duplex(1 << 20);
         if self.refuse {
             drop((cli_in, cli_out));
-            return Ok(Io {
-                writer: Box::new(writer),
-                reader: Box::new(reader),
-                stderr: None,
-                guard: Box::new(()),
-            });
+            return Ok(duplex_io(writer, reader));
         }
         let (script, log) = (self.cli.clone(), self.log.clone());
         let (attach_only, host_exists, lossy, stop_delay) = (
@@ -190,17 +218,10 @@ impl Backend for Fake {
                     }
                     continue;
                 }
-                for out in script(&frame) {
-                    let _ = cli_out.write_all(&line(&out)).await;
-                }
+                write_frames(&mut cli_out, &script(&frame)).await;
             }
         });
-        Ok(Io {
-            writer: Box::new(writer),
-            reader: Box::new(reader),
-            stderr: None,
-            guard: Box::new(()),
-        })
+        Ok(duplex_io(writer, reader))
     }
 
     async fn spawn_reader(&self, _native_id: &str) -> anyhow::Result<Io> {
@@ -285,17 +306,10 @@ impl Backend for Fake {
                     }
                     _ => out.push(success(id, json!({}))),
                 }
-                for frame in out {
-                    let _ = reader_out.write_all(&line(&frame)).await;
-                }
+                write_frames(&mut reader_out, &out).await;
             }
         });
-        Ok(Io {
-            writer: Box::new(writer),
-            reader: Box::new(reader),
-            stderr: None,
-            guard: Box::new(()),
-        })
+        Ok(duplex_io(writer, reader))
     }
 }
 
@@ -427,6 +441,60 @@ impl Upper {
 
     fn reader_log(&self) -> Vec<Value> {
         lock(&self.log.reader).clone()
+    }
+
+    fn reader_subtypes(&self) -> Vec<String> {
+        self.reader_log()
+            .iter()
+            .map(|r| r["subtype"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn cli_user_count(&self) -> usize {
+        self.cli_log()
+            .iter()
+            .filter(|frame| frame["type"] == "user")
+            .count()
+    }
+
+    fn cli_has_type(&self, kind: &str) -> bool {
+        self.cli_log().iter().any(|frame| frame["type"] == kind)
+    }
+
+    async fn send_ok(&mut self, client: &str, text: &str) -> Value {
+        let response = self.call(send_request(client, text)).await;
+        assert_eq!(response["subtype"], "success", "{response}");
+        response
+    }
+
+    async fn wait_idle(&self) -> Value {
+        self.wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
+            .await
+    }
+
+    async fn start_initialized_idle(cli: Script) -> Self {
+        let mut upper = Self::start(cli, false, Duration::from_secs(600));
+        upper.initialize(json!({})).await;
+        upper.send_ok("client-1", "first").await;
+        upper.wait_idle().await;
+        upper
+    }
+
+    async fn start_working(cli: Script) -> Self {
+        let mut upper = Self::start(cli, false, Duration::from_secs(600));
+        upper.initialize(json!({})).await;
+        upper.send_ok("client-1", "work").await;
+        upper
+    }
+
+    fn last_frame_index(&self, frame_type: &str) -> Option<usize> {
+        self.frames().iter().rposition(|f| f["type"] == frame_type)
+    }
+
+    fn assert_resumed_respawn(&self, expected_specs: usize) {
+        let specs = lock(&self.log.specs).clone();
+        assert_eq!(specs.len(), expected_specs);
+        assert!(specs[expected_specs - 1].resumed);
     }
 
     async fn initialize(&mut self, extra: Value) -> Value {
@@ -581,11 +649,7 @@ async fn send_starts_the_cli_and_confirms_only_after_the_queued_receipt() {
     assert!(user.get("priority").is_none(), "普通消息不带 priority");
     let uuid = user["uuid"].as_str().unwrap();
 
-    let reader: Vec<_> = upper
-        .reader_log()
-        .iter()
-        .map(|r| r["subtype"].as_str().unwrap().to_owned())
-        .collect();
+    let reader = upper.reader_subtypes();
     assert_eq!(
         &reader[reader.len() - 2..],
         ["sdk_prepare", "sdk_delivered"]
@@ -630,17 +694,8 @@ async fn missing_receipt_is_reported_as_unknown_and_never_resent() {
         response["not_sent"], false,
         "已写入但未确认，不能当作未发送"
     );
-    let writes = upper
-        .cli_log()
-        .iter()
-        .filter(|frame| frame["type"] == "user")
-        .count();
-    assert_eq!(writes, 1);
-    let reader: Vec<_> = upper
-        .reader_log()
-        .iter()
-        .map(|r| r["subtype"].as_str().unwrap().to_owned())
-        .collect();
+    assert_eq!(upper.cli_user_count(), 1);
+    let reader = upper.reader_subtypes();
     assert!(
         !reader.contains(&"sdk_abandon".to_owned()),
         "未确认的意图必须保留供核对"
@@ -660,11 +715,7 @@ async fn failing_to_reach_the_cli_reports_not_sent_and_registers_no_intent() {
     let response = upper.call(send_request("client-1", "hi")).await;
     assert_eq!(response["subtype"], "error", "{response}");
     assert_eq!(response["not_sent"], true, "CLI 没有连上，消息一定没有发出");
-    let reader: Vec<_> = upper
-        .reader_log()
-        .iter()
-        .map(|r| r["subtype"].as_str().unwrap().to_owned())
-        .collect();
+    let reader = upper.reader_subtypes();
     assert!(
         !reader.contains(&"sdk_prepare".to_owned()),
         "没连上 CLI 就不登记派发意图"
@@ -713,24 +764,12 @@ async fn a_warmed_cli_that_is_never_used_is_reclaimed_early() {
     );
 }
 
-/// 收到用户消息后立即回答完并回到空闲，空闲回收才会计时。
-fn answering_cli(frame: &Value) -> Vec<Value> {
-    let mut out = standard_cli(frame);
-    if frame["type"] == "user" {
-        out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
-    }
-    out
-}
-
 #[tokio::test(start_paused = true)]
 async fn sending_after_warming_restores_the_normal_idle_time() {
-    let mut upper = Upper::start(Arc::new(answering_cli), false, Duration::from_secs(600));
+    let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
     upper.initialize(json!({})).await;
     upper.call(json!({"subtype":"shared_warm"})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "hi")).await["subtype"],
-        "success"
-    );
+    upper.send_ok("client-1", "hi").await;
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert!(
         lock(&upper.log.stop_seen_at).is_none(),
@@ -742,7 +781,7 @@ async fn sending_after_warming_restores_the_normal_idle_time() {
 
 #[tokio::test(start_paused = true)]
 async fn warming_a_running_cli_does_not_shorten_its_idle_time() {
-    let mut upper = Upper::start(Arc::new(answering_cli), false, Duration::from_secs(600));
+    let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
     upper.initialize(json!({})).await;
     upper.call(send_request("client-1", "hi")).await;
     upper.call(json!({"subtype":"shared_warm"})).await;
@@ -773,22 +812,12 @@ async fn warming_reports_a_cli_that_cannot_start() {
 async fn idle_only_sends_wait_while_the_cli_is_busy() {
     let mut upper = Upper::standard();
     upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
+    upper.send_ok("client-1", "first").await;
     let mut next = send_request("client-2", "second");
     next["idle_only"] = json!(true);
     let response = upper.call(next).await;
     assert_eq!(response["response"]["deferred"], true);
-    assert_eq!(
-        upper
-            .cli_log()
-            .iter()
-            .filter(|frame| frame["type"] == "user")
-            .count(),
-        1
-    );
+    assert_eq!(upper.cli_user_count(), 1);
 }
 
 /// 收到包含 RUN 的消息后，假 CLI 进入执行并请求一次工具审批。
@@ -848,13 +877,12 @@ async fn shared_sync_publishes_the_snapshot_before_its_receipt() {
     let mut upper = Upper::standard();
     upper.initialize(json!({})).await;
     let before = upper.frames().len();
-    let response = upper.call(json!({"subtype":"shared_sync"})).await;
-    assert_eq!(response["subtype"], "success");
+    assert_eq!(
+        upper.call(json!({"subtype":"shared_sync"})).await["subtype"],
+        "success"
+    );
+    let receipt = upper.last_frame_index("control_response").unwrap();
     let frames = upper.frames();
-    let receipt = frames
-        .iter()
-        .rposition(|f| f["type"] == "control_response")
-        .unwrap();
     let snapshot = frames[before..receipt]
         .iter()
         .rposition(|f| f["type"] == "shared_snapshot");
@@ -880,23 +908,20 @@ async fn shared_sync_does_not_resend_an_unchanged_snapshot_but_still_publishes_c
     };
     *lock(&upper.log.quiet_sync) = true;
     let settled = snapshots(&upper);
-    let response = upper.call(json!({"subtype":"shared_sync"})).await;
-    assert_eq!(response["subtype"], "success");
+    assert_eq!(
+        upper.call(json!({"subtype":"shared_sync"})).await["subtype"],
+        "success"
+    );
     assert_eq!(snapshots(&upper), settled, "读取器和实时状态都没变，不重发");
 
     // 读取器有了新内容（假读取器重发一份快照）：回执之前上层必须已经看到。
     *lock(&upper.log.quiet_sync) = false;
-    let response = upper.call(json!({"subtype":"shared_sync"})).await;
-    assert_eq!(response["subtype"], "success");
-    let frames = upper.frames();
-    let receipt = frames
-        .iter()
-        .rposition(|f| f["type"] == "control_response")
-        .unwrap();
-    let latest = frames
-        .iter()
-        .rposition(|f| f["type"] == "shared_snapshot")
-        .unwrap();
+    assert_eq!(
+        upper.call(json!({"subtype":"shared_sync"})).await["subtype"],
+        "success"
+    );
+    let receipt = upper.last_frame_index("control_response").unwrap();
+    let latest = upper.last_frame_index("shared_snapshot").unwrap();
     assert!(snapshots(&upper) > settled, "有变化时发出新的快照");
     assert!(latest < receipt, "回执之前上层必须已经看到最新快照");
 }
@@ -1128,33 +1153,15 @@ async fn attaching_to_a_running_host_resumes_the_live_state() {
 #[tokio::test(start_paused = true)]
 async fn an_idle_cli_is_stopped_after_the_idle_period_and_restarted_with_resume() {
     // 假 CLI 立刻跑完这一轮：消息被接收、执行、回到空闲。
-    let finishing: Script = Arc::new(|frame| {
-        let mut out = standard_cli(frame);
-        if frame["type"] == "user" {
-            out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
-        }
-        out
-    });
-    let mut upper = Upper::start(finishing, false, Duration::from_secs(60));
+    let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(60));
     upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "hi")).await["subtype"],
-        "success"
-    );
+    upper.send_ok("client-1", "hi").await;
     assert_eq!(lock(&upper.log.specs).len(), 1);
     tokio::time::sleep(Duration::from_secs(120)).await;
-    assert!(
-        upper.cli_log().iter().any(|f| f["type"] == "host_stop"),
-        "空闲超时后请求宿主收尾"
-    );
+    assert!(upper.cli_has_type("host_stop"), "空闲超时后请求宿主收尾");
     // 下一条消息重新启动 CLI，并用 --resume 接上同一个原生会话。
-    assert_eq!(
-        upper.call(send_request("client-2", "again")).await["subtype"],
-        "success"
-    );
-    let specs = lock(&upper.log.specs).clone();
-    assert_eq!(specs.len(), 2);
-    assert!(specs[1].resumed);
+    upper.send_ok("client-2", "again").await;
+    upper.assert_resumed_respawn(2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1212,15 +1219,6 @@ async fn native_commands_are_registered_then_written_as_slash_text() {
     assert!(started.get("messages").is_none());
 }
 
-/// 假 CLI 立刻跑完这一轮：消息被接收、执行、回到空闲。
-fn finishing_cli(frame: &Value) -> Vec<Value> {
-    let mut out = standard_cli(frame);
-    if frame["type"] == "user" {
-        out.push(json!({"type":"system","subtype":"session_state_changed","state":"idle"}));
-    }
-    out
-}
-
 fn edit_request(prompt: &str) -> Value {
     json!({"subtype":"shared_edit_message","client_id":"edit-1","native_user_id":"u-1",
         "history_head":"h","prompt":prompt,"model":"sonnet","effort":"high"})
@@ -1228,22 +1226,14 @@ fn edit_request(prompt: &str) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn editing_rewinds_live_cli_in_place_without_stopping_or_respawning() {
-    let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
-    upper
-        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
-        .await;
+    let mut upper = Upper::start_initialized_idle(Arc::new(finishing_cli)).await;
 
     let response = upper.call(edit_request("改后的内容")).await;
     assert_eq!(response["subtype"], "success", "{response}");
     assert_eq!(response["response"]["reverted"], true);
     let cli = upper.cli_log();
     assert!(
-        !cli.iter().any(|f| f["type"] == "host_stop"),
+        !upper.cli_has_type("host_stop"),
         "热会话原地回退不应停止存活 CLI"
     );
     let rewind_pos = cli
@@ -1253,11 +1243,7 @@ async fn editing_rewinds_live_cli_in_place_without_stopping_or_respawning() {
     let resend = cli.iter().rposition(|f| f["type"] == "user").unwrap();
     assert!(rewind_pos < resend);
     assert_eq!(cli[resend]["message"]["content"][0]["text"], "改后的内容");
-    let reader: Vec<_> = upper
-        .reader_log()
-        .iter()
-        .map(|r| r["subtype"].as_str().unwrap().to_owned())
-        .collect();
+    let reader = upper.reader_subtypes();
     let prepare = reader.iter().position(|r| r == "sdk_edit_prepare").unwrap();
     let acquire = reader
         .iter()
@@ -1390,53 +1376,30 @@ async fn editing_clears_effort_resets_default_model_and_skips_stale_cold_selecti
 async fn editing_is_refused_while_the_session_is_working() {
     let mut upper = Upper::standard();
     upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
+    upper.send_ok("client-1", "first").await;
     let response = upper.call(edit_request("x")).await;
     assert_eq!(response["subtype"], "error");
     assert_eq!(response["code"], "EBUSY");
     assert_eq!(response["not_sent"], true);
-    let reader: Vec<_> = upper
-        .reader_log()
-        .iter()
-        .map(|r| r["subtype"].as_str().unwrap().to_owned())
-        .collect();
+    let reader = upper.reader_subtypes();
     assert!(
         !reader.contains(&"sdk_edit_lock_acquire".to_owned())
             && !reader.contains(&"sdk_rewind".to_owned()),
         "执行中不能回退"
     );
-    assert!(!upper.cli_log().iter().any(|f| f["type"] == "host_stop"));
+    assert!(!upper.cli_has_type("host_stop"));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_rewind_leaves_history_untouched_and_sends_nothing() {
-    let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
-    upper
-        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
-        .await;
+    let mut upper = Upper::start_initialized_idle(Arc::new(finishing_cli)).await;
     let mut request = edit_request("x");
     request["native_user_id"] = json!("refuse");
     let response = upper.call(request).await;
     assert_eq!(response["subtype"], "error", "{response}");
     assert_eq!(response["code"], "ESTALE");
     assert_eq!(response["not_sent"], true, "原生明确拒绝：历史未修改");
-    assert_eq!(
-        upper
-            .cli_log()
-            .iter()
-            .filter(|f| f["type"] == "user")
-            .count(),
-        1,
-        "修改后的消息不能发出"
-    );
+    assert_eq!(upper.cli_user_count(), 1, "修改后的消息不能发出");
     assert!(
         upper
             .reader_log()
@@ -1451,10 +1414,7 @@ async fn a_refused_rewind_leaves_history_untouched_and_sends_nothing() {
 async fn dropping_the_upper_link_closes_the_cli_connection_without_killing_work() {
     let mut upper = Upper::standard();
     upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "hi")).await["subtype"],
-        "success"
-    );
+    upper.send_ok("client-1", "hi").await;
     let log = upper.log.clone();
     drop(upper);
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1478,15 +1438,7 @@ async fn disconnected_rewind_reports_unknown_and_never_resends() {
         }
         finishing_cli(frame)
     });
-    let mut upper = Upper::start(drop_on_rewind, false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
-    upper
-        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
-        .await;
+    let mut upper = Upper::start_initialized_idle(drop_on_rewind).await;
 
     let response = upper.call(edit_request("改后的内容")).await;
     assert_eq!(response["subtype"], "error", "{response}");
@@ -1495,11 +1447,7 @@ async fn disconnected_rewind_reports_unknown_and_never_resends() {
         "已发出 rewind_conversation 后断连必须按结果未知处理"
     );
     assert_eq!(
-        upper
-            .cli_log()
-            .iter()
-            .filter(|f| f["type"] == "user")
-            .count(),
+        upper.cli_user_count(),
         1,
         "结果未知时绝不得重发修改后的消息"
     );
@@ -1525,13 +1473,8 @@ async fn slow_cli_stop_waits_until_the_cli_has_really_exited_before_reopening() 
         Duration::from_secs(600),
     );
     upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "first")).await["subtype"],
-        "success"
-    );
-    upper
-        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
-        .await;
+    upper.send_ok("client-1", "first").await;
+    upper.wait_idle().await;
 
     let stopped = upper.call(json!({"subtype":"shared_shutdown"})).await;
     assert_eq!(stopped["subtype"], "success", "{stopped}");
@@ -1547,18 +1490,7 @@ async fn slow_cli_stop_waits_until_the_cli_has_really_exited_before_reopening() 
 /// 要限时强制结束进程，并明确告知这是强制停止。
 #[tokio::test(start_paused = true)]
 async fn an_unresponsive_cli_is_force_stopped_with_a_definite_result() {
-    let silent: Script = Arc::new(|frame| {
-        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
-            return vec![];
-        }
-        standard_cli(frame)
-    });
-    let mut upper = Upper::start(silent, false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "work")).await["subtype"],
-        "success"
-    );
+    let mut upper = Upper::start_working(interrupt_script(|_| vec![])).await;
     let started = tokio::time::Instant::now();
     let response = upper.call(json!({"subtype":"interrupt"})).await;
     let took = started.elapsed();
@@ -1568,96 +1500,47 @@ async fn an_unresponsive_cli_is_force_stopped_with_a_definite_result() {
         took >= INTERRUPT_WAIT && took < INTERRUPT_WAIT + FORCED_EXIT,
         "等满 INTERRUPT_WAIT 才强制，且在 FORCED_EXIT 内完成：{took:?}"
     );
-    assert!(
-        upper
-            .cli_log()
-            .iter()
-            .any(|frame| frame["type"] == "host_kill"),
-        "必须向宿主发出强制结束"
-    );
+    assert!(upper.cli_has_type("host_kill"), "必须向宿主发出强制结束");
     // 进程已结束：会话回到空闲，下一次发送用 --resume 接上原会话。
-    upper
-        .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
-        .await;
-    assert_eq!(
-        upper.call(send_request("client-2", "again")).await["subtype"],
-        "success"
-    );
-    let specs = lock(&upper.log.specs).clone();
-    assert_eq!(specs.len(), 2);
-    assert!(specs[1].resumed);
+    upper.wait_idle().await;
+    upper.send_ok("client-2", "again").await;
+    upper.assert_resumed_respawn(2);
 }
 
 /// CLI 明确拒绝停止请求且仍在执行：同样要强制结束，而不是只给一个错误提示让用户无计可施。
 #[tokio::test(start_paused = true)]
 async fn a_cli_that_refuses_to_interrupt_is_force_stopped() {
-    let refusing: Script = Arc::new(|frame| {
-        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
-            return vec![failure(&frame["request_id"], "cannot interrupt")];
-        }
-        standard_cli(frame)
-    });
-    let mut upper = Upper::start(refusing, false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "work")).await["subtype"],
-        "success"
-    );
+    let mut upper = Upper::start_working(interrupt_script(|frame| {
+        vec![failure(&frame["request_id"], "cannot interrupt")]
+    }))
+    .await;
     let response = upper.call(json!({"subtype":"interrupt"})).await;
     assert_eq!(response["subtype"], "success", "{response}");
     assert_eq!(response["response"]["forced"], true);
-    assert!(
-        upper
-            .cli_log()
-            .iter()
-            .any(|frame| frame["type"] == "host_kill")
-    );
+    assert!(upper.cli_has_type("host_kill"));
 }
 
 /// 回执没有到达、但 CLI 已自行报告空闲：停止已经生效，直接成功，不强制结束。
 #[tokio::test(start_paused = true)]
 async fn an_interrupt_is_done_once_the_session_reports_idle_even_without_a_receipt() {
-    let idle_only: Script = Arc::new(|frame| {
-        if frame["type"] == "control_request" && frame["request"]["subtype"] == "interrupt" {
-            return vec![json!({"type":"system","subtype":"session_state_changed","state":"idle"})];
-        }
-        standard_cli(frame)
-    });
-    let mut upper = Upper::start(idle_only, false, Duration::from_secs(600));
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "work")).await["subtype"],
-        "success"
-    );
+    let mut upper = Upper::start_working(interrupt_script(|_| {
+        vec![json!({"type":"system","subtype":"session_state_changed","state":"idle"})]
+    }))
+    .await;
     let started = tokio::time::Instant::now();
     let response = upper.call(json!({"subtype":"interrupt"})).await;
     assert_eq!(response["subtype"], "success", "{response}");
     assert!(response["response"]["forced"].is_null(), "{response}");
     assert!(started.elapsed() < INTERRUPT_WAIT);
-    assert!(
-        !upper
-            .cli_log()
-            .iter()
-            .any(|frame| frame["type"] == "host_kill")
-    );
+    assert!(!upper.cli_has_type("host_kill"));
 }
 
 /// 正常情况：CLI 立即回执，会话稍后才转为空闲；停止成功，不强制结束。
 #[tokio::test(start_paused = true)]
 async fn an_acknowledged_interrupt_does_not_kill_the_cli() {
-    let mut upper = Upper::standard();
-    upper.initialize(json!({})).await;
-    assert_eq!(
-        upper.call(send_request("client-1", "work")).await["subtype"],
-        "success"
-    );
+    let mut upper = Upper::start_working(Arc::new(standard_cli)).await;
     let response = upper.call(json!({"subtype":"interrupt"})).await;
     assert_eq!(response["subtype"], "success", "{response}");
     assert!(response["response"]["forced"].is_null(), "{response}");
-    assert!(
-        !upper
-            .cli_log()
-            .iter()
-            .any(|frame| frame["type"] == "host_kill" || frame["type"] == "host_stop")
-    );
+    assert!(!upper.cli_has_type("host_kill") && !upper.cli_has_type("host_stop"));
 }

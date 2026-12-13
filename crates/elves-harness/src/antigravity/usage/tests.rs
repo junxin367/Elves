@@ -1,5 +1,620 @@
 use super::*;
 
+fn local_cfg(executable: impl Into<String>) -> EnvConfig {
+    EnvConfig {
+        executable: executable.into(),
+        ..Default::default()
+    }
+}
+
+fn current_exe_cfg() -> EnvConfig {
+    local_cfg(
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn wsl_cfg(distribution: &str, user: &str, executable: &str) -> EnvConfig {
+    EnvConfig {
+        distribution: distribution.into(),
+        user: user.into(),
+        executable: executable.into(),
+    }
+}
+
+fn wsl_claude_us_cfg() -> EnvConfig {
+    wsl_cfg("claude-us", "junes", "/home/junes/.local/bin/agy")
+}
+
+fn open_local_agy_test(exe_name: &str) -> (tempfile::TempDir, EnvConfig, Arc<Antigravity>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = local_cfg(dir.path().join(exe_name).to_string_lossy().into_owned());
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
+    (dir, cfg, service)
+}
+
+async fn open_wsl_claude_us_owner(
+    gemini_subdir: &str,
+    email: &str,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    EnvConfig,
+    Arc<Antigravity>,
+    Identity,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let gemini = dir.path().join(gemini_subdir);
+    let cfg = wsl_claude_us_cfg();
+    let service = Antigravity::open_for_test(dir.path()).unwrap();
+    *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
+    let initial = service.quota_identity(&cfg).await;
+    let owner = confirm_identity(
+        &service,
+        &cfg,
+        &initial.scope,
+        Some(email),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
+    (dir, gemini, cfg, service, owner)
+}
+
+fn write_app_storage_user(root: &Path, email: &str) {
+    let app = root.join("fixture-agy/app_storage.json");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(
+        &app,
+        json!({"agy.onboarding.lastLoginUsername": email}).to_string(),
+    )
+    .unwrap();
+}
+
+fn rfc3339_ms(raw: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+fn ts_offset_rfc3339(base_ms: u64, delta_ms: i64) -> String {
+    let ts_ms = (base_ms as i64).saturating_add(delta_ms);
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ts_ms)
+        .unwrap()
+        .to_rfc3339()
+}
+
+fn five_hour_spec(group_id: &str, end_ms: u64) -> ActiveWindowSpec {
+    ActiveWindowSpec {
+        group_id: group_id.into(),
+        window_key: "fiveHour".into(),
+        start_ms: end_ms - 5 * 3600 * 1000,
+        end_ms,
+    }
+}
+
+fn write_transcript_lines(
+    gemini: &Path,
+    product: &str,
+    session_id: &str,
+    lines: &[&str],
+) -> PathBuf {
+    let logs = gemini
+        .join(product)
+        .join("brain")
+        .join(session_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("transcript_full.jsonl");
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn set_file_mtime_ms(path: &Path, ms: u64) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(ms))
+        .unwrap();
+}
+
+fn cli_usage_bucket(id: &str, window: &str, remaining: f64, reset_time: &str) -> Value {
+    json!({
+        "id": id,
+        "window": window,
+        "remaining_fraction": remaining,
+        "reset_time": reset_time,
+    })
+}
+
+fn cli_usage_group(name: &str, description: Option<&str>, buckets: Vec<Value>) -> Value {
+    let mut group = json!({ "name": name, "buckets": buckets });
+    if let Some(desc) = description {
+        group["description"] = json!(desc);
+    }
+    group
+}
+
+fn cli_usage_doc(groups: Vec<Value>, conversation_id: Option<&str>) -> Value {
+    let mut doc = json!({
+        "status": "SUCCESS",
+        "command": { "name": "usage", "data": { "groups": groups } },
+    });
+    if let Some(cid) = conversation_id {
+        doc["conversation_id"] = json!(cid);
+    }
+    doc
+}
+
+fn gemini_usage_snapshot(
+    observed_at_ms: u64,
+    host_local: Option<bool>,
+    five_pct: f64,
+    five_reset: Value,
+    seven_pct: f64,
+    seven_reset: Value,
+) -> Value {
+    let mut snap = json!({
+        "source": "antigravity-native-usage",
+        "observedAtMs": observed_at_ms,
+        "groups": [{
+            "id": "gemini",
+            "fiveHour": { "usedPercentage": five_pct, "resetsAt": five_reset },
+            "sevenDay": { "usedPercentage": seven_pct, "resetsAt": seven_reset },
+        }],
+    });
+    if let Some(local) = host_local {
+        snap["hostLocal"] = json!(local);
+    }
+    snap
+}
+
+async fn confirm_identity(
+    service: &Antigravity,
+    cfg: &EnvConfig,
+    scope: &str,
+    email: Option<&str>,
+    tier: Option<&str>,
+    signed_out: bool,
+) -> Identity {
+    service
+        .update_quota_identity(
+            cfg,
+            Some((scope, email.map(str::to_owned), tier, signed_out)),
+        )
+        .await
+}
+
+async fn insert_usage_cache(
+    service: &Antigravity,
+    cfg: &EnvConfig,
+    scope: &str,
+    checked: Option<Instant>,
+    retained: Option<Value>,
+    failure: Value,
+) {
+    service.quota_usage_cache.lock().await.insert(
+        cfg.instance_id(),
+        CachedQuotaUsage {
+            config: cfg.clone(),
+            scope: scope.to_owned(),
+            checked,
+            retained,
+            failure,
+            tier_probe: None,
+            cli_usage_unsupported: false,
+            cli_login_status_unsupported: false,
+        },
+    );
+}
+
+async fn publish_and_cache_usage(
+    service: &Antigravity,
+    cfg: &EnvConfig,
+    scope: &str,
+    usage: Value,
+) {
+    let binding = crate::quota_snapshot::binding("antigravity", cfg);
+    service
+        .quota_snapshots
+        .publish(&binding, scope, &usage, false);
+    insert_usage_cache(
+        service,
+        cfg,
+        scope,
+        Some(Instant::now()),
+        Some(usage),
+        Value::Null,
+    )
+    .await;
+}
+
+struct SeedAccountProfile<'a> {
+    scope_suffix: &'a str,
+    email: Option<&'a str>,
+    plan: Option<&'a str>,
+    subscription_type: Option<&'a str>,
+    status: &'a str,
+    observed_at: u64,
+    rpc_verified_at: u64,
+    last_used_at: u64,
+    desktop: Option<&'a str>,
+    meta_scope: &'a str,
+    native_at: u64,
+    tier_at: u64,
+    changed_at: u64,
+    changed_reason: Option<&'a str>,
+}
+
+fn seed_account_profile(root: &Path, cfg: &EnvConfig, spec: SeedAccountProfile<'_>) {
+    let instance_id = cfg.instance_id();
+    let account_scope = format!("agy:{instance_id}:{}", spec.scope_suffix);
+    let mut metadata = json!({
+        "config": cfg,
+        "desktop": spec.desktop,
+        "scope": spec.meta_scope,
+        "nativeAt": spec.native_at,
+        "tier": spec.subscription_type,
+        "tierAt": spec.tier_at,
+        "changedAt": spec.changed_at,
+    });
+    if let Some(reason) = spec.changed_reason {
+        metadata["changedReason"] = json!(reason);
+    }
+    crate::account_profile::upsert_active_account(
+        root,
+        crate::account_profile::AccountProfileRecord {
+            profile_id: crate::account_profile::account_profile_id(&instance_id, &account_scope),
+            backend: "antigravity".to_owned(),
+            instance_id,
+            account_scope,
+            email: spec.email.map(str::to_owned),
+            plan: spec.plan.map(str::to_owned),
+            subscription_type: spec.subscription_type.map(str::to_owned),
+            status: spec.status.to_owned(),
+            observed_at: spec.observed_at,
+            rpc_verified_at: spec.rpc_verified_at,
+            last_used_at: spec.last_used_at,
+            metadata,
+        },
+    )
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_active_email_profile(
+    root: &Path,
+    cfg: &EnvConfig,
+    email: &str,
+    plan: &str,
+    subscription_type: &str,
+    ts: u64,
+    meta_scope: &str,
+    changed_at: u64,
+    changed_reason: Option<&str>,
+) {
+    let suffix = format!("email:{email}");
+    seed_account_profile(
+        root,
+        cfg,
+        SeedAccountProfile {
+            scope_suffix: &suffix,
+            email: Some(email),
+            plan: Some(plan),
+            subscription_type: Some(subscription_type),
+            status: "active",
+            observed_at: ts,
+            rpc_verified_at: ts,
+            last_used_at: ts,
+            desktop: None,
+            meta_scope,
+            native_at: ts,
+            tier_at: ts,
+            changed_at,
+            changed_reason,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_pending_profile(
+    root: &Path,
+    cfg: &EnvConfig,
+    meta_scope: &str,
+    desktop: Option<&str>,
+    plan: Option<&str>,
+    subscription_type: Option<&str>,
+    observed_at: u64,
+    last_used_at: u64,
+    tier_at: u64,
+    changed_at: u64,
+) {
+    let suffix = format!("pending:{meta_scope}");
+    seed_account_profile(
+        root,
+        cfg,
+        SeedAccountProfile {
+            scope_suffix: &suffix,
+            email: None,
+            plan,
+            subscription_type,
+            status: "active",
+            observed_at,
+            rpc_verified_at: observed_at,
+            last_used_at,
+            desktop,
+            meta_scope,
+            native_at: 0,
+            tier_at,
+            changed_at,
+            changed_reason: None,
+        },
+    );
+}
+
+#[cfg(windows)]
+fn assert_five_hour_pct(res: &Value, expected: f64) {
+    let actual = res["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap();
+    assert!(
+        (actual - expected).abs() < 1e-6,
+        "fiveHour.usedPercentage 期望 {expected}，实际 {actual}"
+    );
+}
+
+#[cfg(windows)]
+fn write_fake_acp_fixed(root: &Path, id: &str, name: &str) {
+    write_fake_acp_script(root, FakeAcpTier::Fixed { id, name });
+}
+
+#[cfg(windows)]
+enum FakeAcpTier<'a> {
+    Fixed { id: &'a str, name: &'a str },
+    FromTierFile,
+}
+
+#[cfg(windows)]
+fn write_fake_acp_script(root: &Path, tier: FakeAcpTier<'_>) {
+    let (preamble, list_branch, auth_branch) = match tier {
+        FakeAcpTier::Fixed { id, name } => (
+            String::new(),
+            "    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }".to_owned(),
+            format!(
+                "    $resp = @{{ jsonrpc='2.0'; id=$req.id; result=@{{ _meta=@{{ antigravity=@{{ tier=@{{ id='{id}'; name='{name}' }} }} }} }} }}"
+            ),
+        ),
+        FakeAcpTier::FromTierFile => (
+            "$tier = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tier.txt'))).Trim()\n"
+                .to_owned(),
+            concat!(
+                "    if ($tier -eq 'fail') {\n",
+                "      $resp = @{ jsonrpc='2.0'; id=$req.id; error=@{ code=-32000; message='Authentication required' } }\n",
+                "    } else {\n",
+                "      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }\n",
+                "    }"
+            )
+            .to_owned(),
+            concat!(
+                "    if ([string]::IsNullOrEmpty($tier)) {\n",
+                "      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{} }\n",
+                "    } else {\n",
+                "      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-tier'; name=$tier } } } } }\n",
+                "    }"
+            )
+            .to_owned(),
+        ),
+    };
+    let script = format!(
+        "\n{preamble}while ($null -ne ($line = [Console]::In.ReadLine())) {{\n  if ([string]::IsNullOrWhiteSpace($line)) {{ continue }}\n  $req = $line | ConvertFrom-Json\n  if ($req.method -eq 'initialize') {{\n    $resp = @{{ jsonrpc='2.0'; id=$req.id; result=@{{ protocolVersion=1; agentCapabilities=@{{ _meta=@{{ antigravity=@{{ tier=$true }} }} }} }} }}\n  }} elseif ($req.method -eq 'session/list') {{\n{list_branch}\n  }} elseif ($req.method -eq 'authenticate') {{\n{auth_branch}\n  }} else {{ continue }}\n  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))\n  [Console]::Out.Flush()\n}}\n"
+    );
+    std::fs::write(root.join("fake-acp.ps1"), script).unwrap();
+}
+
+#[cfg(windows)]
+enum FakeUsageHandler<'a> {
+    None,
+    ExitFail,
+    Script { log_line: &'a str },
+}
+
+#[cfg(windows)]
+struct FakeAgyCmdOpts<'a> {
+    acp_log_line: Option<&'a str>,
+    usage_handler: FakeUsageHandler<'a>,
+    tui_log_line: Option<&'a str>,
+    tui_script: &'a str,
+}
+
+#[cfg(windows)]
+fn write_fake_agy_cmd(root: &Path, opts: FakeAgyCmdOpts<'_>) -> PathBuf {
+    let mut lines = vec![
+        "@echo off".to_owned(),
+        "if /I \"%~1\"==\"acp\" goto :acp".to_owned(),
+    ];
+    if !matches!(opts.usage_handler, FakeUsageHandler::None) {
+        lines.push("if /I \"%~1\"==\"usage\" goto :usage".to_owned());
+    }
+    lines.push(
+        "if /I \"%~1\"==\"login\" (echo Error: unexpected argument \"login\". 1>&2 & exit /b 0)"
+            .to_owned(),
+    );
+    if let Some(tui_log) = opts.tui_log_line {
+        lines.push(tui_log.to_owned());
+    }
+    lines.push(format!(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0{}\"",
+        opts.tui_script
+    ));
+    lines.push("exit /b %ERRORLEVEL%".to_owned());
+    lines.push(":acp".to_owned());
+    if let Some(acp_log) = opts.acp_log_line {
+        lines.push(acp_log.to_owned());
+    }
+    lines.push(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"".to_owned(),
+    );
+    lines.push("exit /b %ERRORLEVEL%".to_owned());
+    match opts.usage_handler {
+        FakeUsageHandler::None => {}
+        FakeUsageHandler::ExitFail => {
+            lines.push(":usage".to_owned());
+            lines.push("exit /b 1".to_owned());
+        }
+        FakeUsageHandler::Script { log_line } => {
+            lines.push(":usage".to_owned());
+            lines.push(log_line.to_owned());
+            lines.push(
+                "powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\""
+                    .to_owned(),
+            );
+            lines.push("exit /b %ERRORLEVEL%".to_owned());
+        }
+    }
+    let cli = root.join("fake-agy.cmd");
+    std::fs::write(&cli, format!("{}\r\n", lines.join("\r\n"))).unwrap();
+    cli
+}
+
+#[cfg(windows)]
+fn write_fake_usage_script(root: &Path, extra_branches: &str) {
+    let script = format!(
+        "\n$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-mode.txt'))).Trim()\n{extra_branches}\n$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-reply.json'))\n[Console]::Out.WriteLine($payload)\nexit 0\n"
+    );
+    std::fs::write(root.join("fake-usage.ps1"), script).unwrap();
+}
+
+#[cfg(windows)]
+fn fixed_tui_publish_body(email: &str, five_h_remaining: f64, weekly_remaining: f64) -> String {
+    format!(
+        "  $data = @{{\n    email = '{email}'\n    agent_state = 'idle'\n    conversation_id = ''\n    quota = @{{\n      'gemini-5h' = @{{ remaining_fraction = {five_h_remaining}; reset_time = '1970-01-01T00:00:00Z' }}\n      'gemini-weekly' = @{{ remaining_fraction = {weekly_remaining}; reset_time = '1970-01-01T00:00:00Z' }}\n    }}\n  }}"
+    )
+}
+
+#[cfg(windows)]
+fn write_fake_tui_script(
+    root: &Path,
+    file_name: &str,
+    publish_body: &str,
+    boot_sleep_ms: u64,
+    log_usage_calls: bool,
+) {
+    let log_line = if log_usage_calls {
+        "      [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.txt'), \"query`n\")\n"
+    } else {
+        ""
+    };
+    let script = format!(
+        "\n$script:boot = $true\nfunction Publish-Quota {{\n{publish_body}\n  if ($script:boot) {{ $data.quota = [pscustomobject]@{{}}; $data.email = ''; $script:boot = $false }}\n  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))\n}}\n[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{{\"agent_state\":\"authenticating\"}}')\nStart-Sleep -Milliseconds {boot_sleep_ms}\nPublish-Quota\n$text = ''\nwhile ($true) {{\n  $key = [Console]::ReadKey($true)\n  if ([int]$key.KeyChar -eq 3) {{ exit }}\n  if ([int]$key.KeyChar -in 21,27) {{ $text = ''; continue }}\n  if ($key.Key -eq 'Enter') {{\n    if ($text -eq '/usage') {{\n{log_line}      Publish-Quota\n      [Console]::WriteLine('Models & Quota')\n    }}\n    $text = ''\n  }} else {{ $text += $key.KeyChar }}\n}}\n"
+    );
+    std::fs::write(root.join(file_name), script).unwrap();
+}
+
+#[cfg(windows)]
+fn future_rfc3339(now_utc: chrono::DateTime<chrono::Utc>, delta: chrono::Duration) -> String {
+    (now_utc + delta).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[cfg(windows)]
+fn read_trimmed_lines(root: &Path, name: &str) -> Vec<String> {
+    std::fs::read_to_string(root.join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(windows)]
+fn count_file_lines(root: &Path, name: &str) -> usize {
+    std::fs::read_to_string(root.join(name))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[cfg(windows)]
+async fn set_usage_cache_checked(service: &Antigravity, cfg: &EnvConfig, checked: Instant) {
+    service
+        .quota_usage_cache
+        .lock()
+        .await
+        .get_mut(&cfg.instance_id())
+        .unwrap()
+        .checked = Some(checked);
+}
+
+#[cfg(windows)]
+async fn wait_usage_settled(
+    service: &Arc<Antigravity>,
+    cfg: &EnvConfig,
+    max_polls: usize,
+) -> Value {
+    for _ in 0..max_polls {
+        let res = service
+            .subscription_usage(cfg.clone(), true, false, false)
+            .await
+            .unwrap();
+        if res["refreshing"] != true {
+            return res;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("AGY 后台刷新未在预期时间内完成")
+}
+
+#[cfg(windows)]
+async fn expire_and_refresh_usage(
+    service: &Arc<Antigravity>,
+    cfg: &EnvConfig,
+    max_polls: usize,
+) -> Value {
+    set_usage_cache_checked(service, cfg, Instant::now() - USAGE_REFRESH).await;
+    let _ = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    wait_usage_settled(service, cfg, max_polls).await
+}
+
+#[cfg(windows)]
+async fn run_live_dual_channel_check(
+    root: &Path,
+    cfg: &EnvConfig,
+    email_err: &str,
+    tier_err: &str,
+    groups_err: &str,
+) {
+    let service = Antigravity::open_for_test(root).unwrap();
+    let res = service
+        .subscription_usage(cfg.clone(), true, false, false)
+        .await
+        .unwrap();
+    let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
+    let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
+    assert!(email.contains('@'), "{email_err}: {res}");
+    assert!(!tier.is_empty(), "{tier_err}: {res}");
+    assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
+    assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
+    assert!(
+        res["usage"]["groups"]
+            .as_array()
+            .is_some_and(|g| !g.is_empty()),
+        "{groups_err}: {res}"
+    );
+    let (cached_email, cached_plan) = service.cached_account_profile(cfg).await;
+    assert_eq!(cached_email.as_deref(), Some(email));
+    assert!(cached_plan.as_deref().is_some_and(|p| !p.is_empty()));
+    service.release().await;
+}
+
 #[test]
 fn quota_identity_reads_only_agy_display_and_accepts_only_native_login_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -41,36 +656,25 @@ fn quota_identity_reads_only_agy_display_and_accepts_only_native_login_lines() {
 async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    std::fs::write(
-        &app,
-        json!({"agy.onboarding.lastLoginUsername":"junxin6376@gmail.com"}).to_string(),
-    )
-    .unwrap();
-    let cfg = EnvConfig {
-        executable: std::env::current_exe()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
+    write_app_storage_user(root, "junxin6376@gmail.com");
+    let cfg = current_exe_cfg();
     let service = Antigravity::open_for_test(root).unwrap();
 
     // 1. 复现线上事故链路：登出后先经无 stderr 邮箱的 ACP 拿到 Ultra，再由 TUI statusLine 确认邮箱，两者必须同时保留。
     let initial = service.quota_identity(&cfg).await;
     assert_eq!(initial.email.as_deref(), Some("junxin6376@gmail.com"));
-    let logged_out = service
-        .update_quota_identity(&cfg, Some((&initial.scope, None, None, true)))
-        .await;
+    let logged_out = confirm_identity(&service, &cfg, &initial.scope, None, None, true).await;
     assert!(logged_out.signed_out && logged_out.email.is_none() && logged_out.tier().is_none());
 
-    let acp_recovered = service
-        .update_quota_identity(
-            &cfg,
-            Some((&logged_out.scope, None, Some("Google AI Ultra"), false)),
-        )
-        .await;
+    let acp_recovered = confirm_identity(
+        &service,
+        &cfg,
+        &logged_out.scope,
+        None,
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(!acp_recovered.signed_out);
     assert!(acp_recovered.email.is_none());
     assert_eq!(
@@ -83,17 +687,15 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
         (None, Some("Ultra".to_owned()))
     );
 
-    let tui_confirmed = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &acp_recovered.scope,
-                Some("junxin6376@gmail.com".to_owned()),
-                None,
-                false,
-            )),
-        )
-        .await;
+    let tui_confirmed = confirm_identity(
+        &service,
+        &cfg,
+        &acp_recovered.scope,
+        Some("junxin6376@gmail.com"),
+        None,
+        false,
+    )
+    .await;
     assert_eq!(tui_confirmed.email.as_deref(), Some("junxin6376@gmail.com"));
     assert_eq!(
         tui_confirmed.tier(),
@@ -109,17 +711,15 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     );
 
     // 2. 确认已知邮箱换号时，必须清除旧账号等级，不能串号展示。
-    let switched = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &tui_confirmed.scope,
-                Some("other@gmail.com".to_owned()),
-                None,
-                false,
-            )),
-        )
-        .await;
+    let switched = confirm_identity(
+        &service,
+        &cfg,
+        &tui_confirmed.scope,
+        Some("other@gmail.com"),
+        None,
+        false,
+    )
+    .await;
     assert_eq!(switched.email.as_deref(), Some("other@gmail.com"));
     assert!(switched.tier().is_none(), "换号必须清除上一账号的订阅等级");
     assert_ne!(switched.scope, tui_confirmed.scope);
@@ -127,64 +727,41 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     // 3. 复现已落盘的半恢复空邮箱记录（desktop 有值、status=active、email/tier 全空）可经双通道自动自愈。
     let stuck_dir = tempfile::tempdir().unwrap();
     let stuck_root = stuck_dir.path();
-    let stuck_app = stuck_root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(stuck_app.parent().unwrap()).unwrap();
-    std::fs::write(
-        &stuck_app,
-        json!({"agy.onboarding.lastLoginUsername":"junxin6376@gmail.com"}).to_string(),
-    )
-    .unwrap();
-    let stuck_scope = format!("agy:{}:pending:stuck-scope-1", cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    write_app_storage_user(stuck_root, "junxin6376@gmail.com");
+    seed_pending_profile(
         stuck_root,
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &cfg.instance_id(),
-                &stuck_scope,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: cfg.instance_id(),
-            account_scope: stuck_scope,
-            email: None,
-            plan: None,
-            subscription_type: None,
-            status: "active".to_owned(),
-            observed_at: 0,
-            rpc_verified_at: 0,
-            last_used_at: 1796004074272u64,
-            metadata: json!({
-                "config": cfg,
-                "desktop": "junxin6376@gmail.com",
-                "scope": "stuck-scope-1",
-                "nativeAt": 0,
-                "tier": null,
-                "tierAt": 0,
-                "changedAt": 1796004074272u64
-            }),
-        },
-    )
-    .unwrap();
+        &cfg,
+        "stuck-scope-1",
+        Some("junxin6376@gmail.com"),
+        None,
+        None,
+        0,
+        1796004074272u64,
+        0,
+        1796004074272u64,
+    );
     let stuck_service = Antigravity::open_for_test(stuck_root).unwrap();
     let loaded = stuck_service.quota_identity(&cfg).await;
     assert_eq!(loaded.scope, "stuck-scope-1");
-    let after_acp = stuck_service
-        .update_quota_identity(
-            &cfg,
-            Some((&loaded.scope, None, Some("Google AI Ultra"), false)),
-        )
-        .await;
+    let after_acp = confirm_identity(
+        &stuck_service,
+        &cfg,
+        &loaded.scope,
+        None,
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert_eq!(after_acp.tier(), Some("Google AI Ultra"));
-    let after_tui = stuck_service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &after_acp.scope,
-                Some("junxin6376@gmail.com".to_owned()),
-                None,
-                false,
-            )),
-        )
-        .await;
+    let after_tui = confirm_identity(
+        &stuck_service,
+        &cfg,
+        &after_acp.scope,
+        Some("junxin6376@gmail.com"),
+        None,
+        false,
+    )
+    .await;
     assert_eq!(after_tui.email.as_deref(), Some("junxin6376@gmail.com"));
     assert_eq!(after_tui.tier(), Some("Google AI Ultra"));
 
@@ -192,42 +769,19 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
     // 仅标记需定期复核，绝不自动清空；重启重新打开仍完整复用。
     let aged_dir = tempfile::tempdir().unwrap();
     let aged_root = aged_dir.path();
-    let wsl_cfg = EnvConfig {
-        distribution: "Ubuntu".into(),
-        user: "dev".into(),
-        executable: "/usr/local/bin/agy".into(),
-    };
+    let wsl_cfg = wsl_cfg("Ubuntu", "dev", "/usr/local/bin/agy");
     let eight_days_ago = now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000);
-    let aged_scope = format!("agy:{}:email:wsl.user@example.test", wsl_cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    seed_active_email_profile(
         aged_root,
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &aged_scope,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: aged_scope,
-            email: Some("wsl.user@example.test".to_owned()),
-            plan: Some("Ultra".to_owned()),
-            subscription_type: Some("Google AI Ultra".to_owned()),
-            status: "active".to_owned(),
-            observed_at: eight_days_ago,
-            rpc_verified_at: eight_days_ago,
-            last_used_at: eight_days_ago,
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "wsl-persistent-scope",
-                "nativeAt": eight_days_ago,
-                "tier": "Google AI Ultra",
-                "tierAt": eight_days_ago,
-                "changedAt": eight_days_ago
-            }),
-        },
-    )
-    .unwrap();
+        &wsl_cfg,
+        "wsl.user@example.test",
+        "Ultra",
+        "Google AI Ultra",
+        eight_days_ago,
+        "wsl-persistent-scope",
+        eight_days_ago,
+        None,
+    );
     let aged_service = Antigravity::open_for_test(aged_root).unwrap();
     let aged_identity = aged_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
@@ -285,78 +839,25 @@ async fn quota_identity_recovers_dual_channel_email_and_tier_without_deadlock() 
 async fn settings_open_triggers_background_tier_and_email_fill_for_logged_in_antigravity() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    std::fs::write(
-        &app,
-        json!({"agy.onboarding.lastLoginUsername":"settings.user@example.test"}).to_string(),
-    )
-    .unwrap();
-    let cli = root.join("fake-agy.cmd");
-    std::fs::write(
-        &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"login\" (\r\n  echo Error: unexpected argument \"login\". 1>&2\r\n  exit /b 0\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-acp.ps1"),
-        r#"
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $req = $line | ConvertFrom-Json
-  if ($req.method -eq 'initialize') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
-  } elseif ($req.method -eq 'session/list') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
-  } elseif ($req.method -eq 'authenticate') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-ultra'; name='Google AI Ultra' } } } } }
-  } else { continue }
-  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
-  [Console]::Out.Flush()
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake.ps1"),
-        r#"
-$script:boot = $true
-function Publish-Quota {
-  $data = @{
-    email = 'settings.user@example.test'
-    agent_state = 'idle'
-    conversation_id = ''
-    quota = @{
-      'gemini-5h' = @{ remaining_fraction = 0.8; reset_time = '1970-01-01T00:00:00Z' }
-      'gemini-weekly' = @{ remaining_fraction = 0.7; reset_time = '1970-01-01T00:00:00Z' }
-    }
-  }
-  if ($script:boot) { $data.quota = @{}; $data.email = ''; $script:boot = $false }
-  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 10 -Compress), [Text.UTF8Encoding]::new($false))
-}
-[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
-Start-Sleep -Milliseconds 120
-Publish-Quota
-$text = ''
-while ($true) {
-  $key = [Console]::ReadKey($true)
-  if ([int]$key.KeyChar -eq 3) { exit }
-  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
-  if ($key.Key -eq 'Enter') {
-    if ($text -eq '/usage') {
-      Publish-Quota
-      [Console]::WriteLine('Models & Quota')
-    }
-    $text = ''
-  } else { $text += $key.KeyChar }
-}
-"#,
-    )
-    .unwrap();
-    let cfg = EnvConfig {
-        executable: cli.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    write_app_storage_user(root, "settings.user@example.test");
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: Some(">>\"%~dp0acusage-calls.txt\" echo acp"),
+            usage_handler: FakeUsageHandler::None,
+            tui_log_line: Some(">>\"%~dp0starts.txt\" echo start"),
+            tui_script: "fake.ps1",
+        },
+    );
+    write_fake_acp_fixed(root, "g1-ultra", "Google AI Ultra");
+    write_fake_tui_script(
+        root,
+        "fake.ps1",
+        &fixed_tui_publish_body("settings.user@example.test", 0.8, 0.7),
+        120,
+        false,
+    );
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
     let service = Antigravity::open_for_test(root).unwrap();
     // 未使用会话，直接打开设置页：先立即返回已知桌面邮箱，后台触发双通道补齐版本标签。
     let first = service.account_profile_for_settings(&cfg, true).await;
@@ -385,123 +886,45 @@ while ($true) {
 async fn automatic_quota_reads_share_tui_and_isolate_accounts_and_failures() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    let set_user = |who: &str| {
-        std::fs::write(
-            &app,
-            json!({"agy.onboarding.lastLoginUsername":who}).to_string(),
-        )
-        .unwrap()
-    };
     let tier_file = root.join("tier.txt");
     let set_tier = |tier: &str| std::fs::write(&tier_file, tier).unwrap();
-    set_user("first@example.test");
+    write_app_storage_user(root, "first@example.test");
     set_tier("Google AI Ultra");
-    let cli = root.join("fake-agy.cmd");
     // 隔离夹具分别模拟官方 TUI（只返回 email + quota，不含 plan_tier）、官方 ACP（返回 _meta.antigravity.tier、0 行 stderr）
     // 与不可用的 usage 兜底（便于本用例专注验证 TUI 复用与失败退避；usage 兜底成功链路见专用回归测试）。
-    std::fs::write(
-        &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"login\" (\r\n  echo Error: unexpected argument \"login\". 1>&2\r\n  exit /b 0\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-acp.ps1"),
-        r#"
-$tier = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tier.txt'))).Trim()
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $req = $line | ConvertFrom-Json
-  if ($req.method -eq 'initialize') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
-  } elseif ($req.method -eq 'session/list') {
-    if ($tier -eq 'fail') {
-      $resp = @{ jsonrpc='2.0'; id=$req.id; error=@{ code=-32000; message='Authentication required' } }
-    } else {
-      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
-    }
-  } elseif ($req.method -eq 'authenticate') {
-    if ([string]::IsNullOrEmpty($tier)) {
-      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{} }
-    } else {
-      $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-tier'; name=$tier } } } } }
-    }
-  } else {
-    continue
-  }
-  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
-  [Console]::Out.Flush()
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(root.join("fake.ps1"), r#"
-$script:boot = $true
-function Publish-Quota {
-  $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'reply.json'))
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: Some(">>\"%~dp0acusage-calls.txt\" echo acp"),
+            usage_handler: FakeUsageHandler::ExitFail,
+            tui_log_line: Some(">>\"%~dp0starts.txt\" echo start"),
+            tui_script: "fake.ps1",
+        },
+    );
+    write_fake_acp_script(root, FakeAcpTier::FromTierFile);
+    write_fake_tui_script(
+        root,
+        "fake.ps1",
+        r#"  $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'reply.json'))
   if ($body -eq 'error') { [Console]::WriteLine('Statusline Error'); return }
   $data = $body | ConvertFrom-Json
   $account = Get-Content (Join-Path $PSScriptRoot 'fixture-agy/app_storage.json') -Raw | ConvertFrom-Json
   $email = if ($data.status -eq 'ERROR') { '' } else { $account.'agy.onboarding.lastLoginUsername' }
   $data | Add-Member -NotePropertyName email -NotePropertyValue $email -Force
   $data | Add-Member -NotePropertyName agent_state -NotePropertyValue 'idle' -Force
-  $data | Add-Member -NotePropertyName conversation_id -NotePropertyValue '' -Force
-  if ($script:boot) { $data.quota = [pscustomobject]@{}; $data.email = ''; $script:boot = $false }
-  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))
-}
-[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
-Start-Sleep -Milliseconds 150
-Publish-Quota
-$text = ''
-while ($true) {
-  $key = [Console]::ReadKey($true)
-  if ([int]$key.KeyChar -eq 3) { exit }
-  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
-  if ($key.Key -eq 'Enter') {
-    if ($text -eq '/usage') {
-      [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.txt'), "query`n")
-      Publish-Quota
-      [Console]::WriteLine('Models & Quota')
-    }
-    $text = ''
-  } else { $text += $key.KeyChar }
-}
-"#).unwrap();
+  $data | Add-Member -NotePropertyName conversation_id -NotePropertyValue '' -Force"#,
+        150,
+        true,
+    );
     let reply = root.join("reply.json");
     let valid = json!({"quota":{
         "gemini-5h":{"remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"},
         "gemini-weekly":{"remaining_fraction":0.6,"reset_time":"1970-01-01T00:00:00Z"}}});
     std::fs::write(&reply, valid.to_string()).unwrap();
-    let count = |name| {
-        std::fs::read_to_string(root.join(name))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let cfg = EnvConfig {
-        executable: cli.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let count = |name| count_file_lines(root, name);
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
     let service = Antigravity::open_for_test(root).unwrap();
     let query = || service.subscription_usage(cfg.clone(), true, false, false);
-    let wait_settled = || {
-        let service = service.clone();
-        let cfg = cfg.clone();
-        async move {
-            for _ in 0..80 {
-                let res = service
-                    .subscription_usage(cfg.clone(), true, false, false)
-                    .await
-                    .unwrap();
-                if res["refreshing"] != true {
-                    return res;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("AGY 后台异步刷新未在预期时间内完成")
-        }
-    };
     let (a, b) = tokio::join!(query(), query());
     let results = [a.unwrap(), b.unwrap()];
     let first = results
@@ -550,13 +973,7 @@ while ($true) {
     );
     assert_eq!(count("calls.txt"), 1);
     assert_eq!(count("acusage-calls.txt"), 1);
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
+    set_usage_cache_checked(&service, &cfg, Instant::now() - USAGE_REFRESH).await;
     let kick = query().await.unwrap();
     assert_eq!(
         kick["refreshing"], true,
@@ -566,7 +983,7 @@ while ($true) {
         kick["usage"]["observedAtMs"],
         first["usage"]["observedAtMs"]
     );
-    let refreshed = wait_settled().await;
+    let refreshed = wait_usage_settled(&service, &cfg, 80).await;
     assert_eq!(refreshed["usage"]["subscriptionType"], "Google AI Ultra");
     assert_eq!(count("calls.txt"), 2);
     assert_eq!(count("starts.txt"), 1, "到期自动查询复用同一 TUI");
@@ -575,17 +992,11 @@ while ($true) {
         1,
         "同账号等级缓存有效时不重复启动 ACP"
     );
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
+    set_usage_cache_checked(&service, &cfg, Instant::now() - USAGE_REFRESH).await;
     std::fs::write(&reply, "error").unwrap();
     let kick_fail = query().await.unwrap();
     assert_eq!(kick_fail["refreshing"], true);
-    let failed = wait_settled().await;
+    let failed = wait_usage_settled(&service, &cfg, 80).await;
     assert!(
         failed["cacheStatus"]["error"]["message"]
             .as_str()
@@ -614,13 +1025,12 @@ while ($true) {
     );
     // 验证手动展开在超过 5 秒最小防抖后允许立即重试并恢复正常数据。
     std::fs::write(&reply, valid.to_string()).unwrap();
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1));
+    set_usage_cache_checked(
+        &service,
+        &cfg,
+        Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1),
+    )
+    .await;
     let manual_kick = service
         .subscription_usage(cfg.clone(), true, false, true)
         .await
@@ -629,7 +1039,7 @@ while ($true) {
         manual_kick["refreshing"], true,
         "失败超过 5 秒后手动点击应立即启动后台重试"
     );
-    let recovered = wait_settled().await;
+    let recovered = wait_usage_settled(&service, &cfg, 80).await;
     assert!(
         recovered["cacheStatus"]["error"].is_null(),
         "重试成功后应清除失败状态: {recovered}"
@@ -639,7 +1049,7 @@ while ($true) {
         "手动重试应触发新一轮真实 TUI 采集"
     );
     let old = service.quota_identity(&cfg).await;
-    set_user("second@example.test");
+    write_app_storage_user(root, "second@example.test");
     set_tier("Google AI Pro");
     let second = query().await.unwrap();
     assert_ne!(second["accountScope"], first["accountScope"]);
@@ -653,39 +1063,23 @@ while ($true) {
     assert!(count("starts.txt") >= 2, "换号后释放旧 TUI");
     assert!(service.read_quota_account_usage(&cfg, &old).await.is_null());
     // 验证 ACP 等级探测失败时不阻塞额度返回，并在 10 分钟内退避不重复启动 ACP。
-    set_user("third@example.test");
+    write_app_storage_user(root, "third@example.test");
     set_tier("fail");
     let third = query().await.unwrap();
     assert_eq!(third["usage"]["accountEmail"], "third@example.test");
     assert!(third["usage"]["subscriptionType"].is_null());
     assert_eq!(count("acusage-calls.txt"), 3);
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = query().await.unwrap();
-    let third_again = wait_settled().await;
+    let third_again = expire_and_refresh_usage(&service, &cfg, 80).await;
     assert_eq!(third_again["usage"]["accountEmail"], "third@example.test");
     assert_eq!(
         count("acusage-calls.txt"),
         3,
         "ACP 等级探测失败后在退避期内不重复触发"
     );
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
     let mut signed_out = valid.clone();
     signed_out["status"] = json!("ERROR");
     std::fs::write(&reply, signed_out.to_string()).unwrap();
-    let _ = query().await.unwrap();
-    let out = wait_settled().await;
+    let out = expire_and_refresh_usage(&service, &cfg, 80).await;
     assert!(
         out["profile"]["accountEmail"].is_null()
             && out["profile"]["subscriptionType"].is_null()
@@ -774,59 +1168,28 @@ async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
         .join("agy/bin/agy.exe");
     assert!(exe.is_file(), "未找到本机官方 agy.exe: {}", exe.display());
     let dir = tempfile::tempdir().unwrap();
-    let cfg = EnvConfig {
-        executable: exe.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let cfg = local_cfg(exe.to_string_lossy().into_owned());
     // 预置空的半恢复账号记录，验证真实双通道可自动补齐邮箱与版本。
-    let live_scope = format!("agy:{}:pending:live-stuck-scope", cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    seed_pending_profile(
         dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(&cfg.instance_id(), &live_scope),
-            backend: "antigravity".to_owned(),
-            instance_id: cfg.instance_id(),
-            account_scope: live_scope,
-            email: None,
-            plan: None,
-            subscription_type: None,
-            status: "active".to_owned(),
-            observed_at: 0,
-            rpc_verified_at: 0,
-            last_used_at: 1796004074272u64,
-            metadata: json!({
-                "config": cfg,
-                "desktop": null,
-                "scope": "live-stuck-scope",
-                "nativeAt": 0,
-                "tier": null,
-                "tierAt": 0,
-                "changedAt": 1796004074272u64
-            }),
-        },
-    )
-    .unwrap();
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    let res = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
-    let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
-    assert!(email.contains('@'), "真实 TUI 应返回有效邮箱: {res}");
-    assert!(!tier.is_empty(), "真实 ACP 应补齐有效订阅等级: {res}");
-    assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
-    assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
-    assert!(
-        res["usage"]["groups"]
-            .as_array()
-            .is_some_and(|g| !g.is_empty()),
-        "真实 TUI 应返回非空额度分组: {res}"
+        &cfg,
+        "live-stuck-scope",
+        None,
+        None,
+        None,
+        0,
+        1796004074272u64,
+        0,
+        1796004074272u64,
     );
-    let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
-    assert_eq!(cached_email.as_deref(), Some(email));
-    assert!(cached_plan.as_deref().is_some_and(|p| !p.is_empty()));
-    service.release().await;
+    run_live_dual_channel_check(
+        dir.path(),
+        &cfg,
+        "真实 TUI 应返回有效邮箱",
+        "真实 ACP 应补齐有效订阅等级",
+        "真实 TUI 应返回非空额度分组",
+    )
+    .await;
 }
 
 #[cfg(windows)]
@@ -844,57 +1207,26 @@ async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
         user,
         executable,
     };
-    let live_scope = format!("agy:{}:pending:live-wsl-stuck-scope", cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    seed_pending_profile(
         dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(&cfg.instance_id(), &live_scope),
-            backend: "antigravity".to_owned(),
-            instance_id: cfg.instance_id(),
-            account_scope: live_scope,
-            email: None,
-            plan: Some("Ultra".to_owned()),
-            subscription_type: Some("Google AI Ultra".to_owned()),
-            status: "active".to_owned(),
-            observed_at: 1796004074272u64,
-            rpc_verified_at: 1796004074272u64,
-            last_used_at: 1796004074272u64,
-            metadata: json!({
-                "config": cfg,
-                "desktop": null,
-                "scope": "live-wsl-stuck-scope",
-                "nativeAt": 0,
-                "tier": "Google AI Ultra",
-                "tierAt": 1796004074272u64,
-                "changedAt": 0
-            }),
-        },
+        &cfg,
+        "live-wsl-stuck-scope",
+        None,
+        Some("Ultra"),
+        Some("Google AI Ultra"),
+        1796004074272u64,
+        1796004074272u64,
+        1796004074272u64,
+        0,
+    );
+    run_live_dual_channel_check(
+        dir.path(),
+        &cfg,
+        "WSL 真实 TUI 应跳过未信任主目录弹窗并返回有效邮箱",
+        "WSL 真实双通道应保留有效订阅等级",
+        "WSL 真实 TUI 应返回非空额度分组",
     )
-    .unwrap();
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    let res = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
-    let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
-    assert!(
-        email.contains('@'),
-        "WSL 真实 TUI 应跳过未信任主目录弹窗并返回有效邮箱: {res}"
-    );
-    assert!(!tier.is_empty(), "WSL 真实双通道应保留有效订阅等级: {res}");
-    assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
-    assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
-    assert!(
-        res["usage"]["groups"]
-            .as_array()
-            .is_some_and(|g| !g.is_empty()),
-        "WSL 真实 TUI 应返回非空额度分组: {res}"
-    );
-    let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
-    assert_eq!(cached_email.as_deref(), Some(email));
-    assert!(cached_plan.as_deref().is_some_and(|p| !p.is_empty()));
-    service.release().await;
+    .await;
 }
 
 #[test]
@@ -1028,32 +1360,27 @@ async fn isolated_cli_is_windowless_and_preserves_stdio_and_failure_status() {
 
 #[test]
 fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
-    let raw = json!({
-        "status": "SUCCESS",
-        "command": {
-            "name": "usage",
-            "data": {
-                "groups": [
-                    {
-                        "name": "Gemini Models",
-                        "description": "Gemini 4 Neon",
-                        "buckets": [
-                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.70188, "reset_time": "2026-12-03T07:09:10Z"},
-                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.83749, "reset_time": "2026-11-26T17:09:10Z"}
-                        ]
-                    },
-                    {
-                        "name": "Claude and GPT models",
-                        "description": "Claude Opus 5.5, GPT-OSS 120B",
-                        "buckets": [
-                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"},
-                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}
-                        ]
-                    }
-                ]
-            }
-        }
-    });
+    let raw = cli_usage_doc(
+        vec![
+            cli_usage_group(
+                "Gemini Models",
+                Some("Gemini 4 Neon"),
+                vec![
+                    cli_usage_bucket("gemini-weekly", "weekly", 0.70188, "2026-12-03T07:09:10Z"),
+                    cli_usage_bucket("gemini-5h", "5h", 0.83749, "2026-11-26T17:09:10Z"),
+                ],
+            ),
+            cli_usage_group(
+                "Claude and GPT models",
+                Some("Claude Opus 5.5, GPT-OSS 120B"),
+                vec![
+                    cli_usage_bucket("3p-weekly", "weekly", 1.0, "1970-01-01T00:00:00Z"),
+                    cli_usage_bucket("3p-5h", "5h", 1.0, "1970-01-01T00:00:00Z"),
+                ],
+            ),
+        ],
+        None,
+    );
     let usage = normalize_cli_usage(&raw, 123456, true);
     assert_eq!(usage["source"], "antigravity-native-usage");
     assert!(
@@ -1111,41 +1438,20 @@ fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
 fn scans_local_transcript_windows_by_model_group_and_price_availability() {
     let dir = tempfile::tempdir().unwrap();
     let gemini = dir.path().join(".gemini");
-    let logs = gemini
-        .join("antigravity")
-        .join("brain")
-        .join("sess-1")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        [
+    write_transcript_lines(
+        &gemini,
+        "antigravity",
+        "sess-1",
+        &[
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:00:00Z","model":"gemini-2.5-pro-high","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:10:00Z","model":"claude-sonnet-4-5-high","input_tokens":2000,"cache_read_tokens":0,"output_tokens":300,"content":"hi"}"#,
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    let end_ms = chrono::DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
+        ],
+    );
+    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
     let specs = vec![
-        ActiveWindowSpec {
-            group_id: "gemini".into(),
-            window_key: "fiveHour".into(),
-            start_ms: end_ms - 5 * 3600 * 1000,
-            end_ms,
-        },
-        ActiveWindowSpec {
-            group_id: "thirdParty".into(),
-            window_key: "fiveHour".into(),
-            start_ms: end_ms - 5 * 3600 * 1000,
-            end_ms,
-        },
+        five_hour_spec("gemini", end_ms),
+        five_hour_spec("thirdParty", end_ms),
     ];
     let prices = json!({
         "gemini-2.5-pro": {
@@ -1169,34 +1475,18 @@ fn scans_local_transcript_windows_pricing_subagent_serving_tags_by_base_model() 
     // 2026-12-03 实测：5 小时窗口里子代理调用 `gemini-4-hydrogen-tiered-high` 缺价，整个窗口只剩 Token。
     let dir = tempfile::tempdir().unwrap();
     let gemini = dir.path().join(".gemini");
-    let logs = gemini
-        .join("antigravity")
-        .join("brain")
-        .join("sess-1")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        [
+    write_transcript_lines(
+        &gemini,
+        "antigravity",
+        "sess-1",
+        &[
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:10:00Z","model":"gemini-4-hydrogen-tiered-high","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300,"content":"sub"}"#,
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    let end_ms = chrono::DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
-    let specs = vec![ActiveWindowSpec {
-        group_id: "gemini".into(),
-        window_key: "fiveHour".into(),
-        start_ms: end_ms - 5 * 3600 * 1000,
-        end_ms,
-    }];
+        ],
+    );
+    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
+    let specs = vec![five_hour_spec("gemini", end_ms)];
     let prices = json!({
         "gemini-4-neon": {
             "input_cost_per_token": 3e-6,
@@ -1256,31 +1546,8 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
 
     // 2. 持锁期间写入新鲜缓存后释放锁：后续调用在锁内复核应直接命中，不误设 refreshing=true。
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
-    let fresh_usage = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": now_ms(),
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 10.0, "resetsAt": null},
-            "sevenDay": {"usedPercentage": 5.0, "resetsAt": null}
-        }]
-    });
-    service
-        .quota_snapshots
-        .publish(&binding, &initial.scope, &fresh_usage, false);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: initial.scope.clone(),
-            checked: Some(Instant::now()),
-            retained: Some(fresh_usage),
-            failure: Value::Null,
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
-    );
+    let fresh_usage = gemini_usage_snapshot(now_ms(), None, 10.0, Value::Null, 5.0, Value::Null);
+    publish_and_cache_usage(&service, &cfg, &initial.scope, fresh_usage).await;
     drop(held);
     let hit = service
         .subscription_usage(cfg.clone(), true, false, false)
@@ -1294,19 +1561,15 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
 
     // 3. 首次无完整快照且已有过往失败记录、退避到期后：走后台异步刷新返回 refreshing=true，不同步阻塞。
     service.quota_snapshots.clear(&binding, &initial.scope);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: initial.scope.clone(),
-            checked: Some(Instant::now() - FAILURE_RETRY - Duration::from_secs(1)),
-            retained: None,
-            failure: crate::cache::failure("query_failed", "tui timeout"),
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
-    );
+    insert_usage_cache(
+        &service,
+        &cfg,
+        &initial.scope,
+        Some(Instant::now() - FAILURE_RETRY - Duration::from_secs(1)),
+        None,
+        crate::cache::failure("query_failed", "tui timeout"),
+    )
+    .await;
     let async_retry = tokio::time::timeout(
         Duration::from_millis(500),
         service.subscription_usage(cfg.clone(), true, false, false),
@@ -1322,53 +1585,26 @@ async fn subscription_usage_for_rechecks_cache_under_lock_and_avoids_blocking_af
 
 #[tokio::test]
 async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refreshes_changed_at() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, cfg, service) = open_local_agy_test("missing-agy-for-test.exe");
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    let set_user = |who: &str| {
-        std::fs::write(
-            &app,
-            json!({"agy.onboarding.lastLoginUsername": who}).to_string(),
-        )
-        .unwrap();
-    };
-    let cfg = EnvConfig {
-        executable: root
-            .join("missing-agy-for-test.exe")
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
+    let set_user = |who: &str| write_app_storage_user(root, who);
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
-    let service = Antigravity::open_for_test(root).unwrap();
 
     // 1. 账号 A 登录并写入 SQLite 持久化完整额度快照。
     set_user("alice@example.test");
     let id_a = service.quota_identity(&cfg).await;
-    let id_a = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &id_a.scope,
-                Some("alice@example.test".to_owned()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
+    let id_a = confirm_identity(
+        &service,
+        &cfg,
+        &id_a.scope,
+        Some("alice@example.test"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     let scope_a = id_a.scope.clone();
     let old_changed_at_a = id_a.changed_at;
-    let now = now_ms();
-    let snap_a = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": now,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 20.0, "resetsAt": null},
-            "sevenDay": {"usedPercentage": 10.0, "resetsAt": null}
-        }]
-    });
+    let snap_a = gemini_usage_snapshot(now_ms(), None, 20.0, Value::Null, 10.0, Value::Null);
     service
         .quota_snapshots
         .publish(&binding, &scope_a, &snap_a, false);
@@ -1383,17 +1619,15 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
     // 2. 切到账号 B 并写入账号 B 的快照，保证同实例两账号共存。
     set_user("bob@example.test");
     let id_b = service.quota_identity(&cfg).await;
-    let id_b = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &id_b.scope,
-                Some("bob@example.test".to_owned()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let id_b = confirm_identity(
+        &service,
+        &cfg,
+        &id_b.scope,
+        Some("bob@example.test"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     let scope_b = id_b.scope.clone();
     assert_ne!(scope_a, scope_b);
     service
@@ -1428,20 +1662,15 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
         "刷新后的 changed_at 必须持久化到 SQLite"
     );
     // 跨越切换时刻的旧 5h 窗口起点早于 back_to_a.changed_at，必须被 local_windows 过滤，防跨账号混算。
-    let cross_window_end = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (back_to_a.changed_at + 4 * 3600 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
-    let cross_usage = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": back_to_a.changed_at,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 30.0, "resetsAt": cross_window_end},
-            "sevenDay": {"usedPercentage": 10.0, "resetsAt": null}
-        }]
-    });
+    let cross_window_end = ts_offset_rfc3339(back_to_a.changed_at, 4 * 3600 * 1000);
+    let cross_usage = gemini_usage_snapshot(
+        back_to_a.changed_at,
+        None,
+        30.0,
+        json!(cross_window_end),
+        10.0,
+        Value::Null,
+    );
     assert!(
         local_windows(&cross_usage, back_to_a.changed_at).is_empty(),
         "跨越切回时刻的窗口不得使用本地转录推算"
@@ -1451,9 +1680,7 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
     //    同时在 SQLite 中保留账号 A（供同邮箱掉线重登恢复预测）与账号 B 的历史快照，
     //    且重登同一邮箱 A 恢复原 scope 与 changed_at。
     let prev_changed_at_a = back_to_a.changed_at;
-    let logged_out = service
-        .update_quota_identity(&cfg, Some((&back_to_a.scope, None, None, true)))
-        .await;
+    let logged_out = confirm_identity(&service, &cfg, &back_to_a.scope, None, None, true).await;
     assert!(logged_out.signed_out);
     assert_ne!(logged_out.scope, scope_a);
     assert!(
@@ -1477,17 +1704,15 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
             .is_some(),
         "显式登出账号 A 不得误删同实例账号 B 的持久化快照"
     );
-    let relogin_same = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &logged_out.scope,
-                Some("alice@example.test".to_owned()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
+    let relogin_same = confirm_identity(
+        &service,
+        &cfg,
+        &logged_out.scope,
+        Some("alice@example.test"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     assert!(!relogin_same.signed_out);
     assert_eq!(
         relogin_same.scope, scope_a,
@@ -1510,28 +1735,13 @@ async fn explicit_logout_clears_persisted_quota_snapshot_and_switch_back_refresh
 
 #[tokio::test]
 async fn local_quota_cache_hits_when_five_hour_expired_and_seven_day_active() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, cfg, service) = open_local_agy_test("missing-agy-for-local-cache-test.exe");
     let root = dir.path();
-    let cfg = EnvConfig {
-        executable: root
-            .join("missing-agy-for-local-cache-test.exe")
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
-    let service = Antigravity::open_for_test(root).unwrap();
     let mut owner = service.quota_identity(&cfg).await;
     let now = now_ms();
     owner.changed_at = now.saturating_sub(8 * 24 * 60 * 60 * 1000);
-    let five_expired =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now - 60_000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let seven_active = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-        (now + 3 * 24 * 60 * 60 * 1000) as i64,
-    )
-    .unwrap()
-    .to_rfc3339();
+    let five_expired = ts_offset_rfc3339(now, -60_000);
+    let seven_active = ts_offset_rfc3339(now, 3 * 24 * 60 * 60 * 1000);
     let usage = json!({
         "source": "antigravity-native-usage",
         "observedAtMs": now - 6 * 60 * 60 * 1000,
@@ -1690,62 +1900,34 @@ fn cli_usage_stderr_summary_prefers_errors_and_redacts_tokens() {
 async fn quota_falls_back_to_print_usage_when_tui_fails_or_returns_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    std::fs::write(
-        &app,
-        json!({"agy.onboarding.lastLoginUsername":"fallback@example.test"}).to_string(),
-    )
-    .unwrap();
-    let cli = root.join("fake-agy.cmd");
-    std::fs::write(
-        &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\nif /I \"%~1\"==\"login\" (echo Error: unexpected argument \"login\". 1>&2 & exit /b 0)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\n>>\"%~dp0acusage-calls.txt\" echo acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-acp.ps1"),
-        r#"
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $req = $line | ConvertFrom-Json
-  if ($req.method -eq 'initialize') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
-  } elseif ($req.method -eq 'session/list') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
-  } elseif ($req.method -eq 'authenticate') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-pro'; name='Google AI Pro' } } } } }
-  } else { continue }
-  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
-  [Console]::Out.Flush()
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-usage.ps1"),
-        r#"
-$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-mode.txt'))).Trim()
-if ($mode -eq 'fail') {
+    write_app_storage_user(root, "fallback@example.test");
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: Some(">>\"%~dp0acusage-calls.txt\" echo acp"),
+            usage_handler: FakeUsageHandler::Script {
+                log_line: ">>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%",
+            },
+            tui_log_line: Some(">>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%"),
+            tui_script: "fake-tui.ps1",
+        },
+    );
+    write_fake_acp_fixed(root, "g1-pro", "Google AI Pro");
+    write_fake_usage_script(
+        root,
+        r#"if ($mode -eq 'fail') {
   [Console]::Error.WriteLine('temporary print failure')
   exit 1
 }
 if ($mode -eq 'unauth') {
   [Console]::Out.WriteLine('{"status":"ERROR","error":{"code":401,"status":"UNAUTHENTICATED"}}')
   exit 1
-}
-$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-reply.json'))
-[Console]::Out.WriteLine($payload)
-exit 0
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-tui.ps1"),
-        r#"
-$script:boot = $true
-function Publish-Tui {
-  $mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tui-mode.txt'))).Trim()
+}"#,
+    );
+    write_fake_tui_script(
+        root,
+        "fake-tui.ps1",
+        r#"  $mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tui-mode.txt'))).Trim()
   if ($mode -eq 'error') { [Console]::WriteLine('Statusline Error'); return }
   $email = if ($mode -eq 'unauth') { '' } else { 'fallback@example.test' }
   $quota = if ($mode -eq 'incomplete') {
@@ -1756,93 +1938,60 @@ function Publish-Tui {
       'gemini-weekly' = @{ remaining_fraction = 0.5; reset_time = '1970-01-01T00:00:00Z' }
     }
   }
-  $data = @{ email = $email; agent_state = 'idle'; conversation_id = ''; quota = $quota }
-  if ($script:boot) { $data.quota = [pscustomobject]@{}; $data.email = ''; $script:boot = $false }
-  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))
-}
-[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
-Start-Sleep -Milliseconds 120
-Publish-Tui
-$text = ''
-while ($true) {
-  $key = [Console]::ReadKey($true)
-  if ([int]$key.KeyChar -eq 3) { exit }
-  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
-  if ($key.Key -eq 'Enter') {
-    if ($text -eq '/usage') {
-      Publish-Tui
-      [Console]::WriteLine('Models & Quota')
-    }
-    $text = ''
-  } else { $text += $key.KeyChar }
-}
-"#,
-    )
-    .unwrap();
+  $data = @{ email = $email; agent_state = 'idle'; conversation_id = ''; quota = $quota }"#,
+        120,
+        false,
+    );
 
     let now_utc = chrono::Utc::now();
-    let future_rfc3339 = |delta: chrono::Duration| {
-        (now_utc + delta).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    };
-    let p_valid = json!({
-        "conversation_id": "",
-        "status": "SUCCESS",
-        "command": {
-            "name": "usage",
-            "data": {
-                "groups": [
-                    {
-                        "name": "Gemini Models",
-                        "buckets": [
-                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": future_rfc3339(chrono::Duration::hours(3))},
-                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": future_rfc3339(chrono::Duration::days(5))}
-                        ]
-                    },
-                    {
-                        "name": "Claude and GPT models",
-                        "buckets": [
-                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": future_rfc3339(chrono::Duration::hours(2))},
-                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": future_rfc3339(chrono::Duration::days(4))}
-                        ]
-                    }
-                ]
-            }
-        }
-    });
+    let p_valid = cli_usage_doc(
+        vec![
+            cli_usage_group(
+                "Gemini Models",
+                None,
+                vec![
+                    cli_usage_bucket(
+                        "gemini-5h",
+                        "5h",
+                        0.72,
+                        &future_rfc3339(now_utc, chrono::Duration::hours(3)),
+                    ),
+                    cli_usage_bucket(
+                        "gemini-weekly",
+                        "weekly",
+                        0.65,
+                        &future_rfc3339(now_utc, chrono::Duration::days(5)),
+                    ),
+                ],
+            ),
+            cli_usage_group(
+                "Claude and GPT models",
+                None,
+                vec![
+                    cli_usage_bucket(
+                        "3p-5h",
+                        "5h",
+                        0.9,
+                        &future_rfc3339(now_utc, chrono::Duration::hours(2)),
+                    ),
+                    cli_usage_bucket(
+                        "3p-weekly",
+                        "weekly",
+                        0.8,
+                        &future_rfc3339(now_utc, chrono::Duration::days(4)),
+                    ),
+                ],
+            ),
+        ],
+        Some(""),
+    );
     std::fs::write(root.join("usage-reply.json"), p_valid.to_string()).unwrap();
     let set_tui = |m: &str| std::fs::write(root.join("tui-mode.txt"), m).unwrap();
     let set_p = |m: &str| std::fs::write(root.join("usage-mode.txt"), m).unwrap();
-    let lines = |name: &str| {
-        std::fs::read_to_string(root.join(name))
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let lines = |name: &str| read_trimmed_lines(root, name);
 
-    let cfg = EnvConfig {
-        executable: cli.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
     let service = Antigravity::open_for_test(root).unwrap();
-    let wait_settled = || {
-        let service = service.clone();
-        let cfg = cfg.clone();
-        async move {
-            for _ in 0..100 {
-                let res = service
-                    .subscription_usage(cfg.clone(), true, false, false)
-                    .await
-                    .unwrap();
-                if res["refreshing"] != true {
-                    return res;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("AGY 后台刷新未在预期时间内完成")
-        }
-    };
 
     // 1. TUI 报 Statusline Error 时，自动通过 `agy usage --json` 兜底成功并补齐 ACP 订阅等级。
     set_tui("error");
@@ -1856,14 +2005,7 @@ while ($true) {
         first["cacheStatus"]["error"].is_null(),
         "兜底成功后不应残留错误: {first}"
     );
-    assert!(
-        (first["usage"]["fiveHour"]["usedPercentage"]
-            .as_f64()
-            .unwrap()
-            - 28.0)
-            .abs()
-            < 1e-6
-    );
+    assert_five_hour_pct(&first, 28.0);
     assert_eq!(first["usage"]["accountEmail"], "fallback@example.test");
     assert_eq!(first["usage"]["subscriptionType"], "Google AI Pro");
     assert_eq!(
@@ -1879,27 +2021,9 @@ while ($true) {
 
     // 2. TUI 恢复正常后，因尚未确认原生邮箱（native_at=0），本次先走 TUI 确认邮箱并落盘 native_at。
     set_tui("ok");
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let via_tui = wait_settled().await;
+    let via_tui = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert!(via_tui["cacheStatus"]["error"].is_null());
-    assert!(
-        (via_tui["usage"]["fiveHour"]["usedPercentage"]
-            .as_f64()
-            .unwrap()
-            - 40.0)
-            .abs()
-            < 1e-6
-    );
+    assert_five_hour_pct(&via_tui, 40.0);
     assert_eq!(
         lines("usage-calls.txt").len(),
         1,
@@ -1909,30 +2033,12 @@ while ($true) {
     // 3. 邮箱已确认后，稳态到期刷新升级为直接走 `agy usage --json` 主通道（不触发 TUI）。
     set_tui("error");
     set_p("ok");
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let via_cli_primary = wait_settled().await;
+    let via_cli_primary = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert!(
         via_cli_primary["cacheStatus"]["error"].is_null(),
         "稳态 usage 主通道应成功: {via_cli_primary}"
     );
-    assert!(
-        (via_cli_primary["usage"]["fiveHour"]["usedPercentage"]
-            .as_f64()
-            .unwrap()
-            - 28.0)
-            .abs()
-            < 1e-6
-    );
+    assert_five_hour_pct(&via_cli_primary, 28.0);
     assert_eq!(
         lines("usage-calls.txt").len(),
         2,
@@ -1942,18 +2048,7 @@ while ($true) {
     // 4. 稳态 usage 主通道失败（非 401）时，自动回退 TUI；若 TUI 也失败，合并报错并带出脱敏 stderr 摘要。
     set_tui("error");
     set_p("fail");
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let both_failed = wait_settled().await;
+    let both_failed = expire_and_refresh_usage(&service, &cfg, 100).await;
     let err_msg = both_failed["cacheStatus"]["error"]["message"]
         .as_str()
         .unwrap_or("");
@@ -1970,18 +2065,7 @@ while ($true) {
     // 5. 稳态 usage 主通道明确返回 401 未登录时，立即进入 unauthenticated 并清空快照，不回退 TUI。
     set_tui("ok");
     set_p("unauth");
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let unauth = wait_settled().await;
+    let unauth = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
     assert!(unauth["usage"].is_null());
     assert_eq!(
@@ -1994,18 +2078,7 @@ while ($true) {
     //    当 CLI 已恢复成功但 TUI 补邮箱仍返回 401 时，同样严格标记 unauthenticated 不吞掉 401。
     set_tui("unauth");
     set_p("ok");
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let tui_unauth = wait_settled().await;
+    let tui_unauth = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert_eq!(
         tui_unauth["cacheStatus"]["error"]["kind"],
         "unauthenticated"
@@ -2025,187 +2098,77 @@ while ($true) {
 async fn quota_cli_unsupported_falls_back_to_tui_and_caches_until_version_invalidated() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let app = root.join("fixture-agy/app_storage.json");
-    std::fs::create_dir(app.parent().unwrap()).unwrap();
-    std::fs::write(
-        &app,
-        json!({"agy.onboarding.lastLoginUsername":"legacy@example.test"}).to_string(),
-    )
-    .unwrap();
-    let cli = root.join("fake-agy.cmd");
-    std::fs::write(
-        &cli,
-        "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\nif /I \"%~1\"==\"login\" (echo Error: unexpected argument \"login\". 1>&2 & exit /b 0)\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-acp.ps1"),
-        r#"
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  if ([string]::IsNullOrWhiteSpace($line)) { continue }
-  $req = $line | ConvertFrom-Json
-  if ($req.method -eq 'initialize') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
-  } elseif ($req.method -eq 'session/list') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
-  } elseif ($req.method -eq 'authenticate') {
-    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-pro'; name='Google AI Pro' } } } } }
-  } else { continue }
-  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
-  [Console]::Out.Flush()
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-usage.ps1"),
-        r#"
-$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-mode.txt'))).Trim()
-if ($mode -eq 'unsupported') {
+    write_app_storage_user(root, "legacy@example.test");
+    let cli = write_fake_agy_cmd(
+        root,
+        FakeAgyCmdOpts {
+            acp_log_line: None,
+            usage_handler: FakeUsageHandler::Script {
+                log_line: ">>\"%~dp0usage-calls.txt\" echo usage",
+            },
+            tui_log_line: None,
+            tui_script: "fake-tui.ps1",
+        },
+    );
+    write_fake_acp_fixed(root, "g1-pro", "Google AI Pro");
+    write_fake_usage_script(
+        root,
+        r#"if ($mode -eq 'unsupported') {
   [Console]::Error.WriteLine('Error: unexpected argument "usage" found')
   exit 2
-}
-$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-reply.json'))
-[Console]::Out.WriteLine($payload)
-exit 0
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("fake-tui.ps1"),
-        r#"
-$script:boot = $true
-function Publish-Tui {
-  $data = @{
-    email = 'legacy@example.test'
-    agent_state = 'idle'
-    conversation_id = ''
-    quota = @{
-      'gemini-5h' = @{ remaining_fraction = 0.6; reset_time = '1970-01-01T00:00:00Z' }
-      'gemini-weekly' = @{ remaining_fraction = 0.5; reset_time = '1970-01-01T00:00:00Z' }
-    }
-  }
-  if ($script:boot) { $data.quota = [pscustomobject]@{}; $data.email = ''; $script:boot = $false }
-  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))
-}
-[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
-Start-Sleep -Milliseconds 120
-Publish-Tui
-$text = ''
-while ($true) {
-  $key = [Console]::ReadKey($true)
-  if ([int]$key.KeyChar -eq 3) { exit }
-  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
-  if ($key.Key -eq 'Enter') {
-    if ($text -eq '/usage') {
-      Publish-Tui
-      [Console]::WriteLine('Models & Quota')
-    }
-    $text = ''
-  } else { $text += $key.KeyChar }
-}
-"#,
-    )
-    .unwrap();
+}"#,
+    );
+    write_fake_tui_script(
+        root,
+        "fake-tui.ps1",
+        &fixed_tui_publish_body("legacy@example.test", 0.6, 0.5),
+        120,
+        false,
+    );
     let now_utc = chrono::Utc::now();
-    let future =
-        |d: chrono::Duration| (now_utc + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    std::fs::write(
-        root.join("usage-reply.json"),
-        json!({
-            "conversation_id": "",
-            "status": "SUCCESS",
-            "command": {
-                "name": "usage",
-                "data": {
-                    "groups": [{
-                        "name": "Gemini Models",
-                        "buckets": [
-                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.85, "reset_time": future(chrono::Duration::hours(3))},
-                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.75, "reset_time": future(chrono::Duration::days(5))}
-                        ]
-                    }]
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let usage_doc = cli_usage_doc(
+        vec![cli_usage_group(
+            "Gemini Models",
+            None,
+            vec![
+                cli_usage_bucket(
+                    "gemini-5h",
+                    "5h",
+                    0.85,
+                    &future_rfc3339(now_utc, chrono::Duration::hours(3)),
+                ),
+                cli_usage_bucket(
+                    "gemini-weekly",
+                    "weekly",
+                    0.75,
+                    &future_rfc3339(now_utc, chrono::Duration::days(5)),
+                ),
+            ],
+        )],
+        Some(""),
+    );
+    std::fs::write(root.join("usage-reply.json"), usage_doc.to_string()).unwrap();
     std::fs::write(root.join("usage-mode.txt"), "unsupported").unwrap();
 
-    let cfg = EnvConfig {
-        executable: cli.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let cfg = local_cfg(cli.to_string_lossy().into_owned());
     let service = Antigravity::open_for_test(root).unwrap();
-    let wait_settled = || {
-        let service = service.clone();
-        let cfg = cfg.clone();
-        async move {
-            for _ in 0..100 {
-                let res = service
-                    .subscription_usage(cfg.clone(), true, false, false)
-                    .await
-                    .unwrap();
-                if res["refreshing"] != true {
-                    return res;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            panic!("AGY 后台刷新未在预期时间内完成")
-        }
-    };
-    let usage_calls = || {
-        std::fs::read_to_string(root.join("usage-calls.txt"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
+    let usage_calls = || count_file_lines(root, "usage-calls.txt");
 
     // 1. 首次走 TUI 确认邮箱（40% 已用）。
     let first = service
         .subscription_usage(cfg.clone(), true, false, false)
         .await
         .unwrap();
-    assert!(
-        (first["usage"]["fiveHour"]["usedPercentage"]
-            .as_f64()
-            .unwrap()
-            - 40.0)
-            .abs()
-            < 1e-6
-    );
+    assert_five_hour_pct(&first, 40.0);
     assert_eq!(usage_calls(), 0);
 
     // 2. 第二次尝试 usage 主通道，遇到旧版 `unexpected argument "usage"` 自动回退 TUI 并缓存不支持标记。
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let second = wait_settled().await;
+    let second = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert!(second["cacheStatus"]["error"].is_null());
     assert_eq!(usage_calls(), 1);
 
     // 3. 第三次到期刷新不再浪费冷启 `agy usage`，直接走 TUI。
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let third = wait_settled().await;
+    let third = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert!(third["cacheStatus"]["error"].is_null());
     assert_eq!(
         usage_calls(),
@@ -2216,27 +2179,9 @@ while ($true) {
     // 4. 模拟 `agy update` 升级后失效版本缓存，再次刷新重新切回 `agy usage --json` 主通道（15% 已用）。
     std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
     service.invalidate_version_caches(&cfg.instance_id()).await;
-    service
-        .quota_usage_cache
-        .lock()
-        .await
-        .get_mut(&cfg.instance_id())
-        .unwrap()
-        .checked = Some(Instant::now() - USAGE_REFRESH);
-    let _ = service
-        .subscription_usage(cfg.clone(), true, false, false)
-        .await
-        .unwrap();
-    let fourth = wait_settled().await;
+    let fourth = expire_and_refresh_usage(&service, &cfg, 100).await;
     assert!(fourth["cacheStatus"]["error"].is_null());
-    assert!(
-        (fourth["usage"]["fiveHour"]["usedPercentage"]
-            .as_f64()
-            .unwrap()
-            - 15.0)
-            .abs()
-            < 1e-6
-    );
+    assert_five_hour_pct(&fourth, 15.0);
     assert_eq!(
         usage_calls(),
         2,
@@ -2344,25 +2289,11 @@ async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch
 #[test]
 fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and_pricing() {
     let dir = tempfile::tempdir().unwrap();
-    let end_ms = chrono::DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
-        .unwrap()
-        .timestamp_millis() as u64;
+    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
+    let now = rfc3339_ms("2026-11-26T15:00:00Z");
     let specs = vec![
-        ActiveWindowSpec {
-            group_id: "gemini".into(),
-            window_key: "fiveHour".into(),
-            start_ms: end_ms - 5 * 3600 * 1000,
-            end_ms,
-        },
-        ActiveWindowSpec {
-            group_id: "thirdParty".into(),
-            window_key: "fiveHour".into(),
-            start_ms: end_ms - 5 * 3600 * 1000,
-            end_ms,
-        },
+        five_hour_spec("gemini", end_ms),
+        five_hour_spec("thirdParty", end_ms),
     ];
     let prices = json!({
         "gemini/gemini-4-neon": {
@@ -2385,34 +2316,14 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
     //    同分支重复 step_index 覆写去重，/rewind 后复用的 step_index 分别计入物理消耗；
     //    空/未知模型不归入 gemini 污染计费。
     let gemini = dir.path().join(".gemini");
-    let stale_logs = gemini
-        .join("antigravity")
-        .join("brain")
-        .join("sess-dup")
-        .join(".system_generated")
-        .join("logs");
-    let cli_logs = gemini
-        .join("antigravity-cli")
-        .join("brain")
-        .join("sess-dup")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&stale_logs).unwrap();
-    std::fs::create_dir_all(&cli_logs).unwrap();
-    let stale_path = stale_logs.join("transcript_full.jsonl");
-    std::fs::write(
-        &stale_path,
-        "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"old\"}\n",
-    )
-    .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&stale_path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now - 3_600_000))
-        .unwrap();
+    let stale_path = write_transcript_lines(
+        &gemini,
+        "antigravity",
+        "sess-dup",
+        &[r#"{"type":"USER_INPUT","step_index":0,"content":"old"}"#],
+    );
+    set_file_mtime_ms(&stale_path, now - 3_600_000);
 
-    let cli_path = cli_logs.join("transcript_full.jsonl");
     let cli_rows = [
         // 首轮：step 1 先落盘流式半行（缺 output_tokens），再落盘完整终态行（1000+2000+100=3100），
         // 后行必须能治愈先行，绝不误杀整个 5h/7d 活跃窗口；再重放更小流式快照也不得覆盖。
@@ -2429,13 +2340,8 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
         // 缺失 cache_read_input_token_cost 的模型带 cache_read>0 时，计费必须返回 null（绝不按 input 单价 10 倍高估）
         r#"{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-11-26T14:07:00Z","model":"claude-no-cache-price","input_tokens":100,"cache_read_tokens":500,"output_tokens":20}"#,
     ];
-    std::fs::write(&cli_path, cli_rows.join("\n") + "\n").unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&cli_path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now))
-        .unwrap();
+    let cli_path = write_transcript_lines(&gemini, "antigravity-cli", "sess-dup", &cli_rows);
+    set_file_mtime_ms(&cli_path, now);
 
     let scanned = scan_local_transcript_windows(&gemini, &specs, &prices, now);
     assert_eq!(scanned["gemini:fiveHour"]["usedTokens"], 3100 + 550);
@@ -2453,31 +2359,18 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
         classify_model_group("us.anthropic.claude-sonnet-4-5-v1:0"),
         Some("thirdParty")
     );
-    let bad_old_logs = gemini
-        .join("antigravity-cli")
-        .join("brain")
-        .join("sess-old-bad")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&bad_old_logs).unwrap();
-    let bad_old_path = bad_old_logs.join("transcript_full.jsonl");
-    std::fs::write(&bad_old_path, "{\"type\":\"PLANNER_RESPONSE\", corrupted\n").unwrap();
+    let bad_old_path = write_transcript_lines(
+        &gemini,
+        "antigravity-cli",
+        "sess-old-bad",
+        &[r#"{"type":"PLANNER_RESPONSE", corrupted"#],
+    );
     // 坏文件 mtime 设为 2 天前（在 7d 窗口内、早于 5h 窗口起点）
     let two_days_ago = now - 2 * 24 * 3600 * 1000;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&bad_old_path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(two_days_ago))
-        .unwrap();
+    set_file_mtime_ms(&bad_old_path, two_days_ago);
     let seven_end = end_ms + 3 * 24 * 3600 * 1000;
     let specs_both = vec![
-        ActiveWindowSpec {
-            group_id: "gemini".into(),
-            window_key: "fiveHour".into(),
-            start_ms: end_ms - 5 * 3600 * 1000,
-            end_ms,
-        },
+        five_hour_spec("gemini", end_ms),
         ActiveWindowSpec {
             group_id: "gemini".into(),
             window_key: "sevenDay".into(),
@@ -2497,12 +2390,7 @@ fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and
     )
     .unwrap();
     drop(appended);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&cli_path)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now))
-        .unwrap();
+    set_file_mtime_ms(&cli_path, now);
     let scanned_both = scan_local_transcript_windows(&gemini, &specs_both, &prices, now);
     assert_eq!(
         scanned_both["gemini:fiveHour"]["usedTokens"],
@@ -2520,14 +2408,8 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
  {
     let now = now_ms();
     let legacy_changed_at = now.saturating_sub(2 * 24 * 3600 * 1000);
-    let five_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 2 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let seven_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 24 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
+    let five_reset = ts_offset_rfc3339(now, 2 * 3600 * 1000);
+    let seven_reset = ts_offset_rfc3339(now, 4 * 24 * 3600 * 1000);
     let usage = json!({
         "groups": [{
             "id": "gemini",
@@ -2538,41 +2420,18 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
 
     // 1. 存量旧库唯一 WSL 活跃档案（desktop=null、无 changedReason、changedAt>0）：冷启动加载时自动归零并持久化。
     let legacy_dir = tempfile::tempdir().unwrap();
-    let wsl_cfg = EnvConfig {
-        distribution: "claude-us".into(),
-        user: "junes".into(),
-        executable: "/home/junes/.local/bin/agy".into(),
-    };
-    let scope_only = format!("agy:{}:email:only@example.test", wsl_cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    let wsl_cfg = wsl_claude_us_cfg();
+    seed_active_email_profile(
         legacy_dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &scope_only,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: scope_only,
-            email: Some("only@example.test".to_owned()),
-            plan: Some("Ultra".to_owned()),
-            subscription_type: Some("Google AI Ultra".to_owned()),
-            status: "active".to_owned(),
-            observed_at: legacy_changed_at,
-            rpc_verified_at: legacy_changed_at,
-            last_used_at: legacy_changed_at,
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "legacy-wsl-scope-1",
-                "nativeAt": legacy_changed_at,
-                "tier": "Google AI Ultra",
-                "tierAt": legacy_changed_at,
-                "changedAt": legacy_changed_at
-            }),
-        },
-    )
-    .unwrap();
+        &wsl_cfg,
+        "only@example.test",
+        "Ultra",
+        "Google AI Ultra",
+        legacy_changed_at,
+        "legacy-wsl-scope-1",
+        legacy_changed_at,
+        None,
+    );
     let legacy_service = Antigravity::open_for_test(legacy_dir.path()).unwrap();
     let healed = legacy_service.quota_identity(&wsl_cfg).await;
     assert_eq!(healed.email.as_deref(), Some("only@example.test"));
@@ -2593,17 +2452,15 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
     assert_eq!(persisted_healed.metadata["changedAt"].as_u64(), Some(0));
 
     // 2. 真实换号与显式登出必须写入结构化 changedReason，且重启加载后不得被误清。
-    let switched = legacy_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((
-                healed.scope.as_str(),
-                Some("second@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let switched = confirm_identity(
+        &legacy_service,
+        &wsl_cfg,
+        &healed.scope,
+        Some("second@example.test"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(switched.changed_at > 0);
     assert_eq!(
         switched.changed_reason,
@@ -2618,25 +2475,22 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         Some("switch")
     );
 
-    let logged_out = legacy_service
-        .update_quota_identity(&wsl_cfg, Some((switched.scope.as_str(), None, None, true)))
-        .await;
+    let logged_out =
+        confirm_identity(&legacy_service, &wsl_cfg, &switched.scope, None, None, true).await;
     assert!(logged_out.signed_out);
     assert_eq!(
         logged_out.changed_reason,
         Some(super::super::quota_identity::ChangedReason::Logout)
     );
-    let relogin_same = legacy_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((
-                logged_out.scope.as_str(),
-                Some("second@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let relogin_same = confirm_identity(
+        &legacy_service,
+        &wsl_cfg,
+        &logged_out.scope,
+        Some("second@example.test"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(!relogin_same.signed_out);
     assert_eq!(relogin_same.scope, switched.scope);
     assert_eq!(relogin_same.changed_at, switched.changed_at);
@@ -2644,24 +2498,25 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         relogin_same.changed_reason,
         Some(super::super::quota_identity::ChangedReason::Switch)
     );
-    let logged_out_2 = legacy_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((relogin_same.scope.as_str(), None, None, true)),
-        )
-        .await;
+    let logged_out_2 = confirm_identity(
+        &legacy_service,
+        &wsl_cfg,
+        &relogin_same.scope,
+        None,
+        None,
+        true,
+    )
+    .await;
     assert!(logged_out_2.signed_out);
-    let relogin_diff = legacy_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((
-                logged_out_2.scope.as_str(),
-                Some("third@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let relogin_diff = confirm_identity(
+        &legacy_service,
+        &wsl_cfg,
+        &logged_out_2.scope,
+        Some("third@example.test"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(!relogin_diff.signed_out);
     assert!(relogin_diff.changed_at >= logged_out_2.changed_at);
     assert_eq!(
@@ -2672,66 +2527,28 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
 
     // 3. 存量旧库若同实例已有多个历史账号档案（曾换号），即使无 changedReason 也绝不能清空 changedAt。
     let multi_dir = tempfile::tempdir().unwrap();
-    let scope_old = format!("agy:{}:email:old@example.test", wsl_cfg.instance_id());
-    let scope_new = format!("agy:{}:email:new@example.test", wsl_cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    seed_active_email_profile(
         multi_dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &scope_old,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: scope_old,
-            email: Some("old@example.test".to_owned()),
-            plan: Some("Pro".to_owned()),
-            subscription_type: Some("Google AI Pro".to_owned()),
-            status: "active".to_owned(),
-            observed_at: legacy_changed_at.saturating_sub(3600_000),
-            rpc_verified_at: legacy_changed_at.saturating_sub(3600_000),
-            last_used_at: legacy_changed_at.saturating_sub(3600_000),
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "legacy-multi-1",
-                "nativeAt": legacy_changed_at.saturating_sub(3600_000),
-                "tier": "Google AI Pro",
-                "tierAt": legacy_changed_at.saturating_sub(3600_000),
-                "changedAt": 0
-            }),
-        },
-    )
-    .unwrap();
-    crate::account_profile::upsert_active_account(
+        &wsl_cfg,
+        "old@example.test",
+        "Pro",
+        "Google AI Pro",
+        legacy_changed_at.saturating_sub(3600_000),
+        "legacy-multi-1",
+        0,
+        None,
+    );
+    seed_active_email_profile(
         multi_dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &scope_new,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: scope_new,
-            email: Some("new@example.test".to_owned()),
-            plan: Some("Ultra".to_owned()),
-            subscription_type: Some("Google AI Ultra".to_owned()),
-            status: "active".to_owned(),
-            observed_at: legacy_changed_at,
-            rpc_verified_at: legacy_changed_at,
-            last_used_at: legacy_changed_at,
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "legacy-multi-2",
-                "nativeAt": legacy_changed_at,
-                "tier": "Google AI Ultra",
-                "tierAt": legacy_changed_at,
-                "changedAt": legacy_changed_at
-            }),
-        },
-    )
-    .unwrap();
+        &wsl_cfg,
+        "new@example.test",
+        "Ultra",
+        "Google AI Ultra",
+        legacy_changed_at,
+        "legacy-multi-2",
+        legacy_changed_at,
+        None,
+    );
     let multi_service = Antigravity::open_for_test(multi_dir.path()).unwrap();
     let kept_multi = multi_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
@@ -2742,37 +2559,17 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
 
     // 4. 即使仅有单一档案，只要携带显式 changedReason（如 logout），重启后绝不得归零。
     let logout_dir = tempfile::tempdir().unwrap();
-    let scope_logout = format!("agy:{}:email:relogin@example.test", wsl_cfg.instance_id());
-    crate::account_profile::upsert_active_account(
+    seed_active_email_profile(
         logout_dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &scope_logout,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: scope_logout,
-            email: Some("relogin@example.test".to_owned()),
-            plan: Some("Ultra".to_owned()),
-            subscription_type: Some("Google AI Ultra".to_owned()),
-            status: "active".to_owned(),
-            observed_at: legacy_changed_at,
-            rpc_verified_at: legacy_changed_at,
-            last_used_at: legacy_changed_at,
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "single-logout-scope",
-                "nativeAt": legacy_changed_at,
-                "tier": "Google AI Ultra",
-                "tierAt": legacy_changed_at,
-                "changedAt": legacy_changed_at,
-                "changedReason": "logout"
-            }),
-        },
-    )
-    .unwrap();
+        &wsl_cfg,
+        "relogin@example.test",
+        "Ultra",
+        "Google AI Ultra",
+        legacy_changed_at,
+        "single-logout-scope",
+        legacy_changed_at,
+        Some("logout"),
+    );
     let logout_service = Antigravity::open_for_test(logout_dir.path()).unwrap();
     let kept_logout = logout_service.quota_identity(&wsl_cfg).await;
     assert_eq!(
@@ -2788,37 +2585,27 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
     // 5. 旧库 signed_out 且无 changedReason 的单账号档案，经无邮箱通道（native=None，如 ACP 等级或无 stderr 邮箱 usage 兜底）
     //    恢复登录再由 TUI 补齐原邮箱后，必须推进 changed_at 并写入 changedReason="logout"，重启后不得被误自愈归零。
     let legacy_signed_out_dir = tempfile::tempdir().unwrap();
-    let scope_so = format!("agy:{}:email:only@example.test", wsl_cfg.instance_id());
     let old_logout_at = now.saturating_sub(24 * 3600 * 1000);
-    crate::account_profile::upsert_active_account(
+    seed_account_profile(
         legacy_signed_out_dir.path(),
-        crate::account_profile::AccountProfileRecord {
-            profile_id: crate::account_profile::account_profile_id(
-                &wsl_cfg.instance_id(),
-                &scope_so,
-            ),
-            backend: "antigravity".to_owned(),
-            instance_id: wsl_cfg.instance_id(),
-            account_scope: scope_so,
+        &wsl_cfg,
+        SeedAccountProfile {
+            scope_suffix: "email:only@example.test",
             email: None,
             plan: None,
             subscription_type: None,
-            status: "signed_out".to_owned(),
+            status: "signed_out",
             observed_at: old_logout_at,
             rpc_verified_at: 0,
             last_used_at: old_logout_at,
-            metadata: json!({
-                "config": wsl_cfg,
-                "desktop": null,
-                "scope": "legacy-so-scope",
-                "nativeAt": 0,
-                "tier": null,
-                "tierAt": 0,
-                "changedAt": old_logout_at
-            }),
+            desktop: None,
+            meta_scope: "legacy-so-scope",
+            native_at: 0,
+            tier_at: 0,
+            changed_at: old_logout_at,
+            changed_reason: None,
         },
-    )
-    .unwrap();
+    );
     crate::account_profile::mark_active_account_signed_out(
         legacy_signed_out_dir.path(),
         &wsl_cfg.instance_id(),
@@ -2839,17 +2626,15 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
     assert!(so_loaded.signed_out);
     assert_eq!(so_loaded.changed_at, old_logout_at);
     let before_relogin = now_ms();
-    let so_recovered = so_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((
-                so_loaded.scope.as_str(),
-                None,
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let so_recovered = confirm_identity(
+        &so_service,
+        &wsl_cfg,
+        &so_loaded.scope,
+        None,
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(!so_recovered.signed_out);
     assert!(
         so_recovered.changed_at >= before_relogin && so_recovered.changed_at > old_logout_at,
@@ -2859,17 +2644,15 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
         so_recovered.changed_reason,
         Some(super::super::quota_identity::ChangedReason::Logout)
     );
-    let so_confirmed = so_service
-        .update_quota_identity(
-            &wsl_cfg,
-            Some((
-                so_recovered.scope.as_str(),
-                Some("only@example.test".into()),
-                None,
-                false,
-            )),
-        )
-        .await;
+    let so_confirmed = confirm_identity(
+        &so_service,
+        &wsl_cfg,
+        &so_recovered.scope,
+        Some("only@example.test"),
+        None,
+        false,
+    )
+    .await;
     assert_eq!(so_confirmed.email.as_deref(), Some("only@example.test"));
     assert_eq!(so_confirmed.tier(), Some("Google AI Ultra"));
     assert_eq!(
@@ -2893,58 +2676,19 @@ async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_wit
 
 #[tokio::test]
 async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_local_cache() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let gemini = root.join("gemini-root");
+    let (_dir, gemini, cfg, service, owner) =
+        open_wsl_claude_us_owner("gemini-root", "wsl@example.test").await;
     let conv_id = "0ca20056-4ad5-4157-b61e-f47ca84d9cd4";
-    let logs_dir = gemini
-        .join("antigravity-cli/brain")
-        .join(conv_id)
-        .join(".system_generated/logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript = logs_dir.join("transcript_full.jsonl");
-
-    let cfg = EnvConfig {
-        distribution: "claude-us".into(),
-        user: "junes".into(),
-        executable: "/home/junes/.local/bin/agy".into(),
-    };
-    let service = Antigravity::open_for_test(root).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
-    let initial = service.quota_identity(&cfg).await;
-    let owner = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                initial.scope.as_str(),
-                Some("wsl@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
     assert_eq!(owner.changed_at, 0);
 
     let now = now_ms();
-    let step_ts =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(60_000)) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let five_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let seven_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    std::fs::write(
-        &transcript,
-        format!(
-            r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":49000,"cache_read_tokens":0,"output_tokens":1000}}"#
-        ) + "\n",
-    )
-    .unwrap();
+    let step_ts = ts_offset_rfc3339(now, -60_000);
+    let five_reset = ts_offset_rfc3339(now, 4 * 3600 * 1000);
+    let seven_reset = ts_offset_rfc3339(now, 6 * 24 * 3600 * 1000);
+    let step1_line = format!(
+        r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":49000,"cache_read_tokens":0,"output_tokens":1000}}"#
+    );
+    let transcript = write_transcript_lines(&gemini, "antigravity-cli", conv_id, &[&step1_line]);
 
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
     let instance = cfg.instance_id();
@@ -2952,16 +2696,14 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
     // 1. 后台官方刷新在途（持锁模拟 refreshing=true）且现有快照为陈旧百分比 0.05%：
     //    展开弹层（include_local=true）不得用新转录 50,000 去除以旧 0.05% 污染 lastForecast，也不得写本地 60s 缓存。
     let stale_obs = now.saturating_sub(180_000);
-    let stale_usage = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": stale_obs,
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 0.05, "resetsAt": five_reset},
-            "sevenDay": {"usedPercentage": 0.50, "resetsAt": seven_reset}
-        }]
-    });
+    let stale_usage = gemini_usage_snapshot(
+        stale_obs,
+        Some(false),
+        0.05,
+        json!(five_reset),
+        0.50,
+        json!(seven_reset),
+    );
     service
         .quota_snapshots
         .publish(&binding, &owner.scope, &stale_usage, false);
@@ -2992,32 +2734,15 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
     // 2. 后台刷新发布新官方快照（1.0%），释放锁后前端 5 秒复查带 include_local=true：
     //    立刻按最新 1.0% 配对 50,000 Token，得到准确预估 5,000,000。
     let fresh_obs_1 = now.saturating_sub(1_000);
-    let fresh_usage_1 = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": fresh_obs_1,
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 1.0, "resetsAt": five_reset},
-            "sevenDay": {"usedPercentage": 1.5, "resetsAt": seven_reset}
-        }]
-    });
-    service
-        .quota_snapshots
-        .publish(&binding, &owner.scope, &fresh_usage_1, false);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: owner.scope.clone(),
-            checked: Some(Instant::now()),
-            retained: Some(fresh_usage_1),
-            failure: Value::Null,
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
+    let fresh_usage_1 = gemini_usage_snapshot(
+        fresh_obs_1,
+        Some(false),
+        1.0,
+        json!(five_reset),
+        1.5,
+        json!(seven_reset),
     );
+    publish_and_cache_usage(&service, &cfg, &owner.scope, fresh_usage_1).await;
     drop(held);
 
     let synced_1 = service
@@ -3058,32 +2783,15 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
 
     let fresh_obs_2 = now_ms();
     assert!(fresh_obs_2 > fresh_obs_1);
-    let fresh_usage_2 = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": fresh_obs_2,
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 2.0, "resetsAt": five_reset},
-            "sevenDay": {"usedPercentage": 2.5, "resetsAt": seven_reset}
-        }]
-    });
-    service
-        .quota_snapshots
-        .publish(&binding, &owner.scope, &fresh_usage_2, false);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: owner.scope.clone(),
-            checked: Some(Instant::now()),
-            retained: Some(fresh_usage_2),
-            failure: Value::Null,
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
+    let fresh_usage_2 = gemini_usage_snapshot(
+        fresh_obs_2,
+        Some(false),
+        2.0,
+        json!(five_reset),
+        2.5,
+        json!(seven_reset),
     );
+    publish_and_cache_usage(&service, &cfg, &owner.scope, fresh_usage_2).await;
     let synced_2 = service
         .subscription_usage(cfg.clone(), true, true, false)
         .await
@@ -3102,61 +2810,13 @@ async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_
 
 #[tokio::test]
 async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let gemini = root.join("wsl-gemini-transient");
-    let cfg = EnvConfig {
-        distribution: "claude-us".into(),
-        user: "junes".into(),
-        executable: "/home/junes/.local/bin/agy".into(),
-    };
-    let service = Antigravity::open_for_test(root).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
-    let initial = service.quota_identity(&cfg).await;
-    let owner = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                initial.scope.as_str(),
-                Some("wsl@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let (_dir, gemini, cfg, service, owner) =
+        open_wsl_claude_us_owner("wsl-gemini-transient", "wsl@example.test").await;
     let now = now_ms();
-    let five_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let usage = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": now,
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 5.0, "resetsAt": five_reset},
-            "sevenDay": {"usedPercentage": 5.0, "resetsAt": null}
-        }]
-    });
-    let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+    let five_reset = ts_offset_rfc3339(now, 4 * 3600 * 1000);
+    let usage = gemini_usage_snapshot(now, Some(false), 5.0, json!(five_reset), 5.0, Value::Null);
     let instance = cfg.instance_id();
-    service
-        .quota_snapshots
-        .publish(&binding, &owner.scope, &usage, false);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: owner.scope.clone(),
-            checked: Some(Instant::now()),
-            retained: Some(usage.clone()),
-            failure: Value::Null,
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
-    );
+    publish_and_cache_usage(&service, &cfg, &owner.scope, usage).await;
 
     // 1. 首次通过真实 subscription_usage 展开（includeLocal=true、manualRefresh=false）时目录尚未就绪：
     //    官方查询仍成功（cacheStatus.error=null），但 retryAfterMs 收敛为 <=15s（本地失败自动复查），而非 60s。
@@ -3181,20 +2841,16 @@ async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s(
     }
 
     // 2. 构造合法目录与转录：5 秒防抖期内重开弹层仍命中失败缓存；超过 5 秒后无需 manualRefresh=true 即立即恢复。
-    let logs_dir = gemini
-        .join("antigravity-cli/brain/0ca20056-4ad5-4157-b61e-f47ca84d9cd4/.system_generated/logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let step_ts =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(30_000)) as i64)
-            .unwrap()
-            .to_rfc3339();
-    std::fs::write(
-        logs_dir.join("transcript_full.jsonl"),
-        format!(
-            r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":12000,"cache_read_tokens":0,"output_tokens":345}}"#
-        ) + "\n",
-    )
-    .unwrap();
+    let step_ts = ts_offset_rfc3339(now, -30_000);
+    let line = format!(
+        r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":12000,"cache_read_tokens":0,"output_tokens":345}}"#
+    );
+    write_transcript_lines(
+        &gemini,
+        "antigravity-cli",
+        "0ca20056-4ad5-4157-b61e-f47ca84d9cd4",
+        &[&line],
+    );
     let within_debounce = service
         .subscription_usage(cfg.clone(), true, true, false)
         .await
@@ -3455,17 +3111,10 @@ fn redact_stderr_tokens_handles_nested_go_percent_q_escaped_quotes() {
 
 #[tokio::test]
 async fn observe_quota_identity_reports_scope_mismatch_after_concurrent_switch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
     let initial = service.quota_identity(&config).await;
     // 进入无邮箱待定态（模拟登出或 WSL 尚未确认邮箱态）
-    let pending = service
-        .update_quota_identity(&config, Some((&initial.scope, None, None, true)))
-        .await;
+    let pending = confirm_identity(&service, &config, &initial.scope, None, None, true).await;
     let stale_scope = pending.scope.clone();
     // 模拟外部并发切号至新账号 B
     let (switched, matched_first) = service
@@ -3526,12 +3175,7 @@ fn please_sign_in_stderr_is_classified_as_unauthenticated() {
 
 #[tokio::test]
 async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe() {
-    let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
     let inst = config.instance_id();
     service.auth_failure_cooldowns.lock().await.insert(
         inst.clone(),
@@ -3594,26 +3238,22 @@ async fn login_watch_clears_auth_and_usage_cooldowns_and_debounces_tier_reprobe(
 
 #[tokio::test]
 async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401() {
-    let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
     let initial = service.quota_identity(&config).await;
-    let signed_out = service
-        .update_quota_identity(&config, Some((&initial.scope, None, None, true)))
-        .await;
+    let signed_out = confirm_identity(&service, &config, &initial.scope, None, None, true).await;
     assert!(signed_out.signed_out);
     let old_scope = signed_out.scope.clone();
 
     // 终端登录后 ACP 先以无邮箱 + tier 恢复登录态：必须轮转 scope。
-    let recovered = service
-        .update_quota_identity(
-            &config,
-            Some((&old_scope, None, Some("Google AI Pro"), false)),
-        )
-        .await;
+    let recovered = confirm_identity(
+        &service,
+        &config,
+        &old_scope,
+        None,
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     assert!(!recovered.signed_out);
     assert_eq!(recovered.tier(), Some("Google AI Pro"));
     assert_ne!(
@@ -3634,46 +3274,36 @@ async fn unattributed_login_recovery_rotates_scope_and_blocks_stale_prelogin_401
 async fn cli_account_switch_back_restores_original_stored_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        distribution: "wsl-cc-us".into(),
-        user: "junes".into(),
-        executable: "/home/junes/.local/bin/agy".into(),
-    };
+    let config = wsl_cfg("wsl-cc-us", "junes", "/home/junes/.local/bin/agy");
     let initial = service.quota_identity(&config).await;
-    let a1 = service
-        .update_quota_identity(
-            &config,
-            Some((
-                &initial.scope,
-                Some("a@example.com".into()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
-    let b = service
-        .update_quota_identity(
-            &config,
-            Some((
-                &a1.scope,
-                Some("b@example.com".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let a1 = confirm_identity(
+        &service,
+        &config,
+        &initial.scope,
+        Some("a@example.com"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
+    let b = confirm_identity(
+        &service,
+        &config,
+        &a1.scope,
+        Some("b@example.com"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert_ne!(b.scope, a1.scope);
-    let a2 = service
-        .update_quota_identity(
-            &config,
-            Some((
-                &b.scope,
-                Some("a@example.com".into()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
+    let a2 = confirm_identity(
+        &service,
+        &config,
+        &b.scope,
+        Some("a@example.com"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     assert_eq!(
         a2.scope, a1.scope,
         "WSL/纯 CLI 切回历史账号 A 应恢复原 scope 保留历史额度绑定"
@@ -3682,24 +3312,17 @@ async fn cli_account_switch_back_restores_original_stored_scope() {
 
 #[tokio::test]
 async fn unattributed_tier_change_does_not_pollute_existing_account_archive() {
-    let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
     let initial = service.quota_identity(&config).await;
-    let acct_a = service
-        .update_quota_identity(
-            &config,
-            Some((
-                &initial.scope,
-                Some("a@example.com".to_owned()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
+    let acct_a = confirm_identity(
+        &service,
+        &config,
+        &initial.scope,
+        Some("a@example.com"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     assert_eq!(acct_a.email.as_deref(), Some("a@example.com"));
     assert_eq!(acct_a.tier(), Some("Google AI Pro"));
 
@@ -3719,26 +3342,19 @@ async fn unattributed_tier_change_does_not_pollute_existing_account_archive() {
 
 #[tokio::test]
 async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
-    let tmp = tempfile::tempdir().unwrap();
-    let service = Antigravity::open_for_test(tmp.path()).unwrap();
-    let config = EnvConfig {
-        executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let (_tmp, config, service) = open_local_agy_test("agy.exe");
     let initial = service.quota_identity(&config).await;
     assert!(initial.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
 
-    let confirmed = service
-        .update_quota_identity(
-            &config,
-            Some((
-                &initial.scope,
-                Some("user@example.com".to_owned()),
-                Some("Google AI Pro"),
-                false,
-            )),
-        )
-        .await;
+    let confirmed = confirm_identity(
+        &service,
+        &config,
+        &initial.scope,
+        Some("user@example.com"),
+        Some("Google AI Pro"),
+        false,
+    )
+    .await;
     assert!(!confirmed.email_stale_for(MANUAL_EMAIL_REVALIDATE_MS));
     assert!(confirmed.email_stale_for(0));
 }
@@ -3747,63 +3363,44 @@ async fn email_stale_for_checks_five_minute_window_for_manual_quota_open() {
 async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope_forecast_and_changed_at()
  {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = EnvConfig {
-        distribution: "Ubuntu".into(),
-        user: "tester".into(),
-        executable: "/usr/local/bin/agy".into(),
-    };
+    let cfg = wsl_cfg("Ubuntu", "tester", "/usr/local/bin/agy");
     let binding = crate::quota_snapshot::binding("antigravity", &cfg);
     let now = now_ms();
-    let five_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let seven_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
+    let five_reset = ts_offset_rfc3339(now, 4 * 3600 * 1000);
+    let seven_reset = ts_offset_rfc3339(now, 6 * 24 * 3600 * 1000);
 
     let service = Antigravity::open_for_test(dir.path()).unwrap();
     let init = service.quota_identity(&cfg).await;
-    let alice = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &init.scope,
-                Some("alice@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
+    let alice = confirm_identity(
+        &service,
+        &cfg,
+        &init.scope,
+        Some("alice@example.test"),
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert_eq!(alice.changed_at, 0);
-    let snap = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": now,
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {
-                "usedPercentage": 10.0,
-                "resetsAt": five_reset,
-                "lastForecast": {
-                    "source": "antigravity-local-journal",
-                    "tokens": 50_000_000.0,
-                    "costUsd": 120.0,
-                    "observedAtMs": now
-                }
-            },
-            "sevenDay": {"usedPercentage": 2.0, "resetsAt": seven_reset}
-        }]
+    let mut snap = gemini_usage_snapshot(
+        now,
+        Some(false),
+        10.0,
+        json!(five_reset),
+        2.0,
+        json!(seven_reset),
+    );
+    snap["groups"][0]["fiveHour"]["lastForecast"] = json!({
+        "source": "antigravity-local-journal",
+        "tokens": 50_000_000.0,
+        "costUsd": 120.0,
+        "observedAtMs": now
     });
     service
         .quota_snapshots
         .publish(&binding, &alice.scope, &snap, false);
 
     // 显式登出后对外清空快照，但保留 SQLite 原 scope 快照与 signedOutOrigin 锚点（跨重启持久）。
-    let logged_out = service
-        .update_quota_identity(&cfg, Some((&alice.scope, None, None, true)))
-        .await;
+    let logged_out = confirm_identity(&service, &cfg, &alice.scope, None, None, true).await;
     assert!(logged_out.signed_out);
     assert!(
         service
@@ -3818,12 +3415,15 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
     assert!(loaded.signed_out);
 
     // 经无邮箱 ACP 恢复登录：先轮转临时 scope 并保守推进 changed_at，防止未知身份期混算。
-    let pending = restarted
-        .update_quota_identity(
-            &cfg,
-            Some((&loaded.scope, None, Some("Google AI Ultra"), false)),
-        )
-        .await;
+    let pending = confirm_identity(
+        &restarted,
+        &cfg,
+        &loaded.scope,
+        None,
+        Some("Google AI Ultra"),
+        false,
+    )
+    .await;
     assert!(!pending.signed_out);
     assert!(pending.email.is_none());
     assert_ne!(pending.scope, loaded.scope);
@@ -3831,17 +3431,15 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
     assert!(pending.changed_at > 0);
 
     // 随后 TUI 确认仍是同一邮箱 alice@example.test：恢复原 scope、changed_at、lastForecast 与已获取的 tier。
-    let restored = restarted
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &pending.scope,
-                Some("alice@example.test".into()),
-                None,
-                false,
-            )),
-        )
-        .await;
+    let restored = confirm_identity(
+        &restarted,
+        &cfg,
+        &pending.scope,
+        Some("alice@example.test"),
+        None,
+        false,
+    )
+    .await;
     assert_eq!(restored.scope, alice.scope);
     assert_eq!(restored.changed_at, 0);
     assert_eq!(restored.changed_reason, None);
@@ -3856,98 +3454,39 @@ async fn same_email_relogin_via_unattributed_recovery_and_restart_restores_scope
 
 #[tokio::test]
 async fn fresh_official_snapshot_with_force_tui_email_allows_immediate_local_scan() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let gemini = root.join("gemini-root");
+    let (_dir, gemini, cfg, service, owner) =
+        open_wsl_claude_us_owner("gemini-root", "fresh@example.test").await;
     let conv_id = "1ca20056-4ad5-4157-b61e-f47ca84d9cd4";
-    let logs = gemini
-        .join("antigravity-cli/brain")
-        .join(conv_id)
-        .join(".system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
     let now = now_ms();
-    let step_ts =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now.saturating_sub(60_000)) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let five_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 4 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    let seven_reset =
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now + 6 * 24 * 3600 * 1000) as i64)
-            .unwrap()
-            .to_rfc3339();
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        format!(
-            "{}\n",
-            json!({
-                "type": "PLANNER_RESPONSE",
-                "step_index": 1,
-                "status": "DONE",
-                "created_at": step_ts,
-                "model": "gemini-4-neon-high",
-                "input_tokens": 90000,
-                "cache_read_tokens": 0,
-                "output_tokens": 10000
-            })
-        ),
-    )
-    .unwrap();
-
-    let cfg = EnvConfig {
-        distribution: "claude-us".into(),
-        user: "junes".into(),
-        executable: "/home/junes/.local/bin/agy".into(),
-    };
-    let service = Antigravity::open_for_test(root).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini);
+    let step_ts = ts_offset_rfc3339(now, -60_000);
+    let five_reset = ts_offset_rfc3339(now, 4 * 3600 * 1000);
+    let seven_reset = ts_offset_rfc3339(now, 6 * 24 * 3600 * 1000);
+    let line = json!({
+        "type": "PLANNER_RESPONSE",
+        "step_index": 1,
+        "status": "DONE",
+        "created_at": step_ts,
+        "model": "gemini-4-neon-high",
+        "input_tokens": 90000,
+        "cache_read_tokens": 0,
+        "output_tokens": 10000
+    })
+    .to_string();
+    write_transcript_lines(&gemini, "antigravity-cli", conv_id, &[&line]);
     let instance = cfg.instance_id();
-    let binding = crate::quota_snapshot::binding("antigravity", &cfg);
-
-    let init = service.quota_identity(&cfg).await;
-    let owner = service
-        .update_quota_identity(
-            &cfg,
-            Some((
-                &init.scope,
-                Some("fresh@example.test".into()),
-                Some("Google AI Ultra"),
-                false,
-            )),
-        )
-        .await;
     // 人为把 nativeAt 设为 10 分钟前，使主动点击弹层满足方案 C（force_tui_email = true）。
     if let Some(id) = service.quota_identities.lock().await.get_mut(&instance) {
         id.set_native_at_for_test(now.saturating_sub(10 * 60 * 1000));
     }
-    let fresh_usage = json!({
-        "source": "antigravity-native-usage",
-        "observedAtMs": now.saturating_sub(5_000),
-        "hostLocal": false,
-        "groups": [{
-            "id": "gemini",
-            "fiveHour": {"usedPercentage": 2.0, "resetsAt": five_reset},
-            "sevenDay": {"usedPercentage": 1.0, "resetsAt": seven_reset}
-        }]
-    });
-    service
-        .quota_snapshots
-        .publish(&binding, &owner.scope, &fresh_usage, false);
-    service.quota_usage_cache.lock().await.insert(
-        instance.clone(),
-        CachedQuotaUsage {
-            config: cfg.clone(),
-            scope: owner.scope.clone(),
-            checked: Some(Instant::now()),
-            retained: Some(fresh_usage),
-            failure: Value::Null,
-            tier_probe: None,
-            cli_usage_unsupported: false,
-            cli_login_status_unsupported: false,
-        },
+    let fresh_usage = gemini_usage_snapshot(
+        now.saturating_sub(5_000),
+        Some(false),
+        2.0,
+        json!(five_reset),
+        1.0,
+        json!(seven_reset),
     );
+    publish_and_cache_usage(&service, &cfg, &owner.scope, fresh_usage).await;
 
     let result = service
         .subscription_usage_for_request(cfg.clone(), true, true, false, None, true)

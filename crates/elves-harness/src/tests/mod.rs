@@ -17,6 +17,9 @@ mod service_side_queue;
 
 // 供 crate 内其他模块单元测试复用的既有夹具入口，保持原 `crate::tests::*` 路径与 `pub(crate)` 可见性不变。
 pub(crate) use helpers::{
-    LOGIN_TEST_KEY, desktop_authorization, harness_fixture, install_test_access_key,
-    service_dispatch_fixture,
+    LOGIN_TEST_KEY, SpawnedTestWebServer, TEST_PNG_1X1, bind_loopback_std_listener,
+    bind_loopback_tokio_listener, desktop_authorization, encode_solid_rgb_png, harness_fixture,
+    init_agy_data_dirs, install_test_access_key, local_no_proxy_client,
+    open_agy_deletion_summaries_db, open_agy_discovery_summaries_db, service_dispatch_fixture,
+    spawn_test_web_server, test_png_with_dimensions,
 };

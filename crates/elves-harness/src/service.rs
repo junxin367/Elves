@@ -1609,7 +1609,192 @@ fn adopt_running_service(endpoint: &Endpoint) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
+
+    struct FakeLegacyShutdownServer {
+        endpoint: Endpoint,
+        stopped: Arc<AtomicBool>,
+        shutdown_calls: Arc<AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeLegacyShutdownServer {
+        async fn shutdown(self) {
+            self.handle.abort();
+            let _ = self.handle.await;
+        }
+    }
+
+    async fn spawn_legacy_shutdown_server() -> FakeLegacyShutdownServer {
+        let (listener, address) = crate::tests::bind_loopback_tokio_listener().await;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let endpoint = Endpoint {
+            protocol_version: PROTOCOL_VERSION - 1,
+            process_id: u32::MAX,
+            port: address.port(),
+            token: "a".repeat(64),
+        };
+        let health_stopped = stopped.clone();
+        let health_endpoint = endpoint.clone();
+        let admin_stopped = stopped.clone();
+        let admin_calls = shutdown_calls.clone();
+        let router = Router::new()
+            .route(
+                "/health",
+                get(move || {
+                    let stopped = health_stopped.clone();
+                    let endpoint = health_endpoint.clone();
+                    async move {
+                        if stopped.load(Ordering::Acquire) {
+                            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "protocolVersion": endpoint.protocol_version,
+                                    "processId": endpoint.process_id
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/admin/prepareShutdown",
+                post(move || {
+                    let stopped = admin_stopped.clone();
+                    let calls = admin_calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        stopped.store(true, Ordering::Release);
+                        Json(json!({"status": "stopped"}))
+                    }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        FakeLegacyShutdownServer {
+            endpoint,
+            stopped,
+            shutdown_calls,
+            handle,
+        }
+    }
+
+    fn write_claude_conversations(directory: &Path, conversations: Value) {
+        crate::storage::test_write(
+            directory,
+            crate::storage::Domain::Claude,
+            json!({ "conversations": conversations }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_isolated_service_settings(
+        directory: &Path,
+    ) -> (
+        std::path::PathBuf,
+        u16,
+        (std::net::TcpListener, std::net::TcpListener),
+    ) {
+        // 隔离测试必须同时避开本机入口和远程入口，不能占用用户正在运行的 Elves 45223。
+        let (remote_listener, remote_port) = crate::tests::bind_loopback_std_listener();
+        let (desktop_listener, desktop_port) = crate::tests::bind_loopback_std_listener();
+        let mut settings = crate::settings::BackendSettings::default();
+        settings.remote_access.enabled = true;
+        settings.remote_access.port = remote_port;
+        settings.harness.desktop_port = desktop_port;
+        let settings_path = directory.join("settings.json");
+        crate::settings::SettingsStore::new(settings_path.clone())
+            .save(&settings)
+            .unwrap();
+        (
+            settings_path,
+            remote_port,
+            (remote_listener, desktop_listener),
+        )
+    }
+
+    fn spawn_runtime_worker(
+        directory: &Path,
+        reserved_listeners: (std::net::TcpListener, std::net::TcpListener),
+    ) -> (std::process::Child, std::path::PathBuf) {
+        let stderr_path = directory.join("worker-stderr.log");
+        drop(reserved_listeners);
+        let child = test_command("runtime_worker", directory)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap();
+        (child, stderr_path)
+    }
+
+    async fn wait_for_worker_endpoint(
+        directory: &Path,
+        child: &mut std::process::Child,
+        stderr_path: &Path,
+    ) -> Endpoint {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(endpoint) = active_endpoint(directory).await.unwrap() {
+                    return endpoint;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "隔离服务启动失败：{}",
+                    std::fs::read_to_string(stderr_path).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn wait_for_child_exit(
+        child: &mut std::process::Child,
+        timeout: Duration,
+    ) -> std::process::ExitStatus {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn assert_service_ports_released(directory: &Path, remote_port: u16, endpoint_port: u16) {
+        assert!(active_endpoint(directory).await.unwrap().is_none());
+        assert!(acquire_service_lock(directory).unwrap().is_some());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", endpoint_port)).is_ok());
+    }
+
+    #[cfg(windows)]
+    fn spawn_sleeping_powershell_child() -> std::process::Child {
+        elves_core::process::hidden_command("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
 
     #[test]
     fn shutdown_response_only_allows_confirmed_stopped_or_not_running() {
@@ -1677,131 +1862,68 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_waits_for_legacy_service_to_exit_after_stopped_response() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        let server = spawn_legacy_shutdown_server().await;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let endpoint = Endpoint {
-            protocol_version: PROTOCOL_VERSION - 1,
-            process_id: u32::MAX,
-            port: listener.local_addr().unwrap().port(),
-            token: "a".repeat(64),
-        };
-        let health_stopped = stopped.clone();
-        let health_endpoint = endpoint.clone();
-        let admin_stopped = stopped.clone();
-        let router = Router::new()
-            .route(
-                "/health",
-                get(move || {
-                    let stopped = health_stopped.clone();
-                    let endpoint = health_endpoint.clone();
-                    async move {
-                        if stopped.load(Ordering::Acquire) {
-                            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
-                        } else {
-                            (
-                                StatusCode::OK,
-                                Json(json!({
-                                    "protocolVersion":endpoint.protocol_version,
-                                    "processId":endpoint.process_id
-                                })),
-                            )
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/admin/prepareShutdown",
-                post(move || {
-                    let stopped = admin_stopped.clone();
-                    async move {
-                        stopped.store(true, Ordering::Release);
-                        Json(json!({"status":"stopped"}))
-                    }
-                }),
-            );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-
-        let value = request_and_wait_for_shutdown(&endpoint, "installer")
+        let value = request_and_wait_for_shutdown(&server.endpoint, "installer")
             .await
             .unwrap();
         assert_eq!(value["status"], "stopped");
-        assert!(stopped.load(Ordering::Acquire));
+        assert!(server.stopped.load(Ordering::Acquire));
 
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
     }
 
     #[test]
     fn claude_execution_active_uses_current_native_state_not_stale_history() {
         let directory = tempfile::tempdir().unwrap();
-        crate::storage::test_write(
+        write_claude_conversations(
             directory.path(),
-            crate::storage::Domain::Claude,
-            serde_json::json!({
-                "conversations": {
-                    "idle": {
-                        "shared":true,
-                        "deleted":false,
-                        "nativeStatus":{"tempo":"idle"},
-                        "turns":[{"status":"unknown"}]
-                    },
-                    "blocked": {
-                        "shared":true,
-                        "deleted":false,
-                        "nativeStatus":{"tempo":"blocked","sessionAlive":false},
-                        "turns":[{"status":"failed"}]
-                    }
+            json!({
+                "idle": {
+                    "shared": true,
+                    "deleted": false,
+                    "nativeStatus": {"tempo": "idle"},
+                    "turns": [{"status": "unknown"}]
+                },
+                "blocked": {
+                    "shared": true,
+                    "deleted": false,
+                    "nativeStatus": {"tempo": "blocked", "sessionAlive": false},
+                    "turns": [{"status": "failed"}]
                 }
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         assert!(!claude_execution_active(directory.path()));
 
-        crate::storage::test_write(
+        write_claude_conversations(
             directory.path(),
-            crate::storage::Domain::Claude,
-            serde_json::json!({
-                "conversations": {
-                    "running": {
-                        "shared":true,
-                        "deleted":false,
-                        "nativeStatus":{"tempo":"active","sessionAlive":true},
-                        "turns":[{"status":"inProgress"}]
-                    }
+            json!({
+                "running": {
+                    "shared": true,
+                    "deleted": false,
+                    "nativeStatus": {"tempo": "active", "sessionAlive": true},
+                    "turns": [{"status": "inProgress"}]
                 }
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         assert!(claude_execution_active(directory.path()));
 
         // 共享会话的正文在侧文件里，主存档只有 `lastTurnStatus`：读它判断阻塞中的会话是否仍在执行。
         for (last_turn_status, expected) in
             [("inProgress", true), ("completed", false), ("", false)]
         {
-            crate::storage::test_write(
+            write_claude_conversations(
                 directory.path(),
-                crate::storage::Domain::Claude,
-                serde_json::json!({
-                    "conversations": {
-                        "blocked": {
-                            "shared":true,
-                            "deleted":false,
-                            "nativeStatus":{"tempo":"blocked"},
-                            "lastTurnStatus":last_turn_status,
-                            "turns":[]
-                        }
+                json!({
+                    "blocked": {
+                        "shared": true,
+                        "deleted": false,
+                        "nativeStatus": {"tempo": "blocked"},
+                        "lastTurnStatus": last_turn_status,
+                        "turns": []
                     }
-                })
-                .to_string(),
-            )
-            .unwrap();
+                }),
+            );
             assert_eq!(
                 claude_execution_active(directory.path()),
                 expected,
@@ -1809,85 +1931,33 @@ mod tests {
             );
         }
 
-        crate::storage::test_write(
+        write_claude_conversations(
             directory.path(),
-            crate::storage::Domain::Claude,
-            serde_json::json!({
-                "conversations": {
-                    "waiting": {
-                        "shared":true,
-                        "deleted":false,
-                        "nativeStatus":{"tempo":"blocked","sessionStatus":"waiting"},
-                        "turns":[{"status":"completed"}]
-                    }
+            json!({
+                "waiting": {
+                    "shared": true,
+                    "deleted": false,
+                    "nativeStatus": {"tempo": "blocked", "sessionStatus": "waiting"},
+                    "turns": [{"status": "completed"}]
                 }
-            })
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
         assert!(claude_execution_active(directory.path()));
     }
 
     #[tokio::test]
     async fn protocol_upgrade_requests_controlled_shutdown_before_replacing_service() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let directory = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = Endpoint {
-            protocol_version: PROTOCOL_VERSION - 1,
-            process_id: u32::MAX,
-            port: listener.local_addr().unwrap().port(),
-            token: "a".repeat(64),
-        };
-        let closed = Arc::new(AtomicBool::new(false));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = closed.clone();
-        let shutdown = closed.clone();
-        let counted = calls.clone();
-        let protocol = endpoint.protocol_version;
-        let router = Router::new()
-            .route(
-                "/health",
-                get(move || {
-                    let observed = observed.clone();
-                    async move {
-                        if observed.load(Ordering::Acquire) {
-                            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
-                        } else {
-                            (
-                                StatusCode::OK,
-                                Json(json!({"processId":u32::MAX,"protocolVersion":protocol})),
-                            )
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/admin/prepareShutdown",
-                post(move || {
-                    let shutdown = shutdown.clone();
-                    let counted = counted.clone();
-                    async move {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        shutdown.store(true, Ordering::Release);
-                        Json(json!({"status":"stopped"}))
-                    }
-                }),
-            );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
+        let server = spawn_legacy_shutdown_server().await;
         std::fs::write(
             directory.path().join(ENDPOINT_FILE),
-            serde_json::to_vec(&endpoint).unwrap(),
+            serde_json::to_vec(&server.endpoint).unwrap(),
         )
         .unwrap();
         retire_obsolete_service(directory.path()).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(closed.load(Ordering::Acquire));
-        server.abort();
-        let _ = server.await;
+        assert_eq!(server.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert!(server.stopped.load(Ordering::Acquire));
+        server.shutdown().await;
     }
 
     const TEST_DIRECTORY_ENV: &str = "ELVES_REMOTE_SERVICE_TEST_DIRECTORY";
@@ -1977,64 +2047,22 @@ mod tests {
     #[tokio::test]
     async fn controlled_shutdown_exits_service_without_changing_saved_settings() {
         let directory = test_directory();
-        // 隔离测试必须同时避开本机入口和远程入口，不能占用用户正在运行的 Elves 45223。
-        let remote_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let desktop_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let remote_port = remote_listener.local_addr().unwrap().port();
-        let mut settings = crate::settings::BackendSettings::default();
-        settings.remote_access.enabled = true;
-        settings.remote_access.port = remote_port;
-        settings.harness.desktop_port = desktop_listener.local_addr().unwrap().port();
-        let settings_path = directory.path().join("settings.json");
-        crate::settings::SettingsStore::new(settings_path.clone())
-            .save(&settings)
-            .unwrap();
+        let (settings_path, remote_port, reserved) =
+            write_isolated_service_settings(directory.path());
         let before = std::fs::read(&settings_path).unwrap();
-        let stderr_path = directory.path().join("worker-stderr.log");
-        drop((remote_listener, desktop_listener));
-        let mut child = test_command("runtime_worker", directory.path())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr_path).unwrap())
-            .spawn()
-            .unwrap();
+        let (mut child, stderr_path) = spawn_runtime_worker(directory.path(), reserved);
         #[cfg(windows)]
         let _job = remote_service_job(&child).unwrap();
-        let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(endpoint) = active_endpoint(directory.path()).await.unwrap() {
-                    return endpoint;
-                }
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "隔离服务启动失败：{}",
-                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let endpoint = wait_for_worker_endpoint(directory.path(), &mut child, &stderr_path).await;
         let report = request(&endpoint, "prepareShutdown", &json!({"reason":"test_exit"}))
             .await
             .unwrap();
         assert_eq!(report["status"], "stopped");
         assert_eq!(report["cleanup"]["complete"], true);
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success());
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(active_endpoint(directory.path()).await.unwrap().is_none());
+        let status = wait_for_child_exit(&mut child, Duration::from_secs(8)).await;
+        assert!(status.success());
         assert_eq!(std::fs::read(settings_path).unwrap(), before);
-        assert!(acquire_service_lock(directory.path()).unwrap().is_some());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", endpoint.port)).is_ok());
+        assert_service_ports_released(directory.path(), remote_port, endpoint.port).await;
     }
 
     #[tokio::test]
@@ -2066,55 +2094,25 @@ mod tests {
     #[tokio::test]
     async fn owned_service_job_stops_service_and_releases_ports() {
         let directory = test_directory();
-        let remote_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let desktop_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let remote_port = remote_listener.local_addr().unwrap().port();
-        let mut settings = crate::settings::BackendSettings::default();
-        settings.remote_access.enabled = true;
-        settings.remote_access.port = remote_port;
-        settings.harness.desktop_port = desktop_listener.local_addr().unwrap().port();
-        crate::settings::SettingsStore::new(directory.path().join("settings.json"))
-            .save(&settings)
-            .unwrap();
+        let (_settings_path, remote_port, reserved) =
+            write_isolated_service_settings(directory.path());
 
-        let manager_guard = crate::ports::LoopbackPortGuard::listener(
-            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
-        );
+        let manager_guard =
+            crate::ports::LoopbackPortGuard::listener(crate::tests::bind_loopback_std_listener().0);
         let manager_wake = manager_guard.shared_listener().unwrap();
-        let launcher_guard = crate::ports::LoopbackPortGuard::listener(
-            std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap(),
-        );
+        let launcher_guard =
+            crate::ports::LoopbackPortGuard::listener(crate::tests::bind_loopback_std_listener().0);
         let launcher_control = launcher_guard.shared_listener().unwrap();
-        let helper = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (helper, helper_port) = crate::tests::bind_loopback_std_listener();
         let starter_ports = [
             manager_wake.local_addr().unwrap().port(),
             launcher_control.local_addr().unwrap().port(),
-            helper.local_addr().unwrap().port(),
+            helper_port,
         ];
 
-        let stderr_path = directory.path().join("worker-stderr.log");
-        drop((remote_listener, desktop_listener));
-        let mut child = test_command("runtime_worker", directory.path())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr_path).unwrap())
-            .spawn()
-            .unwrap();
+        let (mut child, stderr_path) = spawn_runtime_worker(directory.path(), reserved);
         let job = remote_service_job(&child).unwrap();
-        let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(endpoint) = active_endpoint(directory.path()).await.unwrap() {
-                    return endpoint;
-                }
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "隔离服务启动失败：{}",
-                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let endpoint = wait_for_worker_endpoint(directory.path(), &mut child, &stderr_path).await;
 
         drop(manager_wake);
         drop(manager_guard);
@@ -2133,7 +2131,7 @@ mod tests {
         assert_eq!(status["running"], true);
         assert_eq!(status["serviceProcessId"], endpoint.process_id);
         assert_eq!(status["zrok"]["installed"], false);
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::tests::local_no_proxy_client();
         let health_url = format!("http://127.0.0.1:{}/health", endpoint.port);
         assert_eq!(
             client.get(&health_url).send().await.unwrap().status(),
@@ -2152,20 +2150,8 @@ mod tests {
         );
 
         drop(job);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if child.try_wait().unwrap().is_some() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(active_endpoint(directory.path()).await.unwrap().is_none());
-        assert!(acquire_service_lock(directory.path()).unwrap().is_some());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", remote_port)).is_ok());
-        assert!(std::net::TcpListener::bind(("127.0.0.1", endpoint.port)).is_ok());
+        let _ = wait_for_child_exit(&mut child, Duration::from_secs(5)).await;
+        assert_service_ports_released(directory.path(), remote_port, endpoint.port).await;
     }
 
     #[test]
@@ -2338,19 +2324,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn detaching_service_job_keeps_child_alive_after_job_handle_closes() {
-        let mut child = elves_core::process::hidden_command("powershell")
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_sleeping_powershell_child();
         let job = remote_service_job(&child).unwrap();
         clear_job_kill_on_close(&job).unwrap();
         drop(job);
@@ -2366,19 +2340,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn owned_service_job_state_detaches_immediately_when_registered_after_detach() {
-        let mut child = elves_core::process::hidden_command("powershell")
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_sleeping_powershell_child();
         let mut state = OwnedServiceJobState::default();
         // 模拟安装器在服务启动窗口期内先调用 detach，随后 ensure_running 才将刚创建的 Job 写入状态。
         assert!(state.detach());
@@ -2400,19 +2362,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn relaunch_detach_supports_rollback_commit_and_nested_job_adoption() {
-        let mut child = elves_core::process::hidden_command("powershell")
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_sleeping_powershell_child();
         let pid = child.id();
 
         let mut old_state = OwnedServiceJobState::default();

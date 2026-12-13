@@ -24,6 +24,186 @@ fn envelope(ts: &str, sender: &str, body: &str) -> String {
     )
 }
 
+fn user_msg_item(id: &str, text: &str, sent_at_ms: Option<u64>) -> Value {
+    let mut item = json!({
+        "id": id,
+        "type": "userMessage",
+        "content": [{ "type": "text", "text": text }],
+    });
+    if let Some(ts) = sent_at_ms {
+        item["sentAtMs"] = json!(ts);
+    }
+    item
+}
+
+fn collab_card(
+    id: &str,
+    tool: Option<&str>,
+    display_name: Option<&str>,
+    display_status: &str,
+    status: Option<&str>,
+) -> Value {
+    let mut item = json!({
+        "id": id,
+        "type": "collabAgentToolCall",
+        "source": "antigravity",
+        "displayStatus": display_status,
+    });
+    if let Some(t) = tool {
+        item["tool"] = json!(t);
+    }
+    if let Some(name) = display_name {
+        item["displayName"] = json!(name);
+    }
+    if let Some(st) = status {
+        item["status"] = json!(st);
+    }
+    item
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collab_spawn_card(
+    id: &str,
+    display_name: &str,
+    display_status: &str,
+    status: Option<&str>,
+    native_id: Option<&str>,
+    role_arg: &str,
+    type_arg: Option<&str>,
+    prompt_arg: &str,
+) -> Value {
+    let mut item = collab_card(
+        id,
+        Some("spawn_agent"),
+        Some(display_name),
+        display_status,
+        status,
+    );
+    if let Some(nid) = native_id {
+        item["_agySubagentNativeId"] = json!(nid);
+    }
+    let mut args = json!({ "Role": role_arg, "Prompt": prompt_arg });
+    if let Some(tp) = type_arg {
+        args["TypeName"] = json!(tp);
+    }
+    item["arguments"] = args;
+    item
+}
+
+fn make_turn(
+    id: &str,
+    status: Option<&str>,
+    started_at_ms: Option<u64>,
+    items: Vec<Value>,
+) -> Value {
+    let mut turn = json!({ "id": id, "items": items });
+    if let Some(st) = status {
+        turn["status"] = json!(st);
+    }
+    if let Some(ts) = started_at_ms {
+        turn["turnStartedAtMs"] = json!(ts);
+    }
+    turn
+}
+
+fn make_test_parent_conversation(
+    parent_tid: &str,
+    parent_native: &str,
+    cwd: &Path,
+    active: bool,
+) -> Conversation {
+    Conversation {
+        backend: "antigravity".to_owned(),
+        id: parent_tid.to_owned(),
+        native_id: parent_native.to_owned(),
+        project_id: Value::Null,
+        cwd: cwd.to_string_lossy().into_owned(),
+        linux_cwd: String::new(),
+        config: EnvConfig::default(),
+        title: "AGY-014 Test Parent".to_owned(),
+        model: "gemini-4-neon".to_owned(),
+        effort: "xhigh".to_owned(),
+        permission_mode: None,
+        permission_revision: 0,
+        available_modes: Vec::new(),
+        created_at: 1_797_000_000_000,
+        updated_at: 1_797_000_001_000,
+        pinned: false,
+        unread: false,
+        deleted: false,
+        discovered: false,
+        history_loaded: true,
+        local_transcript_mtime_ms: 0,
+        local_transcript_len: 0,
+        local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
+        observed_checkpoint_step: None,
+        observed_usage_step: None,
+        edit_history_head: "agy-head-014".to_owned(),
+        token_usage: Value::Null,
+        goal: Value::Null,
+        supports_native_goal: None,
+        supports_native_fork: None,
+        supports_native_fork_history: None,
+        supports_native_side: None,
+        forked_from: None,
+        side: None,
+        remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
+        active_turn_id: active.then(|| "agy-turn-live".to_owned()),
+        passive_wakeup: Default::default(),
+        compaction: json!({ "state": "idle" }),
+        compaction_model_restore: None,
+        superseded_native_ids: Vec::new(),
+        rewound_transcript_len: None,
+        last_turn_outcome: Value::Null,
+        turns: Vec::new().into(),
+    }
+}
+
+async fn open_service_with_parent(
+    dir: &Path,
+    test_gemini_root: Option<std::path::PathBuf>,
+    conv: Conversation,
+) -> std::sync::Arc<Antigravity> {
+    let service = Antigravity::open_for_test(dir).unwrap();
+    if let Some(root) = test_gemini_root {
+        *service.test_gemini_root.lock().unwrap() = Some(root);
+    }
+    service
+        .saved
+        .lock()
+        .await
+        .conversations
+        .insert(conv.id.clone(), conv);
+    service
+}
+
+fn test_resolved_subagent(
+    parent_tid: &str,
+    parent_native: &str,
+    child_native: &str,
+    name: &str,
+    status: &'static str,
+    started_at_ms: u64,
+    completed_at_ms: u64,
+) -> ResolvedSubagent {
+    ResolvedSubagent {
+        thread_id: child_id(parent_tid, child_native).unwrap(),
+        parent_thread_id: parent_tid.to_owned(),
+        native_id: child_native.to_owned(),
+        parent_native_id: parent_native.to_owned(),
+        name: name.to_owned(),
+        model: String::new(),
+        effort: String::new(),
+        status,
+        outcome: Some("completed"),
+        started_at_ms,
+        updated_at_ms: completed_at_ms,
+        completed_at_ms: Some(completed_at_ms),
+        elapsed_ms: completed_at_ms.saturating_sub(started_at_ms),
+        token_usage: Value::Null,
+    }
+}
+
 #[test]
 fn agy_subagent_ids_bind_parent_and_reject_traversal_or_overlong() {
     let parent_uuid = "027a2c7f-9939-46e3-a555-607bfd5db7c7";
@@ -257,60 +437,23 @@ async fn related_detail_and_history_project_parent_children_grandchild_and_rejec
         })],
     );
 
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    {
-        let mut saved = service.saved.lock().await;
-        let conv = Conversation {
-            backend: "antigravity".to_owned(),
-            id: parent_tid.clone(),
-            native_id: parent_native.to_owned(),
-            project_id: json!("proj-1"),
-            cwd: "E:\\code\\demo".to_owned(),
-            linux_cwd: String::new(),
-            config: EnvConfig {
-                executable: dir.path().join("agy.exe").to_string_lossy().into_owned(),
-                ..EnvConfig::default()
-            },
-            title: "主会话".to_owned(),
-            model: String::new(),
-            effort: String::new(),
-            permission_mode: None,
-            permission_revision: 0,
-            available_modes: Vec::new(),
-            created_at: 1000,
-            updated_at: 2000,
-            pinned: false,
-            unread: false,
-            deleted: false,
-            discovered: false,
-            history_loaded: false,
-            local_transcript_mtime_ms: 0,
-            local_transcript_len: 0,
-            local_projection_version: 0,
-            observed_checkpoint_step: None,
-            observed_usage_step: None,
-            edit_history_head: "agy-head-0".to_owned(),
-            token_usage: Value::Null,
-            goal: Value::Null,
-            supports_native_goal: None,
-            supports_native_fork: None,
-            supports_native_fork_history: None,
-            supports_native_side: None,
-            forked_from: None,
-            side: None,
-            remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-            // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
-            active_turn_id: Some("agy-turn-live".to_owned()),
-            passive_wakeup: Default::default(),
-            compaction: json!({ "state": "idle" }),
-            compaction_model_restore: None,
-            superseded_native_ids: Vec::new(),
-            rewound_transcript_len: None,
-            last_turn_outcome: Value::Null,
-            turns: Vec::new().into(),
-        };
-        saved.conversations.insert(parent_tid.clone(), conv);
-    }
+    // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), true);
+    conv.project_id = json!("proj-1");
+    conv.cwd = "E:\\code\\demo".to_owned();
+    conv.config = EnvConfig {
+        executable: dir.path().join("agy.exe").to_string_lossy().into_owned(),
+        ..EnvConfig::default()
+    };
+    conv.title = "主会话".to_owned();
+    conv.model.clear();
+    conv.effort.clear();
+    conv.created_at = 1000;
+    conv.updated_at = 2000;
+    conv.history_loaded = false;
+    conv.local_projection_version = 0;
+    conv.edit_history_head = "agy-head-0".to_owned();
+    let service = open_service_with_parent(dir.path(), None, conv).await;
 
     // 验证父转录投影时，正文 invoke_subagent 升级为 collabAgentToolCall 且带完整 agentThreadId
     let parent_parsed = local_store::read_local_transcript(&gemini_root, parent_native).unwrap();
@@ -558,23 +701,19 @@ fn same_second_send_message_reactivation_does_not_falsely_complete_from_turn1() 
     );
 
     // 子转录目前只落盘了 Turn 1 的终态（parent_message_count == 1，但父级 activation_count == 2）
-    write_jsonl(
-        &gemini_root,
-        child_native,
-        "transcript.jsonl",
-        &[
-            json!({
-                "step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
-                "created_at": "2026-11-30T12:35:00Z",
-                "content": envelope("2026-11-30T12:35:00Z", parent_native, "turn 1 prompt")
-            }),
-            json!({
-                "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
-                "created_at": "2026-11-30T12:35:05Z",
-                "content": "turn 1 answer"
-            }),
-        ],
-    );
+    let mut child_rows = vec![
+        json!({
+            "step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+            "created_at": "2026-11-30T12:35:00Z",
+            "content": envelope("2026-11-30T12:35:00Z", parent_native, "turn 1 prompt")
+        }),
+        json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "created_at": "2026-11-30T12:35:05Z",
+            "content": "turn 1 answer"
+        }),
+    ];
+    write_jsonl(&gemini_root, child_native, "transcript.jsonl", &child_rows);
 
     let scanned = scan_parent_subagents(&parent_tid, parent_native, &[], Some(&gemini_root), true);
     let resolved = finalize_scanned_subagents(scanned.entries, true, &BTreeMap::new());
@@ -586,33 +725,19 @@ fn same_second_send_message_reactivation_does_not_falsely_complete_from_turn1() 
     );
 
     // 补齐子转录 Turn 2 的 SYSTEM_MESSAGE 与终态后，即使仍在同一秒也应准确判为 completed
-    write_jsonl(
-        &gemini_root,
-        child_native,
-        "transcript.jsonl",
-        &[
-            json!({
-                "step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
-                "created_at": "2026-11-30T12:35:00Z",
-                "content": envelope("2026-11-30T12:35:00Z", parent_native, "turn 1 prompt")
-            }),
-            json!({
-                "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
-                "created_at": "2026-11-30T12:35:05Z",
-                "content": "turn 1 answer"
-            }),
-            json!({
-                "step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
-                "created_at": "2026-11-30T12:35:05Z",
-                "content": envelope("2026-11-30T12:35:05Z", parent_native, "turn 2 prompt")
-            }),
-            json!({
-                "step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
-                "created_at": "2026-11-30T12:35:05Z",
-                "content": "turn 2 answer"
-            }),
-        ],
-    );
+    child_rows.extend([
+        json!({
+            "step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+            "created_at": "2026-11-30T12:35:05Z",
+            "content": envelope("2026-11-30T12:35:05Z", parent_native, "turn 2 prompt")
+        }),
+        json!({
+            "step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "created_at": "2026-11-30T12:35:05Z",
+            "content": "turn 2 answer"
+        }),
+    ]);
+    write_jsonl(&gemini_root, child_native, "transcript.jsonl", &child_rows);
     let scanned2 = scan_parent_subagents(&parent_tid, parent_native, &[], Some(&gemini_root), true);
     let resolved2 = finalize_scanned_subagents(scanned2.entries, true, &BTreeMap::new());
     assert_eq!(resolved2[0].outcome, Some("completed"));
@@ -622,30 +747,22 @@ fn same_second_send_message_reactivation_does_not_falsely_complete_from_turn1() 
 fn finalize_turn_items_preserves_spawned_subagent_and_reconcile_updates_cards() {
     let parent_tid = "antigravity-33333333-3333-4333-8333-333333333333";
     let child_native = "44444444-4444-4444-8444-444444444444";
-    let mut turn = json!({
-        "id": "agy-turn-1",
-        "items": [
-            {
-                "id": "agy-tool-spawned",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Silent Worker",
-                "displayStatus": "active",
-                "status": "inProgress",
-                "_agySubagentNativeId": child_native
-            },
-            {
-                "id": "agy-tool-unspawned",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Unfinished Spawn",
-                "displayStatus": "active",
-                "status": "inProgress"
-            }
-        ]
-    });
+    let mut spawned = collab_card(
+        "agy-tool-spawned",
+        Some("spawn_agent"),
+        Some("Silent Worker"),
+        "active",
+        Some("inProgress"),
+    );
+    spawned["_agySubagentNativeId"] = json!(child_native);
+    let unspawned = collab_card(
+        "agy-tool-unspawned",
+        Some("spawn_agent"),
+        Some("Unfinished Spawn"),
+        "active",
+        Some("inProgress"),
+    );
+    let mut turn = make_turn("agy-turn-1", None, None, vec![spawned, unspawned]);
 
     // 父轮中断时：已建成的子代理卡片不能被误改成 interrupted，未建成的调用仍应收尾
     projection::finalize_turn_items(&mut turn, false, true, 5000);
@@ -655,22 +772,15 @@ fn finalize_turn_items_preserves_spawned_subagent_and_reconcile_updates_cards() 
 
     decorate_turn(parent_tid, &mut turn);
     let mut turns = vec![turn];
-    let resolved = vec![ResolvedSubagent {
-        thread_id: child_id(parent_tid, child_native).unwrap(),
-        parent_thread_id: parent_tid.to_owned(),
-        native_id: child_native.to_owned(),
-        parent_native_id: "33333333-3333-4333-8333-333333333333".to_owned(),
-        name: "Silent Worker".to_owned(),
-        model: String::new(),
-        effort: String::new(),
-        status: "idle",
-        outcome: Some("completed"),
-        started_at_ms: 1000,
-        updated_at_ms: 9000,
-        completed_at_ms: Some(9000),
-        elapsed_ms: 8000,
-        token_usage: Value::Null,
-    }];
+    let resolved = vec![test_resolved_subagent(
+        parent_tid,
+        "33333333-3333-4333-8333-333333333333",
+        child_native,
+        "Silent Worker",
+        "idle",
+        1000,
+        9000,
+    )];
     reconcile_turn_subagent_cards(&mut turns, &resolved);
     assert_eq!(turns[0]["items"][0]["displayStatus"], "completed");
     assert_eq!(turns[0]["items"][0]["status"], "completed");
@@ -695,70 +805,28 @@ async fn related_threads_reports_incomplete_on_corrupt_transcript_and_preserves_
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("transcript.jsonl"), "{corrupt json line\n").unwrap();
 
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            Conversation {
-                backend: "antigravity".to_owned(),
-                id: parent_tid.clone(),
-                native_id: parent_native.to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig::default(),
-                title: "Corrupt Parent".to_owned(),
-                model: String::new(),
-                effort: String::new(),
-                permission_mode: None,
-                permission_revision: 0,
-                available_modes: Vec::new(),
-                created_at: 1000,
-                updated_at: 2000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: 4,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-1".to_owned(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-                active_turn_id: Some("agy-turn-live".to_owned()),
-                passive_wakeup: Default::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-live",
-                    "turnStartedAtMs": 2000,
-                    "items": [{
-                        "id": "agy-tool-mem",
-                        "type": "collabAgentToolCall",
-                        "displayName": "Memory Worker",
-                        "displayStatus": "active",
-                        "status": "inProgress",
-                        "_agySubagentNativeId": mem_child,
-                    }]
-                })]
-                .into(),
-            },
-        );
-    }
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), true);
+    conv.title = "Corrupt Parent".to_owned();
+    conv.model.clear();
+    conv.effort.clear();
+    conv.created_at = 1000;
+    conv.updated_at = 2000;
+    conv.local_projection_version = 4;
+    conv.edit_history_head = "agy-head-1".to_owned();
+    conv.turns = vec![json!({
+        "id": "agy-turn-live",
+        "turnStartedAtMs": 2000,
+        "items": [{
+            "id": "agy-tool-mem",
+            "type": "collabAgentToolCall",
+            "displayName": "Memory Worker",
+            "displayStatus": "active",
+            "status": "inProgress",
+            "_agySubagentNativeId": mem_child,
+        }]
+    })]
+    .into();
+    let service = open_service_with_parent(dir.path(), None, conv).await;
 
     let related = service
         .related_threads_impl(&parent_tid, Some(gemini_root))
@@ -814,140 +882,122 @@ fn sync_local_turns_backfills_managed_subagent_cards_with_truncation_duplicates_
         &serde_json::to_string(prompt_b).unwrap()[..48]
     );
 
-    let parsed_turns = vec![json!({
-        "id": "agy-local-turn-0",
-        "turnStartedAtMs": 1_700_000_000_000u64,
-        "items": [
-            {
-                "id": "agy-local-user-0",
-                "type": "userMessage",
-                "sentAtMs": 1_700_000_000_000u64,
-                "content": [{ "type": "text", "text": "帮我排查三个实例" }]
-            },
-            {
-                "id": "agy-local-tool-1-1",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Shared Auditor",
-                "displayStatus": "completed",
-                "_agySubagentNativeId": child_1,
-                "arguments": {
-                    "Role": "\"Shared Auditor\"",
-                    "TypeName": "\"research\"",
-                    "Prompt": serde_json::to_string(prompt_a).unwrap(),
-                }
-            },
-            {
-                "id": "agy-local-tool-1-2",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Shared Auditor",
-                "displayStatus": "active",
-                "_agySubagentNativeId": child_2,
-                "arguments": {
-                    "Role": "\"Shared Auditor\"",
-                    "TypeName": "\"research\"",
-                    "Prompt": trunc_b,
-                }
-            },
-            {
-                "id": "agy-local-tool-1-3",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Extra Auditor",
-                "displayStatus": "active",
-                "_agySubagentNativeId": child_3,
-                "arguments": {
-                    "Role": "\"Extra Auditor\"",
-                    "TypeName": "\"research\"",
-                    "Prompt": serde_json::to_string(prompt_c).unwrap(),
-                }
-            }
-        ]
-    })];
+    let enc_a = serde_json::to_string(prompt_a).unwrap();
+    let enc_c = serde_json::to_string(prompt_c).unwrap();
+    let parsed_card = |id: &str, name: &str, display_status: &str, nid: &str, prompt_arg: &str| {
+        collab_spawn_card(
+            id,
+            name,
+            display_status,
+            None,
+            Some(nid),
+            &format!("\"{name}\""),
+            Some("\"research\""),
+            prompt_arg,
+        )
+    };
+    let saved_card = |id: &str, name: &str, display_status: &str, status: &str, prompt: &str| {
+        collab_spawn_card(
+            id,
+            name,
+            display_status,
+            Some(status),
+            None,
+            name,
+            Some("research"),
+            prompt,
+        )
+    };
+    let parsed_turns = vec![make_turn(
+        "agy-local-turn-0",
+        None,
+        Some(1_700_000_000_000),
+        vec![
+            user_msg_item(
+                "agy-local-user-0",
+                "帮我排查三个实例",
+                Some(1_700_000_000_000),
+            ),
+            parsed_card(
+                "agy-local-tool-1-1",
+                "Shared Auditor",
+                "completed",
+                child_1,
+                &enc_a,
+            ),
+            parsed_card(
+                "agy-local-tool-1-2",
+                "Shared Auditor",
+                "active",
+                child_2,
+                &trunc_b,
+            ),
+            parsed_card(
+                "agy-local-tool-1-3",
+                "Extra Auditor",
+                "active",
+                child_3,
+                &enc_c,
+            ),
+        ],
+    )];
 
-    let mut saved_turns = vec![
-        // 继承历史轮次绝不能被当前转录的候选误绑
-        json!({
-            "id": "agy-turn-inherited",
-            "_agyInheritedHistory": true,
-            "turnStartedAtMs": 1_699_000_000_000u64,
-            "items": [
-                {
-                    "id": "u-old",
-                    "type": "userMessage",
-                    "content": [{ "type": "text", "text": "帮我排查三个实例" }]
-                },
-                {
-                    "id": "agy-tool-old",
-                    "type": "collabAgentToolCall",
-                    "source": "antigravity",
-                    "tool": "spawn_agent",
-                    "displayName": "Shared Auditor",
-                    "displayStatus": "active",
-                    "status": "completed",
-                    "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
-                }
-            ]
-        }),
-        json!({
-            "id": "agy-turn-managed-1",
-            "turnStartedAtMs": 1_700_000_000_500u64,
-            "items": [
-                {
-                    "id": "u-1",
-                    "type": "userMessage",
-                    "sentAtMs": 1_700_000_000_500u64,
-                    "content": [{ "type": "text", "text": "帮我排查三个实例" }]
-                },
-                // 失败的启动调用不能抢占后续成功子代理的 ID
-                {
-                    "id": "agy-tool-failed",
-                    "type": "collabAgentToolCall",
-                    "source": "antigravity",
-                    "tool": "spawn_agent",
-                    "displayName": "Shared Auditor",
-                    "displayStatus": "failed",
-                    "status": "failed",
-                    "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
-                },
-                // 同名 Role 两个并行子代理，按完整 Prompt 与截断前缀精确区分
-                {
-                    "id": "agy-tool-b",
-                    "type": "collabAgentToolCall",
-                    "source": "antigravity",
-                    "tool": "spawn_agent",
-                    "displayName": "Shared Auditor",
-                    "displayStatus": "active",
-                    "status": "completed",
-                    "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_b }
-                },
-                {
-                    "id": "agy-tool-a",
-                    "type": "collabAgentToolCall",
-                    "source": "antigravity",
-                    "tool": "spawn_agent",
-                    "displayName": "Shared Auditor",
-                    "displayStatus": "active",
-                    "status": "completed",
-                    "arguments": { "Role": "Shared Auditor", "TypeName": "research", "Prompt": prompt_a }
-                },
-                {
-                    "id": "agy-tool-c",
-                    "type": "collabAgentToolCall",
-                    "source": "antigravity",
-                    "tool": "spawn_agent",
-                    "displayName": "Extra Auditor",
-                    "displayStatus": "active",
-                    "status": "completed",
-                    "arguments": { "Role": "Extra Auditor", "TypeName": "research", "Prompt": prompt_c }
-                }
-            ]
-        }),
-    ];
+    // 继承历史轮次绝不能被当前转录的候选误绑
+    let mut inherited_turn = make_turn(
+        "agy-turn-inherited",
+        None,
+        Some(1_699_000_000_000),
+        vec![
+            user_msg_item("u-old", "帮我排查三个实例", None),
+            saved_card(
+                "agy-tool-old",
+                "Shared Auditor",
+                "active",
+                "completed",
+                prompt_a,
+            ),
+        ],
+    );
+    inherited_turn["_agyInheritedHistory"] = json!(true);
+    let managed_turn = make_turn(
+        "agy-turn-managed-1",
+        None,
+        Some(1_700_000_000_500),
+        vec![
+            user_msg_item("u-1", "帮我排查三个实例", Some(1_700_000_000_500)),
+            // 失败的启动调用不能抢占后续成功子代理的 ID
+            saved_card(
+                "agy-tool-failed",
+                "Shared Auditor",
+                "failed",
+                "failed",
+                prompt_a,
+            ),
+            // 同名 Role 两个并行子代理，按完整 Prompt 与截断前缀精确区分
+            saved_card(
+                "agy-tool-b",
+                "Shared Auditor",
+                "active",
+                "completed",
+                prompt_b,
+            ),
+            saved_card(
+                "agy-tool-a",
+                "Shared Auditor",
+                "active",
+                "completed",
+                prompt_a,
+            ),
+            saved_card(
+                "agy-tool-c",
+                "Extra Auditor",
+                "active",
+                "completed",
+                prompt_c,
+            ),
+        ],
+    );
+    let mut saved_turns = vec![inherited_turn, managed_turn];
 
     assert!(sync_managed_turns_from_transcript(
         parent_native,
@@ -1029,70 +1079,19 @@ async fn live_acp_without_raw_output_backfills_from_transcript_and_syncs_status_
         ],
     );
 
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            Conversation {
-                backend: "antigravity".to_owned(),
-                id: parent_tid.clone(),
-                native_id: parent_native.to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig::default(),
-                title: "Live Parent".to_owned(),
-                model: "gemini-4-neon".to_owned(),
-                effort: "xhigh".to_owned(),
-                permission_mode: None,
-                permission_revision: 0,
-                available_modes: Vec::new(),
-                created_at: base_ms,
-                updated_at: base_ms,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-1".to_owned(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-                active_turn_id: Some("agy-turn-live".to_owned()),
-                passive_wakeup: Default::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-live",
-                    "status": "inProgress",
-                    "turnStartedAtMs": base_ms,
-                    "items": [{
-                        "id": "u-live",
-                        "type": "userMessage",
-                        "sentAtMs": base_ms,
-                        "content": [{ "type": "text", "text": "帮我检查子代理" }]
-                    }]
-                })]
-                .into(),
-            },
-        );
-    }
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), true);
+    conv.title = "Live Parent".to_owned();
+    conv.created_at = base_ms;
+    conv.updated_at = base_ms;
+    conv.edit_history_head = "agy-head-1".to_owned();
+    conv.turns = vec![make_turn(
+        "agy-turn-live",
+        Some("inProgress"),
+        Some(base_ms),
+        vec![user_msg_item("u-live", "帮我检查子代理", Some(base_ms))],
+    )]
+    .into();
+    let service = open_service_with_parent(dir.path(), Some(gemini_root.clone()), conv).await;
 
     // 2) 模拟真实 agy acp：tool_call + 无 rawOutput/content 的 tool_call_update(completed)
     service
@@ -1259,72 +1258,65 @@ async fn reconcile_subagent_cards_persists_completed_timestamp_without_redundant
         })],
     );
 
+    let bound_card = |id: &str, name: &str, status: &str, display_status: &str, nid: &str| {
+        let mut c = collab_card(
+            id,
+            Some("spawn_agent"),
+            Some(name),
+            display_status,
+            Some(status),
+        );
+        c["_agySubagentNativeId"] = json!(nid);
+        c
+    };
     let mut turns = vec![
         // 旧历史轮次：卡片早已处于 completed，仅缺 completedAtMs 时间戳对齐
-        json!({
-            "id": "agy-turn-old",
-            "status": "completed",
-            "items": [{
-                "id": "agy-tool-old",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Historical Auditor",
-                "status": "completed",
-                "displayStatus": "completed",
-                "_agySubagentNativeId": child_done_native
-            }]
-        }),
+        make_turn(
+            "agy-turn-old",
+            Some("completed"),
+            None,
+            vec![bound_card(
+                "agy-tool-old",
+                "Historical Auditor",
+                "completed",
+                "completed",
+                child_done_native,
+            )],
+        ),
         // 活跃跃迁轮次：卡片仍停在 active/inProgress，需要推送可见终态跃迁
-        json!({
-            "id": "agy-turn-recent",
-            "status": "completed",
-            "items": [{
-                "id": "agy-tool-recent",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Recent Auditor",
-                "status": "inProgress",
-                "displayStatus": "active",
-                "_agySubagentNativeId": child_active_native
-            }]
-        }),
+        make_turn(
+            "agy-turn-recent",
+            Some("completed"),
+            None,
+            vec![bound_card(
+                "agy-tool-recent",
+                "Recent Auditor",
+                "inProgress",
+                "active",
+                child_active_native,
+            )],
+        ),
     ];
 
     let resolved = vec![
-        ResolvedSubagent {
-            thread_id: child_id(&parent_tid, child_done_native).unwrap(),
-            parent_thread_id: parent_tid.clone(),
-            native_id: child_done_native.to_owned(),
-            parent_native_id: parent_native.to_owned(),
-            name: "Historical Auditor".to_owned(),
-            model: String::new(),
-            effort: String::new(),
-            status: "completed",
-            outcome: Some("completed"),
-            started_at_ms: done_ts_ms - 5_000,
-            updated_at_ms: done_ts_ms,
-            completed_at_ms: Some(done_ts_ms),
-            elapsed_ms: 5_000,
-            token_usage: Value::Null,
-        },
-        ResolvedSubagent {
-            thread_id: child_id(&parent_tid, child_active_native).unwrap(),
-            parent_thread_id: parent_tid.clone(),
-            native_id: child_active_native.to_owned(),
-            parent_native_id: parent_native.to_owned(),
-            name: "Recent Auditor".to_owned(),
-            model: String::new(),
-            effort: String::new(),
-            status: "completed",
-            outcome: Some("completed"),
-            started_at_ms: active_done_ts_ms - 5_000,
-            updated_at_ms: active_done_ts_ms,
-            completed_at_ms: Some(active_done_ts_ms),
-            elapsed_ms: 5_000,
-            token_usage: Value::Null,
-        },
+        test_resolved_subagent(
+            &parent_tid,
+            parent_native,
+            child_done_native,
+            "Historical Auditor",
+            "completed",
+            done_ts_ms - 5_000,
+            done_ts_ms,
+        ),
+        test_resolved_subagent(
+            &parent_tid,
+            parent_native,
+            child_active_native,
+            "Recent Auditor",
+            "completed",
+            active_done_ts_ms - 5_000,
+            active_done_ts_ms,
+        ),
     ];
 
     let outcome = reconcile_turn_subagent_cards_with_changes(&mut turns, &resolved);
@@ -1345,20 +1337,18 @@ async fn reconcile_subagent_cards_persists_completed_timestamp_without_redundant
     );
 
     // 仅含纯 completedAtMs 对齐的场景：persisted_any=true，visible_changes 为空
-    let mut only_timestamp = vec![json!({
-        "id": "agy-turn-old-only",
-        "status": "completed",
-        "items": [{
-            "id": "agy-tool-old-only",
-            "type": "collabAgentToolCall",
-            "source": "antigravity",
-            "tool": "spawn_agent",
-            "displayName": "Historical Auditor",
-            "status": "completed",
-            "displayStatus": "completed",
-            "_agySubagentNativeId": child_done_native
-        }]
-    })];
+    let mut only_timestamp = vec![make_turn(
+        "agy-turn-old-only",
+        Some("completed"),
+        None,
+        vec![bound_card(
+            "agy-tool-old-only",
+            "Historical Auditor",
+            "completed",
+            "completed",
+            child_done_native,
+        )],
+    )];
     let ts_only = reconcile_turn_subagent_cards_with_changes(&mut only_timestamp, &resolved);
     assert!(ts_only.persisted_any);
     assert!(ts_only.visible_changes.is_empty());
@@ -1446,75 +1436,31 @@ async fn rewind_watermark_blocks_binding_and_scan_excludes_rewound_branch() {
     )
     .unwrap()
     .len();
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            Conversation {
-                backend: "antigravity".to_owned(),
-                id: parent_tid.clone(),
-                native_id: parent_native.to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig::default(),
-                title: "Rewound Parent".to_owned(),
-                model: "gemini-4-neon".to_owned(),
-                effort: "xhigh".to_owned(),
-                permission_mode: None,
-                permission_revision: 0,
-                available_modes: Vec::new(),
-                created_at: 1_796_180_400_000,
-                updated_at: 1_796_180_400_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-rewind".to_owned(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: Default::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: Some(transcript_len),
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-after-rewind",
-                    "status": "completed",
-                    "turnStartedAtMs": 1_796_180_700_000u64,
-                    "items": [{
-                        "id": "agy-tool-after-rewind",
-                        "type": "collabAgentToolCall",
-                        "source": "antigravity",
-                        "tool": "spawn_agent",
-                        "displayName": "Active Auditor",
-                        "displayStatus": "active",
-                        "status": "inProgress",
-                        "_agySpawnAccepted": true,
-                        "arguments": { "Role": "Active Auditor", "Prompt": prompt }
-                    }]
-                })]
-                .into(),
-            },
-        );
-    }
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), false);
+    conv.title = "Rewound Parent".to_owned();
+    conv.created_at = 1_796_180_400_000;
+    conv.updated_at = 1_796_180_400_000;
+    conv.edit_history_head = "agy-head-rewind".to_owned();
+    conv.rewound_transcript_len = Some(transcript_len);
+    let mut after_rewind_card = collab_spawn_card(
+        "agy-tool-after-rewind",
+        "Active Auditor",
+        "active",
+        Some("inProgress"),
+        None,
+        "Active Auditor",
+        None,
+        prompt,
+    );
+    after_rewind_card["_agySpawnAccepted"] = json!(true);
+    conv.turns = vec![make_turn(
+        "agy-turn-after-rewind",
+        Some("completed"),
+        Some(1_796_180_700_000),
+        vec![after_rewind_card],
+    )]
+    .into();
+    let service = open_service_with_parent(dir.path(), Some(gemini_root), conv).await;
     assert_eq!(
         service
             .backfill_unbound_subagents_from_transcript(&parent_tid, None, false, false)
@@ -1541,44 +1487,36 @@ fn active_turn_skips_unaccepted_sibling_and_parent_failure_preserves_accepted_sp
         completed_at_ms: Some(1_796_182_001_000),
         display_status: "active".to_owned(),
     }];
-    let mut turns = vec![json!({
-        "id": "agy-turn-active",
-        "status": "inProgress",
-        "turnStartedAtMs": 1_796_182_000_000u64,
-        "items": [
-            {
-                "id": "u-1",
-                "type": "userMessage",
-                "content": [{ "type": "text", "text": "检查并行子代理" }]
-            },
-            // 卡片 1 仍在执行中（未收到 tool_call_update completed），不能提前绑定
-            {
-                "id": "agy-tool-unaccepted",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Twin Auditor",
-                "displayStatus": "active",
-                "status": "inProgress",
-                "startedAtMs": 1_796_182_000_100u64,
-                "arguments": { "Role": "Twin Auditor", "Prompt": prompt }
-            },
-            // 卡片 2 已受理（_agySpawnAccepted: true），应绑定 child_native
-            {
-                "id": "agy-tool-accepted",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "tool": "spawn_agent",
-                "displayName": "Twin Auditor",
-                "displayStatus": "active",
-                "status": "inProgress",
-                "startedAtMs": 1_796_182_000_200u64,
-                "_agySpawnAccepted": true,
-                "_agySpawnCompletedAtMs": 1_796_182_001_000u64,
-                "arguments": { "Role": "Twin Auditor", "Prompt": prompt }
-            }
-        ]
-    })];
+    let twin_card = |id: &str, started_at_ms: u64| {
+        let mut card = collab_spawn_card(
+            id,
+            "Twin Auditor",
+            "active",
+            Some("inProgress"),
+            None,
+            "Twin Auditor",
+            None,
+            prompt,
+        );
+        card["startedAtMs"] = json!(started_at_ms);
+        card
+    };
+    // 卡片 1 仍在执行中（未收到 tool_call_update completed），不能提前绑定
+    let unaccepted = twin_card("agy-tool-unaccepted", 1_796_182_000_100);
+    // 卡片 2 已受理（_agySpawnAccepted: true），应绑定 child_native
+    let mut accepted = twin_card("agy-tool-accepted", 1_796_182_000_200);
+    accepted["_agySpawnAccepted"] = json!(true);
+    accepted["_agySpawnCompletedAtMs"] = json!(1_796_182_001_000u64);
+    let mut turns = vec![make_turn(
+        "agy-turn-active",
+        Some("inProgress"),
+        Some(1_796_182_000_000),
+        vec![
+            user_msg_item("u-1", "检查并行子代理", None),
+            unaccepted,
+            accepted,
+        ],
+    )];
 
     let changed = bind_managed_turn_subagents(
         parent_native,
@@ -1594,27 +1532,23 @@ fn active_turn_skips_unaccepted_sibling_and_parent_failure_preserves_accepted_sp
     assert_eq!(turns[0]["items"][2]["_agySubagentNativeId"], child_native);
 
     // 父轮次失败收尾时，已受理但尚未绑定的子代理卡片不得被误改成 failed；未受理卡片则照常收尾为 failed
-    let mut fail_turn = json!({
-        "id": "agy-turn-fail",
-        "status": "inProgress",
-        "items": [
-            {
-                "id": "agy-tool-pending",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "displayStatus": "active",
-                "status": "inProgress"
-            },
-            {
-                "id": "agy-tool-accepted-unbound",
-                "type": "collabAgentToolCall",
-                "source": "antigravity",
-                "displayStatus": "active",
-                "status": "inProgress",
-                "_agySpawnAccepted": true
-            }
-        ]
-    });
+    let mut accepted_unbound = collab_card(
+        "agy-tool-accepted-unbound",
+        None,
+        None,
+        "active",
+        Some("inProgress"),
+    );
+    accepted_unbound["_agySpawnAccepted"] = json!(true);
+    let mut fail_turn = make_turn(
+        "agy-turn-fail",
+        Some("inProgress"),
+        None,
+        vec![
+            collab_card("agy-tool-pending", None, None, "active", Some("inProgress")),
+            accepted_unbound,
+        ],
+    );
     projection::finalize_turn_items(&mut fail_turn, true, false, 1_796_182_010_000);
     assert_eq!(fail_turn["items"][0]["status"], "failed");
     assert_eq!(
@@ -1643,71 +1577,21 @@ async fn interrupted_card_excluded_and_incomplete_discovery_blocks_status_writeb
     let parent_native = "55555555-5555-4555-8555-555555555555";
     let child_native = "66666666-6666-4666-8666-666666666666";
     let parent_tid = format!("antigravity-{parent_native}");
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(empty_root.clone());
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            Conversation {
-                backend: "antigravity".to_owned(),
-                id: parent_tid.clone(),
-                native_id: parent_native.to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig::default(),
-                title: "Incomplete Discovery Parent".to_owned(),
-                model: "gemini-4-neon".to_owned(),
-                effort: "xhigh".to_owned(),
-                permission_mode: None,
-                permission_revision: 0,
-                available_modes: Vec::new(),
-                created_at: 1_796_182_000_000,
-                updated_at: 1_796_182_000_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-inc".to_owned(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: Default::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-1",
-                    "status": "completed",
-                    "items": [{
-                        "id": "agy-tool-bound",
-                        "type": "collabAgentToolCall",
-                        "source": "antigravity",
-                        "displayStatus": "active",
-                        "status": "inProgress",
-                        "_agySubagentNativeId": child_native
-                    }]
-                })]
-                .into(),
-            },
-        );
-    }
+    let mut conv = make_test_parent_conversation(&parent_tid, parent_native, dir.path(), false);
+    conv.title = "Incomplete Discovery Parent".to_owned();
+    conv.created_at = 1_796_182_000_000;
+    conv.updated_at = 1_796_182_000_000;
+    conv.edit_history_head = "agy-head-inc".to_owned();
+    let mut bound_card = collab_card("agy-tool-bound", None, None, "active", Some("inProgress"));
+    bound_card["_agySubagentNativeId"] = json!(child_native);
+    conv.turns = vec![make_turn(
+        "agy-turn-1",
+        Some("completed"),
+        None,
+        vec![bound_card],
+    )]
+    .into();
+    let service = open_service_with_parent(dir.path(), Some(empty_root.clone()), conv).await;
     // 写入含损坏行的父转录以触发 discovery.complete = false
     let logs = empty_root
         .join("antigravity-cli/brain")
@@ -1919,46 +1803,26 @@ fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subag
         [],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![
+    for (cid, title, ts) in [
+        (
             workflow_child,
-            parent_native,
             "Workflow 检查节点",
-            "2026-12-06T01:05:05.500Z"
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![
-            rewound_child,
-            parent_native,
-            "被回退的子代理",
-            "2026-12-06T01:00:03Z"
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![
+            "2026-12-06T01:05:05.500Z",
+        ),
+        (rewound_child, "被回退的子代理", "2026-12-06T01:00:03Z"),
+        (
             rewound_wf_child,
-            parent_native,
             "被回退的 Workflow",
-            "2026-12-06T01:00:05Z"
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
-        rusqlite::params![
-            ghost_wf_child,
-            parent_native,
-            "无盘文件幽灵节点",
-            "2026-12-06T01:05:06Z"
-        ],
-    )
-    .unwrap();
+            "2026-12-06T01:00:05Z",
+        ),
+        (ghost_wf_child, "无盘文件幽灵节点", "2026-12-06T01:05:06Z"),
+    ] {
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+            rusqlite::params![cid, parent_native, title, ts],
+        )
+        .unwrap();
+    }
     drop(conn);
 
     let parent_tid = format!("antigravity-{parent_native}");
@@ -2213,56 +2077,47 @@ fn agy_test_uuid(tag: u32, idx: usize) -> String {
     format!("{tag:08x}-0000-4000-8000-{idx:012}")
 }
 
-fn make_test_parent_conversation(
-    parent_tid: &str,
-    parent_native: &str,
-    cwd: &Path,
-    active: bool,
-) -> Conversation {
-    Conversation {
-        backend: "antigravity".to_owned(),
-        id: parent_tid.to_owned(),
-        native_id: parent_native.to_owned(),
-        project_id: Value::Null,
-        cwd: cwd.to_string_lossy().into_owned(),
-        linux_cwd: String::new(),
-        config: EnvConfig::default(),
-        title: "AGY-014 Test Parent".to_owned(),
-        model: "gemini-4-neon".to_owned(),
-        effort: "xhigh".to_owned(),
-        permission_mode: None,
-        permission_revision: 0,
-        available_modes: Vec::new(),
-        created_at: 1_797_000_000_000,
-        updated_at: 1_797_000_001_000,
-        pinned: false,
-        unread: false,
-        deleted: false,
-        discovered: false,
-        history_loaded: true,
-        local_transcript_mtime_ms: 0,
-        local_transcript_len: 0,
-        local_projection_version: super::super::TRANSCRIPT_PROJECTION_VERSION,
-        observed_checkpoint_step: None,
-        observed_usage_step: None,
-        edit_history_head: "agy-head-014".to_owned(),
-        token_usage: Value::Null,
-        goal: Value::Null,
-        supports_native_goal: None,
-        supports_native_fork: None,
-        supports_native_fork_history: None,
-        supports_native_side: None,
-        forked_from: None,
-        side: None,
-        remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
-        active_turn_id: active.then(|| "agy-turn-live".to_owned()),
-        passive_wakeup: Default::default(),
-        compaction: json!({ "state": "idle" }),
-        compaction_model_restore: None,
-        superseded_native_ids: Vec::new(),
-        rewound_transcript_len: None,
-        last_turn_outcome: Value::Null,
-        turns: Vec::new().into(),
+fn append_spawn_steps(
+    rows: &mut Vec<Value>,
+    step: &mut u64,
+    spawns: &[(String, String, u64, bool)],
+    reply_body: &str,
+) {
+    for (child_native, role, spawn_sec, has_reply) in spawns {
+        rows.push(json!({
+            "step_index": *step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": agy_test_ts(*spawn_sec),
+            "model": "gemini-4-neon-xhigh",
+            "tool_calls": [{
+                "name": "invoke_subagent",
+                "args": { "Role": format!("\"{role}\""), "TypeName": "\"research\"" }
+            }]
+        }));
+        *step += 1;
+        rows.push(json!({
+            "step_index": *step,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": agy_test_ts(*spawn_sec),
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_native}\"}}")
+        }));
+        *step += 1;
+        if *has_reply {
+            let reply_ts = agy_test_ts(spawn_sec.saturating_add(1));
+            rows.push(json!({
+                "step_index": *step,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": reply_ts,
+                "content": envelope(&reply_ts, child_native, reply_body)
+            }));
+            *step += 1;
+        }
     }
 }
 
@@ -2292,42 +2147,7 @@ fn write_parent_spawns(
         }));
         step += 1;
     }
-    for (child_native, role, spawn_sec, has_reply) in children {
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": agy_test_ts(*spawn_sec),
-            "model": "gemini-4-neon-xhigh",
-            "tool_calls": [{
-                "name": "invoke_subagent",
-                "args": { "Role": format!("\"{role}\""), "TypeName": "\"research\"" }
-            }]
-        }));
-        step += 1;
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "GENERIC",
-            "status": "DONE",
-            "created_at": agy_test_ts(*spawn_sec),
-            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_native}\"}}")
-        }));
-        step += 1;
-        if *has_reply {
-            let reply_ts = agy_test_ts(spawn_sec.saturating_add(1));
-            rows.push(json!({
-                "step_index": step,
-                "source": "SYSTEM",
-                "type": "SYSTEM_MESSAGE",
-                "status": "DONE",
-                "created_at": reply_ts,
-                "content": envelope(&reply_ts, child_native, "任务已完成")
-            }));
-            step += 1;
-        }
-    }
+    append_spawn_steps(&mut rows, &mut step, children, "任务已完成");
     write_jsonl(root, parent_native, "transcript.jsonl", &rows);
 }
 
@@ -2349,64 +2169,82 @@ fn write_child_transcript_state(
         "content": envelope(&start_ts, parent_native, "执行子任务")
     })];
     let mut step = 1u64;
-    for (nested_id, role, nested_sec, has_reply) in nested_children {
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": agy_test_ts(*nested_sec),
-            "model": "gemini-4-neon-xhigh",
-            "tool_calls": [{
-                "name": "invoke_subagent",
-                "args": { "Role": format!("\"{role}\""), "TypeName": "\"research\"" }
-            }]
-        }));
-        step += 1;
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "GENERIC",
-            "status": "DONE",
-            "created_at": agy_test_ts(*nested_sec),
-            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{nested_id}\"}}")
-        }));
-        step += 1;
-        if *has_reply {
-            let reply_ts = agy_test_ts(nested_sec.saturating_add(1));
-            rows.push(json!({
-                "step_index": step,
-                "source": "SYSTEM",
-                "type": "SYSTEM_MESSAGE",
-                "status": "DONE",
-                "created_at": reply_ts,
-                "content": envelope(&reply_ts, nested_id, "子任务完成")
-            }));
-            step += 1;
-        }
-    }
+    append_spawn_steps(&mut rows, &mut step, nested_children, "子任务完成");
+    let mut tail = json!({
+        "step_index": step,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": agy_test_ts(start_sec.saturating_add(2)),
+        "model": "gemini-4-neon-high",
+    });
     if completed {
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": agy_test_ts(start_sec.saturating_add(2)),
-            "model": "gemini-4-neon-high",
-            "content": "完成"
-        }));
+        tail["content"] = json!("完成");
     } else {
-        rows.push(json!({
-            "step_index": step,
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "created_at": agy_test_ts(start_sec.saturating_add(2)),
-            "model": "gemini-4-neon-high",
-            "tool_calls": [{ "name": "read_file", "args": { "Path": "src/lib.rs" } }]
-        }));
+        tail["tool_calls"] = json!([{ "name": "read_file", "args": { "Path": "src/lib.rs" } }]);
     }
+    rows.push(tail);
     write_jsonl(root, child_native, "transcript.jsonl", &rows);
+}
+
+fn seed_done_children(
+    gemini_root: &Path,
+    parent_native: &str,
+    tag: u32,
+    count: usize,
+    name_prefix: &str,
+) -> Vec<(String, String, u64, bool)> {
+    let mut children = Vec::with_capacity(count);
+    for i in 1..=count {
+        let cid = agy_test_uuid(tag, i);
+        let sec = (i as u64) * 10;
+        write_child_transcript_state(gemini_root, parent_native, &cid, sec, true, &[]);
+        children.push((cid, format!("{name_prefix} {i}"), sec, true));
+    }
+    children
+}
+
+async fn open_agy014_parent(
+    dir: &Path,
+    test_gemini_root: Option<std::path::PathBuf>,
+    parent_tid: &str,
+    parent_native: &str,
+    active: bool,
+) -> std::sync::Arc<Antigravity> {
+    let conv = make_test_parent_conversation(parent_tid, parent_native, dir, active);
+    open_service_with_parent(dir, test_gemini_root, conv).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agy014_truncated_active_case(
+    dir: &Path,
+    gemini_root: std::path::PathBuf,
+    parent_tid: &str,
+    parent_native: &str,
+    limits: ScanLimits,
+    limit_text: &str,
+    expected_active_id: &str,
+    expected_completed: usize,
+    active_msg: &str,
+) -> Value {
+    let service = open_agy014_parent(dir, None, parent_tid, parent_native, true).await;
+    let related = service
+        .related_threads_impl_with_limits(parent_tid, Some(gemini_root), limits)
+        .await
+        .unwrap();
+    assert_eq!(related["subagentsComplete"], false);
+    assert!(
+        related["subagentsError"]
+            .as_str()
+            .is_some_and(|s| s.contains(limit_text))
+    );
+    let active = related["subagents"].as_array().unwrap();
+    assert_eq!(active.len(), 1, "{active_msg}");
+    assert_eq!(active[0]["nativeId"], expected_active_id);
+    let completed = related["completedSubagents"].as_array().unwrap();
+    assert_eq!(completed.len(), expected_completed);
+    assert_eq!(related["completedSubagentCount"], expected_completed);
+    related
 }
 
 #[tokio::test]
@@ -2420,30 +2258,16 @@ async fn agy_014_default_limits_discover_63_64_65_and_100_subagents_without_trun
         let parent_native = agy_test_uuid(0x0140 + total as u32, 0);
         let parent_tid = format!("antigravity-{parent_native}");
 
-        let mut children = Vec::with_capacity(total);
-        for i in 1..=total {
-            let child_id_str = agy_test_uuid(0x0140 + total as u32, i);
-            let sec = (i as u64) * 10;
-            write_child_transcript_state(
-                &gemini_root,
-                &parent_native,
-                &child_id_str,
-                sec,
-                true,
-                &[],
-            );
-            children.push((child_id_str, format!("Worker {i}"), sec, true));
-        }
+        let children = seed_done_children(
+            &gemini_root,
+            &parent_native,
+            0x0140 + total as u32,
+            total,
+            "Worker",
+        );
         write_parent_spawns(&gemini_root, &parent_native, &children, false);
-
-        let service = Antigravity::open_for_test(dir.path()).unwrap();
-        {
-            let mut saved = service.saved.lock().await;
-            saved.conversations.insert(
-                parent_tid.clone(),
-                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), false),
-            );
-        }
+        let service =
+            open_agy014_parent(dir.path(), None, &parent_tid, &parent_native, false).await;
 
         let related = service
             .related_threads_impl(&parent_tid, Some(gemini_root))
@@ -2478,26 +2302,13 @@ async fn agy_014_64_completed_plus_65th_active_returns_all_with_active_visible()
     let parent_native = agy_test_uuid(0x0141, 0);
     let parent_tid = format!("antigravity-{parent_native}");
 
-    let mut children = Vec::with_capacity(65);
-    for i in 1..=64 {
-        let cid = agy_test_uuid(0x0141, i);
-        let sec = (i as u64) * 10;
-        write_child_transcript_state(&gemini_root, &parent_native, &cid, sec, true, &[]);
-        children.push((cid, format!("Done Worker {i}"), sec, true));
-    }
+    let mut children = seed_done_children(&gemini_root, &parent_native, 0x0141, 64, "Done Worker");
     let active_65 = agy_test_uuid(0x0141, 65);
     write_child_transcript_state(&gemini_root, &parent_native, &active_65, 700, false, &[]);
     children.push((active_65.clone(), "Active Worker 65".to_owned(), 700, false));
     write_parent_spawns(&gemini_root, &parent_native, &children, false);
 
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
-        );
-    }
+    let service = open_agy014_parent(dir.path(), None, &parent_tid, &parent_native, true).await;
 
     let related = service
         .related_threads_impl(&parent_tid, Some(gemini_root))
@@ -2803,44 +2614,25 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
         let parent_native = agy_test_uuid(0x0145, 0);
         let parent_tid = format!("antigravity-{parent_native}");
 
-        let mut children = Vec::new();
-        for i in 1..=4 {
-            let cid = agy_test_uuid(0x0145, i);
-            let sec = (i as u64) * 10;
-            write_child_transcript_state(&gemini_root, &parent_native, &cid, sec, true, &[]);
-            children.push((cid, format!("Old Done {i}"), sec, true));
-        }
+        let mut children = seed_done_children(&gemini_root, &parent_native, 0x0145, 4, "Old Done");
         let live_last = agy_test_uuid(0x0145, 5);
         write_child_transcript_state(&gemini_root, &parent_native, &live_last, 50, false, &[]);
         children.push((live_last.clone(), "Tail Active".to_owned(), 50, false));
         write_parent_spawns(&gemini_root, &parent_native, &children, false);
 
-        let service = Antigravity::open_for_test(dir.path()).unwrap();
-        {
-            let mut saved = service.saved.lock().await;
-            saved.conversations.insert(
-                parent_tid.clone(),
-                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
-            );
-        }
-
-        let related = service
-            .related_threads_impl_with_limits(&parent_tid, Some(gemini_root), limits)
-            .await
-            .unwrap();
-        assert_eq!(related["subagentsComplete"], false);
-        assert!(
-            related["subagentsError"]
-                .as_str()
-                .is_some_and(|s| s.contains("3"))
-        );
-        let active = related["subagents"].as_array().unwrap();
-        assert_eq!(active.len(), 1, "活跃子智能体绝不能被旧完成项挤出");
-        assert_eq!(active[0]["nativeId"], live_last);
-        assert_eq!(active[0]["status"], "active");
-        let completed = related["completedSubagents"].as_array().unwrap();
-        assert_eq!(completed.len(), 2);
-        assert_eq!(related["completedSubagentCount"], 2);
+        let related = run_agy014_truncated_active_case(
+            dir.path(),
+            gemini_root,
+            &parent_tid,
+            &parent_native,
+            limits,
+            "3",
+            &live_last,
+            2,
+            "活跃子智能体绝不能被旧完成项挤出",
+        )
+        .await;
+        assert_eq!(related["subagents"][0]["status"], "active");
     }
 
     // 场景 B：4 个均无父回信，最早创建的 c1 仍在运行中，后续 c2/c3/c4 仅在子转录中已完成；
@@ -2872,36 +2664,21 @@ async fn agy_014_count_guardrail_protects_active_subagent_over_older_completed_e
             false,
         );
 
-        let service = Antigravity::open_for_test(dir.path()).unwrap();
-        {
-            let mut saved = service.saved.lock().await;
-            saved.conversations.insert(
-                parent_tid.clone(),
-                make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), true),
-            );
-        }
-
-        let related = service
-            .related_threads_impl_with_limits(&parent_tid, Some(gemini_root), limits)
-            .await
-            .unwrap();
-        assert_eq!(related["subagentsComplete"], false);
-        assert!(
-            related["subagentsError"]
-                .as_str()
-                .is_some_and(|s| s.contains("3"))
-        );
-        let active = related["subagents"].as_array().unwrap();
-        assert_eq!(
-            active.len(),
-            1,
-            "无父回信场景下最早的长寿命活跃项也应被抢救保留"
-        );
-        assert_eq!(active[0]["nativeId"], c1_live);
-        let completed = related["completedSubagents"].as_array().unwrap();
-        assert_eq!(completed.len(), 2);
-        assert_eq!(related["completedSubagentCount"], 2);
-        let completed_ids: Vec<&str> = completed
+        let related = run_agy014_truncated_active_case(
+            dir.path(),
+            gemini_root,
+            &parent_tid,
+            &parent_native,
+            limits,
+            "3",
+            &c1_live,
+            2,
+            "无父回信场景下最早的长寿命活跃项也应被抢救保留",
+        )
+        .await;
+        let completed_ids: Vec<&str> = related["completedSubagents"]
+            .as_array()
+            .unwrap()
             .iter()
             .map(|item| item["nativeId"].as_str().unwrap())
             .collect();
@@ -2915,31 +2692,18 @@ async fn agy_014_truncated_discovery_never_caches_as_complete_and_evicts_stale_c
     let gemini_root = dir.path().join("gemini-root");
     let parent_native = agy_test_uuid(0x0147, 0);
     let parent_tid = format!("antigravity-{parent_native}");
-    let c1 = agy_test_uuid(0x0147, 1);
-    let c2 = agy_test_uuid(0x0147, 2);
     let c3 = agy_test_uuid(0x0147, 3);
 
-    write_child_transcript_state(&gemini_root, &parent_native, &c1, 10, true, &[]);
-    write_child_transcript_state(&gemini_root, &parent_native, &c2, 20, true, &[]);
-    write_parent_spawns(
-        &gemini_root,
+    let mut children = seed_done_children(&gemini_root, &parent_native, 0x0147, 2, "Worker");
+    write_parent_spawns(&gemini_root, &parent_native, &children, false);
+    let service = open_agy014_parent(
+        dir.path(),
+        Some(gemini_root.clone()),
+        &parent_tid,
         &parent_native,
-        &[
-            (c1.clone(), "Worker 1".to_owned(), 10, true),
-            (c2.clone(), "Worker 2".to_owned(), 20, true),
-        ],
         false,
-    );
-
-    let service = Antigravity::open_for_test(dir.path()).unwrap();
-    *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    {
-        let mut saved = service.saved.lock().await;
-        saved.conversations.insert(
-            parent_tid.clone(),
-            make_test_parent_conversation(&parent_tid, &parent_native, dir.path(), false),
-        );
-    }
+    )
+    .await;
 
     let limits = ScanLimits {
         max_count: 2,
@@ -2964,16 +2728,8 @@ async fn agy_014_truncated_discovery_never_caches_as_complete_and_evicts_stale_c
 
     // 2) 父转录新增第 3 条触及上限：必须返回 subagentsComplete=false、不写缓存且驱逐旧完整缓存。
     write_child_transcript_state(&gemini_root, &parent_native, &c3, 30, true, &[]);
-    write_parent_spawns(
-        &gemini_root,
-        &parent_native,
-        &[
-            (c1, "Worker 1".to_owned(), 10, true),
-            (c2, "Worker 2".to_owned(), 20, true),
-            (c3, "Worker 3".to_owned(), 30, true),
-        ],
-        false,
-    );
+    children.push((c3, "Worker 3".to_owned(), 30, true));
+    write_parent_spawns(&gemini_root, &parent_native, &children, false);
     let second = service
         .related_threads_impl_with_limits(&parent_tid, None, limits)
         .await

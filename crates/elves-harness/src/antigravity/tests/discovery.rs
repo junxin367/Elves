@@ -164,41 +164,28 @@ async fn antigravity_admin_inspect_reload_and_rebind_native_id_safely() {
     let fake_gemini = tempfile::tempdir().unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
 
-    let write_transcript = |root: &Path, native_id: &str, lines: &[Value]| {
-        let logs_dir = root
-            .join("antigravity-cli")
-            .join("brain")
-            .join(native_id)
-            .join(".system_generated")
-            .join("logs");
-        std::fs::create_dir_all(&logs_dir).unwrap();
-        let content = lines
-            .iter()
-            .map(|v| serde_json::to_string(v).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        std::fs::write(logs_dir.join("transcript.jsonl"), content).unwrap();
-    };
+    let full_base_rows = [
+        json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"完整第一轮"}),
+        json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:00:02Z","content":"完整第一回复"}),
+        json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T09:05:00Z","content":"完整第二轮"}),
+        json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:05:02Z","content":"完整第二回复"}),
+    ];
 
     // 为原 nativeId ("audit") 与目标完整轨迹 ("full-native-48e9") 分别构造本地转录文件。
-    write_transcript(
+    write_transcript_rows(
         fake_gemini.path(),
         "audit",
+        "transcript.jsonl",
         &[
             json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T10:00:00Z","content":"旧分支消息"}),
             json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T10:00:02Z","content":"旧回复"}),
         ],
     );
-    write_transcript(
+    write_transcript_rows(
         fake_gemini.path(),
         "full-native-48e9",
-        &[
-            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"完整第一轮"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:00:02Z","content":"完整第一回复"}),
-            json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T09:05:00Z","content":"完整第二轮"}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:05:02Z","content":"完整第二回复"}),
-        ],
+        "transcript.jsonl",
+        &full_base_rows,
     );
     // 写入另一条会话占用 "occupied-native"，验证重绑禁止重复归属。
     {
@@ -236,76 +223,44 @@ async fn antigravity_admin_inspect_reload_and_rebind_native_id_safely() {
     );
 
     // 2. 重绑安全门禁校验：非法格式 / 同值 / 不存在 / 已被他会话占用 / 活跃中均拒绝。
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "../bad", None)
+    for (label, target, expected) in [
+        ("非法格式", "../bad", 400),
+        ("同值", "audit", 409),
+        ("不存在", "missing-id", 404),
+        ("已被他会话占用", "occupied-native", 409),
+    ] {
+        let err = ag
+            .admin_rebind_native_id(AUDIT_THREAD_ID, target, None)
             .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        400
-    );
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "audit", None)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        409
-    );
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "missing-id", None)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        404
-    );
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "occupied-native", None)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        409
-    );
+            .unwrap_err();
+        assert_api_status(&err, expected, &format!("重绑门禁({label})"));
+    }
     {
         let mut saved = ag.saved.lock().await;
         saved
             .conversations
-            .get_mut("antigravity-audit")
+            .get_mut(AUDIT_THREAD_ID)
             .unwrap()
             .active_turn_id = Some("busy-turn".into());
     }
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "full-native-48e9", None)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        409
-    );
+    let busy_err = ag
+        .admin_rebind_native_id(AUDIT_THREAD_ID, "full-native-48e9", None)
+        .await
+        .unwrap_err();
+    assert_api_status(&busy_err, 409, "活跃中拒绝重绑");
     {
         let mut saved = ag.saved.lock().await;
-        let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        let conv = saved.conversations.get_mut(AUDIT_THREAD_ID).unwrap();
         conv.active_turn_id = None;
         // 验证待发送队列非空时拒绝重绑（409），避免原队列误投到新轨迹。
         conv.remote_queue
             .enqueue(json!({ "prompt": "queued-old" }), 10);
     }
-    assert_eq!(
-        ag.admin_rebind_native_id("antigravity-audit", "full-native-48e9", None)
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        409
-    );
+    let queued_err = ag
+        .admin_rebind_native_id(AUDIT_THREAD_ID, "full-native-48e9", None)
+        .await
+        .unwrap_err();
+    assert_api_status(&queued_err, 409, "待发送队列非空拒绝重绑");
     {
         let mut saved = ag.saved.lock().await;
         let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
@@ -393,52 +348,35 @@ async fn antigravity_admin_inspect_reload_and_rebind_native_id_safely() {
     }
 
     // 4. 在线磁盘重载：转录新增第 3 轮后，不退出服务直接 reloadThreadFromDisk 即可同步到内存与磁盘。
-    write_transcript(
+    let mut full_three_rows = full_base_rows.to_vec();
+    full_three_rows.extend([
+        json!({"step_index":4,"type":"USER_INPUT","created_at":"2026-12-01T09:10:00Z","content":"新增第三轮"}),
+        json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:10:02Z","content":"新增第三回复"}),
+    ]);
+    let transcript_file = write_transcript_rows(
         fake_gemini.path(),
         "full-native-48e9",
-        &[
-            json!({"step_index":0,"type":"USER_INPUT","created_at":"2026-12-01T09:00:00Z","content":"完整第一轮"}),
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:00:02Z","content":"完整第一回复"}),
-            json!({"step_index":2,"type":"USER_INPUT","created_at":"2026-12-01T09:05:00Z","content":"完整第二轮"}),
-            json!({"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:05:02Z","content":"完整第二回复"}),
-            json!({"step_index":4,"type":"USER_INPUT","created_at":"2026-12-01T09:10:00Z","content":"新增第三轮"}),
-            json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T09:10:02Z","content":"新增第三回复"}),
-        ],
+        "transcript.jsonl",
+        &full_three_rows,
     );
     let reloaded = ag
-        .admin_reload_thread_from_disk("antigravity-audit")
+        .admin_reload_thread_from_disk(AUDIT_THREAD_ID)
         .await
         .unwrap();
     assert_eq!(reloaded["reloaded"], true);
     assert_eq!(reloaded["turnsCount"], 3);
     assert_eq!(
-        ag.conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .turns
-            .len(),
+        ag.conversation(AUDIT_THREAD_ID).await.unwrap().turns.len(),
         3
     );
 
     // 5. 磁盘转录缺失时，reloadThreadFromDisk 必须 Fail-Closed 返回 404 且完整保留现有 3 轮正文！
-    let transcript_file = fake_gemini
-        .path()
-        .join("antigravity-cli")
-        .join("brain")
-        .join("full-native-48e9")
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
     std::fs::remove_file(&transcript_file).unwrap();
-    assert_eq!(
-        ag.admin_reload_thread_from_disk("antigravity-audit")
-            .await
-            .unwrap_err()
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        404
-    );
+    let missing_reload = ag
+        .admin_reload_thread_from_disk(AUDIT_THREAD_ID)
+        .await
+        .unwrap_err();
+    assert_api_status(&missing_reload, 404, "转录缺失 reloadThreadFromDisk");
     assert_eq!(
         ag.conversation("antigravity-audit")
             .await
@@ -469,58 +407,60 @@ fn normalizes_windows_uri_and_wsl_acp_cwds() {
 
 #[test]
 fn extracts_models_efforts_modes_and_tier_from_real_acp_setup() {
+    let available_models: Vec<Value> = [
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]
+    .into_iter()
+    .map(|(id, name)| json!({ "modelId": id, "name": name }))
+    .collect();
+    let available_modes: Vec<Value> = [
+        ("default", "Default"),
+        ("accept-edits", "Accept edits"),
+        ("auto", "Auto"),
+        ("plan", "Plan"),
+    ]
+    .into_iter()
+    .map(|(id, name)| json!({ "id": id, "name": name }))
+    .collect();
+    let select_opt = |id: &str, current: &str, items: &[(&str, &str)]| {
+        let options: Vec<Value> = items
+            .iter()
+            .map(|(value, name)| json!({ "value": value, "name": name }))
+            .collect();
+        json!({ "id": id, "category": id, "type": "select", "currentValue": current, "options": options })
+    };
+    let config_options = vec![
+        select_opt(
+            "model",
+            "gemini-4-neon",
+            &[
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("claude-opus-5-5", "Claude Opus 5.5"),
+                ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+            ],
+        ),
+        select_opt(
+            "thought_level",
+            "high",
+            &[
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "Extra"),
+            ],
+        ),
+    ];
     let setup = json!({
         "sessionId": "s1",
-        "models": {
-            "availableModels": [
-                { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
-                { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
-                { "modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)" },
-                { "modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)" },
-                { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" },
-                { "modelId": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)" }
-            ],
-            "currentModelId": "gemini-4-neon-high"
-        },
-        "modes": {
-            "currentModeId": "default",
-            "availableModes": [
-                { "id": "default", "name": "Default" },
-                { "id": "accept-edits", "name": "Accept edits" },
-                { "id": "auto", "name": "Auto" },
-                { "id": "plan", "name": "Plan" }
-            ]
-        },
-        "configOptions": [
-            {
-                "id": "model",
-                "category": "model",
-                "type": "select",
-                "currentValue": "gemini-4-neon",
-                "options": [
-                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
-                    { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" },
-                    { "value": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)" }
-                ]
-            },
-            {
-                "id": "thought_level",
-                "category": "thought_level",
-                "type": "select",
-                "currentValue": "high",
-                "options": [
-                    { "value": "low", "name": "Low" },
-                    { "value": "medium", "name": "Medium" },
-                    { "value": "high", "name": "High" },
-                    { "value": "xhigh", "name": "Extra" }
-                ]
-            }
-        ],
-        "_meta": {
-            "antigravity": {
-                "tier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
-            }
-        }
+        "models": { "availableModels": available_models, "currentModelId": "gemini-4-neon-high" },
+        "modes": { "currentModeId": "default", "availableModes": available_modes },
+        "configOptions": config_options,
+        "_meta": { "antigravity": { "tier": { "id": "g1-pro-tier", "name": "Google AI Pro" } } }
     });
     let normalized = projection::normalize_models_from_setup(&setup);
     assert_eq!(normalized["backend"], "antigravity");
@@ -792,66 +732,20 @@ async fn set_permissions_response_includes_instance_id_and_applies_to() {
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-perm-test-1";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
+    let cfg = default_local_env_config();
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.into(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.into(),
-                native_id: "perm-test-1".into(),
-                project_id: Value::Null,
-                cwd: r"C:\work".into(),
-                linux_cwd: String::new(),
-                config: cfg.clone(),
-                title: "Perm Test".into(),
-                model: String::new(),
-                effort: String::new(),
-                permission_mode: Some("default".into()),
-                permission_revision: 0,
-                available_modes: vec![
-                    "default".into(),
-                    "accept-edits".into(),
-                    "auto".into(),
-                    "bypassPermissions".into(),
-                ],
-                created_at: 1,
-                updated_at: 1,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: 0,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-0".into(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: Vec::new().into(),
-            },
-        );
+        let mut conv = test_conversation(id, "perm-test-1", cfg.clone());
+        conv.cwd = r"C:\work".into();
+        conv.title = "Perm Test".into();
+        conv.available_modes = vec![
+            "default".into(),
+            "accept-edits".into(),
+            "auto".into(),
+            "bypassPermissions".into(),
+        ];
+        conv.local_projection_version = 0;
+        conv.edit_history_head = "agy-head-0".into();
+        ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
     let detail = ag.detail_authorized(id, None).await.unwrap();
     assert_eq!(detail["thread"]["instanceId"], "antigravity:local");
@@ -869,68 +763,22 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-naming-1";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.into(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.into(),
-                native_id: "naming-1".into(),
-                project_id: Value::Null,
-                cwd: r"C:\work".into(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "检查自动命名为什么失败".into(),
-                model: String::new(),
-                effort: String::new(),
-                permission_mode: Some("default".into()),
-                permission_revision: 0,
-                available_modes: vec!["default".into()],
-                created_at: 1,
-                updated_at: 1,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: 0,
-                observed_checkpoint_step: None,
-        observed_usage_step: None,
-                edit_history_head: "agy-head-1".into(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-            last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "t1",
-                    "status": "completed",
-                    "items": [
-                        { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "检查自动命名为什么失败" }] },
-                        { "id": "a1", "type": "agentMessage", "text": "已定位" }
-                    ]
-                })].into(),
-            },
-        );
+        let mut conv = test_conversation(id, "naming-1", default_local_env_config());
+        conv.cwd = r"C:\work".into();
+        conv.title = "检查自动命名为什么失败".into();
+        conv.local_projection_version = 0;
+        conv.edit_history_head = "agy-head-1".into();
+        conv.turns = vec![json!({
+            "id": "t1",
+            "status": "completed",
+            "items": [
+                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "检查自动命名为什么失败" }] },
+                { "id": "a1", "type": "agentMessage", "text": "已定位" }
+            ]
+        })]
+        .into();
+        ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
     let ctx = ag.naming_context(id, true).await.unwrap();
     assert_eq!(ctx["eligible"], true);
@@ -956,10 +804,7 @@ async fn naming_context_and_rename_expected_name_support_antigravity() {
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        stale.downcast_ref::<ApiError>().map(|e| e.status_code()),
-        Some(409)
-    );
+    assert_api_status(&stale, 409, "迟到 expectedName 应拒绝覆盖");
     // 已有自定义标题后，初始自动命名 eligible 为 false。
     let ctx_after = ag.naming_context(id, true).await.unwrap();
     assert_eq!(ctx_after["eligible"], false);
@@ -970,67 +815,22 @@ async fn handle_session_update_delivers_streaming_reply_to_final_thread_id() {
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-final-stream-1";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.into(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.into(),
-                native_id: "final-stream-1".into(),
-                project_id: Value::Null,
-                cwd: r"C:\work".into(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "Antigravity 会话".into(),
-                model: String::new(),
-                effort: String::new(),
-                permission_mode: Some("default".into()),
-                permission_revision: 0,
-                available_modes: vec!["default".into()],
-                created_at: 1,
-                updated_at: 1,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: 0,
-                observed_checkpoint_step: None,
-        observed_usage_step: None,
-                edit_history_head: "agy-head-1".into(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: Some("agy-turn-1".into()),
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-            last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-1",
-                    "status": "inProgress",
-                    "items": [
-                        { "id": "agy-turn-1-user", "type": "userMessage", "content": [{ "type": "text", "text": "hello" }] }
-                    ]
-                })].into(),
-            },
-        );
+        let mut conv = test_conversation(id, "final-stream-1", default_local_env_config());
+        conv.cwd = r"C:\work".into();
+        conv.title = "Antigravity 会话".into();
+        conv.local_projection_version = 0;
+        conv.edit_history_head = "agy-head-1".into();
+        conv.active_turn_id = Some("agy-turn-1".into());
+        conv.turns = vec![json!({
+            "id": "agy-turn-1",
+            "status": "inProgress",
+            "items": [
+                { "id": "agy-turn-1-user", "type": "userMessage", "content": [{ "type": "text", "text": "hello" }] }
+            ]
+        })]
+        .into();
+        ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
     ag.handle_session_update(
         id,
@@ -1115,72 +915,32 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-status-sync";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
+    let cfg = default_local_env_config();
     let inst_id = cfg.instance_id();
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.to_owned(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.to_owned(),
-                native_id: "native-status-sync".to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "状态图标测试".to_owned(),
-                model: "gemini-3-pro".to_owned(),
-                effort: String::new(),
-                permission_mode: Some("default".to_owned()),
-                permission_revision: 1,
-                available_modes: vec!["default".to_owned()],
-                created_at: 1_700_000_000_000,
-                updated_at: 1_700_000_010_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: String::new(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-failed",
-                    "status": "failed",
-                    "turnCompletedAtMs": 1_700_000_010_000u64,
-                    "error": {
-                        "source": "antigravity",
-                        "nativeMessage": "RESOURCE_EXHAUSTED",
-                        "message": "Weekly quota exhausted"
-                    }
-                })]
-                .into(),
-            },
-        );
+        let mut conv = test_conversation(id, "native-status-sync", cfg);
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.title = "状态图标测试".into();
+        conv.model = "gemini-3-pro".into();
+        conv.permission_revision = 1;
+        conv.created_at = 1_700_000_000_000;
+        conv.updated_at = 1_700_000_010_000;
+        conv.turns = vec![json!({
+            "id": "agy-turn-failed",
+            "status": "failed",
+            "turnCompletedAtMs": 1_700_000_010_000u64,
+            "error": {
+                "source": "antigravity",
+                "nativeMessage": "RESOURCE_EXHAUSTED",
+                "message": "Weekly quota exhausted"
+            }
+        })]
+        .into();
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(id.to_owned(), conv);
     }
 
     // 1) 空闲失败轮次即使已读，侧栏也持续投影 lastTurnOutcome(rateLimit) 与 priority.attentionState = error。
@@ -1253,42 +1013,22 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
     ] {
         std::fs::write(conv_dir.join(name), b"").unwrap();
     }
-    let db_path = cli_dir.join("conversation_summaries.db");
     {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-                 CREATE TABLE conversation_summaries (
-                    conversation_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL DEFAULT '',
-                    preview TEXT NOT NULL DEFAULT '',
-                    step_count INTEGER NOT NULL DEFAULT 0,
-                    last_modified_time DATETIME NOT NULL,
-                    workspace_uris TEXT NOT NULL DEFAULT '',
-                    parent_conversation_id TEXT NOT NULL DEFAULT '',
-                    nesting_depth INTEGER NOT NULL DEFAULT 0,
-                    app_data_dir TEXT NOT NULL DEFAULT ''
-                 );",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+        let conn = crate::tests::open_agy_discovery_summaries_db(&cli_dir, true);
+        let rows = [
+            // 正常顶层会话与回退预览标题会话
+            (
                 "sess-top-1",
                 "顶层标题",
                 "旧预览",
-                12,
+                12i64,
                 "2026-12-02 10:00:00.1234567+00:00",
                 r#"["file:///e%3A/demo/project"]"#,
                 "",
-                0,
-                "antigravity-cli"
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+                0i64,
+                "antigravity-cli",
+            ),
+            (
                 "sess-preview-2",
                 "",
                 "回退预览标题",
@@ -1297,14 +1037,10 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
                 r#"["file:///E:/demo/other%20dir"]"#,
                 "",
                 0,
-                ""
-            ],
-        )
-        .unwrap();
-        // 子代理必须排除。
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+                "",
+            ),
+            // 子代理必须排除。
+            (
                 "sess-subagent-3",
                 "子代理",
                 "",
@@ -1313,14 +1049,10 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
                 r#"["file:///E:/demo/project"]"#,
                 "sess-top-1",
                 1,
-                "antigravity-cli"
-            ],
-        )
-        .unwrap();
-        // 0 步且无标题/预览的空壳行必须排除。
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+                "antigravity-cli",
+            ),
+            // 0 步且无标题/预览的空壳行必须排除。
+            (
                 "sess-empty-4",
                 "",
                 "",
@@ -1329,14 +1061,10 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
                 "",
                 "",
                 0,
-                "antigravity-cli"
-            ],
-        )
-        .unwrap();
-        // 桌面 App 专用目录行不得混入 CLI 默认目录发现结果。
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+                "antigravity-cli",
+            ),
+            // 桌面 App 专用目录行不得混入 CLI 默认目录发现结果。
+            (
                 "sess-desktop-5",
                 "桌面会话",
                 "",
@@ -1345,14 +1073,10 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
                 r#"["file:///E:/demo/project"]"#,
                 "",
                 0,
-                "antigravity"
-            ],
-        )
-        .unwrap();
-        // 磁盘已删的幽灵索引行必须排除。
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            rusqlite::params![
+                "antigravity",
+            ),
+            // 磁盘已删的幽灵索引行必须排除。
+            (
                 "sess-missing-6",
                 "已删幽灵",
                 "",
@@ -1361,22 +1085,22 @@ async fn discovery_reads_local_sqlite_summaries_without_spawning_acp() {
                 r#"["file:///E:/demo/project"]"#,
                 "",
                 0,
-                "antigravity-cli"
-            ],
-        )
-        .unwrap();
+                "antigravity-cli",
+            ),
+        ];
+        for (cid, title, preview, steps, mtime, uris, parent, depth, app_dir) in rows {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    cid, title, preview, steps, mtime, uris, parent, depth, app_dir
+                ],
+            )
+            .unwrap();
+        }
     }
     *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        // 故意指向不存在的可执行文件：若尝试启动 agy acp 必然报错，借此证明 100% 纯只读。
-        executable: dir
-            .path()
-            .join("missing-agy.exe")
-            .to_string_lossy()
-            .into_owned(),
-    };
+    // 故意指向不存在的可执行文件：若尝试启动 agy acp 必然报错，借此证明 100% 纯只读。
+    let cfg = missing_agy_env_config(dir.path());
     let sidebar = json!({
         "projects": [{ "id": "proj-1", "cwd": r"E:\demo\project" }],
         "recent": [],
@@ -1426,15 +1150,7 @@ async fn discovery_handles_missing_or_corrupt_sqlite_safely_with_cooldown() {
     let gemini_root = dir.path().join("empty-gemini");
     std::fs::create_dir_all(&gemini_root).unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: dir
-            .path()
-            .join("missing-agy.exe")
-            .to_string_lossy()
-            .into_owned(),
-    };
+    let cfg = missing_agy_env_config(dir.path());
     let sidebar = json!({ "projects": [], "recent": [], "pinnedThreads": [] });
 
     // 1) 未初始化的全新环境（无 conversation_summaries.db）应静默返回空列表而非报错。
@@ -1473,22 +1189,7 @@ async fn discovery_imports_app_sessions_and_reports_partial_directory_failure() 
             b"",
         )
         .unwrap();
-        let conn =
-            rusqlite::Connection::open(product_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                    conversation_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL DEFAULT '',
-                    preview TEXT NOT NULL DEFAULT '',
-                    step_count INTEGER NOT NULL DEFAULT 0,
-                    last_modified_time DATETIME NOT NULL,
-                    workspace_uris TEXT NOT NULL DEFAULT '',
-                    parent_conversation_id TEXT NOT NULL DEFAULT '',
-                    nesting_depth INTEGER NOT NULL DEFAULT 0,
-                    app_data_dir TEXT NOT NULL DEFAULT ''
-                 );",
-        )
-        .unwrap();
+        let conn = crate::tests::open_agy_discovery_summaries_db(&product_dir, false);
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (?1,?2,'',3,'2026-12-02 10:00:00+00:00','','',0,?3)",
             rusqlite::params![id, title, product],
@@ -1501,15 +1202,7 @@ async fn discovery_imports_app_sessions_and_reports_partial_directory_failure() 
     std::fs::create_dir_all(ide_db.parent().unwrap()).unwrap();
     std::fs::write(&ide_db, b"not-a-sqlite-file").unwrap();
     *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: dir
-            .path()
-            .join("missing-agy.exe")
-            .to_string_lossy()
-            .into_owned(),
-    };
+    let cfg = missing_agy_env_config(dir.path());
     let sidebar = json!({ "projects": [], "recent": [], "pinnedThreads": [] });
 
     assert!(ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap());
@@ -1566,37 +1259,15 @@ async fn discovery_canonicalizes_legacy_desktop_project_id_and_handles_persist_f
     std::fs::create_dir_all(&conv_dir).unwrap();
     std::fs::write(conv_dir.join("sess-proj-1.db"), b"").unwrap();
     {
-        let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                    conversation_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL DEFAULT '',
-                    preview TEXT NOT NULL DEFAULT '',
-                    step_count INTEGER NOT NULL DEFAULT 0,
-                    last_modified_time DATETIME NOT NULL,
-                    workspace_uris TEXT NOT NULL DEFAULT '',
-                    parent_conversation_id TEXT NOT NULL DEFAULT '',
-                    nesting_depth INTEGER NOT NULL DEFAULT 0,
-                    app_data_dir TEXT NOT NULL DEFAULT ''
-                 );
-                 INSERT INTO conversation_summaries VALUES (
-                    'sess-proj-1', '项目归组测试', '', 2,
-                    '2026-12-02 10:00:00+00:00',
-                    '[\"file:///E:/demo/shared\"]', '', 0, 'antigravity-cli'
-                 );",
+        let conn = crate::tests::open_agy_discovery_summaries_db(&cli_dir, false);
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sess-proj-1','项目归组测试','',2,'2026-12-02 10:00:00+00:00','[\"file:///E:/demo/shared\"]','',0,'antigravity-cli')",
+            [],
         )
         .unwrap();
     }
     *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: dir
-            .path()
-            .join("missing-agy.exe")
-            .to_string_lossy()
-            .into_owned(),
-    };
+    let cfg = missing_agy_env_config(dir.path());
 
     // 1) 启动期仅有 desktopProjectId，随后正式 sidebar 拥有规范 serverProjectId：
     //    merge_sidebar_instances 须映射到规范 id 并挂入 project.threads；下次发现同步升级持久化 project_id。
@@ -1720,90 +1391,56 @@ async fn run_prewarm_after_pty_ready_waits_for_signal_and_skips_when_dropped() {
 async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
     let dir = tempfile::tempdir().unwrap();
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
-    let old_conv: Conversation = serde_json::from_value(json!({
-        "id": "antigravity-old-wsl",
-        "nativeId": "old-wsl-native",
-        "projectId": null,
-        "cwd": "/home/junes/work",
-        "linuxCwd": "/home/junes/work",
-        "config": {
-            "distribution": "claude-us",
-            "user": "junes",
-            "executable": "/home/junes/.local/bin/agy"
-        },
-        "title": "旧 WSL 会话",
-        "model": "gemini-4-neon",
-        "effort": "high",
-        "permissionMode": "default",
-        "createdAt": 1000,
-        "updatedAt": 2000,
-        "pinned": false,
-        "unread": false,
-        "deleted": false,
-        "historyLoaded": true,
-        "activeTurnId": null,
-        "turns": []
-    }))
-    .unwrap();
-    let active_conv: Conversation = serde_json::from_value(json!({
-        "id": "antigravity-new-wsl",
-        "nativeId": "new-wsl-native",
-        "projectId": null,
-        "cwd": "/home/junes/work",
-        "linuxCwd": "/home/junes/work",
-        "config": {
-            "distribution": "wsl-cc-us",
-            "user": "junes",
-            "executable": "/home/junes/.local/bin/agy"
-        },
-        "title": "现存 WSL 会话",
-        "model": "gemini-4-neon",
-        "effort": "high",
-        "permissionMode": "default",
-        "createdAt": 1000,
-        "updatedAt": 2000,
-        "pinned": false,
-        "unread": false,
-        "deleted": false,
-        "historyLoaded": true,
-        "activeTurnId": null,
-        "turns": []
-    }))
-    .unwrap();
+    let wsl_conv = |id: &str, native_id: &str, dist: &str, title: &str| {
+        let mut conv = test_conversation(
+            id,
+            native_id,
+            EnvConfig {
+                distribution: dist.into(),
+                user: "junes".into(),
+                executable: "/home/junes/.local/bin/agy".into(),
+            },
+        );
+        conv.cwd = "/home/junes/work".into();
+        conv.linux_cwd = "/home/junes/work".into();
+        conv.title = title.into();
+        conv.model = "gemini-4-neon".into();
+        conv.effort = "high".into();
+        conv.available_modes.clear();
+        conv.local_projection_version = 0;
+        conv.compaction = Value::Null;
+        conv.created_at = 1000;
+        conv.updated_at = 2000;
+        conv
+    };
     {
         let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(old_conv.id.clone(), old_conv);
-        saved
-            .conversations
-            .insert(active_conv.id.clone(), active_conv);
+        for conv in [
+            wsl_conv(
+                "antigravity-old-wsl",
+                "old-wsl-native",
+                "claude-us",
+                "旧 WSL 会话",
+            ),
+            wsl_conv(
+                "antigravity-new-wsl",
+                "new-wsl-native",
+                "wsl-cc-us",
+                "现存 WSL 会话",
+            ),
+        ] {
+            saved.conversations.insert(conv.id.clone(), conv);
+        }
     }
     let environments = vec![
-        crate::preferences::Environment {
-            id: "local".into(),
-            label: "本机".into(),
-            distribution: String::new(),
-            user: String::new(),
-            home: "C:\\Users\\junes".into(),
-            claude_executable: String::new(),
-            executables: BTreeMap::new(),
-            configured: false,
-            error: None,
-            codex_home: String::new(),
-            claude_home: String::new(),
-        },
-        crate::preferences::Environment {
-            id: "wsl:wsl-cc-us".into(),
-            label: "WSL · wsl-cc-us".into(),
-            distribution: "wsl-cc-us".into(),
-            user: "junes".into(),
-            home: "/home/junes".into(),
-            claude_executable: String::new(),
-            executables: BTreeMap::new(),
-            configured: false,
-            error: None,
-            codex_home: String::new(),
-            claude_home: String::new(),
-        },
+        test_environment("local", "本机", "", "", "C:\\Users\\junes"),
+        test_environment(
+            "wsl:wsl-cc-us",
+            "WSL · wsl-cc-us",
+            "wsl-cc-us",
+            "junes",
+            "/home/junes",
+        ),
     ];
     let mut instances = crate::instances::catalog(&environments);
     ag.add_known_instances(&environments, &mut instances).await;

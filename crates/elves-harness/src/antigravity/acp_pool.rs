@@ -1346,10 +1346,15 @@ impl AcpPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
     use std::sync::atomic::AtomicUsize;
 
     fn mock_host_client() -> Arc<AcpClient> {
         AcpClient::test_closed_writer()
+    }
+
+    fn new_pool() -> Arc<AcpPool> {
+        AcpPool::new(Arc::new(Notify::new()))
     }
 
     fn key(inst: &str, cwd: &str, skip: bool) -> HostKey {
@@ -1363,10 +1368,119 @@ mod tests {
         }
     }
 
+    fn mock_bundle(key: HostKey, client: Arc<AcpClient>) -> ReadyHostBundle {
+        ReadyHostBundle {
+            key,
+            client,
+            init: Value::Null,
+            auth: Value::Null,
+            gemini_root: None,
+            account: None,
+        }
+    }
+
+    async fn acquire_mock(
+        pool: &Arc<AcpPool>,
+        host_key: &HostKey,
+        exclude_dirty: Option<&str>,
+        spawns: Option<&Arc<AtomicUsize>>,
+    ) -> (HostSlotReservation, bool) {
+        acquire_mock_for_session_inner(pool, host_key, exclude_dirty, None, spawns).await
+    }
+
+    async fn acquire_mock_for_session(
+        pool: &Arc<AcpPool>,
+        host_key: &HostKey,
+        target_native: Option<&str>,
+        spawns: Option<&Arc<AtomicUsize>>,
+    ) -> (HostSlotReservation, bool) {
+        acquire_mock_for_session_inner(pool, host_key, None, target_native, spawns).await
+    }
+
+    async fn acquire_mock_for_session_inner(
+        pool: &Arc<AcpPool>,
+        host_key: &HostKey,
+        exclude_dirty: Option<&str>,
+        target_native: Option<&str>,
+        spawns: Option<&Arc<AtomicUsize>>,
+    ) -> (HostSlotReservation, bool) {
+        pool.acquire_or_spawn_for_session(
+            host_key.clone(),
+            exclude_dirty,
+            target_native,
+            None,
+            || {
+                let counter = spawns.cloned();
+                let k = host_key.clone();
+                async move {
+                    if let Some(s) = counter {
+                        s.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(mock_bundle(k, mock_host_client()))
+                }
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn spawn_concurrent_acquire(
+        pool: &Arc<AcpPool>,
+        host_key: &HostKey,
+        spawns: Option<&Arc<AtomicUsize>>,
+        delay: Option<Duration>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<(HostSlotReservation, bool)>> {
+        let p = pool.clone();
+        let k = host_key.clone();
+        let counter = spawns.cloned();
+        tokio::spawn(async move {
+            p.acquire_or_spawn(k.clone(), None, None, || {
+                let s = counter.clone();
+                let k_inner = k.clone();
+                async move {
+                    if let Some(c) = s {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
+                    Ok(mock_bundle(k_inner, mock_host_client()))
+                }
+            })
+            .await
+        })
+    }
+
+    async fn spawn_delayed_exit_bundle(host_key: HostKey, delay_ms: u64) -> ReadyHostBundle {
+        let script = format!(
+            "process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => process.exit(0), {delay_ms}));"
+        );
+        let mut cmd = crate::process::hidden_tokio_command("node");
+        cmd.args(["-e", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let client = AcpClient::spawn_command_multiplexed(cmd).await.unwrap();
+        mock_bundle(host_key, client)
+    }
+
+    async fn register_prewarmed_bundle(
+        pool: &Arc<AcpPool>,
+        bundle: ReadyHostBundle,
+    ) -> HostSlotReservation {
+        let (res, _) = pool
+            .acquire_or_spawn(bundle.key.clone(), None, Some(bundle), || async {
+                unreachable!()
+            })
+            .await
+            .unwrap();
+        res
+    }
+
     #[tokio::test]
     async fn pool_reuses_same_key_isolates_different_keys_and_rotates_on_dirty_or_history_limit() {
-        let notify = Arc::new(Notify::new());
-        let pool = AcpPool::new(notify);
+        let pool = new_pool();
         let spawns = Arc::new(AtomicUsize::new(0));
 
         let k1 = key("antigravity:local", "e:\\proj-a", true);
@@ -1374,24 +1488,7 @@ mod tests {
         let k3 = key("antigravity:local", "e:\\proj-a", false);
 
         // 1) 同 Key 两次获取复用同一宿主
-        let (r1, cold1) = pool
-            .acquire_or_spawn(k1.clone(), None, None, || {
-                let s = spawns.clone();
-                let k = k1.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r1, cold1) = acquire_mock(&pool, &k1, None, Some(&spawns)).await;
         assert!(cold1);
         let h1 = r1.commit("nid-1", "t-1");
 
@@ -1407,46 +1504,12 @@ mod tests {
         assert_eq!(spawns.load(Ordering::Relaxed), 1);
 
         // 2) 不同 cwd 或权限模式必须分宿主
-        let (rb, coldb) = pool
-            .acquire_or_spawn(k2.clone(), None, None, || {
-                let s = spawns.clone();
-                let k = k2.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (rb, coldb) = acquire_mock(&pool, &k2, None, Some(&spawns)).await;
         assert!(coldb);
         let hb = rb.commit("nid-b", "t-b");
         assert_ne!(hb.id, h1.id);
 
-        let (rp, coldp) = pool
-            .acquire_or_spawn(k3.clone(), None, None, || {
-                let s = spawns.clone();
-                let k = k3.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (rp, coldp) = acquire_mock(&pool, &k3, None, Some(&spawns)).await;
         assert!(coldp);
         let hp = rp.commit("nid-p", "t-p");
         assert_ne!(hp.id, h1.id);
@@ -1457,24 +1520,7 @@ mod tests {
         assert!(h1.holds_idle_native_handle("nid-1"));
         assert!(!h1.holds_idle_native_handle("nid-2"));
 
-        let (r_fresh, cold_fresh) = pool
-            .acquire_or_spawn(k1.clone(), Some("nid-1"), None, || {
-                let s = spawns.clone();
-                let k = k1.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r_fresh, cold_fresh) = acquire_mock(&pool, &k1, Some("nid-1"), Some(&spawns)).await;
         assert!(cold_fresh);
         let h_new = r_fresh.commit("nid-1", "t-1");
         assert_ne!(h_new.id, h1.id);
@@ -1484,60 +1530,17 @@ mod tests {
 
     #[tokio::test]
     async fn pool_singleflight_merges_concurrent_cold_starts_for_same_key() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let spawns = Arc::new(AtomicUsize::new(0));
         let k = key("antigravity:local", "e:\\sf", true);
 
-        let p1 = pool.clone();
-        let s1 = spawns.clone();
-        let k1 = k.clone();
-        let t1 = tokio::spawn(async move {
-            p1.acquire_or_spawn(k1.clone(), None, None, || {
-                let s = s1.clone();
-                let k = k1.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap()
-        });
-
+        let t1 =
+            spawn_concurrent_acquire(&pool, &k, Some(&spawns), Some(Duration::from_millis(80)));
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let p2 = pool.clone();
-        let s2 = spawns.clone();
-        let k2 = k.clone();
-        let t2 = tokio::spawn(async move {
-            p2.acquire_or_spawn(k2.clone(), None, None, || {
-                let s = s2.clone();
-                let k = k2.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap()
-        });
+        let t2 = spawn_concurrent_acquire(&pool, &k, Some(&spawns), None);
 
-        let (res1, cold1) = t1.await.unwrap();
-        let (res2, cold2) = t2.await.unwrap();
+        let (res1, cold1) = t1.await.unwrap().unwrap();
+        let (res2, cold2) = t2.await.unwrap().unwrap();
         assert_eq!(
             spawns.load(Ordering::Relaxed),
             1,
@@ -1551,24 +1554,9 @@ mod tests {
 
     #[tokio::test]
     async fn pool_rotates_host_after_loaded_history_reaches_limit() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let k = key("antigravity:local", "e:\\rot", true);
-        let (res, _) = pool
-            .acquire_or_spawn(k.clone(), None, None, || {
-                let k = k.clone();
-                async move {
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (res, _) = acquire_mock(&pool, &k, None, None).await;
         let h1 = res.commit("nid-0", "t-0");
         for i in 1..MAX_LOADED_HISTORY_PER_HOST {
             h1.record_loaded_native(&format!("nid-{i}"));
@@ -1582,34 +1570,13 @@ mod tests {
 
     #[tokio::test]
     async fn pool_closing_host_stays_visible_for_exempt_and_deletion_waits_for_exit() {
-        let notify = Arc::new(Notify::new());
-        let pool = AcpPool::new(notify);
+        let pool = new_pool();
         let k = key("antigravity:local", "e:\\closing-win", false);
 
         // 构造一个收到 stdin EOF 后延迟 300ms 才真正退出的真实子进程，精确覆盖 `Closing` 退出窗口。
-        let mut cmd = crate::process::hidden_tokio_command("node");
-        cmd.args([
-            "-e",
-            "process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => process.exit(0), 300));",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-        let client = AcpClient::spawn_command_multiplexed(cmd).await.unwrap();
-        let pid = client.os_pid().expect("node 子进程应有 OS PID");
-        let bundle = ReadyHostBundle {
-            key: k.clone(),
-            client,
-            init: Value::Null,
-            auth: Value::Null,
-            gemini_root: None,
-            account: None,
-        };
-        let (res, _) = pool
-            .acquire_or_spawn(k.clone(), None, Some(bundle), || async { unreachable!() })
-            .await
-            .unwrap();
+        let bundle = spawn_delayed_exit_bundle(k, 300).await;
+        let pid = bundle.client.os_pid().expect("node 子进程应有 OS PID");
+        let res = register_prewarmed_bundle(&pool, bundle).await;
         let host = res.commit("nid-closing", "t-closing");
 
         // 标为 Draining 再分离会话 -> 后台立即进入 `Closing` 并开始等待 300ms 退出。
@@ -1658,24 +1625,9 @@ mod tests {
 
     #[tokio::test]
     async fn pool_committed_guard_detaches_on_drop_and_singleflight_cancel_wakes_waiters() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let k_guard = key("antigravity:local", "e:\\guard", true);
-        let (res, _) = pool
-            .acquire_or_spawn(k_guard.clone(), None, None, || {
-                let k = k_guard.clone();
-                async move {
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (res, _) = acquire_mock(&pool, &k_guard, None, None).await;
         let (host, guard) = res.commit_guarded(&pool, "nid-drop", "t-drop", 1, None);
         assert_eq!(host.active_session_count(), 1);
         // 模拟未入表即发生异步取消：Drop guard 必须自动解绑槽位。
@@ -1692,80 +1644,24 @@ mod tests {
         // Singleflight leader 被取消后，所有 waiter 必须通过 watch 立即被唤醒并成功选出新 leader（不死锁）。
         let k_sf = key("antigravity:local", "e:\\sf-cancel", true);
         let spawns = Arc::new(AtomicUsize::new(0));
-        let p_leader = pool.clone();
-        let k_l = k_sf.clone();
-        let leader = tokio::spawn(async move {
-            let _ = p_leader
-                .acquire_or_spawn(k_l.clone(), None, None, || async {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    Ok(ReadyHostBundle {
-                        key: k_l.clone(),
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                })
-                .await;
-        });
+        let leader = spawn_concurrent_acquire(&pool, &k_sf, None, Some(Duration::from_secs(5)));
         tokio::time::sleep(Duration::from_millis(25)).await;
-        let p_w1 = pool.clone();
-        let s_w1 = spawns.clone();
-        let k_w1 = k_sf.clone();
-        let w1 = tokio::spawn(async move {
-            p_w1.acquire_or_spawn(k_w1.clone(), None, None, || {
-                let s = s_w1.clone();
-                let k = k_w1.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap()
-        });
-        let p_w2 = pool.clone();
-        let s_w2 = spawns.clone();
-        let k_w2 = k_sf.clone();
-        let w2 = tokio::spawn(async move {
-            p_w2.acquire_or_spawn(k_w2.clone(), None, None, || {
-                let s = s_w2.clone();
-                let k = k_w2.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(30)).await;
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap()
-        });
+        let w1 =
+            spawn_concurrent_acquire(&pool, &k_sf, Some(&spawns), Some(Duration::from_millis(30)));
+        let w2 =
+            spawn_concurrent_acquire(&pool, &k_sf, Some(&spawns), Some(Duration::from_millis(30)));
         tokio::time::sleep(Duration::from_millis(20)).await;
         leader.abort();
 
         let (r1, _) = tokio::time::timeout(Duration::from_secs(2), w1)
             .await
             .expect("leader 取消后 waiter1 不得死锁")
+            .unwrap()
             .unwrap();
         let (r2, _) = tokio::time::timeout(Duration::from_secs(2), w2)
             .await
             .expect("leader 取消后 waiter2 不得死锁")
+            .unwrap()
             .unwrap();
         assert_eq!(
             spawns.load(Ordering::Relaxed),
@@ -1777,44 +1673,20 @@ mod tests {
 
     #[tokio::test]
     async fn pool_cancelling_close_hosts_still_exits_and_never_strands_closing_host() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
-        let spawn_delayed_host = |cwd: &str| {
-            let k = key("antigravity:local", cwd, false);
-            async move {
-                let mut cmd = crate::process::hidden_tokio_command("node");
-                cmd.args([
-                    "-e",
-                    "process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => process.exit(0), 300));",
-                ])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-                let client = AcpClient::spawn_command_multiplexed(cmd).await.unwrap();
-                ReadyHostBundle {
-                    key: k,
-                    client,
-                    init: Value::Null,
-                    auth: Value::Null,
-                    gemini_root: None,
-                    account: None,
-                }
-            }
-        };
-
-        let b1 = spawn_delayed_host("e:\\cancel-close-1").await;
-        let b2 = spawn_delayed_host("e:\\cancel-close-2").await;
-        let (r1, _) = pool
-            .acquire_or_spawn(b1.key.clone(), None, Some(b1), || async { unreachable!() })
+        let pool = new_pool();
+        let b1 =
+            spawn_delayed_exit_bundle(key("antigravity:local", "e:\\cancel-close-1", false), 300)
+                .await;
+        let b2 =
+            spawn_delayed_exit_bundle(key("antigravity:local", "e:\\cancel-close-2", false), 300)
+                .await;
+        let h1 = register_prewarmed_bundle(&pool, b1)
             .await
-            .unwrap();
-        let h1 = r1.commit("nid-shared-cancel", "t-1");
+            .commit("nid-shared-cancel", "t-1");
         pool.detach_session(&h1, "nid-shared-cancel");
-        let (r2, _) = pool
-            .acquire_or_spawn(b2.key.clone(), None, Some(b2), || async { unreachable!() })
+        let h2 = register_prewarmed_bundle(&pool, b2)
             .await
-            .unwrap();
-        let h2 = r2.commit("nid-shared-cancel", "t-2");
+            .commit("nid-shared-cancel", "t-2");
         pool.detach_session(&h2, "nid-shared-cancel");
 
         // 取消外层 close_hosts_for_native_if_idle Future 后，两个已标 Closing 的宿主必须在不可取消后台任务中完成退出与摘池。
@@ -1850,24 +1722,9 @@ mod tests {
 
     #[tokio::test]
     async fn pool_attach_token_prevents_aba_detach_of_reattached_session() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let k = key("antigravity:local", "e:\\aba-tok", false);
-        let (res1, _) = pool
-            .acquire_or_spawn(k.clone(), None, None, || {
-                let k = k.clone();
-                async move {
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (res1, _) = acquire_mock(&pool, &k, None, None).await;
         let a1 = res1.host().client.attach_session("nid-aba");
         let h = res1.commit_with_token("nid-aba", "t-aba", a1.attach_token);
 
@@ -1893,51 +1750,18 @@ mod tests {
 
     #[tokio::test]
     async fn pool_fork_reuses_active_host_and_register_closing_attach_guards_slot() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let spawns = Arc::new(AtomicUsize::new(0));
         let k = key("antigravity:local", "e:\\fork-reuse", false);
 
-        let (r_parent, cold_parent) = pool
-            .acquire_or_spawn_for_session(k.clone(), None, Some("nid-parent"), None, || {
-                let s = spawns.clone();
-                let k = k.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r_parent, cold_parent) =
+            acquire_mock_for_session(&pool, &k, Some("nid-parent"), Some(&spawns)).await;
         assert!(cold_parent);
         let h_parent = r_parent.commit_with_token("nid-parent", "t-parent", 1);
         assert_eq!(h_parent.state(), HostState::Active);
 
         // 1) fork_thread / create_side_thread 传 target_native = None，必须直接复用父会话所在 Active 宿主且绝不降级父宿主。
-        let (r_side, cold_side) = pool
-            .acquire_or_spawn_for_session(k.clone(), None, None, None, || {
-                let s = spawns.clone();
-                let k = k.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r_side, cold_side) = acquire_mock_for_session(&pool, &k, None, Some(&spawns)).await;
         assert!(
             !cold_side,
             "侧边/分支必须复用父会话所在共享宿主，不得冷启动"
@@ -1959,28 +1783,12 @@ mod tests {
 
     #[tokio::test]
     async fn skills_mcp_fingerprint_change_drains_old_host_without_disrupting_active_parent() {
-        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let pool = new_pool();
         let spawns = Arc::new(AtomicUsize::new(0));
         let k = key("antigravity:local", "e:\\fp-check", false);
 
-        let (r1, cold1) = pool
-            .acquire_or_spawn_for_session(k.clone(), None, Some("nid-parent"), None, || {
-                let s = spawns.clone();
-                let k = k.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r1, cold1) =
+            acquire_mock_for_session(&pool, &k, Some("nid-parent"), Some(&spawns)).await;
         assert!(cold1);
         r1.host()
             .init_skills_mcp_fingerprint_if_unset("fp-v1".into());
@@ -2001,24 +1809,7 @@ mod tests {
         assert!(h1.has_attached_token("nid-parent", 1));
 
         // 3) 随后新建侧边/新会话拉起携带新指纹的 Active 宿主，不影响仍在旧宿主上运行的父会话。
-        let (r2, cold2) = pool
-            .acquire_or_spawn_for_session(k.clone(), None, None, None, || {
-                let s = spawns.clone();
-                let k = k.clone();
-                async move {
-                    s.fetch_add(1, Ordering::Relaxed);
-                    Ok(ReadyHostBundle {
-                        key: k,
-                        client: mock_host_client(),
-                        init: Value::Null,
-                        auth: Value::Null,
-                        gemini_root: None,
-                        account: None,
-                    })
-                }
-            })
-            .await
-            .unwrap();
+        let (r2, cold2) = acquire_mock_for_session(&pool, &k, None, Some(&spawns)).await;
         assert!(cold2);
         assert_ne!(r2.host().id, h1.id);
         r2.host()

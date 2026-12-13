@@ -988,18 +988,82 @@ supports_websockets = true
         assert_eq!(disabled["system_layer_mcp"]["enabled"], false);
     }
 
+    fn fake_codex_rpc_script(handlers: &str) -> String {
+        format!(
+            r#"
+const readline = require('node:readline');
+const out = value => process.stdout.write(JSON.stringify(value) + '\n');
+readline.createInterface({{input: process.stdin}}).on('line', line => {{
+  const q = JSON.parse(line);
+  if (q.id == null) return;
+  if (q.method === 'initialize') return out({{id: q.id, result: {{}}}});
+{handlers}
+}});
+"#
+        )
+    }
+
+    fn simple_codex_rpc_script(thread_id: &str, turn_start_body: &str) -> String {
+        fake_codex_rpc_script(&format!(
+            r#"  if (q.method === 'config/read') return out({{id: q.id, result: {{config: {{}}, layers: []}}}});
+  if (q.method === 'thread/start') return out({{id: q.id, result: {{thread: {{id: '{thread_id}'}}}}}});
+  if (q.method === 'turn/start') {{
+{turn_start_body}
+  }}"#
+        ))
+    }
+
+    fn spawn_fake_codex_service(
+        script: &str,
+    ) -> anyhow::Result<crate::codex_service::RunningService> {
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args(["-e", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        crate::codex_service::RunningService::for_test(command.spawn()?)
+    }
+
+    fn sample_request(caller: Caller, system_prompt: &str, user_input: &str) -> Request {
+        Request {
+            caller,
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+            system_prompt: system_prompt.into(),
+            user_input: user_input.into(),
+            output_schema: None,
+            timeout: Duration::from_secs(30),
+            max_output_bytes: 2 * 1024 * 1024,
+        }
+    }
+
+    async fn run_fake_codex(
+        script: &str,
+        cli_version: Option<&str>,
+        req: &Request,
+        authorization: &HarnessAuthorization,
+    ) -> Result<Outcome, DispatchError> {
+        let cwd_temp = tempfile::tempdir().unwrap();
+        let service = spawn_fake_codex_service(script).unwrap();
+        let parsed_version = cli_version.and_then(crate::cli_wrapper::parse_codex_cli_version);
+        run_with_service(
+            service,
+            cwd_temp.path(),
+            IsolationMode::CodexIsolatedHome,
+            parsed_version.as_ref(),
+            req,
+            authorization,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn codex_runner_sends_clean_prompts_hardened_config_and_handles_early_events() {
         let (_dir, authorization) = crate::tests::service_dispatch_fixture().await;
-        let cwd_temp = tempfile::tempdir().unwrap();
-        let script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') {
+        let script = fake_codex_rpc_script(
+            r#"  if (q.method === 'config/read') {
     if (!q.params || q.params.includeLayers !== true) {
       return out({id: q.id, error: {message: 'includeLayers must be true'}});
     }
@@ -1043,38 +1107,13 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     out({method: 'turn/completed', params: {threadId: 'isolated-thread', turn: {id: 't1', status: 'completed'}}});
     return out({id: q.id, result: {turn: {id: 't1', items: []}}});
   }
-  out({id: q.id, error: {message: 'unexpected method ' + q.method}});
-});
-"#;
-        let mut command = crate::process::hidden_tokio_command("node");
-        command
-            .args(["-e", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let service =
-            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap();
-        let req = Request {
-            caller: Caller::PromptOptimize,
-            model: "gpt-5.4".into(),
-            reasoning_effort: Some("low".into()),
-            system_prompt: "纯系统提示词".into(),
-            user_input: "纯用户输入".into(),
-            output_schema: None,
-            timeout: Duration::from_secs(30),
-            max_output_bytes: 2 * 1024 * 1024,
-        };
-        let outcome = run_with_service(
-            service,
-            cwd_temp.path(),
-            IsolationMode::CodexIsolatedHome,
-            crate::cli_wrapper::parse_codex_cli_version("0.167.0-alpha.4.1").as_ref(),
-            &req,
-            &authorization,
-        )
-        .await
-        .unwrap();
+  out({id: q.id, error: {message: 'unexpected method ' + q.method}});"#,
+        );
+        let mut req = sample_request(Caller::PromptOptimize, "纯系统提示词", "纯用户输入");
+        req.reasoning_effort = Some("low".into());
+        let outcome = run_fake_codex(&script, Some("0.167.0-alpha.4.1"), &req, &authorization)
+            .await
+            .unwrap();
         assert_eq!(outcome.text, "优化后的纯文本");
         assert_eq!(outcome.total_tokens, Some(128));
         assert_eq!(outcome.isolation_mode, IsolationMode::CodexIsolatedHome);
@@ -1083,52 +1122,16 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     #[tokio::test]
     async fn codex_runner_adds_upgrade_hint_when_old_cli_emits_plan_update() {
         let (_dir, authorization) = crate::tests::service_dispatch_fixture().await;
-        let cwd_temp = tempfile::tempdir().unwrap();
-        let script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') return out({id: q.id, result: {config: {}, layers: []}});
-  if (q.method === 'thread/start') return out({id: q.id, result: {thread: {id: 'old-thread'}}});
-  if (q.method === 'turn/start') {
-    out({id: q.id, result: {turn: {id: 't1', items: []}}});
+        let script = simple_codex_rpc_script(
+            "old-thread",
+            r#"    out({id: q.id, result: {turn: {id: 't1', items: []}}});
     out({method: 'turn/plan/updated', params: {threadId: 'old-thread', plan: []}});
-    return;
-  }
-});
-"#;
-        let mut command = crate::process::hidden_tokio_command("node");
-        command
-            .args(["-e", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let service =
-            crate::codex_service::RunningService::for_test(command.spawn().unwrap()).unwrap();
-        let req = Request {
-            caller: Caller::PromptOptimize,
-            model: "gpt-5.4".into(),
-            reasoning_effort: None,
-            system_prompt: "纯系统提示词".into(),
-            user_input: "纯用户输入".into(),
-            output_schema: None,
-            timeout: Duration::from_secs(30),
-            max_output_bytes: 2 * 1024 * 1024,
-        };
-        let err = run_with_service(
-            service,
-            cwd_temp.path(),
-            IsolationMode::CodexIsolatedHome,
-            crate::cli_wrapper::parse_codex_cli_version("0.144.1").as_ref(),
-            &req,
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    return;"#,
+        );
+        let req = sample_request(Caller::PromptOptimize, "纯系统提示词", "纯用户输入");
+        let err = run_fake_codex(&script, Some("0.144.1"), &req, &authorization)
+            .await
+            .unwrap_err();
         assert!(!err.outcome_unknown);
         let msg = format!("{:#}", err.error);
         assert!(msg.contains("0.160"), "应包含升级提示：{msg}");
@@ -1137,95 +1140,32 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     #[tokio::test]
     async fn codex_runner_rejects_tool_items_and_marks_timeout_after_dispatch_as_unknown() {
         let (_dir, authorization) = crate::tests::service_dispatch_fixture().await;
-        let cwd_temp = tempfile::tempdir().unwrap();
 
         // 1) 工具项 fail-closed（明确失败，outcome_unknown = false）
-        let tool_script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') return out({id: q.id, result: {config: {}, layers: []}});
-  if (q.method === 'thread/start') return out({id: q.id, result: {thread: {id: 'tool-thread'}}});
-  if (q.method === 'turn/start') {
-    out({id: q.id, result: {turn: {id: 't1', items: []}}});
-    out({method: 'item/started', params: {threadId: 'tool-thread', item: {type: 'commandExecution', command: 'echo hi'}}});
-  }
-});
-"#;
-        let mut cmd = crate::process::hidden_tokio_command("node");
-        cmd.args(["-e", tool_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let service = crate::codex_service::RunningService::for_test(cmd.spawn().unwrap()).unwrap();
-        let req = Request {
-            caller: Caller::PromptOptimize,
-            model: "gpt-5.4".into(),
-            reasoning_effort: None,
-            system_prompt: "只重写".into(),
-            user_input: "草稿".into(),
-            output_schema: None,
-            timeout: Duration::from_secs(30),
-            max_output_bytes: 2 * 1024 * 1024,
-        };
-        let err = run_with_service(
-            service,
-            cwd_temp.path(),
-            IsolationMode::CodexIsolatedHome,
-            None,
-            &req,
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+        let tool_script = simple_codex_rpc_script(
+            "tool-thread",
+            r#"    out({id: q.id, result: {turn: {id: 't1', items: []}}});
+    out({method: 'item/started', params: {threadId: 'tool-thread', item: {type: 'commandExecution', command: 'echo hi'}}});"#,
+        );
+        let req = sample_request(Caller::PromptOptimize, "只重写", "草稿");
+        let err = run_fake_codex(&tool_script, None, &req, &authorization)
+            .await
+            .unwrap_err();
         assert!(!err.outcome_unknown);
         assert!(format!("{:#}", err.error).contains("尝试调用工具"));
 
         // 2) turn/start 提交后超时 → outcome_unknown = true（防止命名自动重发）
-        let hang_script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') return out({id: q.id, result: {config: {}, layers: []}});
-  if (q.method === 'thread/start') return out({id: q.id, result: {thread: {id: 'hang-thread'}}});
-  if (q.method === 'turn/start') return out({id: q.id, result: {turn: {id: 't1', items: []}}});
-});
-"#;
-        let mut cmd2 = crate::process::hidden_tokio_command("node");
-        cmd2.args(["-e", hang_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let service2 =
-            crate::codex_service::RunningService::for_test(cmd2.spawn().unwrap()).unwrap();
-        let req2 = Request {
-            caller: Caller::ConversationNaming,
-            model: "gpt-5.4".into(),
-            reasoning_effort: Some("low".into()),
-            system_prompt: "只命名".into(),
-            user_input: "{}".into(),
-            output_schema: None,
-            timeout: Duration::from_secs(4),
-            max_output_bytes: 256 * 1024,
-        };
-        let err2 = run_with_service(
-            service2,
-            cwd_temp.path(),
-            IsolationMode::CodexIsolatedHome,
-            None,
-            &req2,
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+        let hang_script = simple_codex_rpc_script(
+            "hang-thread",
+            r#"    return out({id: q.id, result: {turn: {id: 't1', items: []}}});"#,
+        );
+        let mut req2 = sample_request(Caller::ConversationNaming, "只命名", "{}");
+        req2.reasoning_effort = Some("low".into());
+        req2.timeout = Duration::from_secs(4);
+        req2.max_output_bytes = 256 * 1024;
+        let err2 = run_fake_codex(&hang_script, None, &req2, &authorization)
+            .await
+            .unwrap_err();
         assert!(err2.outcome_unknown, "派发后超时必须标为 outcome_unknown");
     }
 
@@ -1233,49 +1173,29 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     async fn codex_runner_drops_effort_and_retries_once_when_naming_model_rejects_medium() {
         let (_dir, authorization) = crate::tests::service_dispatch_fixture().await;
         let cwd_temp = tempfile::tempdir().unwrap();
-        let script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') return out({id: q.id, result: {config: {}, layers: []}});
-  if (q.method === 'thread/start') return out({id: q.id, result: {thread: {id: 'effort-thread'}}});
-  if (q.method === 'turn/start') {
-    if (q.params.effort) {
+        let script = simple_codex_rpc_script(
+            "effort-thread",
+            r#"    if (q.params.effort) {
       return out({id: q.id, error: {message: "Unsupported value: 'medium' is not supported for reasoning.effort"}});
     }
     out({id: q.id, result: {turn: {id: 't1', items: []}}});
     out({method: 'item/completed', params: {threadId: 'effort-thread', item: {type: 'agentMessage', text: '{"title":"兼容降级成功","description":"无effort重试"}'}}});
-    out({method: 'turn/completed', params: {threadId: 'effort-thread', turn: {id: 't1', status: 'completed'}}});
-  }
-});
-"#;
+    out({method: 'turn/completed', params: {threadId: 'effort-thread', turn: {id: 't1', status: 'completed'}}});"#,
+        );
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_ref = attempts.clone();
-        let req = Request {
-            caller: Caller::ConversationNaming,
-            model: "no-effort-model".into(),
-            reasoning_effort: Some("medium".into()),
-            system_prompt: "只命名".into(),
-            user_input: "{}".into(),
-            output_schema: Some(json!({"type": "object"})),
-            timeout: Duration::from_secs(30),
-            max_output_bytes: 256 * 1024,
-        };
+        let mut req = sample_request(Caller::ConversationNaming, "只命名", "{}");
+        req.model = "no-effort-model".into();
+        req.reasoning_effort = Some("medium".into());
+        req.output_schema = Some(json!({"type": "object"}));
+        req.max_output_bytes = 256 * 1024;
         let outcome = run_with_spawner(
             move || {
                 let attempts_ref = attempts_ref.clone();
+                let script = script.clone();
                 async move {
                     attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let mut cmd = crate::process::hidden_tokio_command("node");
-                    cmd.args(["-e", script])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true);
-                    let service = crate::codex_service::RunningService::for_test(cmd.spawn()?)?;
+                    let service = spawn_fake_codex_service(&script)?;
                     Ok((service, None))
                 }
             },
@@ -1293,49 +1213,16 @@ readline.createInterface({input: process.stdin}).on('line', line => {
     #[tokio::test]
     async fn codex_runner_rpc_rejects_server_request_even_when_id_collides_with_client_request() {
         let (_dir, authorization) = crate::tests::service_dispatch_fixture().await;
-        let cwd_temp = tempfile::tempdir().unwrap();
         // 服务端在响应 turn/start(id=4) 前发送 id 同为 4 的服务端工具请求，必须立刻 fail-closed，不能被误判为成功响应。
-        let script = r#"
-const readline = require('node:readline');
-const out = value => process.stdout.write(JSON.stringify(value) + '\n');
-readline.createInterface({input: process.stdin}).on('line', line => {
-  const q = JSON.parse(line);
-  if (q.id == null) return;
-  if (q.method === 'initialize') return out({id: q.id, result: {}});
-  if (q.method === 'config/read') return out({id: q.id, result: {config: {}, layers: []}});
-  if (q.method === 'thread/start') return out({id: q.id, result: {thread: {id: 'collide-thread'}}});
-  if (q.method === 'turn/start') {
-    out({id: q.id, method: 'item/commandExecution/requestApproval', params: {threadId: 'collide-thread'}});
-  }
-});
-"#;
-        let mut cmd = crate::process::hidden_tokio_command("node");
-        cmd.args(["-e", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let service = crate::codex_service::RunningService::for_test(cmd.spawn().unwrap()).unwrap();
-        let req = Request {
-            caller: Caller::PromptOptimize,
-            model: "gpt-5.4".into(),
-            reasoning_effort: None,
-            system_prompt: "只重写".into(),
-            user_input: "草稿".into(),
-            output_schema: None,
-            timeout: Duration::from_secs(15),
-            max_output_bytes: 2 * 1024 * 1024,
-        };
-        let err = run_with_service(
-            service,
-            cwd_temp.path(),
-            IsolationMode::CodexIsolatedHome,
-            None,
-            &req,
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+        let script = simple_codex_rpc_script(
+            "collide-thread",
+            r#"    out({id: q.id, method: 'item/commandExecution/requestApproval', params: {threadId: 'collide-thread'}});"#,
+        );
+        let mut req = sample_request(Caller::PromptOptimize, "只重写", "草稿");
+        req.timeout = Duration::from_secs(15);
+        let err = run_fake_codex(&script, None, &req, &authorization)
+            .await
+            .unwrap_err();
         assert!(
             !err.outcome_unknown,
             "服务端主动请求拦截应属于明确失败而非未知"

@@ -3,6 +3,162 @@
 use super::super::*;
 use super::helpers::*;
 
+fn configure_fork_source(c: &mut Conversation, fake_exe: &Path) {
+    c.config.executable = fake_exe.to_string_lossy().into_owned();
+    c.model = "gemini-4-carbon".into();
+    c.effort = "low".into();
+    c.permission_mode = Some("accept-edits".into());
+    c.supports_native_fork = Some(true);
+}
+
+fn build_fake_acp_server_js(
+    calls_log: &Path,
+    state_path: &Path,
+    mode_file: Option<&Path>,
+    extra_preamble: &str,
+    init_caps_expr: &str,
+    method_handlers: &str,
+) -> String {
+    let calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap();
+    let state_path_js = serde_json::to_string(&state_path.to_string_lossy().into_owned()).unwrap();
+    let mode_decl = match mode_file {
+        Some(p) => format!(
+            "const modePath = {};",
+            serde_json::to_string(&p.to_string_lossy().into_owned()).unwrap()
+        ),
+        None => "const modePath = null;".to_owned(),
+    };
+    format!(
+        r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+{mode_decl}
+const statePath = {state_path_js};
+const DEFAULT_MODELS = {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }};
+const DEFAULT_MODES = {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }};
+const BASE_CONFIG_OPTIONS = [
+  {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
+  {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }}
+];
+{extra_preamble}
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+function reply(id, result) {{
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id, result }}));
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  if (!String(q.method || '').startsWith('fixture/')) {{
+    fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  }}
+  const mode = modePath ? fs.readFileSync(modePath, 'utf8').trim() : 'ok';
+  if (q.method === 'initialize') {{
+    reply(q.id, {{
+      protocolVersion: 1,
+      agentCapabilities: ({init_caps_expr}),
+      agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+    }});
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    reply(q.id, {{}});
+    return;
+  }}
+{method_handlers}
+  reply(q.id, {{}});
+}});
+"#
+    )
+}
+
+fn read_acp_calls(calls_log: &Path, skip: usize) -> Vec<Value> {
+    std::fs::read_to_string(calls_log)
+        .unwrap()
+        .lines()
+        .skip(skip)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn read_session_prompts(calls_log: &Path, session_id: &str) -> Vec<String> {
+    read_acp_calls(calls_log, 0)
+        .into_iter()
+        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == session_id)
+        .map(|c| {
+            c["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn upsert_side_summaries(cli_dir: &Path, native_ids: &[&str], step_count: i64) {
+    let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
+        [],
+    )
+    .unwrap();
+    for nid in native_ids {
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', ?2, 0, 'antigravity-cli')",
+            rusqlite::params![nid, step_count],
+        )
+        .unwrap();
+    }
+}
+
+fn set_persistent_side_threads(dir: &Path, inst_id: &str, enabled: bool) {
+    let pref_db = crate::storage::Database::open(dir).unwrap();
+    pref_db
+        .write(
+            crate::storage::Domain::InstancePreferences,
+            &json!({ "instances": { inst_id: { "persistentSideThreads": enabled } } }),
+        )
+        .unwrap();
+}
+
+fn assert_side_system_prompt(prompt: &str, parent_native_id: &str) {
+    assert!(prompt.contains("You are in a side conversation"));
+    assert!(prompt.contains("read-only reference context"));
+    assert!(prompt.contains("Do not continue, execute, or complete"));
+    assert!(prompt.contains(&format!("Parent session ID: {parent_native_id}.")));
+    assert!(prompt.contains(&format!("{parent_native_id}/")));
+    assert!(prompt.contains("<side_conversation_boundary>"));
+    assert!(prompt.contains("# Resuming from a compaction"));
+    assert!(!prompt.contains("wait for one"));
+    assert!(!prompt.contains("first 2 user turns"));
+}
+
+fn spawn_steer_queued(
+    ag: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    thread_id: &str,
+    message_id: &str,
+) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
+    let ag = ag.clone();
+    let auth = auth.clone();
+    let thread_id = thread_id.to_owned();
+    let message_id = message_id.to_owned();
+    tokio::spawn(async move {
+        ag.command(
+            "steerQueued",
+            &json!({ "threadId": thread_id, "messageId": message_id }),
+            &auth,
+        )
+        .await
+    })
+}
+
 #[tokio::test]
 async fn fork_thread_supports_acp_session_fork_and_enforces_latest_turn_and_inheritance() {
     // 1) 校验 ACP initialize 能力判定（支持 camelCase 与 snake_case，拒绝未宣告或 false）。
@@ -38,132 +194,53 @@ async fn fork_thread_supports_acp_session_fork_and_enforces_latest_turn_and_inhe
     let calls_log = fake_gemini.path().join("acp-calls.jsonl");
     let mode_file = fake_gemini.path().join("acp-mode.txt");
     std::fs::write(&mode_file, "ok").unwrap();
-    let fake_acp_js = fake_gemini.path().join("fake-fork-acp.js");
-    std::fs::write(
-        &fake_acp_js,
-        format!(
-            r#"
-const fs = require('fs');
-const readline = require('readline');
-const callsPath = {calls_path};
-const modePath = {mode_path};
-const statePath = {state_path};
-function nextCounter() {{
-  let n = 0;
-  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
-  n += 1;
-  fs.writeFileSync(statePath, String(n));
-  return n;
-}}
-readline.createInterface({{ input: process.stdin }}).on('line', line => {{
-  let q;
-  try {{ q = JSON.parse(line); }} catch {{ return; }}
-  if (q.id === undefined) return;
-  fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
-  const mode = fs.readFileSync(modePath, 'utf8').trim();
-  if (q.method === 'initialize') {{
-    const sessionCapabilities = mode === 'unsupported'
-      ? {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}} }}
-      : {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }};
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        protocolVersion: 1,
-        agentCapabilities: {{ sessionCapabilities }},
-        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
-      }}
-    }}));
-    return;
-  }}
-  if (q.method === 'authenticate') {{
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-    return;
-  }}
-  if (q.method === 'session/fork') {{
-    if (mode === 'disconnect-on-fork') {{
-      process.exit(0);
-    }}
-    if (mode === 'rpc-error-on-fork') {{
-      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'session fork rejected' }} }}));
+    let fork_js = build_fake_acp_server_js(
+        &calls_log,
+        &fake_gemini.path().join("fork-counter.txt"),
+        Some(&mode_file),
+        "",
+        "({ sessionCapabilities: mode === 'unsupported' ? { resume: {}, close: {}, load: {}, list: {} } : { resume: {}, close: {}, load: {}, list: {}, fork: {} } })",
+        r#"
+  if (q.method === 'session/fork') {
+    if (mode === 'disconnect-on-fork') process.exit(0);
+    if (mode === 'rpc-error-on-fork') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, error: { code: -32602, message: 'session fork rejected' } }));
       return;
-    }}
+    }
     const n = nextCounter();
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        sessionId: 'forked-native-' + n,
-        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
-        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }},
-        configOptions: [
-          {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
-          {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }},
-          {{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{{ value: 'default' }}, {{ value: 'accept-edits' }}, {{ value: 'auto' }}] }}
-        ]
-      }}
-    }}));
+    reply(q.id, {
+      sessionId: 'forked-native-' + n,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: [
+        ...BASE_CONFIG_OPTIONS,
+        { id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }, { value: 'auto' }] }
+      ]
+    });
     return;
-  }}
-  if (q.method === 'session/set_config_option') {{
-    if (mode === 'fail-option') {{
-      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'option rejected' }} }}));
+  }
+  if (q.method === 'session/set_config_option') {
+    if (mode === 'fail-option') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, error: { code: -32602, message: 'option rejected' } }));
       return;
-    }}
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        configOptions: [
-          {{ id: 'model', category: 'model', currentValue: q.params.configId === 'model' ? q.params.value : 'gemini-4-carbon' }},
-          {{ id: 'thought_level', category: 'thought_level', currentValue: q.params.configId === 'thought_level' ? q.params.value : 'low' }}
-        ]
-      }}
-    }}));
+    }
+    reply(q.id, {
+      configOptions: [
+        { id: 'model', category: 'model', currentValue: q.params.configId === 'model' ? q.params.value : 'gemini-4-carbon' },
+        { id: 'thought_level', category: 'thought_level', currentValue: q.params.configId === 'thought_level' ? q.params.value : 'low' }
+      ]
+    });
     return;
-  }}
-  if (q.method === 'session/set_mode') {{
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-    return;
-  }}
-  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-}});
+  }
 "#,
-            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
-            mode_path = serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
-            state_path = serde_json::to_string(&fake_gemini.path().join("fork-counter.txt").to_string_lossy().into_owned()).unwrap(),
-        ),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    let fake_exe = {
-        let cmd = fake_gemini.path().join("fake-fork-agy.cmd");
-        std::fs::write(
-            &cmd,
-            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        cmd
-    };
-    #[cfg(not(windows))]
-    let fake_exe = {
-        use std::os::unix::fs::PermissionsExt;
-        let sh = fake_gemini.path().join("fake-fork-agy.sh");
-        std::fs::write(
-            &sh,
-            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        sh
-    };
+    );
+    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-fork-agy", &fork_js);
 
     // 准备含 2 轮已完成历史的源会话，设置非默认模型/思考深度/权限模式与上下文用量。
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.config.executable = fake_exe.to_string_lossy().into_owned();
-        c.model = "gemini-4-carbon".into();
-        c.effort = "low".into();
-        c.permission_mode = Some("accept-edits".into());
-        c.supports_native_fork = Some(true);
+        configure_fork_source(c, &fake_exe);
         c.token_usage = json!({ "total": { "totalTokens": 20000 }, "modelContextWindow": 1000000 });
         c.turns = vec![
             json!({
@@ -315,11 +392,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert_eq!(fork1_view["forkedFrom"]["threadId"], tid);
 
     // 验证发给 ACP 的请求包含 session/fork 及继承选项设置。
-    let logged: Vec<Value> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let logged = read_acp_calls(&calls_log, 0);
     assert!(
         logged
             .iter()
@@ -431,12 +504,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         default_fork_conv.permission_mode.as_deref(),
         Some("default")
     );
-    let added_calls: Vec<Value> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .skip(before_empty_model_calls)
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let added_calls = read_acp_calls(&calls_log, before_empty_model_calls);
     assert!(
         !added_calls.iter().any(|c| matches!(
             c["method"].as_str(),
@@ -584,9 +652,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     );
 
     // 清理新创建的测试热连接。
-    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
-        rt.client.close().await;
-    }
+    close_all_runtimes(&ag).await;
 }
 
 #[test]
@@ -644,130 +710,50 @@ async fn side_threads_end_to_end_lifecycle_meta_reinject_reclaim_and_deletion_im
     let calls_log = fake_gemini.path().join("side-acp-calls.jsonl");
     let mode_file = fake_gemini.path().join("side-acp-mode.txt");
     std::fs::write(&mode_file, "ok").unwrap();
-    let fake_acp_js = fake_gemini.path().join("fake-side-acp.js");
-    std::fs::write(
-        &fake_acp_js,
-        format!(
-            r#"
-const fs = require('fs');
-const readline = require('readline');
-const callsPath = {calls_path};
-const modePath = {mode_path};
-const statePath = {state_path};
-function nextCounter() {{
-  let n = 0;
-  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
-  n += 1;
-  fs.writeFileSync(statePath, String(n));
-  return n;
-}}
-readline.createInterface({{ input: process.stdin }}).on('line', line => {{
-  let q;
-  try {{ q = JSON.parse(line); }} catch {{ return; }}
-  if (q.id === undefined) return;
-  fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
-  const mode = fs.readFileSync(modePath, 'utf8').trim();
-  if (q.method === 'initialize') {{
-    const caps = mode === 'no-append'
-      ? {{ sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }} }}
-      : {{
-          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }},
-          _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }}
-        }};
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        protocolVersion: 1,
-        agentCapabilities: caps,
-        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
-      }}
-    }}));
-    return;
-  }}
-  if (q.method === 'authenticate') {{
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-    return;
-  }}
-  if (q.method === 'session/fork') {{
+    let side_js = build_fake_acp_server_js(
+        &calls_log,
+        &fake_gemini.path().join("side-counter.txt"),
+        Some(&mode_file),
+        "",
+        "mode === 'no-append' ? { sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} } } : { sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }",
+        r#"
+  if (q.method === 'session/fork') {
     const n = nextCounter();
     const sid = '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        sessionId: sid,
-        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
-        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }},
-        configOptions: [
-          {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
-          {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }}
-        ]
-      }}
-    }}));
+    reply(q.id, {
+      sessionId: sid,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES,
+      configOptions: BASE_CONFIG_OPTIONS
+    });
     return;
-  }}
-  if (q.method === 'session/resume' || q.method === 'session/load') {{
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        sessionId: q.params.sessionId,
-        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
-        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }}
-      }}
-    }}));
+  }
+  if (q.method === 'session/resume' || q.method === 'session/load') {
+    reply(q.id, {
+      sessionId: q.params.sessionId,
+      models: DEFAULT_MODELS,
+      modes: DEFAULT_MODES
+    });
     return;
-  }}
-  if (q.method === 'session/prompt') {{
-    console.log(JSON.stringify({{
+  }
+  if (q.method === 'session/prompt') {
+    console.log(JSON.stringify({
       jsonrpc: '2.0', method: 'session/update',
-      params: {{ sessionId: q.params.sessionId, update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: '侧边回复确认' }} }} }}
-    }}));
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ stopReason: 'end_turn' }} }}));
+      params: { sessionId: q.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '侧边回复确认' } } }
+    }));
+    reply(q.id, { stopReason: 'end_turn' });
     return;
-  }}
-  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-}});
+  }
 "#,
-            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
-            mode_path = serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
-            state_path = serde_json::to_string(&fake_gemini.path().join("side-counter.txt").to_string_lossy().into_owned()).unwrap(),
-        ),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    let fake_exe = {
-        let cmd = fake_gemini.path().join("fake-side-agy.cmd");
-        std::fs::write(
-            &cmd,
-            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        cmd
-    };
-    #[cfg(not(windows))]
-    let fake_exe = {
-        use std::os::unix::fs::PermissionsExt;
-        let sh = fake_gemini.path().join("fake-side-agy.sh");
-        std::fs::write(
-            &sh,
-            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&sh).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&sh, perms).unwrap();
-        sh
-    };
+    );
+    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-side-agy", &side_js);
 
     // 构造带 2 轮历史且正在执行中的父会话（验证允许父会话执行中并发创建侧边）。
     let parent_inst_id = {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
         c.native_id = "00000000-0000-4000-8000-000000000099".into();
-        c.config.executable = fake_exe.to_string_lossy().into_owned();
-        c.model = "gemini-4-carbon".into();
-        c.effort = "low".into();
-        c.permission_mode = Some("accept-edits".into());
-        c.supports_native_fork = Some(true);
+        configure_fork_source(c, &fake_exe);
         c.supports_native_side = Some(true);
         c.active_turn_id = Some("parent-live-turn".into());
         c.turns = vec![
@@ -837,11 +823,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     assert_eq!(created["thread"]["capabilities"]["goalComposer"], false);
 
     // 验证 session/fork 携带了 _meta.antigravity.systemPrompt.append（含持久隔离规则、真实父原生 ID 与压缩恢复分支，无旧版轮次锚点/wait for one）。
-    let calls: Vec<Value> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let calls = read_acp_calls(&calls_log, 0);
     let fork_call = calls
         .iter()
         .rfind(|c| c["method"] == "session/fork")
@@ -849,20 +831,12 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     let append_prompt = fork_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
         .as_str()
         .expect("session/fork 必须携带 _meta.antigravity.systemPrompt.append");
-    assert!(append_prompt.contains("You are in a side conversation"));
-    assert!(append_prompt.contains("read-only reference context"));
-    assert!(append_prompt.contains("Do not continue, execute, or complete"));
+    assert_side_system_prompt(append_prompt, "00000000-0000-4000-8000-000000000099");
     assert!(
         append_prompt.contains(
             "unless the user explicitly requests that mutation in this side conversation"
         )
     );
-    assert!(append_prompt.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
-    assert!(append_prompt.contains("00000000-0000-4000-8000-000000000099/"));
-    assert!(append_prompt.contains("<side_conversation_boundary>"));
-    assert!(append_prompt.contains("# Resuming from a compaction"));
-    assert!(!append_prompt.contains("wait for one"));
-    assert!(!append_prompt.contains("first 2 user turns"));
 
     // 4) 侧边正文隔离：创建后 history 为空；防御性过滤剥离早于分叉点的父步骤、保留侧边新步骤。
     let side_hist = ag
@@ -1140,20 +1114,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         b"temp-db",
     )
     .unwrap();
-    {
-        let conn =
-            rusqlite::Connection::open(pre_cli_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
-            [temp_side_native.as_str()],
-        )
-        .unwrap();
-    }
+    upsert_side_summaries(&pre_cli_dir, &[temp_side_native.as_str()], 1);
     let pres = ag
         .side_presence(
             &json!({ "threadId": temp_side_id, "viewId": "pane-1", "sequence": 1, "visible": true }),
@@ -1236,15 +1197,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .unwrap();
     assert_eq!(mark_read_ok["ok"], true);
     // 模拟同实例其他活跃 agy 回写幽灵摘要行（此时 .db 已不存在），随后关闭临时侧边且再次重放关闭必须幂等成功。
-    {
-        let conn =
-            rusqlite::Connection::open(pre_cli_dir.join("conversation_summaries.db")).unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
-            [temp_side_native.as_str()],
-        )
-        .unwrap();
-    }
+    upsert_side_summaries(&pre_cli_dir, &[temp_side_native.as_str()], 1);
     let blocked_send = ag
         .command(
             "send",
@@ -1309,13 +1262,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     }
 
     // 10) 开启实例持久侧边开关后创建持久侧边；关闭标签返回 historyRetained: true；再建一个临时侧边验证重启清理。
-    let pref_db = crate::storage::Database::open(dir.path()).unwrap();
-    pref_db
-        .write(
-            crate::storage::Domain::InstancePreferences,
-            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": true } } }),
-        )
-        .unwrap();
+    set_persistent_side_threads(dir.path(), &parent_inst_id, true);
     let persistent_res = ag
         .command("createSideThread", &json!({ "threadId": tid }), &auth)
         .await
@@ -1388,12 +1335,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
     .expect("幽灵摘要行应能被 delete 正常清除");
 
     // 再建一条临时侧边留在盘上，模拟服务重启。
-    pref_db
-        .write(
-            crate::storage::Domain::InstancePreferences,
-            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": false } } }),
-        )
-        .unwrap();
+    set_persistent_side_threads(dir.path(), &parent_inst_id, false);
     let leftover_temp_id = ag
         .command("createSideThread", &json!({ "threadId": tid }), &auth)
         .await
@@ -1403,9 +1345,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         .to_owned();
 
     // 释放当前实例所有热连接，从同一目录重建 Antigravity 模拟完整服务重启！
-    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
-        rt.client.close().await;
-    }
+    close_all_runtimes(&ag).await;
     let ag_restarted = Antigravity::open_for_test(dir.path()).unwrap();
     *ag_restarted.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
     let rel_after_restart = ag_restarted.related_threads(tid).await.unwrap();
@@ -1473,9 +1413,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
             .unwrap()
             .active_turn_id = None;
     }
-    for rt in ag_restarted.runtimes.lock().await.drain().map(|(_, rt)| rt) {
-        rt.client.close().await;
-    }
+    close_all_runtimes(&ag_restarted).await;
     let cli_dir = fake_gemini.path().join("antigravity-cli");
     let conv_dir = cli_dir.join("conversations");
     let brain_dir = cli_dir.join("brain");
@@ -1493,21 +1431,11 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         std::fs::create_dir_all(&bdir).unwrap();
         std::fs::write(bdir.join("note.txt"), b"ok").unwrap();
     }
-    let db_path = cli_dir.join("conversation_summaries.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
-        [],
-    )
-    .unwrap();
-    for nid in [&parent_native, &persistent_side_native] {
-        conn.execute(
-            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 2, 0, 'antigravity-cli')",
-            [nid.as_str()],
-        )
-        .unwrap();
-    }
-    drop(conn);
+    upsert_side_summaries(
+        &cli_dir,
+        &[parent_native.as_str(), persistent_side_native.as_str()],
+        2,
+    );
     let deleted_res = ag_restarted
         .command(
             "deleteThread",
@@ -1618,9 +1546,7 @@ async fn closed_ephemeral_side_atomically_finalizes_turns_and_blocks_steering_wr
         ag.persist_locked(&mut saved, Some(side_id)).await.unwrap();
         (inst_id, queued)
     };
-    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
-        rt.client.close().await;
-    }
+    close_all_runtimes(&ag).await;
 
     // 1) 关闭运行中的临时侧边：即使原生清理返回 false（deleted 仍为 false），状态机也必须原子收敛为非活跃终态。
     let closed = ag
@@ -1796,19 +1722,7 @@ async fn closed_ephemeral_side_atomically_finalizes_turns_and_blocks_steering_wr
         b"fake-parent-db",
     )
     .unwrap();
-    let db_path = cli_dir.join("conversation_summaries.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, not_fully_idle INTEGER, status TEXT, step_count INTEGER, nesting_depth INTEGER, app_data_dir TEXT)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO conversation_summaries (conversation_id, parent_conversation_id, not_fully_idle, status, step_count, nesting_depth, app_data_dir) VALUES (?1, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0, 'antigravity-cli')",
-        [parent_native.as_str()],
-    )
-    .unwrap();
-    drop(conn);
+    upsert_side_summaries(&cli_dir, &[parent_native.as_str()], 1);
     let parent_del = ag
         .command(
             "deleteThread",
@@ -1839,11 +1753,8 @@ async fn assert_temp_side_first_prompt_boundary(
         temp_side_meta.boundary_injected,
         "首条普通消息确认后必须置位 boundary_injected"
     );
-    let temp_send_prompts: Vec<Value> = std::fs::read_to_string(calls_log)
-        .unwrap()
-        .lines()
-        .skip(before_temp_send_calls)
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    let temp_send_prompts: Vec<Value> = read_acp_calls(calls_log, before_temp_send_calls)
+        .into_iter()
         .filter(|c| c["method"] == "session/prompt")
         .collect();
     assert_eq!(temp_send_prompts.len(), 1);
@@ -1906,12 +1817,7 @@ async fn assert_resumed_persistent_side_boundary(
         .await
         .unwrap();
     assert_eq!(second_resumed_send["ok"], true);
-    let resume_calls: Vec<Value> = std::fs::read_to_string(calls_log)
-        .unwrap()
-        .lines()
-        .skip(before_resume_calls)
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let resume_calls = read_acp_calls(calls_log, before_resume_calls);
     let resume_call = resume_calls
         .iter()
         .find(|c| c["method"] == "session/resume")
@@ -1919,15 +1825,7 @@ async fn assert_resumed_persistent_side_boundary(
     let resume_append = resume_call["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
         .as_str()
         .expect("持久侧边重启 session/resume 必须重注入 _meta.antigravity.systemPrompt.append");
-    assert!(resume_append.contains("You are in a side conversation"));
-    assert!(resume_append.contains("read-only reference context"));
-    assert!(resume_append.contains("Do not continue, execute, or complete"));
-    assert!(resume_append.contains("Parent session ID: 00000000-0000-4000-8000-000000000099."));
-    assert!(resume_append.contains("00000000-0000-4000-8000-000000000099/"));
-    assert!(resume_append.contains("<side_conversation_boundary>"));
-    assert!(resume_append.contains("# Resuming from a compaction"));
-    assert!(!resume_append.contains("wait for one"));
-    assert!(!resume_append.contains("first 2 user turns"));
+    assert_side_system_prompt(resume_append, "00000000-0000-4000-8000-000000000099");
     let persistent_prompts: Vec<&str> = resume_calls
         .iter()
         .filter(|c| c["method"] == "session/prompt")
@@ -1960,128 +1858,61 @@ async fn side_slash_first_turn_concurrent_steering_and_rewound_parent_boundary_r
     let calls_log = fake_gemini.path().join("steer-boundary-calls.jsonl");
     std::fs::write(&calls_log, "").unwrap();
     let state_path = fake_gemini.path().join("steer-boundary-counter.txt");
-    let fake_acp_js = fake_gemini.path().join("fake-side-steer-agy.js");
-    std::fs::write(
-        &fake_acp_js,
-        format!(
-            r#"
-const fs = require('fs');
-const readline = require('readline');
-const callsPath = {calls_path};
-const statePath = {state_path};
-const pendingBySession = new Map();
-function nextCounter() {{
-  let n = 0;
-  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
-  n += 1;
-  fs.writeFileSync(statePath, String(n));
-  return n;
-}}
-readline.createInterface({{ input: process.stdin }}).on('line', line => {{
-  let q;
-  try {{ q = JSON.parse(line); }} catch {{ return; }}
-  if (q.id === undefined) return;
-  if (!String(q.method || '').startsWith('fixture/')) {{
-    fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
-  }}
-  if (q.method === 'initialize') {{
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        protocolVersion: 1,
-        agentCapabilities: {{
-          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }},
-          _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }}
-        }},
-        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
-      }}
-    }}));
-    return;
-  }}
-  if (q.method === 'authenticate') {{
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-    return;
-  }}
-  if (q.method === 'session/fork') {{
+    let steer_js = build_fake_acp_server_js(
+        &calls_log,
+        &state_path,
+        None,
+        "const pendingBySession = new Map();",
+        "{ sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, fork: {} }, _meta: { antigravity: { systemPrompt: { append: true } } } }",
+        r#"
+  if (q.method === 'session/fork') {
     const n = nextCounter();
     const sid = '00000000-0000-4000-8000-00000000c00' + String(n);
-    console.log(JSON.stringify({{
-      jsonrpc: '2.0', id: q.id,
-      result: {{
-        sessionId: sid,
-        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
-        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}] }}
-      }}
-    }}));
+    reply(q.id, {
+      sessionId: sid,
+      models: DEFAULT_MODELS,
+      modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }] }
+    });
     return;
-  }}
-  if (q.method === 'session/prompt') {{
+  }
+  if (q.method === 'session/prompt') {
     const sid = q.params.sessionId;
     const list = pendingBySession.get(sid) || [];
     list.push(q);
     pendingBySession.set(sid, list);
     const firstText = (q.params.prompt && q.params.prompt[0] && q.params.prompt[0].text) || '';
     // 首条斜杠命令先发一条流式更新让首轮 send 立即确认用户气泡，但保持 session/prompt 在途等待引导。
-    if (firstText.trimStart().startsWith('/')) {{
-      console.log(JSON.stringify({{
+    if (firstText.trimStart().startsWith('/')) {
+      console.log(JSON.stringify({
         jsonrpc: '2.0', method: 'session/update',
-        params: {{ sessionId: sid, update: {{ sessionUpdate: 'agent_thought_chunk', content: {{ type: 'text', text: '正在执行目标' }} }} }}
-      }}));
-    }}
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '正在执行目标' } } }
+      }));
+    }
     return;
-  }}
-  if (q.method === 'fixture/status') {{
+  }
+  if (q.method === 'fixture/status') {
     const list = pendingBySession.get(q.params.sessionId) || [];
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ pending: list.length }} }}));
+    reply(q.id, { pending: list.length });
     return;
-  }}
-  if (q.method === 'fixture/resolve') {{
+  }
+  if (q.method === 'fixture/resolve') {
     const list = pendingBySession.get(q.params.sessionId) || [];
     const idx = typeof q.params.index === 'number' ? q.params.index : 0;
     const [target] = list.splice(idx, 1);
     pendingBySession.set(q.params.sessionId, list);
-    if (target) {{
-      if (q.params.error) {{
-        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, error: {{ code: -32603, message: q.params.error }} }}));
-      }} else {{
-        console.log(JSON.stringify({{ jsonrpc: '2.0', id: target.id, result: {{ stopReason: 'end_turn' }} }}));
-      }}
-    }}
-    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{ ok: !!target, remaining: list.length }} }}));
+    if (target) {
+      if (q.params.error) {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: target.id, error: { code: -32603, message: q.params.error } }));
+      } else {
+        reply(target.id, { stopReason: 'end_turn' });
+      }
+    }
+    reply(q.id, { ok: !!target, remaining: list.length });
     return;
-  }}
-  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
-}});
+  }
 "#,
-            calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
-            state_path = serde_json::to_string(&state_path.to_string_lossy().into_owned()).unwrap(),
-        ),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    let fake_exe = {
-        let cmd = fake_gemini.path().join("fake-side-steer-agy.cmd");
-        std::fs::write(
-            &cmd,
-            format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        cmd
-    };
-    #[cfg(not(windows))]
-    let fake_exe = {
-        use std::os::unix::fs::PermissionsExt;
-        let sh = fake_gemini.path().join("fake-side-steer-agy.sh");
-        std::fs::write(
-            &sh,
-            format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display()),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&sh).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&sh, perms).unwrap();
-        sh
-    };
+    );
+    let fake_exe = write_fake_node_wrapper(fake_gemini.path(), "fake-side-steer-agy", &steer_js);
 
     // 模拟父会话经过 /rewind 重建：Elves ID 仍为 `antigravity-audit`，但真实原生 ID 已变为全新 UUID。
     let rewound_parent_native = "00000000-0000-4000-8000-00000000beef";
@@ -2098,13 +1929,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         inst
     };
     // 开启持久侧边开关，允许在侧边首轮提交 `/goal` 斜杠命令。
-    let pref_db = crate::storage::Database::open(dir.path()).unwrap();
-    pref_db
-        .write(
-            crate::storage::Domain::InstancePreferences,
-            &json!({ "instances": { &parent_inst_id: { "persistentSideThreads": true } } }),
-        )
-        .unwrap();
+    set_persistent_side_threads(dir.path(), &parent_inst_id, true);
 
     async fn wait_pending(rt: &ActiveRuntime, session_id: &str, expected: usize) {
         tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
@@ -2178,17 +2003,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         );
         ag.persist_locked(&mut saved, Some(&side_a)).await.unwrap();
     }
-    let ag1 = ag.clone();
-    let auth1 = auth.clone();
-    let side_a1 = side_a.clone();
-    let steer1_task = tokio::spawn(async move {
-        ag1.command(
-            "steerQueued",
-            &json!({ "threadId": side_a1, "messageId": "s1" }),
-            &auth1,
-        )
-        .await
-    });
+    let steer1_task = spawn_steer_queued(&ag, &auth, &side_a, "s1");
     // 等待第一条引导进入 ACP（尚未收到回执），此时 `_sideBoundarySteeringId` 已在锁内登记。
     wait_pending(&side_a_rt, &side_a_native, 2).await;
     assert_eq!(
@@ -2197,32 +2012,11 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         "第一条在途分界引导必须在释放会话锁前登记 _sideBoundarySteeringId"
     );
 
-    let ag2 = ag.clone();
-    let auth2 = auth.clone();
-    let side_a2 = side_a.clone();
-    let steer2_task = tokio::spawn(async move {
-        ag2.command(
-            "steerQueued",
-            &json!({ "threadId": side_a2, "messageId": "s2" }),
-            &auth2,
-        )
-        .await
-    });
+    let steer2_task = spawn_steer_queued(&ag, &auth, &side_a, "s2");
     // 等待第二条引导也到达 ACP，两条引导同时处于在途未回执状态。
     wait_pending(&side_a_rt, &side_a_native, 3).await;
 
-    let side_a_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_a_native)
-        .map(|c| {
-            c["params"]["prompt"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
+    let side_a_prompts = read_session_prompts(&calls_log, &side_a_native);
     assert_eq!(side_a_prompts.len(), 3);
     assert!(
         !side_a_prompts[0].contains("<side_conversation_boundary>"),
@@ -2300,18 +2094,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         );
         ag.persist_locked(&mut saved, Some(&side_b)).await.unwrap();
     }
-    let ag_f1 = ag.clone();
-    let auth_f1 = auth.clone();
-    let side_b1 = side_b.clone();
-    let fail_task = tokio::spawn(async move {
-        ag_f1
-            .command(
-                "steerQueued",
-                &json!({ "threadId": side_b1, "messageId": "f1" }),
-                &auth_f1,
-            )
-            .await
-    });
+    let fail_task = spawn_steer_queued(&ag, &auth, &side_b, "f1");
     wait_pending(&side_b_rt, &side_b_native, 2).await;
     side_b_rt
         .client
@@ -2333,18 +2116,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         "明确失败后必须释放 _sideBoundarySteeringId 占位"
     );
 
-    let ag_f2 = ag.clone();
-    let auth_f2 = auth.clone();
-    let side_b2 = side_b.clone();
-    let retry_task = tokio::spawn(async move {
-        ag_f2
-            .command(
-                "steerQueued",
-                &json!({ "threadId": side_b2, "messageId": "f2" }),
-                &auth_f2,
-            )
-            .await
-    });
+    let retry_task = spawn_steer_queued(&ag, &auth, &side_b, "f2");
     wait_pending(&side_b_rt, &side_b_native, 2).await;
     for idx in [1, 0] {
         side_b_rt
@@ -2358,18 +2130,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
             .unwrap();
     }
     assert_eq!(retry_task.await.unwrap().unwrap()["ok"], true);
-    let side_b_prompts: Vec<String> = std::fs::read_to_string(&calls_log)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|c| c["method"] == "session/prompt" && c["params"]["sessionId"] == side_b_native)
-        .map(|c| {
-            c["params"]["prompt"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
+    let side_b_prompts = read_session_prompts(&calls_log, &side_b_native);
     assert_eq!(side_b_prompts.len(), 3);
     assert!(
         side_b_prompts[2].starts_with("<side_conversation_boundary>\n")
@@ -2390,7 +2151,5 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
             .boundary_injected
     );
 
-    for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
-        rt.client.close().await;
-    }
+    close_all_runtimes(&ag).await;
 }

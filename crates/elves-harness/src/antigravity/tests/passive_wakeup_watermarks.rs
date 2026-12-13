@@ -3,20 +3,76 @@
 use super::super::*;
 use super::helpers::*;
 
+fn full_cursor(step: u64, file_len: u64, mtime_ms: u64) -> local_store::TranscriptTailCursor {
+    local_store::TranscriptTailCursor {
+        step_index: Some(step),
+        file_len,
+        mtime_ms,
+        is_compact: false,
+        from_canonical_watermark: false,
+    }
+}
+
+fn set_file_mtime(path: &Path, time: std::time::SystemTime) {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+async fn reset_zero_watermark(ag: &Antigravity, tid: &str, dirty: bool) {
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(tid).unwrap();
+    c.active_turn_id = None;
+    c.local_transcript_mtime_ms = 0;
+    c.local_transcript_len = 0;
+    c.passive_wakeup.reset_all();
+    c.passive_wakeup.dirty_since_sync = dirty;
+    ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+}
+
+async fn seed_synced_watermark(
+    ag: &Antigravity,
+    tid: &str,
+    turns: Vec<Value>,
+    snap: &local_store::TranscriptTailSnapshot,
+    mark_dirty: bool,
+) {
+    let mut saved = ag.saved.lock().await;
+    let c = saved.conversations.get_mut(tid).unwrap();
+    c.turns = turns.into();
+    c.active_turn_id = None;
+    c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
+    c.history_loaded = true;
+    c.local_transcript_mtime_ms = snap.mtime_ms;
+    c.local_transcript_len = snap.file_len;
+    c.passive_wakeup.reset_all();
+    c.passive_wakeup.last_known_tail = Some(snap.cursor());
+    if mark_dirty {
+        c.passive_wakeup
+            .mark_dirty_for_new_work(snap.mtime_ms, snap.file_len);
+    }
+    ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+}
+
+async fn sync_with_root(ag: &Antigravity, tid: &str, root: &Path) -> (bool, Conversation) {
+    let snap = ag.conversation(tid).await.unwrap();
+    let changed = ag
+        .sync_local_transcript_from_root(tid, snap, root.to_path_buf())
+        .await;
+    (changed, ag.conversation(tid).await.unwrap())
+}
+
 #[tokio::test]
 async fn passive_wakeup_round7_regressions_needs_read_stale_guard_and_queue_error_key_preservation()
 {
     let (_dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = _dir.path().join("gemini-r7");
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript_path = logs_dir.join("transcript.jsonl");
+    let transcript_path =
+        bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit").join("transcript.jsonl");
     std::fs::write(
         &transcript_path,
         concat!(
@@ -27,17 +83,16 @@ async fn passive_wakeup_round7_regressions_needs_read_stale_guard_and_queue_erro
         ),
     )
     .unwrap();
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
     let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
     assert_eq!(old_snap.step_index, Some(2));
 
     // 1) R7-1A：settle_passive_active(settled_tail=None) 归零本地水位后，
     //    sync_local_transcript_from_root 走 needs_read=true 若读到的仍是旧轮 step=2 DONE，
     //    必须拒绝把旧 step=2 写回 last_known_tail 并保持 dirty_since_sync=true 与 pre_dirty_baseline=Some(step=2)。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
+    seed_synced_watermark(
+        &ag,
+        tid,
+        vec![json!({
             "id": "agy-turn-r7-1",
             "status": "failed",
             "error": { "source": "antigravity", "message": "HTTP 400" },
@@ -47,15 +102,14 @@ async fn passive_wakeup_round7_regressions_needs_read_stale_guard_and_queue_erro
                 { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] },
                 { "id": "agy-error-r7", "type": "error", "source": "antigravity", "message": "旧错" }
             ]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-        c.history_loaded = true;
-        c.local_transcript_mtime_ms = old_snap.mtime_ms;
-        c.local_transcript_len = old_snap.file_len;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
+        })],
+        &old_snap,
+        false,
+    )
+    .await;
+    {
+        let mut saved = ag.saved.lock().await;
+        let c = saved.conversations.get_mut(tid).unwrap();
         c.passive_wakeup.turn_id = Some("agy-turn-r7-1".into());
         c.passive_wakeup.started_at_ms = Some(now_ms());
         c.passive_wakeup.baseline_tail = Some(old_snap.cursor());
@@ -183,16 +237,7 @@ async fn handle_session_update_acp_error_chunk_does_not_fake_passive_active_and_
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": turn_id,
-            "status": "completed",
-            "turnStartedAtMs": 1_000,
-            "completedAt": 2_000,
-            "items": [
-                { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "检查" }] }
-            ]
-        })]
-        .into();
+        c.turns = vec![completed_user_turn(turn_id, "u1", "检查")].into();
         c.active_turn_id = None;
         c.passive_wakeup.clear_active();
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
@@ -276,16 +321,9 @@ async fn handle_session_update_acp_error_chunk_does_not_fake_passive_active_and_
 async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_and_no_transcript_retry()
  {
     let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = dir.path().join("gemini-r8");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
+    let logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit");
     let full_path = logs_dir.join("transcript_full.jsonl");
     let compact_path = logs_dir.join("transcript.jsonl");
 
@@ -302,31 +340,17 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
     )
     .unwrap();
     let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![
-            json!({
-                "id": "agy-turn-r8-1",
-                "status": "completed",
-                "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] }]
-            }),
-            json!({
-                "id": "agy-turn-r8-2",
-                "status": "completed",
-                "items": [{ "id": "u2", "type": "userMessage", "content": [{ "type": "text", "text": "第二轮" }] }]
-            }),
-        ]
-        .into();
-        c.active_turn_id = None;
-        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-        c.history_loaded = true;
-        c.local_transcript_mtime_ms = old_snap.mtime_ms;
-        c.local_transcript_len = old_snap.file_len;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    seed_synced_watermark(
+        &ag,
+        tid,
+        vec![
+            simple_completed_turn("agy-turn-r8-1", "u1", "第一轮"),
+            simple_completed_turn("agy-turn-r8-2", "u2", "第二轮"),
+        ],
+        &old_snap,
+        false,
+    )
+    .await;
     std::fs::write(
         &full_path,
         concat!(
@@ -412,23 +436,9 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
         r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"RUN"#,
     )
     .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&full_path)
-        .unwrap()
-        .set_modified(t_dual)
-        .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&compact_path)
-        .unwrap()
-        .set_modified(t_dual)
-        .unwrap();
-    let c_before_dual = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, c_before_dual, gemini_root.clone())
-        .await;
-    let after_half_dual = ag.conversation(tid).await.unwrap();
+    set_file_mtime(&full_path, t_dual);
+    set_file_mtime(&compact_path, t_dual);
+    let (_, after_half_dual) = sync_with_root(&ag, tid, &gemini_root).await;
     assert!(
         after_half_dual.passive_wakeup.dirty_since_sync
             && after_half_dual.passive_wakeup.last_known_tail.is_none(),
@@ -440,17 +450,9 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
         r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"第三轮紧凑完成"}"#,
     )
     .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&compact_path)
-        .unwrap()
-        .set_modified(t_dual + std::time::Duration::from_millis(20))
-        .unwrap();
-    let synced_dual = ag
-        .sync_local_transcript_from_root(tid, after_half_dual, gemini_root.clone())
-        .await;
+    set_file_mtime(&compact_path, t_dual + std::time::Duration::from_millis(20));
+    let (synced_dual, after_dual_heal) = sync_with_root(&ag, tid, &gemini_root).await;
     assert!(!synced_dual, "full 未变化应走 !needs_read 路径");
-    let after_dual_heal = ag.conversation(tid).await.unwrap();
     assert!(
         !after_dual_heal.passive_wakeup.dirty_since_sync
             && after_dual_heal
@@ -475,18 +477,8 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
         r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"旧轮6紧凑"}"#,
     )
     .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&full_path)
-        .unwrap()
-        .set_modified(t_old_full)
-        .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&compact_path)
-        .unwrap()
-        .set_modified(t_old_compact)
-        .unwrap();
+    set_file_mtime(&full_path, t_old_full);
+    set_file_mtime(&compact_path, t_old_compact);
     let (_, old_full_mtime, old_full_len) =
         local_store::find_local_transcript_file(&gemini_root, "audit").unwrap();
     {
@@ -503,11 +495,7 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
     ag.settle_passive_active(tid, None, true, None, false).await;
-    let after_skew_settle = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, after_skew_settle, gemini_root.clone())
-        .await;
-    let after_skew_sync = ag.conversation(tid).await.unwrap();
+    let (_, after_skew_sync) = sync_with_root(&ag, tid, &gemini_root).await;
     assert!(
         after_skew_sync.passive_wakeup.dirty_since_sync
             && after_skew_sync.passive_wakeup.last_known_tail.is_none(),
@@ -518,19 +506,9 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
     //    不受 `turns.len() <= 1` 误拦，经 `confirmed_no_transcript_on_disk` / `allow_unbaselined_idle_capture` 正常首捕并清脏。
     let _ = std::fs::remove_file(&full_path);
     let _ = std::fs::remove_file(&compact_path);
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.local_transcript_mtime_ms = 0;
-        c.local_transcript_len = 0;
-        c.passive_wakeup.reset_all();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    reset_zero_watermark(&ag, tid, false).await;
     // 模拟重启后第 2 轮派发前 sync 确认磁盘尚无任何转录文件，再调用 mark_dirty_for_new_work。
-    let c_no_file = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, c_no_file, gemini_root.clone())
-        .await;
+    let _ = sync_with_root(&ag, tid, &gemini_root).await;
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
@@ -572,36 +550,17 @@ async fn passive_wakeup_round8_regressions_cross_file_watermark_dirty_recovery_a
 async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_and_unbaselined_dirty_recovery()
  {
     let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = dir.path().join("gemini-r9");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let full_path = logs_dir.join("transcript_full.jsonl");
+    let full_path =
+        bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit").join("transcript_full.jsonl");
 
     // 1) R9-3：根目录不可达（如 WSL 停机 / 9P 瞬断）时，sync_local_transcript_from_root 绝不得误置 confirmed_no_transcript_on_disk=true。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.local_transcript_mtime_ms = 0;
-        c.local_transcript_len = 0;
-        c.passive_wakeup.reset_all();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    reset_zero_watermark(&ag, tid, false).await;
     let unreachable_root = dir.path().join("nonexistent-wsl-root");
-    let c_snap = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, c_snap, unreachable_root)
-        .await;
+    let (_, after_unreachable) = sync_with_root(&ag, tid, &unreachable_root).await;
     assert!(
-        !ag.conversation(tid)
-            .await
-            .unwrap()
+        !after_unreachable
             .passive_wakeup
             .confirmed_no_transcript_on_disk,
         "根目录不可达时绝不能误将已有会话标为 confirmed_no_transcript_on_disk=true"
@@ -620,26 +579,14 @@ async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_an
     )
     .unwrap();
     let old_snap = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r9-1",
-            "status": "completed",
-            "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "第一轮" }] }]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-        c.history_loaded = true;
-        c.local_transcript_mtime_ms = old_snap.mtime_ms;
-        c.local_transcript_len = old_snap.file_len;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(old_snap.cursor());
-        c.passive_wakeup
-            .mark_dirty_for_new_work(old_snap.mtime_ms, old_snap.file_len);
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    seed_synced_watermark(
+        &ag,
+        tid,
+        vec![simple_completed_turn("agy-turn-r9-1", "u1", "第一轮")],
+        &old_snap,
+        true,
+    )
+    .await;
     // 触发异步尾捕获（此时磁盘仍停留 step=2，进入 20ms 重试窗口）。
     ag.spawn_capture_idle_transcript_tail(tid);
     // 在重试完成前，模拟并发推进到 step=4 并经历一次被动唤醒 + settle_passive_active(None)（递增 passive_settle_gen）。
@@ -672,20 +619,8 @@ async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_an
     // 3) R9-5A：处于 `(dirty=true, pre_dirty_baseline=None, allow_unbaselined=false)` 时，
     //    首次读到来源不明的 IdleYielded(step=4) 应保持脏态并锚定 pre_dirty_baseline=Some(step=4)，
     //    下一次真正推进到 step=6 时正常清脏；且一次性 allow_unbaselined 在第二波激活时必须撤销。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.local_transcript_mtime_ms = 0;
-        c.local_transcript_len = 0;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.dirty_since_sync = true;
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
-    let c_stuck = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, c_stuck, gemini_root.clone())
-        .await;
-    let after_anchor = ag.conversation(tid).await.unwrap();
+    reset_zero_watermark(&ag, tid, true).await;
+    let (_, after_anchor) = sync_with_root(&ag, tid, &gemini_root).await;
     assert!(
         after_anchor.passive_wakeup.dirty_since_sync
             && after_anchor.passive_wakeup.last_known_tail.is_none()
@@ -734,17 +669,11 @@ async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_an
 
     // 4) R9-2A & R9-2B：转录越过 32 MiB 后，from_canonical_watermark 基线可经 canonical_any 正常清脏，
     //    且 rewound_transcript_len 在越过 32 MiB 后能被 probe_passive_transcript_tail 放行并由 sync 清零。
-    let large_base_len: u64 = 33 * 1024 * 1024;
-    {
-        let mut f = std::fs::File::create(&full_path).unwrap();
-        f.set_len(large_base_len).unwrap();
-        use std::io::{Seek, Write};
-        f.seek(std::io::SeekFrom::End(0)).unwrap();
-        f.write_all(
-            b"\n{\"step_index\":10,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\xE5\xAE\x8C\xE6\x88\x90\"}\n",
-        )
-        .unwrap();
-    }
+    write_sparse_transcript_tail(
+        &full_path,
+        33 * 1024 * 1024,
+        b"\n{\"step_index\":10,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\xE5\xAE\x8C\xE6\x88\x90\"}\n",
+    );
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
@@ -789,16 +718,9 @@ async fn passive_wakeup_round9_regressions_settle_gen_toctou_unreachable_root_an
 async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_watermark_and_large_rewind_sync()
  {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = dir.path().join("gemini-r10");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
+    let logs_dir = bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit");
     let full_path = logs_dir.join("transcript_full.jsonl");
     let compact_path = logs_dir.join("transcript.jsonl");
 
@@ -818,12 +740,7 @@ async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_wa
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r10-1",
-            "status": "completed",
-            "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
-        })]
-        .into();
+        c.turns = vec![simple_completed_turn("agy-turn-r10-1", "u1", "Turn1")].into();
         c.active_turn_id = None;
         c.local_transcript_mtime_ms = 0;
         c.local_transcript_len = 0;
@@ -923,10 +840,8 @@ async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_wa
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
     {
-        let lc = ag.lifecycle_gate.read().await;
-        let g = ag.lock(tid).await.lock_owned().await;
-        let mut guard_slot = Some(g);
-        let mut lc_slot = Some(lc);
+        let mut guard_slot = Some(ag.lock(tid).await.lock_owned().await);
+        let mut lc_slot = Some(ag.lifecycle_gate.read().await);
         let _ = ag
             .dispatch_turn_releasing(
                 tid,
@@ -957,27 +872,15 @@ async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_wa
         "运行期 pre_dirty_baseline 仍须完整保留启动前旧水位"
     );
     // 等待测试夹具 turn 结束再测 R10-4。
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while ag.conversation(tid).await.unwrap().active() {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .expect("测试夹具受管轮次应在短时间内结束");
+    wait_until_inactive(&ag, tid, Duration::from_secs(3)).await;
 
     // 3) R10-4：transcript_full.jsonl 越过 32 MiB 且 transcript.jsonl <= 32 MiB 时，
     //    sync_local_transcript_strict_for_edit 与 !needs_read 均按无上限同源文件长度清零 rewound_transcript_len。
-    let large_len: u64 = 33 * 1024 * 1024;
-    {
-        let mut f = std::fs::File::create(&full_path).unwrap();
-        f.set_len(large_len).unwrap();
-        use std::io::{Seek, Write};
-        f.seek(std::io::SeekFrom::End(0)).unwrap();
-        f.write_all(
-            b"\n{\"step_index\":8,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\"}\n",
-        )
-        .unwrap();
-    }
+    write_sparse_transcript_tail(
+        &full_path,
+        33 * 1024 * 1024,
+        b"\n{\"step_index\":8,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"33MiB\"}\n",
+    );
     std::fs::write(
         &compact_path,
         concat!(
@@ -1042,17 +945,10 @@ async fn passive_wakeup_round10_regressions_oneshot_allow_revocation_stale_db_wa
 async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_dirty_and_rewind_no_resurrect()
  {
     let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = dir.path().join("gemini-r11");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let full_path = logs_dir.join("transcript_full.jsonl");
+    let full_path =
+        bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit").join("transcript_full.jsonl");
 
     // 1) R11-1：本机 Windows 实例在 dirty_since_sync=true && baseline_tail=None 时，
     //    probe_advanced_idle_tail 绝不得传递 local_started_at_ms 绕过 Fail-Closed 提前收敛。
@@ -1075,12 +971,7 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
         assert!(c.config.is_local(), "夹具必须为本机实例");
-        c.turns = vec![json!({
-            "id": "agy-turn-r11-1",
-            "status": "completed",
-            "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
-        })]
-        .into();
+        c.turns = vec![simple_completed_turn("agy-turn-r11-1", "u1", "Turn1")].into();
         c.active_turn_id = None;
         c.local_transcript_mtime_ms = 0;
         c.local_transcript_len = 0;
@@ -1103,13 +994,7 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
         c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(local_store::TranscriptTailCursor {
-            step_index: Some(2),
-            file_len: 100,
-            mtime_ms: 1_000,
-            is_compact: false,
-            from_canonical_watermark: false,
-        });
+        c.passive_wakeup.last_known_tail = Some(full_cursor(2, 100, 1_000));
         c.passive_wakeup.mark_dirty_for_new_work(0, 0);
         assert_eq!(
             c.passive_wakeup
@@ -1138,11 +1023,7 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
         "进入 Wave 1 时必须撤销 Turn 2 已消费的 pre_dirty_baseline=Some(2)"
     );
     ag.settle_passive_active(tid, None, true, None, false).await;
-    let after_wave1 = ag.conversation(tid).await.unwrap();
-    let _ = ag
-        .sync_local_transcript_from_root(tid, after_wave1, gemini_root.clone())
-        .await;
-    let after_sync = ag.conversation(tid).await.unwrap();
+    let (_, after_sync) = sync_with_root(&ag, tid, &gemini_root).await;
     assert!(
         after_sync.passive_wakeup.dirty_since_sync
             && after_sync.passive_wakeup.last_known_tail.is_none()
@@ -1157,13 +1038,7 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
 
     {
         let mut pw = PassiveWakeupState::default();
-        pw.last_known_tail = Some(local_store::TranscriptTailCursor {
-            step_index: Some(2),
-            file_len: 100,
-            mtime_ms: 1_000,
-            is_compact: false,
-            from_canonical_watermark: false,
-        });
+        pw.last_known_tail = Some(full_cursor(2, 100, 1_000));
         pw.mark_dirty_for_new_work(0, 0);
         assert_eq!(pw.pre_dirty_baseline.and_then(|c| c.step_index), Some(2));
         pw.mark_dirty_for_new_work(0, 0);
@@ -1189,13 +1064,7 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
             "RewoundInPlace 首轮之后再发新轮不得复活已消费的无基线许可"
         );
         pw.reset_all();
-        pw.last_known_tail = Some(local_store::TranscriptTailCursor {
-            step_index: Some(10),
-            file_len: 5_500,
-            mtime_ms: 2_000,
-            is_compact: false,
-            from_canonical_watermark: false,
-        });
+        pw.last_known_tail = Some(full_cursor(10, 5_500, 2_000));
         pw.mark_dirty_for_new_work(0, 0);
         assert_eq!(
             pw.pre_dirty_baseline.and_then(|c| c.step_index),
@@ -1210,17 +1079,10 @@ async fn passive_wakeup_round11_regressions_local_dirty_fail_closed_oneshot_pre_
 async fn passive_wakeup_round12_regressions_dirty_canonical_no_resurrect_and_edit_sync_settle_gen_guard()
  {
     let (dir, ag, _auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let tid = "antigravity-audit";
+    let tid = AUDIT_THREAD_ID;
     let gemini_root = dir.path().join("gemini-r12");
-    *ag.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join("audit")
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let full_path = logs_dir.join("transcript_full.jsonl");
+    let full_path =
+        bind_gemini_logs_dir(&ag, gemini_root.clone(), "audit").join("transcript_full.jsonl");
 
     // 1) R12-1A：脏态经 sync 写回旧 local_transcript_mtime_ms/len 后进入 Wave 1（on_enter_passive_wave 撤销授权并置 consumed=false），
     //    Wave 1 经 settle_passive_active(None) 退出时绝不得拿旧 local_transcript_mtime_ms/len 复活 pre_dirty_baseline。
@@ -1235,22 +1097,17 @@ async fn passive_wakeup_round12_regressions_dirty_canonical_no_resurrect_and_edi
     )
     .unwrap();
     let snap2 = local_store::read_local_transcript_tail_snapshot(&gemini_root, "audit");
+    seed_synced_watermark(
+        &ag,
+        tid,
+        vec![simple_completed_turn("agy-turn-r12-1", "u1", "Turn1")],
+        &snap2,
+        true,
+    )
+    .await;
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(tid).unwrap();
-        c.turns = vec![json!({
-            "id": "agy-turn-r12-1",
-            "status": "completed",
-            "items": [{ "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "Turn1" }] }]
-        })]
-        .into();
-        c.active_turn_id = None;
-        c.local_projection_version = TRANSCRIPT_PROJECTION_VERSION;
-        c.history_loaded = true;
-        c.passive_wakeup.reset_all();
-        c.passive_wakeup.last_known_tail = Some(snap2.cursor());
-        c.passive_wakeup
-            .mark_dirty_for_new_work(snap2.mtime_ms, snap2.file_len);
         c.local_transcript_mtime_ms = 0;
         c.local_transcript_len = 0;
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
@@ -1303,15 +1160,7 @@ async fn passive_wakeup_round12_regressions_dirty_canonical_no_resurrect_and_edi
 
     // 3) R12-2：sync_local_transcript_strict_for_edit 读盘期间若并发发生被动唤醒并收敛（passive_settle_gen 变化），
     //    必须外层直接返回 409，绝不拿过期读盘覆写刚清零的 local_transcript_mtime_ms/len。
-    {
-        let mut saved = ag.saved.lock().await;
-        let c = saved.conversations.get_mut(tid).unwrap();
-        c.active_turn_id = None;
-        c.passive_wakeup.reset_all();
-        c.local_transcript_mtime_ms = 0;
-        c.local_transcript_len = 0;
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
+    reset_zero_watermark(&ag, tid, false).await;
     // 在 sync_local_transcript_strict_for_edit 执行期间抢先推进 passive_settle_gen：
     // 为稳定触发读盘后写锁前代次变化，先持住 saved 锁让 edit sync 停在获取 saved 锁处，期间递增 passive_settle_gen。
     let c_for_edit = ag.conversation(tid).await.unwrap();

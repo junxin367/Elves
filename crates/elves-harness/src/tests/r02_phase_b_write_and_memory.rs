@@ -8,214 +8,150 @@
 //! 4. MEM-001 M6（AGY `dynamicToolCall` 终态三份重复文本去重）五路径等价验证：
 //!    迟到工具更新、子代理提取与指纹、`task_notices` 定时任务识别、重启历史重开、事件回放公开清洗。
 
-use std::future::Future;
-use std::pin::Pin;
+use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use super::r02_sqlite_history_read::{
+    agent_msg_item, agy_conv_meta, claude_conv_meta, cmd_exec_item, hydrate_all_deferred_stubs,
+    make_desktop_auth, user_msg_item, write_turns_files,
+};
 use crate::storage::{Database, Domain};
-use crate::tests::desktop_authorization;
-use crate::{Device, HarnessAuthorization, HarnessController, desktop};
-use elves_core::{now_ms, sha256_hex};
+use crate::{HarnessAuthorization, HarnessController};
 
-async fn make_desktop_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
-    let device = Device {
-        id: "r02-phase-b-device".into(),
-        name: "R02 阶段 B 门禁设备".into(),
-        token_hash: sha256_hex("r02-phase-b-token"),
-        client_id_hash: String::new(),
-        key_id: desktop::DEVICE_KEY_ID.into(),
-        created_at_ms: now_ms(),
-        expires_at_ms: u64::MAX,
-        last_seen_at_ms: now_ms(),
-        public_origin: None,
-    };
-    desktop_authorization(controller.authorization(device, None)).await
+async fn phase_b_auth(controller: &Arc<HarnessController>) -> HarnessAuthorization {
+    make_desktop_auth(
+        controller,
+        "r02-phase-b-device",
+        "R02 阶段 B 门禁设备",
+        "r02-phase-b-token",
+    )
+    .await
 }
 
-fn hydrate_all_deferred_stubs<'a>(
-    controller: &'a Arc<HarnessController>,
-    thread_id: &'a str,
-    auth: &'a HarnessAuthorization,
-    node: &'a mut Value,
-) -> Pin<Box<dyn Future<Output = usize> + 'a>> {
-    Box::pin(async move {
-        if let Some(blob_id) = elves_session_store::deferred_stub_blob_id(node).map(str::to_owned) {
-            let resp = controller
-                .read_hydrate_output(&json!({ "threadId": thread_id, "blobId": blob_id }), auth)
-                .await
-                .expect("经真实 hydrateOutput 补水失败");
-            assert_eq!(resp["ok"], json!(true));
-            let content = resp["content"]
-                .as_str()
-                .expect("hydrateOutput 应返回原文字符串")
-                .to_owned();
-            *node = Value::String(content);
-            return 1;
-        }
-        let mut count = 0usize;
-        match node {
-            Value::Array(items) => {
-                for item in items.iter_mut() {
-                    count += hydrate_all_deferred_stubs(controller, thread_id, auth, item).await;
-                }
-            }
-            Value::Object(map) => {
-                for child in map.values_mut() {
-                    count += hydrate_all_deferred_stubs(controller, thread_id, auth, child).await;
-                }
-            }
-            _ => {}
-        }
-        count
+fn seed_backend_conversations(dir: &Path, domain: Domain, entries: &[(&str, &str, Vec<Value>)]) {
+    let mut conv_map = Map::new();
+    let mut files: Vec<(&str, &[Value])> = Vec::with_capacity(entries.len());
+    let subdir = match domain {
+        Domain::Claude => "claude-session-turns",
+        Domain::Antigravity => "antigravity-session-turns",
+        _ => unreachable!("仅用于 Claude 与 Antigravity R02B 夹具"),
+    };
+    for (idx, (id, native_id, turns)) in entries.iter().enumerate() {
+        let created = 1_700_000_000_000u64 + idx as u64 * 1000;
+        let updated = 1_700_000_010_000u64 + idx as u64 * 1000;
+        let meta = match domain {
+            Domain::Claude => claude_conv_meta(
+                id,
+                native_id,
+                "r02b",
+                &format!("Claude R02B 会话 {idx}"),
+                created,
+                updated,
+                "completed",
+                None,
+            ),
+            Domain::Antigravity => agy_conv_meta(
+                id,
+                native_id,
+                "r02b",
+                &format!("AGY R02B 会话 {idx}"),
+                "gemini-4-neon",
+                created,
+                updated,
+                None,
+                None,
+                None,
+            ),
+            _ => unreachable!(),
+        };
+        conv_map.insert((*id).to_owned(), meta);
+        files.push((id, turns.as_slice()));
+    }
+    write_turns_files(dir, subdir, &files);
+    let db = Database::open(dir).unwrap();
+    db.write(domain, &json!({ "conversations": conv_map }))
+        .unwrap();
+}
+
+fn dynamic_tool_item(id: &str, tool: &str, text: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "dynamicToolCall",
+        "tool": tool,
+        "status": "completed",
+        "success": true,
+        "contentItems": [{ "type": "text", "text": text }],
+        "result": { "text": text },
+        "_acpRawOutput": text
     })
 }
 
-fn seed_claude_conversations(dir: &std::path::Path, entries: &[(&str, &str, Vec<Value>)]) {
-    let mut conv_map = serde_json::Map::new();
-    let turns_dir = dir.join("claude-session-turns");
-    std::fs::create_dir_all(&turns_dir).unwrap();
-    for (idx, (id, uuid, turns)) in entries.iter().enumerate() {
-        conv_map.insert(
-            (*id).to_owned(),
-            json!({
-                "backend": "claude",
-                "id": id,
-                "nativeId": uuid,
-                "projectId": null,
-                "cwd": "E:/workspace/r02b",
-                "linuxCwd": "/mnt/e/workspace/r02b",
-                "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                "title": format!("Claude R02B 会话 {idx}"),
-                "model": "claude-sonnet-4-5",
-                "effort": "high",
-                "createdAt": 1_700_000_000_000u64 + idx as u64 * 1000,
-                "updatedAt": 1_700_000_010_000u64 + idx as u64 * 1000,
-                "pinned": false,
-                "unread": false,
-                "deleted": false,
-                "resumed": true,
-                "discovered": false,
-                "lastTurnStatus": "completed",
-                "turns": [],
-                "shared": true
-            }),
-        );
-        std::fs::write(
-            turns_dir.join(format!("{id}.json")),
-            serde_json::to_vec(turns).unwrap(),
-        )
-        .unwrap();
-    }
-    let db = Database::open(dir).unwrap();
-    db.write(Domain::Claude, &json!({ "conversations": conv_map }))
-        .unwrap();
-}
-
-fn seed_antigravity_conversations(dir: &std::path::Path, entries: &[(&str, &str, Vec<Value>)]) {
-    let mut conv_map = serde_json::Map::new();
-    let turns_dir = dir.join("antigravity-session-turns");
-    std::fs::create_dir_all(&turns_dir).unwrap();
-    for (idx, (id, native_id, turns)) in entries.iter().enumerate() {
-        conv_map.insert(
-            (*id).to_owned(),
-            json!({
-                "backend": "antigravity",
-                "id": id,
-                "nativeId": native_id,
-                "projectId": null,
-                "cwd": "E:/workspace/r02b",
-                "linuxCwd": "/mnt/e/workspace/r02b",
-                "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                "title": format!("AGY R02B 会话 {idx}"),
-                "model": "gemini-4-neon",
-                "effort": "high",
-                "createdAt": 1_700_000_000_000u64 + idx as u64 * 1000,
-                "updatedAt": 1_700_000_010_000u64 + idx as u64 * 1000,
-                "pinned": false,
-                "unread": false,
-                "deleted": false,
-                "discovered": false,
-                "historyLoaded": true,
-                "turns": []
-            }),
-        );
-        std::fs::write(
-            turns_dir.join(format!("{id}.json")),
-            serde_json::to_vec(turns).unwrap(),
-        )
-        .unwrap();
-    }
-    let db = Database::open(dir).unwrap();
-    db.write(Domain::Antigravity, &json!({ "conversations": conv_map }))
-        .unwrap();
-}
-
 fn make_claude_turn(turn_id: &str, text: &str, huge_output: &str) -> Value {
+    let items = vec![
+        user_msg_item(&format!("{turn_id}-u"), text, None),
+        cmd_exec_item(
+            &format!("{turn_id}-cmd"),
+            "completed",
+            Some("cargo check"),
+            "aggregatedOutput",
+            huge_output,
+        ),
+        agent_msg_item(&format!("{turn_id}-a"), &format!("回复：{text}"), None),
+    ];
     json!({
         "id": turn_id,
         "status": "completed",
         "createdAtMs": 1_700_000_000_000i64,
-        "items": [
-            {
-                "id": format!("{turn_id}-u"),
-                "type": "userMessage",
-                "content": [{ "type": "text", "text": text }]
-            },
-            {
-                "id": format!("{turn_id}-cmd"),
-                "type": "commandExecution",
-                "status": "completed",
-                "command": "cargo check",
-                "aggregatedOutput": huge_output
-            },
-            {
-                "id": format!("{turn_id}-a"),
-                "type": "agentMessage",
-                "text": format!("回复：{text}")
-            }
-        ]
+        "items": items
     })
 }
 
 fn make_agy_turn(turn_id: &str, text: &str, huge_output: &str) -> Value {
+    let items = vec![
+        user_msg_item(&format!("{turn_id}-u"), text, Some(1_700_000_000_000)),
+        cmd_exec_item(
+            &format!("{turn_id}-cmd"),
+            "completed",
+            Some("cargo check"),
+            "aggregatedOutput",
+            huge_output,
+        ),
+        dynamic_tool_item(&format!("{turn_id}-tool"), "read_file", huge_output),
+        agent_msg_item(
+            &format!("{turn_id}-a"),
+            &format!("AGY 回复：{text}"),
+            Some(1_700_000_005_000),
+        ),
+    ];
     json!({
         "id": turn_id,
         "status": "completed",
         "turnStartedAtMs": 1_700_000_000_000i64,
-        "items": [
-            {
-                "id": format!("{turn_id}-u"),
-                "type": "userMessage",
-                "sentAtMs": 1_700_000_000_000i64,
-                "content": [{ "type": "text", "text": text }]
-            },
-            {
-                "id": format!("{turn_id}-cmd"),
-                "type": "commandExecution",
-                "status": "completed",
-                "command": "cargo check",
-                "aggregatedOutput": huge_output
-            },
-            {
-                "id": format!("{turn_id}-tool"),
-                "type": "dynamicToolCall",
-                "tool": "read_file",
-                "status": "completed",
-                "success": true,
-                "contentItems": [{ "type": "text", "text": huge_output }],
-                "result": { "text": huge_output },
-                "_acpRawOutput": huge_output
-            },
-            {
-                "id": format!("{turn_id}-a"),
-                "type": "agentMessage",
-                "completedAtMs": 1_700_000_005_000i64,
-                "text": format!("AGY 回复：{text}")
-            }
-        ]
+        "items": items
     })
+}
+
+async fn assert_cold_history_stays_unloaded(
+    controller: &Arc<HarnessController>,
+    auth: &HarnessAuthorization,
+    ids: &[(&str, &str)],
+    is_claude: bool,
+) {
+    for (id, _) in ids {
+        let resp = controller
+            .call_backend("history", json!({ "threadId": id, "limit": 4 }), auth)
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], json!(true));
+        let loaded = if is_claude {
+            controller.engines.claude().test_is_turns_loaded(id)
+        } else {
+            controller.engines.antigravity().test_is_turns_loaded(id)
+        };
+        assert_eq!(loaded, Some(false));
+    }
 }
 
 #[tokio::test]
@@ -230,16 +166,18 @@ async fn r02_phase_b_sqlite_primary_write_and_crash_recovery_claude_and_antigrav
     let huge_1 = format!("SYNC-SQLITE-PRIMARY-OUT\n{}", "line-sync-".repeat(750));
     let huge_2 = format!("AFTER-CRASH-APPEND-OUT\n{}", "line-recover-".repeat(720));
 
-    seed_claude_conversations(
+    seed_backend_conversations(
         dir.path(),
+        Domain::Claude,
         &[(
             &claude_id,
             claude_uuid,
             vec![make_claude_turn("cl-t0", "初始轮", &huge_0)],
         )],
     );
-    seed_antigravity_conversations(
+    seed_backend_conversations(
         dir.path(),
+        Domain::Antigravity,
         &[(
             agy_id,
             agy_native,
@@ -248,7 +186,7 @@ async fn r02_phase_b_sqlite_primary_write_and_crash_recovery_claude_and_antigrav
     );
 
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&controller).await;
+    let auth = phase_b_auth(&controller).await;
 
     // 1. 直接写入新轮次（SQLite 单一写入者同步直写为主，无需等待后台异步镜像队列）。
     controller
@@ -368,7 +306,7 @@ async fn r02_phase_b_sqlite_primary_write_and_crash_recovery_claude_and_antigrav
 
     // 3. 重启全新 HarnessController：验证冷启动零加载、全部已提交轮次无损恢复且无半截脏轮次。
     let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let restarted_auth = make_desktop_auth(&restarted).await;
+    let restarted_auth = phase_b_auth(&restarted).await;
     assert_eq!(
         restarted.engines.claude().test_is_turns_loaded(&claude_id),
         Some(false),
@@ -533,11 +471,11 @@ async fn r02_phase_b_bounded_lru_eviction_reload_and_zero_cold_startup() {
         })
         .collect();
 
-    seed_claude_conversations(dir.path(), &cl_seed);
-    seed_antigravity_conversations(dir.path(), &agy_seed);
+    seed_backend_conversations(dir.path(), Domain::Claude, &cl_seed);
+    seed_backend_conversations(dir.path(), Domain::Antigravity, &agy_seed);
 
     let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&controller).await;
+    let auth = phase_b_auth(&controller).await;
 
     // 1. 冷启动时全部 6 个历史会话 0 加载、0 字节占用。
     assert_eq!(
@@ -567,28 +505,8 @@ async fn r02_phase_b_bounded_lru_eviction_reload_and_zero_cold_startup() {
     }
 
     // 2. 经 `/api/read/history` 依次读取 6 个会话：全部命中 SQLite 且保持 0 字节内存唤醒。
-    for (id, _) in &cl_ids {
-        let resp = controller
-            .call_backend("history", json!({ "threadId": id, "limit": 4 }), &auth)
-            .await
-            .unwrap();
-        assert_eq!(resp["ok"], json!(true));
-        assert_eq!(
-            controller.engines.claude().test_is_turns_loaded(id),
-            Some(false)
-        );
-    }
-    for (id, _) in &agy_ids {
-        let resp = controller
-            .call_backend("history", json!({ "threadId": id, "limit": 4 }), &auth)
-            .await
-            .unwrap();
-        assert_eq!(resp["ok"], json!(true));
-        assert_eq!(
-            controller.engines.antigravity().test_is_turns_loaded(id),
-            Some(false)
-        );
-    }
+    assert_cold_history_stays_unloaded(&controller, &auth, &cl_ids, true).await;
+    assert_cold_history_stays_unloaded(&controller, &auth, &agy_ids, false).await;
     assert_eq!(
         controller.engines.claude().turn_cache().stats().total_bytes,
         0
@@ -784,63 +702,37 @@ async fn r02_phase_b_m6_dynamic_tool_dedup_five_paths_equivalence() {
     );
     let subagent_text = "Created the following subagent:\n{\"conversationId\":\"sub-m6-001\",\"status\":\"running\"}";
 
+    let mut dyn_big = dynamic_tool_item("m6-dyn-big", "read_file", &huge_tool_text);
+    dyn_big["_acpKind"] = json!("read");
+    dyn_big["_acpTitle"] = json!("读取文件");
+
+    let mut dyn_schedule = dynamic_tool_item("m6-schedule", "schedule", &schedule_text);
+    dyn_schedule["_agyTimerAccepted"] = json!(true);
+
+    let mut dyn_subagent = dynamic_tool_item("m6-subagent", "invoke_subagent", subagent_text);
+    dyn_subagent["startedAtMs"] = json!(1_700_000_011_000i64);
+    dyn_subagent["arguments"] = json!({
+        "Role": "Code Reviewer",
+        "TypeName": "research",
+        "Model": "gemini-4-neon"
+    });
+
+    let raw_items = vec![
+        user_msg_item(
+            "m6-u0",
+            "执行动态工具、定时任务与子代理",
+            Some(1_700_000_010_000),
+        ),
+        dyn_big,
+        dyn_schedule,
+        dyn_subagent,
+        agent_msg_item("m6-a0", "全部完成", Some(1_700_000_020_000)),
+    ];
     let raw_turn = json!({
         "id": "agy-m6-t0",
         "status": "completed",
         "turnStartedAtMs": 1_700_000_010_000i64,
-        "items": [
-            {
-                "id": "m6-u0",
-                "type": "userMessage",
-                "sentAtMs": 1_700_000_010_000i64,
-                "content": [{ "type": "text", "text": "执行动态工具、定时任务与子代理" }]
-            },
-            {
-                "id": "m6-dyn-big",
-                "type": "dynamicToolCall",
-                "tool": "read_file",
-                "status": "completed",
-                "success": true,
-                "_acpKind": "read",
-                "_acpTitle": "读取文件",
-                "contentItems": [{ "type": "text", "text": huge_tool_text }],
-                "result": { "text": huge_tool_text },
-                "_acpRawOutput": huge_tool_text
-            },
-            {
-                "id": "m6-schedule",
-                "type": "dynamicToolCall",
-                "tool": "schedule",
-                "status": "completed",
-                "success": true,
-                "_agyTimerAccepted": true,
-                "contentItems": [{ "type": "text", "text": schedule_text }],
-                "result": { "text": schedule_text },
-                "_acpRawOutput": schedule_text
-            },
-            {
-                "id": "m6-subagent",
-                "type": "dynamicToolCall",
-                "tool": "invoke_subagent",
-                "status": "completed",
-                "success": true,
-                "startedAtMs": 1_700_000_011_000i64,
-                "arguments": {
-                    "Role": "Code Reviewer",
-                    "TypeName": "research",
-                    "Model": "gemini-4-neon"
-                },
-                "contentItems": [{ "type": "text", "text": subagent_text }],
-                "result": { "text": subagent_text },
-                "_acpRawOutput": subagent_text
-            },
-            {
-                "id": "m6-a0",
-                "type": "agentMessage",
-                "completedAtMs": 1_700_000_020_000i64,
-                "text": "全部完成"
-            }
-        ]
+        "items": raw_items
     });
 
     let bytes_before = crate::turn_cache::estimate_value_heap_bytes(&raw_turn);
@@ -943,7 +835,11 @@ async fn r02_phase_b_m6_dynamic_tool_dedup_five_paths_equivalence() {
 
     // 路径 4：写入 SQLite 重启后经 `/api/read/history` + `/api/read/hydrateOutput` 历史重开，与基线完全等价。
     let dir = tempfile::tempdir().unwrap();
-    seed_antigravity_conversations(dir.path(), &[(parent_thread_id, parent_native_id, vec![])]);
+    seed_backend_conversations(
+        dir.path(),
+        Domain::Antigravity,
+        &[(parent_thread_id, parent_native_id, vec![])],
+    );
     {
         let controller = HarnessController::new(dir.path().to_path_buf()).unwrap();
         controller
@@ -954,7 +850,7 @@ async fn r02_phase_b_m6_dynamic_tool_dedup_five_paths_equivalence() {
             .unwrap();
     }
     let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&restarted).await;
+    let auth = phase_b_auth(&restarted).await;
     let mut reopened = restarted
         .call_backend(
             "history",
@@ -997,84 +893,54 @@ async fn r02_phase_c_stops_writing_legacy_json_and_recovers_eager_from_sqlite() 
     // 1. 仅写入元数据，不预建 new_cl_id / new_agy_id 的旧侧文件；为 eager_agy_id 预置 1 轮旧侧文件。
     {
         let db = Database::open(dir.path()).unwrap();
+        let cl_meta = claude_conv_meta(
+            &new_cl_id,
+            new_cl_uuid,
+            "r02c",
+            "Claude 阶段 C 新会话",
+            1_700_000_000_000,
+            1_700_000_000_000,
+            "",
+            None,
+        );
+        let mut agy_convs = Map::new();
+        agy_convs.insert(
+            new_agy_id.into(),
+            agy_conv_meta(
+                new_agy_id,
+                "native-r02c-new-01",
+                "r02c",
+                "AGY 阶段 C 新会话",
+                "gemini-4-neon",
+                1_700_000_000_000,
+                1_700_000_000_000,
+                None,
+                None,
+                None,
+            ),
+        );
+        agy_convs.insert(
+            eager_agy_id.into(),
+            agy_conv_meta(
+                eager_agy_id,
+                "native-r02c-eager-01",
+                "r02c",
+                "AGY 阶段 C 重启活跃收尾会话",
+                "gemini-4-neon",
+                1_700_000_000_000,
+                1_700_000_000_000,
+                None,
+                None,
+                None,
+            ),
+        );
         db.write(
             Domain::Claude,
-            &json!({
-                "conversations": {
-                    &new_cl_id: {
-                        "backend": "claude",
-                        "id": &new_cl_id,
-                        "nativeId": new_cl_uuid,
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02c",
-                        "linuxCwd": "/mnt/e/workspace/r02c",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-                        "title": "Claude 阶段 C 新会话",
-                        "model": "claude-sonnet-4-5",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_000_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "resumed": true,
-                        "discovered": false,
-                        "lastTurnStatus": "",
-                        "turns": [],
-                        "shared": true
-                    }
-                }
-            }),
+            &json!({ "conversations": { &new_cl_id: cl_meta } }),
         )
         .unwrap();
-        db.write(
-            Domain::Antigravity,
-            &json!({
-                "conversations": {
-                    new_agy_id: {
-                        "backend": "antigravity",
-                        "id": new_agy_id,
-                        "nativeId": "native-r02c-new-01",
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02c",
-                        "linuxCwd": "/mnt/e/workspace/r02c",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 阶段 C 新会话",
-                        "model": "gemini-4-neon",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_000_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "turns": []
-                    },
-                    eager_agy_id: {
-                        "backend": "antigravity",
-                        "id": eager_agy_id,
-                        "nativeId": "native-r02c-eager-01",
-                        "projectId": null,
-                        "cwd": "E:/workspace/r02c",
-                        "linuxCwd": "/mnt/e/workspace/r02c",
-                        "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-                        "title": "AGY 阶段 C 重启活跃收尾会话",
-                        "model": "gemini-4-neon",
-                        "effort": "high",
-                        "createdAt": 1_700_000_000_000u64,
-                        "updatedAt": 1_700_000_000_000u64,
-                        "pinned": false,
-                        "unread": false,
-                        "deleted": false,
-                        "discovered": false,
-                        "historyLoaded": true,
-                        "turns": []
-                    }
-                }
-            }),
-        )
-        .unwrap();
+        db.write(Domain::Antigravity, &json!({ "conversations": agy_convs }))
+            .unwrap();
     }
     let agy_turns_dir = dir.path().join("antigravity-session-turns");
     std::fs::create_dir_all(&agy_turns_dir).unwrap();
@@ -1117,14 +983,11 @@ async fn r02_phase_c_stops_writing_legacy_json_and_recovers_eager_from_sqlite() 
                     "id": "eager-t1-running",
                     "status": "inProgress",
                     "turnStartedAtMs": 1_700_000_020_000i64,
-                    "items": [
-                        {
-                            "id": "eu-1",
-                            "type": "userMessage",
-                            "sentAtMs": 1_700_000_020_000i64,
-                            "content": [{ "type": "text", "text": "崩溃前进行中的第 1 轮" }]
-                        }
-                    ]
+                    "items": [user_msg_item(
+                        "eu-1",
+                        "崩溃前进行中的第 1 轮",
+                        Some(1_700_000_020_000),
+                    )]
                 }),
             )
             .await
@@ -1157,7 +1020,7 @@ async fn r02_phase_c_stops_writing_legacy_json_and_recovers_eager_from_sqlite() 
         db.write(Domain::Antigravity, &agy_state).unwrap();
     }
     let restarted = HarnessController::new(dir.path().to_path_buf()).unwrap();
-    let auth = make_desktop_auth(&restarted).await;
+    let auth = phase_b_auth(&restarted).await;
 
     let cl_hist = restarted
         .call_backend(

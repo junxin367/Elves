@@ -3,6 +3,54 @@
 use super::super::*;
 use super::helpers::*;
 
+fn complete_metrics_snapshot(turns: Vec<Value>) -> transcript_metrics::Snapshot {
+    transcript_metrics::Snapshot {
+        request_steps: Default::default(),
+        turns,
+        checkpoints: Vec::new(),
+        usage: Value::Null,
+        unassigned_usage: Value::Null,
+        last_context_usage: None,
+        complete: true,
+    }
+}
+
+fn native_1m_token_usage(last_tokens: u64, total_tokens: Option<u64>) -> Value {
+    let mut usage = json!({
+        "last": { "totalTokens": last_tokens },
+        "modelContextWindow": 1_048_576,
+        "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
+    });
+    if let Some(total) = total_tokens {
+        usage["total"] = json!({ "totalTokens": total });
+    }
+    usage
+}
+
+async fn reopened_first_turn(dir: &Path, tid: &str) -> Value {
+    let reopened = Antigravity::open_for_test(dir).unwrap();
+    let history = reopened
+        .history_authorized(&json!({ "threadId": tid }), None)
+        .await
+        .unwrap();
+    history["data"][0].clone()
+}
+
+async fn observe_single_checkpoint(
+    ag: &Antigravity,
+    gemini_root: &Path,
+    thread_id: &str,
+) -> (Conversation, Vec<Value>) {
+    let evidence = transcript_metrics::read(gemini_root, "audit")
+        .unwrap()
+        .unwrap();
+    let mut sample = ag.conversation(thread_id).await.unwrap();
+    let updates = sample.observe_checkpoints(&evidence.checkpoints).unwrap();
+    assert_eq!(updates.len(), 1);
+    assert!(sample.observe_checkpoints(&evidence.checkpoints).is_none());
+    (sample, updates)
+}
+
 #[test]
 fn agy_metrics_same_text_next_day_and_corrected_transcript_do_not_keep_stale_total() {
     let mut saved = vec![json!({"id":"managed","turnStartedAtMs":1000,
@@ -42,20 +90,12 @@ fn agy_metrics_same_text_next_day_and_corrected_transcript_do_not_keep_stale_tot
 async fn agy_metrics_complete_native_branch_overrides_unmatched_old_totals_and_missing_source_is_unknown()
  {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
     let rows = [
         json!({"type":"USER_INPUT","step_index":0,"created_at":"1970-01-01T00:00:01Z","content":"新分支"}),
         json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":"1970-01-01T00:00:02Z",
             "input_tokens":10,"cache_read_tokens":0,"output_tokens":1}),
     ];
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        format!("{}\n", rows.map(|r| r.to_string()).join("\n")),
-    )
-    .unwrap();
+    write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
     {
         let mut held = ag.saved.lock().await;
         let saved = held.conversations.get_mut("antigravity-audit").unwrap();
@@ -144,21 +184,13 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
             "turnId": "managed-1"
         }
     })];
-    let snapshot = transcript_metrics::Snapshot {
-        request_steps: Default::default(),
-        turns: vec![json!({
-            "id": "agy-local-turn-0",
-            // 比宿主机 turnStartedAtMs 早 2 秒（模拟 WSL 时钟偏移）
-            "turnStartedAtMs": 98_000,
-            "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
-            "_acpUsage": null
-        })],
-        checkpoints: Vec::new(),
-        usage: Value::Null,
-        unassigned_usage: Value::Null,
-        last_context_usage: None,
-        complete: true,
-    };
+    let snapshot = complete_metrics_snapshot(vec![json!({
+        "id": "agy-local-turn-0",
+        // 比宿主机 turnStartedAtMs 早 2 秒（模拟 WSL 时钟偏移）
+        "turnStartedAtMs": 98_000,
+        "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
+        "_acpUsage": null
+    })]);
     let reconciled = reconciled_session_usage(&saved_turns, &snapshot);
     assert_eq!(
         reconciled["totalTokens"], 350,
@@ -166,20 +198,12 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
     );
 
     // 超出 10s 负向容差（如早 20s）不得误匹配历史轮。
-    let too_old = transcript_metrics::Snapshot {
-        request_steps: Default::default(),
-        turns: vec![json!({
-            "id": "agy-local-turn-0",
-            "turnStartedAtMs": 80_000,
-            "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
-            "_acpUsage": {"totalTokens": 999, "source": "transcript"}
-        })],
-        checkpoints: Vec::new(),
-        usage: Value::Null,
-        unassigned_usage: Value::Null,
-        last_context_usage: None,
-        complete: true,
-    };
+    let too_old = complete_metrics_snapshot(vec![json!({
+        "id": "agy-local-turn-0",
+        "turnStartedAtMs": 80_000,
+        "_metricsUserHash": elves_core::sha256_hex("wsl clock test"),
+        "_acpUsage": {"totalTokens": 999, "source": "transcript"}
+    })]);
     let mut copy = saved_turns.clone();
     sync_turn_usage_from_transcript(&mut copy, &too_old.turns);
     assert_eq!(
@@ -224,15 +248,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
         two_same[1]["_acpUsage"]["totalTokens"], 300,
         "第 2 轮不得抢占第 1 轮用量"
     );
-    let snap_two = transcript_metrics::Snapshot {
-        request_steps: Default::default(),
-        turns: first_native,
-        checkpoints: Vec::new(),
-        usage: Value::Null,
-        unassigned_usage: Value::Null,
-        last_context_usage: None,
-        complete: true,
-    };
+    let snap_two = complete_metrics_snapshot(first_native);
     let combined_two = reconciled_session_usage(&two_same, &snap_two);
     assert_eq!(
         combined_two["totalTokens"], 5000,
@@ -280,22 +296,14 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
             "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"prompt","promptScope":"single","turnId":"p1"}}),
         json!({"id":"p2","turnStartedAtMs":0,"items":[{"type":"userMessage","content":[{"type":"text","text":"无时间戳轮"}]}]}),
     ];
-    let snap_prev = transcript_metrics::Snapshot {
-        request_steps: Default::default(),
-        turns: vec![
-            json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
-                "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
-            json!({"id":"n-a","turnStartedAtMs":100_000,"_metricsUserHash":elves_core::sha256_hex("问题A"),
-                "_acpUsage":{"inputTokens":90,"uncachedInputTokens":90,"cachedReadTokens":0,"outputTokens":10,"totalTokens":100,"source":"transcript"}}),
-            json!({"id":"n-b","turnStartedAtMs":105_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
-                "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
-        ],
-        checkpoints: Vec::new(),
-        usage: Value::Null,
-        unassigned_usage: Value::Null,
-        last_context_usage: None,
-        complete: true,
-    };
+    let snap_prev = complete_metrics_snapshot(vec![
+        json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
+            "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
+        json!({"id":"n-a","turnStartedAtMs":100_000,"_metricsUserHash":elves_core::sha256_hex("问题A"),
+            "_acpUsage":{"inputTokens":90,"uncachedInputTokens":90,"cachedReadTokens":0,"outputTokens":10,"totalTokens":100,"source":"transcript"}}),
+        json!({"id":"n-b","turnStartedAtMs":105_000,"_metricsUserHash":elves_core::sha256_hex("继续"),
+            "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
+    ]);
     let combined_prev = reconciled_session_usage(&saved_with_prev, &snap_prev);
     assert_eq!(
         combined_prev["totalTokens"], 5400,
@@ -306,12 +314,7 @@ fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_an
 #[tokio::test]
 async fn background_task_records_read_native_identity_without_replacing_managed_history() {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    let id = "antigravity-audit";
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
+    let id = AUDIT_THREAD_ID;
     let rows = [
         json!({"type":"USER_INPUT","step_index":0,"content":"测试"}),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"m","step_index":1,
@@ -321,7 +324,7 @@ async fn background_task_records_read_native_identity_without_replacing_managed_
         json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","step_index":3,
             "content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-30T01:00:05Z sender=audit/task-2 priority=MESSAGE_PRIORITY_LOW content=Task id \"audit/task-2\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"}),
     ];
-    std::fs::write(&path, rows.map(|row| row.to_string()).join("\n")).unwrap();
+    let path = write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
     let before = ag.conversation(id).await.unwrap();
     let view = ag
         .task_records_from_root(id, &before, dir.path().to_owned(), None)
@@ -362,23 +365,14 @@ async fn background_task_records_read_native_identity_without_replacing_managed_
 #[tokio::test]
 async fn automatic_checkpoint_live_projection_is_scoped_idempotent_and_survives_reread() {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    let id = "antigravity-audit";
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
+    let id = AUDIT_THREAD_ID;
     let rows = [
         json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"1970-01-01T00:00:02Z","content":"检查"}),
         json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":"1970-01-01T00:00:03Z","content":"before"}),
         json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":2,"created_at":"1970-01-01T00:00:04Z"}),
         json!({"type":"PLANNER_RESPONSE","step_index":3,"created_at":"1970-01-01T00:00:05Z","content":"after"}),
     ];
-    std::fs::write(
-        &path,
-        format!("{}\n", rows.map(|r| r.to_string()).join("\n")),
-    )
-    .unwrap();
+    let path = write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
     let raw = json!([
         {"type":"userMessage","id":"input","sentAtMs":2090,"content":[{"type":"text","text":"检查"}]},
         {"type":"commandExecution","id":"tool","startedAtMs":3012},
@@ -390,19 +384,13 @@ async fn automatic_checkpoint_live_projection_is_scoped_idempotent_and_survives_
         c.turns[0] =
             json!({"id":"agy-turn-test","status":"inProgress","turnStartedAtMs":2090,"items":raw});
     }
-    let evidence = transcript_metrics::read(dir.path(), "audit")
-        .unwrap()
-        .unwrap();
-    let mut sample = ag.conversation(id).await.unwrap();
-    let updates = sample.observe_checkpoints(&evidence.checkpoints).unwrap();
-    assert_eq!(updates.len(), 1);
+    let (_sample, updates) = observe_single_checkpoint(&ag, dir.path(), id).await;
     assert_eq!(updates[0]["turnId"], "agy-turn-test");
     assert_eq!(updates[0]["item"]["beforeItemId"], "reply");
     assert_eq!(updates[0]["item"]["completed"], true);
     assert_eq!(updates[0]["item"]["durationMs"], 1_000);
     assert_eq!(updates[0]["item"]["compactionDurationSource"], "calculated");
     assert!(serde_json::to_vec(&updates).unwrap().len() < 1024);
-    assert!(sample.observe_checkpoints(&evidence.checkpoints).is_none());
     for _ in 0..2 {
         ag.session_metrics_from_root(
             ag.conversation(id).await.unwrap(),
@@ -494,27 +482,12 @@ async fn automatic_checkpoint_live_projection_is_scoped_idempotent_and_survives_
 #[tokio::test]
 async fn automatic_checkpoint_uses_acp_observation_before_next_step_flushes() {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    let id = "antigravity-audit";
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
+    let id = AUDIT_THREAD_ID;
     let rows = [
         json!({"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"created_at":"1970-01-01T00:00:02Z","content":"继续"}),
         json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":2,"created_at":"1970-01-01T00:00:04Z","input_tokens":500000,"cache_read_tokens":16524,"output_tokens":4894}),
     ];
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            rows.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
+    let path = write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows);
     {
         let mut held = ag.saved.lock().await;
         let c = held.conversations.get_mut(id).unwrap();
@@ -530,15 +503,9 @@ async fn automatic_checkpoint_uses_acp_observation_before_next_step_flushes() {
             "items": [{"type":"userMessage","id":"u1","sentAtMs":2000,"content":[{"type":"text","text":"继续"}]}]
         });
     }
-    let evidence = transcript_metrics::read(dir.path(), "audit")
-        .unwrap()
-        .unwrap();
-    let mut sample = ag.conversation(id).await.unwrap();
-    let updates = sample.observe_checkpoints(&evidence.checkpoints).unwrap();
-    assert_eq!(updates.len(), 1);
+    let (mut sample, updates) = observe_single_checkpoint(&ag, dir.path(), id).await;
     assert_eq!(updates[0]["item"]["durationMs"], 49_000);
     assert_eq!(updates[0]["item"]["compactionDurationSource"], "calculated");
-    assert!(sample.observe_checkpoints(&evidence.checkpoints).is_none());
 
     // 下一步 PLANNER_RESPONSE 刷盘后计算结果与 ACP 观测一致，且补齐推定型号。
     let flushed = [
@@ -547,11 +514,7 @@ async fn automatic_checkpoint_uses_acp_observation_before_next_step_flushes() {
         rows[1].clone(),
         json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":3,"created_at":"1970-01-01T00:00:53Z","model":"gemini-4-neon","content":"b"}),
     ];
-    std::fs::write(
-        &path,
-        format!("{}\n", flushed.map(|r| r.to_string()).join("\n")),
-    )
-    .unwrap();
+    write_jsonl_rows(&path, &flushed);
     let evidence2 = transcript_metrics::read_file(&path).unwrap();
     let updates2 = sample.observe_checkpoints(&evidence2.checkpoints).unwrap();
     assert_eq!(updates2[0]["item"]["durationMs"], 49_000);
@@ -610,11 +573,7 @@ fn agy_metrics_same_length_transcript_still_checks_message_identity() {
 async fn agy_metrics_reads_model_steps_while_running_without_replacing_messages() {
     use std::io::Write;
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, true, true).await;
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
+    let path = transcript_logs_dir(dir.path(), "audit").join("transcript_full.jsonl");
     let first = concat!(
         "{\"type\":\"USER_INPUT\",\"step_index\":0,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"first\"}\n",
         "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"created_at\":\"1970-01-01T00:00:01Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":20,\"output_tokens\":10}\n"
@@ -799,20 +758,18 @@ fn agy_metrics_incremental_reader_waits_for_newline_and_detects_rewrite() {
 
 #[test]
 fn agy_metrics_large_transcript_tail_does_not_claim_a_session_total() {
-    use std::io::{Seek, SeekFrom, Write};
     let dir = tempfile::tempdir().unwrap();
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
-    let mut file = std::fs::File::create(&path).unwrap();
-    file.set_len(33 * 1024 * 1024).unwrap();
-    file.seek(SeekFrom::End(0)).unwrap();
-    file.write_all(concat!("\n",
-        "{\"type\":\"USER_INPUT\",\"step_index\":100,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"tail\"}\n",
-        "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":101,\"created_at\":\"1970-01-01T00:00:01Z\",\"input_tokens\":10,\"cache_read_tokens\":5,\"output_tokens\":2}\n"
-    ).as_bytes()).unwrap();
+    let path = transcript_logs_dir(dir.path(), "audit").join("transcript_full.jsonl");
+    write_sparse_transcript_tail(
+        &path,
+        33 * 1024 * 1024,
+        concat!(
+            "\n",
+            "{\"type\":\"USER_INPUT\",\"step_index\":100,\"created_at\":\"1970-01-01T00:00:01Z\",\"content\":\"tail\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":101,\"created_at\":\"1970-01-01T00:00:01Z\",\"input_tokens\":10,\"cache_read_tokens\":5,\"output_tokens\":2}\n"
+        )
+        .as_bytes(),
+    );
     let snapshot = transcript_metrics::read(dir.path(), "audit")
         .unwrap()
         .unwrap();
@@ -994,13 +951,7 @@ async fn agy_quota_terminal_error_is_persisted_without_retry_or_unknown_receipt(
         !failure.downcast_ref::<ApiError>().unwrap().outcome_unknown,
         "原生明确拒绝即使映射到 503 也不属于送达未知"
     );
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while ag.conversation("antigravity-audit").await.unwrap().active() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_until_inactive(&ag, AUDIT_THREAD_ID, AUDIT_ACTION_TIMEOUT).await;
     ag.drain_queues().await;
     let count = rt
         .client
@@ -1009,7 +960,7 @@ async fn agy_quota_terminal_error_is_persisted_without_retry_or_unknown_receipt(
         .unwrap();
     rt.client.close().await;
     assert_eq!(count["prompts"], 1, "限额后不得自动续发或派发后续队列");
-    let c = ag.conversation("antigravity-audit").await.unwrap();
+    let c = ag.conversation(AUDIT_THREAD_ID).await.unwrap();
     assert_eq!(c.turns.len(), 1);
     assert_eq!(c.turns[0]["status"], "failed");
     assert_eq!(c.turns[0]["error"]["nativeMessage"], "RESOURCE_EXHAUSTED");
@@ -1026,13 +977,9 @@ async fn agy_quota_terminal_error_is_persisted_without_retry_or_unknown_receipt(
         c.goal.is_null(),
         "单轮目标失败结束时应自动清空，不伪造 paused"
     );
-    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
-    let history = reopened
-        .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
-        .await
-        .unwrap();
-    assert_eq!(history["data"][0]["error"], c.turns[0]["error"]);
-    assert!(history["data"][0].get("_promptError").is_none());
+    let persisted_turn = reopened_first_turn(dir.path(), AUDIT_THREAD_ID).await;
+    assert_eq!(persisted_turn["error"], c.turns[0]["error"]);
+    assert!(persisted_turn.get("_promptError").is_none());
 }
 
 #[tokio::test]
@@ -1127,12 +1074,8 @@ async fn agy_compaction_failure_preserves_native_error_and_history() {
     assert_eq!(c.turns[0]["error"]["source"], "antigravity");
     assert_eq!(c.turns[0]["error"]["nativeMessage"], raw);
     assert_eq!(c.turns[0]["error"]["nativeDetails"], json!([detail]));
-    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
-    let history = reopened
-        .history_authorized(&json!({"threadId":"antigravity-audit"}), None)
-        .await
-        .unwrap();
-    assert_eq!(history["data"][0]["error"], c.turns[0]["error"]);
+    let persisted_turn = reopened_first_turn(dir.path(), AUDIT_THREAD_ID).await;
+    assert_eq!(persisted_turn["error"], c.turns[0]["error"]);
 }
 
 #[tokio::test]
@@ -1388,12 +1331,7 @@ async fn configured_context_window_updates_detail_metrics_and_closes_idle_runtim
 #[tokio::test]
 async fn managed_session_appends_and_updates_external_cli_turns_preserving_managed_prefix() {
     let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
-    let id = "antigravity-audit";
-    let logs = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let path = logs.join("transcript_full.jsonl");
+    let id = AUDIT_THREAD_ID;
 
     // 构造真实混合场景：第 1 轮含引导消息，第 2 轮重复同一文本且失败，第 3 轮普通完成，之后在外部 CLI 续聊 2 轮。
     let rows_v1 = [
@@ -1408,29 +1346,11 @@ async fn managed_session_appends_and_updates_external_cli_turns_preserving_manag
         json!({"step_index":30,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:13:46Z","content":"<USER_REQUEST>\n完成了吗\n</USER_REQUEST>"}),
         json!({"step_index":31,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:13:50Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":200,"output_tokens":50,"content":"已完成"}),
     ];
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            rows_v1
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
+    let path = write_transcript_rows(dir.path(), "audit", "transcript_full.jsonl", &rows_v1);
     let (_, mtime_v1, len_v1) =
         local_store::find_local_transcript_file(dir.path(), "audit").unwrap();
 
-    let ts = |s: &str| {
-        u64::try_from(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .unwrap()
-                .timestamp_millis(),
-        )
-        .unwrap()
-    };
+    let ts = rfc3339_ms;
     {
         let mut saved = ag.saved.lock().await;
         let c = saved.conversations.get_mut(id).unwrap();
@@ -1505,18 +1425,7 @@ async fn managed_session_appends_and_updates_external_cli_turns_preserving_manag
     rows_v2.push(json!({"step_index":32,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:14:10Z","model":"gemini-4-neon","content":"补充说明"}));
     rows_v2.push(json!({"step_index":40,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:15:00Z","content":"<USER_REQUEST>\n再查一次\n</USER_REQUEST>"}));
     rows_v2.push(json!({"step_index":41,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:15:05Z","model":"gemini-4-neon","content":"核对完毕"}));
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            rows_v2
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
+    write_jsonl_rows(&path, &rows_v2);
     let synced2 = ag
         .sync_local_transcript_from_root(id, c1, dir.path().to_path_buf())
         .await;
@@ -1555,18 +1464,7 @@ async fn managed_session_appends_and_updates_external_cli_turns_preserving_manag
     rows_v3.push(json!({"step_index":51,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:16:09Z","model":"gemini-4-neon","content":"已接回"}));
     rows_v3.push(json!({"step_index":60,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-01T04:18:00Z","content":"<USER_REQUEST>\n又去命令行了\n</USER_REQUEST>"}));
     rows_v3.push(json!({"step_index":61,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T04:18:06Z","model":"gemini-4-neon","content":"命令行再续"}));
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n",
-            rows_v3
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
-    )
-    .unwrap();
+    write_jsonl_rows(&path, &rows_v3);
     let c3_before = ag.conversation(id).await.unwrap();
     assert!(
         ag.sync_local_transcript_from_root(id, c3_before, dir.path().to_path_buf())
@@ -1592,50 +1490,8 @@ async fn managed_session_appends_and_updates_external_cli_turns_preserving_manag
 
 #[test]
 fn sync_local_turns_handles_manual_compact_unflushed_failure_and_inherited_history() {
-    let mk_conv = |turns: Vec<Value>, discovered: bool| Conversation {
-        backend: antigravity_backend(),
-        id: "antigravity-edge".into(),
-        native_id: "edge".into(),
-        project_id: Value::Null,
-        cwd: String::new(),
-        linux_cwd: String::new(),
-        config: EnvConfig::default(),
-        title: String::new(),
-        model: String::new(),
-        effort: String::new(),
-        permission_mode: None,
-        permission_revision: 0,
-        available_modes: vec![],
-        created_at: 1_000,
-        updated_at: 1_000,
-        pinned: false,
-        unread: false,
-        deleted: false,
-        discovered,
-        history_loaded: true,
-        local_transcript_mtime_ms: 0,
-        local_transcript_len: 0,
-        local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-        observed_checkpoint_step: None,
-        observed_usage_step: None,
-        edit_history_head: "agy-head-0".into(),
-        token_usage: Value::Null,
-        goal: Value::Null,
-        supports_native_goal: None,
-        supports_native_fork: None,
-        supports_native_fork_history: None,
-        supports_native_side: None,
-        forked_from: None,
-        side: None,
-        remote_queue: AntigravityQueue::default(),
-        active_turn_id: None,
-        passive_wakeup: PassiveWakeupState::default(),
-        compaction: json!({"state":"idle"}),
-        compaction_model_restore: None,
-        superseded_native_ids: Vec::new(),
-        rewound_transcript_len: None,
-        last_turn_outcome: Value::Null,
-        turns: turns.into(),
+    let mk_conv = |turns: Vec<Value>, discovered: bool| {
+        sync_test_conversation("antigravity-edge", "edge", turns, discovered)
     };
 
     // 1) 已发现会话含手动 /compact（带实测耗时与指定模型），之后在 CLI 续聊一轮。
@@ -1796,76 +1652,30 @@ async fn finish_turn_preserves_last_context_usage_instead_of_overwriting_with_tu
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-context-preserve-1";
     let turn_id = "agy-turn-1";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.into(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.into(),
-                native_id: "context-preserve-1".into(),
-                project_id: Value::Null,
-                cwd: r"C:\work".into(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "上下文保护测试".into(),
-                model: "gemini-4-neon".into(),
-                effort: "xhigh".into(),
-                permission_mode: Some("bypassPermissions".into()),
-                permission_revision: 1,
-                available_modes: vec!["default".into(), "bypassPermissions".into()],
-                created_at: 1,
-                updated_at: 1,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-1".into(),
-                token_usage: json!({
-                    "last": { "totalTokens": 349_666 },
-                    "total": { "totalTokens": 349_666 },
-                    "modelContextWindow": 1_048_576,
-                    "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
-                }),
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: Some(turn_id.into()),
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": turn_id,
-                    "status": "inProgress",
-                    "turnStartedAtMs": 1_000,
-                    "items": [{
-                        "id": "u1",
-                        "type": "userMessage",
-                        "content": [{"type": "text", "text": "五步任务"}]
-                    }]
-                })]
-                .into(),
-            },
-        );
+        let mut conv = test_conversation(id, "context-preserve-1", default_local_env_config());
+        conv.cwd = r"C:\work".into();
+        conv.title = "上下文保护测试".into();
+        conv.model = "gemini-4-neon".into();
+        conv.effort = "xhigh".into();
+        conv.permission_mode = Some("bypassPermissions".into());
+        conv.permission_revision = 1;
+        conv.available_modes = vec!["default".into(), "bypassPermissions".into()];
+        conv.edit_history_head = "agy-head-1".into();
+        conv.token_usage = native_1m_token_usage(349_666, Some(349_666));
+        conv.active_turn_id = Some(turn_id.into());
+        conv.turns = vec![json!({
+            "id": turn_id,
+            "status": "inProgress",
+            "turnStartedAtMs": 1_000,
+            "items": [{
+                "id": "u1",
+                "type": "userMessage",
+                "content": [{"type": "text", "text": "五步任务"}]
+            }]
+        })]
+        .into();
+        ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
 
     // 模拟多步轮次结束：PromptResponse.usage 返回整轮 5 步总和 1,727,496（不含 used/size）。
@@ -1901,14 +1711,7 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
     let dir = tempfile::tempdir().unwrap();
     let gemini_root = dir.path().join("gemini");
     let native_id = "context-poll-sync-1";
-    let logs_dir = gemini_root
-        .join("antigravity-cli")
-        .join("brain")
-        .join(native_id)
-        .join(".system_generated")
-        .join("logs");
-    std::fs::create_dir_all(&logs_dir).unwrap();
-    let transcript_path = logs_dir.join("transcript.jsonl");
+    let transcript_path = transcript_logs_dir(&gemini_root, native_id).join("transcript.jsonl");
     std::fs::write(
         &transcript_path,
         concat!(
@@ -1921,71 +1724,24 @@ async fn session_metrics_syncs_context_usage_when_idle_and_skips_when_active_or_
 
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-context-poll-sync-1";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.into(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.into(),
-                native_id: native_id.into(),
-                project_id: Value::Null,
-                cwd: r"C:\work".into(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "转录同步测试".into(),
-                model: "gemini-4-neon".into(),
-                effort: "xhigh".into(),
-                permission_mode: Some("default".into()),
-                permission_revision: 1,
-                available_modes: vec!["default".into()],
-                created_at: 1,
-                updated_at: 1,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: "agy-head-1".into(),
-                token_usage: json!({
-                    "last": { "totalTokens": 999 },
-                    "modelContextWindow": 1_048_576,
-                    "modelContextWindowSource": { "kind": "native", "key": "acp.usage_update.size" }
-                }),
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: Some("agy-turn-active".into()),
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![json!({
-                    "id": "agy-turn-active",
-                    "status": "inProgress",
-                    "turnStartedAtMs": 1_000,
-                    "items": []
-                })]
-                .into(),
-            },
-        );
+        let mut conv = test_conversation(id, native_id, default_local_env_config());
+        conv.cwd = r"C:\work".into();
+        conv.title = "转录同步测试".into();
+        conv.model = "gemini-4-neon".into();
+        conv.effort = "xhigh".into();
+        conv.permission_revision = 1;
+        conv.edit_history_head = "agy-head-1".into();
+        conv.token_usage = native_1m_token_usage(999, None);
+        conv.active_turn_id = Some("agy-turn-active".into());
+        conv.turns = vec![json!({
+            "id": "agy-turn-active",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_000,
+            "items": []
+        })]
+        .into();
+        ag.saved.lock().await.conversations.insert(id.into(), conv);
     }
 
     // 1) Elves 托管执行中：统计轮询不能用滞后的本地转录覆写实时 ACP usage_update（999）。
@@ -2054,59 +1810,18 @@ async fn agy_displayed_turn_projects_real_timestamps_and_skips_streaming_or_repl
     let ag = Antigravity::open_for_test(dir.path()).unwrap();
     let id = "antigravity-ts-display";
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.to_owned(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.to_owned(),
-                native_id: "native-ts-display".to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig {
-                    distribution: String::new(),
-                    user: String::new(),
-                    executable: r"C:\agy\bin\agy.exe".into(),
-                },
-                title: "时间展示测试".to_owned(),
-                model: "gemini-3-pro".to_owned(),
-                effort: String::new(),
-                permission_mode: Some("default".to_owned()),
-                permission_revision: 1,
-                available_modes: vec!["default".to_owned()],
-                created_at: 1_700_000_000_000,
-                updated_at: 1_700_000_010_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: String::new(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: vec![].into(),
-            },
-        );
+        let mut conv = test_conversation(id, "native-ts-display", default_local_env_config());
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.title = "时间展示测试".into();
+        conv.model = "gemini-3-pro".into();
+        conv.permission_revision = 1;
+        conv.created_at = 1_700_000_000_000;
+        conv.updated_at = 1_700_000_010_000;
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(id.to_owned(), conv);
     }
     let conv = ag.conversation(id).await.unwrap();
 
@@ -2180,11 +1895,6 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
     // 隔离宿主机真实 ~/.gemini 目录，避免测试触及开发者本机数据。
     *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
     let id = "agy-12345678-1234-4123-8123-123456789abc";
-    let cfg = EnvConfig {
-        distribution: String::new(),
-        user: String::new(),
-        executable: r"C:\agy\bin\agy.exe".into(),
-    };
     let turns: Vec<Value> = (1..=6)
         .map(|i| {
             json!({
@@ -2208,55 +1918,21 @@ async fn antigravity_detail_history_fingerprint_and_page_limit() {
         })
         .collect();
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.to_owned(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.to_owned(),
-                native_id: "12345678-1234-4123-8123-123456789abc".to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: cfg,
-                title: "指纹与轻分页测试".to_owned(),
-                model: "gemini-4-neon".to_owned(),
-                effort: "high".to_owned(),
-                permission_mode: Some("default".to_owned()),
-                permission_revision: 1,
-                available_modes: vec!["default".to_owned()],
-                created_at: 1_700_000_000_000,
-                updated_at: 1_700_000_060_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: String::new(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: turns.into(),
-            },
+        let mut conv = test_conversation(
+            id,
+            "12345678-1234-4123-8123-123456789abc",
+            default_local_env_config(),
         );
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.title = "指纹与轻分页测试".into();
+        conv.model = "gemini-4-neon".into();
+        conv.effort = "high".into();
+        conv.permission_revision = 1;
+        conv.created_at = 1_700_000_000_000;
+        conv.updated_at = 1_700_000_060_000;
+        conv.turns = turns.into();
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(id.to_owned(), conv);
         ag.persist_locked(&mut saved, Some(id)).await.unwrap();
     }
 
@@ -2488,59 +2164,21 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
     let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
     let id = "agy-mark-read-idempotent";
     {
-        let mut saved = ag.saved.lock().await;
-        saved.conversations.insert(
-            id.to_owned(),
-            Conversation {
-                backend: antigravity_backend(),
-                id: id.to_owned(),
-                native_id: "11111111-1111-4111-8111-111111111111".to_owned(),
-                project_id: Value::Null,
-                cwd: dir.path().to_string_lossy().into_owned(),
-                linux_cwd: String::new(),
-                config: EnvConfig {
-                    distribution: String::new(),
-                    user: String::new(),
-                    executable: r"C:\agy\bin\agy.exe".into(),
-                },
-                title: "已读幂等测试".to_owned(),
-                model: "gemini-4-neon".to_owned(),
-                effort: "high".to_owned(),
-                permission_mode: Some("default".to_owned()),
-                permission_revision: 1,
-                available_modes: vec!["default".to_owned()],
-                created_at: 1_700_000_000_000,
-                updated_at: 1_700_000_060_000,
-                pinned: false,
-                unread: false,
-                deleted: false,
-                discovered: false,
-                history_loaded: true,
-                local_transcript_mtime_ms: 0,
-                local_transcript_len: 0,
-                local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
-                observed_checkpoint_step: None,
-                observed_usage_step: None,
-                edit_history_head: String::new(),
-                token_usage: Value::Null,
-                goal: Value::Null,
-                supports_native_goal: None,
-                supports_native_fork: None,
-                supports_native_fork_history: None,
-                supports_native_side: None,
-                forked_from: None,
-                side: None,
-                remote_queue: AntigravityQueue::default(),
-                active_turn_id: None,
-                passive_wakeup: PassiveWakeupState::default(),
-                compaction: json!({ "state": "idle" }),
-                compaction_model_restore: None,
-                superseded_native_ids: Vec::new(),
-                rewound_transcript_len: None,
-                last_turn_outcome: Value::Null,
-                turns: shared_a,
-            },
+        let mut conv = test_conversation(
+            id,
+            "11111111-1111-4111-8111-111111111111",
+            default_local_env_config(),
         );
+        conv.cwd = dir.path().to_string_lossy().into_owned();
+        conv.title = "已读幂等测试".into();
+        conv.model = "gemini-4-neon".into();
+        conv.effort = "high".into();
+        conv.permission_revision = 1;
+        conv.created_at = 1_700_000_000_000;
+        conv.updated_at = 1_700_000_060_000;
+        conv.turns = shared_a;
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(id.to_owned(), conv);
         ag.persist_locked(&mut saved, None).await.unwrap();
     }
     let before_changes = crate::storage::test_changes(dir.path());

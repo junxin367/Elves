@@ -468,32 +468,8 @@ pub(super) fn harness_engine_requests(directory: &FsPath) -> Vec<Value> {
 pub(super) async fn harness_active_side_fixture()
 -> (tempfile::TempDir, HarnessAuthorization, String) {
     let (directory, authorization) = harness_fixture().await;
-    let controller = &authorization.controller;
-    let main = controller
-        .call_authorized(
-            "create",
-            json!({"projectId":"project-a","prompt":"wait parent"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let created = controller
-        .call_authorized(
-            "createSideThread",
-            json!({"threadId":main["threadId"]}),
-            &authorization,
-        )
-        .await
-        .unwrap();
-    let id = created["threadId"].as_str().unwrap().to_owned();
-    controller
-        .call_authorized(
-            "send",
-            json!({"threadId":id,"prompt":"wait first","clientUserMessageId":"side-first"}),
-            &authorization,
-        )
-        .await
-        .unwrap();
+    let (_main_id, id) = create_main_and_side_threads(&authorization, "wait parent").await;
+    send_message_ok(&authorization, &id, "wait first", Some("side-first")).await;
     (directory, authorization, id)
 }
 
@@ -595,4 +571,271 @@ pub(super) fn login_cookie(response: &Response) -> String {
         .next()
         .unwrap()
         .to_string()
+}
+
+// ---------- ARCH-R31 跨模块共享测试原语（授权调用 / 本地测试服务 / AGY 摘要库 / PNG 样本） ----------
+
+pub(crate) async fn call_ok(
+    authorization: &HarnessAuthorization,
+    action: &str,
+    payload: Value,
+) -> Value {
+    authorization
+        .controller
+        .call_authorized(action, payload, authorization)
+        .await
+        .unwrap_or_else(|err| panic!("authorized action `{action}` failed: {err:#}"))
+}
+
+pub(crate) async fn call_err(
+    authorization: &HarnessAuthorization,
+    action: &str,
+    payload: Value,
+) -> anyhow::Error {
+    authorization
+        .controller
+        .call_authorized(action, payload, authorization)
+        .await
+        .unwrap_err()
+}
+
+pub(crate) async fn create_thread_ok(
+    authorization: &HarnessAuthorization,
+    project_id: &str,
+    prompt: &str,
+) -> String {
+    call_ok(
+        authorization,
+        "create",
+        json!({ "projectId": project_id, "prompt": prompt }),
+    )
+    .await["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+pub(crate) async fn create_side_thread_ok(
+    authorization: &HarnessAuthorization,
+    parent_thread_id: &str,
+) -> String {
+    call_ok(
+        authorization,
+        "createSideThread",
+        json!({ "threadId": parent_thread_id }),
+    )
+    .await["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+pub(crate) async fn create_main_and_side_threads(
+    authorization: &HarnessAuthorization,
+    parent_prompt: &str,
+) -> (String, String) {
+    let main_id = create_thread_ok(authorization, "project-a", parent_prompt).await;
+    let side_id = create_side_thread_ok(authorization, &main_id).await;
+    (main_id, side_id)
+}
+
+pub(crate) async fn send_message_ok(
+    authorization: &HarnessAuthorization,
+    thread_id: &str,
+    prompt: &str,
+    client_user_message_id: Option<&str>,
+) -> Value {
+    let mut payload = json!({ "threadId": thread_id, "prompt": prompt });
+    if let Some(client_id) = client_user_message_id {
+        payload["clientUserMessageId"] = json!(client_id);
+    }
+    call_ok(authorization, "send", payload).await
+}
+
+pub(crate) async fn read_thread_ok(authorization: &HarnessAuthorization, thread_id: &str) -> Value {
+    call_ok(authorization, "thread", json!({ "threadId": thread_id })).await
+}
+
+pub(crate) async fn read_queue_ok(authorization: &HarnessAuthorization, thread_id: &str) -> Value {
+    call_ok(authorization, "queue", json!({ "threadId": thread_id })).await
+}
+
+pub(crate) async fn harness_active_thread_fixture(
+    side: bool,
+    main_prompt: &str,
+) -> (tempfile::TempDir, HarnessAuthorization, String) {
+    if side {
+        harness_active_side_fixture().await
+    } else {
+        let (directory, authorization) = harness_fixture().await;
+        let id = create_thread_ok(&authorization, "project-a", main_prompt).await;
+        (directory, authorization, id)
+    }
+}
+
+pub(crate) async fn wait_until_queue_empty(
+    authorization: &HarnessAuthorization,
+    thread_id: &str,
+    timeout: Duration,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let queue = read_queue_ok(authorization, thread_id).await;
+            if queue["queuedMessages"].as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("队列在超时内未清空");
+}
+
+pub(crate) struct SpawnedTestWebServer {
+    pub(crate) address: std::net::SocketAddr,
+    pub(crate) origin: String,
+    pub(crate) handle: tokio::task::JoinHandle<()>,
+}
+
+impl SpawnedTestWebServer {
+    pub(crate) async fn shutdown(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+pub(crate) fn reserve_loopback_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+pub(crate) fn bind_loopback_std_listener() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+pub(crate) async fn bind_loopback_tokio_listener() -> (tokio::net::TcpListener, std::net::SocketAddr)
+{
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener, addr)
+}
+
+pub(crate) async fn spawn_test_web_server(
+    controller: Arc<HarnessController>,
+    mut settings: RemoteAccessSettings,
+    with_connect_info: bool,
+) -> SpawnedTestWebServer {
+    let (listener, address) = bind_loopback_tokio_listener().await;
+    settings.port = address.port();
+    let router = web_router(controller, settings);
+    let handle = tokio::spawn(async move {
+        if with_connect_info {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        } else {
+            axum::serve(listener, router).await.unwrap();
+        }
+    });
+    let origin = format!("http://{address}");
+    SpawnedTestWebServer {
+        address,
+        origin,
+        handle,
+    }
+}
+
+pub(crate) fn local_no_proxy_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+pub(crate) fn init_agy_data_dirs(data_dir: &std::path::Path, include_brain_and_presence: bool) {
+    std::fs::create_dir_all(data_dir.join("conversations")).unwrap();
+    std::fs::create_dir_all(data_dir.join("annotations")).unwrap();
+    std::fs::create_dir_all(data_dir.join("cache")).unwrap();
+    if include_brain_and_presence {
+        std::fs::create_dir_all(data_dir.join("brain")).unwrap();
+        std::fs::create_dir_all(data_dir.join("presence")).unwrap();
+    }
+}
+
+pub(crate) fn open_agy_deletion_summaries_db(data_dir: &std::path::Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(data_dir.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT,
+            not_fully_idle INTEGER,
+            status TEXT,
+            step_count INTEGER,
+            app_data_dir TEXT
+        )",
+    )
+    .unwrap();
+    db
+}
+
+pub(crate) fn open_agy_discovery_summaries_db(
+    data_dir: &std::path::Path,
+    wal: bool,
+) -> rusqlite::Connection {
+    std::fs::create_dir_all(data_dir).unwrap();
+    let db = rusqlite::Connection::open(data_dir.join("conversation_summaries.db")).unwrap();
+    if wal {
+        db.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    }
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            app_data_dir TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+    db
+}
+
+/// 最小合法 1×1 RGB PNG 字节，跨测试模块复用。
+pub(crate) const TEST_PNG_1X1: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// 基于 `TEST_PNG_1X1` 改写 IHDR 宽高并重算 CRC，生成指定分辨率声明的紧凑 PNG。
+pub(crate) fn test_png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = TEST_PNG_1X1.to_vec();
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+    bytes
+}
+
+/// 使用 `image` 编码指定尺寸的实心 RGB PNG 字节（用于真实解码/缩放/附件上传测试）。
+pub(crate) fn encode_solid_rgb_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(width, height)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
 }

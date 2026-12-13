@@ -1,5 +1,8 @@
 use super::super::tests::{AUDIT_ACTION_TIMEOUT, audit_fixture};
 use super::*;
+use std::io::Write;
+
+const THREAD_ID: &str = "antigravity-audit";
 
 const SCRIPT: &str = r#"
         function receive(p) {
@@ -34,6 +37,101 @@ const SCRIPT: &str = r#"
         console.log(JSON.stringify({id:q.id,result:{pending:(globalThis.prompts||[]).length}}));
     "#;
 
+fn audit_transcript_full_path(root: &std::path::Path) -> PathBuf {
+    let path = root
+        .join("antigravity-cli")
+        .join("brain")
+        .join("audit")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    path
+}
+
+async fn fixture_call(runtime: &ActiveRuntime, method: &str, params: Value) -> Value {
+    runtime
+        .client
+        .request_with_timeout(method, params, Some(AUDIT_ACTION_TIMEOUT))
+        .await
+        .unwrap()
+}
+
+async fn fixture_accept(runtime: &ActiveRuntime) {
+    fixture_call(runtime, "fixture/accept", json!({})).await;
+}
+
+async fn fixture_finish(runtime: &ActiveRuntime, failure: bool) {
+    fixture_call(runtime, "fixture/finish", json!({"failure": failure})).await;
+}
+
+async fn wait_conversation_idle(service: &Antigravity) {
+    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+        while service.conversation(THREAD_ID).await.unwrap().active() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn finish_and_wait_idle(service: &Antigravity, runtime: &ActiveRuntime, failure: bool) {
+    fixture_finish(runtime, failure).await;
+    wait_conversation_idle(service).await;
+}
+
+fn append_transcript_lines(path: &std::path::Path, rows: &[Value]) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+fn user_input_row(step_index: usize, text: &str) -> Value {
+    json!({
+        "step_index": step_index,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"),
+    })
+}
+
+async fn push_text_chunk(service: &Antigravity, update_kind: &str, text: &str) {
+    service
+        .handle_session_update(
+            THREAD_ID,
+            &json!({
+                "sessionUpdate": update_kind,
+                "content": { "type": "text", "text": text }
+            }),
+        )
+        .await;
+}
+
+fn new_steering_timing(request_id: &str, log_path: PathBuf) -> Arc<crate::send_timing::Collector> {
+    crate::send_timing::Collector::new_with_logger(
+        request_id.into(),
+        "steerQueued".into(),
+        "test-device".into(),
+        true,
+        &json!({"threadId": THREAD_ID, "messageId": "queued-1"}),
+        Instant::now(),
+        crate::diagnostic_log::DiagnosticLogger::with_path(log_path),
+    )
+}
+
+async fn finish_turn_with_reason(service: &Antigravity, stop_reason: &str) {
+    service
+        .finish_turn(
+            THREAD_ID,
+            "turn-1",
+            Ok(json!({ "stopReason": stop_reason })),
+        )
+        .await;
+}
+
 async fn fixture(
     automatic: bool,
 ) -> (
@@ -44,26 +142,20 @@ async fn fixture(
     PathBuf,
 ) {
     let (dir, service, auth, runtime) = audit_fixture(SCRIPT, true, true).await;
-    let path = dir
-        .path()
-        .join("antigravity-cli/brain/audit/.system_generated/logs/transcript_full.jsonl");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let path = audit_transcript_full_path(dir.path());
     std::fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/path",
-            json!({"path":path,"automatic":automatic}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
+    fixture_call(
+        &runtime,
+        "fixture/path",
+        json!({"path": path, "automatic": automatic}),
+    )
+    .await;
     service
         .saved
         .lock()
         .await
         .conversations
-        .get_mut("antigravity-audit")
+        .get_mut(THREAD_ID)
         .unwrap()
         .remote_queue
         .enqueue(
@@ -73,15 +165,11 @@ async fn fixture(
     (dir, service, auth, runtime, path)
 }
 
-async fn pending(runtime: &ActiveRuntime) {
+async fn wait_pending(runtime: &ActiveRuntime, count: usize) {
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
         loop {
-            let result = runtime
-                .client
-                .request_with_timeout("fixture/status", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-                .await
-                .unwrap();
-            if result["pending"] == 1 {
+            let result = fixture_call(runtime, "fixture/status", json!({})).await;
+            if result["pending"] == count {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -91,61 +179,86 @@ async fn pending(runtime: &ActiveRuntime) {
     .unwrap();
 }
 
-fn send(
+async fn pending(runtime: &ActiveRuntime) {
+    wait_pending(runtime, 1).await;
+}
+
+fn steer_queued_command(
     service: &Arc<Antigravity>,
     auth: &HarnessAuthorization,
+    message_id: &str,
 ) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
     let service = service.clone();
     let auth = auth.clone();
+    let message_id = message_id.to_owned();
     let timing = crate::send_timing::current();
     tokio::spawn(crate::send_timing::optional_scope(timing, async move {
         service
             .command(
                 "steerQueued",
-                &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
+                &json!({"threadId": THREAD_ID, "messageId": message_id}),
                 &auth,
             )
             .await
     }))
 }
 
+fn send(
+    service: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
+    steer_queued_command(service, auth, "queued-1")
+}
+
 async fn finish(service: &Antigravity, runtime: &ActiveRuntime, failure: bool) {
-    service
-        .finish_turn(
-            "antigravity-audit",
-            "turn-1",
-            Ok(json!({"stopReason":"end_turn"})),
-        )
-        .await;
+    finish_turn_with_reason(service, "end_turn").await;
     assert!(
-        service
-            .conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .active(),
+        service.conversation(THREAD_ID).await.unwrap().active(),
         "原 prompt 返回后，引导的执行尚未结束，不能提前清空执行状态"
     );
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":failure}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
+    finish_and_wait_idle(service, runtime, failure).await;
+}
+
+async fn assert_accept_fails_unknown(
+    runtime: &ActiveRuntime,
+    sending: tokio::task::JoinHandle<anyhow::Result<Value>>,
+) {
+    fixture_accept(runtime).await;
+    let failure = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
         .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
+}
+
+async fn accept_consecutive_pending_steers(
+    service: &Arc<Antigravity>,
+    auth: &HarnessAuthorization,
+    runtime: &ActiveRuntime,
+) {
+    // 第 1 条引导：主 prompt 让位返回 -> 进入 pendingSteering。
+    let sending1 = send(service, auth);
+    pending(runtime).await;
+    finish_turn_with_reason(service, "end_turn").await;
+    let res1 = tokio::time::timeout(Duration::from_secs(2), sending1)
+        .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service
-            .conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .active()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(res1["pendingSteering"], true);
+
+    // 第 2 条引导：模拟 FinishSteer 顶替第 1 条引导的 prompt 返回 end_turn。
+    let sending2 = steer_queued_command(service, auth, "queued-2");
+    wait_pending(runtime, 2).await;
+    // 让第 1 条引导的 prompt 返回 end_turn（被第 2 条顶替），第 2 条 prompt 继续在途。
+    fixture_finish(runtime, false).await;
+    let res2 = tokio::time::timeout(Duration::from_secs(2), sending2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(res2["pendingSteering"], true);
 }
 
 #[tokio::test]
@@ -153,15 +266,7 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
     for failed in [false, true] {
         let (dir, service, auth, runtime, _) = fixture(true).await;
         let log_path = dir.path().join("steering-timing.jsonl");
-        let timing = crate::send_timing::Collector::new_with_logger(
-            "req-steering-timing".into(),
-            "steerQueued".into(),
-            "test-device".into(),
-            true,
-            &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
-            Instant::now(),
-            crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone()),
-        );
+        let timing = new_steering_timing("req-steering-timing", log_path.clone());
         let result = crate::send_timing::scope(timing.clone(), async {
             tokio::time::timeout(AUDIT_ACTION_TIMEOUT, send(&service, &auth)).await
         })
@@ -183,16 +288,14 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         assert!(!before_finish.contains("引导内容"), "诊断不得包含消息正文");
         assert_eq!(result["deliveryState"], "accepted");
         assert_eq!(result["executionTransport"], "antigravity-acp-stdio");
-        let current = service.conversation("antigravity-audit").await.unwrap();
+        let current = service.conversation(THREAD_ID).await.unwrap();
         assert!(current.active());
         assert_eq!(current.turns[0]["_pendingPrompts"], 2);
         assert!(current.remote_queue.messages.is_empty());
         assert_eq!(current.turns[0]["items"].as_array().unwrap().len(), 1);
         let restored = Antigravity::open_for_test(dir.path()).unwrap();
         let state = restored
-            .queue_send_state(
-                &json!({"threadId":"antigravity-audit","clientUserMessageId":"queued-1"}),
-            )
+            .queue_send_state(&json!({"threadId": THREAD_ID, "clientUserMessageId": "queued-1"}))
             .await
             .unwrap();
         assert_eq!(state["deliveryState"], "accepted", "接收确认须能跨重启恢复");
@@ -218,7 +321,7 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
         assert_eq!(backend["detail"]["confirmBy"], "transcript_receipt");
         assert_eq!(backend["detail"]["messageId"], "queued-1");
         assert!(backend["detail"]["stages"]["agyTranscriptReadMs"].is_u64());
-        let current = service.conversation("antigravity-audit").await.unwrap();
+        let current = service.conversation(THREAD_ID).await.unwrap();
         assert_eq!(
             current.turns[0]["status"],
             if failed { "failed" } else { "completed" }
@@ -240,7 +343,6 @@ async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outc
 
 #[tokio::test]
 async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user_input() {
-    use std::io::Write;
     for case in ["no-record", "repeated", "other-input"] {
         let (_dir, service, auth, runtime, path) = fixture(false).await;
         if case == "repeated" {
@@ -249,31 +351,18 @@ async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user
                 .lock()
                 .await
                 .conversations
-                .get_mut("antigravity-audit")
+                .get_mut(THREAD_ID)
                 .unwrap()
                 .turns[0]["items"] = json!([{"id":"old","clientId":"old","type":"userMessage","content":[{"type":"text","text":"引导内容"}]}]);
         }
         let mut sending = send(&service, &auth);
         pending(&runtime).await;
-        runtime
-            .client
-            .request_with_timeout("fixture/output", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-            .await
-            .unwrap();
+        fixture_call(&runtime, "fixture/output", json!({})).await;
         if case == "other-input" {
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap();
-            writeln!(file, "{}", json!({"step_index":6,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
-                "created_at":chrono::Utc::now().to_rfc3339(),"content":"<USER_REQUEST>\n另一条输入\n</USER_REQUEST>"})).unwrap();
+            append_transcript_lines(&path, &[user_input_row(6, "另一条输入")]);
         }
         if case != "no-record" {
-            runtime
-                .client
-                .request_with_timeout("fixture/accept", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-                .await
-                .unwrap();
+            fixture_accept(&runtime).await;
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(350), &mut sending)
@@ -281,7 +370,7 @@ async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user
                 .is_err(),
             "{case}"
         );
-        let current = service.conversation("antigravity-audit").await.unwrap();
+        let current = service.conversation(THREAD_ID).await.unwrap();
         assert_eq!(current.remote_queue.messages[0].state, "sending");
         assert!(
             !current.turns[0]["items"]
@@ -303,14 +392,10 @@ async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
     pending(&runtime).await;
     sending.abort();
     let _ = sending.await;
-    runtime
-        .client
-        .request_with_timeout("fixture/accept", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-        .await
-        .unwrap();
+    fixture_accept(&runtime).await;
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
         while !service
-            .conversation("antigravity-audit")
+            .conversation(THREAD_ID)
             .await
             .unwrap()
             .remote_queue
@@ -323,16 +408,12 @@ async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
     .await
     .unwrap();
     let state = service
-        .queue_send_state(&json!({"threadId":"antigravity-audit","clientUserMessageId":"queued-1"}))
+        .queue_send_state(&json!({"threadId": THREAD_ID, "clientUserMessageId": "queued-1"}))
         .await
         .unwrap();
     assert_eq!(state["deliveryState"], "accepted");
     assert_eq!(
-        runtime
-            .client
-            .request_with_timeout("fixture/status", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-            .await
-            .unwrap()["pending"],
+        fixture_call(&runtime, "fixture/status", json!({})).await["pending"],
         1
     );
     finish(&service, &runtime, false).await;
@@ -349,21 +430,11 @@ async fn steering_ack_rejects_a_changed_native_session() {
         .lock()
         .await
         .conversations
-        .get_mut("antigravity-audit")
+        .get_mut(THREAD_ID)
         .unwrap()
         .native_id = "different-native".into();
-    runtime
-        .client
-        .request_with_timeout("fixture/accept", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-        .await
-        .unwrap();
-    let failure = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
-    let current = service.conversation("antigravity-audit").await.unwrap();
+    assert_accept_fails_unknown(&runtime, sending).await;
+    let current = service.conversation(THREAD_ID).await.unwrap();
     assert_eq!(current.remote_queue.messages[0].state, "unknown");
     assert!(current.turns[0]["items"].as_array().unwrap().is_empty());
     finish(&service, &runtime, false).await;
@@ -374,19 +445,13 @@ async fn steering_ack_rejects_a_changed_native_session() {
 async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the_old_turn() {
     let (_dir, service, _auth, runtime, _) = fixture(false).await;
     let lifecycle = service.lifecycle_gate.read().await;
-    let guard = service.lock("antigravity-audit").await.lock_owned().await;
-    service
-        .finish_turn(
-            "antigravity-audit",
-            "turn-1",
-            Ok(json!({"stopReason":"end_turn"})),
-        )
-        .await;
+    let guard = service.lock(THREAD_ID).await.lock_owned().await;
+    finish_turn_with_reason(&service, "end_turn").await;
     let message = {
         let mut saved = service.saved.lock().await;
         let message = &mut saved
             .conversations
-            .get_mut("antigravity-audit")
+            .get_mut(THREAD_ID)
             .unwrap()
             .remote_queue
             .messages[0];
@@ -395,14 +460,10 @@ async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the
         message.payload["permissionMode"] = json!("auto");
         message.clone()
     };
-    runtime
-        .client
-        .request_with_timeout("fixture/finishNext", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-        .await
-        .unwrap();
+    fixture_call(&runtime, "fixture/finishNext", json!({})).await;
     let result = tokio::time::timeout(
         AUDIT_ACTION_TIMEOUT,
-        service.deliver_queued("antigravity-audit", message, true, guard, lifecycle),
+        service.deliver_queued(THREAD_ID, message, true, guard, lifecycle),
     )
     .await
     .unwrap()
@@ -410,7 +471,7 @@ async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the
     assert_eq!(result["deliveryState"], "accepted");
     assert_ne!(result["turnId"], "turn-1");
     assert!(result["steered"].is_null());
-    let current = service.conversation("antigravity-audit").await.unwrap();
+    let current = service.conversation(THREAD_ID).await.unwrap();
     assert_eq!(current.model, "new-model");
     assert_eq!(current.effort, "low");
     assert_eq!(current.permission_mode.as_deref(), Some("auto"));
@@ -425,21 +486,11 @@ async fn steering_ack_storage_failure_keeps_the_queue_protected() {
     pending(&runtime).await;
     let blocked =
         crate::storage::block_domain_for_tests(dir.path(), crate::storage::Domain::Antigravity);
-    runtime
-        .client
-        .request_with_timeout("fixture/accept", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-        .await
-        .unwrap();
-    let failure = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(failure.downcast_ref::<ApiError>().unwrap().outcome_unknown);
+    assert_accept_fails_unknown(&runtime, sending).await;
     assert!(service.storage_failed.load(Ordering::Acquire));
     assert_eq!(
         service
-            .conversation("antigravity-audit")
+            .conversation(THREAD_ID)
             .await
             .unwrap()
             .remote_queue
@@ -455,42 +506,19 @@ async fn steering_ack_storage_failure_keeps_the_queue_protected() {
 #[tokio::test]
 async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when_transcript_flushes()
  {
-    use std::io::Write;
     let (dir, service, auth, runtime, path) = fixture(false).await;
     let log_path = dir.path().join("superseded-steering.jsonl");
 
     // 预置慢步骤进行中的思考条目，还原真实慢步骤场景。
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "慢步骤推理中..." }
-            }),
-        )
-        .await;
+    push_text_chunk(&service, "agent_thought_chunk", "慢步骤推理中...").await;
 
-    let timing = crate::send_timing::Collector::new_with_logger(
-        "req-steering-superseded".into(),
-        "steerQueued".into(),
-        "test-device".into(),
-        true,
-        &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
-        Instant::now(),
-        crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone()),
-    );
+    let timing = new_steering_timing("req-steering-superseded", log_path.clone());
     let sending = crate::send_timing::scope(timing.clone(), async { send(&service, &auth) }).await;
     pending(&runtime).await;
 
     // 模拟官方 agy acp 的 FinishSteer：收到引导 prompt 后，前序 prompt 立即以干净 end_turn 返回，
     // 此时慢步骤尚未结束，transcript_full.jsonl 仍 0 字节增长。
-    service
-        .finish_turn(
-            "antigravity-audit",
-            "turn-1",
-            Ok(json!({ "stopReason": "end_turn" })),
-        )
-        .await;
+    finish_turn_with_reason(&service, "end_turn").await;
 
     let result = tokio::time::timeout(Duration::from_secs(2), sending)
         .await
@@ -505,7 +533,7 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     let diag = std::fs::read_to_string(&log_path).unwrap();
     assert!(diag.contains("\"confirmBy\":\"prompt_superseded\""));
 
-    let after_ack = service.conversation("antigravity-audit").await.unwrap();
+    let after_ack = service.conversation(THREAD_ID).await.unwrap();
     assert!(after_ack.active());
     assert!(
         after_ack.remote_queue.messages.is_empty(),
@@ -518,25 +546,9 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     assert_eq!(items[1]["pendingSteering"], true);
 
     // 慢步骤继续在引导之后流式吐出长正文与工具调用：必须全部插在 pendingSteering 之前。
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "慢步骤迟到的回复第一段" }
-            }),
-        )
-        .await;
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "，第二段" }
-            }),
-        )
-        .await;
-    let mid = service.conversation("antigravity-audit").await.unwrap();
+    push_text_chunk(&service, "agent_message_chunk", "慢步骤迟到的回复第一段").await;
+    push_text_chunk(&service, "agent_message_chunk", "，第二段").await;
+    let mid = service.conversation(THREAD_ID).await.unwrap();
     let mid_items = mid.turns[0]["items"].as_array().unwrap();
     assert_eq!(mid_items.len(), 3);
     assert_eq!(mid_items[0]["type"], "reasoning");
@@ -548,32 +560,17 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     assert_eq!(mid_items[2]["pendingSteering"], true);
 
     // 模拟慢步骤结束落盘（含 >256KB 大 MODEL 记录 + 引导 USER_INPUT）并推送 usage_update 立即唤醒晋升器。
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        let large_model = json!({
-            "step_index": 6,
-            "source": "MODEL",
-            "type": "PLANNER_RESPONSE",
-            "status": "DONE",
-            "content": "M".repeat(300 * 1024),
-        });
-        let user_row = json!({
-            "step_index": 7,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "<USER_REQUEST>\n引导内容\n</USER_REQUEST>",
-        });
-        writeln!(file, "{large_model}").unwrap();
-        writeln!(file, "{user_row}").unwrap();
-    }
+    let large_model = json!({
+        "step_index": 6,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "M".repeat(300 * 1024),
+    });
+    append_transcript_lines(&path, &[large_model, user_input_row(7, "引导内容")]);
     service
         .handle_session_update(
-            "antigravity-audit",
+            THREAD_ID,
             &json!({
                 "sessionUpdate": "usage_update",
                 "used": 12000,
@@ -586,7 +583,7 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
         loop {
-            let c = service.conversation("antigravity-audit").await.unwrap();
+            let c = service.conversation(THREAD_ID).await.unwrap();
             let steer = c.turns[0]["items"]
                 .as_array()
                 .unwrap()
@@ -603,7 +600,7 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     .expect("usage_update 唤醒后应在极短时间内原地晋升待生效引导");
 
     // 晋升时前序慢步骤正文已收尾，随后新步骤的回复必须新建条目并排在引导气泡下方。
-    let promoted = service.conversation("antigravity-audit").await.unwrap();
+    let promoted = service.conversation(THREAD_ID).await.unwrap();
     let promoted_items = promoted.turns[0]["items"].as_array().unwrap();
     assert_eq!(
         promoted_items[1]["status"], "completed",
@@ -612,39 +609,10 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
     assert_eq!(promoted_items[2]["id"], "turn-1-steer-queued-1");
     assert!(promoted_items[2].get("pendingSteering").is_none());
 
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "针对引导的新回答" }
-            }),
-        )
-        .await;
+    push_text_chunk(&service, "agent_message_chunk", "针对引导的新回答").await;
+    finish_and_wait_idle(&service, &runtime, false).await;
 
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":false}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service
-            .conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .active()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let done = service.conversation("antigravity-audit").await.unwrap();
+    let done = service.conversation(THREAD_ID).await.unwrap();
     assert_eq!(done.turns[0]["status"], "completed");
     let final_items = done.turns[0]["items"].as_array().unwrap();
     assert_eq!(final_items.len(), 4);
@@ -658,74 +626,43 @@ async fn steering_ack_returns_immediately_on_superseded_prompt_and_promotes_when
 
 #[tokio::test]
 async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_native_rejection() {
-    // 1) 前序返回 cancelled 时不得误判为引导已接单。
-    {
+    // 1) 前序返回 cancelled、2) 本轮已标记 _stopRequested 时，均不得误判为引导已接单。
+    for (case, mark_stop, stop_reason, check_sending_state, err_msg) in [
+        (
+            "cancelled-predecessor",
+            false,
+            "cancelled",
+            true,
+            "前序 cancelled 不得触发 prompt_superseded 秒级确认",
+        ),
+        (
+            "stop-requested-turn",
+            true,
+            "end_turn",
+            false,
+            "已请求停止的轮次不得触发 prompt_superseded",
+        ),
+    ] {
         let (_dir, service, auth, runtime, _) = fixture(false).await;
         let mut sending = send(&service, &auth);
         pending(&runtime).await;
-        service
-            .finish_turn(
-                "antigravity-audit",
-                "turn-1",
-                Ok(json!({ "stopReason": "cancelled" })),
-            )
-            .await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(180), &mut sending)
-                .await
-                .is_err(),
-            "前序 cancelled 不得触发 prompt_superseded 秒级确认"
-        );
-        let current = service.conversation("antigravity-audit").await.unwrap();
-        assert_eq!(current.remote_queue.messages[0].state, "sending");
-        runtime
-            .client
-            .request_with_timeout(
-                "fixture/finish",
-                json!({"failure":false}),
-                Some(AUDIT_ACTION_TIMEOUT),
-            )
-            .await
-            .unwrap();
-        let _ = sending.await;
-        runtime.client.close().await;
-    }
-
-    // 2) 本轮已标记 _stopRequested 时，即便前序返回 end_turn 也不得误判。
-    {
-        let (_dir, service, auth, runtime, _) = fixture(false).await;
-        let mut sending = send(&service, &auth);
-        pending(&runtime).await;
-        {
+        if mark_stop {
             let mut saved = service.saved.lock().await;
-            saved
-                .conversations
-                .get_mut("antigravity-audit")
-                .unwrap()
-                .turns[0]["_stopRequested"] = json!(true);
+            saved.conversations.get_mut(THREAD_ID).unwrap().turns[0]["_stopRequested"] =
+                json!(true);
         }
-        service
-            .finish_turn(
-                "antigravity-audit",
-                "turn-1",
-                Ok(json!({ "stopReason": "end_turn" })),
-            )
-            .await;
+        finish_turn_with_reason(&service, stop_reason).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(180), &mut sending)
                 .await
                 .is_err(),
-            "已请求停止的轮次不得触发 prompt_superseded"
+            "{case}: {err_msg}"
         );
-        runtime
-            .client
-            .request_with_timeout(
-                "fixture/finish",
-                json!({"failure":false}),
-                Some(AUDIT_ACTION_TIMEOUT),
-            )
-            .await
-            .unwrap();
+        if check_sending_state {
+            let current = service.conversation(THREAD_ID).await.unwrap();
+            assert_eq!(current.remote_queue.messages[0].state, "sending");
+        }
+        fixture_finish(&runtime, false).await;
         let _ = sending.await;
         runtime.client.close().await;
     }
@@ -735,29 +672,15 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         let (_dir, service, auth, runtime, _) = fixture(false).await;
         let sending = send(&service, &auth);
         pending(&runtime).await;
-        service
-            .finish_turn(
-                "antigravity-audit",
-                "turn-1",
-                Ok(json!({ "stopReason": "end_turn" })),
-            )
-            .await;
+        finish_turn_with_reason(&service, "end_turn").await;
         // 紧接着在 25ms 微窗内令本条引导 RPC 返回原生错误。
-        runtime
-            .client
-            .request_with_timeout(
-                "fixture/finish",
-                json!({"failure":true}),
-                Some(AUDIT_ACTION_TIMEOUT),
-            )
-            .await
-            .unwrap();
+        fixture_finish(&runtime, true).await;
         let outcome = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
             .await
             .unwrap()
             .unwrap();
         assert!(outcome.is_err(), "微窗内原生拒绝必须准确返回错误而非假成功");
-        let current = service.conversation("antigravity-audit").await.unwrap();
+        let current = service.conversation(THREAD_ID).await.unwrap();
         assert_eq!(
             current.remote_queue.messages.len(),
             1,
@@ -773,7 +696,6 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
 
 #[tokio::test]
 async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order() {
-    use std::io::Write;
     let (_dir, service, auth, runtime, path) = fixture(false).await;
     // 再排队第二条引导。
     service
@@ -781,7 +703,7 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
         .lock()
         .await
         .conversations
-        .get_mut("antigravity-audit")
+        .get_mut(THREAD_ID)
         .unwrap()
         .remote_queue
         .enqueue(
@@ -789,78 +711,11 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
             now_ms(),
         );
 
-    // 第 1 条引导：主 prompt 让位返回 -> 进入 pendingSteering。
-    let sending1 = send(&service, &auth);
-    pending(&runtime).await;
-    service
-        .finish_turn(
-            "antigravity-audit",
-            "turn-1",
-            Ok(json!({ "stopReason": "end_turn" })),
-        )
-        .await;
-    let res1 = tokio::time::timeout(Duration::from_secs(2), sending1)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(res1["pendingSteering"], true);
-
-    // 第 2 条引导：模拟 FinishSteer 顶替第 1 条引导的 prompt 返回 end_turn。
-    let service2 = service.clone();
-    let auth2 = auth.clone();
-    let sending2 = tokio::spawn(async move {
-        service2
-            .command(
-                "steerQueued",
-                &json!({"threadId":"antigravity-audit","messageId":"queued-2"}),
-                &auth2,
-            )
-            .await
-    });
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        loop {
-            let st = runtime
-                .client
-                .request_with_timeout("fixture/status", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-                .await
-                .unwrap();
-            if st["pending"] == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    // 让第 1 条引导的 prompt 返回 end_turn（被第 2 条顶替），第 2 条 prompt 继续在途。
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":false}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    let res2 = tokio::time::timeout(Duration::from_secs(2), sending2)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(res2["pendingSteering"], true);
+    accept_consecutive_pending_steers(&service, &auth, &runtime).await;
 
     // 此时慢步骤仍未落盘：两条引导都必须保持 pendingSteering: true 且位于慢步骤输出之后。
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "旧慢步骤输出" }
-            }),
-        )
-        .await;
-    let mid = service.conversation("antigravity-audit").await.unwrap();
+    push_text_chunk(&service, "agent_message_chunk", "旧慢步骤输出").await;
+    let mid = service.conversation(THREAD_ID).await.unwrap();
     let mid_items = mid.turns[0]["items"].as_array().unwrap();
     assert_eq!(mid_items.len(), 3);
     assert_eq!(mid_items[0]["text"], "旧慢步骤输出");
@@ -870,48 +725,23 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
     assert_eq!(mid_items[2]["pendingSteering"], true);
 
     // 慢步骤落盘两条引导，后台晋升器按序原地晋升。
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        writeln!(
-            file,
-            "{}",
-            json!({
-                "step_index": 6,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": chrono::Utc::now().to_rfc3339(),
-                "content": "<USER_REQUEST>\n引导内容\n</USER_REQUEST>",
-            })
-        )
-        .unwrap();
-        writeln!(
-            file,
-            "{}",
-            json!({
-                "step_index": 7,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": chrono::Utc::now().to_rfc3339(),
-                "content": "<USER_REQUEST>\n第二条引导\n</USER_REQUEST>",
-            })
-        )
-        .unwrap();
-    }
+    append_transcript_lines(
+        &path,
+        &[
+            user_input_row(6, "引导内容"),
+            user_input_row(7, "第二条引导"),
+        ],
+    );
     service
         .handle_session_update(
-            "antigravity-audit",
+            THREAD_ID,
             &json!({ "sessionUpdate": "usage_update", "used": 8000, "size": 1000000 }),
         )
         .await;
 
     tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
         loop {
-            let c = service.conversation("antigravity-audit").await.unwrap();
+            let c = service.conversation(THREAD_ID).await.unwrap();
             let pending_count = c.turns[0]["items"]
                 .as_array()
                 .unwrap()
@@ -928,28 +758,8 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
     .expect("连续两条引导应均在落盘后按序原地晋升");
 
     // 结束第 2 条 prompt 收尾整轮。
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":false}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service
-            .conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .active()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let done = service.conversation("antigravity-audit").await.unwrap();
+    finish_and_wait_idle(&service, &runtime, false).await;
+    let done = service.conversation(THREAD_ID).await.unwrap();
     let final_items = done.turns[0]["items"].as_array().unwrap();
     assert_eq!(final_items[0]["text"], "旧慢步骤输出");
     assert_eq!(final_items[1]["id"], "turn-1-steer-queued-1");
@@ -965,13 +775,12 @@ async fn steering_consecutive_pending_steers_stay_deferred_and_promote_in_order(
 #[tokio::test]
 async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_syncs_before_next_stream()
  {
-    use std::io::Write;
     let (_dir, service, auth, runtime, path) = fixture(false).await;
     // 预置原轮次同文用户消息与慢步骤进行中正文，使第 1 条引导触发 ambiguous_input（verify_proof=None），
     // 再排队第 2 条普通引导，验证前序无严格凭据的引导不会阻断后续引导，且同步晋升屏障严格早于新步骤首帧执行。
     {
         let mut saved = service.saved.lock().await;
-        let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        let conv = saved.conversations.get_mut(THREAD_ID).unwrap();
         conv.turns[0]["items"] = json!([
             {"id":"turn-1-user","clientId":"u0","type":"userMessage","content":[{"type":"text","text":"引导内容"}]},
             {"id":"agy-msg-2","type":"agentMessage","status":"inProgress","text":"慢步骤旧回复"}
@@ -982,111 +791,21 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
         );
     }
 
-    // 第 1 条引导（与原轮次同文，verify_proof=None，靠 Fallback 晋升）
-    let sending1 = send(&service, &auth);
-    pending(&runtime).await;
-    service
-        .finish_turn(
-            "antigravity-audit",
-            "turn-1",
-            Ok(json!({ "stopReason": "end_turn" })),
-        )
-        .await;
-    let res1 = tokio::time::timeout(Duration::from_secs(2), sending1)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(res1["pendingSteering"], true);
-
-    // 第 2 条引导（普通文本，verify_proof=Some）
-    let service2 = service.clone();
-    let auth2 = auth.clone();
-    let sending2 = tokio::spawn(async move {
-        service2
-            .command(
-                "steerQueued",
-                &json!({"threadId":"antigravity-audit","messageId":"queued-2"}),
-                &auth2,
-            )
-            .await
-    });
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        loop {
-            let st = runtime
-                .client
-                .request_with_timeout("fixture/status", json!({}), Some(AUDIT_ACTION_TIMEOUT))
-                .await
-                .unwrap();
-            if st["pending"] == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":false}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    let res2 = tokio::time::timeout(Duration::from_secs(2), sending2)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(res2["pendingSteering"], true);
+    // 第 1 条引导（与原轮次同文，verify_proof=None，靠 Fallback 晋升）+ 第 2 条引导（普通文本，verify_proof=Some）
+    accept_consecutive_pending_steers(&service, &auth, &runtime).await;
 
     // 慢步骤落盘 q1（同文 Fallback）与 q2（Exact），不 sleep 直接连发 usage_update 与新步骤首帧正文。
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        writeln!(
-            file,
-            "{}",
-            json!({
-                "step_index": 6,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": chrono::Utc::now().to_rfc3339(),
-                "content": "<USER_REQUEST>\n引导内容\n</USER_REQUEST>",
-            })
-        )
-        .unwrap();
-        writeln!(
-            file,
-            "{}",
-            json!({
-                "step_index": 7,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": chrono::Utc::now().to_rfc3339(),
-                "content": "<USER_REQUEST>\n第二条精准引导\n</USER_REQUEST>",
-            })
-        )
-        .unwrap();
-    }
+    append_transcript_lines(
+        &path,
+        &[
+            user_input_row(6, "引导内容"),
+            user_input_row(7, "第二条精准引导"),
+        ],
+    );
     // 直接紧接着发新步骤首帧正文（甚至无需等后台 350ms 轮询），验证同步晋升屏障抢先转正并收口旧正文。
-    service
-        .handle_session_update(
-            "antigravity-audit",
-            &json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "紧随落盘的新回复" }
-            }),
-        )
-        .await;
+    push_text_chunk(&service, "agent_message_chunk", "紧随落盘的新回复").await;
 
-    let after_stream = service.conversation("antigravity-audit").await.unwrap();
+    let after_stream = service.conversation(THREAD_ID).await.unwrap();
     let items = after_stream.turns[0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 5, "items={items:?}");
     assert_eq!(
@@ -1106,27 +825,7 @@ async fn steering_unmatchable_first_steer_does_not_block_subsequent_steer_and_sy
         "新回复必须排在两条已转正引导下方"
     );
 
-    runtime
-        .client
-        .request_with_timeout(
-            "fixture/finish",
-            json!({"failure":false}),
-            Some(AUDIT_ACTION_TIMEOUT),
-        )
-        .await
-        .unwrap();
-    tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
-        while service
-            .conversation("antigravity-audit")
-            .await
-            .unwrap()
-            .active()
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    finish_and_wait_idle(&service, &runtime, false).await;
     runtime.client.close().await;
 }
 
@@ -1138,12 +837,12 @@ async fn steering_persist_failure_rolls_back_pending_prompts_and_avoids_signal_l
     let outcome = service
         .command(
             "steerQueued",
-            &json!({"threadId":"antigravity-audit","messageId":"queued-1"}),
+            &json!({"threadId": THREAD_ID, "messageId": "queued-1"}),
             &auth,
         )
         .await;
     assert!(outcome.is_err(), "预提交持久化失败必须返回错误");
-    let current = service.conversation("antigravity-audit").await.unwrap();
+    let current = service.conversation(THREAD_ID).await.unwrap();
     assert_eq!(
         current.turns[0]["_pendingPrompts"], 1,
         "落盘失败必须回滚未实际派发的 _pendingPrompts，避免原轮次卡死在 inProgress"
@@ -1181,7 +880,7 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
 
     // 2) `TranscriptOrigin` 单一真源校验：fork 会话在 `ClearedToNewSession`（superseded 非空）后回到 FreshNew。
     {
-        let mut conv = service.conversation("antigravity-audit").await.unwrap();
+        let mut conv = service.conversation(THREAD_ID).await.unwrap();
         conv.turns.clear();
         conv.rewound_transcript_len = None;
         conv.forked_from = Some(json!({ "threadId": "parent-1" }));
@@ -1214,7 +913,7 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
     // 应先收尾前序进行中文本并按 FIFO 转正前序 pendingSteering，再把本条追加到末尾。
     {
         let mut saved = service.saved.lock().await;
-        let conv = saved.conversations.get_mut("antigravity-audit").unwrap();
+        let conv = saved.conversations.get_mut(THREAD_ID).unwrap();
         conv.turns[0]["items"] = json!([
             { "id": "msg-1", "type": "agentMessage", "status": "inProgress", "text": "旧步骤输出" },
             {
@@ -1232,7 +931,7 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
         );
     }
     let q2_msg = service
-        .conversation("antigravity-audit")
+        .conversation(THREAD_ID)
         .await
         .unwrap()
         .remote_queue
@@ -1243,7 +942,7 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
         .clone();
     let res = service
         .confirm_steering_message(
-            "antigravity-audit",
+            THREAD_ID,
             "audit",
             "turn-1",
             &q2_msg,
@@ -1256,7 +955,7 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
         .unwrap();
     assert_eq!(res["deliveryState"], "accepted");
     assert!(res.get("pendingSteering").is_none());
-    let after = service.conversation("antigravity-audit").await.unwrap();
+    let after = service.conversation(THREAD_ID).await.unwrap();
     let items = after.turns[0]["items"].as_array().unwrap();
     let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
     assert_eq!(
