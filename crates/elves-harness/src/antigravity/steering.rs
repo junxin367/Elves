@@ -6,7 +6,7 @@ use super::*;
 /// 前序 `session/prompt` 正常让位返回 `end_turn` 后的防误判稳定观察窗（25ms）：
 /// 正常 `FinishSteer` 时本条引导已写入上游并阻塞等待整轮；若恰逢旧轮自然结束且本条引导被原生立即拒绝，
 /// 外层 `biased select!` 会在该窗口内优先捕获 `prompt` 错误，绝不误判为接单。
-const STEERING_SUPERSEDED_SETTLE_DELAY: Duration = Duration::from_millis(25);
+pub(super) const STEERING_SUPERSEDED_SETTLE_DELAY: Duration = Duration::from_millis(25);
 /// 后台持续转录晋升观察器的轮询间隔（收到 `usage_update` 边界或新步骤首帧时会同步即时扫盘）。
 const STEERING_PROMOTION_POLL_INTERVAL: Duration = Duration::from_millis(350);
 /// 流式通知前同步扫盘晋升的常规节流间隔（避免逐 token 重复 stat）；`usage_update` 后置位 `urgent_sync` 跳过节流。
@@ -82,7 +82,59 @@ async fn wait_prompt_superseded(rx: &mut tokio::sync::watch::Receiver<u64>, base
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SteeringSettleRace<T, E> {
+    PromptFinished(Result<T, E>),
+    EarlyAck(EarlySteeringAck),
+}
+
+async fn wait_superseded_after_settle<F, Fut>(
+    superseded_rx: &mut tokio::sync::watch::Receiver<u64>,
+    superseded_before: u64,
+    settle_delay: Duration,
+    validate: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !wait_prompt_superseded(superseded_rx, superseded_before).await {
+        return false;
+    }
+    // 防误判微窗：若旧轮恰逢自然结束且本条引导被原生立即拒绝，外层 biased select 会先捕获 prompt 报错。
+    tokio::time::sleep(settle_delay).await;
+    validate().await
+}
+
+async fn race_prompt_against_early_ack<T, E, P, A>(
+    prompt: &mut std::pin::Pin<&mut P>,
+    early_ack: &mut std::pin::Pin<&mut A>,
+) -> SteeringSettleRace<T, E>
+where
+    P: std::future::Future<Output = Result<T, E>>,
+    A: std::future::Future<Output = EarlySteeringAck>,
+{
+    tokio::select! {
+        biased;
+        reply = prompt.as_mut() => SteeringSettleRace::PromptFinished(reply),
+        ack = early_ack.as_mut() => SteeringSettleRace::EarlyAck(ack),
+    }
+}
+
 impl Antigravity {
+    pub(super) fn steering_superseded_settle_delay(&self) -> Duration {
+        Duration::from_millis(
+            self.steering_superseded_settle_delay_ms
+                .load(Ordering::Acquire),
+        )
+    }
+
+    pub(super) fn set_steering_superseded_settle_delay(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.steering_superseded_settle_delay_ms
+            .store(millis, Ordering::Release);
+    }
+
     pub(super) fn subscribe_turn_superseded(
         &self,
         turn_id: &str,
@@ -785,16 +837,13 @@ impl Antigravity {
                             .get(&id)
                             .is_some_and(|current| Arc::ptr_eq(current, &runtime))
                 };
-                let superseded_fut = async {
-                    if !wait_prompt_superseded(&mut superseded_rx, superseded_before).await {
-                        return false;
-                    }
-                    // 防误判微窗：若旧轮恰逢自然结束且本条引导被原生立即拒绝，外层 biased select 会先捕获 prompt 报错。
-                    tokio::time::sleep(STEERING_SUPERSEDED_SETTLE_DELAY).await;
-                    service
-                        .is_valid_superseded_steering_target(&id, &runtime, &turn_id)
-                        .await
-                };
+                let settle_delay = service.steering_superseded_settle_delay();
+                let superseded_fut = wait_superseded_after_settle(
+                    &mut superseded_rx,
+                    superseded_before,
+                    settle_delay,
+                    || service.is_valid_superseded_steering_target(&id, &runtime, &turn_id),
+                );
                 tokio::pin!(verify_fut);
                 tokio::pin!(superseded_fut);
                 let mut verify_done = false;
@@ -821,10 +870,9 @@ impl Antigravity {
             tokio::pin!(early_ack);
             let mut sender = Some(sender);
             let mut accepted = false;
-            let reply = tokio::select! {
-                biased;
-                reply = &mut prompt => reply,
-                ack = &mut early_ack => {
+            let reply = match race_prompt_against_early_ack(&mut prompt, &mut early_ack).await {
+                SteeringSettleRace::PromptFinished(reply) => reply,
+                SteeringSettleRace::EarlyAck(ack) => {
                     match ack {
                         EarlySteeringAck::Transcript => {
                             accepted = true;
@@ -844,7 +892,9 @@ impl Antigravity {
                                 )
                                 .await;
                             if let Err(failure) = &result {
-                                service.steering_delivery_failed(&id, &message.id, failure).await;
+                                service
+                                    .steering_delivery_failed(&id, &message.id, failure)
+                                    .await;
                             }
                             let _ = sender.take().unwrap().send(result);
                         }
@@ -880,7 +930,9 @@ impl Antigravity {
                                     }
                                 }
                                 Err(failure) => {
-                                    service.steering_delivery_failed(&id, &message.id, failure).await;
+                                    service
+                                        .steering_delivery_failed(&id, &message.id, failure)
+                                        .await;
                                 }
                             }
                             let _ = sender.take().unwrap().send(result);

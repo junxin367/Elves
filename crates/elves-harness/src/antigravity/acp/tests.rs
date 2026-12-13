@@ -1141,9 +1141,17 @@ rl.on('line', (line) => {
         "早到队列淘汰 elicitation 帧后必须同步清理 elicitations_by_session，不得永久锁死宿主回收"
     );
 
-    // 4) 进程关闭后 router.closed == true，再调用 attach_session 不得往 by_session 插入孤儿通道。
+    // 4) 进程关闭且读帧任务退出（router.closed == true）后，再调用 attach_session 不得往 by_session 插入孤儿通道。
     client.close().await;
     assert!(client.has_exited());
+    // close() 只等待 OS 进程退出，通过事件通道等待独立 stdout 读帧任务执行完 fail_pending()（先置 router.closed = true 再清空 by_session）。
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), s1.channels.updates.recv())
+            .await
+            .expect("reader 任务应在进程退出后及时关闭会话路由发送端")
+            .is_none(),
+        "reader 退出后已有会话通道必须关闭"
+    );
     let _late = client.attach_session("s-after-close");
     assert!(
         !client

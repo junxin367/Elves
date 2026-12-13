@@ -667,13 +667,16 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
         runtime.client.close().await;
     }
 
-    // 3) 25ms 防误判微窗内本条引导被原生拒绝：必须走失败分支而非误判接单。
+    // 3) 防误判微窗内本条引导被原生拒绝：必须走失败分支而非误判接单。
+    //    端到端用例需跨 Node 子进程 stdio 往返，负载下会超过 25ms 墙钟，因此为该测试实例参数化微窗时长；
+    //    真实 25ms 边界由下方 tokio 暂停时钟单测精确验证。
     {
         let (_dir, service, auth, runtime, _) = fixture(false).await;
+        service.set_steering_superseded_settle_delay(AUDIT_ACTION_TIMEOUT);
         let sending = send(&service, &auth);
         pending(&runtime).await;
         finish_turn_with_reason(&service, "end_turn").await;
-        // 紧接着在 25ms 微窗内令本条引导 RPC 返回原生错误。
+        // 紧接着在微窗内令本条引导 RPC 返回原生错误。
         fixture_finish(&runtime, true).await;
         let outcome = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, sending)
             .await
@@ -691,6 +694,70 @@ async fn steering_superseded_signal_ignores_cancelled_stopped_or_immediate_nativ
             "被拒引导不得插入正文"
         );
         runtime.client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn steering_superseded_settle_window_respects_25ms_budget_with_paused_clock() {
+    tokio::time::pause();
+
+    // 1) 24ms（微窗未满）到达原生拒绝：biased select 必须优先返回拒绝错误而非假接单。
+    {
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let _ = tx.send(1);
+        let prompt = async {
+            tokio::time::sleep(STEERING_SUPERSEDED_SETTLE_DELAY - Duration::from_millis(1)).await;
+            Err::<(), &'static str>("immediate-native-rejection")
+        };
+        let early_ack = async {
+            if wait_superseded_after_settle(
+                &mut rx,
+                0,
+                STEERING_SUPERSEDED_SETTLE_DELAY,
+                || async { true },
+            )
+            .await
+            {
+                EarlySteeringAck::Superseded
+            } else {
+                EarlySteeringAck::None
+            }
+        };
+        tokio::pin!(prompt);
+        tokio::pin!(early_ack);
+        let outcome = race_prompt_against_early_ack(&mut prompt, &mut early_ack).await;
+        assert_eq!(
+            outcome,
+            SteeringSettleRace::PromptFinished(Err("immediate-native-rejection"))
+        );
+    }
+
+    // 2) 挂起超过完整 25ms 微窗且无拒绝：必须命中 EarlySteeringAck::Superseded 触发秒级接单。
+    {
+        let (tx, mut rx) = tokio::sync::watch::channel(0u64);
+        let _ = tx.send(1);
+        let prompt = std::future::pending::<Result<(), &'static str>>();
+        let early_ack = async {
+            if wait_superseded_after_settle(
+                &mut rx,
+                0,
+                STEERING_SUPERSEDED_SETTLE_DELAY,
+                || async { true },
+            )
+            .await
+            {
+                EarlySteeringAck::Superseded
+            } else {
+                EarlySteeringAck::None
+            }
+        };
+        tokio::pin!(prompt);
+        tokio::pin!(early_ack);
+        let outcome = race_prompt_against_early_ack(&mut prompt, &mut early_ack).await;
+        assert_eq!(
+            outcome,
+            SteeringSettleRace::EarlyAck(EarlySteeringAck::Superseded)
+        );
     }
 }
 

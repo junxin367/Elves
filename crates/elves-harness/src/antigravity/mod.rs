@@ -970,6 +970,8 @@ pub(crate) struct Antigravity {
     turn_superseded_prompts: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
     /// 按轮次持有的后台待生效引导晋升器（收到 `usage_update` 或新步骤边界时立即唤醒扫盘晋升）。
     turn_steering_promoters: std::sync::Mutex<HashMap<String, steering::TurnSteeringPromoter>>,
+    /// 前序 prompt 让位后引导防误判微窗时长（毫秒），默认取生产常量 `STEERING_SUPERSEDED_SETTLE_DELAY`（25ms）。
+    steering_superseded_settle_delay_ms: AtomicU64,
     #[cfg(test)]
     published_events: std::sync::Mutex<Vec<Value>>,
     #[cfg(test)]
@@ -1495,6 +1497,9 @@ impl Antigravity {
             passive_settle_gen: std::sync::Mutex::new(HashMap::new()),
             turn_superseded_prompts: std::sync::Mutex::new(HashMap::new()),
             turn_steering_promoters: std::sync::Mutex::new(HashMap::new()),
+            steering_superseded_settle_delay_ms: AtomicU64::new(
+                steering::STEERING_SUPERSEDED_SETTLE_DELAY.as_millis() as u64,
+            ),
             #[cfg(test)]
             published_events: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
