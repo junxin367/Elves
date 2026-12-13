@@ -31,6 +31,7 @@ import {
   findHeadlessBrowserExecutable,
   isHeadlessShellExecutable,
   LOCAL_STATE_FUTURE_SKEW_MS,
+  NO_REDUCED_MOTION_BLINK_ARG,
   prepareIsolatedUserDataDir,
   WINDOWS_EPOCH_OFFSET_MS,
 } from "./harness-browser-launcher.mjs";
@@ -1748,7 +1749,7 @@ test("harness-browser-launcher：优先 Playwright chrome-headless-shell 且按�
   );
 });
 
-test("harness-browser-launcher：自动区分 chrome-headless-shell 与完整 Chrome/Edge 启动参数", () => {
+test("harness-browser-launcher：自动区分 chrome-headless-shell 与完整 Chrome/Edge 启动参数，并固定 prefers-reduced-motion 为 no-preference", () => {
   const hsPath = "C:\\ms-playwright\\chromium_headless_shell-1234\\chrome-headless-shell-win64\\chrome-headless-shell.exe";
   const chromePath = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
   assert.equal(isHeadlessShellExecutable(hsPath), true);
@@ -1776,6 +1777,12 @@ test("harness-browser-launcher：自动区分 chrome-headless-shell 与完整 Ch
   assert.ok(fullArgs.includes("--use-mock-keychain"));
   assert.ok(fullArgs.includes("--window-size=1280,900"));
   assert.ok(fullArgs.includes("--user-data-dir=C:\\tmp\\u2"));
+
+  // 两类浏览器都必须且仅传一次固定动效偏好的 Blink 设置（CI 修复；Chromium 只认最后一个 --blink-settings，重复或追加会互相覆盖）。
+  for (const args of [hsArgs, fullArgs]) {
+    assert.equal(args.filter(item => item === NO_REDUCED_MOTION_BLINK_ARG).length, 1);
+    assert.equal(args.filter(item => item.startsWith("--blink-settings=")).length, 1);
+  }
 });
 
 test("harness-test-hygiene：TEST-001 浏览器启动收口门禁拦截绕过启动并放行统一原语与注释说明", () => {
