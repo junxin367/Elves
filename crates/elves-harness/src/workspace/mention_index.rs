@@ -504,13 +504,38 @@ pub(super) fn parse_mention_change_statuses(
     }
 }
 
-pub(super) async fn load_mention_change_set(
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MentionSearchBudgets {
+    pub(super) request_timeout: Duration,
+    pub(super) index_build_timeout: Duration,
+    pub(super) scan_min_timeout: Duration,
+    pub(super) git_ls_timeout: Duration,
+    pub(super) git_status_timeout: Duration,
+}
+
+impl MentionSearchBudgets {
+    pub(super) const fn production() -> Self {
+        Self {
+            request_timeout: MENTION_SEARCH_REQUEST_TIMEOUT,
+            index_build_timeout: MENTION_INDEX_BUILD_TIMEOUT,
+            scan_min_timeout: MENTION_SCAN_MIN_TIMEOUT,
+            git_ls_timeout: MENTION_GIT_LS_TIMEOUT,
+            git_status_timeout: MENTION_GIT_STATUS_TIMEOUT,
+        }
+    }
+}
+
+pub(super) async fn load_mention_change_set_with_fetcher<F, Fut>(
     state: &WebState,
     root: &Path,
     is_git_repo: bool,
     timeout: Duration,
-    authorization: &HarnessAuthorization,
-) -> MentionChangeSet {
+    fetch_status: F,
+) -> MentionChangeSet
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<GitOutput, ApiError>>,
+{
     if let Some(hot) = state
         .controller
         .workspace
@@ -526,8 +551,23 @@ pub(super) async fn load_mention_change_set(
     if !is_git_repo || timeout.is_zero() {
         return MentionChangeSet::empty();
     }
-    let output = tokio::time::timeout(
-        timeout,
+    let output = tokio::time::timeout(timeout, fetch_status()).await;
+    match output {
+        Ok(Ok(out)) if out.success || out.truncated => {
+            parse_mention_change_statuses(&out.bytes, out.truncated)
+        }
+        _ => MentionChangeSet::empty(),
+    }
+}
+
+pub(super) async fn load_mention_change_set(
+    state: &WebState,
+    root: &Path,
+    is_git_repo: bool,
+    timeout: Duration,
+    authorization: &HarnessAuthorization,
+) -> MentionChangeSet {
+    load_mention_change_set_with_fetcher(state, root, is_git_repo, timeout, || {
         git(
             root,
             &[
@@ -539,15 +579,9 @@ pub(super) async fn load_mention_change_set(
             ],
             MAX_STATUS_BYTES,
             authorization,
-        ),
-    )
-    .await;
-    match output {
-        Ok(Ok(out)) if out.success || out.truncated => {
-            parse_mention_change_statuses(&out.bytes, out.truncated)
-        }
-        _ => MentionChangeSet::empty(),
-    }
+        )
+    })
+    .await
 }
 
 /// 子序列模糊打分（大小写已小写化）；命中返回 `Some(bonus)`（0..=40），未命中返回 `None`。
@@ -782,6 +816,45 @@ pub(crate) async fn mention_search_value(
     device: crate::Device,
     payload: Value,
 ) -> Result<Value, ApiError> {
+    mention_search_value_with_options(
+        state,
+        device,
+        payload,
+        MentionSearchBudgets::production(),
+        |root, authorization| {
+            let root = root.to_path_buf();
+            let authorization = authorization.clone();
+            async move {
+                git(
+                    &root,
+                    &[
+                        "status",
+                        "--porcelain=v1",
+                        "-z",
+                        "--untracked-files=normal",
+                        "--ignore-submodules=all",
+                    ],
+                    MAX_STATUS_BYTES,
+                    &authorization,
+                )
+                .await
+            }
+        },
+    )
+    .await
+}
+
+pub(super) async fn mention_search_value_with_options<F, Fut>(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+    budgets: MentionSearchBudgets,
+    fetch_status: F,
+) -> Result<Value, ApiError>
+where
+    F: FnOnce(&Path, &HarnessAuthorization) -> Fut,
+    Fut: std::future::Future<Output = Result<GitOutput, ApiError>>,
+{
     let authorization = state.controller.authorization(device, None);
     authorization
         .check()
@@ -818,8 +891,8 @@ pub(crate) async fn mention_search_value(
     let identity = Value::Object(identity);
     crate::workspace_identity(&identity)?;
 
-    let request_deadline = Instant::now() + MENTION_SEARCH_REQUEST_TIMEOUT;
-    let (root, snapshot) = tokio::time::timeout(MENTION_SEARCH_REQUEST_TIMEOUT, async {
+    let request_deadline = Instant::now() + budgets.request_timeout;
+    let (root, snapshot) = tokio::time::timeout(budgets.request_timeout, async {
         let cwd = crate::workspace_context(state, &identity, &authorization).await?;
         let root = match resolve_workspace_root(cwd, &authorization).await {
             Ok(root) => root,
@@ -872,11 +945,11 @@ pub(crate) async fn mention_search_value(
                 .unwrap_or(false);
 
         // 并行执行 `git ls-files` 与 `load_mention_change_set`，并为后续 `spawn_blocking` 扫描循环
-        // 独立保留至少 `MENTION_SCAN_MIN_TIMEOUT` (1500ms) 的有效时间预算（不超过请求总超时）。
+        // 独立保留至少 `scan_min_timeout`（生产默认值 1500ms）的有效时间预算（不超过请求总超时）。
         let remaining_before_git = request_deadline.saturating_duration_since(Instant::now());
-        let git_budget = remaining_before_git.saturating_sub(MENTION_SCAN_MIN_TIMEOUT);
-        let git_ls_timeout = MENTION_GIT_LS_TIMEOUT.min(git_budget);
-        let git_status_timeout = MENTION_GIT_STATUS_TIMEOUT.min(git_budget);
+        let git_budget = remaining_before_git.saturating_sub(budgets.scan_min_timeout);
+        let git_ls_timeout = budgets.git_ls_timeout.min(git_budget);
+        let git_status_timeout = budgets.git_status_timeout.min(git_budget);
 
         let git_ls_fut = async {
             if is_git_repo && !git_ls_timeout.is_zero() {
@@ -904,18 +977,18 @@ pub(crate) async fn mention_search_value(
                 None
             }
         };
-        let changes_fut = load_mention_change_set(
+        let changes_fut = load_mention_change_set_with_fetcher(
             state,
             &root,
             is_git_repo,
             git_status_timeout,
-            &authorization,
+            || fetch_status(&root, &authorization),
         );
         let (git_ls_result, changes) = tokio::join!(git_ls_fut, changes_fut);
 
         let now = Instant::now();
         let remaining_for_scan = request_deadline.saturating_duration_since(now);
-        let scan_deadline = now + remaining_for_scan.min(MENTION_INDEX_BUILD_TIMEOUT);
+        let scan_deadline = now + remaining_for_scan.min(budgets.index_build_timeout);
 
         let root_for_scan = root.clone();
         let cancelled_for_scan = cancelled.clone();

@@ -6009,11 +6009,29 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
     let (web_state, _) = fixture_web_state(&repo);
     let device = repo.authorization.device.clone();
 
-    // 1) 空查询：Git 变更文件优先，再列工作区顶层目录/文件，且不含 .git / node_modules / 越界软链接
-    let empty_res = mention_search_value(
+    // 1) 空查询：注入固定的 `git status --porcelain=v1 -z` 字节，脱离 1,200ms 墙钟验证 Git 变更项优先、
+    // 顶层目录/文件排序及过滤 .git / node_modules / 越界软链接（真实 git 与超时回退由独立用例验证）。
+    let deterministic_budgets = MentionSearchBudgets {
+        request_timeout: GIT_TIMEOUT,
+        index_build_timeout: GIT_TIMEOUT,
+        scan_min_timeout: MENTION_SCAN_MIN_TIMEOUT,
+        git_ls_timeout: GIT_TIMEOUT,
+        git_status_timeout: GIT_TIMEOUT,
+    };
+    let empty_res = mention_search_value_with_options(
         &web_state,
         device.clone(),
         json!({"threadId": "thread-1", "query": "", "limit": 60}),
+        deterministic_budgets,
+        |_, _| async {
+            Ok(GitOutput {
+                bytes: b" M src/main.rs\0".to_vec(),
+                stderr: Vec::new(),
+                success: true,
+                exit_code: Some(0),
+                truncated: false,
+            })
+        },
     )
     .await
     .unwrap();
@@ -6134,6 +6152,65 @@ async fn mention_search_supports_empty_query_fuzzy_scoring_ignores_and_symlink_e
 
     let _ = std::fs::remove_file(&escape_link);
     let _ = std::fs::remove_file(&outside_file);
+}
+
+#[tokio::test]
+async fn mention_search_real_git_marks_changed_file() {
+    let (_fixture, _state, repo) = fixture_repo().await;
+    let root = &repo.root;
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    git_commit_all(root, "init").await;
+    std::fs::write(
+        root.join("src").join("main.rs"),
+        "fn main() { println!(\"changed\"); }\n",
+    )
+    .unwrap();
+
+    let (web_state, _) = fixture_web_state(&repo);
+    let canonical_root = std::fs::canonicalize(root).unwrap();
+    // 走真实 `git status --porcelain=v1 -z` 子进程验证变更标记，不断言排序与墙钟耗时。
+    let changes = load_mention_change_set(
+        &web_state,
+        &canonical_root,
+        true,
+        GIT_TIMEOUT,
+        &repo.authorization,
+    )
+    .await;
+    assert_eq!(changes.status_for("src/main.rs"), Some("M"));
+
+    let entries = vec![make_mention_entry("src/main.rs".to_owned(), false)];
+    let (items, _) = select_mention_items(&entries, &changes, "", 10);
+    let main_item = items
+        .iter()
+        .find(|item| item.path == "src/main.rs")
+        .expect("真实 git 变更文件应出现在检索条目中");
+    assert!(main_item.changed, "真实 git 变更文件必须被标记为已变更");
+    assert_eq!(main_item.change_status.as_deref(), Some("M"));
+}
+
+#[tokio::test]
+async fn mention_change_set_timeout_falls_back_to_empty_with_paused_clock() {
+    let (_fixture, _state, repo) = fixture_repo().await;
+    let (web_state, _) = fixture_web_state(&repo);
+    let canonical_root = std::fs::canonicalize(&repo.root).unwrap();
+
+    // 注入永不返回的取数来源并按生产常量 MENTION_GIT_STATUS_TIMEOUT（1,200ms）配合暂停时钟，
+    // 确认超时回退分支仍稳定返回空变更集。
+    tokio::time::pause();
+    let changes = load_mention_change_set_with_fetcher(
+        &web_state,
+        &canonical_root,
+        true,
+        MENTION_GIT_STATUS_TIMEOUT,
+        || std::future::pending::<Result<GitOutput, ApiError>>(),
+    )
+    .await;
+    assert!(
+        changes.status_for("src/main.rs").is_none(),
+        "超时后必须安全回退为空变更集"
+    );
 }
 
 #[tokio::test]
