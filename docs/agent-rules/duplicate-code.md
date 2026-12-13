@@ -53,10 +53,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 只查锁定规则 | `npm --prefix apps/elves-management run dup:lock` | 秒级 |
 | 新增了函数或组件，要确认没有同职责实现 | `node scripts/dup-tools.mjs slopo agent-review --config-version=1` | 自动启动本机向量服务；只对改动单元算向量；可加 `--base=<提交>` |
 | 排合并先后 | `node scripts/dup-tools.mjs cochange --cross-backend` | 约 10 秒；输出 `temp/dup-tools/`，用完删除 |
-| 首次全量盘点 | 只有用户在当前对话明确要求才运行：`slopo index`、`slopo embed`、`slopo analyze` | 约 2.4 万个单元，每秒 3～4 个，约 1.5～2 小时，默认 8 线程低优先级，期间会拖慢同机其他测试；可用 `--threads N` 调整，中断后重跑 `embed` 从断点继续 |
+| 首次全量盘点 | 只有用户在当前对话明确要求才运行，三步都经同一入口：`node scripts/dup-tools.mjs slopo index`（建库约 30 秒）、`… slopo embed`、`… slopo analyze` | 约 2.4 万个单元，每秒 3～4 个，约 1.5～2 小时，默认 8 线程低优先级，期间会拖慢同机其他测试；可用 `--threads N` 调整，中断后重跑 `embed` 从断点继续 |
 | 分簇判定 | `node scripts/dup-tools.mjs slopo agent-analyze --config-version=1`（加 `--single --cluster=<哈希>` 看单个簇） | 需先完成全量向量 |
 
-- 未完成全量向量时 `agent-review`、`agent-analyze` 会因未向量化单元超过 1000 而拒绝运行：告知用户需要先做首次全量盘点，不要改用人工逐个比对。
+- 索引库不存在（报 `No data in database`）或未向量化单元超过 1000（首次全量盘点完成前）时，`agent-review`、`agent-analyze` 都会拒绝运行：告知用户需要先做首次全量盘点，不要改用人工逐个比对。
 - 工作区混有其他会话未提交的改动时，`agent-review` 会把它们也当作“本次改动”；报告里出现不是自己写的文件时，在汇报里标明。
 - 本机向量服务由 `slopo` 命令自动启停；`--keep-server` 会让服务继续占用 CPU，用完必须 `node scripts/dup-tools.mjs server stop`。
 - 工具目录可用环境变量 `ELVES_DEV_TOOLS_DIR` 指向其他位置（只共享二进制，索引库仍在仓库根的 `.dev-tools/slopo/`）。
