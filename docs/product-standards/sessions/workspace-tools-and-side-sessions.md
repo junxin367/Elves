@@ -212,7 +212,8 @@ Git 项目以当前 worktree 根目录为边界；非 Git 项目以会话实际�
 ### 内容查看
 
 - UTF-8 文本可显示行号、基础语法着色及自动换行。
-- `.md`、`.mdx`、`.markdown`、`.mdown`、`.mkd` 默认使用 Markdown 预览，可切换源码；指定正整数行号时临时切入源码并定位，不污染后续无行号打开的默认预览偏好（仅用户手动切换的源码/预览模式随路径缓存保留）。其他文本默认显示源码。
+- `.md`、`.mdx`、`.markdown`、`.mdown`、`.mkd` 默认使用 Markdown 预览，可切换源码；指定正整数行号时临时切入源码并定位，不污染后续无行号打开的默认预览偏好（仅用户手动切换的源码/预览模式随路径缓存保留）。
+- Elves 本机桌面端（服务端声明 `workspaceHtmlPreview` 时，覆盖右侧多标签面板与独立文件预览窗；远程网页、PWA 与手机端暂不启用，继续保持源码模式）打开 `.html`、`.htm`、`.xhtml` 且文件未超 4 MiB 时默认使用独立隔离源 HTML 预览，提供「刷新」「浏览器打开」「源码 / 预览」操作；指定正整数行号时同样临时切入源码并定位，不污染后续无行号默认预览偏好。超过 4 MiB 的大 HTML 降级为分块源码视图并提示使用「浏览器打开」；签发或加载失败时展示明确原因并提供「重试」「查看源码」「浏览器打开」。预览通过复用既有本机回环端口的跨源独立 Host（`http://elves-preview-<40hex>.localhost:<port>/preview/{leaseId}/{*path}`）挂载跨源沙箱 `<iframe>`（`sandbox="allow-scripts allow-same-origin allow-forms"`、`referrerpolicy="no-referrer"`，单层滚动交由内部文档承担）：工作区内 HTML 保留工作区逻辑根，支持跨目录相对资源（CSS/JS/ES Module/JSON/图片/字体/Wasm/音视频等网页静态资源白名单）、HTTPS 外链静态资源与按工作区隔离的 `localStorage`；工作区外本机 HTML 仅收窄开放同父目录资源，严格拦截符号链接越界、隐藏路径（`.*`/`.git`）、目录穿越及非白名单文件；隔离 Host 仅放行只读 `GET`/`HEAD /preview/*`，硬拒绝 `/api/*`、`/` 与跨源请求，不附带 Cookie/CORS 放宽，并禁用弹窗（`allow-modals`）、顶层导航（`allow-top-navigation`）与静默下载（`allow-downloads`）；主站 `127.0.0.1:<port>` 拒绝访问 `/preview/*`，且仅本机桌面端主文档（`/`、`/file-preview.html`）在 CSP 中补充 `frame-src 'self' http://*.localhost:<port>`（远程网页 CSP 与 `X-Frame-Options: DENY` 零变化），桌面端 Tauri capability 收窄至 `http://127.0.0.1:*/*` 阻断子 iframe 触达桌面 IPC。跨标签/跨会话按 LRU 最多保活 3 个活跃 HTML `<iframe>`（超出时回收最老隐藏标签并在切回时自动重建）；切回源码、关闭标签、切换/撤销授权或页面卸载时立即销毁 `<iframe>` 并调用 `DELETE /api/workspace/html-preview-session/{id}` 撤销后端租约。其他文本默认显示源码。
 - PNG、JPEG、GIF、WebP、ICO 及通过内置检查的 SVG 可预览并放大；SVG 检查不通过时显示不支持预览。
 - 新版 Harness 声明 `workspaceFilePreview` 时，4 MiB 是文本是否一次读完的分界。大文本每次最多读 256 KiB，普通文本先看开头、文本日志先看末尾，可双向翻段和跳首尾；按原文件字节位置定位，非首段行号为段内相对值。超长行不触发全文读取。旧服务仍使用原有小文件接口。
 - 图片和音视频直接在文件内容区查看、播放，布局与操作遵循[文件页内的图片与媒体](../core/product-behavior.md#文件页内的图片与媒体)，本机与远程使用相同交互。PDF 传单页图、表格按表/行窗、文档和幻灯片按页查看；ZIP 只列目录；直接预览目录路径（含符号链接目录）时展示目录列表并支持继续点开子目录或文件。解析失败、加密、超出预算或无法识别时提示原因，不提供原文件下载。
@@ -279,6 +280,9 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `POST /api/workspace/file-capabilities` | `threadId` 或 `projectId`、`path`、`kind`（`file`/`change`），`file` 可选 `pathBase`（`workspace`/`cwd`），变更另加 `section`、可选 `repository` | 只读文件右键能力布尔值：`exists/canPreview/canOpenBrowserDesktop/canOpenBrowserAndroid/canReveal/canOpenIn/openInCategory/size`（不返回正文或本机路径） |
 | `POST /api/workspace/paths-exist` | `threadId` 或 `projectId`、`paths`（最多 64 项待校验路径数组），可选 `pathBase`（`workspace`/`cwd`） | 正文隐式文件引用批量存在性布尔映射：`results[path] = true/false`（仅核验真实可读文件，远程设备不越出工作区/所属引擎目录，Elves 本机客户端可确认本机任意位置的文件，不返回正文或本机路径） |
 | `GET /api/workspace/view/<threadId>/<path>` | 已有会话和项目内路径 | 经授权的原始文件响应；HTML 使用隔离策略，响应不缓存 |
+| `POST /api/workspace/html-preview-session` | 仅本机桌面端；`threadId` 或 `projectId`，加 HTML `path` | 校验授权、HTML 扩展名、目录边界与 4 MiB 上限后签发独立短租约，返回 `leaseId`、`origin`（`http://elves-preview-<40hex>.localhost:<port>`）、`url` 与 `outsideWorkspace`（远程端一律返回 `403`） |
+| `DELETE /api/workspace/html-preview-session/<id>` | 仅本机桌面端；当前授权持有的 `leaseId` | 立即撤销对应 HTML 预览租约，原预览 URL 随即失效（`404`） |
+| `GET`/`HEAD /preview/<leaseId>/<path>` | 仅本机桌面端且须命中匹配的 `elves-preview-<40hex>.localhost:<port>` Host | 只读提供预览根内的白名单网页静态资源，返回独立沙箱 CSP（含 `frame-ancestors http://127.0.0.1:<port>`）、补齐标准 MIME、每次复验签发授权；主 Host、非预览路径、非法编码/越界/非白名单路径一律拒绝 |
 | `POST /api/workspace/open-browser` | 已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 按授权检查后，请求宿主机用系统默认浏览器打开原文件（仅可写端可用） |
 | `POST /api/read/relatedThreads` | 主会话 `threadId` | 子智能体、侧边列表及各自完整性状态；`sideThreadsComplete:false` 不能视为已知持久侧边被删除 |
 | `POST /api/action/createSideThread` | 主会话 `threadId`、可选 `model/reasoningEffort`，稳定 `Idempotency-Key`；权限由服务端继承 | 操作回执；成功结果包含新 `threadId/parentThreadId`，可包含首屏 `thread` |

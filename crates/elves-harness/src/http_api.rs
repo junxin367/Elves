@@ -496,6 +496,18 @@ pub(super) fn scoped_router(
             "/api/workspace/media/{id}/poster",
             get(workspace::preview::media::poster),
         )
+        .route(
+            "/api/workspace/html-preview-session",
+            post(workspace::html_preview::create_session),
+        )
+        .route(
+            "/api/workspace/html-preview-session/{id}",
+            axum::routing::delete(workspace::html_preview::delete_session),
+        )
+        .route(
+            "/preview/{lease_id}/{*path}",
+            get(workspace::html_preview::serve_asset),
+        )
         .route("/api/workspace/open-browser", post(workspace::open_browser))
         .route("/api/workspace/open-in-targets", post(open_in::targets))
         .route("/api/workspace/open-in", post(open_in::open))
@@ -787,6 +799,12 @@ pub(super) async fn access_boundary_response(
     {
         // 用户要求会话实例独立 API 设置仅限本机桌面端使用；在鉴权和正文解析前即返回 403 且禁止缓存。
         Some("会话实例 API 设置仅限 Elves 本机客户端使用")
+    } else if path == "/api/workspace/html-preview-session"
+        || path.starts_with("/api/workspace/html-preview-session/")
+        || workspace::html_preview::is_preview_path(path)
+    {
+        // 用户要求（OPT-018）：标签页 HTML 预览隔离源仅限 Elves 本机客户端使用，不向远程网页/PWA 暴露。
+        Some("HTML 预览仅可在 Elves 本机客户端使用")
     } else {
         None
     };
@@ -803,6 +821,52 @@ pub(super) async fn access_boundary_response(
     let static_web_asset = is_static_web_asset_path(request.uri().path());
     let host_owned = request_host(request.headers(), request.uri()).to_owned();
     let host = host_owned.as_str();
+    // OPT-018 双 Host 硬隔离：
+    // 1. 隔离预览 Host（elves-preview-<40hex>.localhost:<port>）仅放行只读 GET/HEAD /preview/{leaseId}/{*path}，
+    //    并在路由与鉴权前硬拦截所有 /api/*、/、/ws 等路径，不覆盖预览响应的专用沙箱 CSP；
+    // 2. 主 Host（127.0.0.1:<port>）禁止访问 /preview/*，杜绝同源嵌入混用主站 Origin 与 Cookie。
+    if state.desktop
+        && workspace::html_preview::parse_preview_host(host, state.settings.port).is_some()
+    {
+        if !workspace::html_preview::is_preview_path(path) {
+            return workspace::html_preview::preview_error_response(ApiError::new(
+                403,
+                "隔离预览来源不允许访问工作区接口或页面",
+            ));
+        }
+        if !matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        ) {
+            return workspace::html_preview::preview_error_response(ApiError::new(
+                405,
+                "HTML 预览仅支持只读访问",
+            ));
+        }
+        let expected_origin = format!("http://{host}");
+        if let Some(origin_value) = request.headers().get(header::ORIGIN)
+            && !origin_value
+                .to_str()
+                .is_ok_and(|value| value.eq_ignore_ascii_case(&expected_origin))
+        {
+            return workspace::html_preview::preview_error_response(ApiError::new(
+                403,
+                "HTML 预览拒绝跨来源请求",
+            ));
+        }
+        if !request.headers().contains_key(header::HOST)
+            && let Ok(host_value) = HeaderValue::from_str(host)
+        {
+            request.headers_mut().insert(header::HOST, host_value);
+        }
+        return next.run(request).await;
+    }
+    if workspace::html_preview::is_preview_path(path) {
+        return workspace::html_preview::preview_error_response(ApiError::new(
+            403,
+            "HTML 预览只能通过独立隔离来源访问",
+        ));
+    }
     // 用户要求本机工作区独立于公网入口；只能使用自己的回环 Host，不能借公网 Host 或通道凭证进入。
     if state.desktop && host != format!("127.0.0.1:{}", state.settings.port) {
         return ApiError::new(403, "Elves 本机入口只接受本机工作区地址").into_response();
@@ -954,7 +1018,10 @@ pub(super) async fn access_boundary_response(
             !origins.iter().any(|allowed| allowed == origin)
         })
     });
-    let missing_origin = request.method() == axum::http::Method::POST && origin_header.is_none();
+    let missing_origin = matches!(
+        *request.method(),
+        axum::http::Method::POST | axum::http::Method::DELETE
+    ) && origin_header.is_none();
     let cross_site = request
         .headers()
         .get("sec-fetch-site")
@@ -1046,13 +1113,24 @@ pub(super) async fn access_boundary_response(
     );
     // 侧边会话与子智能体已迁移至同文档多实例 ConversationPane，不再需要 iframe 嵌入例外；全站页面与 API 严格禁止被嵌入。
     // 安全响应头统一引用 elves_assets::DEFAULT_SECURITY_HEADERS 单一真相源，与桌面原生缓存严格保持一致。
+    // OPT-018：仅对本机桌面端主文档（`/` 与 `/file-preview.html`）追加本机隔离预览源的 `frame-src`，远程端保持零放宽。
+    let desktop_html_document = state.desktop && matches!(path.as_str(), "/" | PREVIEW_WINDOW_PATH);
     for &(name, value) in elves_assets::DEFAULT_SECURITY_HEADERS {
         if name == "content-security-policy" {
             // 用户要求安卓浏览 HTML 保留内联样式和脚本；文件路由已设置隔离 CSP 时只能保留，
             // 不能覆盖或追加全局策略（多个 CSP 同时生效仍会禁止内联内容）。其他响应沿用严格默认值。
             headers
                 .entry(header::CONTENT_SECURITY_POLICY)
-                .or_insert_with(|| HeaderValue::from_static(value));
+                .or_insert_with(|| {
+                    if desktop_html_document {
+                        let policy =
+                            elves_assets::desktop_html_preview_csp(value, state.settings.port);
+                        HeaderValue::from_str(&policy)
+                            .unwrap_or_else(|_| HeaderValue::from_static(value))
+                    } else {
+                        HeaderValue::from_static(value)
+                    }
+                });
         } else {
             headers.insert(
                 axum::http::header::HeaderName::from_static(name),
@@ -1401,6 +1479,9 @@ pub(super) async fn session(
     response["antigravityAllowApprovals"] = json!(policy.allow_approvals);
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
+    // 用户要求（OPT-018）：仅 Elves 本机桌面端开放独立隔离源标签页 HTML 预览，远程网页/PWA 不声明此能力。
+    response["capabilities"]["workspaceHtmlPreview"] =
+        json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID);
     // 用户要求（UI-005）：显式声明文件右键菜单真实能力探测接口，兼容连接旧后端时前端回退本地静态规则。
     response["capabilities"]["workspaceFileCapabilities"] = json!(true);
     // 用户选择方案 2：显式声明正文隐式文件引用批量存在性校验接口，兼容连接旧后端时前端回退静态规则。

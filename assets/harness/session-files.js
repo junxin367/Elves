@@ -32,6 +32,8 @@ import {
   renderArchive,
   renderUnavailableFile,
 } from "./file-preview.js";
+import { isHtmlFilePath, mountHtmlPreview } from "./session-tools/html-preview.js";
+export { isHtmlFilePath };
 
 const node = (tag, className = "", text = "") => {
   const result = document.createElement(tag);
@@ -1096,6 +1098,16 @@ export function mountSessionFiles({
     renderContent();
   });
   modeButton.setAttribute("aria-label", "切换源码和预览");
+  const refreshHtmlButton = control("刷新", () => {
+    releasePreview?.reload?.();
+  });
+  refreshHtmlButton.setAttribute("aria-label", "刷新 HTML 预览");
+  refreshHtmlButton.hidden = true;
+  const openBrowserHtmlButton = control("浏览器打开", () => {
+    void openCurrentFileInBrowser();
+  });
+  openBrowserHtmlButton.setAttribute("aria-label", "在系统默认浏览器中打开当前 HTML 文件");
+  openBrowserHtmlButton.hidden = true;
   const wrapButton = control("自动换行", () => {
     if (contentResponse?.kind === "spreadsheet") {
       richView.wrap = richView.wrap !== true;
@@ -1113,15 +1125,61 @@ export function mountSessionFiles({
     renderSpreadsheetControlsChange();
   });
   layoutButton.setAttribute("aria-label", "切换原始布局和紧凑布局");
-  contentControls.append(metadata, pageNav, richRange, wrapButton, layoutButton, modeButton);
+  contentControls.append(metadata, pageNav, richRange, wrapButton, layoutButton, refreshHtmlButton, openBrowserHtmlButton, modeButton);
   const fileStatus = node("p", "session-tools-status");
   fileStatus.setAttribute("role", "status");
   const body = node("div", "session-tools-detail session-files-content");
   content.screen.append(contentControls, fileStatus, body);
+  let panelVisible = true;
+  const isHtmlPreviewEnabled = () => getContext()?.workspaceHtmlPreview === true;
+  const isPreviewableTextFile = path => isMarkdownFilePath(path) || (isHtmlPreviewEnabled() && isHtmlFilePath(path));
+  const isHtmlPreviewActive = (value = contentResponse, path = value?.path || route?.path) =>
+    value?.kind === "text" && !sourceMode && isHtmlPreviewEnabled() && isHtmlFilePath(path);
+  const currentFileRequestPath = (value = contentResponse) => {
+    if (value?.outsideWorkspace) {
+      if (typeof route?.path === "string" && route.path) return route.path;
+      if (typeof value.root === "string" && value.root && typeof value.path === "string" && value.path) {
+        return `${value.root.replace(/[\\/]+$/u, "")}/${value.path.replace(/^\/+/u, "")}`;
+      }
+    }
+    return value?.path || route?.path || "";
+  };
+  async function openCurrentFileInBrowser() {
+    const filePath = currentFileRequestPath();
+    if (!target || typeof filePath !== "string" || !filePath) {
+      message(fileStatus, "当前会话没有可用的工作区文件", true);
+      return;
+    }
+    try {
+      await request(
+        "/api/workspace/open-browser",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          redirect: "error",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...target, path: filePath }),
+        },
+        async response => {
+          const data = await response.json();
+          if (!response.ok || data?.ok === false) {
+            throw Object.assign(new Error(data?.message || data?.error || `浏览器打开失败（HTTP ${response.status}）`), {
+              code: response.status,
+            });
+          }
+          return data;
+        },
+      );
+    } catch (error) {
+      if (error?.code === 401) onUnauthorized?.();
+      message(fileStatus, error?.message || "无法在浏览器中打开该文件", true);
+    }
+  }
   const controlsScroll = mountPreviewControlsScroll({
     body,
     controls: contentControls,
-    isActive: () => !disposed && route?.kind === "file" && !content.screen.inert && !["picture", "image", "media"].includes(contentResponse?.kind),
+    isActive: () =>
+      !disposed && route?.kind === "file" && !content.screen.inert && !["picture", "image", "media"].includes(contentResponse?.kind) && !isHtmlPreviewActive(),
   });
   function message(element, text = "", failed = false) {
     if (element === listStatus) {
@@ -1197,7 +1255,7 @@ export function mountSessionFiles({
     if (route?.kind === "file") {
       const previous = views.get(`file:${route.path}`);
       // OPT-018：只持久化用户手动切换的源码/预览偏好；带行号跳转临时切入源码不污染后续无行号默认预览及原预览滚动位置。
-      const lineForcedSource = Boolean(route.line) && preferredSourceMode === null && isMarkdownFilePath(contentResponse?.path || route.path);
+      const lineForcedSource = Boolean(route.line) && preferredSourceMode === null && isPreviewableTextFile(contentResponse?.path || route.path);
       const fileView = {
         scroll: lineForcedSource ? previous?.scroll || 0 : body.scrollTop,
         wrap,
@@ -1865,9 +1923,9 @@ export function mountSessionFiles({
     content.label.textContent = displayWorkspaceName(fileName(path));
     const saved = views.get(`file:${path}`);
     controlsScroll.reset();
-    // OPT-018：标签页/独立预览窗/移动端打开 Markdown 默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。
+    // OPT-018：标签页/独立预览窗打开 Markdown（以及本机桌面端 HTML）默认以预览模式展示；仅显式正整数行号或用户手动切换偏好才进入源码。
     preferredSourceMode = typeof saved?.sourceMode === "boolean" ? saved.sourceMode : null;
-    sourceMode = normalizedLine ? true : (preferredSourceMode ?? !isMarkdownFilePath(path));
+    sourceMode = normalizedLine ? true : (preferredSourceMode ?? !isPreviewableTextFile(path));
     wrap = saved?.wrap || false;
     richView = { ...saved?.richView };
     // 只有本目标的已确认预览可在复核期间显示，不能因更换设备或实例借用其他标签的片段。
@@ -1893,7 +1951,7 @@ export function mountSessionFiles({
       const value = await read(path, "file", fileController);
       if (disposed || epoch !== fileEpoch || route?.kind !== "file" || route.path !== path) return;
       const scroll = body.scrollTop;
-      const nextSourceMode = value.kind === "text" && !route?.line && preferredSourceMode === null ? !isMarkdownFilePath(value.path || path) : sourceMode;
+      const nextSourceMode = value.kind === "text" && !route?.line && preferredSourceMode === null ? !isPreviewableTextFile(value.path || path) : sourceMode;
       if (value !== contentResponse || nextSourceMode !== sourceMode) {
         sourceMode = nextSourceMode;
         contentResponse = value;
@@ -1902,13 +1960,17 @@ export function mountSessionFiles({
       }
       content.location.set(`${value.root}/${value.path}`, value.git);
       // 与 renderContent 的缺省分支一致：异步读取完成后不能再把同一原因补回顶部，造成重复提示。
-      if (!["unsupported", "binary"].includes(value.kind))
+      if (!["unsupported", "binary"].includes(value.kind)) {
+        const largeHtmlWindow = value.kind === "textWindow" && isHtmlPreviewEnabled() && isHtmlFilePath(value.path || path);
         message(
           fileStatus,
-          !getContext()?.workspaceFilePreview && value.truncated && value.size > 4 * 1024 * 1024
-            ? `${value.message || "仅显示部分内容"}；更新 Harness 后可使用分块预览。`
-            : value.message,
+          largeHtmlWindow
+            ? value.message || "HTML 文件超过 4 MiB，已切换为分块源码查看，可点击「浏览器打开」预览完整页面。"
+            : !getContext()?.workspaceFilePreview && value.truncated && value.size > 4 * 1024 * 1024
+              ? `${value.message || "仅显示部分内容"}；更新 Harness 后可使用分块预览。`
+              : value.message,
         );
+      }
       if (route?.line) focusFileSourceLine(body, route.line);
     } catch (error) {
       if (epoch !== fileEpoch || error.name === "AbortError") return;
@@ -1953,8 +2015,10 @@ export function mountSessionFiles({
     body.classList.toggle("session-files-unavailable-content", unavailable);
     // 用户要求文件图片仅在内容区静态完整展示、不允许滚动；音视频继续直接占用剩余区域，切入媒体文件时清零遗留滚动偏移。
     const isMediaContent = ["picture", "image", "media"].includes(value?.kind);
+    const htmlPreviewActive = isHtmlPreviewActive(value);
     body.classList.toggle("session-files-media-content", isMediaContent);
-    if (isMediaContent) {
+    body.classList.toggle("session-files-html-content", htmlPreviewActive);
+    if (isMediaContent || htmlPreviewActive) {
       body.scrollTop = 0;
       body.scrollLeft = 0;
     }
@@ -1962,7 +2026,13 @@ export function mountSessionFiles({
       compact = richView.layout !== "original";
     contentControls.classList.toggle("session-files-spreadsheet-controls", isSpreadsheet);
     contentControls.hidden = !value;
-    modeButton.hidden = value?.kind !== "text" || !isMarkdownFilePath(value.path || route?.path);
+    modeButton.hidden = value?.kind !== "text" || !isPreviewableTextFile(value.path || route?.path);
+    refreshHtmlButton.hidden = !htmlPreviewActive;
+    openBrowserHtmlButton.hidden = !(
+      isHtmlPreviewEnabled() &&
+      isHtmlFilePath(value?.path || route?.path) &&
+      (value?.kind === "text" || value?.kind === "textWindow")
+    );
     wrapButton.hidden = !isSpreadsheet && (value?.kind !== "text" || !sourceMode);
     layoutButton.hidden = !isSpreadsheet;
     layoutButton.textContent = compact ? "原始布局" : "紧凑布局";
@@ -2087,7 +2157,25 @@ export function mountSessionFiles({
       if (value.kind === "spreadsheet" && rich.dataset?.quoteSheetName && body.dataset) {
         body.dataset.quoteSheetName = rich.dataset.quoteSheetName;
       }
-    } else if (value.kind === "text" && !sourceMode) {
+    } else if (htmlPreviewActive) {
+      // OPT-018：本机桌面端 HTML 默认走独立隔离源跨源沙箱 iframe，单层滚动交由内部文档承担，
+      // 保留源码切换、刷新与系统默认浏览器打开兜底。
+      releasePreview = mountHtmlPreview({
+        body,
+        request,
+        target,
+        path: currentFileRequestPath(value),
+        title: `${displayWorkspaceName(fileName(value.path || route?.path || "index.html"))} · HTML 预览`,
+        initialVisible: panelVisible,
+        onSwitchToSource: () => {
+          sourceMode = true;
+          preferredSourceMode = true;
+          renderContent();
+        },
+        onOpenBrowser: openCurrentFileInBrowser,
+        onUnauthorized,
+      });
+    } else if (value.kind === "text" && !sourceMode && isMarkdownFilePath(value.path || route?.path)) {
       const document = node("div", "markdown session-files-markdown");
       // 用户此次只限制会话正文；文件预览中的 README.md 等文档相对链接继续按当前文档目录导航。
       document.innerHTML = markdown(value.text, [], { fileDocument: true });
@@ -2360,10 +2448,12 @@ export function mountSessionFiles({
     back();
   }
   function markdownReady() {
-    if (route?.kind === "file" && contentResponse?.kind === "text" && !sourceMode) withStableMessageLayout(body, renderContent);
+    if (route?.kind === "file" && contentResponse?.kind === "text" && !sourceMode && isMarkdownFilePath(contentResponse?.path || route?.path))
+      withStableMessageLayout(body, renderContent);
   }
   function refreshFileDiagrams() {
-    if (disposed || route?.kind !== "file" || contentResponse?.kind !== "text" || sourceMode) return;
+    if (disposed || route?.kind !== "file" || contentResponse?.kind !== "text" || sourceMode || !isMarkdownFilePath(contentResponse?.path || route?.path))
+      return;
     // 用户要求文件 Markdown 与会话共用 Mermaid；按文件滚动区延迟渲染，主题变化只换图，不重建正文或跳动阅读位置。
     // 点击文件内流程图/Mermaid 图表同步复用共享媒体预览容器（#image-preview-dialog），并在切换/隐藏来源标签时关闭弹窗。
     const onPreview =
@@ -2398,13 +2488,15 @@ export function mountSessionFiles({
     openFile,
     updateContext,
     close: ({ restoreFocus = false } = {}) => hideAll(true, { restoreFocus }),
-    // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，但保留已加载的图片标签状态。
+    // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，并同步通知 HTML 预览 LRU 池更新可见态。
     setVisible(value) {
-      if (!value) {
+      panelVisible = Boolean(value);
+      if (!panelVisible) {
         closeOwnedFilePopup();
         clearActiveLongPresses();
         releasePreview?.closePreview?.();
       }
+      releasePreview?.setVisible?.(panelVisible);
     },
     dispose() {
       if (disposed) return;

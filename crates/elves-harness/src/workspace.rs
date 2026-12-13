@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::{ApiError, HarnessAuthorization, WebState};
 
 mod fs_policy;
+pub(crate) mod html_preview;
 pub(super) mod live;
 pub(super) mod preview;
 
@@ -1434,6 +1435,20 @@ fn start_system_browser(
     })
 }
 
+/// 为无缓存的只读静态/预览响应写入统一安全头（`no-store`、`nosniff`、`no-referrer`），
+/// 由 Android `workspace::view` 与本机桌面端 `workspace::html_preview` 共用单一真源。
+pub(super) fn apply_no_store_safe_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
 pub(super) async fn view(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1502,15 +1517,7 @@ pub(super) async fn view(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("inline"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    apply_no_store_safe_headers(headers);
     if html {
         // 安卓浏览器需要渲染文件自带的样式和脚本；此专用策略经全局中间件原样保留，
         // 同时保留独立来源沙箱与禁止嵌套、连接和提交的边界，不向文件开放工作区身份。

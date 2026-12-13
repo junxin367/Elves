@@ -67,6 +67,40 @@ pub const DEFAULT_SECURITY_HEADERS: &[(&str, &str)] = &[
     ("referrer-policy", "no-referrer"),
 ];
 
+/// 为本机桌面端主文档（`/` 与 `/file-preview.html`）在现有严格 CSP 上仅补充本机隔离预览来源的 `frame-src`，
+/// 供 `elves-harness` 与 `apps/elves` 原生缓存共用单一真源，绝不放宽远程网页或非文档资源的 CSP。
+pub fn desktop_html_preview_csp(policy: &str, desktop_port: u16) -> String {
+    let preview_source = format!("http://*.localhost:{desktop_port}");
+    let mut has_frame_src = false;
+    let mut directives = policy
+        .split(';')
+        .map(|directive| {
+            let trimmed = directive.trim();
+            let sources: Vec<_> = trimmed.split_ascii_whitespace().collect();
+            if sources
+                .first()
+                .is_some_and(|name| name.eq_ignore_ascii_case("frame-src"))
+            {
+                has_frame_src = true;
+                let mut value = directive.to_owned();
+                for required in ["'self'", preview_source.as_str()] {
+                    if !sources.contains(&required) {
+                        value.push(' ');
+                        value.push_str(required);
+                    }
+                }
+                value
+            } else {
+                directive.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    if !has_frame_src {
+        directives.push(format!(" frame-src 'self' {preview_source}"));
+    }
+    directives.join(";")
+}
+
 /// CRLF 格式化的公开网页默认安全响应头文本（与 `DEFAULT_SECURITY_HEADERS` 同源生成，供 `ResourceCache` 直接复用）。
 pub const DEFAULT_SECURITY_HEADERS_RAW: &str = concat!(
     "content-security-policy: ",
@@ -80,4 +114,24 @@ pub const DEFAULT_SECURITY_HEADERS_RAW: &str = concat!(
 #[inline(never)]
 pub fn cache_recovery_js() -> &'static [u8] {
     include_bytes!("../../../assets/harness/cache-recovery.js")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_CONTENT_SECURITY_POLICY, desktop_html_preview_csp};
+
+    #[test]
+    fn desktop_html_preview_csp_adds_local_preview_frame_src_idempotently() {
+        assert!(!DEFAULT_CONTENT_SECURITY_POLICY.contains(".localhost:"));
+        let once = desktop_html_preview_csp(DEFAULT_CONTENT_SECURITY_POLICY, 45223);
+        assert!(once.contains("frame-src 'self' http://*.localhost:45223"));
+        assert!(once.contains("frame-ancestors 'none'"));
+        let twice = desktop_html_preview_csp(&once, 45223);
+        assert_eq!(twice, once);
+        let merged = desktop_html_preview_csp("default-src 'self'; frame-src 'self'", 46223);
+        assert_eq!(
+            merged,
+            "default-src 'self'; frame-src 'self' http://*.localhost:46223"
+        );
+    }
 }

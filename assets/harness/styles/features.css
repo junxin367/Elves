@@ -1747,6 +1747,12 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
    图片容器采用 container-type:size 配合 100cqw/100cqh 与 JS 写入的自然宽/纵横比约束，
    确保超宽/超高大图等比完整适配、小图不放大、无显式宽高的 SVG 不塌陷为 0 且不产生滚动条。 */
 .session-files-content.session-files-media-content{display:flex;overflow:hidden}
+/* OPT-018：本机桌面端 HTML 预览使用独立隔离源沙箱 iframe，单层滚动交由内部文档承担，默认浅底保证无背景声明页面可读。 */
+.session-files-content.session-files-html-content{display:flex;flex-direction:column;overflow:hidden}
+.session-files-html-stage{background:transparent}
+.session-files-html-frame{display:block;flex:1 1 auto;width:100%;height:100%;min-width:0;min-height:0;border:0;background:#fff}
+.session-files-html-error{display:flex;flex-direction:column;align-items:center;gap:10px}
+.session-files-html-error-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
 .file-preview-stage{display:flex;flex:1;flex-direction:column;position:relative;min-width:0;min-height:0;width:100%;overflow:hidden}
 .file-image-viewport{display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:0;width:100%;padding:12px;overflow:hidden;overscroll-behavior:contain;container-type:size}
 .file-image-trigger{display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;min-width:0;min-height:0;margin:0;padding:0;border:0;border-radius:6px;background:transparent;cursor:pointer;overflow:hidden}

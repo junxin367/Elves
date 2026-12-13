@@ -330,7 +330,7 @@ fn loopback(url: &Url) -> bool {
         || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
 }
 
-fn desktop_workspace_headers(headers: &str) -> String {
+fn desktop_workspace_headers(headers: &str, preview_port: Option<u16>) -> String {
     headers
         .split("\r\n")
         .map(|line| {
@@ -360,6 +360,12 @@ fn desktop_workspace_headers(headers: &str) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(";");
+            // OPT-018：复用 elves_assets 唯一真源，仅对本机桌面主文档（`/` 与 `/file-preview.html`）
+            // 补充当前端口的隔离预览 `frame-src`，确保原生缓存命中时与 Harness 响应头策略严格一致。
+            let policy = match preview_port {
+                Some(port) => elves_assets::desktop_html_preview_csp(&policy, port),
+                None => policy,
+            };
             format!("{name}:{policy}")
         })
         .collect::<Vec<_>>()
@@ -1011,10 +1017,11 @@ impl ResourceCache {
         let &index = session.current.entry_index.get(url.path())?;
         let entry = session.current.manifest.files.get(index)?;
         let bytes = session.current.files.get(url.path())?.clone();
-        // 用户要求最小修复原生缓存 IPC 的 CSP 报错：仅本机工作区首页补齐与 tauri.conf.json 一致的 IPC 来源。
-        // 在响应时处理，覆盖内置资源及既有磁盘缓存；不改服务端策略、远程来源、其他资源或原生命令授权。
-        let headers = if url.path() == "/" && loopback(url) {
-            desktop_workspace_headers(&session.current.headers)
+        // 用户要求最小修复原生缓存 IPC 的 CSP 报错，并同步 OPT-018 本机隔离源 HTML 预览 frame-src：
+        // 仅对本机回环主文档（`/` 与 `/file-preview.html`）补齐 IPC 与隔离预览 frame-src 来源；
+        // 在响应时处理，覆盖内置资源及既有磁盘缓存；不改远程来源、其他资源或原生命令授权。
+        let headers = if matches!(url.path(), "/" | "/file-preview.html") && loopback(url) {
+            desktop_workspace_headers(&session.current.headers, url.port())
         } else {
             session.current.headers.clone()
         };
@@ -1331,10 +1338,16 @@ mod tests {
             DEFAULT_HEADERS,
             "IPC 来源只补到桌面响应，不写回公共资源快照"
         );
+        assert!(
+            response
+                .headers
+                .contains("frame-src 'self' http://*.localhost:47200"),
+            "本机桌面缓存首页须补齐当前端口的隔离 HTML 预览 frame-src"
+        );
         assert_eq!(
-            desktop_workspace_headers(&response.headers),
+            desktop_workspace_headers(&response.headers, url.port()),
             response.headers,
-            "响应重复处理不得重复添加 IPC 来源"
+            "响应重复处理不得重复添加 IPC 或 frame-src 来源"
         );
         assert!(
             cache

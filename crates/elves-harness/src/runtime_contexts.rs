@@ -251,6 +251,7 @@ pub(crate) struct WorkspaceRuntime {
     images: RwLock<ImageRegistry>,
     videos: RwLock<video::Registry>,
     workspace_previews: workspace::preview::media::Registry,
+    workspace_html_previews: workspace::html_preview::Registry,
     workspace_changes: workspace::live::Registry,
     workspace_preview_slots: Arc<Semaphore>,
     workspace_paths_exist_slots: Arc<Semaphore>,
@@ -267,6 +268,7 @@ impl WorkspaceRuntime {
             images: RwLock::new(ImageRegistry::default()),
             videos: RwLock::new(video::Registry::default()),
             workspace_previews: Default::default(),
+            workspace_html_previews: Default::default(),
             workspace_changes: Default::default(),
             workspace_preview_slots: Arc::new(Semaphore::new(4)),
             workspace_paths_exist_slots: Arc::new(Semaphore::new(4)),
@@ -442,6 +444,10 @@ impl WorkspaceRuntime {
 
     pub(crate) fn previews(&self) -> &workspace::preview::media::Registry {
         &self.workspace_previews
+    }
+
+    pub(crate) fn html_previews(&self) -> &workspace::html_preview::Registry {
+        &self.workspace_html_previews
     }
 
     pub(crate) fn changes(&self) -> &workspace::live::Registry {

@@ -860,6 +860,7 @@ export function shell() {
           threadId: id,
           creating: isCreating,
           workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
+          workspaceHtmlPreview: session?.capabilities?.workspaceHtmlPreview === true,
           workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
           connected: isTransportConnected(),
           connectionVersion: getNativeConnectionVersion(),

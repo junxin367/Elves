@@ -361,6 +361,7 @@ function startPreviewPage() {
       const context = {
         deviceId: session.device.id,
         workspaceFilePreview: session.capabilities?.workspaceFilePreview === true,
+        workspaceHtmlPreview: session.capabilities?.workspaceHtmlPreview === true,
         workspaceChangesLive: session.capabilities?.workspaceChangesLive === true,
         cacheScope: JSON.stringify([session.device.id, session.device.createdAtMs ?? null]),
         readOnly: !!session.readOnly,
