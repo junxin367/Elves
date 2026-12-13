@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 
 use super::{ApiError, HarnessAuthorization, HarnessController};
 use crate::service_transport::{WriteFrame, guarded_write, spawn_writer};
+use crate::session_store_bridge::MirrorConversation as _;
 use elves_core::now_ms;
 
 #[path = "claude_queue.rs"]
@@ -165,6 +166,8 @@ impl WslConfig {
     }
 }
 
+crate::instances::impl_known_instance_config_source!(WslConfig);
+
 /// 手动压缩临时切换压缩模型时的恢复记录；压缩结束、失败、中断或服务重启后必须切回原会话模型。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,7 +180,7 @@ struct CompactionModelRestore {
     command_id: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Conversation {
     #[serde(default = "claude_backend")]
@@ -242,6 +245,35 @@ struct Conversation {
     #[serde(default)]
     compaction_model_restore: Option<CompactionModelRestore>,
 }
+
+crate::session_store_bridge::impl_mirror_conversation!(Conversation, "claude");
+crate::session_store_bridge::impl_backend_session_store_readers!(
+    Claude,
+    backend = "claude",
+    map = |snap| &*snap,
+    legacy_path = |svc, c| Self::turns_sidecar_path(&svc.directory, &c.id),
+    normalize_cold = |_c| None
+);
+#[cfg(test)]
+crate::session_store_bridge::impl_backend_store_test_helpers!(
+    Claude,
+    Conversation,
+    backend = "claude",
+    executable = "C:/bin/claude.exe",
+    model = "claude-sonnet-4-5",
+    extra = &[
+        ("resumed", json!(true)),
+        ("lastTurnStatus", json!("completed")),
+        ("shared", json!(true)),
+    ],
+    map = |snap| &*snap,
+    save = |svc, id, conv| svc
+        .change(|saved| {
+            saved.conversations.insert(id.to_owned(), conv);
+            Ok(())
+        })
+        .await
+);
 
 #[derive(Clone)]
 struct SharedPreview {
@@ -657,12 +689,6 @@ struct Saved {
     conversations: Conversations,
 }
 
-/// Claude 会话待经单一写入者同步原子落盘至 `session-store.db` 的非删除类单会话负载（仅持 COW `Arc` 引用与脏轮次集合，零锁内深拷贝）。
-enum ClaudePendingMirror {
-    UpdateMeta(crate::session_store_bridge::SessionMetaInput),
-    Incremental(crate::session_store_bridge::IncrementalMirrorInput),
-}
-
 struct Channel {
     live: AtomicBool,
     generation: String,
@@ -916,6 +942,8 @@ impl std::ops::Deref for ClaudeSavedGuard<'_> {
 impl std::ops::DerefMut for ClaudeSavedGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.dirty = true;
+        // 用户确认（R25-Q3）：与 Antigravity SavedGuard 对齐，若调用方在 persist_locked 之后继续修改纯内存字段，重新允许 Drop 发布最新内存态。
+        self.suppress_drop_publish.store(false, Ordering::Release);
         &mut self.guard
     }
 }
@@ -1043,14 +1071,6 @@ pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
 }
 
 impl Claude {
-    /// 仅测试用：打开独立测试目录内的真实 SQLite `SessionStoreBridge` 并构造 Claude 引擎（直走唯一生产构造路径）。
-    #[cfg(test)]
-    pub(crate) fn open_for_test(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        let bridge =
-            Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(directory)?);
-        Self::new_with_session_store(directory, bridge)
-    }
-
     /// ARCH-R02 复核补充：启动期两库崩溃窗口一次性对账（`session-store.db` 已提交、`harness.db` 元数据未写之间进程退出）。
     ///
     /// 权威裁决规则：
@@ -1066,209 +1086,189 @@ impl Claude {
         session_store: &crate::session_store_bridge::SessionStoreBridge,
         directory: &Path,
     ) -> bool {
-        let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking("claude") else {
-            return false;
-        };
-        if snapshots.is_empty() {
-            return false;
+        struct Adapter<'a> {
+            saved: &'a mut Saved,
+            session_store: &'a crate::session_store_bridge::SessionStoreBridge,
+            directory: &'a Path,
         }
-        let mut metadata_changed = false;
-        let existing_configs: HashMap<String, WslConfig> = saved
-            .conversations
-            .values()
-            .map(|c| (c.config.instance_id(), c.config.clone()))
-            .collect();
-        for snap in snapshots {
-            let sid = snap.meta.session_id.clone();
-            if !Self::owns_id(&sid) {
-                continue;
-            }
-            let meta_updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
-            let meta_created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
-            let last_turn_val = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
-            let last_status = last_turn_val
-                .as_ref()
-                .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
-                .or(snap.last_turn_status.as_deref())
-                .unwrap_or("")
-                .to_owned();
-            let last_is_terminal =
-                matches!(last_status.as_str(), "completed" | "failed" | "interrupted");
-            let last_outcome = last_turn_val
-                .as_ref()
-                .map(|t| {
-                    crate::service_history::latest_turn_outcome(
-                        std::slice::from_ref(t),
-                        last_status == "inProgress",
-                    )
-                })
-                .unwrap_or(Value::Null);
+        impl crate::session_store_bridge::ReconcileBackend for Adapter<'_> {
+            type Conv = Conversation;
+            type Config = WslConfig;
 
-            if let Some(existing) = saved.conversations.get_mut_silent(&sid) {
-                if existing.deleted {
-                    continue;
+            fn backend_name(&self) -> &'static str {
+                "claude"
+            }
+            fn owns_id(id: &str) -> bool {
+                Claude::owns_id(id)
+            }
+            fn collect_configs(&self) -> HashMap<String, WslConfig> {
+                crate::session_store_bridge::collect_existing_instance_configs(
+                    self.saved.conversations.values(),
+                    |c| (c.config.instance_id(), c.config.clone()),
+                )
+            }
+            fn fallback_config(&self, instance_id: &str) -> WslConfig {
+                if instance_id == "claude:local" {
+                    WslConfig {
+                        distribution: String::new(),
+                        user: String::new(),
+                        executable: String::new(),
+                    }
+                } else {
+                    WslConfig::default()
                 }
-                let inst_id = existing.config.instance_id();
-                if !existing.native_id.is_empty()
-                    && deletions.barrier(&inst_id, &existing.native_id).is_err()
-                {
-                    continue;
-                }
-                let meta_newer = meta_updated_at > existing.updated_at;
+            }
+            fn get_existing_mut(&mut self, id: &str) -> Option<&mut Conversation> {
+                self.saved.conversations.get_mut_silent(id)
+            }
+            fn existing_barrier_info(conv: &Conversation) -> (bool, String, &str, &[String]) {
+                (
+                    conv.deleted,
+                    conv.config.instance_id(),
+                    &conv.native_id,
+                    &[],
+                )
+            }
+            fn finish_existing(
+                &mut self,
+                snap: crate::session_store_bridge::ReconcileSnapshotView,
+                meta_newer: bool,
+            ) -> bool {
+                let Some(existing) = self.saved.conversations.get_mut_silent(&snap.session_id)
+                else {
+                    return false;
+                };
+                let last_is_terminal = matches!(
+                    snap.last_status.as_str(),
+                    "completed" | "failed" | "interrupted"
+                );
+                let last_outcome = snap
+                    .last_turn
+                    .as_ref()
+                    .map(|t| {
+                        crate::service_history::latest_turn_outcome(
+                            std::slice::from_ref(t),
+                            snap.last_status == "inProgress",
+                        )
+                    })
+                    .unwrap_or(Value::Null);
                 let stale_active_native = last_is_terminal
                     && (existing.native_status["tempo"] == "active"
                         || existing.native_status["sessionStatus"] == "waiting");
-                let status_mismatch = !last_status.is_empty()
-                    && (existing.last_turn_status != last_status
-                        || (last_status != "inProgress"
+                let status_mismatch = !snap.last_status.is_empty()
+                    && (existing.last_turn_status != snap.last_status
+                        || (snap.last_status != "inProgress"
                             && existing.last_turn_outcome != last_outcome));
-                if meta_newer {
-                    existing.updated_at = meta_updated_at;
-                    metadata_changed = true;
-                }
-                if existing.title.is_empty() && !snap.meta.title.is_empty() {
-                    existing.title = snap.meta.title.clone();
-                    metadata_changed = true;
-                }
-                if existing.native_id.is_empty() && !snap.meta.native_id.is_empty() {
-                    existing.native_id = snap.meta.native_id.clone();
-                    metadata_changed = true;
-                }
+                let mut changed = false;
                 if stale_active_native {
                     existing.native_status = Value::Null;
-                    metadata_changed = true;
+                    changed = true;
                 }
                 if meta_newer || status_mismatch || stale_active_native {
-                    if !last_status.is_empty() {
-                        existing.last_turn_status = last_status;
+                    if !snap.last_status.is_empty() {
+                        existing.last_turn_status = snap.last_status;
                     }
                     existing.last_turn_outcome = last_outcome;
                     // 非共享旧会话正文内联在主存档，崩溃窗口需一并从 SQLite 补回最新正文。
                     if !existing.shared
-                        && let Ok(Some(turns)) =
-                            session_store.load_session_turns_hydrated_blocking(&sid)
+                        && let Ok(Some(turns)) = self
+                            .session_store
+                            .load_session_turns_hydrated_blocking(&snap.session_id)
                     {
                         existing.turns = turns.into();
                     }
-                    metadata_changed = true;
+                    changed = true;
                 }
-            } else {
-                if !snap.meta.native_id.is_empty()
-                    && deletions
-                        .barrier(&snap.meta.instance_id, &snap.meta.native_id)
-                        .is_err()
-                {
-                    continue;
-                }
-                let config = existing_configs
-                    .get(&snap.meta.instance_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if snap.meta.instance_id == "claude:local" {
-                            WslConfig {
-                                distribution: String::new(),
-                                user: String::new(),
-                                executable: String::new(),
-                            }
-                        } else {
-                            WslConfig::default()
-                        }
-                    });
-                let title = if snap.meta.title.is_empty() {
-                    "新会话".to_owned()
-                } else {
-                    snap.meta.title.clone()
-                };
+                changed
+            }
+            fn insert_recovered(
+                &mut self,
+                snap: crate::session_store_bridge::ReconcileSnapshotView,
+                config: WslConfig,
+            ) {
+                let last_outcome = snap
+                    .last_turn
+                    .as_ref()
+                    .map(|t| {
+                        crate::service_history::latest_turn_outcome(
+                            std::slice::from_ref(t),
+                            snap.last_status == "inProgress",
+                        )
+                    })
+                    .unwrap_or(Value::Null);
+                let title = snap.default_title();
+                let created_at = snap.resolved_created_at();
                 // 规范 `claude-<uuid>` 会话默认按共享模型恢复，由随后的 `load_turns_with_cache` 挂接 SQLite `TurnSlot`；
                 // 非规范 ID（如历史测试 ID）无法挂接侧槽，直接从 SQLite 装入正文以保证可读。
-                let is_canonical = Self::turns_sidecar_path(directory, &sid).is_some();
+                let is_canonical =
+                    Claude::turns_sidecar_path(self.directory, &snap.session_id).is_some();
                 let initial_turns = if is_canonical {
                     Turns::default()
                 } else {
-                    session_store
-                        .load_session_turns_hydrated_blocking(&sid)
+                    self.session_store
+                        .load_session_turns_hydrated_blocking(&snap.session_id)
                         .ok()
                         .flatten()
                         .map(Turns::from)
                         .unwrap_or_default()
                 };
+                let resumed = !snap.native_id.is_empty();
+                let sid = snap.session_id;
                 let recovered = Conversation {
                     backend: claude_backend(),
                     id: sid.clone(),
-                    native_id: snap.meta.native_id.clone(),
-                    project_id: Value::Null,
-                    cwd: String::new(),
-                    linux_cwd: String::new(),
+                    native_id: snap.native_id,
                     config,
                     title,
-                    model: String::new(),
-                    effort: String::new(),
-                    permission_mode: None,
-                    permission_revision: 0,
-                    created_at: if meta_created_at > 0 {
-                        meta_created_at
-                    } else {
-                        meta_updated_at
-                    },
-                    updated_at: meta_updated_at,
-                    pinned: false,
-                    unread: false,
-                    deleted: false,
-                    resumed: !snap.meta.native_id.is_empty(),
+                    created_at,
+                    updated_at: snap.updated_at,
+                    resumed,
                     turns: initial_turns,
-                    last_turn_status: last_status,
+                    last_turn_status: snap.last_status,
                     shared: is_canonical,
-                    native_status: Value::Null,
-                    token_usage: Value::Null,
-                    native_control: Value::Null,
-                    native_clients: BTreeMap::new(),
-                    queued_messages: Vec::new(),
-                    remote_queue: RemoteQueue::default(),
-                    live_preview: None,
-                    compaction_anchor: None,
-                    discovered: false,
-                    native_title: String::new(),
-                    native_history_head: String::new(),
-                    spent_requests: BTreeMap::new(),
-                    compaction_model_restore: None,
                     last_turn_outcome: last_outcome,
+                    ..Conversation::default()
                 };
-                saved.conversations.insert_recovered(sid, recovered);
-                metadata_changed = true;
+                self.saved.conversations.insert_recovered(sid, recovered);
             }
         }
-        metadata_changed
+        let mut adapter = Adapter {
+            saved,
+            session_store,
+            directory,
+        };
+        crate::session_store_bridge::reconcile_backend_from_session_store(
+            &mut adapter,
+            deletions,
+            session_store,
+        )
     }
 
     /// 构造 Claude 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 停写旧 `{id}.json` 后，确保重启期活跃/排队 `eager` 会话与 `has_any_content` 统一读取 SQLite 真源，
     /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（用户要求计划退役版本：v0.1.5）。
-    pub(crate) fn new_with_session_store(
-        directory: &Path,
-        session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_session_store_and_logger(
-            directory,
-            session_store,
-            crate::diagnostic_log::DiagnosticLogger::default(),
-        )
-    }
-
     pub(crate) fn new_with_session_store_and_logger(
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
         diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     ) -> anyhow::Result<Arc<Self>> {
-        let storage = crate::storage::Database::open(directory)?;
-        let mut saved: Saved = storage.load(crate::storage::Domain::Claude)?;
-        let deletions = crate::session_deletion::Store::new(directory, "claude")?;
+        let mut startup = crate::session_store_bridge::open_backend_startup_context::<Saved>(
+            directory,
+            crate::storage::Domain::Claude,
+            "claude",
+        )?;
+        let (storage, mut saved, deletions, turn_cache) = (
+            startup.storage,
+            std::mem::take(&mut startup.saved),
+            startup.deletions,
+            startup.turn_cache,
+        );
         let mut metadata_changed = Self::reconcile_saved_from_session_store(
             &mut saved,
             &deletions,
             &session_store,
             directory,
         );
-        let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
         // 用户要求旧内联正文仅由安装程序迁移；启动期仅对已完结历史挂载轻量可驱逐 `TurnSlot`（0 字节读盘）。
         saved
             .conversations
@@ -1282,9 +1282,12 @@ impl Claude {
                 "Claude 会话类型或身份无效，未改写记录"
             );
             if conversation.resumed
-                && !conversation
-                    .turns
-                    .has_any_content(directory, &conversation.id, &session_store)
+                && !store::conversation_has_any_content(
+                    &conversation.turns,
+                    directory,
+                    &conversation.id,
+                    &session_store,
+                )
             {
                 history_baseline_pending.insert(conversation.id.clone());
             }
@@ -1309,11 +1312,17 @@ impl Claude {
                 if let Some(loaded) = conversation.turns.loaded_arc() {
                     conversation.last_turn_outcome =
                         crate::service_history::latest_turn_outcome(&loaded, false);
-                    let _ = session_store.commit_startup_normalized_turns_blocking(
-                        Self::build_session_store_meta(conversation),
-                        &loaded,
-                    );
-                    let _ = conversation.turns.take_mirror_dirty();
+                    // 用户确认（R25-Q2a）：仅当启动中断收尾成功落盘 session-store.db 后才清 mirror_dirty，
+                    // 写入失败时保留脏标记（与 Antigravity 一致），确保后续保存补齐最新终态。
+                    if session_store
+                        .commit_startup_normalized_turns_blocking(
+                            conversation.mirror_session_meta(),
+                            &loaded,
+                        )
+                        .is_ok()
+                    {
+                        let _ = conversation.turns.take_mirror_dirty();
+                    }
                 }
                 metadata_changed = true;
             }
@@ -1410,8 +1419,9 @@ impl Claude {
     }
 
     pub fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
-        let _ = self.controller.set(controller);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) =
+            crate::session_store_bridge::attach_controller_runtime(&self.controller, controller)
+        else {
             return;
         };
         let service = Arc::downgrade(self);
@@ -1816,54 +1826,19 @@ impl Claude {
         environments: &[super::preferences::Environment],
         instances: &mut Vec<super::instances::Instance>,
     ) {
-        // 用户要求 WSL 改名或移除后，旧 WSL 实例直接不显示：
-        // 历史会话所属 WSL 发行版已不在当前检测到的环境中时直接跳过，不回填幽灵实例；
-        // 本机默认槽位及仍存在于当前系统中的 WSL 发行版维持原有历史会话状态标注。
         let default = self.config().ok().map(|config| config.instance_id());
         let conversations = self.saved.read_snapshot();
-        for c in conversations.values().filter(|c| !c.deleted) {
-            if c.config.validate().is_err() {
-                continue;
-            }
-            if !c.config.is_local()
-                && !environments.iter().any(|env| {
-                    !env.distribution.is_empty()
-                        && env
-                            .distribution
-                            .eq_ignore_ascii_case(&c.config.distribution)
-                })
-            {
-                continue;
-            }
-            let inst_id = c.config.instance_id();
-            if let Some(existing) = instances.iter_mut().find(|value| value.id == inst_id) {
-                // 本机默认槽位暂未检测到可执行文件但存在历史会话时，保留未安装状态以允许一键安装，并标注历史会话提示。
-                if !existing.installed {
-                    existing.status = "已有会话，环境暂未检测到".into();
-                }
-                continue;
-            }
-            instances.push(super::instances::Instance {
-                id: inst_id,
-                backend: "claude".into(),
-                // 历史保留实例与已检测实例共用简化显示名，用户信息仍用于执行路由。
-                label: super::instances::label("claude", &c.config.distribution, &c.config.user),
-                environment_id: if c.config.is_local() {
-                    "local".into()
-                } else {
-                    format!("wsl:{}", c.config.distribution)
-                },
-                distribution: c.config.distribution.clone(),
-                user: c.config.user.clone(),
-                executable: c.config.executable.clone(),
-                // 非本机（如暂未启动的 WSL）已有历史会话保留项并非未安装默认槽位，保持 installed=true 以便查看历史或关闭显示。
-                installed: !c.config.is_local(),
-                ready: false,
-                status: "已有会话，环境暂未检测到".into(),
-                legacy_default: default.as_deref() == Some(c.config.instance_id().as_str()),
-                connection_modes: vec![],
-            });
-        }
+        use crate::instances::KnownInstanceConfigSource as _;
+        super::instances::append_known_backend_instances(
+            "claude",
+            default.as_deref(),
+            conversations
+                .values()
+                .filter(|c| !c.deleted)
+                .filter_map(|c| c.config.known_instance_config()),
+            environments,
+            instances,
+        );
     }
 
     async fn discovery_state(
@@ -2065,24 +2040,25 @@ impl Claude {
         &self,
         change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
-        let mut saved = self.saved.lock().await;
-        if self.storage_failed.load(Ordering::Acquire) {
+        let mut saved_guard = self.saved.lock().await;
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
+        let saved: &mut Saved = &mut saved_guard;
         self.saved.suppress_drop_publish();
         let prev_published = self.saved.read_snapshot();
         saved.conversations.begin();
-        let value = match change(&mut saved) {
+        let value = match change(saved) {
             Ok(value) => value,
             Err(failure) => {
                 saved.conversations.rollback();
                 return Err(failure);
             }
         };
-        match self.write_locked(&mut saved, Some(&prev_published)).await {
+        match self.write_locked(saved, Some(&prev_published)).await {
             Ok((mut mirror_ids, sqlite_committed, mut post_meta_delete_ids)) => {
                 mirror_ids.extend(Self::diff_mirror_conversation_ids(
                     &prev_published,
@@ -2093,19 +2069,19 @@ impl Claude {
                 let extra_commits = if sqlite_committed {
                     Vec::new()
                 } else {
-                    let (commits, delete_ids) = self.claim_session_store_mirrors(
-                        &mut saved,
-                        Some(&prev_published),
-                        &mirror_ids,
-                    );
+                    let (commits, delete_ids) =
+                        self.claim_session_store_mirrors(saved, Some(&prev_published), &mirror_ids);
                     post_meta_delete_ids.extend(delete_ids);
                     commits
                 };
-                self.saved.publish(&saved);
-                drop(saved);
+                self.saved.publish(saved);
+                drop(saved_guard);
                 if !extra_commits.is_empty()
-                    && let Err(failure) =
-                        Self::commit_session_store_sync(&self.session_store, extra_commits).await
+                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
+                        &self.session_store,
+                        extra_commits,
+                    )
+                    .await
                 {
                     self.mark_storage_failed("post_meta_sqlite_failed", &failure);
                     return Err(failure);
@@ -2146,17 +2122,18 @@ impl Claude {
         &self,
         change: impl FnOnce(&mut Saved) -> anyhow::Result<(T, bool)>,
     ) -> anyhow::Result<(T, bool)> {
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
-        let mut saved = self.saved.lock().await;
-        if self.storage_failed.load(Ordering::Acquire) {
+        let mut saved_guard = self.saved.lock().await;
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
+        let saved: &mut Saved = &mut saved_guard;
         self.saved.suppress_drop_publish();
         let prev_published = self.saved.read_snapshot();
         saved.conversations.begin();
-        let (value, changed) = match change(&mut saved) {
+        let (value, changed) = match change(saved) {
             Ok(pair) => pair,
             Err(failure) => {
                 saved.conversations.rollback();
@@ -2167,7 +2144,7 @@ impl Claude {
             saved.conversations.rollback();
             return Ok((value, false));
         }
-        match self.write_locked(&mut saved, Some(&prev_published)).await {
+        match self.write_locked(saved, Some(&prev_published)).await {
             Ok((mut mirror_ids, sqlite_committed, mut post_meta_delete_ids)) => {
                 mirror_ids.extend(Self::diff_mirror_conversation_ids(
                     &prev_published,
@@ -2178,19 +2155,19 @@ impl Claude {
                 let extra_commits = if sqlite_committed {
                     Vec::new()
                 } else {
-                    let (commits, delete_ids) = self.claim_session_store_mirrors(
-                        &mut saved,
-                        Some(&prev_published),
-                        &mirror_ids,
-                    );
+                    let (commits, delete_ids) =
+                        self.claim_session_store_mirrors(saved, Some(&prev_published), &mirror_ids);
                     post_meta_delete_ids.extend(delete_ids);
                     commits
                 };
-                self.saved.publish(&saved);
-                drop(saved);
+                self.saved.publish(saved);
+                drop(saved_guard);
                 if !extra_commits.is_empty()
-                    && let Err(failure) =
-                        Self::commit_session_store_sync(&self.session_store, extra_commits).await
+                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
+                        &self.session_store,
+                        extra_commits,
+                    )
+                    .await
                 {
                     self.mark_storage_failed("post_meta_sqlite_failed", &failure);
                     return Err(failure);
@@ -2227,36 +2204,66 @@ impl Claude {
     /// 已持有 `saved` 锁、没有回滚需求的调用方（旧版非共享会话逐帧写入）使用；
     /// ARCH-R21（D7-A）：失败时同步回滚内存与已提交 SQLite 变更，补偿失败则置 `storage_failed` 暂停写入并写诊断日志。
     async fn persist_locked(&self, saved: &mut Saved) -> anyhow::Result<()> {
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
         self.saved.suppress_drop_publish();
         let prev_published = self.saved.read_snapshot();
-        let mut diff_ids =
-            Self::diff_mirror_conversation_ids(&prev_published, &saved.conversations);
+        let diff_ids = Self::diff_mirror_conversation_ids(&prev_published, &saved.conversations);
         match self.write_locked(saved, Some(&prev_published)).await {
-            Ok((mut mirror_ids, sqlite_committed, mut post_meta_delete_ids)) => {
-                mirror_ids.append(&mut diff_ids);
+            Ok((committed_ids, sqlite_committed, mut post_meta_delete_ids)) => {
                 // 同步吸收此前仅改内存未落盘（如 stream_event 帧）的非共享/已删会话 ID，防止主存档已清脏后漏写。
-                mirror_ids.extend(self.saved.take_pending_mirror_ids_matching(|id| {
+                let taken_pending = self.saved.take_pending_mirror_ids_matching(|id| {
                     saved
                         .conversations
                         .get(id)
                         .is_none_or(|c| !c.shared || c.deleted)
-                }));
-                self.saved.remove_pending_mirror_ids(&mirror_ids);
-                let extra_commits = if sqlite_committed {
-                    Vec::new()
+                });
+                let (extra_commits, handled_ids) = if sqlite_committed {
+                    let mut extra_ids = BTreeSet::new();
+                    for id in diff_ids.iter().chain(taken_pending.iter()) {
+                        if !committed_ids.contains(id) {
+                            extra_ids.insert(id.clone());
+                        }
+                    }
+                    let mut handled = committed_ids;
+                    handled.extend(extra_ids.iter().cloned());
+                    // 用户确认（R25-Q3）：sqlite_committed == true 时仍须补写未落盘于 committed_ids 的待镜像变更；
+                    // 传 None 作为 prev_published，避免此前已发布到内存快照的 pending 变更因 prev == current 被误判跳过。
+                    let commits = if extra_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        let (commits, delete_ids) =
+                            self.claim_session_store_mirrors(saved, None, &extra_ids);
+                        post_meta_delete_ids.extend(delete_ids);
+                        commits
+                    };
+                    (commits, handled)
                 } else {
-                    let (commits, delete_ids) =
-                        self.claim_session_store_mirrors(saved, Some(&prev_published), &mirror_ids);
-                    post_meta_delete_ids.extend(delete_ids);
-                    commits
+                    let mut extra_ids = committed_ids;
+                    extra_ids.extend(diff_ids);
+                    extra_ids.extend(taken_pending);
+                    let commits = if extra_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        let (commits, delete_ids) = self.claim_session_store_mirrors(
+                            saved,
+                            Some(&prev_published),
+                            &extra_ids,
+                        );
+                        post_meta_delete_ids.extend(delete_ids);
+                        commits
+                    };
+                    (commits, extra_ids)
                 };
+                self.saved.remove_pending_mirror_ids(&handled_ids);
                 self.saved.publish(saved);
                 if !extra_commits.is_empty()
-                    && let Err(failure) =
-                        Self::commit_session_store_sync(&self.session_store, extra_commits).await
+                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
+                        &self.session_store,
+                        extra_commits,
+                    )
+                    .await
                 {
                     self.mark_storage_failed("post_meta_sqlite_failed", &failure);
                     return Err(failure);
@@ -2328,10 +2335,26 @@ impl Claude {
         }
         let (pre_meta_commits, post_meta_delete_ids) =
             self.claim_session_store_mirrors(saved, prev_published, &commit_ids);
-        let rollback_plans = self.build_pre_write_rollback_plans(prev_published, &pre_meta_commits);
+        let rollback_plans = crate::session_store_bridge::build_pre_write_rollback_plans(
+            &self.session_store,
+            &pre_meta_commits,
+            prev_published.is_some(),
+            |id| prev_published.and_then(|map| map.get(id)),
+            |old| {
+                (
+                    old.deleted,
+                    old.mirror_session_meta(),
+                    old.turns.loaded_arc(),
+                )
+            },
+        );
         // 先经单一写入者同步原子提交非删除类 SQLite WAL 轮次与大输出，再写轻量元数据表。
         if let Err((committed_count, failure)) =
-            Self::commit_session_store_sync_counted(&self.session_store, pre_meta_commits).await
+            crate::session_store_bridge::commit_batch_sync_counted(
+                &self.session_store,
+                pre_meta_commits,
+            )
+            .await
         {
             let partial_rollback = rollback_plans
                 .into_iter()
@@ -2361,14 +2384,22 @@ impl Claude {
         &self,
         change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut saved = self.saved.lock().await;
+        // 用户确认（R25-Q3）：与 change / change_if_changed 一致，存储失败熔断后禁止继续接纳新的延迟内存写入。
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
+        let mut saved_guard = self.saved.lock().await;
+        if self.is_storage_failed() {
+            return Err(Self::storage_failed_error());
+        }
+        let saved: &mut Saved = &mut saved_guard;
         self.saved.suppress_drop_publish();
         let prev_published = self.saved.read_snapshot();
-        let value = change(&mut saved)?;
+        let value = change(saved)?;
         let changed_ids = Self::diff_mirror_conversation_ids(&prev_published, &saved.conversations);
-        self.saved.publish(&saved);
+        self.saved.publish(saved);
         self.saved.record_pending_mirror_ids(changed_ids);
-        drop(saved);
+        drop(saved_guard);
         self.schedule_flush();
         Ok(value)
     }
@@ -2407,12 +2438,16 @@ impl Claude {
 
     /// 立即写出全部尚未落盘的改动（合并落盘任务、服务退出和测试共用）。
     pub(super) async fn flush(&self) -> anyhow::Result<()> {
-        if self.storage_failed.load(Ordering::Acquire) {
+        if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
         let started = Instant::now();
         let (main_file, pre_meta_commits, post_meta_delete_ids, rollback_plans, marks, mirror_ids) = {
-            let mut saved = self.saved.lock().await;
+            let mut saved_guard = self.saved.lock().await;
+            if self.is_storage_failed() {
+                return Err(Self::storage_failed_error());
+            }
+            let saved: &mut Saved = &mut saved_guard;
             self.saved.suppress_drop_publish();
             let prepared = saved.prepare_sqlite_primary(
                 &self.directory,
@@ -2423,14 +2458,15 @@ impl Claude {
             let pending_ids = self.saved.take_pending_mirror_ids();
             let Some(prepared) = prepared else {
                 let (commits, delete_ids) =
-                    self.claim_session_store_mirrors(&mut saved, None, &pending_ids);
+                    self.claim_session_store_mirrors(saved, None, &pending_ids);
                 if !commits.is_empty() || !delete_ids.is_empty() {
-                    self.saved.publish(&saved);
+                    self.saved.publish(saved);
                 }
-                drop(saved);
+                drop(saved_guard);
                 if !commits.is_empty()
                     && let Err(failure) =
-                        Self::commit_session_store_sync(&self.session_store, commits).await
+                        crate::session_store_bridge::commit_batch_sync(&self.session_store, commits)
+                            .await
                 {
                     self.mark_storage_failed("flush_sqlite_failed", &failure);
                     return Err(failure);
@@ -2449,10 +2485,22 @@ impl Claude {
             let mut mirror_ids: BTreeSet<String> = prepared.sidecar_ids.into_iter().collect();
             mirror_ids.extend(pending_ids);
             let (pre_meta_commits, post_meta_delete_ids) =
-                self.claim_session_store_mirrors(&mut saved, None, &mirror_ids);
+                self.claim_session_store_mirrors(saved, None, &mirror_ids);
             // `flush()` 处理的可能是 `change_lazy` 已发布到内存的改动，
             // 因此写前直接以 SQLite 已落盘快照构造回滚计划，绝不把新内存态当成回滚目标。
-            let rollback_plans = self.build_pre_write_rollback_plans(None, &pre_meta_commits);
+            let rollback_plans = crate::session_store_bridge::build_pre_write_rollback_plans(
+                &self.session_store,
+                &pre_meta_commits,
+                false,
+                |_| Option::<&Conversation>::None,
+                |old| {
+                    (
+                        old.deleted,
+                        old.mirror_session_meta(),
+                        old.turns.loaded_arc(),
+                    )
+                },
+            );
             (
                 prepared.main_file,
                 pre_meta_commits,
@@ -2463,8 +2511,11 @@ impl Claude {
             )
         };
         // 锁外经单一写入者同步提交非删除类 SQLite WAL，再等待轻量主元数据落盘。
-        let sql_res =
-            Self::commit_session_store_sync_counted(&self.session_store, pre_meta_commits).await;
+        let sql_res = crate::session_store_bridge::commit_batch_sync_counted(
+            &self.session_store,
+            pre_meta_commits,
+        )
+        .await;
         let outcome = match sql_res {
             Err((committed_count, failure)) => {
                 let partial_rollback: Vec<_> = rollback_plans
@@ -2520,11 +2571,12 @@ impl Claude {
             }
         };
         {
-            let mut saved = self.saved.lock().await;
+            let mut saved_guard = self.saved.lock().await;
+            let saved: &mut Saved = &mut saved_guard;
             self.saved.suppress_drop_publish();
             saved.finish(&marks, outcome.is_ok());
             if outcome.is_ok() {
-                self.saved.publish(&saved);
+                self.saved.publish(saved);
             } else {
                 self.saved.record_pending_mirror_ids(mirror_ids);
             }
@@ -2559,15 +2611,10 @@ impl Claude {
         if new.deleted {
             return false;
         }
-        old.title != new.title
-            || old.model != new.model
-            || old.backend != new.backend
-            || old.native_id != new.native_id
-            || old.created_at != new.created_at
-            || old.updated_at != new.updated_at
-            || old.config.distribution != new.config.distribution
-            || old.config.user != new.config.user
-            || Self::loaded_turns_changed(&old.turns, &new.turns)
+        crate::session_store_bridge::conversation_meta_mirror_changed(
+            old.mirror_meta_key(),
+            new.mirror_meta_key(),
+        ) || Self::loaded_turns_changed(&old.turns, &new.turns)
     }
 
     /// 对比前后两份快照，收集需要同步镜像（新增/修改/标删/移除）的会话 ID（忽略子代理，不唤醒冷会话）。
@@ -2717,66 +2764,6 @@ impl Claude {
         self.persist_locked(&mut saved).await
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_is_turns_loaded(&self, id: &str) -> Option<bool> {
-        self.saved
-            .read_snapshot()
-            .get(id)
-            .map(|c| c.turns.is_loaded())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_create_conversation_and_save(
-        &self,
-        id: &str,
-        native_id: &str,
-        title: &str,
-        initial_turn: Value,
-    ) -> anyhow::Result<()> {
-        let mut conv: Conversation = serde_json::from_value(json!({
-            "backend": "claude",
-            "id": id,
-            "nativeId": native_id,
-            "projectId": null,
-            "cwd": "E:/workspace/r21",
-            "linuxCwd": "/mnt/e/workspace/r21",
-            "config": { "distribution": "", "user": "", "executable": "C:/bin/claude.exe" },
-            "title": title,
-            "model": "claude-sonnet-4-5",
-            "effort": "high",
-            "createdAt": 1_700_000_000_000u64,
-            "updatedAt": 1_700_000_010_000u64,
-            "pinned": false,
-            "unread": false,
-            "deleted": false,
-            "resumed": true,
-            "discovered": false,
-            "lastTurnStatus": "completed",
-            "turns": [],
-            "shared": true
-        }))?;
-        conv.turns.push(initial_turn);
-        self.change(|saved| {
-            saved.conversations.insert(id.to_owned(), conv);
-            Ok(())
-        })
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_read_memory_summary(
-        &self,
-        id: &str,
-    ) -> Option<(String, bool, Option<Vec<Value>>)> {
-        self.saved.read_snapshot().get(id).map(|c| {
-            let loaded = c
-                .turns
-                .loaded_arc()
-                .map(|arc| arc.iter().map(|t| (**t).clone()).collect());
-            (c.title.clone(), c.deleted, loaded)
-        })
-    }
-
     /// 计算规范小写 UUID Claude 会话的正文侧文件路径（仅只读导出使用，不触碰写入逻辑）。
     fn turns_sidecar_path(directory: &Path, id: &str) -> Option<PathBuf> {
         let uuid = id.strip_prefix("claude-")?;
@@ -2787,34 +2774,10 @@ impl Claude {
         })
     }
 
-    fn build_session_store_meta(c: &Conversation) -> crate::session_store_bridge::SessionMetaInput {
-        let backend = if c.backend.is_empty() {
-            "claude"
-        } else {
-            c.backend.as_str()
-        };
-        crate::session_store_bridge::SessionMetaInput::new(
-            c.id.clone(),
-            backend,
-            c.config.instance_id(),
-            c.native_id.clone(),
-            c.title.clone(),
-            i64::try_from(c.created_at).unwrap_or(i64::MAX),
-            i64::try_from(c.updated_at).unwrap_or(i64::MAX),
-        )
-    }
-
-    /// 构建镜像与惰性导入载荷：ARCH-R03（D2 选项 A）移除 `session_token_ledger` 后，
-    /// 会话库仅存储 4 张核心会话表，因此只传递轮次数组（Token 统计继续走各后端生产真源）。
-    fn build_session_store_payload(turns: &[Value]) -> Value {
-        json!({
-            "turns": turns,
-        })
-    }
-
-    /// SQLite 主写变更领用（ARCH-R02 / ARCH-R12 / ARCH-R21）：
+    /// SQLite 主写变更领用（ARCH-R02 / ARCH-R12 / ARCH-R21 / ARCH-R25）：
     /// 在持有 `saved` 写锁时调用（须在 `publish` 之前调用以清空已领走的 `mirror_dirty`）：
     /// - 非删除变更立即分配单调镜像代次、领走增量脏轮次记录并克隆 COW `Arc` 引用；
+    ///   对已入库且轮次未变的热会话统一走轻量 `UpdateMeta`（用户确认 R25-Q3），未入库旧会话仍走 `Incremental` 首次入库；
     /// - 删除变更只收集 `post_meta_delete_ids`、不提前分配删除代次，等 `harness.db` 落盘成功后再提交，
     ///   避免元数据写盘失败时提前污染 `SessionStoreBridge` 的 `deleted` 标记或删除冷会话正文。
     fn claim_session_store_mirrors(
@@ -2822,7 +2785,10 @@ impl Claude {
         saved: &mut Saved,
         prev_published: Option<&BTreeMap<String, Conversation>>,
         candidate_ids: &BTreeSet<String>,
-    ) -> (Vec<(u64, ClaudePendingMirror)>, Vec<String>) {
+    ) -> (
+        Vec<crate::session_store_bridge::SessionStoreCommit>,
+        Vec<String>,
+    ) {
         let bridge = &self.session_store;
         if candidate_ids.is_empty() {
             return (Vec::new(), Vec::new());
@@ -2842,159 +2808,48 @@ impl Claude {
                 }
                 Some(c) => {
                     let Some(turns_arc) = c.turns.loaded_arc() else {
-                        let generation = bridge.next_mirror_meta_generation(id);
-                        claimed.push((
-                            generation,
-                            ClaudePendingMirror::UpdateMeta(Self::build_session_store_meta(c)),
+                        claimed.push(crate::session_store_bridge::claim_update_meta_commit(
+                            bridge,
+                            c.mirror_session_meta(),
                         ));
                         continue;
                     };
-                    let mut dirty = c.turns.take_mirror_dirty();
                     let prev = prev_published.and_then(|map| map.get(id));
-                    let mut prev_active_len = None;
-                    let mut prev_updated_at_ms = None;
-                    match prev {
-                        None => {
-                            if prev_published.is_some() {
-                                dirty.mark_full();
-                            }
+                    let turns_unconfirmed = c.turns.policy().apart
+                        && (c.turns.policy().flushed.is_none() || c.turns.needs_corrupt_flush());
+                    // 用户确认（R25-Q3）：已入库且轮次未变的热会话纯元数据提交统一走轻量 UpdateMeta；
+                    // 若尚未入库或处于失败回滚待重试/损坏待修复态，则继续走 Incremental 确保正文完整落盘。
+                    let meta_only = !c.turns.has_unmirrored_dirty()
+                        && !turns_unconfirmed
+                        && match prev_published {
+                            None => true,
+                            Some(_) => prev.is_some_and(|old| {
+                                !old.deleted && !Self::loaded_turns_changed(&old.turns, &c.turns)
+                            }),
                         }
-                        Some(old) if old.deleted => {
-                            dirty.mark_full();
-                        }
-                        Some(old) => {
-                            prev_updated_at_ms =
-                                Some(i64::try_from(old.updated_at).unwrap_or(i64::MAX));
-                            if let Some(old_arc) = old.turns.loaded_arc() {
-                                prev_active_len =
-                                    Some(crate::session_store_bridge::count_active_turns(&old_arc));
-                                if dirty.is_empty() && !Arc::ptr_eq(&old_arc, &turns_arc) {
-                                    dirty.capture_diff_baseline(&old_arc);
-                                }
-                            }
-                        }
+                        && bridge.has_session_meta_blocking(id);
+                    if meta_only {
+                        claimed.push(crate::session_store_bridge::claim_update_meta_commit(
+                            bridge,
+                            c.mirror_session_meta(),
+                        ));
+                        continue;
                     }
-                    let generation = bridge.next_mirror_generation(id);
-                    claimed.push((
-                        generation,
-                        ClaudePendingMirror::Incremental(
-                            crate::session_store_bridge::IncrementalMirrorInput {
-                                content_generation: generation,
-                                meta: Self::build_session_store_meta(c),
-                                turns: turns_arc,
-                                dirty,
-                                prev_active_len,
-                                prev_updated_at_ms,
-                            },
-                        ),
+                    let dirty = c.turns.take_mirror_dirty();
+                    let force_full = turns_unconfirmed && dirty.is_empty();
+                    claimed.push(crate::session_store_bridge::claim_incremental_commit(
+                        bridge,
+                        c.mirror_session_meta(),
+                        turns_arc,
+                        dirty,
+                        prev.map(|old| (old.deleted, old.updated_at, old.turns.loaded_arc())),
+                        prev_published.is_some(),
+                        force_full,
                     ));
                 }
             }
         }
         (claimed, post_meta_delete_ids)
-    }
-
-    /// ARCH-R21（D7-A）：在提交 `session-store.db` 之前，按修改前基线快照与写前 SQLite 状态捕获纯数据补偿计划
-    /// （绝不提前递增代次，且返回 Vec 与 `pre_meta_commits` 按下标 1:1 严格对齐）：
-    /// - 本次新建会话 → `Delete(id)`（仅删除本次新建，绝不波及已有会话）；
-    /// - 已有会话仅改元数据 → `RestoreMeta(old_meta)`；
-    /// - 已有会话改正文 → 恢复修改前轮次与元数据（热会话零 I/O 直接复用 `old.turns.loaded_arc()`，冷会话或 `flush` 查写前 SQLite）。
-    fn build_pre_write_rollback_plans(
-        &self,
-        prev_published: Option<&BTreeMap<String, Conversation>>,
-        pre_meta_commits: &[(u64, ClaudePendingMirror)],
-    ) -> Vec<Option<crate::session_store_bridge::SessionStoreRollbackPlan>> {
-        use crate::session_store_bridge::SessionStoreRollbackPlan;
-
-        let bridge = &self.session_store;
-        let mut plans = Vec::with_capacity(pre_meta_commits.len());
-        for (_, item) in pre_meta_commits {
-            let (id, is_meta_only) = match item {
-                ClaudePendingMirror::Incremental(input) => (input.meta.session_id.as_str(), false),
-                ClaudePendingMirror::UpdateMeta(meta) => (meta.session_id.as_str(), true),
-            };
-            let plan = match prev_published {
-                None => bridge.capture_sqlite_rollback_plan_blocking(id, is_meta_only),
-                Some(prev_map) => match prev_map.get(id) {
-                    None => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
-                    Some(old) if old.deleted => {
-                        Some(SessionStoreRollbackPlan::Delete(id.to_owned()))
-                    }
-                    Some(old) if is_meta_only => Some(SessionStoreRollbackPlan::RestoreMeta(
-                        Self::build_session_store_meta(old),
-                    )),
-                    Some(old) => match old.turns.loaded_arc() {
-                        Some(turns_arc) => Some(SessionStoreRollbackPlan::RestoreTurns {
-                            meta: Self::build_session_store_meta(old),
-                            turns: turns_arc,
-                        }),
-                        None => bridge.capture_sqlite_rollback_plan_blocking(id, false),
-                    },
-                },
-            };
-            plans.push(plan);
-        }
-        plans
-    }
-
-    /// ARCH-R02 阶段 B / ARCH-R21 主写提交：经单一写入者同步原子落盘本批变更至 SQLite WAL。
-    async fn commit_session_store_sync(
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        commits: Vec<(u64, ClaudePendingMirror)>,
-    ) -> anyhow::Result<()> {
-        Self::commit_session_store_sync_counted(bridge, commits)
-            .await
-            .map_err(|(_, err)| err)
-    }
-
-    async fn commit_session_store_sync_counted(
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        commits: Vec<(u64, ClaudePendingMirror)>,
-    ) -> Result<(), (usize, anyhow::Error)> {
-        let mut committed = 0usize;
-        for (generation, item) in commits {
-            let step = match item {
-                ClaudePendingMirror::UpdateMeta(meta) => bridge
-                    .commit_update_meta_sync(generation, meta)
-                    .await
-                    .map(|_| ()),
-                ClaudePendingMirror::Incremental(input) => {
-                    bridge.commit_incremental_sync(input).await.map(|_| ())
-                }
-            };
-            match step {
-                Ok(()) => committed += 1,
-                Err(err) => return Err((committed, err)),
-            }
-        }
-        Ok(())
-    }
-
-    /// ARCH-R01：无锁读取内存中已加载 Claude 会话的主数据快照（绝不唤醒冷会话读盘），
-    /// 供 `turnIndex` / `turnsAround` / `hydrateOutput` 在镜像落后时直接返回最新内存窗口。
-    pub(crate) fn loaded_session_store_memory_snapshot(
-        &self,
-        thread_id: &str,
-    ) -> Option<crate::session_store_bridge::LoadedSessionMemorySnapshot> {
-        if !Self::owns_id(thread_id)
-            || Self::is_subagent_id(thread_id)
-            || self.deletions.confirmed_thread(thread_id)
-        {
-            return None;
-        }
-        let snapshot = self.saved.read_snapshot();
-        let c = snapshot.get(thread_id)?;
-        if c.deleted {
-            return None;
-        }
-        let turns = c.turns.loaded_arc()?;
-        Some(crate::session_store_bridge::LoadedSessionMemorySnapshot {
-            backend: "claude",
-            native_id: c.native_id.clone(),
-            updated_at_ms: i64::try_from(c.updated_at).unwrap_or(i64::MAX),
-            turns,
-            has_unmirrored_turns: c.turns.has_unmirrored_dirty(),
-        })
     }
 
     /// 对 `/api/read/turnsAround` 从 `session-store.db` 读出的 Claude 轮次执行与 `displayed_turn` 同款展示投影与清洗：
@@ -3012,47 +2867,6 @@ impl Claude {
         for turn in turns {
             project_claude_displayed_turn(turn, shared, live_preview);
         }
-    }
-
-    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 只读导出单个存活 Claude 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
-    /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读侧文件，绝不改写内存或磁盘旧状态。
-    pub(crate) async fn export_session_store_snapshot(
-        &self,
-        thread_id: &str,
-    ) -> Option<(crate::session_store_bridge::SessionMetaInput, Value)> {
-        if !Self::owns_id(thread_id)
-            || Self::is_subagent_id(thread_id)
-            || self.deletions.confirmed_thread(thread_id)
-        {
-            return None;
-        }
-        let conversation = {
-            let snapshot = self.saved.read_snapshot();
-            let c = snapshot.get(thread_id)?;
-            if c.deleted {
-                return None;
-            }
-            c.clone()
-        };
-        let turns: Vec<Value> = if let Some(loaded) = conversation.turns.loaded_arc() {
-            loaded.iter().map(|t| (**t).clone()).collect()
-        } else {
-            let path = Self::turns_sidecar_path(&self.directory, &conversation.id)?;
-            tokio::task::spawn_blocking(move || match std::fs::read(&path) {
-                Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes).ok(),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-                Err(_) => None,
-            })
-            .await
-            .ok()
-            .flatten()?
-        };
-        let meta = Self::build_session_store_meta(&conversation);
-        let payload = Self::build_session_store_payload(&turns);
-        Some((meta, payload))
     }
 
     fn publish(&self, event: Value) {
@@ -3236,40 +3050,10 @@ impl Claude {
         }
         let probe = Conversation {
             backend: claude_backend(),
-            id: String::new(),
-            native_id: String::new(),
-            project_id: Value::Null,
-            cwd: String::new(),
-            linux_cwd: String::new(),
             config: config.clone(),
-            title: String::new(),
-            model: String::new(),
-            effort: String::new(),
-            permission_mode: None,
-            permission_revision: 0,
-            created_at: 0,
-            updated_at: 0,
-            pinned: false,
-            unread: false,
-            deleted: false,
-            resumed: false,
-            turns: Turns::default(),
-            last_turn_status: String::new(),
             shared: true,
-            native_status: Value::Null,
-            token_usage: Value::Null,
-            native_control: Value::Null,
-            native_clients: BTreeMap::new(),
-            queued_messages: vec![],
-            remote_queue: RemoteQueue::default(),
-            live_preview: None,
-            compaction_anchor: None,
             discovered: true,
-            native_title: String::new(),
-            native_history_head: String::new(),
-            spent_requests: BTreeMap::new(),
-            compaction_model_restore: None,
-            last_turn_outcome: Value::Null,
+            ..Conversation::default()
         };
         if config.is_local() {
             // 本机 Windows Claude 不依赖 WSL / Python：使用进程内 Rust 原生发现与历史读取器复用同一控制信道。

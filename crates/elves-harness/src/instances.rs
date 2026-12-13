@@ -222,3 +222,86 @@ pub(super) fn filter_sidebar(value: &mut Value, ids: &[String]) {
         }
     }
 }
+
+/// 历史会话已知实例配置的轻量只读视图（供 Claude / Antigravity 共用实例回填）。
+pub(crate) struct KnownInstanceConfig<'a> {
+    pub id: String,
+    pub distribution: &'a str,
+    pub user: &'a str,
+    pub executable: &'a str,
+    pub is_local: bool,
+}
+
+/// 后端环境配置向 `append_known_backend_instances` 提供校验后实例信息的统一接口（ARCH-R25 共用）。
+pub(crate) trait KnownInstanceConfigSource {
+    fn known_instance_config(&self) -> Option<KnownInstanceConfig<'_>>;
+}
+
+macro_rules! impl_known_instance_config_source {
+    ($ty:ty) => {
+        impl crate::instances::KnownInstanceConfigSource for $ty {
+            fn known_instance_config(&self) -> Option<crate::instances::KnownInstanceConfig<'_>> {
+                self.validate().ok()?;
+                Some(crate::instances::KnownInstanceConfig {
+                    id: self.instance_id(),
+                    distribution: &self.distribution,
+                    user: &self.user,
+                    executable: &self.executable,
+                    is_local: self.is_local(),
+                })
+            }
+        }
+    };
+}
+pub(crate) use impl_known_instance_config_source;
+
+/// 汇总指定后端历史会话中已知但可能暂未检测到的运行环境实例（ARCH-R25 Claude/Antigravity 共用唯一实现）。
+/// 用户要求 WSL 改名或移除后，旧 WSL 实例直接不显示：
+/// 历史会话所属 WSL 发行版已不在当前检测到的环境中时直接跳过，不回填幽灵实例；
+/// 本机默认槽位及仍存在于当前系统中的 WSL 发行版维持原有历史会话状态标注。
+pub(super) fn append_known_backend_instances<'a>(
+    backend: &str,
+    legacy_default_id: Option<&str>,
+    configs: impl IntoIterator<Item = KnownInstanceConfig<'a>>,
+    environments: &[Environment],
+    instances: &mut Vec<Instance>,
+) {
+    for cfg in configs {
+        if !cfg.is_local
+            && !environments.iter().any(|env| {
+                !env.distribution.is_empty()
+                    && env.distribution.eq_ignore_ascii_case(cfg.distribution)
+            })
+        {
+            continue;
+        }
+        if let Some(existing) = instances.iter_mut().find(|item| item.id == cfg.id) {
+            // 本机默认槽位暂未检测到可执行文件但存在历史会话时，保留未安装状态以允许一键安装，并标注历史会话提示。
+            if !existing.installed {
+                existing.status = "已有会话，环境暂未检测到".into();
+            }
+            continue;
+        }
+        let legacy_default = legacy_default_id == Some(cfg.id.as_str());
+        instances.push(Instance {
+            id: cfg.id,
+            backend: backend.into(),
+            // 历史保留实例与已检测实例共用简化显示名，用户信息仍用于执行路由。
+            label: label(backend, cfg.distribution, cfg.user),
+            environment_id: if cfg.is_local {
+                "local".into()
+            } else {
+                format!("wsl:{}", cfg.distribution)
+            },
+            distribution: cfg.distribution.to_owned(),
+            user: cfg.user.to_owned(),
+            executable: cfg.executable.to_owned(),
+            // 非本机（如暂未启动的 WSL）已有历史会话保留项并非未安装默认槽位，保持 installed=true 以便查看历史或关闭显示。
+            installed: !cfg.is_local,
+            ready: false,
+            status: "已有会话，环境暂未检测到".into(),
+            legacy_default,
+            connection_modes: vec![],
+        });
+    }
+}

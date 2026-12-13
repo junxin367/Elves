@@ -20,6 +20,8 @@ ignores:
   - "crates/elves-harness/src/recent_priority.rs"
   - "crates/elves-harness/src/queue_input.rs"
   - "crates/elves-harness/src/session_deletion.rs"
+  - "crates/elves-harness/src/session_store_bridge.rs"
+  - "crates/elves-harness/src/instances.rs"
 rule:
   kind: function_item
   has:
@@ -31,3 +33,5 @@ rule:
       - regex: ^(backend_rank|claude_config_dir_override|parse_expected_instance_revisions)$
       # ARCH-R26：三后端共用的队列与删除回执判定
       - regex: ^(has_active_visible_queue|empty_queue_snapshot|is_permanently_deleted_completed_receipt|recover_receipt)$
+      # ARCH-R25：Claude 与 Antigravity 共用的会话存储对账、提交、回滚与实例回填（session_store_bridge.rs 与 instances.rs）
+      - regex: ^(build_session_store_meta|build_session_store_payload|conversation_meta_mirror_changed|build_pre_write_rollback_plans|commit_batch_sync_counted|for_each_backend_recovery_snapshot|reconcile_backend_from_session_store|open_backend_startup_context|export_session_store_snapshot_with_legacy|is_exportable_session_id|append_known_backend_instances)$

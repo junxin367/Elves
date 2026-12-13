@@ -93,6 +93,8 @@ impl EnvConfig {
     }
 }
 
+crate::instances::impl_known_instance_config_source!(EnvConfig);
+
 /// 来自 ACP Agent 的反向请求（如 `session/request_permission`）。
 #[derive(Debug, Clone)]
 pub(crate) struct AcpIncomingRequest {

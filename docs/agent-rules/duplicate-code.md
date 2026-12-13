@@ -32,6 +32,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | MCP 与 Skills 的后端存储、HTTP、传输 | `crates/elves-harness/src/extension_store.rs` 与 `extension_store/{http,transport}.rs`：`backend_rank`、`claude_config_dir_override`、`parse_expected_instance_revisions` |
 | 三后端“存在可见排队”判定、空队列快照 | `recent_priority.rs::has_active_visible_queue`；`queue_input.rs::empty_queue_snapshot` |
 | 删除回执：已完成的永久删除判定与恢复 | `session_deletion.rs`：`is_permanently_deleted_completed_receipt`、`recover_receipt` |
+| 会话存储元数据构建、对账、批量提交、写前补偿与惰性导出 | `crates/elves-harness/src/session_store_bridge.rs`：`build_session_store_meta`、`build_session_store_payload`、`conversation_meta_mirror_changed`、`build_pre_write_rollback_plans`、`commit_batch_sync_counted`、`for_each_backend_recovery_snapshot`、`reconcile_backend_from_session_store`、`open_backend_startup_context`、`export_session_store_snapshot_with_legacy`、`is_exportable_session_id` |
+| 历史会话已知运行环境实例回填 | `crates/elves-harness/src/instances.rs`：`append_known_backend_instances` |
 | MCP 与 Skills 设置页外壳 | `assets/harness/features/settings/extension-settings-shell.js`：热缓存、作用域键、共享读取、可取消等待、同步结果文案、环境分组图标 |
 | MCP 与 Skills 弹窗字段 | `assets/harness/features/settings/extension-modals-common.js`：字段槽、动态错误、保留字错误、输入绑定、焦点返回 |
 | 动效判定与等待 | `assets/harness/ui/motion.js`：`nowMs`、`canAnimateMotion`、`prefersReducedMotion`、`waitForMotionEnd` |
@@ -41,7 +43,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 会话状态类型 | `assets/harness/session-status.js`：`statusTypeOf`、`isActiveStatusType` |
 | 其他已合并函数 | `core/object-capabilities.js::utf8ByteLength`；`core/action-guards.js::normalizeBackend`；`features/conversation/windowed-transcript.js::textFromParts` |
 
-未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/session_command_guard.rs`（Antigravity 与 Claude 的写命令前导门控、锁序、外部占用探测）、`open_in.rs`（终端打开与释放校验）、`conversation_naming.rs`（命名上下文）。存量重复由首次全量盘点登记，不在本文件维护。
+未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/session_command_guard.rs`（Antigravity 与 Claude 的写命令前导门控、锁序、外部占用探测）、`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）、`open_in.rs`（终端打开与释放校验）、`conversation_naming.rs`（命名上下文）。存量重复由首次全量盘点登记，不在本文件维护。
 
 ## 4. 日常命令与时机
 

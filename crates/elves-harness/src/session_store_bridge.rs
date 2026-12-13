@@ -613,6 +613,29 @@ impl SessionStoreBridge {
         }
     }
 
+    /// 只读检查 `session-store.db` 中是否已存在该会话的 `session_meta` 行（用于热会话纯元数据更新判定，绝不唤醒冷会话读盘）。
+    pub(crate) fn has_session_meta_blocking(&self, session_id: &str) -> bool {
+        match &self.inner.reader {
+            ReadBackend::Dedicated(reader) => reader
+                .lock()
+                .ok()
+                .and_then(|conn| elves_session_store::get_session_meta(&conn, session_id).ok())
+                .flatten()
+                .is_some(),
+            #[cfg(test)]
+            ReadBackend::SharedWriter => self
+                .inner
+                .writer
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    elves_session_store::get_session_meta(guard.store.connection(), session_id).ok()
+                })
+                .flatten()
+                .is_some(),
+        }
+    }
+
     /// ARCH-R21（D7-A）：写前按 SQLite 当前已落盘状态捕获补偿回滚计划（零代次递增、绝不误删既有会话）。
     /// 当无法从只读连接确认写前状态时返回 `None`，宁可跳过也不盲目删除已有会话。
     pub(crate) fn capture_sqlite_rollback_plan_blocking(
@@ -1211,6 +1234,807 @@ fn build_dirty_incremental_patch<'a>(
         dirty_turns,
     }
 }
+
+/// ARCH-R02 阶段 B / ARCH-R21 / ARCH-R25：Claude 与 Antigravity 共用的非删除类单会话同步提交指令。
+pub(crate) enum SessionStoreCommit {
+    UpdateMeta(u64, SessionMetaInput),
+    Incremental(IncrementalMirrorInput),
+}
+
+impl SessionStoreCommit {
+    pub(crate) fn session_id(&self) -> &str {
+        match self {
+            Self::UpdateMeta(_, meta) => meta.session_id.as_str(),
+            Self::Incremental(input) => input.meta.session_id.as_str(),
+        }
+    }
+
+    pub(crate) fn is_meta_only(&self) -> bool {
+        matches!(self, Self::UpdateMeta(_, _))
+    }
+}
+
+/// 供 `conversation_meta_mirror_changed` 进行零拷贝元信息比较的 8 字段元组视图。
+pub(crate) type MetaMirrorKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    u64,
+    u64,
+    &'a str,
+    &'a str,
+);
+
+/// 构建 `session-store.db` 会话元数据入参（ARCH-R25 Claude/Antigravity 共用唯一实现）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_session_store_meta(
+    id: &str,
+    backend: &str,
+    default_backend: &str,
+    instance_id: String,
+    native_id: &str,
+    title: &str,
+    created_at: u64,
+    updated_at: u64,
+) -> SessionMetaInput {
+    let resolved_backend = if backend.is_empty() {
+        default_backend
+    } else {
+        backend
+    };
+    SessionMetaInput::new(
+        id,
+        resolved_backend,
+        instance_id,
+        native_id,
+        title,
+        i64::try_from(created_at).unwrap_or(i64::MAX),
+        i64::try_from(updated_at).unwrap_or(i64::MAX),
+    )
+}
+
+/// 构建镜像与惰性导入载荷（ARCH-R03 D2 选项 A / ARCH-R25 Claude/Antigravity 共用唯一实现）：
+/// 会话库仅存储 4 张核心会话表，因此只传递轮次数组（Token 统计继续走各后端生产真源）。
+pub(crate) fn build_session_store_payload<T: serde::Serialize>(turns: T) -> Value {
+    serde_json::json!({
+        "turns": turns,
+    })
+}
+
+/// 判断单个会话是否有任一影响 `session-store.db` 元数据的字段发生变化（零冷会话唤醒，ARCH-R25 共用）。
+pub(crate) fn conversation_meta_mirror_changed(
+    old: MetaMirrorKey<'_>,
+    new: MetaMirrorKey<'_>,
+) -> bool {
+    old != new
+}
+
+/// Claude 与 Antigravity 会话结构向 `session_store_bridge` 暴露的只读与对账元数据视图（ARCH-R25 共用）。
+pub(crate) trait MirrorConversation {
+    fn mirror_session_meta(&self) -> SessionMetaInput;
+    fn mirror_meta_key(&self) -> MetaMirrorKey<'_>;
+    fn mirror_deleted(&self) -> bool;
+    fn mirror_native_id(&self) -> &str;
+    fn mirror_updated_at(&self) -> u64;
+    fn mirror_loaded_turns(&self) -> Option<SharedTurnVec>;
+    fn mirror_has_unmirrored_dirty(&self) -> bool;
+    fn mirror_reconcile_meta_mut(&mut self) -> ReconcileExistingMeta<'_>;
+}
+
+macro_rules! impl_mirror_conversation {
+    ($ty:ty, $default_backend:literal) => {
+        impl crate::session_store_bridge::MirrorConversation for $ty {
+            fn mirror_session_meta(&self) -> crate::session_store_bridge::SessionMetaInput {
+                crate::session_store_bridge::build_session_store_meta(
+                    &self.id,
+                    &self.backend,
+                    $default_backend,
+                    self.config.instance_id(),
+                    &self.native_id,
+                    &self.title,
+                    self.created_at,
+                    self.updated_at,
+                )
+            }
+
+            fn mirror_meta_key(&self) -> crate::session_store_bridge::MetaMirrorKey<'_> {
+                (
+                    self.title.as_str(),
+                    self.model.as_str(),
+                    self.backend.as_str(),
+                    self.native_id.as_str(),
+                    self.created_at,
+                    self.updated_at,
+                    self.config.distribution.as_str(),
+                    self.config.user.as_str(),
+                )
+            }
+
+            fn mirror_deleted(&self) -> bool {
+                self.deleted
+            }
+
+            fn mirror_native_id(&self) -> &str {
+                &self.native_id
+            }
+
+            fn mirror_updated_at(&self) -> u64 {
+                self.updated_at
+            }
+
+            fn mirror_loaded_turns(&self) -> Option<crate::turn_cache::SharedTurnVec> {
+                self.turns.loaded_arc()
+            }
+
+            fn mirror_has_unmirrored_dirty(&self) -> bool {
+                self.turns.has_unmirrored_dirty()
+            }
+
+            fn mirror_reconcile_meta_mut(
+                &mut self,
+            ) -> crate::session_store_bridge::ReconcileExistingMeta<'_> {
+                crate::session_store_bridge::ReconcileExistingMeta {
+                    updated_at: &mut self.updated_at,
+                    title: &mut self.title,
+                    native_id: &mut self.native_id,
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_mirror_conversation;
+
+/// 校验会话 ID 是否允许走 `session-store.db` 内存快照或只读惰性导出（归属校验 + 排除子代理 + 路径分隔符防御 + 删除屏障）。
+pub(crate) fn is_exportable_session_id(
+    thread_id: &str,
+    owns_id: impl FnOnce(&str) -> bool,
+    is_subagent_id: impl FnOnce(&str) -> bool,
+    deletions: &crate::session_deletion::Store,
+) -> bool {
+    owns_id(thread_id)
+        && !is_subagent_id(thread_id)
+        && !thread_id.contains(['/', '\\'])
+        && !deletions.confirmed_thread(thread_id)
+}
+
+/// ARCH-R01 / ARCH-R25：统一从已发布会话表无锁读取已加载会话主数据快照（绝不唤醒冷会话读盘）。
+pub(crate) fn loaded_memory_snapshot_from_map<C: MirrorConversation>(
+    backend: &'static str,
+    thread_id: &str,
+    owns_id: fn(&str) -> bool,
+    is_subagent_id: fn(&str) -> bool,
+    deletions: &crate::session_deletion::Store,
+    map: &std::collections::BTreeMap<String, C>,
+) -> Option<LoadedSessionMemorySnapshot> {
+    if !is_exportable_session_id(thread_id, owns_id, is_subagent_id, deletions) {
+        return None;
+    }
+    let c = map.get(thread_id)?;
+    if c.mirror_deleted() {
+        return None;
+    }
+    let turns = c.mirror_loaded_turns()?;
+    Some(build_loaded_memory_snapshot(
+        backend,
+        c.mirror_native_id(),
+        c.mirror_updated_at(),
+        turns,
+        c.mirror_has_unmirrored_dirty(),
+    ))
+}
+
+/// 根据修改前快照补齐增量写入所需的对齐基线与兜底 diff（不触碰未加载冷会话，ARCH-R25 共用）。
+pub(crate) fn prepare_dirty_turn_delta(
+    prev: Option<(bool, u64, Option<SharedTurnVec>)>,
+    prev_snapshot_present: bool,
+    turns_arc: &SharedTurnVec,
+    dirty: &mut TurnDirtyLog,
+) -> (Option<usize>, Option<i64>) {
+    match prev {
+        None => {
+            if prev_snapshot_present {
+                dirty.mark_full();
+            }
+            (None, None)
+        }
+        Some((true, _, _)) => {
+            dirty.mark_full();
+            (None, None)
+        }
+        Some((false, old_updated_at, old_turns)) => {
+            let prev_updated_at_ms = Some(i64::try_from(old_updated_at).unwrap_or(i64::MAX));
+            let prev_active_len = old_turns.map(|old_arc| {
+                if dirty.is_empty() && !Arc::ptr_eq(&old_arc, turns_arc) {
+                    dirty.capture_diff_baseline(&old_arc);
+                }
+                count_active_turns(&old_arc)
+            });
+            (prev_active_len, prev_updated_at_ms)
+        }
+    }
+}
+
+/// 为单个已加载会话分配单调内容代次并组装增量提交指令（ARCH-R25 Claude/Antigravity 共用）。
+pub(crate) fn claim_incremental_commit(
+    bridge: &SessionStoreBridge,
+    meta: SessionMetaInput,
+    turns_arc: SharedTurnVec,
+    mut dirty: TurnDirtyLog,
+    prev: Option<(bool, u64, Option<SharedTurnVec>)>,
+    prev_snapshot_present: bool,
+    force_full: bool,
+) -> SessionStoreCommit {
+    let (prev_active_len, prev_updated_at_ms) = if force_full {
+        dirty.mark_full();
+        (None, None)
+    } else {
+        prepare_dirty_turn_delta(prev, prev_snapshot_present, &turns_arc, &mut dirty)
+    };
+    let generation = bridge.next_mirror_generation(&meta.session_id);
+    SessionStoreCommit::Incremental(IncrementalMirrorInput {
+        content_generation: generation,
+        meta,
+        turns: turns_arc,
+        dirty,
+        prev_active_len,
+        prev_updated_at_ms,
+    })
+}
+
+/// 为单个会话分配纯元数据代次并组装 `UpdateMeta` 提交指令（ARCH-R25 Claude/Antigravity 共用）。
+pub(crate) fn claim_update_meta_commit(
+    bridge: &SessionStoreBridge,
+    meta: SessionMetaInput,
+) -> SessionStoreCommit {
+    let generation = bridge.next_mirror_meta_generation(&meta.session_id);
+    SessionStoreCommit::UpdateMeta(generation, meta)
+}
+
+/// ARCH-R21（D7-A）/ ARCH-R25：写前按修改前基线快照与写前 SQLite 状态捕获 1:1 对齐的纯数据补偿计划
+/// （绝不提前递增代次；本次新建删除、已有会话恢复修改前轮次与元数据，绝不删除失败前已存在的数据）。
+pub(crate) fn build_pre_write_rollback_plans<T>(
+    bridge: &SessionStoreBridge,
+    pre_meta_commits: &[SessionStoreCommit],
+    has_prev_snapshot: bool,
+    mut lookup_prev: impl FnMut(&str) -> Option<T>,
+    mut extract_prev: impl FnMut(T) -> (bool, SessionMetaInput, Option<SharedTurnVec>),
+) -> Vec<Option<SessionStoreRollbackPlan>> {
+    let mut plans = Vec::with_capacity(pre_meta_commits.len());
+    for commit in pre_meta_commits {
+        let id = commit.session_id();
+        let is_meta_only = commit.is_meta_only();
+        let plan = if !has_prev_snapshot {
+            bridge.capture_sqlite_rollback_plan_blocking(id, is_meta_only)
+        } else {
+            match lookup_prev(id) {
+                None => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
+                Some(old) => {
+                    let (deleted, meta, loaded_turns) = extract_prev(old);
+                    if deleted {
+                        Some(SessionStoreRollbackPlan::Delete(id.to_owned()))
+                    } else if is_meta_only {
+                        Some(SessionStoreRollbackPlan::RestoreMeta(meta))
+                    } else {
+                        match loaded_turns {
+                            Some(turns) => {
+                                Some(SessionStoreRollbackPlan::RestoreTurns { meta, turns })
+                            }
+                            None => bridge.capture_sqlite_rollback_plan_blocking(id, false),
+                        }
+                    }
+                }
+            }
+        };
+        plans.push(plan);
+    }
+    plans
+}
+
+/// ARCH-R02 阶段 B / ARCH-R21 / ARCH-R25：经单一写入者按顺序同步提交本批非删除变更至 SQLite WAL，
+/// 失败时返回已成功提交条数供调用方精确切片回滚（100% 保持 D7-A 语义）。
+pub(crate) async fn commit_batch_sync_counted(
+    bridge: &Arc<SessionStoreBridge>,
+    commits: Vec<SessionStoreCommit>,
+) -> Result<(), (usize, anyhow::Error)> {
+    let mut committed = 0usize;
+    for commit in commits {
+        let step = match commit {
+            SessionStoreCommit::UpdateMeta(generation, meta) => bridge
+                .commit_update_meta_sync(generation, meta)
+                .await
+                .map(|_| ()),
+            SessionStoreCommit::Incremental(input) => {
+                bridge.commit_incremental_sync(input).await.map(|_| ())
+            }
+        };
+        match step {
+            Ok(()) => committed += 1,
+            Err(err) => return Err((committed, err)),
+        }
+    }
+    Ok(())
+}
+
+/// 同步提交本批非删除变更（不区分部分成功计数，供无需部分回滚的补写路径调用）。
+pub(crate) async fn commit_batch_sync(
+    bridge: &Arc<SessionStoreBridge>,
+    commits: Vec<SessionStoreCommit>,
+) -> anyhow::Result<()> {
+    commit_batch_sync_counted(bridge, commits)
+        .await
+        .map_err(|(_, err)| err)
+}
+
+/// ARCH-R01 / ARCH-R25：从内存中已加载会话构造零深拷贝只读主数据快照（绝不唤醒冷会话读盘）。
+pub(crate) fn build_loaded_memory_snapshot(
+    backend: &'static str,
+    native_id: &str,
+    updated_at: u64,
+    turns: SharedTurnVec,
+    has_unmirrored_turns: bool,
+) -> LoadedSessionMemorySnapshot {
+    LoadedSessionMemorySnapshot {
+        backend,
+        native_id: native_id.to_owned(),
+        updated_at_ms: i64::try_from(updated_at).unwrap_or(i64::MAX),
+        turns,
+        has_unmirrored_turns,
+    }
+}
+
+/// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
+/// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+///
+/// ARCH-R25 Claude/Antigravity 共用只读导出实现：
+/// 统一完成归属校验、子代理过滤与删除屏障核对，同步查找存活会话后立即释放快照；
+/// 内存已加载时借用 `SerializeTurns` 零深拷贝序列化，冷会话在 `spawn_blocking` 中只读旧侧文件
+/// 并按需执行后端纯内存归一化，绝不改写内存或磁盘旧状态。
+pub(crate) async fn export_session_store_snapshot_with_legacy<C: MirrorConversation + Clone>(
+    thread_id: &str,
+    owns_id: fn(&str) -> bool,
+    is_subagent_id: fn(&str) -> bool,
+    deletions: &crate::session_deletion::Store,
+    lookup_conv: impl FnOnce() -> Option<C>,
+    legacy_path_of: impl FnOnce(&C) -> Option<std::path::PathBuf>,
+    normalize_cold: impl FnOnce(&C) -> Option<Box<dyn FnOnce(&mut Vec<Value>) + Send>>,
+) -> Option<(SessionMetaInput, Value)> {
+    if !is_exportable_session_id(thread_id, owns_id, is_subagent_id, deletions) {
+        return None;
+    }
+    let conversation = lookup_conv().filter(|c| !c.mirror_deleted())?;
+    let meta = conversation.mirror_session_meta();
+    let loaded_turns = conversation.mirror_loaded_turns();
+    let payload = if let Some(loaded) = loaded_turns {
+        build_session_store_payload(crate::turn_cache::SerializeTurns(loaded.as_slice()))
+    } else {
+        let path = legacy_path_of(&conversation)?;
+        let normalize = normalize_cold(&conversation);
+        let turns = tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes)
+                .ok()
+                .map(|mut turns| {
+                    if let Some(normalize) = normalize {
+                        normalize(&mut turns);
+                    }
+                    turns
+                }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+        })
+        .await
+        .ok()
+        .flatten()?;
+        build_session_store_payload(&turns)
+    };
+    Some((meta, payload))
+}
+
+/// ARCH-R01 / ARCH-R25：为 Claude / Antigravity 生成统一的无锁内存快照与只读惰性导出入口
+/// （【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；已登记于 `docs/待跟进/架构优化方向索引.md`）】）。
+macro_rules! impl_backend_session_store_readers {
+    (
+        $service:ty,
+        backend = $backend:literal,
+        map = |$snap:ident| $map_expr:expr,
+        legacy_path = |$self_p:ident, $conv_p:ident| $path_expr:expr,
+        normalize_cold = |$conv_n:ident| $norm_expr:expr
+    ) => {
+        impl $service {
+            /// ARCH-R01：无锁读取内存中已加载会话的主数据快照（绝不唤醒冷会话读盘），
+            /// 供 `turnIndex` / `turnsAround` / `hydrateOutput` 在镜像落后时直接返回最新内存窗口。
+            pub(crate) fn loaded_session_store_memory_snapshot(
+                &self,
+                thread_id: &str,
+            ) -> Option<crate::session_store_bridge::LoadedSessionMemorySnapshot> {
+                let $snap = self.saved.read_snapshot();
+                crate::session_store_bridge::loaded_memory_snapshot_from_map(
+                    $backend,
+                    thread_id,
+                    Self::owns_id,
+                    Self::is_subagent_id,
+                    &self.deletions,
+                    $map_expr,
+                )
+            }
+
+            /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
+            /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
+            ///
+            /// 只读导出单个存活会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
+            /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读旧侧文件，绝不改写内存或磁盘旧状态。
+            pub(crate) async fn export_session_store_snapshot(
+                &self,
+                thread_id: &str,
+            ) -> Option<(
+                crate::session_store_bridge::SessionMetaInput,
+                serde_json::Value,
+            )> {
+                let $self_p = self;
+                crate::session_store_bridge::export_session_store_snapshot_with_legacy(
+                    thread_id,
+                    Self::owns_id,
+                    Self::is_subagent_id,
+                    &self.deletions,
+                    || {
+                        let $snap = self.saved.read_snapshot();
+                        ($map_expr).get(thread_id).cloned()
+                    },
+                    |$conv_p| $path_expr,
+                    |$conv_n| $norm_expr,
+                )
+                .await
+            }
+        }
+    };
+}
+pub(crate) use impl_backend_session_store_readers;
+
+/// 启动期两库崩溃窗口对账的归一化单条恢复快照视图（ARCH-R25 Claude/Antigravity 共用）。
+pub(crate) struct ReconcileSnapshotView {
+    pub(crate) session_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) native_id: String,
+    pub(crate) title: String,
+    pub(crate) turn_count: i64,
+    pub(crate) created_at: u64,
+    pub(crate) updated_at: u64,
+    pub(crate) last_turn: Option<Value>,
+    pub(crate) last_status: String,
+}
+
+impl ReconcileSnapshotView {
+    pub(crate) fn default_title(&self) -> String {
+        if self.title.is_empty() {
+            "新会话".to_owned()
+        } else {
+            self.title.clone()
+        }
+    }
+
+    pub(crate) fn resolved_created_at(&self) -> u64 {
+        if self.created_at > 0 {
+            self.created_at
+        } else {
+            self.updated_at
+        }
+    }
+}
+
+/// 启动期对账已有会话的通用元数据提升目标（ARCH-R25 共用）。
+pub(crate) struct ReconcileExistingMeta<'a> {
+    pub(crate) updated_at: &'a mut u64,
+    pub(crate) title: &'a mut String,
+    pub(crate) native_id: &'a mut String,
+}
+
+/// 核对永久删除屏障（含主 `native_id` 与可选历史 `superseded_native_ids`）。
+/// R25-Q2d：对账期间与启动清理统一同时检查主 `native_id` 与历史替代 ID，防止已删会话复活。
+pub(crate) fn is_blocked_by_deletion_barrier(
+    deletions: &crate::session_deletion::Store,
+    instance_id: &str,
+    native_id: &str,
+    superseded_native_ids: &[String],
+) -> bool {
+    (!native_id.is_empty() && deletions.barrier(instance_id, native_id).is_err())
+        || superseded_native_ids
+            .iter()
+            .any(|old| deletions.barrier(instance_id, old).is_err())
+}
+
+/// 对已有存活会话应用 `session-store.db` 通用元数据提升（`updated_at`、`title`、`native_id`），
+/// 返回 `(meta_newer, changed)`。
+pub(crate) fn promote_reconcile_existing_meta(
+    target: ReconcileExistingMeta<'_>,
+    snap: &ReconcileSnapshotView,
+) -> (bool, bool) {
+    let mut changed = false;
+    let meta_newer = snap.updated_at > *target.updated_at;
+    if meta_newer {
+        *target.updated_at = snap.updated_at;
+        changed = true;
+    }
+    if target.title.is_empty() && !snap.title.is_empty() {
+        *target.title = snap.title.clone();
+        changed = true;
+    }
+    if target.native_id.is_empty() && !snap.native_id.is_empty() {
+        *target.native_id = snap.native_id.clone();
+        changed = true;
+    }
+    (meta_newer, changed)
+}
+
+/// 收集已有会话按 `instance_id` 索引的配置映射，供启动期对账新建会话回填环境配置。
+pub(crate) fn collect_existing_instance_configs<'a, C: 'a, K: Clone>(
+    conversations: impl IntoIterator<Item = &'a C>,
+    extract: impl Fn(&C) -> (String, K),
+) -> HashMap<String, K> {
+    conversations.into_iter().map(extract).collect()
+}
+
+/// 遍历指定后端的 `session-store.db` 恢复快照，统一完成 `owns_id` 校验与时间戳/末轮状态提取。
+pub(crate) fn for_each_backend_recovery_snapshot(
+    session_store: &SessionStoreBridge,
+    backend: &str,
+    owns_id: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(ReconcileSnapshotView),
+) {
+    let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking(backend) else {
+        return;
+    };
+    for snap in snapshots {
+        if !owns_id(&snap.meta.session_id) {
+            continue;
+        }
+        let updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
+        let created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
+        let last_turn = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
+        let last_status = last_turn
+            .as_ref()
+            .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
+            .or(snap.last_turn_status.as_deref())
+            .unwrap_or("")
+            .to_owned();
+        visit(ReconcileSnapshotView {
+            session_id: snap.meta.session_id,
+            instance_id: snap.meta.instance_id,
+            native_id: snap.meta.native_id,
+            title: snap.meta.title,
+            turn_count: snap.meta.turn_count,
+            created_at,
+            updated_at,
+            last_turn,
+            last_status,
+        });
+    }
+}
+
+/// 后端启动期两库崩溃窗口对账适配器（ARCH-R25 Claude/Antigravity 共用驱动的差异接口）。
+pub(crate) trait ReconcileBackend {
+    type Conv: MirrorConversation;
+    type Config: Clone;
+
+    fn backend_name(&self) -> &'static str;
+    fn owns_id(id: &str) -> bool;
+    fn collect_configs(&self) -> HashMap<String, Self::Config>;
+    fn fallback_config(&self, instance_id: &str) -> Self::Config;
+    fn get_existing_mut(&mut self, id: &str) -> Option<&mut Self::Conv>;
+    fn existing_barrier_info(conv: &Self::Conv) -> (bool, String, &str, &[String]);
+    fn finish_existing(&mut self, snap: ReconcileSnapshotView, meta_newer: bool) -> bool;
+    fn insert_recovered(&mut self, snap: ReconcileSnapshotView, config: Self::Config);
+}
+
+/// 启动期两库崩溃窗口通用对账驱动（ARCH-R25 Claude/Antigravity 共用唯一实现）：
+/// 统一完成快照遍历、删除屏障拦截、已有会话通用元数据提升与新建会话环境配置回填。
+pub(crate) fn reconcile_backend_from_session_store<B: ReconcileBackend>(
+    backend_state: &mut B,
+    deletions: &crate::session_deletion::Store,
+    session_store: &SessionStoreBridge,
+) -> bool {
+    let existing_configs = backend_state.collect_configs();
+    let backend_name = backend_state.backend_name();
+    let mut metadata_changed = false;
+    for_each_backend_recovery_snapshot(session_store, backend_name, B::owns_id, |snap| {
+        if let Some(existing) = backend_state.get_existing_mut(&snap.session_id) {
+            let (deleted, inst_id, native_id, superseded) = B::existing_barrier_info(existing);
+            if deleted || is_blocked_by_deletion_barrier(deletions, &inst_id, native_id, superseded)
+            {
+                return;
+            }
+            let (meta_newer, promoted) =
+                promote_reconcile_existing_meta(existing.mirror_reconcile_meta_mut(), &snap);
+            metadata_changed |= promoted;
+            metadata_changed |= backend_state.finish_existing(snap, meta_newer);
+        } else {
+            if is_blocked_by_deletion_barrier(deletions, &snap.instance_id, &snap.native_id, &[]) {
+                return;
+            }
+            let config = existing_configs
+                .get(&snap.instance_id)
+                .cloned()
+                .unwrap_or_else(|| backend_state.fallback_config(&snap.instance_id));
+            backend_state.insert_recovered(snap, config);
+            metadata_changed = true;
+        }
+    });
+    metadata_changed
+}
+
+/// 后端启动期公共存储上下文（ARCH-R25 Claude/Antigravity 共用唯一实现）：
+/// 统一打开 `harness.db`、加载域存档、初始化删除屏障与有界正文缓存。
+pub(crate) struct BackendStartupContext<S> {
+    pub(crate) storage: crate::storage::Database,
+    pub(crate) saved: S,
+    pub(crate) deletions: crate::session_deletion::Store,
+    pub(crate) turn_cache: Arc<crate::turn_cache::BoundedTurnCache>,
+}
+
+pub(crate) fn open_backend_startup_context<S: serde::de::DeserializeOwned + Default>(
+    directory: &Path,
+    domain: crate::storage::Domain,
+    backend: &str,
+) -> anyhow::Result<BackendStartupContext<S>> {
+    let storage = crate::storage::Database::open(directory)?;
+    let saved: S = storage.load(domain)?;
+    let deletions = crate::session_deletion::Store::new(directory, backend)?;
+    let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
+    Ok(BackendStartupContext {
+        storage,
+        saved,
+        deletions,
+        turn_cache,
+    })
+}
+
+/// 绑定控制器弱引用并获取当前 Tokio 运行时句柄（无运行时返回 `None`，供各后端 `attach` 共用）。
+pub(crate) fn attach_controller_runtime(
+    slot: &std::sync::OnceLock<Weak<crate::HarnessController>>,
+    controller: Weak<crate::HarnessController>,
+) -> Option<tokio::runtime::Handle> {
+    let _ = slot.set(controller);
+    tokio::runtime::Handle::try_current().ok()
+}
+
+/// 仅测试用：打开独立测试目录内的真实 SQLite `SessionStoreBridge` 并构造后端引擎（直走唯一生产构造路径）。
+#[cfg(test)]
+pub(crate) fn open_backend_for_test<T>(
+    directory: &Path,
+    build: impl FnOnce(&Path, Arc<SessionStoreBridge>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let bridge = Arc::new(SessionStoreBridge::open_in_dir(directory)?);
+    build(directory, bridge)
+}
+
+/// 仅测试用：把已加载会话的标题、删除标记与克隆后的轮次列表摘要出来（绝不唤醒冷会话读盘）。
+#[cfg(test)]
+pub(crate) fn summarize_conversation_memory(
+    title: &str,
+    deleted: bool,
+    turns: Option<SharedTurnVec>,
+) -> (String, bool, Option<Vec<Value>>) {
+    let loaded = turns.map(|arc| arc.iter().map(|t| (**t).clone()).collect());
+    (title.to_owned(), deleted, loaded)
+}
+
+/// 仅测试用：构造并反序列化两库写盘/崩溃窗口单测共用的基准会话对象（支持附带后端特有字段）。
+#[cfg(test)]
+pub(crate) fn build_test_conversation<C: serde::de::DeserializeOwned>(
+    backend: &str,
+    id: &str,
+    native_id: &str,
+    executable: &str,
+    title: &str,
+    model: &str,
+    extra: &[(&str, Value)],
+) -> anyhow::Result<C> {
+    let mut map = serde_json::json!({
+        "backend": backend,
+        "id": id,
+        "nativeId": native_id,
+        "projectId": null,
+        "cwd": "E:/workspace/r21",
+        "linuxCwd": "/mnt/e/workspace/r21",
+        "config": { "distribution": "", "user": "", "executable": executable },
+        "title": title,
+        "model": model,
+        "effort": "high",
+        "createdAt": 1_700_000_000_000u64,
+        "updatedAt": 1_700_000_010_000u64,
+        "pinned": false,
+        "unread": false,
+        "deleted": false,
+        "discovered": false,
+        "turns": [],
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    for (k, v) in extra {
+        map.insert((*k).to_owned(), v.clone());
+    }
+    Ok(serde_json::from_value(Value::Object(map))?)
+}
+
+/// 仅测试用：为 Claude / Antigravity 生成统一的测试构造、建会话落盘、热加载检测与内存摘要辅助方法（消除重复测试样板）。
+#[cfg(test)]
+macro_rules! impl_backend_store_test_helpers {
+    (
+        $service:ty,
+        $conv:ty,
+        backend = $backend:literal,
+        executable = $executable:literal,
+        model = $model:literal,
+        extra = $extra:expr,
+        map = |$snap:ident| $map_expr:expr,
+        save = |$svc:ident, $id_var:ident, $conv_var:ident| $save_expr:expr
+    ) => {
+        impl $service {
+            pub(crate) fn open_for_test(
+                directory: &std::path::Path,
+            ) -> anyhow::Result<std::sync::Arc<Self>> {
+                crate::session_store_bridge::open_backend_for_test(
+                    directory,
+                    Self::new_with_session_store,
+                )
+            }
+
+            pub(crate) fn new_with_session_store(
+                directory: &std::path::Path,
+                session_store: std::sync::Arc<crate::session_store_bridge::SessionStoreBridge>,
+            ) -> anyhow::Result<std::sync::Arc<Self>> {
+                Self::new_with_session_store_and_logger(
+                    directory,
+                    session_store,
+                    Default::default(),
+                )
+            }
+
+            pub(crate) fn test_is_turns_loaded(&self, id: &str) -> Option<bool> {
+                let $snap = self.saved.read_snapshot();
+                ($map_expr).get(id).map(|c| c.turns.is_loaded())
+            }
+
+            pub(crate) async fn test_create_conversation_and_save(
+                &self,
+                id: &str,
+                native_id: &str,
+                title: &str,
+                initial_turn: serde_json::Value,
+            ) -> anyhow::Result<()> {
+                let mut $conv_var: $conv = crate::session_store_bridge::build_test_conversation(
+                    $backend,
+                    id,
+                    native_id,
+                    $executable,
+                    title,
+                    $model,
+                    $extra,
+                )?;
+                $conv_var.turns.push(initial_turn);
+                let $svc = self;
+                let $id_var = id;
+                $save_expr
+            }
+
+            pub(crate) fn test_read_memory_summary(
+                &self,
+                id: &str,
+            ) -> Option<(String, bool, Option<Vec<serde_json::Value>>)> {
+                let $snap = self.saved.read_snapshot();
+                ($map_expr).get(id).map(|c| {
+                    crate::session_store_bridge::summarize_conversation_memory(
+                        &c.title,
+                        c.deleted,
+                        c.turns.loaded_arc(),
+                    )
+                })
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use impl_backend_store_test_helpers;
 
 #[cfg(test)]
 mod tests {

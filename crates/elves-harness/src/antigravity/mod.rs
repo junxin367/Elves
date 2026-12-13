@@ -54,6 +54,7 @@ use self::projection::MappedPermission;
 use self::queue::AntigravityQueue;
 use self::sides::SideConversationState;
 use super::{ApiError, HarnessAuthorization, HarnessController};
+use crate::session_store_bridge::MirrorConversation as _;
 use elves_core::now_ms;
 
 const TURNS_DIR: &str = "antigravity-session-turns";
@@ -1015,6 +1016,38 @@ impl Antigravity {
     }
 }
 
+crate::session_store_bridge::impl_mirror_conversation!(Conversation, "antigravity");
+crate::session_store_bridge::impl_backend_session_store_readers!(
+    Antigravity,
+    backend = "antigravity",
+    map = |snap| &snap.conversations,
+    legacy_path = |svc, c| Some(svc.directory.join(TURNS_DIR).join(format!("{}.json", c.id))),
+    normalize_cold = |c| {
+        let native_id = c.native_id.clone();
+        Some(Box::new(move |turns| {
+            let _ = normalize_loaded_turns(turns, &native_id);
+        }))
+    }
+);
+#[cfg(test)]
+crate::session_store_bridge::impl_backend_store_test_helpers!(
+    Antigravity,
+    Conversation,
+    backend = "antigravity",
+    executable = "C:/bin/agy.exe",
+    model = "gemini-4-neon",
+    extra = &[
+        ("historyLoaded", json!(true)),
+        ("activeTurnId", Value::Null),
+    ],
+    map = |snap| &snap.conversations,
+    save = |svc, id, conv| {
+        let mut saved = svc.saved.lock().await;
+        saved.conversations.insert(id.to_owned(), conv);
+        svc.persist_locked(&mut saved, Some(id)).await
+    }
+);
+
 /// Antigravity 轮次启动/懒加载幂等归一化：清理临时运行态标记、断开计时器、收尾残留 `inProgress` 或被动续跑项，
 /// 并对已终结轮次执行 MEM-001 M6 `dynamicToolCall` 三份重复文本去重（仅在单轮确有变动时触发 COW 写入）。
 /// 返回 `Some((pause_key, is_main_turn_interrupted))` 供有排队消息的活跃会话暂停队列。
@@ -1103,14 +1136,6 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
 }
 
 impl Antigravity {
-    /// 仅测试用：打开独立测试目录内的真实 SQLite `SessionStoreBridge` 并构造 Antigravity 引擎（直走唯一生产构造路径）。
-    #[cfg(test)]
-    pub(crate) fn open_for_test(directory: &Path) -> anyhow::Result<Arc<Self>> {
-        let bridge =
-            Arc::new(crate::session_store_bridge::SessionStoreBridge::open_in_dir(directory)?);
-        Self::new_with_session_store(directory, bridge)
-    }
-
     /// ARCH-R02 复核补充：启动期两库崩溃窗口一次性对账（`session-store.db` 已提交、`harness.db` 元数据未写之间进程退出）。
     ///
     /// 权威裁决规则：
@@ -1125,191 +1150,163 @@ impl Antigravity {
         deletions: &crate::session_deletion::Store,
         session_store: &crate::session_store_bridge::SessionStoreBridge,
     ) -> (HashSet<String>, bool) {
-        let mut recovery_eager_ids = HashSet::new();
-        let mut metadata_changed = false;
-        let Ok(snapshots) = session_store.list_backend_recovery_snapshots_blocking("antigravity")
-        else {
-            return (recovery_eager_ids, false);
-        };
-        if snapshots.is_empty() {
-            return (recovery_eager_ids, false);
+        struct Adapter<'a> {
+            saved: &'a mut SavedStore,
+            recovery_eager_ids: HashSet<String>,
         }
-        let existing_configs: HashMap<String, EnvConfig> = saved
-            .conversations
-            .values()
-            .map(|c| (c.config.instance_id(), c.config.clone()))
-            .collect();
-        for snap in snapshots {
-            let sid = snap.meta.session_id.clone();
-            if !Self::owns_id(&sid) {
-                continue;
-            }
-            let meta_updated_at = u64::try_from(snap.meta.updated_at_ms.max(0)).unwrap_or(0);
-            let meta_created_at = u64::try_from(snap.meta.created_at_ms.max(0)).unwrap_or(0);
-            let last_turn_val = snap.last_turn.as_ref().map(|t| t.as_internal_turn());
-            let last_status = last_turn_val
-                .as_ref()
-                .and_then(|t| elves_protocol_types::TurnRef::new(t).status_str())
-                .or(snap.last_turn_status.as_deref())
-                .unwrap_or("");
-            let has_lingering_passive = last_turn_val.as_ref().is_some_and(|t| {
-                t["items"].as_array().is_some_and(|items| {
-                    items.iter().any(|it| {
-                        it["status"] == "inProgress" && it["type"] != "collabAgentToolCall"
+        impl Adapter<'_> {
+            fn analyze_snap(
+                snap: &crate::session_store_bridge::ReconcileSnapshotView,
+            ) -> (bool, Option<Value>) {
+                let has_lingering_passive = snap.last_turn.as_ref().is_some_and(|t| {
+                    t["items"].as_array().is_some_and(|items| {
+                        items.iter().any(|it| {
+                            it["status"] == "inProgress" && it["type"] != "collabAgentToolCall"
+                        })
                     })
-                })
-            });
-            let needs_interrupt_recovery = last_status == "inProgress" || has_lingering_passive;
-            let derived_outcome = last_turn_val.as_ref().map(|t| {
-                encode_cached_outcome(crate::service_history::latest_turn_outcome(
-                    std::slice::from_ref(t),
-                    false,
-                ))
-            });
+                });
+                let needs_interrupt_recovery =
+                    snap.last_status == "inProgress" || has_lingering_passive;
+                let derived_outcome = snap.last_turn.as_ref().map(|t| {
+                    encode_cached_outcome(crate::service_history::latest_turn_outcome(
+                        std::slice::from_ref(t),
+                        false,
+                    ))
+                });
+                (needs_interrupt_recovery, derived_outcome)
+            }
+        }
+        impl crate::session_store_bridge::ReconcileBackend for Adapter<'_> {
+            type Conv = Conversation;
+            type Config = EnvConfig;
 
-            if let Some(existing) = saved.conversations.get_mut(&sid) {
-                if existing.deleted {
-                    continue;
-                }
-                let inst_id = existing.config.instance_id();
-                if !existing.native_id.is_empty()
-                    && deletions.barrier(&inst_id, &existing.native_id).is_err()
-                {
-                    continue;
-                }
-                let meta_newer = meta_updated_at > existing.updated_at;
-                if meta_newer {
-                    existing.updated_at = meta_updated_at;
-                    metadata_changed = true;
-                }
-                if existing.title.is_empty() && !snap.meta.title.is_empty() {
-                    existing.title = snap.meta.title.clone();
-                    metadata_changed = true;
-                }
-                if existing.native_id.is_empty() && !snap.meta.native_id.is_empty() {
-                    existing.native_id = snap.meta.native_id.clone();
-                    metadata_changed = true;
-                }
+            fn backend_name(&self) -> &'static str {
+                "antigravity"
+            }
+            fn owns_id(id: &str) -> bool {
+                Antigravity::owns_id(id)
+            }
+            fn collect_configs(&self) -> HashMap<String, EnvConfig> {
+                crate::session_store_bridge::collect_existing_instance_configs(
+                    self.saved.conversations.values(),
+                    |c| (c.config.instance_id(), c.config.clone()),
+                )
+            }
+            fn fallback_config(&self, _instance_id: &str) -> EnvConfig {
+                EnvConfig::default()
+            }
+            fn get_existing_mut(&mut self, id: &str) -> Option<&mut Conversation> {
+                self.saved.conversations.get_mut(id)
+            }
+            fn existing_barrier_info(conv: &Conversation) -> (bool, String, &str, &[String]) {
+                // R25-Q2d：统一同时核对主 native_id 与 superseded_native_ids 的删除屏障，防止已删会话复活。
+                (
+                    conv.deleted,
+                    conv.config.instance_id(),
+                    &conv.native_id,
+                    &conv.superseded_native_ids,
+                )
+            }
+            fn finish_existing(
+                &mut self,
+                snap: crate::session_store_bridge::ReconcileSnapshotView,
+                meta_newer: bool,
+            ) -> bool {
+                let (needs_interrupt_recovery, derived_outcome) = Self::analyze_snap(&snap);
+                let Some(existing) = self.saved.conversations.get_mut(&snap.session_id) else {
+                    return false;
+                };
                 if needs_interrupt_recovery {
-                    recovery_eager_ids.insert(sid);
+                    self.recovery_eager_ids.insert(snap.session_id);
+                    false
                 } else if let Some(outcome) = derived_outcome
                     && (meta_newer
                         || existing.active_turn_id.is_some()
                         || existing.last_turn_outcome != outcome)
                 {
                     existing.last_turn_outcome = outcome;
-                    metadata_changed = true;
-                }
-            } else {
-                if !snap.meta.native_id.is_empty()
-                    && deletions
-                        .barrier(&snap.meta.instance_id, &snap.meta.native_id)
-                        .is_err()
-                {
-                    continue;
-                }
-                let config = existing_configs
-                    .get(&snap.meta.instance_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let title = if snap.meta.title.is_empty() {
-                    "新会话".to_owned()
+                    true
                 } else {
-                    snap.meta.title.clone()
-                };
+                    false
+                }
+            }
+            fn insert_recovered(
+                &mut self,
+                snap: crate::session_store_bridge::ReconcileSnapshotView,
+                config: EnvConfig,
+            ) {
+                let (needs_interrupt_recovery, derived_outcome) = Self::analyze_snap(&snap);
+                let title = snap.default_title();
+                let created_at = snap.resolved_created_at();
+                let updated_at = snap.updated_at;
+                let turn_count = snap.turn_count;
+                let sid = snap.session_id;
                 if needs_interrupt_recovery {
-                    recovery_eager_ids.insert(sid.clone());
+                    self.recovery_eager_ids.insert(sid.clone());
                 }
                 let recovered = Conversation {
                     backend: antigravity_backend(),
                     id: sid.clone(),
-                    native_id: snap.meta.native_id.clone(),
-                    project_id: Value::Null,
-                    cwd: String::new(),
-                    linux_cwd: String::new(),
+                    native_id: snap.native_id,
                     config,
                     title,
-                    model: String::new(),
-                    effort: String::new(),
                     permission_mode: Some("default".into()),
-                    permission_revision: 0,
                     available_modes: vec![
                         "default".into(),
                         "accept-edits".into(),
                         "auto".into(),
                         "bypassPermissions".into(),
                     ],
-                    created_at: if meta_created_at > 0 {
-                        meta_created_at
-                    } else {
-                        meta_updated_at
-                    },
-                    updated_at: meta_updated_at,
-                    pinned: false,
-                    unread: false,
-                    deleted: false,
-                    discovered: false,
-                    history_loaded: false,
-                    local_transcript_mtime_ms: 0,
-                    local_transcript_len: 0,
-                    local_projection_version: 0,
-                    observed_checkpoint_step: None,
-                    observed_usage_step: None,
-                    edit_history_head: format!("agy-head-{}", snap.meta.turn_count.max(0)),
-                    token_usage: Value::Null,
-                    goal: Value::Null,
-                    supports_native_goal: None,
-                    supports_native_fork: None,
-                    supports_native_fork_history: None,
-                    supports_native_side: None,
-                    forked_from: None,
-                    side: None,
-                    remote_queue: AntigravityQueue::default(),
-                    active_turn_id: None,
-                    passive_wakeup: PassiveWakeupState::default(),
+                    created_at,
+                    updated_at,
+                    edit_history_head: format!("agy-head-{}", turn_count.max(0)),
                     compaction: json!({ "state": "idle" }),
-                    compaction_model_restore: None,
-                    superseded_native_ids: Vec::new(),
-                    rewound_transcript_len: None,
-                    last_turn_outcome: derived_outcome.unwrap_or(Value::Null),
-                    turns: SharedTurns::default(),
+                    // R25-Q2b：重建 0 轮新会话时与其余 AGY 路径一致，将空结果编码为 Bool(false) 而非 Null。
+                    last_turn_outcome: derived_outcome
+                        .unwrap_or_else(|| encode_cached_outcome(Value::Null)),
+                    ..Conversation::default()
                 };
-                saved.conversations.insert(sid, recovered);
-                metadata_changed = true;
+                self.saved.conversations.insert(sid, recovered);
             }
         }
-        (recovery_eager_ids, metadata_changed)
+        let mut adapter = Adapter {
+            saved,
+            recovery_eager_ids: HashSet::new(),
+        };
+        let metadata_changed = crate::session_store_bridge::reconcile_backend_from_session_store(
+            &mut adapter,
+            deletions,
+            session_store,
+        );
+        (adapter.recovery_eager_ids, metadata_changed)
     }
 
     /// 构造 Antigravity 引擎并挂载必填 `session_store`（ARCH-R02 阶段 C / ARCH-R12）：
     /// 重启期对活跃/排队 `eager` 会话优先从 SQLite WAL 还原最新轮次完成中断收尾，
     /// 仅当 SQLite 尚未入库时才惰性回退只读旧 `{id}.json`（绝不删除或截断既有用户旧文件；用户要求计划退役版本：v0.1.5）。
-    pub(crate) fn new_with_session_store(
-        directory: &Path,
-        session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_session_store_and_logger(
-            directory,
-            session_store,
-            crate::diagnostic_log::DiagnosticLogger::default(),
-        )
-    }
-
     pub(crate) fn new_with_session_store_and_logger(
         directory: &Path,
         session_store: Arc<crate::session_store_bridge::SessionStoreBridge>,
         diagnostic_logger: crate::diagnostic_log::DiagnosticLogger,
     ) -> anyhow::Result<Arc<Self>> {
-        let storage = crate::storage::Database::open(directory)?;
-        let mut saved: SavedStore = storage.load(crate::storage::Domain::Antigravity)?;
         let turns_dir = directory.join(TURNS_DIR);
-        let deletions = crate::session_deletion::Store::new(directory, "antigravity")?;
+        let ctx = crate::session_store_bridge::open_backend_startup_context::<SavedStore>(
+            directory,
+            crate::storage::Domain::Antigravity,
+            "antigravity",
+        )?;
+        let (storage, mut saved, deletions, turn_cache) =
+            (ctx.storage, ctx.saved, ctx.deletions, ctx.turn_cache);
         let (recovery_eager_ids, mut metadata_changed) =
             Self::reconcile_saved_from_session_store(&mut saved, &deletions, &session_store);
-        let turn_cache = crate::turn_cache::BoundedTurnCache::with_configured_limit();
         // ARCH-R02 阶段 C / MEM-001 M1：启动期仅对重启前活跃、含排队消息或两库崩溃对账需中断收尾的极少数会话立即加载；
         // 其余已完结历史会话一律挂载轻量 `TurnSlot`（0 字节读盘、0 字节 JSON 解析），并可随 LRU 预算自由驱逐。
         for conversation in saved.conversations.values_mut() {
+            // R25-Q2c：与 Claude 一致，启动校验会话 backend 与身份，防止损坏或跨后端记录被改写。
+            anyhow::ensure!(
+                conversation.backend == "antigravity" && Self::owns_id(&conversation.id),
+                "Antigravity 会话类型或身份无效，未改写记录"
+            );
             conversation.remote_queue.recover();
             let eager = conversation.active_turn_id.is_some()
                 || !conversation.remote_queue.messages.is_empty()
@@ -1329,7 +1326,7 @@ impl Antigravity {
                     {
                         conversation.turns = turns.into();
                     } else {
-                        conversation.turns = SharedTurns::unloaded_with_cache(
+                        conversation.turns = unloaded_turns_with_cache(
                             conversation.id.clone(),
                             turn_file.clone(),
                             conversation.native_id.clone(),
@@ -1338,7 +1335,7 @@ impl Antigravity {
                         );
                     }
                 } else {
-                    conversation.turns = SharedTurns::unloaded_with_cache(
+                    conversation.turns = unloaded_turns_with_cache(
                         conversation.id.clone(),
                         turn_file.clone(),
                         conversation.native_id.clone(),
@@ -1375,7 +1372,7 @@ impl Antigravity {
                         metadata_changed = true;
                         if session_store
                             .commit_startup_normalized_turns_blocking(
-                                Self::build_session_store_meta(conversation),
+                                conversation.mirror_session_meta(),
                                 &loaded,
                             )
                             .is_ok()
@@ -1388,14 +1385,13 @@ impl Antigravity {
                 if !keep_unmirrored {
                     let _ = conversation.turns.take_mirror_dirty();
                 }
-                conversation.turns.seed_into_slot(
-                    &conversation.id,
-                    turn_file,
-                    conversation.native_id.clone(),
-                    &turn_cache,
-                    &session_store,
-                    keep_unmirrored,
-                );
+                let id = conversation.id.clone();
+                let native_id = conversation.native_id.clone();
+                conversation
+                    .turns
+                    .seed_into_slot_with(&id, &turn_cache, keep_unmirrored, || {
+                        antigravity_turn_loader(id.clone(), turn_file, native_id, &session_store)
+                    });
             }
             if conversation.active_turn_id.take().is_some() {
                 metadata_changed = true;
@@ -1412,14 +1408,14 @@ impl Antigravity {
                 && !conversation.deleted
             {
                 let inst_id = conversation.config.instance_id();
-                let blocked_by_deletion = (!conversation.native_id.is_empty()
-                    && deletions
-                        .barrier(&inst_id, &conversation.native_id)
-                        .is_err())
-                    || conversation
-                        .superseded_native_ids
-                        .iter()
-                        .any(|old| deletions.barrier(&inst_id, old).is_err());
+                // R25-Q2d：统一核对主 native_id 与 superseded_native_ids 的删除屏障，保留待核对现场。
+                let blocked_by_deletion =
+                    crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                        &deletions,
+                        &inst_id,
+                        &conversation.native_id,
+                        &conversation.superseded_native_ids,
+                    );
                 if !blocked_by_deletion {
                     side.closed = true;
                     side.expired = true;
@@ -1550,8 +1546,9 @@ impl Antigravity {
     }
 
     pub(crate) fn attach(self: &Arc<Self>, controller: Weak<HarnessController>) {
-        let _ = self.controller.set(controller);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) =
+            crate::session_store_bridge::attach_controller_runtime(&self.controller, controller)
+        else {
             return;
         };
         let weak = Arc::downgrade(self);
@@ -2346,10 +2343,23 @@ impl Antigravity {
             let (pre_meta_commits, delete_ids) =
                 self.claim_session_store_commits(&bridge, &prev_snapshot, saved, touched_turn_id);
             post_meta_delete_ids = delete_ids;
-            rollback_plans =
-                self.build_pre_write_rollback_plans(&bridge, &prev_snapshot, &pre_meta_commits);
+            rollback_plans = crate::session_store_bridge::build_pre_write_rollback_plans(
+                &bridge,
+                &pre_meta_commits,
+                true,
+                |id| prev_snapshot.conversations.get(id),
+                |old| {
+                    (
+                        old.deleted,
+                        old.mirror_session_meta(),
+                        old.turns.loaded_arc(),
+                    )
+                },
+            );
             let pre_count = pre_meta_commits.len();
-            match Self::commit_session_store_sync_counted(&bridge, pre_meta_commits).await {
+            match crate::session_store_bridge::commit_batch_sync_counted(&bridge, pre_meta_commits)
+                .await
+            {
                 Ok(()) => sqlite_pre_committed = pre_count,
                 Err((committed_count, failure)) => {
                     sqlite_pre_committed = committed_count;
@@ -2415,13 +2425,15 @@ impl Antigravity {
             let active = c.effective_active_turn_id().is_some();
             if c.turns.is_loaded() {
                 let turn_file = turns_dir.join(format!("{id}.json"));
-                c.turns.ensure_slot(
-                    id,
-                    turn_file,
-                    c.native_id.clone(),
-                    &self.turn_cache,
-                    &self.session_store,
-                );
+                let native_id = c.native_id.clone();
+                c.turns.ensure_slot_with(id, &self.turn_cache, || {
+                    antigravity_turn_loader(
+                        id.to_owned(),
+                        turn_file,
+                        native_id,
+                        &self.session_store,
+                    )
+                });
                 c.turns.commit_to_slot(active);
             }
         }
@@ -2472,70 +2484,25 @@ impl Antigravity {
         }
     }
 
-    fn build_session_store_meta(c: &Conversation) -> crate::session_store_bridge::SessionMetaInput {
-        let backend = if c.backend.is_empty() {
-            "antigravity"
-        } else {
-            c.backend.as_str()
-        };
-        crate::session_store_bridge::SessionMetaInput::new(
-            c.id.clone(),
-            backend,
-            c.config.instance_id(),
-            c.native_id.clone(),
-            c.title.clone(),
-            i64::try_from(c.created_at).unwrap_or(i64::MAX),
-            i64::try_from(c.updated_at).unwrap_or(i64::MAX),
-        )
-    }
-
-    /// 构建镜像与惰性导入载荷：ARCH-R03（D2 选项 A）移除 `session_token_ledger` 后，
-    /// 会话库仅存储 4 张核心会话表，因此只传递轮次数组（Antigravity Token 统计继续走 `antigravity-metrics` 生产真源）。
-    fn build_session_store_payload<T: Serialize>(turns: T) -> Value {
-        json!({
-            "turns": turns,
-        })
-    }
-
-    /// 判断单个 Antigravity 会话是否有任一影响 `session-store.db` 元数据的字段发生变化（零冷会话唤醒）。
-    fn conversation_meta_mirror_changed(old: &Conversation, new: &Conversation) -> bool {
-        old.title != new.title
-            || old.model != new.model
-            || old.backend != new.backend
-            || old.native_id != new.native_id
-            || old.created_at != new.created_at
-            || old.updated_at != new.updated_at
-            || old.config.distribution != new.config.distribution
-            || old.config.user != new.config.user
-    }
-
     /// ARCH-R02 阶段 B / ARCH-R21：领走本批待提交至 `session-store.db` 的非删除类增量轮次与纯元数据变更，
     /// 同时独立收集 `post_meta_delete_ids`（不提前分配删除代次，待 `harness.db` 确认落盘成功后再执行删除）。
-    fn claim_incremental_session_commit(
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        id: &str,
+    fn claim_loaded_incremental(
+        bridge: &crate::session_store_bridge::SessionStoreBridge,
         c: &mut Conversation,
         prev: Option<&Conversation>,
         force_full: bool,
-    ) -> Option<AntigravitySessionCommit> {
+    ) -> Option<crate::session_store_bridge::SessionStoreCommit> {
         let turns_arc = c.turns.loaded_arc()?;
-        let mut dirty = c.turns.take_mirror_dirty();
-        let (prev_active_len, prev_updated_at_ms) = if force_full {
-            dirty.mark_full();
-            (None, None)
-        } else {
-            prepare_antigravity_dirty_delta(prev, &turns_arc, &mut dirty)
-        };
-        let generation = bridge.next_mirror_generation(id);
-        Some(AntigravitySessionCommit::Incremental(
-            crate::session_store_bridge::IncrementalMirrorInput {
-                content_generation: generation,
-                meta: Self::build_session_store_meta(c),
-                turns: turns_arc,
-                dirty,
-                prev_active_len,
-                prev_updated_at_ms,
-            },
+        let dirty = c.turns.take_mirror_dirty();
+        let prev_info = prev.map(|old| (old.deleted, old.updated_at, old.turns.loaded_arc()));
+        Some(crate::session_store_bridge::claim_incremental_commit(
+            bridge,
+            c.mirror_session_meta(),
+            turns_arc,
+            dirty,
+            prev_info,
+            true,
+            force_full,
         ))
     }
 
@@ -2545,7 +2512,10 @@ impl Antigravity {
         prev: &SavedStore,
         current: &mut SavedStore,
         touched_turn_id: Option<&str>,
-    ) -> (Vec<AntigravitySessionCommit>, Vec<String>) {
+    ) -> (
+        Vec<crate::session_store_bridge::SessionStoreCommit>,
+        Vec<String>,
+    ) {
         let mut commits = Vec::new();
         let mut delete_ids = BTreeSet::new();
         for (id, old) in &prev.conversations {
@@ -2568,13 +2538,8 @@ impl Antigravity {
             && !delete_ids.contains(tid)
             && let Some(c) = current.conversations.get_mut(tid)
             && !c.deleted
-            && let Some(commit) = Self::claim_incremental_session_commit(
-                bridge,
-                tid,
-                c,
-                prev.conversations.get(tid),
-                false,
-            )
+            && let Some(commit) =
+                Self::claim_loaded_incremental(bridge, c, prev.conversations.get(tid), false)
         {
             commits.push(commit);
             mirrored_incremental_ids.insert(tid.to_owned());
@@ -2589,125 +2554,46 @@ impl Antigravity {
             }
             match prev.conversations.get(id) {
                 None => {
-                    if let Some(commit) =
-                        Self::claim_incremental_session_commit(bridge, id, c, None, true)
-                    {
+                    if let Some(commit) = Self::claim_loaded_incremental(bridge, c, None, true) {
                         commits.push(commit);
                     }
                 }
                 Some(old) if old.deleted => {
-                    if let Some(commit) =
-                        Self::claim_incremental_session_commit(bridge, id, c, None, true)
-                    {
+                    if let Some(commit) = Self::claim_loaded_incremental(bridge, c, None, true) {
                         commits.push(commit);
                     }
                 }
                 Some(old) if c.turns.has_unmirrored_dirty() => {
                     if let Some(commit) =
-                        Self::claim_incremental_session_commit(bridge, id, c, Some(old), false)
+                        Self::claim_loaded_incremental(bridge, c, Some(old), false)
                     {
                         commits.push(commit);
                     }
                 }
-                Some(old) if Self::conversation_meta_mirror_changed(old, c) => {
-                    let generation = bridge.next_mirror_meta_generation(id);
-                    let meta = Self::build_session_store_meta(c);
-                    commits.push(AntigravitySessionCommit::UpdateMeta(generation, meta));
+                Some(old)
+                    if crate::session_store_bridge::conversation_meta_mirror_changed(
+                        old.mirror_meta_key(),
+                        c.mirror_meta_key(),
+                    ) =>
+                {
+                    // 对齐 Claude 热会话纯元数据更新策略：已加载于内存但尚未入库的旧 `{id}.json` 热会话
+                    // 在仅更新元数据时顺带全量补入库；已入库热会话与未加载冷会话仅更新元数据（绝不唤醒冷会话）。
+                    if c.turns.loaded_arc().is_some() && !bridge.has_session_meta_blocking(id) {
+                        if let Some(commit) = Self::claim_loaded_incremental(bridge, c, None, true)
+                        {
+                            commits.push(commit);
+                        }
+                    } else {
+                        commits.push(crate::session_store_bridge::claim_update_meta_commit(
+                            bridge,
+                            c.mirror_session_meta(),
+                        ));
+                    }
                 }
                 Some(_) => {}
             }
         }
         (commits, delete_ids.into_iter().collect())
-    }
-
-    /// ARCH-R21（D7-A）：在提交 `session-store.db` 之前，按修改前基线快照与写前 SQLite 状态捕获纯数据补偿计划
-    /// （绝不提前递增代次，且与 `pre_meta_commits` 按下标 1:1 严格对齐）：
-    /// 本次新建删除、已有会话恢复修改前轮次与元数据，绝不删除失败前已存在的数据。
-    fn build_pre_write_rollback_plans(
-        &self,
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        prev: &SavedStore,
-        pre_meta_commits: &[AntigravitySessionCommit],
-    ) -> Vec<Option<crate::session_store_bridge::SessionStoreRollbackPlan>> {
-        use crate::session_store_bridge::SessionStoreRollbackPlan;
-
-        let mut plans = Vec::with_capacity(pre_meta_commits.len());
-        for commit in pre_meta_commits {
-            let (id, is_meta_only) = match commit {
-                AntigravitySessionCommit::Incremental(input) => {
-                    (input.meta.session_id.as_str(), false)
-                }
-                AntigravitySessionCommit::UpdateMeta(_, meta) => (meta.session_id.as_str(), true),
-            };
-            let plan = match prev.conversations.get(id) {
-                None => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
-                Some(old) if old.deleted => Some(SessionStoreRollbackPlan::Delete(id.to_owned())),
-                Some(old) if is_meta_only => Some(SessionStoreRollbackPlan::RestoreMeta(
-                    Self::build_session_store_meta(old),
-                )),
-                Some(old) => match old.turns.loaded_arc() {
-                    Some(turns_arc) => Some(SessionStoreRollbackPlan::RestoreTurns {
-                        meta: Self::build_session_store_meta(old),
-                        turns: turns_arc,
-                    }),
-                    None => bridge.capture_sqlite_rollback_plan_blocking(id, false),
-                },
-            };
-            plans.push(plan);
-        }
-        plans
-    }
-
-    /// ARCH-R02 阶段 B / ARCH-R21 主写提交：经单一写入者同步原子落盘本批非删除变更至 SQLite WAL。
-    async fn commit_session_store_sync_counted(
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        commits: Vec<AntigravitySessionCommit>,
-    ) -> Result<(), (usize, anyhow::Error)> {
-        let mut committed = 0usize;
-        for commit in commits {
-            let step = match commit {
-                AntigravitySessionCommit::UpdateMeta(generation, meta) => bridge
-                    .commit_update_meta_sync(generation, meta)
-                    .await
-                    .map(|_| ()),
-                AntigravitySessionCommit::Incremental(input) => {
-                    bridge.commit_incremental_sync(input).await.map(|_| ())
-                }
-            };
-            match step {
-                Ok(()) => committed += 1,
-                Err(err) => return Err((committed, err)),
-            }
-        }
-        Ok(())
-    }
-
-    /// ARCH-R01：无锁读取内存中已加载 Antigravity 会话的主数据快照（绝不唤醒冷会话读盘），
-    /// 供 `turnIndex` / `turnsAround` / `hydrateOutput` 在镜像落后时直接返回最新内存窗口。
-    pub(crate) fn loaded_session_store_memory_snapshot(
-        &self,
-        thread_id: &str,
-    ) -> Option<crate::session_store_bridge::LoadedSessionMemorySnapshot> {
-        if !Self::owns_id(thread_id)
-            || Self::is_subagent_id(thread_id)
-            || thread_id.contains(['/', '\\'])
-            || self.deletions.confirmed_thread(thread_id)
-        {
-            return None;
-        }
-        let snapshot = self.saved.read_snapshot();
-        let c = snapshot.conversations.get(thread_id)?;
-        if c.deleted {
-            return None;
-        }
-        let turns = c.turns.loaded_arc()?;
-        Some(crate::session_store_bridge::LoadedSessionMemorySnapshot {
-            backend: "antigravity",
-            native_id: c.native_id.clone(),
-            updated_at_ms: i64::try_from(c.updated_at).unwrap_or(i64::MAX),
-            turns,
-            has_unmirrored_turns: c.turns.has_unmirrored_dirty(),
-        })
     }
 
     /// 对 `/api/read/turnsAround` 从 `session-store.db` 读出的 Antigravity 轮次执行与 `displayed_turn` 同款展示投影与清洗：
@@ -2795,116 +2681,6 @@ impl Antigravity {
         self.persist_locked(&mut saved, Some(id)).await
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_is_turns_loaded(&self, id: &str) -> Option<bool> {
-        self.saved
-            .read_snapshot()
-            .conversations
-            .get(id)
-            .map(|c| c.turns.loaded_arc().is_some())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_create_conversation_and_save(
-        &self,
-        id: &str,
-        native_id: &str,
-        title: &str,
-        initial_turn: Value,
-    ) -> anyhow::Result<()> {
-        let mut conv: Conversation = serde_json::from_value(json!({
-            "backend": "antigravity",
-            "id": id,
-            "nativeId": native_id,
-            "projectId": null,
-            "cwd": "E:/workspace/r21",
-            "linuxCwd": "/mnt/e/workspace/r21",
-            "config": { "distribution": "", "user": "", "executable": "C:/bin/agy.exe" },
-            "title": title,
-            "model": "gemini-4-neon",
-            "effort": "high",
-            "createdAt": 1_700_000_000_000u64,
-            "updatedAt": 1_700_000_010_000u64,
-            "pinned": false,
-            "unread": false,
-            "deleted": false,
-            "discovered": false,
-            "historyLoaded": true,
-            "activeTurnId": null,
-            "turns": []
-        }))?;
-        conv.turns.push(initial_turn);
-        let mut saved = self.saved.lock().await;
-        saved.conversations.insert(id.to_owned(), conv);
-        self.persist_locked(&mut saved, Some(id)).await
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_read_memory_summary(
-        &self,
-        id: &str,
-    ) -> Option<(String, bool, Option<Vec<Value>>)> {
-        self.saved.read_snapshot().conversations.get(id).map(|c| {
-            let loaded = c
-                .turns
-                .loaded_arc()
-                .map(|arc| arc.iter().map(|t| (**t).clone()).collect());
-            (c.title.clone(), c.deleted, loaded)
-        })
-    }
-
-    /// 【向后兼容惰性导入（用户要求计划退役版本：v0.1.5 移除旧 `{id}.json` 兼容读；
-    /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    ///
-    /// 只读导出单个存活 Antigravity 会话的规范化快照供首次访问只读端点时按需导入 `session-store.db`：
-    /// 内存已加载时直接读取发布快照，冷会话在 `spawn_blocking` 中只读侧文件并做纯内存归一化，
-    /// 绝不改写内存或磁盘旧状态。
-    pub(crate) async fn export_session_store_snapshot(
-        &self,
-        thread_id: &str,
-    ) -> Option<(crate::session_store_bridge::SessionMetaInput, Value)> {
-        if !Self::owns_id(thread_id)
-            || Self::is_subagent_id(thread_id)
-            || thread_id.contains(['/', '\\'])
-            || self.deletions.confirmed_thread(thread_id)
-        {
-            return None;
-        }
-        let conversation = {
-            let snapshot = self.saved.read_snapshot();
-            let c = snapshot.conversations.get(thread_id)?;
-            if c.deleted {
-                return None;
-            }
-            c.clone()
-        };
-        let payload = if let Some(loaded) = conversation.turns.loaded_arc() {
-            Self::build_session_store_payload(crate::turn_cache::SerializeTurns(loaded.as_slice()))
-        } else {
-            let path = self
-                .directory
-                .join(TURNS_DIR)
-                .join(format!("{}.json", conversation.id));
-            let native_id = conversation.native_id.clone();
-            let turns = tokio::task::spawn_blocking(move || match std::fs::read(&path) {
-                Ok(bytes) => serde_json::from_slice::<Vec<Value>>(&bytes)
-                    .ok()
-                    .map(|mut turns| {
-                        let _ = normalize_loaded_turns(&mut turns, &native_id);
-                        turns
-                    }),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-                Err(_) => None,
-            })
-            .await
-            .ok()
-            .flatten()?;
-            Self::build_session_store_payload(&turns)
-        };
-        let meta = Self::build_session_store_meta(&conversation);
-        Some((meta, payload))
-    }
-
     async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         if self.deletions.confirmed_thread(id) {
             return Err(error(410, "Antigravity 会话已永久删除"));
@@ -2931,56 +2707,19 @@ impl Antigravity {
         environments: &[super::preferences::Environment],
         instances: &mut Vec<super::instances::Instance>,
     ) {
-        // 用户要求 WSL 改名或移除后，旧 WSL 实例直接不显示：
-        // 历史会话所属 WSL 发行版已不在当前检测到的环境中时直接跳过，不回填幽灵实例；
-        // 本机默认槽位及仍存在于当前系统中的 WSL 发行版维持原有历史会话状态标注。
         let saved = self.saved.read_snapshot();
-        for c in saved.conversations.values().filter(|c| !c.deleted) {
-            if c.config.validate().is_err() {
-                continue;
-            }
-            if !c.config.is_local()
-                && !environments.iter().any(|env| {
-                    !env.distribution.is_empty()
-                        && env
-                            .distribution
-                            .eq_ignore_ascii_case(&c.config.distribution)
-                })
-            {
-                continue;
-            }
-            let inst_id = c.config.instance_id();
-            if let Some(existing) = instances.iter_mut().find(|item| item.id == inst_id) {
-                // 本机默认槽位暂未检测到可执行文件但存在历史会话时，保留未安装状态以允许一键安装，并标注历史会话提示。
-                if !existing.installed {
-                    existing.status = "已有会话，环境暂未检测到".into();
-                }
-                continue;
-            }
-            instances.push(super::instances::Instance {
-                id: inst_id,
-                backend: "antigravity".into(),
-                label: super::instances::label(
-                    "antigravity",
-                    &c.config.distribution,
-                    &c.config.user,
-                ),
-                environment_id: if c.config.is_local() {
-                    "local".into()
-                } else {
-                    format!("wsl:{}", c.config.distribution)
-                },
-                distribution: c.config.distribution.clone(),
-                user: c.config.user.clone(),
-                executable: c.config.executable.clone(),
-                // 非本机（如暂未启动的 WSL）已有历史会话保留项并非未安装默认槽位，保持 installed=true 以便查看历史或关闭显示。
-                installed: !c.config.is_local(),
-                ready: false,
-                status: "已有会话，环境暂未检测到".into(),
-                legacy_default: false,
-                connection_modes: vec![],
-            });
-        }
+        use crate::instances::KnownInstanceConfigSource as _;
+        super::instances::append_known_backend_instances(
+            "antigravity",
+            None,
+            saved
+                .conversations
+                .values()
+                .filter(|c| !c.deleted)
+                .filter_map(|c| c.config.known_instance_config()),
+            environments,
+            instances,
+        );
         // 用户要求（2026-12-05）：agy 更新不向用户显示任何提示（更新中、成功、失败都不显示），只写诊断日志，
         // 所以这里不要把更新状态拼进实例状态；后续如需交互由用户另行设计。
     }
@@ -4071,32 +3810,6 @@ pub(super) fn project_antigravity_displayed_turn_with_edit(
         turn,
         crate::public_sanitize::SanitizeProfile::Strict,
     );
-}
-
-/// Antigravity 阶段 B 待经单一写入者同步原子落盘至 `session-store.db` 的非删除类单条提交指令。
-enum AntigravitySessionCommit {
-    UpdateMeta(u64, crate::session_store_bridge::SessionMetaInput),
-    Incremental(crate::session_store_bridge::IncrementalMirrorInput),
-}
-
-/// 根据修改前快照补齐 Antigravity 增量写入所需的对齐基线与兜底 diff（不触碰未加载冷会话）。
-fn prepare_antigravity_dirty_delta(
-    prev: Option<&Conversation>,
-    turns_arc: &crate::turn_cache::SharedTurnVec,
-    dirty: &mut crate::session_store_bridge::TurnDirtyLog,
-) -> (Option<usize>, Option<i64>) {
-    let Some(old) = prev.filter(|c| !c.deleted) else {
-        dirty.mark_full();
-        return (None, None);
-    };
-    let prev_updated_at_ms = Some(i64::try_from(old.updated_at).unwrap_or(i64::MAX));
-    let prev_active_len = old.turns.loaded_arc().map(|old_arc| {
-        if dirty.is_empty() && !Arc::ptr_eq(&old_arc, turns_arc) {
-            dirty.capture_diff_baseline(&old_arc);
-        }
-        crate::session_store_bridge::count_active_turns(&old_arc)
-    });
-    (prev_active_len, prev_updated_at_ms)
 }
 
 /// 安装升级检查辅助：判断存档中是否存在正在执行的 Antigravity 会话。

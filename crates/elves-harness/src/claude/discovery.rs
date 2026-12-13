@@ -164,7 +164,8 @@ impl Claude {
                     c.config.instance_id() == config_owned.instance_id()
                         && c.discovered
                         && !c.deleted
-                        && (c.turns.has_any_content(
+                        && (store::conversation_has_any_content(
+                            &c.turns,
                             &service.directory,
                             &c.id,
                             &service.session_store,
@@ -190,7 +191,8 @@ impl Claude {
                             && c.discovered
                             && !c.deleted
                             && c.native_title.is_empty()
-                            && !c.turns.has_any_content(
+                            && !store::conversation_has_any_content(
+                                &c.turns,
                                 &service.directory,
                                 &c.id,
                                 &service.session_store,

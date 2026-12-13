@@ -195,7 +195,7 @@
       "maxByScope": {
         "frontend-prod": 1065,
         "frontend-test": 11728,
-        "rust-prod": 9262,
+        "rust-prod": 8870,
         "rust-test": 843
       },
       "metricCommit": "b60a43cce14e98fdcc983a1ea21293f18ea5b7dd",
