@@ -3,34 +3,52 @@
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import crypto from "node:crypto";
 import http from "node:http";
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { CdpClient, createWsFrameDecoder, encodeWsTextFrame } from "./harness-browser-cdp.mjs";
-import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import {
+  buildCompletedActionReply,
+  buildMockSidebarResponse,
+  buildMockThreadView,
+  completeMockSendAction,
+  createMockSideThread,
+  createMockThread,
+  createMockTurn,
+  findChromiumExecutable,
+  openIsolatedCdpPage,
+  readJsonRequestBody,
+  startHarnessMockServer,
+  waitForPageCondition,
+} from "./conversation-pane-parity-helpers.mjs";
+import { launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
 
-async function findChromiumExecutable() {
-  return findHeadlessBrowserExecutable();
+function waitForCondition(cdp, condition, { timeoutMs = 6000, onTimeout = null } = {}) {
+  return waitForPageCondition(cdp, condition, { timeoutMs, intervalMs: 15, onTimeout });
 }
 
-async function waitForCondition(cdp, condition, { timeoutMs = 6000, onTimeout = null } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = typeof condition === "function" ? await condition() : await cdp.eval(condition);
-    if (value) return value;
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  if (typeof onTimeout === "function") {
-    throw new Error(await onTimeout());
-  }
-  const label = typeof condition === "function" ? condition.toString() : String(condition);
-  throw new Error(`等待真实页面条件超时：${label}\nexceptions=${JSON.stringify(cdp.exceptions)}`);
+async function startInlineFixtureServer(routes, { notFoundBody } = {}) {
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    const entry = routes[urlPath];
+    if (entry) {
+      res.writeHead(200, { "content-type": entry.contentType });
+      res.end(entry.body);
+      return;
+    }
+    await serveHarnessStaticAsset(res, urlPath, notFoundBody === undefined ? { assetRoot } : { assetRoot, notFoundBody });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    server,
+    port,
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
 }
 
 async function waitTwoFrames(cdp) {
@@ -393,9 +411,7 @@ async function startHarnessServer() {
       return;
     }
     if (reqUrl.pathname.startsWith("/api/")) {
-      let bodyText = "";
-      for await (const chunk of req) bodyText += chunk.toString("utf8");
-      const body = bodyText ? JSON.parse(bodyText) : {};
+      const body = await readJsonRequestBody(req);
       apiHits.push({ path: reqUrl.pathname, body });
 
       if (reqUrl.pathname === "/api/read/thread") {
@@ -470,7 +486,7 @@ async function startHarnessServer() {
 
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
-  return { server, origin: `http://127.0.0.1:${port}`, apiHits, mockState };
+  return { server, origin: `http://127.0.0.1:${port}`, apiHits, mockState, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
 let sharedBrowserExe = null;
@@ -495,31 +511,8 @@ describe("conversation-pane-dom", () => {
     await target.close();
   });
 
-  async function openIsolatedBrowserPage({ width = 1280, height = 860 } = {}) {
-    const page = await sharedBrowser.openIsolatedPage();
-    const cdp = new CdpClient(page.pageWsUrl);
-    try {
-      await cdp.send("Page.enable");
-      await cdp.send("Runtime.enable");
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width,
-        height,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-    } catch (err) {
-      cdp.close();
-      await page.close();
-      throw err;
-    }
-
-    return {
-      cdp,
-      async close() {
-        cdp.close();
-        await page.close();
-      },
-    };
+  function openIsolatedBrowserPage({ width = 1280, height = 860 } = {}) {
+    return openIsolatedCdpPage(sharedBrowser, { width, height });
   }
 
   test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边回收、Esc 隔离、连接去重与缺失重查", async t => {
@@ -1008,143 +1001,95 @@ describe("conversation-pane-dom", () => {
   // ---- 真实 index.html 端到端验收（阶段 B1：主会话面板实例 + 侧边同线程切换 + PC 与手机双宽度） ----
 
   async function startRealAppMockServer() {
-    const wsClients = new Set();
     const apiLog = [];
+    const initialThreads = [
+      createMockThread({
+        id: "thread-parent-1",
+        title: "父主会话 A",
+        cwd: "/workspace/demo",
+        capabilities: { subagents: true, sideThreads: true, goalComposer: true, compact: true },
+        turns: [
+          createMockTurn({
+            id: "p-turn-1",
+            userId: "p-u1",
+            userText: "父会话问题",
+            agentId: "p-a1",
+            agentText: "父主会话正文 A",
+          }),
+        ],
+      }),
+      createMockThread({
+        id: "thread-slow-1",
+        title: "慢加载会话 S",
+        cwd: "/workspace/demo",
+        turns: [createMockTurn({ id: "s-turn-1", agentId: "s-a1", agentText: "慢会话旧回包内容（不得串入父主会话）" })],
+      }),
+      createMockSideThread({
+        id: "side-shared-1",
+        title: "共享侧边线程 X",
+        parentThreadId: "thread-parent-1",
+        cwd: "/workspace/demo",
+        turns: [
+          createMockTurn({
+            id: "side-turn-1",
+            userId: "side-u1",
+            userText: "侧边提问",
+            agentId: "side-a1",
+            agentText: "侧边初始回复",
+          }),
+        ],
+      }),
+    ];
     const state = {
       slowDelayMs: 360,
       slowStarted: 0,
       slowDelivered: 0,
-      threads: new Map([
-        [
-          "thread-parent-1",
-          {
-            id: "thread-parent-1",
-            title: "父主会话 A",
-            backend: "codex",
-            instanceId: "codex:local",
-            cwd: "/workspace/demo",
-            model: "gpt-5.4",
-            reasoningEffort: "medium",
-            status: { type: "idle" },
-            hasUnreadTurn: false,
-            readOnly: false,
-            ephemeral: false,
-            capabilities: { subagents: true, sideThreads: true, goalComposer: true, compact: true },
-            turns: [
-              {
-                id: "p-turn-1",
-                status: "completed",
-                items: [
-                  { id: "p-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "父会话问题" }] },
-                  { id: "p-a1", type: "agentMessage", status: "completed", text: "父主会话正文 A" },
-                ],
-              },
-            ],
-          },
-        ],
-        [
-          "thread-slow-1",
-          {
-            id: "thread-slow-1",
-            title: "慢加载会话 S",
-            backend: "codex",
-            instanceId: "codex:local",
-            cwd: "/workspace/demo",
-            model: "gpt-5.4",
-            reasoningEffort: "medium",
-            status: { type: "idle" },
-            hasUnreadTurn: false,
-            readOnly: false,
-            ephemeral: false,
-            capabilities: { subagents: true, sideThreads: true },
-            turns: [
-              {
-                id: "s-turn-1",
-                status: "completed",
-                items: [{ id: "s-a1", type: "agentMessage", status: "completed", text: "慢会话旧回包内容（不得串入父主会话）" }],
-              },
-            ],
-          },
-        ],
-        [
-          "side-shared-1",
-          {
-            id: "side-shared-1",
-            title: "共享侧边线程 X",
-            viewKind: "side",
-            parentThreadId: "thread-parent-1",
-            backend: "codex",
-            instanceId: "codex:local",
-            cwd: "/workspace/demo",
-            model: "gpt-5.4",
-            reasoningEffort: "medium",
-            status: { type: "idle" },
-            hasUnreadTurn: false,
-            readOnly: false,
-            ephemeral: false,
-            sideHistoryVersion: 1,
-            capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true },
-            turns: [
-              {
-                id: "side-turn-1",
-                status: "completed",
-                items: [
-                  { id: "side-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "侧边提问" }] },
-                  { id: "side-a1", type: "agentMessage", status: "completed", text: "侧边初始回复" },
-                ],
-              },
-            ],
-          },
-        ],
-      ]),
+      threads: new Map(initialThreads.map(entry => [entry.id, entry])),
     };
 
-    function buildThreadView(entry) {
-      const { turns: _t, ...rest } = entry;
-      return { ...rest };
+    function buildSharedSettingsSnapshot() {
+      return {
+        revision: state.sharedSettingsRevision ?? 1,
+        epoch: state.sharedSettingsEpoch || "real-app-shared-epoch-1",
+        instanceRevision: state.sharedInstanceRevision ?? 0,
+        stored: {},
+        settings: {
+          conversationWidth: 950,
+          projectThreadLimit: 5,
+          sessionTypes: {
+            codex: true,
+            claude: state.claudeSessionsEnabled === true,
+            antigravity: state.antigravitySessionsEnabled === true,
+          },
+          sessionInstances: state.sharedSessionInstances || {
+            "codex:local": true,
+            ...(state.claudeSessionsEnabled === true ? { "claude:wsl:test": true } : {}),
+            ...(state.antigravitySessionsEnabled === true ? { "antigravity:local": true } : {}),
+          },
+          sessionFilter: "all",
+          sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
+          newChat: state.sharedNewChat || {},
+          notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
+        },
+      };
     }
 
-    function pushEvent(event) {
-      const frame = encodeWsTextFrame(JSON.stringify(event));
-      for (const sock of [...wsClients]) {
-        try {
-          sock.write(frame);
-        } catch {
-          wsClients.delete(sock);
-        }
+    async function resolveSlowThreadRead(threadId, buildBody) {
+      const isSlow = threadId === "thread-slow-1" && state.slowDelayMs > 0;
+      if (isSlow) {
+        state.slowStarted += 1;
+        await new Promise(resolve => setTimeout(resolve, state.slowDelayMs));
       }
+      const entry = state.threads.get(threadId);
+      if (!entry) return { status: 404, body: { message: `unknown thread: ${threadId}` }, isSlow };
+      return { status: 200, body: buildBody(entry), isSlow };
     }
 
     async function handleApi(pathname, body, headers = {}) {
       apiLog.push({ path: pathname, body });
       if (pathname === "/api/session") {
         const sharedEnabled = state.sharedSettingsEnabled === true;
-        const sharedSettings = sharedEnabled
-          ? {
-              revision: state.sharedSettingsRevision ?? 1,
-              epoch: state.sharedSettingsEpoch || "real-app-shared-epoch-1",
-              instanceRevision: state.sharedInstanceRevision ?? 0,
-              stored: {},
-              settings: {
-                conversationWidth: 950,
-                projectThreadLimit: 5,
-                sessionTypes: {
-                  codex: true,
-                  claude: state.claudeSessionsEnabled === true,
-                  antigravity: state.antigravitySessionsEnabled === true,
-                },
-                sessionInstances: state.sharedSessionInstances || {
-                  "codex:local": true,
-                  ...(state.claudeSessionsEnabled === true ? { "claude:wsl:test": true } : {}),
-                  ...(state.antigravitySessionsEnabled === true ? { "antigravity:local": true } : {}),
-                },
-                sessionFilter: "all",
-                sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
-                newChat: state.sharedNewChat || {},
-                notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
-              },
-            }
-          : undefined;
+        const sharedSettings = sharedEnabled ? buildSharedSettingsSnapshot() : undefined;
         return {
           status: 200,
           body: {
@@ -1184,30 +1129,7 @@ describe("conversation-pane-dom", () => {
             status: 200,
             body: {
               ok: true,
-              snapshot: {
-                revision: state.sharedSettingsRevision ?? 1,
-                epoch: state.sharedSettingsEpoch || "real-app-shared-epoch-1",
-                instanceRevision: state.sharedInstanceRevision ?? 0,
-                stored: {},
-                settings: {
-                  conversationWidth: 950,
-                  projectThreadLimit: 5,
-                  sessionTypes: {
-                    codex: true,
-                    claude: state.claudeSessionsEnabled === true,
-                    antigravity: state.antigravitySessionsEnabled === true,
-                  },
-                  sessionInstances: state.sharedSessionInstances || {
-                    "codex:local": true,
-                    ...(state.claudeSessionsEnabled === true ? { "claude:wsl:test": true } : {}),
-                    ...(state.antigravitySessionsEnabled === true ? { "antigravity:local": true } : {}),
-                  },
-                  sessionFilter: "all",
-                  sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
-                  newChat: state.sharedNewChat || {},
-                  notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
-                },
-              },
+              snapshot: buildSharedSettingsSnapshot(),
             },
           };
         }
@@ -1238,37 +1160,30 @@ describe("conversation-pane-dom", () => {
       if (pathname === "/api/read/sidebar") {
         const parent = state.threads.get("thread-parent-1");
         const slow = state.threads.get("thread-slow-1");
-        return {
-          status: 200,
-          body: {
-            preferences: { mode: "list", sort: "updated_at" },
-            projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
-            pinnedThreads: [],
-            recent: [
-              {
-                id: parent.id,
-                title: parent.title,
-                backend: "codex",
-                instanceId: "codex:local",
-                cwd: parent.cwd,
-                updatedAt: 2000,
-                status: { type: "idle" },
-              },
-              {
-                id: slow.id,
-                title: slow.title,
-                backend: "codex",
-                instanceId: "codex:local",
-                cwd: slow.cwd,
-                updatedAt: 1000,
-                status: { type: "idle" },
-              },
-              ...(Array.isArray(state.extraRecentThreads) ? state.extraRecentThreads : []),
-            ],
-            hasMoreRecent: false,
-            unreadSideThreads: [],
-          },
-        };
+        return buildMockSidebarResponse({
+          projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
+          recent: [
+            {
+              id: parent.id,
+              title: parent.title,
+              backend: "codex",
+              instanceId: "codex:local",
+              cwd: parent.cwd,
+              updatedAt: 2000,
+              status: { type: "idle" },
+            },
+            {
+              id: slow.id,
+              title: slow.title,
+              backend: "codex",
+              instanceId: "codex:local",
+              cwd: slow.cwd,
+              updatedAt: 1000,
+              status: { type: "idle" },
+            },
+            ...(Array.isArray(state.extraRecentThreads) ? state.extraRecentThreads : []),
+          ],
+        });
       }
       if (pathname === "/api/read/relatedThreads") {
         const side = state.threads.get("side-shared-1");
@@ -1300,34 +1215,16 @@ describe("conversation-pane-dom", () => {
         };
       }
       if (pathname === "/api/read/thread") {
-        const isSlow = body.threadId === "thread-slow-1" && state.slowDelayMs > 0;
-        if (isSlow) {
-          state.slowStarted += 1;
-          await new Promise(resolve => setTimeout(resolve, state.slowDelayMs));
-        }
-        const entry = state.threads.get(body.threadId);
-        if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` }, isSlow };
-        return { status: 200, body: { thread: buildThreadView(entry) }, isSlow };
+        return resolveSlowThreadRead(body.threadId, entry => ({ thread: buildMockThreadView(entry) }));
       }
       if (pathname === "/api/read/history") {
-        const isSlow = body.threadId === "thread-slow-1" && state.slowDelayMs > 0;
-        if (isSlow) {
-          state.slowStarted += 1;
-          await new Promise(resolve => setTimeout(resolve, state.slowDelayMs));
-        }
-        const entry = state.threads.get(body.threadId);
-        if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` }, isSlow };
-        return {
-          status: 200,
-          body: {
-            data: [...entry.turns].reverse(),
-            turnIds: entry.turns.map(t => t.id),
-            nextCursor: null,
-            ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
-            ephemeral: entry.ephemeral === true,
-          },
-          isSlow,
-        };
+        return resolveSlowThreadRead(body.threadId, entry => ({
+          data: [...entry.turns].reverse(),
+          turnIds: entry.turns.map(t => t.id),
+          nextCursor: null,
+          ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
+          ephemeral: entry.ephemeral === true,
+        }));
       }
       if (pathname === "/api/settings/prompt-optimization") {
         return {
@@ -1390,118 +1287,27 @@ describe("conversation-pane-dom", () => {
         if (typeof state.onSendAction === "function") {
           return await state.onSendAction(body, requestId);
         }
-        const turnId = `turn-sent-${Date.now()}`;
-        const entry = state.threads.get(body.threadId);
-        if (entry) {
-          entry.turns.push({
-            id: turnId,
-            status: "completed",
-            items: [
-              {
-                id: `native-${body.clientUserMessageId || turnId}`,
-                type: "userMessage",
-                ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
-                content: [{ type: "text", text: body.prompt || "" }],
-              },
-            ],
-          });
-        }
-        return {
-          status: 200,
-          body: {
-            requestId,
-            state: "completed",
-            result: {
-              ok: true,
-              threadId: body.threadId,
-              turnId,
-              ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
-              deliveryState: "accepted",
-            },
-          },
-        };
+        return completeMockSendAction(state.threads, body, requestId, { turnId: `turn-sent-${Date.now()}` });
       }
       if (pathname.startsWith("/api/action/")) {
-        const requestId = headers["idempotency-key"] || `act-req-${Date.now()}`;
-        return { status: 200, body: { requestId, state: "completed", result: { ok: true } } };
+        return buildCompletedActionReply(headers, "act-req");
       }
       return { status: 200, body: { ok: true } };
     }
 
-    const server = http.createServer(async (req, res) => {
-      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-      if (reqUrl.pathname.startsWith("/api/")) {
-        let bodyText = "";
-        for await (const chunk of req) bodyText += chunk.toString("utf8");
-        const body = bodyText ? JSON.parse(bodyText) : {};
-        const reply = await handleApi(reqUrl.pathname, body, req.headers || {});
-        res.writeHead(reply.status, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(reply.body));
-        if (reply.isSlow) state.slowDelivered += 1;
-        return;
-      }
-
-      await serveHarnessStaticAsset(res, reqUrl.pathname, {
-        assetRoot,
-        defaultIndex: true,
-        notFoundBody: "Not found",
-      });
+    const markSlowDelivered = ({ reply }) => {
+      if (reply.isSlow) state.slowDelivered += 1;
+    };
+    const mockServer = await startHarnessMockServer({
+      serverId: "real-app-srv-1",
+      handleApi,
+      onHttpReply: markSlowDelivered,
+      onRpcReply: markSlowDelivered,
     });
-
-    server.on("upgrade", (req, socket) => {
-      const key = req.headers["sec-websocket-key"];
-      if (!key) {
-        socket.destroy();
-        return;
-      }
-      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-      socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
-      wsClients.add(socket);
-      const decode = createWsFrameDecoder(async msg => {
-        if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
-          const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
-          const reply = await handleApi(apiPath, msg.payload || {});
-          if (wsClients.has(socket)) {
-            try {
-              socket.write(
-                encodeWsTextFrame(
-                  JSON.stringify({
-                    method: "remote/rpcResult",
-                    id: msg.id,
-                    status: reply.status,
-                    body: reply.body,
-                  }),
-                ),
-              );
-            } catch {}
-          }
-          if (reply.isSlow) state.slowDelivered += 1;
-        }
-      });
-      socket.on("data", decode);
-      socket.on("close", () => wsClients.delete(socket));
-      socket.on("error", () => wsClients.delete(socket));
-      try {
-        socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId: "real-app-srv-1" } })));
-      } catch {}
-    });
-
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
     return {
-      server,
-      origin: `http://127.0.0.1:${port}`,
+      ...mockServer,
       state,
       apiLog,
-      pushEvent,
-      closeAllWs() {
-        for (const sock of [...wsClients]) {
-          try {
-            sock.destroy();
-          } catch {}
-        }
-        wsClients.clear();
-      },
     };
   }
 
@@ -1587,6 +1393,31 @@ describe("conversation-pane-dom", () => {
           sidebarCount: items.length,
         };
       })()`);
+    }
+
+    async function resetAndBootRealApp({ minRows = 2, width = 1280, height = 860, mobile = false } = {}) {
+      await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
+      await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
+      return waitForAppReady({ minRows });
+    }
+
+    async function pressEscapeAndWaitModelSettingsClosed() {
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+    }
+
+    async function installDesktopClientStub() {
+      const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `window.__ELVES_CLIENT__ = { open() {} };`,
+      });
+      return added?.identifier || null;
+    }
+
+    async function recordDelayedModelRequest(modelRequests, body) {
+      modelRequests.push({ backend: body.backend, instanceId: body.instanceId, at: Date.now() });
+      if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
     }
 
     try {
@@ -1852,9 +1683,7 @@ describe("conversation-pane-dom", () => {
         };
       })()`);
         assert.equal(pcModelOpened.hasMainModel, true, "[B4] 主会话模型菜单打开后必须在 overlay-coordinator 快照中可见");
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-        await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+        await pressEscapeAndWaitModelSettingsClosed();
         // 再次打开并用外部空白点击收起
         await cdp.clickSelector("#model-button");
         await waitFor(`document.getElementById("model-settings")?.hidden === false`);
@@ -2098,9 +1927,7 @@ describe("conversation-pane-dom", () => {
         };
       })()`);
         assert.equal(afterRecovery.menuStillOpen, true, "Wi-Fi 切换恢复期间不得强行关闭用户已打开的模型菜单");
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-        await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+        await pressEscapeAndWaitModelSettingsClosed();
 
         // 3) 模拟持续离线超宽限后进入硬离线：编辑框仍保持可编辑草稿不踢焦、文案准确、联机浮层干净收起，仅发送按钮禁用
         await cdp.clickSelector("#model-button");
@@ -2416,11 +2243,8 @@ describe("conversation-pane-dom", () => {
       })()`);
 
         try {
-          await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
-          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
-          await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
           // 等待 WS 建连与首轮启动刷新完全落稳，避免延迟到达的 remote/connected 重刷在输入 /open 中途覆写输入态或关闭斜杠菜单
-          await waitForAppReady({ minRows: 2 });
+          await resetAndBootRealApp({ minRows: 2 });
           await cdp.eval(`(async () => {
           const theme = await import("/features/appearance/theme.js");
           const actions = await import("/core/actions.js");
@@ -3931,14 +3755,8 @@ describe("conversation-pane-dom", () => {
 
         let preloadScriptId = null;
         try {
-          const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-            source: `window.__ELVES_CLIENT__ = { open() {} };`,
-          });
-          preloadScriptId = added?.identifier || null;
-          await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
-          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
-          await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-          await waitForAppReady({ minRows: 2 });
+          preloadScriptId = await installDesktopClientStub();
+          await resetAndBootRealApp({ minRows: 2 });
 
           // 1) 同模型（kimi-k3.1-pro）在会话输入区模型菜单中的思考深度文案
           await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
@@ -4045,8 +3863,7 @@ describe("conversation-pane-dom", () => {
         mock.state.extraInstances = [{ id: claudeInstance, backend: "claude", label: "Claude Test", ready: true, enabled: true }];
         mock.state.modelsDelayMs = 0;
         mock.state.onReadModels = async body => {
-          modelRequests.push({ backend: body.backend, instanceId: body.instanceId, at: Date.now() });
-          if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
+          await recordDelayedModelRequest(modelRequests, body);
           const claude = body.backend === "claude";
           return {
             status: 200,
@@ -4073,10 +3890,7 @@ describe("conversation-pane-dom", () => {
         (await import("/features/composer/new-chat.js")).setCreationBackend(${JSON.stringify(id)});
       })()`);
         try {
-          await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
-          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
-          await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-          await waitForAppReady({ minRows: 1 });
+          await resetAndBootRealApp({ minRows: 1 });
           // 与 UI-006 验收相同：在页面里启用 Claude 实例并重载侧栏，让新建会话的实例选择器出现它。
           await cdp.eval(`(async () => {
           const theme = await import("/features/appearance/theme.js");
@@ -4126,9 +3940,7 @@ describe("conversation-pane-dom", () => {
         })()`);
           assert.ok(menu.options >= 1, `已有目录时菜单应直接列出模型：${menu.text}`);
           assert.ok(!menu.text.includes("正在读取可用模型"), "已有目录时菜单不得显示加载占位");
-          await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-          await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-          await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+          await pressEscapeAndWaitModelSettingsClosed();
 
           // 4) Claude 新会话不再因目录未加载而禁用发送（原先返回 claude-models）。
           await cdp.eval(`(() => {
@@ -4171,8 +3983,7 @@ describe("conversation-pane-dom", () => {
           ];
           mock.state.modelsDelayMs = 0;
           mock.state.onReadModels = async body => {
-            modelRequests.push({ backend: body.backend, instanceId: body.instanceId, at: Date.now() });
-            if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
+            await recordDelayedModelRequest(modelRequests, body);
             if (body.backend === "antigravity") {
               return {
                 status: 200,
@@ -4237,10 +4048,7 @@ describe("conversation-pane-dom", () => {
             };
           };
           try {
-            await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
-            await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
-            await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-            await waitForAppReady({ minRows: 1 });
+            await resetAndBootRealApp({ minRows: 1 });
 
             // 1) 首次进入新建会话并切到 Antigravity，让其完整模型目录落盘到真实 IndexedDB
             await cdp.eval(`(async () => {
@@ -4402,13 +4210,9 @@ describe("conversation-pane-dom", () => {
         };
         let preloadScriptId = null;
         try {
-          const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__ELVES_CLIENT__ = { open() {} };` });
-          preloadScriptId = added?.identifier || null;
-          await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
-          await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
-          await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
+          preloadScriptId = await installDesktopClientStub();
           // 等待 WS 建连与首轮启动刷新完全落稳，避免延迟到达的 remote/connected 重刷在输入 /open 中途覆写输入态或关闭斜杠菜单
-          await waitForAppReady({ minRows: 2 });
+          await resetAndBootRealApp({ minRows: 2 });
           // 1) 先让会话输入区读一次目录，写入本机缓存；之后两个表单才有“已有数据”。
           await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
           await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
@@ -4669,20 +4473,11 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const server = http.createServer(async (req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/__test__/ui003.html") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(html);
-        return;
-      }
-      await serveHarnessStaticAsset(res, urlPath, {
-        assetRoot,
-        notFoundBody: "not found",
-      });
-    });
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
+    const fixture = await startInlineFixtureServer(
+      { "/__test__/ui003.html": { contentType: "text/html; charset=utf-8", body: html } },
+      { notFoundBody: "not found" },
+    );
+    const { port } = fixture;
     const browser = await openIsolatedBrowserPage();
 
     try {
@@ -5189,7 +4984,7 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `UI-003 真实浏览器回归不得出现未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await fixture.close();
     }
   });
 
@@ -5247,20 +5042,11 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const server = http.createServer(async (req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/__test__/scrollbar.html") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end(html);
-        return;
-      }
-      await serveHarnessStaticAsset(res, urlPath, {
-        assetRoot,
-        notFoundBody: "not found",
-      });
-    });
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
+    const fixture = await startInlineFixtureServer(
+      { "/__test__/scrollbar.html": { contentType: "text/html; charset=utf-8", body: html } },
+      { notFoundBody: "not found" },
+    );
+    const { port } = fixture;
     const browser = await openIsolatedBrowserPage();
     try {
       const { cdp } = browser;
@@ -5436,7 +5222,7 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `滚动条验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await fixture.close();
     }
   });
 
@@ -5546,34 +5332,14 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const server = http.createServer(async (req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/" || urlPath === "/test.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(harnessHtml);
-        return;
-      }
-      if (urlPath === "/manager.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(managerHtml);
-        return;
-      }
-      if (urlPath === "/manager-styles.css") {
-        res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
-        res.end(managerStylesCss);
-        return;
-      }
-      if (urlPath === "/manager-shared.css") {
-        res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
-        res.end(extractedSharedCss);
-        return;
-      }
-      await serveHarnessStaticAsset(res, urlPath, { assetRoot });
+    const fixture = await startInlineFixtureServer({
+      "/": { contentType: "text/html; charset=utf-8", body: harnessHtml },
+      "/test.html": { contentType: "text/html; charset=utf-8", body: harnessHtml },
+      "/manager.html": { contentType: "text/html; charset=utf-8", body: managerHtml },
+      "/manager-styles.css": { contentType: "text/css; charset=utf-8", body: managerStylesCss },
+      "/manager-shared.css": { contentType: "text/css; charset=utf-8", body: extractedSharedCss },
     });
-
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
-    const baseUrl = `http://127.0.0.1:${port}`;
+    const { baseUrl } = fixture;
     const browser = await openIsolatedBrowserPage();
     const { cdp } = browser;
 
@@ -5784,7 +5550,7 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `4:6 缺省定位验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await fixture.close();
     }
   });
 
@@ -5901,39 +5667,17 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const server = http.createServer(async (req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/" || urlPath === "/opt002.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(html);
-        return;
-      }
-      if (urlPath === "/manager.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(managerHtml);
-        return;
-      }
-      if (urlPath === "/manager-shared.css") {
-        res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
-        res.end(extractedSharedCss);
-        return;
-      }
-      await serveHarnessStaticAsset(res, urlPath, { assetRoot });
+    const fixture = await startInlineFixtureServer({
+      "/": { contentType: "text/html; charset=utf-8", body: html },
+      "/opt002.html": { contentType: "text/html; charset=utf-8", body: html },
+      "/manager.html": { contentType: "text/html; charset=utf-8", body: managerHtml },
+      "/manager-shared.css": { contentType: "text/css; charset=utf-8", body: extractedSharedCss },
     });
-
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const browser = await openIsolatedBrowserPage();
+    const { baseUrl } = fixture;
+    const browser = await openIsolatedBrowserPage({ width: 1200, height: 800 });
     const { cdp } = browser;
 
     try {
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: 1200,
-        height: 800,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
       await cdp.navigateAndWaitLoad(`${baseUrl}/opt002.html`);
       assert.equal(await cdp.eval(`window.__opt002Ready === true`), true, `OPT-002 测试页应加载成功：${cdp.exceptions.join(" | ")}`);
 
@@ -6233,13 +5977,14 @@ describe("conversation-pane-dom", () => {
         { timeoutMs: 600 },
       );
       hiddenMenus.end = hiddenMenusEnd;
-      for (const [key, label] of [
+      const hiddenMenuEntries = [
         ["m", "模型菜单"],
         ["s", "斜杠菜单"],
         ["l", "会话菜单"],
         ["c", "会话右键菜单"],
         ["a", "实例 API 模型下拉"],
-      ]) {
+      ];
+      for (const [key, label] of hiddenMenuEntries) {
         assert.equal(hiddenMenus.coldOpen[key].op, 1, `${label} 首次打开瞬间必须立即 opacity=1`);
         assert.equal(hiddenMenus.coldOpen[key].animName, "none", `${label} 首次打开不得附带入场动画`);
         assert.equal(hiddenMenus.coldOpen[key].animCount, 0, `${label} 首次打开不得触发运行中的动画或过渡`);
@@ -6256,13 +6001,7 @@ describe("conversation-pane-dom", () => {
         hiddenMenus.mid.cardScale > 0.95 && hiddenMenus.mid.cardScale < 1,
         `会话菜单关闭中段微缩放应落在内部卡片 .session-related-menu 上，实际 scale=${hiddenMenus.mid.cardScale}`,
       );
-      for (const [key, label] of [
-        ["m", "模型菜单"],
-        ["s", "斜杠菜单"],
-        ["l", "会话菜单"],
-        ["c", "会话右键菜单"],
-        ["a", "实例 API 模型下拉"],
-      ]) {
+      for (const [key, label] of hiddenMenuEntries) {
         assert.equal(hiddenMenus.mid[`${key}Hidden`], true, `${label} 关闭瞬间 hidden 必须立即为 true`);
         assert.equal(hiddenMenus.mid[`${key}Pe`], "none", `${label} 淡出期间 pointer-events 必须为 none`);
         assert.ok(
@@ -6333,7 +6072,7 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `OPT-002 真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await fixture.close();
     }
   });
 
@@ -6370,27 +6109,14 @@ describe("conversation-pane-dom", () => {
   </script>
 </body>
 </html>`;
-    const server = http.createServer(async (req, res) => {
-      const urlPath = (req.url || "/").split("?")[0];
-      if (urlPath === "/" || urlPath === "/stability-fixture.html") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(fixtureHtml);
-        return;
-      }
-      await serveHarnessStaticAsset(res, urlPath, { assetRoot });
+    const fixture = await startInlineFixtureServer({
+      "/": { contentType: "text/html; charset=utf-8", body: fixtureHtml },
+      "/stability-fixture.html": { contentType: "text/html; charset=utf-8", body: fixtureHtml },
     });
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address();
-    const baseUrl = `http://127.0.0.1:${port}`;
-    const browser = await openIsolatedBrowserPage();
+    const { baseUrl } = fixture;
+    const browser = await openIsolatedBrowserPage({ width: 1200, height: 800 });
     const { cdp } = browser;
     try {
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: 1200,
-        height: 800,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
       await cdp.navigateAndWaitLoad(`${baseUrl}/stability-fixture.html`);
       assert.equal(await cdp.eval("window.__stabReady === true"), true);
 
@@ -6553,23 +6279,17 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await fixture.close();
     }
   });
 
   test("真实浏览器验证：流式输出期间真实鼠标滚轮上滚立即退出贴底不被拉回，下滚回底后自然恢复跟随", async () => {
     assert.ok(sharedBrowser, "本机未找到 Edge/Chrome 浏览器可执行文件，无法执行真实 Chromium 验证");
-    const { server, origin } = await startHarnessServer();
-    const browser = await openIsolatedBrowserPage();
+    const harness = await startHarnessServer();
+    const browser = await openIsolatedBrowserPage({ width: 1200, height: 800 });
     const { cdp } = browser;
     try {
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: 1200,
-        height: 800,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-      await cdp.navigateAndWaitLoad(`${origin}/__test__/pane-dom-harness.html`);
+      await cdp.navigateAndWaitLoad(`${harness.origin}/__test__/pane-dom-harness.html`);
       assert.equal(await cdp.eval("Boolean(window.__paneTest)"), true);
 
       // 在真实 createSessionPanel 面板中构建可滚动消息列表 + 嵌套可滚动代码块，并持续以 16ms 模拟流式吐字增长
@@ -6799,7 +6519,7 @@ describe("conversation-pane-dom", () => {
       assert.equal(cdp.exceptions.length, 0, `真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
-      await new Promise(resolve => server.close(resolve));
+      await harness.close();
     }
   });
 });

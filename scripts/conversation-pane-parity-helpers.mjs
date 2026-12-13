@@ -22,48 +22,68 @@ export async function findChromiumExecutable() {
   return findHeadlessBrowserExecutable();
 }
 
-export async function launchHeadlessBrowser(exePath) {
-  const launched = await launchHeadlessBrowserProcess({
-    executablePath: exePath,
-    prefix: "elves-pane-parity-",
-    windowSize: "1280,860",
-  });
-  const cdp = new CdpClient(launched.pageWsUrl);
+async function connectCdpSession(pageWsUrl, onClose, viewport = null) {
+  const cdp = new CdpClient(pageWsUrl);
   try {
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
+    if (viewport) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: viewport.deviceScaleFactor ?? 1,
+        mobile: viewport.mobile ?? false,
+      });
+    }
   } catch (err) {
     cdp.close();
-    await launched.close();
+    await onClose();
     throw err;
   }
 
   return {
     cdp,
-    async openIsolatedPage() {
-      const page = await launched.openIsolatedPage();
-      const pageCdp = new CdpClient(page.pageWsUrl);
-      try {
-        await pageCdp.send("Page.enable");
-        await pageCdp.send("Runtime.enable");
-      } catch (err) {
-        pageCdp.close();
-        await page.close();
-        throw err;
-      }
-      return {
-        cdp: pageCdp,
-        async close() {
-          pageCdp.close();
-          await page.close();
-        },
-      };
-    },
     async close() {
       cdp.close();
-      await launched.close();
+      await onClose();
     },
   };
+}
+
+export async function openIsolatedCdpPage(launched, viewport = null) {
+  const page = await launched.openIsolatedPage();
+  return connectCdpSession(page.pageWsUrl, () => page.close(), viewport);
+}
+
+export async function launchHeadlessBrowser(exePath, { prefix = "elves-pane-parity-", windowSize = "1280,860" } = {}) {
+  const launched = await launchHeadlessBrowserProcess({
+    executablePath: exePath,
+    prefix,
+    windowSize,
+  });
+  const session = await connectCdpSession(launched.pageWsUrl, () => launched.close());
+
+  return {
+    cdp: session.cdp,
+    openIsolatedPage(viewport = null) {
+      return openIsolatedCdpPage(launched, viewport);
+    },
+    close: session.close,
+  };
+}
+
+export async function waitForPageCondition(cdp, condition, { timeoutMs = 7000, intervalMs = 15, onTimeout = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = typeof condition === "function" ? await condition() : await cdp.eval(condition);
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  if (typeof onTimeout === "function") {
+    throw new Error(await onTimeout());
+  }
+  const label = typeof condition === "function" ? condition.toString() : String(condition);
+  throw new Error(`等待真实页面条件超时：${label}\nexceptions=${JSON.stringify(cdp.exceptions)}`);
 }
 
 export const PARENT_ID = "thread-parent-parity";
@@ -77,301 +97,401 @@ export const COMPACT_PARITY_ID = "side-parity-compact";
 export const NOGOAL_PARITY_ID = "side-parity-nogoal";
 export const OTHER_THREAD_ID = "thread-unrelated-parity";
 
+const DEFAULT_THREAD_PROFILES = {
+  codex: { instanceId: "codex:local", model: "gpt-5.4", reasoningEffort: "medium" },
+  claude: { instanceId: "claude:local", model: "claude-sonnet-4-5", reasoningEffort: "medium" },
+  antigravity: { instanceId: "antigravity:local", model: "gemini-4-neon", reasoningEffort: "high" },
+};
+
+export function createMockTurn({ id, status = "completed", userId = "", userText = "", agentId = "", agentText = "", agentStatus = status, middleItems = [] }) {
+  const items = [];
+  if (userId) {
+    items.push({ id: userId, type: "userMessage", status: "completed", content: [{ type: "text", text: userText }] });
+  }
+  if (middleItems.length > 0) {
+    items.push(...middleItems);
+  }
+  if (agentId) {
+    items.push({ id: agentId, type: "agentMessage", status: agentStatus, text: agentText });
+  }
+  return { id, status, items };
+}
+
+export function createMockThread({
+  id,
+  title,
+  backend = "codex",
+  cwd = "/workspace/parity",
+  status = { type: "idle" },
+  hasUnreadTurn = false,
+  readOnly = false,
+  ephemeral = false,
+  capabilities = { subagents: true, sideThreads: true },
+  turns = [],
+  ...extra
+}) {
+  const profile = DEFAULT_THREAD_PROFILES[backend] || DEFAULT_THREAD_PROFILES.codex;
+  return {
+    id,
+    title,
+    backend,
+    instanceId: profile.instanceId,
+    cwd,
+    model: profile.model,
+    reasoningEffort: profile.reasoningEffort,
+    status,
+    hasUnreadTurn,
+    readOnly,
+    ephemeral,
+    capabilities,
+    turns,
+    ...extra,
+  };
+}
+
+export function createMockSideThread({
+  parentThreadId = PARENT_ID,
+  sideHistoryVersion = 1,
+  capabilities = { subagents: false, sideThreads: true, goalComposer: true, compact: true },
+  ...options
+}) {
+  return createMockThread({
+    viewKind: "side",
+    parentThreadId,
+    sideHistoryVersion,
+    capabilities,
+    ...options,
+  });
+}
+
+export function createMockSubagentThread({
+  title,
+  agentName = title,
+  parentThreadId,
+  readOnly = true,
+  capabilities = { subagents: true, sideThreads: false },
+  ...options
+}) {
+  return createMockThread({
+    title,
+    agentName,
+    viewKind: "subagent",
+    parentThreadId,
+    readOnly,
+    capabilities,
+    ...options,
+  });
+}
+
+export function buildMockThreadView(entry) {
+  const { turns: _t, olderTurns: _o, transcriptEvents: _te, ...rest } = entry;
+  return { ...rest };
+}
+
+export function buildMockSidebarResponse({
+  projects = [],
+  recent = [],
+  preferences = { mode: "list", sort: "updated_at" },
+  pinnedThreads = [],
+  hasMoreRecent = false,
+  unreadSideThreads = [],
+} = {}) {
+  return {
+    status: 200,
+    body: {
+      preferences,
+      projects,
+      pinnedThreads,
+      recent,
+      hasMoreRecent,
+      unreadSideThreads,
+    },
+  };
+}
+
+export function completeMockSendAction(threads, body, requestId, { turnId = `turn-sent-${Date.now()}-${Math.random().toString(16).slice(2, 6)}` } = {}) {
+  const entry = threads.get(body.threadId);
+  if (entry) {
+    entry.turns.push({
+      id: turnId,
+      status: "completed",
+      items: [
+        {
+          id: `native-${body.clientUserMessageId || turnId}`,
+          type: "userMessage",
+          ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
+          content: [{ type: "text", text: body.prompt || "" }],
+        },
+      ],
+    });
+  }
+  return {
+    status: 200,
+    body: {
+      requestId,
+      state: "completed",
+      result: {
+        ok: true,
+        threadId: body.threadId,
+        turnId,
+        ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
+        deliveryState: "accepted",
+      },
+    },
+  };
+}
+
+export async function readJsonRequestBody(req) {
+  let bodyText = "";
+  for await (const chunk of req) bodyText += chunk.toString("utf8");
+  return bodyText ? JSON.parse(bodyText) : {};
+}
+
+export function buildCompletedActionReply(headers = {}, prefix = "act", result = { ok: true }) {
+  const requestId = headers["idempotency-key"] || `${prefix}-${Date.now()}`;
+  return { status: 200, body: { requestId, state: "completed", result } };
+}
+
+export async function startHarnessMockServer({
+  serverId = "mock-srv-1",
+  handleApi,
+  enableSse = false,
+  onHttpReply = null,
+  onRpcReply = null,
+  onBeforeClose = null,
+}) {
+  const wsClients = new Set();
+  const sseClients = new Set();
+
+  function pushEvent(event) {
+    const raw = JSON.stringify(event);
+    if (wsClients.size > 0 || !enableSse) {
+      const frame = encodeWsTextFrame(raw);
+      for (const sock of [...wsClients]) {
+        try {
+          sock.write(frame);
+        } catch {
+          wsClients.delete(sock);
+        }
+      }
+      return;
+    }
+    for (const res of [...sseClients]) {
+      try {
+        res.write(`data: ${raw}\n\n`);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  const context = { pushEvent };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    if (enableSse && reqUrl.pathname === "/api/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(`data: ${JSON.stringify({ method: "remote/connected", params: { serverId } })}\n\n`);
+      sseClients.add(res);
+      req.on("close", () => sseClients.delete(res));
+      return;
+    }
+    if (reqUrl.pathname.startsWith("/api/")) {
+      const body = await readJsonRequestBody(req);
+      const reply = await handleApi(reqUrl.pathname, body, req.headers || {}, context);
+      res.writeHead(reply.status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(reply.body));
+      onHttpReply?.({ req, pathname: reqUrl.pathname, reply });
+      return;
+    }
+    await serveHarnessStaticAsset(res, reqUrl.pathname, {
+      assetRoot,
+      defaultIndex: true,
+      notFoundBody: "Not found",
+    });
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    wsClients.add(socket);
+    const decode = createWsFrameDecoder(async msg => {
+      if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
+        const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
+        const reply = await handleApi(apiPath, msg.payload || {}, {}, context);
+        if (wsClients.has(socket)) {
+          try {
+            socket.write(
+              encodeWsTextFrame(
+                JSON.stringify({
+                  method: "remote/rpcResult",
+                  id: msg.id,
+                  status: reply.status,
+                  body: reply.body,
+                }),
+              ),
+            );
+          } catch {}
+        }
+        onRpcReply?.({ pathname: apiPath, reply });
+      }
+    });
+    socket.on("data", decode);
+    socket.on("close", () => wsClients.delete(socket));
+    socket.on("error", () => wsClients.delete(socket));
+    try {
+      socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId } })));
+    } catch {}
+  });
+
+  function closeAllWs() {
+    for (const sock of [...wsClients]) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    wsClients.clear();
+  }
+
+  async function close() {
+    onBeforeClose?.();
+    closeAllWs();
+    for (const res of [...sseClients]) {
+      try {
+        res.end();
+      } catch {}
+    }
+    sseClients.clear();
+    await new Promise(resolve => server.close(resolve));
+  }
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    server,
+    origin: `http://127.0.0.1:${port}`,
+    pushEvent,
+    closeAllWs,
+    close,
+  };
+}
+
+function createClaudeInitialTurns() {
+  return [
+    createMockTurn({
+      id: "cl-turn-1",
+      userId: "cl-u1",
+      userText: "Claude 起始问题",
+      agentId: "cl-a1",
+      agentText: "Claude 初始回复",
+    }),
+  ];
+}
+
 export function buildInitialThreads() {
-  return new Map([
-    [
-      PARENT_ID,
-      {
-        id: PARENT_ID,
-        title: "父主会话",
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        capabilities: { subagents: true, sideThreads: true, goalComposer: true, compact: true, messageEditHistory: true },
-        turns: [
-          {
-            id: "parent-turn-1",
-            status: "completed",
-            items: [
-              { id: "p-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "父会话起始消息" }] },
-              { id: "p-a1", type: "agentMessage", status: "completed", text: "父会话初始正文" },
-            ],
-          },
-        ],
-      },
-    ],
-    [
-      CODEX_PARITY_ID,
-      {
-        id: CODEX_PARITY_ID,
-        title: "对等核心线程",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        sideHistoryVersion: 1,
-        capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true, queue: true },
-        turns: [
-          {
-            id: "c-turn-1",
-            status: "completed",
-            items: [
-              { id: "c-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "对等初始问题" }] },
-              { id: "c-a1", type: "agentMessage", status: "completed", text: "保留基底消息" },
-            ],
-          },
-        ],
-      },
-    ],
-    [
-      CLAUDE_PARITY_ID,
-      {
-        id: CLAUDE_PARITY_ID,
-        title: "Claude 计划对等线程",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "claude",
-        instanceId: "claude:local",
-        cwd: "/workspace/parity",
-        model: "claude-sonnet-4-5",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        sideHistoryVersion: 1,
-        capabilities: { subagents: false, sideThreads: true, goalComposer: false, compact: true, queue: false },
-        turns: [
-          {
-            id: "cl-turn-1",
-            status: "completed",
-            items: [
-              { id: "cl-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "Claude 起始问题" }] },
-              { id: "cl-a1", type: "agentMessage", status: "completed", text: "Claude 初始回复" },
-            ],
-          },
-        ],
-      },
-    ],
-    [
-      CLAUDE_PARENT_ID,
-      {
-        id: CLAUDE_PARENT_ID,
-        title: "Claude 父主会话",
-        backend: "claude",
-        instanceId: "claude:local",
-        cwd: "/workspace/parity",
-        model: "claude-sonnet-4-5",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        capabilities: { subagents: true, sideThreads: false, goalComposer: false, compact: true, queue: false },
-        turns: [
-          {
-            id: "clp-turn-1",
-            status: "completed",
-            items: [{ id: "clp-a1", type: "agentMessage", status: "completed", text: "Claude 父会话正文" }],
-          },
-        ],
-      },
-    ],
-    [
-      CLAUDE_SUBAGENT_ID,
-      {
-        id: CLAUDE_SUBAGENT_ID,
-        title: "Claude 子代理计划线程",
-        agentName: "Claude 子代理计划线程",
-        viewKind: "subagent",
-        parentThreadId: CLAUDE_PARENT_ID,
-        backend: "claude",
-        instanceId: "claude:local",
-        cwd: "/workspace/parity",
-        model: "claude-sonnet-4-5",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: true,
-        ephemeral: false,
-        capabilities: { subagents: true, sideThreads: false },
-        turns: [
-          {
-            id: "cl-turn-1",
-            status: "completed",
-            items: [
-              { id: "cl-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "Claude 起始问题" }] },
-              { id: "cl-a1", type: "agentMessage", status: "completed", text: "Claude 初始回复" },
-            ],
-          },
-        ],
-      },
-    ],
-    [
-      EXPIRED_PARITY_ID,
-      {
-        id: EXPIRED_PARITY_ID,
-        title: "已过期临时侧边",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: true,
-        ephemeral: true,
-        sideThreadExpired: true,
-        sideHistoryVersion: 1,
-        capabilities: { subagents: false, sideThreads: true },
-        olderTurns: [
-          {
-            id: "exp-turn-0",
-            status: "completed",
-            items: [{ id: "exp-a0", type: "agentMessage", status: "completed", text: "更早分页旧消息" }],
-          },
-        ],
-        turns: [
-          {
-            id: "exp-turn-1",
-            status: "completed",
-            items: [{ id: "exp-a1", type: "agentMessage", status: "completed", text: "过期前保留末轮消息" }],
-          },
-        ],
-      },
-    ],
-    [
-      REQUEST_PARITY_ID,
-      {
-        id: REQUEST_PARITY_ID,
-        title: "审批请求对等线程",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "active" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        sideHistoryVersion: 1,
-        requestsKnown: false,
-        requests: [
-          { id: "req-done-p0", method: "item/commandExecution/requestApproval", params: { command: "echo done-p0" } },
-          { id: "req-keep-p0", method: "item/commandExecution/requestApproval", params: { command: "echo keep-p0" } },
-        ],
-        capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true },
-        turns: [
-          {
-            id: "req-turn-1",
-            status: "inProgress",
-            items: [{ id: "req-a1", type: "agentMessage", status: "inProgress", text: "审批等待正文" }],
-          },
-        ],
-      },
-    ],
-    [
-      COMPACT_PARITY_ID,
-      {
-        id: COMPACT_PARITY_ID,
-        title: "压缩锁定对等线程",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        compaction: { state: "running", turnId: "cmp-turn-1", itemId: "cmp-item-1" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        sideHistoryVersion: 1,
-        capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true },
-        turns: [
-          {
-            id: "cmp-turn-1",
-            status: "completed",
-            items: [{ id: "cmp-a1", type: "agentMessage", status: "completed", text: "压缩中基底消息" }],
-          },
-        ],
-      },
-    ],
-    [
-      NOGOAL_PARITY_ID,
-      {
-        id: NOGOAL_PARITY_ID,
-        title: "禁目标对等线程",
-        viewKind: "side",
-        parentThreadId: PARENT_ID,
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        sideHistoryVersion: 1,
-        capabilities: { subagents: false, sideThreads: true, goalComposer: false, compact: true },
-        nativeCapabilities: { goal: false, compact: true },
-        turns: [
-          {
-            id: "ng-turn-1",
-            status: "completed",
-            items: [{ id: "ng-a1", type: "agentMessage", status: "completed", text: "禁目标基底消息" }],
-          },
-        ],
-      },
-    ],
-    [
-      OTHER_THREAD_ID,
-      {
-        id: OTHER_THREAD_ID,
-        title: "无关第三会话",
-        backend: "codex",
-        instanceId: "codex:local",
-        cwd: "/workspace/parity",
-        model: "gpt-5.4",
-        reasoningEffort: "medium",
-        status: { type: "idle" },
-        hasUnreadTurn: false,
-        readOnly: false,
-        ephemeral: false,
-        capabilities: { subagents: true, sideThreads: true },
-        turns: [
-          {
-            id: "other-turn-1",
-            status: "completed",
-            items: [{ id: "other-a1", type: "agentMessage", status: "completed", text: "无关会话初始文本" }],
-          },
-        ],
-      },
-    ],
-  ]);
+  const entries = [
+    createMockThread({
+      id: PARENT_ID,
+      title: "父主会话",
+      capabilities: { subagents: true, sideThreads: true, goalComposer: true, compact: true, messageEditHistory: true },
+      turns: [
+        createMockTurn({
+          id: "parent-turn-1",
+          userId: "p-u1",
+          userText: "父会话起始消息",
+          agentId: "p-a1",
+          agentText: "父会话初始正文",
+        }),
+      ],
+    }),
+    createMockSideThread({
+      id: CODEX_PARITY_ID,
+      title: "对等核心线程",
+      capabilities: { subagents: false, sideThreads: true, goalComposer: true, compact: true, queue: true },
+      turns: [
+        createMockTurn({
+          id: "c-turn-1",
+          userId: "c-u1",
+          userText: "对等初始问题",
+          agentId: "c-a1",
+          agentText: "保留基底消息",
+        }),
+      ],
+    }),
+    createMockSideThread({
+      id: CLAUDE_PARITY_ID,
+      title: "Claude 计划对等线程",
+      backend: "claude",
+      capabilities: { subagents: false, sideThreads: true, goalComposer: false, compact: true, queue: false },
+      turns: createClaudeInitialTurns(),
+    }),
+    createMockThread({
+      id: CLAUDE_PARENT_ID,
+      title: "Claude 父主会话",
+      backend: "claude",
+      capabilities: { subagents: true, sideThreads: false, goalComposer: false, compact: true, queue: false },
+      turns: [createMockTurn({ id: "clp-turn-1", agentId: "clp-a1", agentText: "Claude 父会话正文" })],
+    }),
+    createMockSubagentThread({
+      id: CLAUDE_SUBAGENT_ID,
+      title: "Claude 子代理计划线程",
+      parentThreadId: CLAUDE_PARENT_ID,
+      backend: "claude",
+      turns: createClaudeInitialTurns(),
+    }),
+    createMockSideThread({
+      id: EXPIRED_PARITY_ID,
+      title: "已过期临时侧边",
+      readOnly: true,
+      ephemeral: true,
+      sideThreadExpired: true,
+      capabilities: { subagents: false, sideThreads: true },
+      olderTurns: [createMockTurn({ id: "exp-turn-0", agentId: "exp-a0", agentText: "更早分页旧消息" })],
+      turns: [createMockTurn({ id: "exp-turn-1", agentId: "exp-a1", agentText: "过期前保留末轮消息" })],
+    }),
+    createMockSideThread({
+      id: REQUEST_PARITY_ID,
+      title: "审批请求对等线程",
+      status: { type: "active" },
+      requestsKnown: false,
+      requests: [
+        { id: "req-done-p0", method: "item/commandExecution/requestApproval", params: { command: "echo done-p0" } },
+        { id: "req-keep-p0", method: "item/commandExecution/requestApproval", params: { command: "echo keep-p0" } },
+      ],
+      turns: [createMockTurn({ id: "req-turn-1", status: "inProgress", agentId: "req-a1", agentText: "审批等待正文" })],
+    }),
+    createMockSideThread({
+      id: COMPACT_PARITY_ID,
+      title: "压缩锁定对等线程",
+      compaction: { state: "running", turnId: "cmp-turn-1", itemId: "cmp-item-1" },
+      turns: [createMockTurn({ id: "cmp-turn-1", agentId: "cmp-a1", agentText: "压缩中基底消息" })],
+    }),
+    createMockSideThread({
+      id: NOGOAL_PARITY_ID,
+      title: "禁目标对等线程",
+      capabilities: { subagents: false, sideThreads: true, goalComposer: false, compact: true },
+      nativeCapabilities: { goal: false, compact: true },
+      turns: [createMockTurn({ id: "ng-turn-1", agentId: "ng-a1", agentText: "禁目标基底消息" })],
+    }),
+    createMockThread({
+      id: OTHER_THREAD_ID,
+      title: "无关第三会话",
+      turns: [createMockTurn({ id: "other-turn-1", agentId: "other-a1", agentText: "无关会话初始文本" })],
+    }),
+  ];
+  return new Map(entries.map(entry => [entry.id, entry]));
 }
 
 export async function startParityMockServer() {
-  const wsClients = new Set();
   const apiLog = [];
   const apiWaiters = new Set();
   const state = {
@@ -410,20 +530,14 @@ export async function startParityMockServer() {
     apiLog.length = 0;
   }
 
-  function buildThreadView(entry) {
-    const { turns: _t, olderTurns: _o, transcriptEvents: _te, ...rest } = entry;
-    return { ...rest };
-  }
-
-  function pushEvent(event) {
-    const frame = encodeWsTextFrame(JSON.stringify(event));
-    for (const sock of [...wsClients]) {
-      try {
-        sock.write(frame);
-      } catch {
-        wsClients.delete(sock);
-      }
+  async function resolveThreadRead(hook, body, buildResponse) {
+    if (typeof hook === "function") {
+      const custom = await hook(body);
+      if (custom) return custom;
     }
+    const entry = state.threads.get(body.threadId);
+    if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
+    return buildResponse(entry);
   }
 
   async function handleApi(pathname, body, headers = {}) {
@@ -511,17 +625,10 @@ export async function startParityMockServer() {
           updatedAt: 5000 - i * 100,
           status: t.status,
         }));
-      return {
-        status: 200,
-        body: {
-          preferences: { mode: "list", sort: "updated_at" },
-          projects: [{ id: "proj-parity", name: "parity", path: "/workspace/parity", threads: [] }],
-          pinnedThreads: [],
-          recent,
-          hasMoreRecent: false,
-          unreadSideThreads: [],
-        },
-      };
+      return buildMockSidebarResponse({
+        projects: [{ id: "proj-parity", name: "parity", path: "/workspace/parity", threads: [] }],
+        recent,
+      });
     }
     if (pathname === "/api/read/relatedThreads") {
       const subagents =
@@ -572,59 +679,46 @@ export async function startParityMockServer() {
       };
     }
     if (pathname === "/api/read/thread") {
-      if (typeof state.onReadThread === "function") {
-        const custom = await state.onReadThread(body);
-        if (custom) return custom;
-      }
-      const entry = state.threads.get(body.threadId);
-      if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
-      return { status: 200, body: { thread: buildThreadView(entry) } };
+      return resolveThreadRead(state.onReadThread, body, entry => ({
+        status: 200,
+        body: { thread: buildMockThreadView(entry) },
+      }));
     }
     if (pathname === "/api/read/history") {
-      if (typeof state.onReadHistory === "function") {
-        const custom = await state.onReadHistory(body);
-        if (custom) return custom;
-      }
-      const entry = state.threads.get(body.threadId);
-      if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
-      if (body.cursor && Array.isArray(entry.olderTurns)) {
+      return resolveThreadRead(state.onReadHistory, body, entry => {
+        if (body.cursor && Array.isArray(entry.olderTurns)) {
+          return {
+            status: 200,
+            body: {
+              threadId: body.threadId,
+              data: [...entry.olderTurns].reverse(),
+              turnIds: [...entry.olderTurns.map(t => t.id), ...entry.turns.map(t => t.id)],
+              nextCursor: null,
+              ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
+              ephemeral: entry.ephemeral === true,
+              ...(entry.sideThreadExpired ? { expired: true } : {}),
+            },
+          };
+        }
+        const hasOlder = Array.isArray(entry.olderTurns) && entry.olderTurns.length > 0;
+        const allTurnIds = hasOlder ? [...entry.olderTurns.map(t => t.id), ...entry.turns.map(t => t.id)] : entry.turns.map(t => t.id);
         return {
           status: 200,
           body: {
             threadId: body.threadId,
-            data: [...entry.olderTurns].reverse(),
-            turnIds: [...entry.olderTurns.map(t => t.id), ...entry.turns.map(t => t.id)],
-            nextCursor: null,
+            data: [...entry.turns].reverse(),
+            turnIds: allTurnIds,
+            nextCursor: hasOlder ? "older-page-1" : null,
+            ...(Array.isArray(entry.transcriptEvents) ? { transcriptEvents: entry.transcriptEvents } : {}),
             ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
             ephemeral: entry.ephemeral === true,
             ...(entry.sideThreadExpired ? { expired: true } : {}),
           },
         };
-      }
-      const hasOlder = Array.isArray(entry.olderTurns) && entry.olderTurns.length > 0;
-      const allTurnIds = hasOlder ? [...entry.olderTurns.map(t => t.id), ...entry.turns.map(t => t.id)] : entry.turns.map(t => t.id);
-      return {
-        status: 200,
-        body: {
-          threadId: body.threadId,
-          data: [...entry.turns].reverse(),
-          turnIds: allTurnIds,
-          nextCursor: hasOlder ? "older-page-1" : null,
-          ...(Array.isArray(entry.transcriptEvents) ? { transcriptEvents: entry.transcriptEvents } : {}),
-          ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
-          ephemeral: entry.ephemeral === true,
-          ...(entry.sideThreadExpired ? { expired: true } : {}),
-        },
-      };
+      });
     }
     if (pathname === "/api/read/queue") {
-      if (typeof state.onReadQueue === "function") {
-        const custom = await state.onReadQueue(body);
-        if (custom) return custom;
-      }
-      const entry = state.threads.get(body.threadId);
-      if (!entry) return { status: 404, body: { message: `unknown thread: ${body.threadId}` } };
-      return {
+      return resolveThreadRead(state.onReadQueue, body, entry => ({
         status: 200,
         body: {
           ok: true,
@@ -634,7 +728,7 @@ export async function startParityMockServer() {
           ...(typeof entry.queueEpoch === "string" ? { queueEpoch: entry.queueEpoch } : {}),
           ...(Number.isSafeInteger(entry.queueRevision) ? { queueRevision: entry.queueRevision } : {}),
         },
-      };
+      }));
     }
     if (pathname === "/api/read/sendState") {
       if (typeof state.onReadSendState === "function") {
@@ -765,41 +859,12 @@ export async function startParityMockServer() {
     if (pathname === "/api/action/interrupt" || pathname === "/api/action/stop") {
       const requestId = headers["idempotency-key"] || `stop-${Date.now()}`;
       if (typeof state.onStopAction === "function") return await state.onStopAction(body, requestId);
-      return { status: 200, body: { requestId, state: "completed", result: { ok: true } } };
+      return buildCompletedActionReply(headers, "stop");
     }
     if (pathname === "/api/action/send") {
       const requestId = headers["idempotency-key"] || `send-${Date.now()}`;
       if (typeof state.onSendAction === "function") return await state.onSendAction(body, requestId);
-      const turnId = `turn-sent-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
-      const entry = state.threads.get(body.threadId);
-      if (entry) {
-        entry.turns.push({
-          id: turnId,
-          status: "completed",
-          items: [
-            {
-              id: `native-${body.clientUserMessageId || turnId}`,
-              type: "userMessage",
-              ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
-              content: [{ type: "text", text: body.prompt || "" }],
-            },
-          ],
-        });
-      }
-      return {
-        status: 200,
-        body: {
-          requestId,
-          state: "completed",
-          result: {
-            ok: true,
-            threadId: body.threadId,
-            turnId,
-            ...(body.clientUserMessageId ? { clientUserMessageId: body.clientUserMessageId } : {}),
-            deliveryState: "accepted",
-          },
-        },
-      };
+      return completeMockSendAction(state.threads, body, requestId);
     }
     if (pathname.startsWith("/api/receipts/")) {
       const requestId = pathname.slice("/api/receipts/".length);
@@ -815,65 +880,10 @@ export async function startParityMockServer() {
         const custom = await state.onAction(pathname.slice("/api/action/".length), body, requestId, headers);
         if (custom) return custom;
       }
-      return { status: 200, body: { requestId, state: "completed", result: { ok: true } } };
+      return buildCompletedActionReply(headers, "act");
     }
     return { status: 200, body: { ok: true } };
   }
-
-  const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-    if (reqUrl.pathname.startsWith("/api/")) {
-      let bodyText = "";
-      for await (const chunk of req) bodyText += chunk.toString("utf8");
-      const body = bodyText ? JSON.parse(bodyText) : {};
-      const reply = await handleApi(reqUrl.pathname, body, req.headers || {});
-      res.writeHead(reply.status, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(reply.body));
-      return;
-    }
-    await serveHarnessStaticAsset(res, reqUrl.pathname, {
-      assetRoot,
-      defaultIndex: true,
-      notFoundBody: "Not found",
-    });
-  });
-
-  server.on("upgrade", (req, socket) => {
-    const key = req.headers["sec-websocket-key"];
-    if (!key) {
-      socket.destroy();
-      return;
-    }
-    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    wsClients.add(socket);
-    const decode = createWsFrameDecoder(async msg => {
-      if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
-        const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
-        const reply = await handleApi(apiPath, msg.payload || {});
-        if (wsClients.has(socket)) {
-          try {
-            socket.write(
-              encodeWsTextFrame(
-                JSON.stringify({
-                  method: "remote/rpcResult",
-                  id: msg.id,
-                  status: reply.status,
-                  body: reply.body,
-                }),
-              ),
-            );
-          } catch {}
-        }
-      }
-    });
-    socket.on("data", decode);
-    socket.on("close", () => wsClients.delete(socket));
-    socket.on("error", () => wsClients.delete(socket));
-    try {
-      socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId: "parity-srv-1" } })));
-    } catch {}
-  });
 
   function waitForApi(predicate, { timeoutMs = 5000, fromIndex = 0, label = "API 请求" } = {}) {
     for (let i = fromIndex; i < apiLog.length; i++) {
@@ -901,24 +911,17 @@ export async function startParityMockServer() {
     });
   }
 
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
+  const mockServer = await startHarnessMockServer({
+    serverId: "parity-srv-1",
+    handleApi,
+  });
+
   return {
-    server,
-    origin: `http://127.0.0.1:${port}`,
+    ...mockServer,
     state,
     apiLog,
     resetThreads,
-    pushEvent,
     waitForApi,
-    closeAllWs() {
-      for (const sock of [...wsClients]) {
-        try {
-          sock.destroy();
-        } catch {}
-      }
-      wsClients.clear();
-    },
   };
 }
 
@@ -935,14 +938,12 @@ export function createPageHelpers(cdp, mock, { bringToFront: defaultBringToFront
   let bootSeq = 0;
 
   async function waitFor(expr, timeoutMs = 7000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const value = await cdp.eval(expr);
-      if (value) return value;
-      await new Promise(resolve => setTimeout(resolve, 15));
-    }
-    const diag = await cdp
-      .eval(`(async () => {
+    return waitForPageCondition(cdp, expr, {
+      timeoutMs,
+      intervalMs: 15,
+      onTimeout: async () => {
+        const diag = await cdp
+          .eval(`(async () => {
       const reg = await import("/core/pane-registry.js");
       const mp = reg.getMainConversationPane();
       return {
@@ -964,10 +965,10 @@ export function createPageHelpers(cdp, mock, { bringToFront: defaultBringToFront
         mainDiag: mp?.getDiagnostics?.() || null,
       };
     })()`)
-      .catch(() => null);
-    throw new Error(
-      `等待页面条件超时：${expr}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}\napiTail=${JSON.stringify(mock.apiLog.slice(-10))}`,
-    );
+          .catch(() => null);
+        return `等待页面条件超时：${expr}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}\napiTail=${JSON.stringify(mock.apiLog.slice(-10))}`;
+      },
+    });
   }
 
   async function bootPage(target, { bringToFront = defaultBringToFront } = {}) {

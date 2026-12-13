@@ -84,7 +84,29 @@ export const MULTI_5 = [
   { id: "antigravity:wsl:d", backend: "antigravity", name: "Antigravity", distribution: "Debian", isWsl: true, available: false },
 ];
 
-export function createModalTestDom() {
+function addEventListenerEntry(map, type, fn) {
+  let list = map.get(type);
+  if (!list) {
+    list = [];
+    map.set(type, list);
+  }
+  list.push(fn);
+}
+
+function removeEventListenerEntry(map, type, fn) {
+  const list = map.get(type);
+  if (!list) return;
+  const idx = list.indexOf(fn);
+  if (idx >= 0) list.splice(idx, 1);
+}
+
+function emitEventListenerEntries(map, type, event) {
+  const list = map.get(type);
+  if (!list) return;
+  for (const fn of [...list]) fn(event);
+}
+
+export function createModalTestDom({ defaultRect = null, windowWidth = 1200, windowHeight = 800 } = {}) {
   class MiniElement {
     constructor(tagName) {
       this.tagName = String(tagName).toUpperCase();
@@ -102,6 +124,7 @@ export function createModalTestDom() {
       this.disabled = false;
       this.open = false;
       this.returnValue = "";
+      this.id = "";
       this.classList = {
         add: (...tokens) => {
           const set = new Set(this._className.split(/\s+/).filter(Boolean));
@@ -156,6 +179,20 @@ export function createModalTestDom() {
         this.children.push(node);
       }
     }
+    prepend(node) {
+      if (!node) return;
+      if (node.parentElement) node.remove();
+      node.parentElement = this;
+      this.children.unshift(node);
+    }
+    insertBefore(node, ref) {
+      if (!node) return;
+      if (node.parentElement) node.remove();
+      const idx = this.children.indexOf(ref);
+      node.parentElement = this;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+    }
     replaceChildren(...nodes) {
       for (const child of this.children) child.parentElement = null;
       this.children = [];
@@ -169,7 +206,9 @@ export function createModalTestDom() {
       this.parentElement = null;
     }
     setAttribute(name, value) {
-      this.attributes.set(name, String(value));
+      const text = String(value);
+      this.attributes.set(name, text);
+      if (name === "class") this.className = text;
     }
     getAttribute(name) {
       return this.attributes.has(name) ? this.attributes.get(name) : null;
@@ -178,18 +217,14 @@ export function createModalTestDom() {
       this.attributes.delete(name);
     }
     addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+      addEventListenerEntry(this.listeners, type, fn);
     }
     removeEventListener(type, fn) {
-      const list = this.listeners.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
+      removeEventListenerEntry(this.listeners, type, fn);
     }
     dispatch(type, extra = {}) {
       const event = { target: this, preventDefault() {}, ...extra };
-      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+      emitEventListenerEntries(this.listeners, type, event);
     }
     focus() {
       doc.activeElement = this;
@@ -276,20 +311,34 @@ export function createModalTestDom() {
       return node.tagName.toLowerCase() === s.toLowerCase();
     });
   }
+  if (defaultRect) {
+    MiniElement.prototype.getBoundingClientRect = () => ({ ...defaultRect });
+  }
   const body = new MiniElement("body");
   const doc = {
     body,
     documentElement: new MiniElement("html"),
     activeElement: body,
     createElement: tag => new MiniElement(tag),
+    createElementNS: (_ns, tag) => new MiniElement(tag),
     querySelector: sel => body.querySelector(sel),
     querySelectorAll: sel => body.querySelectorAll(sel),
     addEventListener() {},
     removeEventListener() {},
   };
+  const winListeners = new Map();
   const win = {
-    addEventListener() {},
-    removeEventListener() {},
+    innerWidth: windowWidth,
+    innerHeight: windowHeight,
+    addEventListener(type, fn) {
+      addEventListenerEntry(winListeners, type, fn);
+    },
+    removeEventListener(type, fn) {
+      removeEventListenerEntry(winListeners, type, fn);
+    },
+    dispatchEvent(event) {
+      emitEventListenerEntries(winListeners, event.type, event);
+    },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   };
   const prevDoc = globalThis.document;

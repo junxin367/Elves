@@ -1535,6 +1535,37 @@ async function verifyDriverUiEvidence(evidence, options) {
 
 const sideReadKey = record => JSON.stringify([record.sha256, record.threadId, record.receiptId, record.readId, record.eventId]);
 
+function buildStageRunContext(report, caseId, extra = {}) {
+  return {
+    runId: report.runId,
+    caseId,
+    origin: report.origin,
+    sourceFingerprint: report.sourceFingerprint,
+    runStartedAt: report.runStartedAt || report.startedAt,
+    capturedBefore: report.finishedAt,
+    ...extra,
+  };
+}
+
+async function verifySingleNativePhaseRecord(records, context, { threadId, operation, phase }, options) {
+  const [record] = await verifyNativeEvidence(
+    records,
+    {
+      runId: context.runId,
+      caseId: context.caseId,
+      origin: context.origin,
+      sourceFingerprint: context.sourceFingerprint,
+      runStartedAt: context.runStartedAt,
+      capturedBefore: context.capturedBefore,
+      actions: [],
+      threadIds: [threadId],
+      expectedFacts: { operation, phase },
+    },
+    options,
+  );
+  return record;
+}
+
 /** contenteditable 的实际值只从保存的 observation/editor JSON 读取，不要求DOM摘要包含它。 */
 export async function verifyQueueEditCancelStage(stage, request, options = {}) {
   const { threadId, controlThreadId, queueAction, cancelAction } = request;
@@ -1557,21 +1588,7 @@ export async function verifyQueueEditCancelStage(stage, request, options = {}) {
     stage.editId === cancelAction.editId, "缺少同一原队列、ED与两个准确动作");
   const data = {};
   for (const phase of ["before", "editing", "after"]) {
-    const [record] = await verifyNativeEvidence(
-      [stage[phase]],
-      {
-        runId: request.runId,
-        caseId: request.caseId,
-        origin: request.origin,
-        sourceFingerprint: request.sourceFingerprint,
-        runStartedAt: request.runStartedAt,
-        capturedBefore: request.capturedBefore,
-        actions: [],
-        threadIds: [threadId],
-        expectedFacts: { operation: "observe-queue-edit-cancel", phase },
-      },
-      options,
-    );
+    const record = await verifySingleNativePhaseRecord([stage[phase]], request, { threadId, operation: "observe-queue-edit-cancel", phase }, options);
     data[phase] = record.facts;
   }
   require(new Set(["before", "editing", "after"].map(phase => sideReadKey(stage[phase]))).size === 3, "复用了原生阶段观察");
@@ -1677,18 +1694,12 @@ async function verifyQueueEditCancel(entry, report, driverStages, options) {
     );
   return verifyQueueEditCancelStage(
     stage,
-    {
-      runId: report.runId,
-      caseId: entry.id,
-      origin: report.origin,
-      sourceFingerprint: report.sourceFingerprint,
-      runStartedAt: report.runStartedAt || report.startedAt,
-      capturedBefore: report.finishedAt,
+    buildStageRunContext(report, entry.id, {
       threadId: main.id,
       controlThreadId: control.id,
       queueAction: queued,
       cancelAction: cancel,
-    },
+    }),
     options,
   );
 }
@@ -1727,22 +1738,10 @@ export async function verifyQueueRecoveryStage(stage, request, options = {}) {
         step.driver === "native" && step.operation === "observe-queue-boundary" && step.request.threadId === threadId && step.request.payload?.phase === phase,
     );
     require(candidates.length === 1 && candidates[0].records.length === 1, `缺少唯一 ${phase} 阶段的原生队列完整读取`);
-    const [verified] = await verifyNativeEvidence(
+    const verified = await verifySingleNativePhaseRecord(
       candidates[0].records,
-      {
-        runId: report.runId,
-        caseId: request.caseId,
-        origin: report.origin,
-        sourceFingerprint: report.sourceFingerprint,
-        runStartedAt: report.runStartedAt || report.startedAt,
-        capturedBefore: report.finishedAt,
-        actions: [],
-        threadIds: [threadId],
-        expectedFacts: {
-          operation: "observe-queue-boundary",
-          phase,
-        },
-      },
+      buildStageRunContext(report, request.caseId),
+      { threadId, operation: "observe-queue-boundary", phase },
       options,
     );
     phaseRecords[phase] = verified;
@@ -1886,19 +1885,10 @@ export async function verifyQueueDequeueRaceStage(stage, request, options = {}) 
       ({ step }) => step.driver === driver && step.operation === operation && step.request.threadId === stage.threadId && step.request.payload?.phase === phase,
     );
     require(stages.length === 1 && stages[0].records.length === 1, `缺少唯一 ${phase} 原始驱动步骤`);
-    const [record] = await verifyNativeEvidence(
+    const record = await verifySingleNativePhaseRecord(
       stages[0].records,
-      {
-        runId: report.runId,
-        caseId: request.caseId,
-        origin: report.origin,
-        sourceFingerprint: report.sourceFingerprint,
-        runStartedAt: report.runStartedAt || report.startedAt,
-        capturedBefore: report.finishedAt,
-        actions: [],
-        threadIds: [stage.threadId],
-        expectedFacts: { operation, phase },
-      },
+      buildStageRunContext(report, request.caseId),
+      { threadId: stage.threadId, operation, phase },
       options,
     );
     records[phase] = record;
@@ -1950,21 +1940,7 @@ export async function verifyQuestionReceiptRecoveryStage(stage, request, options
   );
   const data = {};
   for (const phase of ["before", "pendingInitial", "pending", "unknown", "answered", "history", "delivery"]) {
-    const [verified] = await verifyNativeEvidence(
-      [stage[phase]],
-      {
-        runId: request.runId,
-        caseId: request.caseId,
-        origin: request.origin,
-        sourceFingerprint: request.sourceFingerprint,
-        runStartedAt: request.runStartedAt,
-        capturedBefore: request.capturedBefore,
-        actions: [],
-        threadIds: [threadId],
-        expectedFacts: { operation: "observe-question-recovery", phase },
-      },
-      options,
-    );
+    const verified = await verifySingleNativePhaseRecord([stage[phase]], request, { threadId, operation: "observe-question-recovery", phase }, options);
     data[phase] = verified.facts;
   }
   invariant(
@@ -2059,18 +2035,12 @@ async function verifyQuestionReceiptRecovery(entry, report, driverStages, option
   }
   return verifyQuestionReceiptRecoveryStage(
     stage,
-    {
-      runId: report.runId,
-      caseId: entry.id,
-      origin: report.origin,
-      sourceFingerprint: report.sourceFingerprint,
-      runStartedAt: report.runStartedAt || report.startedAt,
-      capturedBefore: report.finishedAt,
+    buildStageRunContext(report, entry.id, {
       threadId: main.id,
       controlThreadId: control.id,
       ask,
       answer,
-    },
+    }),
     options,
   );
 }

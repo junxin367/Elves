@@ -2,13 +2,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import crypto from "node:crypto";
-import http from "node:http";
-import { existsSync } from "node:fs";
-import { CdpClient, createWsFrameDecoder, encodeWsTextFrame } from "./harness-browser-cdp.mjs";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
-import path from "node:path";
-import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
+import {
+  buildCompletedActionReply,
+  buildMockSidebarResponse,
+  findChromiumExecutable,
+  launchHeadlessBrowser,
+  startHarnessMockServer,
+  waitForPageCondition,
+} from "./conversation-pane-parity-helpers.mjs";
 
 import {
   SEND_SHORTCUT_MODES,
@@ -21,9 +22,6 @@ import {
   shouldResetComposerModelChoice,
 } from "../assets/harness/features/composer/composer-rules.js";
 import { defaultSharedSettings } from "../assets/harness/features/settings/shared-state.js";
-
-const repoRoot = path.resolve(import.meta.dirname, "..");
-const assetRoot = path.join(repoRoot, "assets/harness");
 
 test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windows 标签与受限降级判定", () => {
   // 1) 默认共享设置值保持现行习惯
@@ -168,33 +166,6 @@ test("OPT-010 + OPT-003 纯规则矩阵：默认值、按键仲裁、macOS/Windo
   );
 });
 
-async function findChromiumExecutable() {
-  return findHeadlessBrowserExecutable();
-}
-
-async function launchHeadlessBrowser(exePath) {
-  const launched = await launchHeadlessBrowserProcess({
-    executablePath: exePath,
-    prefix: "elves-opt003-010-",
-  });
-  const cdp = new CdpClient(launched.pageWsUrl);
-  try {
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-  } catch (err) {
-    cdp.close();
-    await launched.close();
-    throw err;
-  }
-  return {
-    cdp,
-    async close() {
-      cdp.close();
-      await launched.close();
-    },
-  };
-}
-
 async function startSendPreferencesMockServer() {
   const state = {
     capabilities: {
@@ -230,26 +201,6 @@ async function startSendPreferencesMockServer() {
     sharedSaves: [],
     apiLog: [],
     nextSendResponse: null,
-  };
-
-  const wsClients = new Set();
-  const sseClients = new Set();
-  const pushEvent = msg => {
-    const raw = JSON.stringify(msg);
-    if (wsClients.size > 0) {
-      const frame = encodeWsTextFrame(raw);
-      for (const sock of [...wsClients]) {
-        try {
-          sock.write(frame);
-        } catch {}
-      }
-      return;
-    }
-    for (const res of [...sseClients]) {
-      try {
-        res.write(`data: ${raw}\n\n`);
-      } catch {}
-    }
   };
 
   const buildSnapshot = () => ({
@@ -300,7 +251,7 @@ async function startSendPreferencesMockServer() {
     capabilities: { messageEdit: true, sideThreads: true },
   });
 
-  async function handleApi(pathname, body, headers = {}) {
+  async function handleApi(pathname, body, headers = {}, { pushEvent } = {}) {
     if (pathname === "/api/session") {
       return {
         status: 200,
@@ -359,27 +310,20 @@ async function startSendPreferencesMockServer() {
       };
     }
     if (pathname === "/api/read/sidebar") {
-      return {
-        status: 200,
-        body: {
-          preferences: { mode: "list", sort: "updated_at" },
-          projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
-          pinnedThreads: [],
-          recent: [
-            {
-              id: "thread-opt-1",
-              title: "发送设置验收会话",
-              backend: "codex",
-              instanceId: "codex:local",
-              cwd: "/workspace/demo",
-              updatedAt: 2000,
-              status: { type: state.threadActive ? "active" : "idle" },
-            },
-          ],
-          hasMoreRecent: false,
-          unreadSideThreads: [],
-        },
-      };
+      return buildMockSidebarResponse({
+        projects: [{ id: "proj-demo", name: "demo", path: "/workspace/demo", threads: [] }],
+        recent: [
+          {
+            id: "thread-opt-1",
+            title: "发送设置验收会话",
+            backend: "codex",
+            instanceId: "codex:local",
+            cwd: "/workspace/demo",
+            updatedAt: 2000,
+            status: { type: state.threadActive ? "active" : "idle" },
+          },
+        ],
+      });
     }
     if (pathname === "/api/read/thread") {
       return { status: 200, body: { thread: buildThread() } };
@@ -471,102 +415,26 @@ async function startSendPreferencesMockServer() {
       };
     }
     if (pathname.startsWith("/api/action/")) {
-      const requestId = headers["idempotency-key"] || `req-action-${Date.now()}`;
-      return { status: 200, body: { requestId, state: "completed", result: { ok: true } } };
+      return buildCompletedActionReply(headers, "req-action");
     }
     return { status: 200, body: { ok: true } };
   }
 
-  const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-    if (reqUrl.pathname === "/api/events") {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      });
-      res.write(`data: ${JSON.stringify({ method: "remote/connected", params: { serverId: "srv-opt-1" } })}\n\n`);
-      sseClients.add(res);
-      req.on("close", () => sseClients.delete(res));
-      return;
-    }
-    if (reqUrl.pathname.startsWith("/api/")) {
-      let raw = "";
-      for await (const chunk of req) raw += chunk.toString("utf8");
-      const body = raw ? JSON.parse(raw) : {};
-      const reply = await handleApi(reqUrl.pathname, body, req.headers || {});
-      state.apiLog.push(`${req.method} ${reqUrl.pathname} -> ${reply.status}`);
-      res.writeHead(reply.status, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(reply.body));
-      return;
-    }
-    await serveHarnessStaticAsset(res, reqUrl.pathname, {
-      assetRoot,
-      defaultIndex: true,
-      notFoundBody: "Not found",
-    });
-  });
-
-  server.on("upgrade", (req, socket) => {
-    const key = req.headers["sec-websocket-key"];
-    if (!key) {
-      socket.destroy();
-      return;
-    }
-    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    wsClients.add(socket);
-    const decode = createWsFrameDecoder(async msg => {
-      if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
-        const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
-        const reply = await handleApi(apiPath, msg.payload || {});
-        if (wsClients.has(socket)) {
-          try {
-            socket.write(
-              encodeWsTextFrame(
-                JSON.stringify({
-                  method: "remote/rpcResult",
-                  id: msg.id,
-                  status: reply.status,
-                  body: reply.body,
-                }),
-              ),
-            );
-          } catch {}
-        }
-      }
-    });
-    socket.on("data", decode);
-    socket.on("close", () => wsClients.delete(socket));
-    socket.on("error", () => wsClients.delete(socket));
-    try {
-      socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId: "srv-opt-1" } })));
-    } catch {}
-  });
-
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  return {
-    server,
-    origin: `http://127.0.0.1:${port}`,
-    state,
-    pushEvent,
-    async close() {
-      for (const resolve of state.skillsResolvers.splice(0)) resolve();
-      for (const sock of [...wsClients]) {
-        try {
-          sock.destroy();
-        } catch {}
-      }
-      wsClients.clear();
-      for (const res of [...sseClients]) {
-        try {
-          res.end();
-        } catch {}
-      }
-      sseClients.clear();
-      await new Promise(resolve => server.close(resolve));
+  const mockServer = await startHarnessMockServer({
+    serverId: "srv-opt-1",
+    enableSse: true,
+    handleApi,
+    onHttpReply: ({ req, pathname, reply }) => {
+      state.apiLog.push(`${req.method} ${pathname} -> ${reply.status}`);
     },
+    onBeforeClose: () => {
+      for (const resolve of state.skillsResolvers.splice(0)) resolve();
+    },
+  });
+
+  return {
+    ...mockServer,
+    state,
   };
 }
 
@@ -578,18 +446,16 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
   }
 
   const mock = await startSendPreferencesMockServer();
-  const browser = await launchHeadlessBrowser(exePath);
+  const browser = await launchHeadlessBrowser(exePath, { prefix: "elves-opt003-010-", windowSize: "" });
   const { cdp } = browser;
 
   async function waitFor(expr, timeoutMs = 8000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const value = await cdp.eval(expr);
-      if (value) return value;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    const diag = await cdp
-      .eval(`(async () => {
+    return waitForPageCondition(cdp, expr, {
+      timeoutMs,
+      intervalMs: 50,
+      onTimeout: async () => {
+        const diag = await cdp
+          .eval(`(async () => {
       const st = await import("/core/state.js");
       const ss = await import("/features/settings/shared-state.js");
       return {
@@ -610,10 +476,10 @@ test("真实无头 Chromium 端到端验收（OPT-003 + OPT-010）：设置页 3
         activeTag: document.activeElement?.className || document.activeElement?.id || document.activeElement?.tagName,
       };
     })()`)
-      .catch(() => null);
-    throw new Error(
-      `等待页面条件超时：${expr}\nsendRequests=${JSON.stringify(mock.state.sendRequests)}\neditRequests=${JSON.stringify(mock.state.editRequests)}\napiLog=${JSON.stringify(mock.state.apiLog.slice(-25))}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}`,
-    );
+          .catch(() => null);
+        return `等待页面条件超时：${expr}\nsendRequests=${JSON.stringify(mock.state.sendRequests)}\neditRequests=${JSON.stringify(mock.state.editRequests)}\napiLog=${JSON.stringify(mock.state.apiLog.slice(-25))}\ndiag=${JSON.stringify(diag)}\nexceptions=${JSON.stringify(cdp.exceptions)}`;
+      },
+    });
   }
 
   try {

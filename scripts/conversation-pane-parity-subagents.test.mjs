@@ -1,7 +1,31 @@
 // 主/侧对等矩阵真实浏览器回归测试：PC 居中布局与子智能体交互对等（Suite-11 / Suite-12 / Suite-13）。
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { CLAUDE_SUBAGENT_ID, CODEX_PARITY_ID, MATRIX_TARGETS, PARENT_ID, runParitySuite } from "./conversation-pane-parity-helpers.mjs";
+import {
+  CLAUDE_SUBAGENT_ID,
+  CODEX_PARITY_ID,
+  MATRIX_TARGETS,
+  PARENT_ID,
+  createMockSubagentThread,
+  createMockThread,
+  createMockTurn,
+  runParitySuite,
+} from "./conversation-pane-parity-helpers.mjs";
+
+const AGY_PARENT_CAPABILITIES = { subagents: true, sideThreads: false, goalComposer: false, compact: false, queue: true };
+
+function createAgySubagentCard({ id, displayName, agentThreadId, active = false }) {
+  return {
+    id,
+    type: "collabAgentToolCall",
+    source: "antigravity",
+    tool: "spawn_agent",
+    displayName,
+    displayStatus: active ? "active" : "completed",
+    status: active ? "inProgress" : "completed",
+    agentThreadId,
+  };
+}
 
 runParitySuite(
   "主/侧对等矩阵（PC 居中布局与子智能体交互）：Suite-11 / Suite-12 / Suite-13（PC/手机双宽度）",
@@ -201,121 +225,90 @@ runParitySuite(
           mock.resetThreads();
           try {
             mock.state.antigravitySessions = true;
-            mock.state.threads.set(AGY_PARENT_ID, {
-              id: AGY_PARENT_ID,
-              title: "AGY 主会话（含子智能体卡片）",
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: false,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false, goalComposer: false, compact: false, queue: true },
-              turns: [
-                {
-                  id: "agy-turn-1",
-                  status: "completed",
-                  items: [
-                    { id: "agy-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "派发子智能体做排查" }] },
-                    {
-                      id: "agy-subcard-1",
-                      type: "collabAgentToolCall",
-                      source: "antigravity",
-                      tool: "spawn_agent",
-                      displayName: "AGY 排查子智能体",
-                      displayStatus: "completed",
-                      status: "completed",
-                      agentThreadId: AGY_SUBAGENT_ID,
-                    },
-                    { id: "agy-a1", type: "agentMessage", status: "completed", text: "AGY 主会话总结完成" },
-                  ],
-                },
-                {
-                  id: "agy-turn-2",
-                  status: "inProgress",
-                  items: [
-                    { id: "agy-u2", type: "userMessage", status: "completed", content: [{ type: "text", text: "继续派发实时巡检子智能体" }] },
-                    {
-                      id: "agy-subcard-active",
-                      type: "collabAgentToolCall",
-                      source: "antigravity",
-                      tool: "spawn_agent",
-                      displayName: "AGY 实时巡检子智能体",
-                      displayStatus: "active",
-                      status: "inProgress",
-                      agentThreadId: AGY_ACTIVE_SUBAGENT_ID,
-                    },
-                  ],
-                },
-              ],
-            });
-            mock.state.threads.set(AGY_SUBAGENT_ID, {
-              id: AGY_SUBAGENT_ID,
-              title: "AGY 排查子智能体",
-              agentName: "AGY 排查子智能体",
-              viewKind: "subagent",
-              parentThreadId: AGY_PARENT_ID,
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "agy-sub-turn-1",
-                  status: "completed",
-                  items: [
-                    { id: "agy-sub-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "子智能体任务指令" }] },
-                    {
-                      id: "agy-nested-card-1",
-                      type: "collabAgentToolCall",
-                      source: "antigravity",
-                      tool: "spawn_agent",
-                      displayName: "孙级嵌套子智能体",
-                      displayStatus: "completed",
-                      status: "completed",
-                      agentThreadId: AGY_GRANDCHILD_ID,
-                    },
-                    { id: "agy-sub-a1", type: "agentMessage", status: "completed", text: "AGY 子智能体真实排查正文" },
-                  ],
-                },
-              ],
-            });
-            mock.state.threads.set(AGY_ACTIVE_SUBAGENT_ID, {
-              id: AGY_ACTIVE_SUBAGENT_ID,
-              title: "AGY 实时巡检子智能体",
-              agentName: "AGY 实时巡检子智能体",
-              viewKind: "subagent",
-              parentThreadId: AGY_PARENT_ID,
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "active" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "agy-active-sub-turn-1",
-                  status: "inProgress",
-                  items: [
-                    { id: "agy-active-sub-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "实时巡检任务" }] },
-                    { id: "agy-active-sub-a1", type: "agentMessage", status: "inProgress", text: "AGY 活跃子智能体实时正文" },
-                  ],
-                },
-              ],
-            });
+            mock.state.threads.set(
+              AGY_PARENT_ID,
+              createMockThread({
+                id: AGY_PARENT_ID,
+                title: "AGY 主会话（含子智能体卡片）",
+                backend: "antigravity",
+                capabilities: AGY_PARENT_CAPABILITIES,
+                turns: [
+                  createMockTurn({
+                    id: "agy-turn-1",
+                    userId: "agy-u1",
+                    userText: "派发子智能体做排查",
+                    middleItems: [
+                      createAgySubagentCard({
+                        id: "agy-subcard-1",
+                        displayName: "AGY 排查子智能体",
+                        agentThreadId: AGY_SUBAGENT_ID,
+                      }),
+                    ],
+                    agentId: "agy-a1",
+                    agentText: "AGY 主会话总结完成",
+                  }),
+                  createMockTurn({
+                    id: "agy-turn-2",
+                    status: "inProgress",
+                    userId: "agy-u2",
+                    userText: "继续派发实时巡检子智能体",
+                    middleItems: [
+                      createAgySubagentCard({
+                        id: "agy-subcard-active",
+                        displayName: "AGY 实时巡检子智能体",
+                        agentThreadId: AGY_ACTIVE_SUBAGENT_ID,
+                        active: true,
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            );
+            mock.state.threads.set(
+              AGY_SUBAGENT_ID,
+              createMockSubagentThread({
+                id: AGY_SUBAGENT_ID,
+                title: "AGY 排查子智能体",
+                parentThreadId: AGY_PARENT_ID,
+                backend: "antigravity",
+                turns: [
+                  createMockTurn({
+                    id: "agy-sub-turn-1",
+                    userId: "agy-sub-u1",
+                    userText: "子智能体任务指令",
+                    middleItems: [
+                      createAgySubagentCard({
+                        id: "agy-nested-card-1",
+                        displayName: "孙级嵌套子智能体",
+                        agentThreadId: AGY_GRANDCHILD_ID,
+                      }),
+                    ],
+                    agentId: "agy-sub-a1",
+                    agentText: "AGY 子智能体真实排查正文",
+                  }),
+                ],
+              }),
+            );
+            mock.state.threads.set(
+              AGY_ACTIVE_SUBAGENT_ID,
+              createMockSubagentThread({
+                id: AGY_ACTIVE_SUBAGENT_ID,
+                title: "AGY 实时巡检子智能体",
+                parentThreadId: AGY_PARENT_ID,
+                backend: "antigravity",
+                status: { type: "active" },
+                turns: [
+                  createMockTurn({
+                    id: "agy-active-sub-turn-1",
+                    status: "inProgress",
+                    userId: "agy-active-sub-u1",
+                    userText: "实时巡检任务",
+                    agentId: "agy-active-sub-a1",
+                    agentText: "AGY 活跃子智能体实时正文",
+                  }),
+                ],
+              }),
+            );
             // 同时在 Codex 侧边线程内放一张有效子智能体卡片，验证同文档 side 面板同样禁止嵌套打开
             const sideThread = mock.state.threads.get(CODEX_PARITY_ID);
             sideThread.turns[0].items.splice(1, 0, {
@@ -560,136 +553,71 @@ runParitySuite(
           mock.resetThreads();
           try {
             mock.state.antigravitySessions = true;
-            mock.state.threads.set(AGY_PARENT_ID, {
-              id: AGY_PARENT_ID,
-              title: "AGY 导航验收主会话",
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: false,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false, goalComposer: false, compact: false, queue: true },
-              turns: [
-                {
-                  id: "agy13-t1",
-                  status: "completed",
-                  items: [
-                    { id: "agy13-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "测试子智能体导航" }] },
-                    {
-                      id: "agy13-card-done",
-                      type: "collabAgentToolCall",
-                      source: "antigravity",
-                      tool: "spawn_agent",
-                      displayName: "已完成 AGY 子代理",
-                      displayStatus: "completed",
-                      status: "completed",
-                      agentThreadId: AGY_DONE_SUB_ID,
-                    },
-                    { id: "agy13-a1", type: "agentMessage", status: "completed", text: "AGY 导航验收正文" },
-                  ],
-                },
-              ],
-            });
-            mock.state.threads.set(AGY_DONE_SUB_ID, {
-              id: AGY_DONE_SUB_ID,
-              title: "已完成 AGY 子代理",
-              agentName: "已完成 AGY 子代理",
-              viewKind: "subagent",
-              parentThreadId: AGY_PARENT_ID,
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "agy13-st1",
-                  status: "completed",
-                  items: [{ id: "agy13-sa1", type: "agentMessage", status: "completed", text: "已完成 AGY 子代理详情正文" }],
-                },
-              ],
-            });
-            mock.state.threads.set(AGY_ACTIVE_SUB_ID, {
-              id: AGY_ACTIVE_SUB_ID,
-              title: "运行中 AGY 子代理",
-              agentName: "运行中 AGY 子代理",
-              viewKind: "subagent",
-              parentThreadId: AGY_PARENT_ID,
-              backend: "antigravity",
-              instanceId: "antigravity:local",
-              cwd: "/workspace/parity",
-              model: "gemini-4-neon",
-              reasoningEffort: "high",
-              status: { type: "active" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "agy13-st2",
-                  status: "inProgress",
-                  items: [{ id: "agy13-sa2", type: "agentMessage", status: "inProgress", text: "运行中 AGY 子代理详情正文" }],
-                },
-              ],
-            });
-            mock.state.threads.set(CODEX_ACTIVE_SUB_ID, {
-              id: CODEX_ACTIVE_SUB_ID,
-              title: "运行中 Codex 子代理",
-              agentName: "运行中 Codex 子代理",
-              viewKind: "subagent",
-              parentThreadId: PARENT_ID,
-              backend: "codex",
-              instanceId: "codex:local",
-              cwd: "/workspace/parity",
-              model: "gpt-5.4",
-              reasoningEffort: "medium",
-              status: { type: "active" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "cdx13-st1",
-                  status: "inProgress",
-                  items: [{ id: "cdx13-sa1", type: "agentMessage", status: "inProgress", text: "运行中 Codex 子代理详情正文" }],
-                },
-              ],
-            });
-            mock.state.threads.set(CODEX_DONE_SUB_ID, {
-              id: CODEX_DONE_SUB_ID,
-              title: "已完成 Codex 子代理",
-              agentName: "已完成 Codex 子代理",
-              viewKind: "subagent",
-              parentThreadId: PARENT_ID,
-              backend: "codex",
-              instanceId: "codex:local",
-              cwd: "/workspace/parity",
-              model: "gpt-5.4",
-              reasoningEffort: "medium",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: true,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: false },
-              turns: [
-                {
-                  id: "cdx13-st2",
-                  status: "completed",
-                  items: [{ id: "cdx13-sa2", type: "agentMessage", status: "completed", text: "已完成 Codex 子代理详情正文，查看 `src/demo.js`" }],
-                },
-              ],
-            });
+            mock.state.threads.set(
+              AGY_PARENT_ID,
+              createMockThread({
+                id: AGY_PARENT_ID,
+                title: "AGY 导航验收主会话",
+                backend: "antigravity",
+                capabilities: AGY_PARENT_CAPABILITIES,
+                turns: [
+                  createMockTurn({
+                    id: "agy13-t1",
+                    userId: "agy13-u1",
+                    userText: "测试子智能体导航",
+                    middleItems: [
+                      createAgySubagentCard({
+                        id: "agy13-card-done",
+                        displayName: "已完成 AGY 子代理",
+                        agentThreadId: AGY_DONE_SUB_ID,
+                      }),
+                    ],
+                    agentId: "agy13-a1",
+                    agentText: "AGY 导航验收正文",
+                  }),
+                ],
+              }),
+            );
+            mock.state.threads.set(
+              AGY_DONE_SUB_ID,
+              createMockSubagentThread({
+                id: AGY_DONE_SUB_ID,
+                title: "已完成 AGY 子代理",
+                parentThreadId: AGY_PARENT_ID,
+                backend: "antigravity",
+                turns: [createMockTurn({ id: "agy13-st1", agentId: "agy13-sa1", agentText: "已完成 AGY 子代理详情正文" })],
+              }),
+            );
+            mock.state.threads.set(
+              AGY_ACTIVE_SUB_ID,
+              createMockSubagentThread({
+                id: AGY_ACTIVE_SUB_ID,
+                title: "运行中 AGY 子代理",
+                parentThreadId: AGY_PARENT_ID,
+                backend: "antigravity",
+                status: { type: "active" },
+                turns: [createMockTurn({ id: "agy13-st2", status: "inProgress", agentId: "agy13-sa2", agentText: "运行中 AGY 子代理详情正文" })],
+              }),
+            );
+            mock.state.threads.set(
+              CODEX_ACTIVE_SUB_ID,
+              createMockSubagentThread({
+                id: CODEX_ACTIVE_SUB_ID,
+                title: "运行中 Codex 子代理",
+                parentThreadId: PARENT_ID,
+                status: { type: "active" },
+                turns: [createMockTurn({ id: "cdx13-st1", status: "inProgress", agentId: "cdx13-sa1", agentText: "运行中 Codex 子代理详情正文" })],
+              }),
+            );
+            mock.state.threads.set(
+              CODEX_DONE_SUB_ID,
+              createMockSubagentThread({
+                id: CODEX_DONE_SUB_ID,
+                title: "已完成 Codex 子代理",
+                parentThreadId: PARENT_ID,
+                turns: [createMockTurn({ id: "cdx13-st2", agentId: "cdx13-sa2", agentText: "已完成 Codex 子代理详情正文，查看 `src/demo.js`" })],
+              }),
+            );
 
             const installMenuWatch = async () =>
               cdp.eval(`(() => {
@@ -1087,27 +1015,14 @@ runParitySuite(
 
             // 4f) 缺失主会话 404 退回欢迎页：打开移动端变更页期间触发缺失，须关闭变更页且重选正常会话后仍可打开会话菜单
             const MISSING_MAIN_ID = "thread-missing-suite13";
-            mock.state.threads.set(MISSING_MAIN_ID, {
-              id: MISSING_MAIN_ID,
-              title: "将被删除的主会话",
-              backend: "codex",
-              instanceId: "codex:local",
-              cwd: "/workspace/parity",
-              model: "gpt-5.4",
-              reasoningEffort: "medium",
-              status: { type: "idle" },
-              hasUnreadTurn: false,
-              readOnly: false,
-              ephemeral: false,
-              capabilities: { subagents: true, sideThreads: true },
-              turns: [
-                {
-                  id: "m13-t1",
-                  status: "completed",
-                  items: [{ id: "m13-a1", type: "agentMessage", status: "completed", text: "待缺失主会话正文" }],
-                },
-              ],
-            });
+            mock.state.threads.set(
+              MISSING_MAIN_ID,
+              createMockThread({
+                id: MISSING_MAIN_ID,
+                title: "将被删除的主会话",
+                turns: [createMockTurn({ id: "m13-t1", agentId: "m13-a1", agentText: "待缺失主会话正文" })],
+              }),
+            );
             await h.bootPage(MATRIX_TARGETS[2]);
             await h.openThreadInTarget(MATRIX_TARGETS[2], MISSING_MAIN_ID, "待缺失主会话正文");
             await cdp.clickSelector("#open-session-tools");

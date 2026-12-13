@@ -954,6 +954,15 @@ function throwSafeAssertionError({ AssertionError, actual, expected, message, op
   });
 }
 
+function delegateInvalidErrorArg({ origFn, ctx, rest, stackStartFn, isAsync }) {
+  const placeholder = isAsync
+    ? makeHandledRejectedPlaceholder()
+    : () => {
+        throw new Error("placeholder");
+      };
+  return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+}
+
 function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackStartFn, AssertionError, isAsync }) {
   if (rest.length === 0) return;
   const error = rest[0];
@@ -965,12 +974,7 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
   // Node 22 原生契约：只要传 >= 3 参（rest.length >= 2）且第 2 参为 string，即使第 3 参为 undefined 也抛 ERR_INVALID_ARG_TYPE。
   if (typeof error === "string") {
     if (rest.length >= 2) {
-      const placeholder = isAsync
-        ? makeHandledRejectedPlaceholder()
-        : () => {
-            throw new Error("placeholder");
-          };
-      return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+      return delegateInvalidErrorArg({ origFn, ctx, rest, stackStartFn, isAsync });
     }
     return;
   }
@@ -1026,12 +1030,7 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
 
   if (typeof error === "object") {
     if (!(error instanceof Error) && Object.keys(error).length === 0) {
-      const placeholder = isAsync
-        ? makeHandledRejectedPlaceholder()
-        : () => {
-            throw new Error("placeholder");
-          };
-      return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+      return delegateInvalidErrorArg({ origFn, ctx, rest, stackStartFn, isAsync });
     }
     if (matchesErrorTemplate(actual, error)) return;
     const safeActual = buildSafeErrorMirror(actual);
@@ -1047,12 +1046,7 @@ function validateSafeExpectedError({ origFn, ctx, actual, rest, operator, stackS
   }
 
   // 其他非法 error 参数类型（如数字/布尔），委托原生抛标准 ERR_INVALID_ARG_TYPE
-  const placeholder = isAsync
-    ? makeHandledRejectedPlaceholder()
-    : () => {
-        throw new Error("placeholder");
-      };
-  return isAsync ? origFn.call(ctx, placeholder, ...rest) : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, ...rest], stackStartFn);
+  return delegateInvalidErrorArg({ origFn, ctx, rest, stackStartFn, isAsync });
 }
 
 function throwSafeUnwantedError({ AssertionError, actual, message, operator, stackStartFn, isAsync }) {
@@ -1120,14 +1114,7 @@ function validateSafeNoError({ origFn, ctx, actual, rest, operator, stackStartFn
 
   // 非法 expected 参数类型（例如对象模板或数字）：委托原生抛标准 ERR_INVALID_ARG_TYPE，避免大对象触发展开
   const safeBadExpected = typeof error === "object" && error !== null && exceedsAssertDiffBudget(error) ? {} : error;
-  const placeholder = isAsync
-    ? makeHandledRejectedPlaceholder()
-    : () => {
-        throw new Error("placeholder");
-      };
-  return isAsync
-    ? origFn.call(ctx, placeholder, safeBadExpected, ...rest.slice(1))
-    : invokeNativeAssertCleanStack(origFn, ctx, [placeholder, safeBadExpected, ...rest.slice(1)], stackStartFn);
+  return delegateInvalidErrorArg({ origFn, ctx, rest: [safeBadExpected, ...rest.slice(1)], stackStartFn, isAsync });
 }
 
 function createGuardedComparator({ origFn, AssertionError, operator, passes }) {
@@ -1254,31 +1241,35 @@ function createSafeExceptionMethods(originals, AssertionError) {
     });
   }
 
-  async function safeRejects(block, ...rest) {
-    if (typeof block !== "function" && !isThenableLike(block)) {
-      return await originals.strict.rejects.apply(this, arguments);
-    }
-
+  async function settleAsyncAssertTarget(origFn, ctx, block, rest) {
     let promise;
     if (typeof block === "function") {
-      // 严格遵循 Node 22 契约：先同步调用 block()，同步抛错直接以 rejected Promise 透传，不得吞掉假通过
+      // 严格遵循 Node 22 契约：先同步调用 block()，同步抛错直接以 rejected Promise 透传原错而非转 AssertionError / 假通过
       const result = block();
       if (!isThenableLike(result)) {
-        return await originals.strict.rejects.call(this, () => result, ...rest);
+        return { delegated: true, value: await origFn.call(ctx, () => result, ...rest) };
       }
       promise = result;
     } else {
       promise = block;
     }
 
-    let rejected = false;
-    let actual;
     try {
       await promise;
+      return { delegated: false, rejected: false, actual: undefined };
     } catch (err) {
-      rejected = true;
-      actual = err;
+      return { delegated: false, rejected: true, actual: err };
     }
+  }
+
+  async function safeRejects(block, ...rest) {
+    if (typeof block !== "function" && !isThenableLike(block)) {
+      return await originals.strict.rejects.apply(this, arguments);
+    }
+
+    const settled = await settleAsyncAssertTarget(originals.strict.rejects, this, block, rest);
+    if (settled.delegated) return settled.value;
+    const { rejected, actual } = settled;
 
     const hasErrorArg = rest.length >= 1;
     const errorArg = hasErrorArg ? rest[0] : undefined;
@@ -1324,26 +1315,9 @@ function createSafeExceptionMethods(originals, AssertionError) {
       return await originals.strict.doesNotReject.apply(this, arguments);
     }
 
-    let promise;
-    if (typeof block === "function") {
-      // 严格遵循 Node 22 契约：先同步调用 block()，同步抛错直接以 rejected Promise 透传原错而非转 AssertionError
-      const result = block();
-      if (!isThenableLike(result)) {
-        return await originals.strict.doesNotReject.call(this, () => result, ...rest);
-      }
-      promise = result;
-    } else {
-      promise = block;
-    }
-
-    let rejected = false;
-    let actual;
-    try {
-      await promise;
-    } catch (err) {
-      rejected = true;
-      actual = err;
-    }
+    const settled = await settleAsyncAssertTarget(originals.strict.doesNotReject, this, block, rest);
+    if (settled.delegated) return settled.value;
+    const { rejected, actual } = settled;
     if (!rejected) return;
 
     const hasErrorArg = rest.length >= 1;

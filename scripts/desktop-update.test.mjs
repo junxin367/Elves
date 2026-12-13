@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "./harness-test-safety.mjs";
+import { createModalTestDom } from "./extension-settings-test-helper.mjs";
 
 import {
   UPDATE_RING_CIRCUMFERENCE,
@@ -15,142 +16,16 @@ import {
 } from "../assets/harness/features/desktop-update.js";
 
 function createDomEnv() {
-  class MiniNode {
-    constructor(tag) {
-      this.tagName = String(tag).toUpperCase();
-      this.children = [];
-      this.parentElement = null;
-      this.attributes = new Map();
-      this.listeners = new Map();
-      this.dataset = {};
-      this.style = {};
-      this.className = "";
-      this.textContent = "";
-      this.hidden = false;
-      this.id = "";
-    }
-    get isConnected() {
-      let cur = this;
-      while (cur) {
-        if (cur === body) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    }
-    append(...nodes) {
-      for (const node of nodes) {
-        if (!node) continue;
-        if (node.parentElement) node.remove();
-        node.parentElement = this;
-        this.children.push(node);
-      }
-    }
-    prepend(node) {
-      if (!node) return;
-      if (node.parentElement) node.remove();
-      node.parentElement = this;
-      this.children.unshift(node);
-    }
-    insertBefore(node, ref) {
-      if (!node) return;
-      if (node.parentElement) node.remove();
-      const idx = this.children.indexOf(ref);
-      node.parentElement = this;
-      if (idx >= 0) this.children.splice(idx, 0, node);
-      else this.children.push(node);
-    }
-    remove() {
-      if (!this.parentElement) return;
-      const list = this.parentElement.children;
-      const idx = list.indexOf(this);
-      if (idx >= 0) list.splice(idx, 1);
-      this.parentElement = null;
-    }
-    setAttribute(name, value) {
-      this.attributes.set(name, String(value));
-      if (name === "class") this.className = String(value);
-    }
-    getAttribute(name) {
-      return this.attributes.has(name) ? this.attributes.get(name) : null;
-    }
-    removeAttribute(name) {
-      this.attributes.delete(name);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    removeEventListener(type, fn) {
-      const list = this.listeners.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    }
-    dispatch(type, extra = {}) {
-      const event = { target: this, ...extra };
-      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
-    }
-    getBoundingClientRect() {
-      return { left: 8, top: 600, right: 44, bottom: 636, width: 36, height: 36 };
-    }
-    querySelectorAll(cls) {
-      const target = cls.startsWith(".") ? cls.slice(1) : cls;
-      const out = [];
-      const walk = node => {
-        for (const child of node.children) {
-          const classes = String(child.className || "").split(/\s+/);
-          if (classes.includes(target) || child.tagName.toLowerCase() === target) out.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return out;
-    }
-    querySelector(cls) {
-      return this.querySelectorAll(cls)[0] || null;
-    }
-  }
-
-  const body = new MiniNode("body");
-  const documentElement = new MiniNode("html");
-  documentElement.dataset.inputModality = "keyboard";
-  const winListeners = new Map();
-  const win = {
-    innerWidth: 1200,
-    innerHeight: 800,
-    addEventListener(type, fn) {
-      if (!winListeners.has(type)) winListeners.set(type, []);
-      winListeners.get(type).push(fn);
-    },
-    removeEventListener(type, fn) {
-      const list = winListeners.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    },
-    dispatchEvent(event) {
-      for (const fn of [...(winListeners.get(event.type) || [])]) fn(event);
-    },
-  };
-  const doc = {
-    body,
-    documentElement,
-    createElement: tag => new MiniNode(tag),
-    createElementNS: (_ns, tag) => new MiniNode(tag),
-  };
-  const prevDoc = globalThis.document;
-  const prevWin = globalThis.window;
-  globalThis.document = doc;
-  globalThis.window = win;
+  const restore = createModalTestDom({
+    defaultRect: { left: 8, top: 600, right: 44, bottom: 636, width: 36, height: 36 },
+  });
+  restore.doc.documentElement.dataset.inputModality = "keyboard";
   return {
-    body,
-    documentElement,
-    win,
-    createEl: tag => new MiniNode(tag),
-    restore() {
-      globalThis.document = prevDoc;
-      globalThis.window = prevWin;
-    },
+    body: restore.doc.body,
+    documentElement: restore.doc.documentElement,
+    win: restore.win,
+    createEl: tag => restore.doc.createElement(tag),
+    restore,
   };
 }
 

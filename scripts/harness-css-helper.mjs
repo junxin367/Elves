@@ -13,6 +13,120 @@ function isIdentChar(ch) {
   return /[A-Za-z0-9_-]/.test(ch);
 }
 
+function skipWhitespace(src, start, end = src.length) {
+  let i = start;
+  while (i < end && /\s/.test(src[i])) i++;
+  return i;
+}
+
+function skipQuotedCssString(src, start, end = src.length) {
+  const quote = src[start];
+  let i = start + 1;
+  while (i < end) {
+    if (src[i] === "\\" && i + 1 < end) {
+      i += 2;
+    } else if (src[i] === quote) {
+      return i + 1;
+    } else {
+      i++;
+    }
+  }
+  return end;
+}
+
+function trySkipCssUrl(input, start, end) {
+  const ch = input[start];
+  if ((ch !== "u" && ch !== "U") || input.slice(start, start + 4).toLowerCase() !== "url(" || (start > 0 && isIdentChar(input[start - 1]))) {
+    return -1;
+  }
+  let i = skipWhitespace(input, start + 4, end);
+  if (i < end && input[i] !== '"' && input[i] !== "'") {
+    while (i < end) {
+      if (input[i] === "\\" && i + 1 < end) {
+        i += 2;
+      } else if (input[i] === ")") {
+        return i + 1;
+      } else {
+        i++;
+      }
+    }
+  }
+  return i;
+}
+
+function trySkipCssLiteral(input, i, end, { skipUrl = false, skipEscape = true } = {}) {
+  const ch = input[i];
+  if (ch === '"' || ch === "'") {
+    return skipQuotedCssString(input, i, end);
+  }
+  if (skipEscape && ch === "\\" && i + 1 < end) {
+    return i + 2;
+  }
+  if (skipUrl) {
+    return trySkipCssUrl(input, i, end);
+  }
+  return -1;
+}
+
+function normalizeCssTokens(text, { skipEscape = false, shouldAppendSpace = () => true, onChar = null } = {}) {
+  const src = String(text || "").trim();
+  const n = src.length;
+  let out = "";
+  let i = 0;
+
+  while (i < n) {
+    const literalEnd = trySkipCssLiteral(src, i, n, { skipEscape });
+    if (literalEnd >= 0) {
+      out += src.slice(i, literalEnd);
+      i = literalEnd;
+      continue;
+    }
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i = skipWhitespace(src, i, n);
+      if (shouldAppendSpace(out)) out += " ";
+      continue;
+    }
+    if (onChar) {
+      const nextState = onChar(ch, i, out, src, n);
+      if (nextState) {
+        out = nextState.out;
+        i = nextState.nextIndex;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+
+  return out.trim();
+}
+
+function scanTopLevelCss(input, start, end, onTopLevel, options = {}) {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = start;
+
+  while (i < end) {
+    const skipped = trySkipCssLiteral(input, i, end, options);
+    if (skipped >= 0) {
+      i = skipped;
+      continue;
+    }
+    const ch = input[i];
+    if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (parenDepth === 0 && bracketDepth === 0) {
+      const result = onTopLevel(ch, i);
+      if (result !== undefined) return result;
+    }
+    i++;
+  }
+  return undefined;
+}
+
 // 词法级剥离 CSS /* ... */ 注释：保留单/双引号字符串与未加引号 url(...) 内部文本（含 data:image/svg+xml）。
 export function stripCssComments(cssText) {
   const src = String(cssText || "");
@@ -28,17 +142,7 @@ export function stripCssComments(cssText) {
 
     // 字符串字面量
     if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      while (i < n) {
-        const c = src[i];
-        if (c === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
-      }
+      i = skipQuotedCssString(src, i, n);
       continue;
     }
 
@@ -54,20 +158,9 @@ export function stripCssComments(cssText) {
     }
 
     // 未加引号 url(...)：如 url(data:image/svg+xml;utf8,<svg>.../*...*/)
-    if ((ch === "u" || ch === "U") && src.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(src[i - 1]))) {
-      i += 4;
-      while (i < n && /\s/.test(src[i])) i++;
-      if (i < n && src[i] !== '"' && src[i] !== "'") {
-        while (i < n) {
-          const c = src[i];
-          if (c === "\\" && i + 1 < n) {
-            i += 2;
-            continue;
-          }
-          i++;
-          if (c === ")") break;
-        }
-      }
+    const urlEnd = trySkipCssUrl(src, i, n);
+    if (urlEnd >= 0) {
+      i = urlEnd;
       continue;
     }
 
@@ -80,225 +173,69 @@ export function stripCssComments(cssText) {
 
 // 标准化单个或列表选择器：折叠空白、统一顶层组合器（> + ~）与逗号间距，不破坏引号或 :nth-child(...) 括号内表达式。
 export function normalizeSelector(selector) {
-  const src = String(selector || "").trim();
-  const n = src.length;
-  let out = "";
-  let i = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
 
-  while (i < n) {
-    const ch = src[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < n) {
-        const c = src[i];
-        out += c;
-        if (c === "\\" && i + 1 < n) {
-          out += src[i + 1];
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
+  return normalizeCssTokens(selector, {
+    skipEscape: true,
+    shouldAppendSpace: out => Boolean(out.length && !out.endsWith(" ") && !out.endsWith("(") && !out.endsWith("[")),
+    onChar(ch, i, out, src, n) {
+      if (ch === "(") {
+        parenDepth++;
+        return { out: out + "(", nextIndex: i + 1 };
       }
-      continue;
-    }
-    if (ch === "\\" && i + 1 < n) {
-      out += ch + src[i + 1];
-      i += 2;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      while (i < n && /\s/.test(src[i])) i++;
-      if (out.length && !out.endsWith(" ") && !out.endsWith("(") && !out.endsWith("[")) {
-        out += " ";
+      if (ch === ")") {
+        if (parenDepth > 0) parenDepth--;
+        return { out: out.trimEnd() + ")", nextIndex: i + 1 };
       }
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth++;
-      out += "(";
-      i++;
-      continue;
-    }
-    if (ch === ")") {
-      if (parenDepth > 0) parenDepth--;
-      out = out.trimEnd() + ")";
-      i++;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth++;
-      out += "[";
-      i++;
-      continue;
-    }
-    if (ch === "]") {
-      if (bracketDepth > 0) bracketDepth--;
-      out = out.trimEnd() + "]";
-      i++;
-      continue;
-    }
-    if (ch === "," && bracketDepth === 0) {
-      out = out.trimEnd() + ", ";
-      i++;
-      while (i < n && /\s/.test(src[i])) i++;
-      continue;
-    }
-    if ((ch === ">" || ch === "+" || ch === "~") && parenDepth === 0 && bracketDepth === 0) {
-      out = out.trimEnd() + ` ${ch} `;
-      i++;
-      while (i < n && /\s/.test(src[i])) i++;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-
-  return out.trim();
+      if (ch === "[") {
+        bracketDepth++;
+        return { out: out + "[", nextIndex: i + 1 };
+      }
+      if (ch === "]") {
+        if (bracketDepth > 0) bracketDepth--;
+        return { out: out.trimEnd() + "]", nextIndex: i + 1 };
+      }
+      if (ch === "," && bracketDepth === 0) {
+        return { out: out.trimEnd() + ", ", nextIndex: skipWhitespace(src, i + 1, n) };
+      }
+      if ((ch === ">" || ch === "+" || ch === "~") && parenDepth === 0 && bracketDepth === 0) {
+        return { out: `${out.trimEnd()} ${ch} `, nextIndex: skipWhitespace(src, i + 1, n) };
+      }
+      return null;
+    },
+  });
 }
 
 // 标准化 @media / @supports / @container / @scope prelude，消除压缩风格与格式化风格差异。
 export function normalizePrelude(prelude) {
-  const src = String(prelude || "").trim();
-  const n = src.length;
-  let out = "";
-  let i = 0;
-
-  while (i < n) {
-    const ch = src[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < n) {
-        const c = src[i];
-        out += c;
-        if (c === "\\" && i + 1 < n) {
-          out += src[i + 1];
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
-      }
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      while (i < n && /\s/.test(src[i])) i++;
-      if (out.length && !out.endsWith(" ") && !out.endsWith("(")) out += " ";
-      continue;
-    }
-    if (ch === "(") {
-      out += "(";
-      i++;
-      while (i < n && /\s/.test(src[i])) i++;
-      continue;
-    }
-    if (ch === ")") {
-      out = out.trimEnd() + ")";
-      i++;
-      continue;
-    }
-    if (ch === ":") {
-      out = out.trimEnd() + ": ";
-      i++;
-      while (i < n && /\s/.test(src[i])) i++;
-      continue;
-    }
-    if (ch === ",") {
-      out = out.trimEnd() + ", ";
-      i++;
-      while (i < n && /\s/.test(src[i])) i++;
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-
-  return out.trim();
+  return normalizeCssTokens(prelude, {
+    shouldAppendSpace: out => Boolean(out.length && !out.endsWith(" ") && !out.endsWith("(")),
+    onChar(ch, i, out, src, n) {
+      if (ch === "(") return { out: out + "(", nextIndex: skipWhitespace(src, i + 1, n) };
+      if (ch === ")") return { out: out.trimEnd() + ")", nextIndex: i + 1 };
+      if (ch === ":" || ch === ",") return { out: `${out.trimEnd()}${ch} `, nextIndex: skipWhitespace(src, i + 1, n) };
+      return null;
+    },
+  });
 }
 
 function normalizeValueForComparison(value) {
-  const src = String(value || "").trim();
-  const n = src.length;
-  let out = "";
-  let i = 0;
-  while (i < n) {
-    const ch = src[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < n) {
-        const c = src[i];
-        out += c;
-        if (c === "\\" && i + 1 < n) {
-          out += src[i + 1];
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
-      }
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      while (i < n && /\s/.test(src[i])) i++;
-      out += " ";
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out.trim();
+  return normalizeCssTokens(value);
 }
 
 // 按顶层逗号拆分选择器列表（忽略括号 :is(...) / :not(...) / :has(...)、方括号及引号内部逗号）。
 function splitTopLevel(text, delimiter) {
   const parts = [];
-  const n = text.length;
   let start = 0;
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let i = 0;
 
-  while (i < n) {
-    const ch = text[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      while (i < n) {
-        if (text[i] === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        if (text[i] === quote) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "\\" && i + 1 < n) {
-      i += 2;
-      continue;
-    }
-    if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    else if (ch === "[") bracketDepth++;
-    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-    else if (ch === delimiter && parenDepth === 0 && bracketDepth === 0) {
+  scanTopLevelCss(text, 0, text.length, (ch, i) => {
+    if (ch === delimiter) {
       const seg = text.slice(start, i).trim();
       if (seg) parts.push(seg);
       start = i + 1;
     }
-    i++;
-  }
+  });
 
   const tail = text.slice(start).trim();
   if (tail) parts.push(tail);
@@ -311,45 +248,12 @@ function findMatchingBrace(input, openBraceIndex, end) {
   let i = openBraceIndex;
 
   while (i < end) {
+    const skipped = trySkipCssLiteral(input, i, end, { skipUrl: true });
+    if (skipped >= 0) {
+      i = skipped;
+      continue;
+    }
     const ch = input[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      while (i < end) {
-        if (input[i] === "\\" && i + 1 < end) {
-          i += 2;
-          continue;
-        }
-        if (input[i] === quote) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "\\" && i + 1 < end) {
-      i += 2;
-      continue;
-    }
-    if ((ch === "u" || ch === "U") && input.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(input[i - 1]))) {
-      i += 4;
-      while (i < end && /\s/.test(input[i])) i++;
-      if (i < end && input[i] !== '"' && input[i] !== "'") {
-        while (i < end) {
-          if (input[i] === "\\" && i + 1 < end) {
-            i += 2;
-            continue;
-          }
-          if (input[i] === ")") {
-            i++;
-            break;
-          }
-          i++;
-        }
-      }
-      continue;
-    }
     if (ch === "{") depth++;
     else if (ch === "}") {
       depth--;
@@ -361,94 +265,25 @@ function findMatchingBrace(input, openBraceIndex, end) {
 }
 
 function findTopLevelTerminator(input, start, end) {
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let i = start;
-
-  while (i < end) {
-    const ch = input[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      while (i < end) {
-        if (input[i] === "\\" && i + 1 < end) {
-          i += 2;
-          continue;
-        }
-        if (input[i] === quote) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (ch === "\\" && i + 1 < end) {
-      i += 2;
-      continue;
-    }
-    if ((ch === "u" || ch === "U") && input.slice(i, i + 4).toLowerCase() === "url(" && (i === 0 || !isIdentChar(input[i - 1]))) {
-      i += 4;
-      while (i < end && /\s/.test(input[i])) i++;
-      if (i < end && input[i] !== '"' && input[i] !== "'") {
-        while (i < end) {
-          if (input[i] === "\\" && i + 1 < end) {
-            i += 2;
-            continue;
-          }
-          if (input[i] === ")") {
-            i++;
-            break;
-          }
-          i++;
-        }
-      }
-      continue;
-    }
-    if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    else if (ch === "[") bracketDepth++;
-    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-    else if (parenDepth === 0 && bracketDepth === 0 && (ch === "{" || ch === ";")) {
-      return { index: i, char: ch };
-    }
-    i++;
-  }
-  return { index: end, char: "" };
+  return (
+    scanTopLevelCss(
+      input,
+      start,
+      end,
+      (ch, i) => {
+        if (ch === "{" || ch === ";") return { index: i, char: ch };
+      },
+      { skipUrl: true },
+    ) || { index: end, char: "" }
+  );
 }
 
 function parseDeclaration(rawDecl) {
   const trimmed = rawDecl.trim();
   if (!trimmed) return null;
 
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let colonIdx = -1;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i++;
-      while (i < trimmed.length) {
-        if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
-          i += 2;
-          continue;
-        }
-        if (trimmed[i] === quote) break;
-        i++;
-      }
-      continue;
-    }
-    if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    else if (ch === "[") bracketDepth++;
-    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-    else if (ch === ":" && parenDepth === 0 && bracketDepth === 0) {
-      colonIdx = i;
-      break;
-    }
-  }
-  if (colonIdx <= 0) return null;
+  const colonIdx = scanTopLevelCss(trimmed, 0, trimmed.length, (ch, i) => (ch === ":" ? i : undefined), { skipEscape: false });
+  if (colonIdx === undefined || colonIdx <= 0) return null;
 
   const rawProp = trimmed.slice(0, colonIdx).trim();
   if (!rawProp) return null;
@@ -463,8 +298,7 @@ function parseDeclaration(rawDecl) {
   return { prop, value, important };
 }
 
-function parseDeclarationList(input, start, end) {
-  const declarations = [];
+function iterateBlockStatements(input, start, end, { onBlock, onStatement } = {}) {
   let cursor = start;
 
   while (cursor < end) {
@@ -472,16 +306,25 @@ function parseDeclarationList(input, start, end) {
     if (cursor >= end) break;
     const term = findTopLevelTerminator(input, cursor, end);
     if (term.char === "{") {
-      // 声明块内意外嵌套块：跳过以防污染声明列表
       const closeBrace = findMatchingBrace(input, term.index, end);
+      onBlock?.(cursor, term.index, closeBrace);
       cursor = closeBrace + 1;
-      continue;
+    } else {
+      onStatement?.(cursor, term.index, term.char);
+      cursor = term.index + (term.char === ";" ? 1 : 0);
     }
-    const decl = parseDeclaration(input.slice(cursor, term.index));
-    if (decl) declarations.push(decl);
-    cursor = term.index + (term.char === ";" ? 1 : 0);
   }
+}
 
+function parseDeclarationList(input, start, end) {
+  const declarations = [];
+  // 声明块内意外嵌套块：onBlock 缺省自动跳过以防污染声明列表
+  iterateBlockStatements(input, start, end, {
+    onStatement(cursor, termIndex) {
+      const decl = parseDeclaration(input.slice(cursor, termIndex));
+      if (decl) declarations.push(decl);
+    },
+  });
   return declarations;
 }
 
@@ -499,46 +342,20 @@ function parseImportPrelude(prelude) {
   let href = "";
 
   if (rest.startsWith('"') || rest.startsWith("'")) {
-    const quote = rest[0];
-    let i = 1;
-    while (i < rest.length) {
-      if (rest[i] === "\\" && i + 1 < rest.length) {
-        i += 2;
-        continue;
-      }
-      if (rest[i] === quote) {
-        i++;
-        break;
-      }
-      i++;
-    }
-    href = unquoteCssString(rest.slice(0, i));
-    rest = rest.slice(i).trim();
+    const strEnd = skipQuotedCssString(rest, 0, rest.length);
+    href = unquoteCssString(rest.slice(0, strEnd));
+    rest = rest.slice(strEnd).trim();
   } else if (/^url\s*\(/i.test(rest)) {
     const open = rest.indexOf("(");
-    let i = open + 1;
-    while (i < rest.length && /\s/.test(rest[i])) i++;
-    if (rest[i] === '"' || rest[i] === "'") {
-      const quote = rest[i];
-      const strStart = i;
-      i++;
-      while (i < rest.length) {
-        if (rest[i] === "\\" && i + 1 < rest.length) {
-          i += 2;
-          continue;
-        }
-        if (rest[i] === quote) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      href = unquoteCssString(rest.slice(strStart, i));
-      const close = rest.indexOf(")", i);
+    const strStart = skipWhitespace(rest, open + 1, rest.length);
+    if (rest[strStart] === '"' || rest[strStart] === "'") {
+      const strEnd = skipQuotedCssString(rest, strStart, rest.length);
+      href = unquoteCssString(rest.slice(strStart, strEnd));
+      const close = rest.indexOf(")", strEnd);
       rest = close >= 0 ? rest.slice(close + 1).trim() : "";
     } else {
-      const close = rest.indexOf(")", i);
-      href = close >= 0 ? rest.slice(i, close).trim() : rest.slice(i).trim();
+      const close = rest.indexOf(")", strStart);
+      href = close >= 0 ? rest.slice(strStart, close).trim() : rest.slice(strStart).trim();
       rest = close >= 0 ? rest.slice(close + 1).trim() : "";
     }
   } else {
@@ -582,24 +399,14 @@ function parseImportPrelude(prelude) {
 
 function parseKeyframesBlock(input, start, end) {
   const steps = [];
-  let cursor = start;
-
-  while (cursor < end) {
-    while (cursor < end && (/\s/.test(input[cursor]) || input[cursor] === ";")) cursor++;
-    if (cursor >= end) break;
-    const term = findTopLevelTerminator(input, cursor, end);
-    if (term.char !== "{") {
-      cursor = term.index + 1;
-      continue;
-    }
-    const closeBrace = findMatchingBrace(input, term.index, end);
-    const keyText = normalizePrelude(input.slice(cursor, term.index));
-    const keys = splitTopLevel(keyText, ",").map(k => k.trim().toLowerCase());
-    const declarations = parseDeclarationList(input, term.index + 1, closeBrace);
-    steps.push({ keyText, keys, declarations });
-    cursor = closeBrace + 1;
-  }
-
+  iterateBlockStatements(input, start, end, {
+    onBlock(cursor, openBrace, closeBrace) {
+      const keyText = normalizePrelude(input.slice(cursor, openBrace));
+      const keys = splitTopLevel(keyText, ",").map(k => k.trim().toLowerCase());
+      const declarations = parseDeclarationList(input, openBrace + 1, closeBrace);
+      steps.push({ keyText, keys, declarations });
+    },
+  });
   return steps;
 }
 
@@ -637,29 +444,31 @@ function createEmptyContext(inherited = null) {
   };
 }
 
+function enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source) {
+  const childCtx = cloneContext(ctx);
+  const norm = atName === "layer" ? rawPrelude.replace(/\s+/g, "") : normalizePrelude(rawPrelude);
+  childCtx[atName].push(norm);
+  out.atRules.push({ name: atName, prelude: rawPrelude, normalizedPrelude: norm, statement: false, source });
+  return childCtx;
+}
+
 function parseQualifiedRuleBody(input, start, end, rawSelectors, ctx, out, source, resolveImport) {
   const declarations = [];
   const nestedItems = [];
-  let cursor = start;
 
-  while (cursor < end) {
-    while (cursor < end && (/\s/.test(input[cursor]) || input[cursor] === ";")) cursor++;
-    if (cursor >= end) break;
-    const term = findTopLevelTerminator(input, cursor, end);
-    if (term.char === "{") {
-      const closeBrace = findMatchingBrace(input, term.index, end);
+  iterateBlockStatements(input, start, end, {
+    onBlock(cursor, openBrace, closeBrace) {
       nestedItems.push({
-        header: input.slice(cursor, term.index).trim(),
-        bodyStart: term.index + 1,
+        header: input.slice(cursor, openBrace).trim(),
+        bodyStart: openBrace + 1,
         bodyEnd: closeBrace,
       });
-      cursor = closeBrace + 1;
-    } else {
-      const decl = parseDeclaration(input.slice(cursor, term.index));
+    },
+    onStatement(cursor, termIndex) {
+      const decl = parseDeclaration(input.slice(cursor, termIndex));
       if (decl) declarations.push(decl);
-      cursor = term.index + (term.char === ";" ? 1 : 0);
-    }
-  }
+    },
+  });
 
   const selectors = rawSelectors.map(s => s.trim()).filter(Boolean);
   const normalizedSelectors = selectors.map(normalizeSelector);
@@ -690,10 +499,7 @@ function parseQualifiedRuleBody(input, start, end, rawSelectors, ctx, out, sourc
       const atName = match[1].toLowerCase();
       const rawPrelude = match[2].trim();
       if (NESTED_GROUP_AT_RULES.has(atName)) {
-        const childCtx = cloneContext(ctx);
-        const norm = atName === "layer" ? rawPrelude.replace(/\s+/g, "") : normalizePrelude(rawPrelude);
-        childCtx[atName].push(norm);
-        out.atRules.push({ name: atName, prelude: rawPrelude, normalizedPrelude: norm, statement: false, source });
+        const childCtx = enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source);
         parseQualifiedRuleBody(input, nested.bodyStart, nested.bodyEnd, selectors, childCtx, out, source, resolveImport);
       }
     } else {
@@ -704,70 +510,63 @@ function parseQualifiedRuleBody(input, start, end, rawSelectors, ctx, out, sourc
   }
 }
 
+function parseAtRuleHeader(input, cursor, termIndex) {
+  let nameEnd = cursor + 1;
+  while (nameEnd < termIndex && isIdentChar(input[nameEnd])) nameEnd++;
+  return {
+    atName: input.slice(cursor + 1, nameEnd).toLowerCase(),
+    rawPrelude: input.slice(nameEnd, termIndex).trim(),
+  };
+}
+
 function parseBlock(input, start, end, ctx, out, source, resolveImport) {
-  let cursor = start;
-
-  while (cursor < end) {
-    while (cursor < end && (/\s/.test(input[cursor]) || input[cursor] === ";")) cursor++;
-    if (cursor >= end) break;
-
-    if (input[cursor] === "@") {
-      let nameEnd = cursor + 1;
-      while (nameEnd < end && isIdentChar(input[nameEnd])) nameEnd++;
-      const atName = input.slice(cursor + 1, nameEnd).toLowerCase();
-      const term = findTopLevelTerminator(input, nameEnd, end);
-      const rawPrelude = input.slice(nameEnd, term.index).trim();
-
-      if (term.char === ";") {
-        if (atName === "import") {
-          const parsedImport = parseImportPrelude(rawPrelude);
-          out.atRules.push({
-            name: "import",
-            prelude: rawPrelude,
-            normalizedPrelude: normalizePrelude(rawPrelude),
-            href: parsedImport?.href || "",
-            statement: true,
-            source,
-          });
-          if (parsedImport?.href && typeof resolveImport === "function") {
-            const childCtx = cloneContext(ctx);
-            if (parsedImport.conditions.layer !== null) childCtx.layer.push(parsedImport.conditions.layer);
-            if (parsedImport.conditions.supports) childCtx.supports.push(parsedImport.conditions.supports);
-            if (parsedImport.conditions.media) childCtx.media.push(parsedImport.conditions.media);
-            resolveImport(parsedImport.href, childCtx, out);
-          }
-        } else if (atName === "layer") {
-          const layers = splitTopLevel(rawPrelude, ",").map(s => s.replace(/\s+/g, ""));
-          out.atRules.push({
-            name: "layer",
-            prelude: rawPrelude,
-            normalizedPrelude: layers.join(", "),
-            layers,
-            statement: true,
-            source,
-          });
-        } else {
-          out.atRules.push({
-            name: atName,
-            prelude: rawPrelude,
-            normalizedPrelude: normalizePrelude(rawPrelude),
-            statement: true,
-            source,
-          });
-        }
-        cursor = term.index + 1;
-        continue;
-      }
-
-      if (term.char === "{") {
-        const closeBrace = findMatchingBrace(input, term.index, end);
-        const bodyStart = term.index + 1;
-
-        if (NESTED_GROUP_AT_RULES.has(atName)) {
+  iterateBlockStatements(input, start, end, {
+    onStatement(cursor, termIndex, termChar) {
+      if (termChar !== ";" || input[cursor] !== "@") return;
+      const { atName, rawPrelude } = parseAtRuleHeader(input, cursor, termIndex);
+      if (atName === "import") {
+        const parsedImport = parseImportPrelude(rawPrelude);
+        out.atRules.push({
+          name: "import",
+          prelude: rawPrelude,
+          normalizedPrelude: normalizePrelude(rawPrelude),
+          href: parsedImport?.href || "",
+          statement: true,
+          source,
+        });
+        if (parsedImport?.href && typeof resolveImport === "function") {
           const childCtx = cloneContext(ctx);
-          const norm = atName === "layer" ? rawPrelude.replace(/\s+/g, "") : normalizePrelude(rawPrelude);
-          childCtx[atName].push(norm);
-          out.atRules.push({ name: atName, prelude: rawPrelude, normalizedPrelude: norm, statement: false, source });
+          if (parsedImport.conditions.layer !== null) childCtx.layer.push(parsedImport.conditions.layer);
+          if (parsedImport.conditions.supports) childCtx.supports.push(parsedImport.conditions.supports);
+          if (parsedImport.conditions.media) childCtx.media.push(parsedImport.conditions.media);
+          resolveImport(parsedImport.href, childCtx, out);
+        }
+      } else if (atName === "layer") {
+        const layers = splitTopLevel(rawPrelude, ",").map(s => s.replace(/\s+/g, ""));
+        out.atRules.push({
+          name: "layer",
+          prelude: rawPrelude,
+          normalizedPrelude: layers.join(", "),
+          layers,
+          statement: true,
+          source,
+        });
+      } else {
+        out.atRules.push({
+          name: atName,
+          prelude: rawPrelude,
+          normalizedPrelude: normalizePrelude(rawPrelude),
+          statement: true,
+          source,
+        });
+      }
+    },
+    onBlock(cursor, openBrace, closeBrace) {
+      const bodyStart = openBrace + 1;
+      if (input[cursor] === "@") {
+        const { atName, rawPrelude } = parseAtRuleHeader(input, cursor, openBrace);
+        if (NESTED_GROUP_AT_RULES.has(atName)) {
+          const childCtx = enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source);
           parseBlock(input, bodyStart, closeBrace, childCtx, out, source, resolveImport);
         } else if (atName === "keyframes" || atName === "-webkit-keyframes") {
           const name = unquoteCssString(rawPrelude);
@@ -810,30 +609,17 @@ function parseBlock(input, start, end, ctx, out, source, resolveImport) {
             source,
           });
         }
-
-        cursor = closeBrace + 1;
-        continue;
+        return;
       }
 
-      // 缺少分号/大括号的尾部容错
-      cursor = term.index;
-      continue;
-    }
-
-    // 普通样式规则
-    const term = findTopLevelTerminator(input, cursor, end);
-    if (term.char === "{") {
-      const closeBrace = findMatchingBrace(input, term.index, end);
-      const rawSelectorText = input.slice(cursor, term.index).trim();
+      // 普通样式规则
+      const rawSelectorText = input.slice(cursor, openBrace).trim();
       if (rawSelectorText) {
         const rawSelectors = splitTopLevel(rawSelectorText, ",");
-        parseQualifiedRuleBody(input, term.index + 1, closeBrace, rawSelectors, ctx, out, source, resolveImport);
+        parseQualifiedRuleBody(input, bodyStart, closeBrace, rawSelectors, ctx, out, source, resolveImport);
       }
-      cursor = closeBrace + 1;
-    } else {
-      cursor = term.index + (term.char === ";" ? 1 : 0);
-    }
-  }
+    },
+  });
 }
 
 function matchContextDimension(ruleList, matcher, { isLayer = false } = {}) {
@@ -918,6 +704,21 @@ function extractSharedUiBlocks(cssText, source) {
     errors.push(`${source}: @harness-shared-ui:start ${open.name || "(未命名)"} 缺少配对 end 标记`);
   }
   return { blocks, errors };
+}
+
+function normalizePropName(prop) {
+  const rawProp = String(prop || "").trim();
+  return rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
+}
+
+function resolveDeclarationQuery(prop, expectedValueOrRegExp, opts) {
+  let expected = expectedValueOrRegExp;
+  let queryOpts = opts;
+  if (queryOpts === undefined && expected && typeof expected === "object" && !(expected instanceof RegExp)) {
+    queryOpts = expected;
+    expected = undefined;
+  }
+  return { normProp: normalizePropName(prop), expected, queryOpts };
 }
 
 function matchDeclarationValue(actual, expected) {
@@ -1024,29 +825,18 @@ export class CssSheet {
   }
 
   getDeclarationValue(selector, prop, opts = {}) {
-    const rawProp = String(prop || "").trim();
-    const normProp = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
-    return this.getDeclarations(selector, opts).get(normProp);
+    return this.getDeclarations(selector, opts).get(normalizePropName(prop));
   }
 
   getDeclarationValues(selector, prop, opts = {}) {
-    const rawProp = String(prop || "").trim();
-    const normProp = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
+    const normProp = normalizePropName(prop);
     return this.getDeclarationEntries(selector, opts)
       .filter(entry => entry.prop === normProp)
       .map(entry => entry.value);
   }
 
   hasDeclaration(selector, prop, expectedValueOrRegExp, opts) {
-    let expected = expectedValueOrRegExp;
-    let queryOpts = opts;
-    if (queryOpts === undefined && expected && typeof expected === "object" && !(expected instanceof RegExp)) {
-      queryOpts = expected;
-      expected = undefined;
-    }
-
-    const rawProp = String(prop || "").trim();
-    const normProp = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
+    const { normProp, expected, queryOpts } = resolveDeclarationQuery(prop, expectedValueOrRegExp, opts);
     const decls = this.getDeclarations(selector, queryOpts);
     if (!decls.has(normProp)) return false;
     return matchDeclarationValue(decls.get(normProp), expected);
@@ -1054,15 +844,7 @@ export class CssSheet {
 
   // 与 hasDeclaration 的“后定义覆盖”语义互补：检查全部匹配声明条目（覆盖 overflow:hidden/clip、1.65em/1lh 等回退链）。
   hasAnyDeclaration(selector, prop, expectedValueOrRegExp, opts) {
-    let expected = expectedValueOrRegExp;
-    let queryOpts = opts;
-    if (queryOpts === undefined && expected && typeof expected === "object" && !(expected instanceof RegExp)) {
-      queryOpts = expected;
-      expected = undefined;
-    }
-
-    const rawProp = String(prop || "").trim();
-    const normProp = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
+    const { normProp, expected, queryOpts } = resolveDeclarationQuery(prop, expectedValueOrRegExp, opts);
     const entries = this.getDeclarationEntries(selector, queryOpts).filter(entry => entry.prop === normProp);
     if (entries.length === 0) return false;
     if (expected === undefined) return true;

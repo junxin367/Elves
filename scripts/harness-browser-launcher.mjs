@@ -145,6 +145,26 @@ export async function prepareIsolatedUserDataDir(prefix = "elves-headless-", { b
   return userDataDir;
 }
 
+async function findPlaywrightBrowserInRoots(pwRoots, { dirPrefix, relativePaths, pathExists, readDirEntries }) {
+  for (const pwRoot of pwRoots) {
+    if (!pwRoot || !pathExists(pwRoot)) continue;
+    let names = [];
+    try {
+      names = await readDirEntries(pwRoot);
+    } catch {
+      continue;
+    }
+    const dirs = sortPlaywrightRevisionDirs(names.filter(name => name.startsWith(dirPrefix)));
+    for (const dir of dirs) {
+      for (const rel of relativePaths) {
+        const exe = path.join(pwRoot, dir, rel);
+        if (pathExists(exe)) return exe;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 按安全优先级查找无头测试浏览器：
  * 1. 显式环境变量 ELVES_TEST_BROWSER；
@@ -167,42 +187,22 @@ export async function findHeadlessBrowserExecutable({
   const pwRoots = getPlaywrightCacheRoots({ env, platform, homeDir });
 
   // 第 1 优先级：Playwright chrome-headless-shell
-  const headlessRelPaths = getHeadlessShellRelativePaths(platform);
-  for (const pwRoot of pwRoots) {
-    if (!pwRoot || !pathExists(pwRoot)) continue;
-    let names = [];
-    try {
-      names = await readDirEntries(pwRoot);
-    } catch {
-      continue;
-    }
-    const dirs = sortPlaywrightRevisionDirs(names.filter(name => name.startsWith("chromium_headless_shell-")));
-    for (const dir of dirs) {
-      for (const rel of headlessRelPaths) {
-        const exe = path.join(pwRoot, dir, rel);
-        if (pathExists(exe)) return exe;
-      }
-    }
-  }
+  const headlessExe = await findPlaywrightBrowserInRoots(pwRoots, {
+    dirPrefix: "chromium_headless_shell-",
+    relativePaths: getHeadlessShellRelativePaths(platform),
+    pathExists,
+    readDirEntries,
+  });
+  if (headlessExe) return headlessExe;
 
   // 第 2 优先级：Playwright 隔离完整 Chromium
-  const chromiumRelPaths = getPlaywrightChromiumRelativePaths(platform);
-  for (const pwRoot of pwRoots) {
-    if (!pwRoot || !pathExists(pwRoot)) continue;
-    let names = [];
-    try {
-      names = await readDirEntries(pwRoot);
-    } catch {
-      continue;
-    }
-    const dirs = sortPlaywrightRevisionDirs(names.filter(name => name.startsWith("chromium-")));
-    for (const dir of dirs) {
-      for (const rel of chromiumRelPaths) {
-        const exe = path.join(pwRoot, dir, rel);
-        if (pathExists(exe)) return exe;
-      }
-    }
-  }
+  const chromiumExe = await findPlaywrightBrowserInRoots(pwRoots, {
+    dirPrefix: "chromium-",
+    relativePaths: getPlaywrightChromiumRelativePaths(platform),
+    pathExists,
+    readDirEntries,
+  });
+  if (chromiumExe) return chromiumExe;
 
   // 第 3 优先级：系统浏览器兜底（受 Local State 预置保护，保障无 Playwright 缓存环境与 CI 正常执行）
   for (const file of getSystemBrowserCandidates(platform)) {
@@ -269,6 +269,28 @@ async function removeUserDataDirWithRetry(userDataDir) {
   }
 }
 
+function waitForWebSocketOpen(ws, { timeoutMs, timeoutMessage }) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+    ws.addEventListener(
+      "open",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      "error",
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      },
+      { once: true },
+    );
+  });
+}
+
 async function closeBrowserGracefully(wsBrowserUrl, proc) {
   if (proc.exitCode !== null || proc.killed) return;
 
@@ -295,25 +317,7 @@ async function closeBrowserGracefully(wsBrowserUrl, proc) {
     let ws = null;
     try {
       ws = new WebSocket(wsBrowserUrl);
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Browser.close ws open timeout")), 600);
-        ws.addEventListener(
-          "open",
-          () => {
-            clearTimeout(timer);
-            resolve();
-          },
-          { once: true },
-        );
-        ws.addEventListener(
-          "error",
-          err => {
-            clearTimeout(timer);
-            reject(err);
-          },
-          { once: true },
-        );
-      });
+      await waitForWebSocketOpen(ws, { timeoutMs: 600, timeoutMessage: "Browser.close ws open timeout" });
       ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
     } catch {
       // 忽略优雅关闭发送失败，回退强制终止
@@ -373,25 +377,7 @@ function createBrowserControlClient(wsBrowserUrl) {
   const ensureConnected = () => {
     if (readyPromise) return readyPromise;
     ws = new WebSocket(wsBrowserUrl);
-    readyPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Browser CDP WebSocket 连接超时")), 5000);
-      ws.addEventListener(
-        "open",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-      ws.addEventListener(
-        "error",
-        err => {
-          clearTimeout(timer);
-          reject(err);
-        },
-        { once: true },
-      );
-    });
+    readyPromise = waitForWebSocketOpen(ws, { timeoutMs: 5000, timeoutMessage: "Browser CDP WebSocket 连接超时" });
     ws.addEventListener("message", event => {
       let msg = null;
       try {
