@@ -911,6 +911,8 @@ test("真实无头 Chromium 验收：启动器固定 prefers-reduced-motion 为 
     return;
   }
 
+  // ARCH-R35 单文件单浏览器规则例外（1277b28d2 引入）：本用例必须对照不同 Chromium 进程启动参数（覆盖/不覆盖 --blink-settings），
+  // 无法复用前一个默认参数的浏览器进程，故在此保留两次按需进程启动。
   const probeMotionPreference = async (extraArgs, { emulateReduce = false } = {}) => {
     const browser = await launchHeadlessBrowserProcess({ executablePath: executable, prefix: "elves-motion-default-", extraArgs });
     const cdp = new CdpClient(browser.pageWsUrl);

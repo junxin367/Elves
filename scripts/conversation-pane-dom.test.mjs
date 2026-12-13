@@ -1543,6 +1543,12 @@ describe("conversation-pane-dom", () => {
             dockHidden: document.querySelector(".workspace-reader")?.hidden ?? null,
             dockTabs: [...document.querySelectorAll(".workspace-reader-tab")].map(n => n.textContent.trim()),
             menuBtns: [...document.querySelectorAll(".session-related-menu button")].map(b => ({ key: b.dataset.menuKey || "", text: b.textContent.trim(), disabled: b.disabled })),
+            promptValue: document.getElementById("prompt")?.value ?? null,
+            promptText: document.getElementById("prompt")?.textContent ?? null,
+            promptEditable: document.getElementById("prompt")?.getAttribute("contenteditable") ?? null,
+            activeEl: document.activeElement ? document.activeElement.tagName + "#" + document.activeElement.id + "." + document.activeElement.className : null,
+            skillMenuHidden: document.getElementById("skill-menu")?.hidden ?? null,
+            skillOptions: [...document.querySelectorAll("#skill-menu .skill-option strong")].map(n => n.textContent),
             sidePanes: [...document.querySelectorAll(".workspace-reader [data-pane-mode]")].map(n => ({ ...n.dataset, text: (n.textContent || "").slice(0, 80) }))
           };
         })()`);
@@ -1552,24 +1558,45 @@ describe("conversation-pane-dom", () => {
       });
     }
 
+    async function waitForAppReady({ minRows = 2 } = {}) {
+      return waitFor(`(async () => {
+        const st = await import("/core/state.js");
+        const reg = await import("/core/pane-registry.js");
+        const cs = await import("/features/session/connection-state.js");
+        const main = document.querySelector("main.conversation");
+        const mp = reg.getMainConversationPane();
+        const items = document.querySelectorAll("#sidebar-content .thread-row");
+        if (
+          !main ||
+          main.dataset.paneMode !== "main" ||
+          !main.dataset.paneId ||
+          cs.connecting !== null ||
+          cs.sessionRequest !== null ||
+          cs.stream?.readyState !== EventSource.OPEN ||
+          st.getConnected() !== true ||
+          !mp ||
+          mp.hasInFlightRead?.() ||
+          items.length < ${minRows}
+        ) {
+          return null;
+        }
+        return {
+          paneId: main.dataset.paneId,
+          paneMode: main.dataset.paneMode,
+          epoch: Number(main.dataset.bindingEpoch || "0"),
+          sidebarCount: items.length,
+        };
+      })()`);
+    }
+
     try {
       await t.test("PC 宽度（1280×860）：真实 index.html 主面板挂载、快速切会话作废旧读、主会话切到已有侧边标签线程并保持单源实时同步", async () => {
         cdp.exceptions.length = 0;
         await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
         await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
 
-        // 1) 等待真实 shell.js 挂载主会话面板实例与侧栏列表
-        const mounted = await waitFor(`(() => {
-        const main = document.querySelector("main.conversation");
-        const items = document.querySelectorAll("#sidebar-content .thread-row");
-        if (!main || main.dataset.paneMode !== "main" || !main.dataset.paneId || items.length < 2) return null;
-        return {
-          paneId: main.dataset.paneId,
-          paneMode: main.dataset.paneMode,
-          epoch: Number(main.dataset.bindingEpoch || "0"),
-          sidebarCount: items.length
-        };
-      })()`);
+        // 1) 等待真实 shell.js 挂载主会话面板实例、WS 建连与首轮启动刷新落稳
+        const mounted = await waitForAppReady({ minRows: 2 });
         assert.equal(mounted.paneMode, "main", "真实 index.html 必须挂载 mode=main 的主会话面板");
         assert.ok(mounted.paneId.startsWith("main-"), "主面板必须持有独立 paneId");
 
@@ -1892,10 +1919,7 @@ describe("conversation-pane-dom", () => {
         await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
         await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
 
-        await waitFor(`(() => {
-        const main = document.querySelector("main.conversation");
-        return main && main.dataset.paneMode === "main" && document.querySelectorAll("#sidebar-content .thread-row").length >= 2;
-      })()`);
+        await waitForAppReady({ minRows: 2 });
 
         // 打开手机抽屉侧栏，等待滑入动画到位后选择父主会话 A
         await cdp.clickSelector("#open-sidebar");
@@ -2021,6 +2045,7 @@ describe("conversation-pane-dom", () => {
 
       await t.test("真实浏览器验收（网络探测）：手机端 Wi-Fi 切换与短暂波动保持输入焦点和模型菜单不中断，硬离线仍可编辑本地草稿", async () => {
         cdp.exceptions.length = 0;
+        await waitForAppReady({ minRows: 2 });
         await cdp.eval(`(() => {
         const p = document.getElementById("prompt");
         p.focus();
@@ -2133,7 +2158,7 @@ describe("conversation-pane-dom", () => {
           await waitFor(`document.querySelector(".composer-dock-stage")?.classList.contains("has-active-approval") === true`);
           await cdp.eval(`(() => {
           const p = document.getElementById("prompt");
-          p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "touch" }));
+          p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerType: "touch" }));
           p.focus();
         })()`);
           await waitFor(`document.querySelector(".composer-dock-stage")?.classList.contains("is-approval-collapsed") === true`);
@@ -2395,14 +2420,7 @@ describe("conversation-pane-dom", () => {
           await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
           await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
           // 等待 WS 建连与首轮启动刷新完全落稳，避免延迟到达的 remote/connected 重刷在输入 /open 中途覆写输入态或关闭斜杠菜单
-          await waitFor(`(async () => {
-            const st = await import("/core/state.js");
-            const reg = await import("/core/pane-registry.js");
-            const mp = reg.getMainConversationPane();
-            return st.getConnected() === true
-              && Boolean(mp && !mp.hasInFlightRead?.())
-              && document.querySelectorAll("#sidebar-content .thread-row").length >= 2;
-          })()`);
+          await waitForAppReady({ minRows: 2 });
           await cdp.eval(`(async () => {
           const theme = await import("/features/appearance/theme.js");
           const actions = await import("/core/actions.js");
@@ -2421,9 +2439,10 @@ describe("conversation-pane-dom", () => {
             const prompt = document.getElementById("prompt");
             return document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"
               && Boolean(mp && !mp.hasInFlightRead?.())
-              && Boolean(prompt && !prompt.disabled);
+              && Boolean(prompt && !prompt.disabled && prompt.getAttribute("contenteditable") === "true");
           })()`);
-          await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.focus(); })()`);
+          await cdp.clickSelector("#prompt");
+          await waitFor(`document.activeElement === document.getElementById("prompt")`);
           // UI-006 新反馈：先停在词尾验证，再独立触发不改选区的焦点恢复，不能靠补空格促成刷新。
           await typeKeys("/open");
           await waitFor(`document.getElementById("prompt")?.value === "/open"
@@ -3919,9 +3938,7 @@ describe("conversation-pane-dom", () => {
           await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
           await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
           await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-          await waitFor(
-            `document.querySelectorAll("#sidebar-content .thread-row").length >= 2 && document.getElementById("connection-state")?.classList.contains("online")`,
-          );
+          await waitForAppReady({ minRows: 2 });
 
           // 1) 同模型（kimi-k3.1-pro）在会话输入区模型菜单中的思考深度文案
           await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
@@ -4059,9 +4076,7 @@ describe("conversation-pane-dom", () => {
           await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
           await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
           await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-          await waitFor(
-            `!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`,
-          );
+          await waitForAppReady({ minRows: 1 });
           // 与 UI-006 验收相同：在页面里启用 Claude 实例并重载侧栏，让新建会话的实例选择器出现它。
           await cdp.eval(`(async () => {
           const theme = await import("/features/appearance/theme.js");
@@ -4225,9 +4240,7 @@ describe("conversation-pane-dom", () => {
             await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
             await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
             await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-            await waitFor(
-              `!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`,
-            );
+            await waitForAppReady({ minRows: 1 });
 
             // 1) 首次进入新建会话并切到 Antigravity，让其完整模型目录落盘到真实 IndexedDB
             await cdp.eval(`(async () => {
@@ -4248,9 +4261,7 @@ describe("conversation-pane-dom", () => {
             mock.state.modelsDelayMs = 2500;
             const agyRequestsBeforeReload = modelRequests.filter(item => item.backend === "antigravity").length;
             await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-            await waitFor(
-              `!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`,
-            );
+            await waitForAppReady({ minRows: 1 });
 
             // 安装 MutationObserver 记录新建会话与切换实例期间 #model-button 出现过的每一帧文案
             await cdp.eval(`(() => {
@@ -4294,9 +4305,7 @@ describe("conversation-pane-dom", () => {
         })()`);
             const agyBeforeStaleReload = modelRequests.filter(item => item.backend === "antigravity").length;
             await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
-            await waitFor(
-              `!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`,
-            );
+            await waitForAppReady({ minRows: 1 });
             await cdp.eval(`(() => {
           const btn = document.getElementById("model-button");
           window.__opt001ModelLabels = [btn?.querySelector(".model-name")?.textContent || btn?.textContent || ""];
@@ -4399,14 +4408,7 @@ describe("conversation-pane-dom", () => {
           await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
           await cdp.navigateAndWaitLoad(`${mock.origin}/index.html`);
           // 等待 WS 建连与首轮启动刷新完全落稳，避免延迟到达的 remote/connected 重刷在输入 /open 中途覆写输入态或关闭斜杠菜单
-          await waitFor(`(async () => {
-            const st = await import("/core/state.js");
-            const reg = await import("/core/pane-registry.js");
-            const mp = reg.getMainConversationPane();
-            return st.getConnected() === true
-              && Boolean(mp && !mp.hasInFlightRead?.())
-              && document.querySelectorAll("#sidebar-content .thread-row").length >= 2;
-          })()`);
+          await waitForAppReady({ minRows: 2 });
           // 1) 先让会话输入区读一次目录，写入本机缓存；之后两个表单才有“已有数据”。
           await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
           await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
