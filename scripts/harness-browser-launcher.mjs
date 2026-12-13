@@ -217,8 +217,8 @@ export async function findHeadlessBrowserExecutable({
 // 菜单被直接移除、光晕 animation:none、列表立即隐藏（本机用 --force-prefers-reduced-motion 复现出与 CI 逐字相同的 3 条错误）；本机的 chrome-headless-shell 恒为 no-preference。
 // 约束：
 // 1. 启动器固定 no-preference，测试结果不得取决于运行机器的系统动画设置；验证 reduce 的用例必须自行用 CDP Emulation.setEmulatedMedia 显式模拟（现有用例均已如此）。
-// 2. 实测该参数可覆盖系统设置与 --force-prefers-reduced-motion（headless-shell 151、Playwright Chromium 151、系统 Chrome 159）；
-//    Chromium 只认最后一个 --blink-settings，需要追加其它 Blink 设置时必须合并进同一个参数，否则会覆盖本项。
+// 2. 实测该参数可覆盖 --force-prefers-reduced-motion（用它模拟系统开启减少动态；headless-shell 151、Playwright Chromium 151、系统 Chrome 159 均验证），
+//    尚未在真实的系统“减少动画”设置下验证；Chromium 只认最后一个 --blink-settings，需要追加其它 Blink 设置时必须合并进同一个参数，否则会覆盖本项。
 // 3. 回归用例：scripts/session-active-sync.test.mjs 中“强制 reduce 的浏览器经启动器后仍为 no-preference”。
 export const NO_REDUCED_MOTION_BLINK_ARG = "--blink-settings=prefersReducedMotion=false";
 
