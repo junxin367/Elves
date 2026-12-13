@@ -1,6 +1,20 @@
 use super::*;
-use elves_protocol_types::internal_keys::KEY_PROCESS;
 use elves_protocol_types::{FrameRef, TurnMut as ProtoTurnMut, TurnRef};
+
+fn turn_has_visible_change(recent_old: &[&Value], turn: &Value) -> bool {
+    let Some(old) = recent_old.iter().find(|old| old["id"] == turn["id"]) else {
+        return true;
+    };
+    if **old == *turn {
+        return false;
+    }
+    let is_terminal = matches!(
+        turn["status"].as_str(),
+        Some("completed" | "interrupted" | "failed")
+    );
+    let only_process_diff = TurnRef::new(old).differs_only_by_process_from(TurnRef::new(turn));
+    !(is_terminal && only_process_diff)
+}
 
 impl Claude {
     pub(super) async fn spawn_stdio(
@@ -1522,28 +1536,7 @@ impl Claude {
                         .iter()
                         .rev()
                         .take(20)
-                        .filter(|t| {
-                            let Some(old) = recent_old.iter().find(|old| old["id"] == t["id"])
-                            else {
-                                return true;
-                            };
-                            if **old == **t {
-                                return false;
-                            }
-                            let is_terminal = matches!(
-                                t["status"].as_str(),
-                                Some("completed" | "interrupted" | "failed")
-                            );
-                            let only_process_diff = old
-                                .as_object()
-                                .zip(t.as_object())
-                                .is_some_and(|(a, b)| {
-                                    a.len() == b.len()
-                                        && b.iter()
-                                            .all(|(k, v)| k == KEY_PROCESS || a.get(k) == Some(v))
-                                });
-                            !(is_terminal && only_process_diff)
-                        })
+                        .filter(|t| turn_has_visible_change(&recent_old, t))
                         .map(|t| t["id"].clone())
                         .collect()
                 } else {

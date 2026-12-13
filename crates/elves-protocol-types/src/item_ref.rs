@@ -3,7 +3,7 @@
 //! 定位边界：
 //! - 仅包装 `&'a Value` / `&'a mut Value`（以及极少数直接持有 `&'a Map<String, Value>` / `&'a mut Map<String, Value>` 的场景），
 //!   零额外协议字段、不改变底层 JSON 形状与已发布对外协议；
-//! - 全仓 86 个内部 `_` 键的业务读写一律通过本模块的逐字段强类型方法完成，不再在业务模块散落 `[KEY_*]`、
+//! - 全仓 90 个内部 `_` 键的业务读写一律通过本模块的逐字段强类型方法完成，不再在业务模块散落 `[KEY_*]`、
 //!   `.get(KEY_*)` / `.insert(KEY_*, ...)` 或 `set_field(KEY_*, ...)` 通用键值访问。
 use serde_json::{Map, Value, json};
 
@@ -235,6 +235,30 @@ impl<'a> ItemRef<'a> {
 
     pub fn quote_title_source_value(self) -> Option<&'a Value> {
         self.0.get(KEY_QUOTE_TITLE_SOURCE)
+    }
+
+    /// 遍历条目中参与“是否产生新增正文（未读判定）”比对的内容字段，
+    /// 过滤掉状态、时间戳及后台任务结果等观察元数据。
+    pub fn unread_content_fields(self) -> impl Iterator<Item = (&'a str, &'a Value)> {
+        self.0
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(field, _)| {
+                !matches!(
+                    field.as_str(),
+                    "id" | "clientId"
+                        | "status"
+                        | "sentAtMs"
+                        | "backgroundStatus"
+                        | "statusOnly"
+                        | "ambient"
+                        | KEY_SDK_TASK_RESULT
+                        | "startedAtMs"
+                        | "backgroundEndedAtMs"
+                )
+            })
+            .map(|(field, value)| (field.as_str(), value))
     }
 }
 
@@ -741,6 +765,18 @@ impl<'a> TurnRef<'a> {
         self.0
             .get(KEY_SIDE_BOUNDARY_STEERING_ID)
             .and_then(Value::as_str)
+    }
+
+    /// 判断两轮对象是否除内部进程代次外其余字段完全相同（冷启动进程切换时不重推已结束旧轮）。
+    pub fn differs_only_by_process_from(self, other: TurnRef<'_>) -> bool {
+        self.0
+            .as_object()
+            .zip(other.0.as_object())
+            .is_some_and(|(a, b)| {
+                a.len() == b.len()
+                    && b.iter()
+                        .all(|(k, v)| k == KEY_PROCESS || a.get(k) == Some(v))
+            })
     }
 }
 
@@ -1400,6 +1436,20 @@ impl<'a> PayloadMut<'a> {
     pub fn set_turn_id(&mut self, turn_id: impl Into<String>) {
         set_obj_field(self.0, KEY_TURN_ID, json!(turn_id.into()));
     }
+
+    /// 剥离外部客户端不得伪造的服务端内部输入控制字段（在授权分发最前端调用）。
+    pub fn strip_client_forged_internal_fields(&mut self) {
+        let Some(obj) = self.0.as_object_mut() else {
+            return;
+        };
+        obj.remove(KEY_WORKSPACE_MENTIONS);
+        obj.remove(KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS);
+        obj.remove(KEY_QUOTE_TITLE_SOURCE);
+        obj.remove(KEY_QUOTE_NAMING_SOURCE);
+        obj.remove(KEY_NAMING_INPUT);
+        obj.remove(KEY_QUEUE_EDIT_FINGERPRINT);
+        obj.remove(KEY_AGY_EXTERNAL_MEDIA_BLOCKS);
+    }
 }
 
 /// 已解包为 `&Map<String, Value>` 的载荷/槽位只读视图。
@@ -1422,6 +1472,36 @@ impl<'a> PayloadMapRef<'a> {
 
     pub fn order_value(self) -> Option<&'a Value> {
         self.0.get(KEY_ORDER)
+    }
+
+    /// 校验草稿行内 `@` 工作区文件/目录提及对象是否仅包含允许的公开字段及行内位置内部键。
+    pub fn has_only_allowed_draft_file_mention_keys(self) -> bool {
+        self.0.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "path" | "name" | "isDir" | "projectId" | "promptRange" | KEY_OFFSET | KEY_ORDER
+            )
+        })
+    }
+
+    /// 校验草稿行内短引用对象是否仅包含允许的公开字段及行内位置内部键。
+    pub fn has_only_allowed_draft_inline_quote_keys(self) -> bool {
+        self.0.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "id" | "kind"
+                    | "role"
+                    | "label"
+                    | "sourceMessageId"
+                    | "sourceThreadId"
+                    | "language"
+                    | "text"
+                    | "preview"
+                    | "placement"
+                    | KEY_OFFSET
+                    | KEY_ORDER
+            )
+        })
     }
 }
 
@@ -1452,6 +1532,25 @@ impl<'a> PayloadMapMut<'a> {
 
     pub fn clear_order(&mut self) -> Option<Value> {
         self.0.remove(KEY_ORDER)
+    }
+
+    /// 编辑排队消息时，将编辑载荷中的引用来源内部元数据同步覆盖到目标载荷（旧值先清除，新值存在时写入）。
+    pub fn sync_quote_source_metadata_from(&mut self, source: PayloadRef<'_>) {
+        self.0.remove(KEY_WORKSPACE_MENTIONS);
+        if let Some(value) = source.workspace_mentions_value() {
+            self.0
+                .insert(KEY_WORKSPACE_MENTIONS.to_owned(), value.clone());
+        }
+        self.0.remove(KEY_QUOTE_TITLE_SOURCE);
+        if let Some(value) = source.quote_title_source_value() {
+            self.0
+                .insert(KEY_QUOTE_TITLE_SOURCE.to_owned(), value.clone());
+        }
+        self.0.remove(KEY_QUOTE_NAMING_SOURCE);
+        if let Some(value) = source.quote_naming_source_value() {
+            self.0
+                .insert(KEY_QUOTE_NAMING_SOURCE.to_owned(), value.clone());
+        }
     }
 }
 
@@ -1841,5 +1940,100 @@ mod tests {
         assert_eq!(lr.after_offset(), Some(1024));
         assert_eq!(lr.native_text(), Some("hello"));
         assert_eq!(lr.native_uuid(), Some("u-9"));
+    }
+
+    #[test]
+    fn business_named_helpers_handle_unread_process_diff_quote_metadata_and_draft_keys() {
+        let item = json!({
+            "id": "i-1",
+            "status": "completed",
+            KEY_SDK_TASK_RESULT: true,
+            "startedAtMs": 100,
+            "text": "hello",
+            "output": "ok"
+        });
+        let mut unread_keys: Vec<_> = ItemRef::new(&item)
+            .unread_content_fields()
+            .map(|(k, _)| k)
+            .collect();
+        unread_keys.sort_unstable();
+        assert_eq!(unread_keys, vec!["output", "text"]);
+
+        let old_turn = json!({ "id": "t-1", "status": "completed", KEY_PROCESS: "gen-1" });
+        let new_turn_same = json!({ "id": "t-1", "status": "completed", KEY_PROCESS: "gen-2" });
+        let new_turn_diff = json!({ "id": "t-1", "status": "failed", KEY_PROCESS: "gen-2" });
+        assert!(TurnRef::new(&old_turn).differs_only_by_process_from(TurnRef::new(&new_turn_same)));
+        assert!(
+            !TurnRef::new(&old_turn).differs_only_by_process_from(TurnRef::new(&new_turn_diff))
+        );
+
+        let mut forged = json!({
+            "prompt": "hi",
+            KEY_WORKSPACE_MENTIONS: [],
+            KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS: [],
+            KEY_QUOTE_TITLE_SOURCE: "a",
+            KEY_QUOTE_NAMING_SOURCE: "b",
+            KEY_NAMING_INPUT: true,
+            KEY_QUEUE_EDIT_FINGERPRINT: "fp",
+            KEY_AGY_EXTERNAL_MEDIA_BLOCKS: []
+        });
+        PayloadMut::new(&mut forged).strip_client_forged_internal_fields();
+        assert_eq!(forged, json!({ "prompt": "hi" }));
+
+        let mut updated = json!({
+            "prompt": "old",
+            KEY_WORKSPACE_MENTIONS: [{"path": "a.rs"}],
+            KEY_QUOTE_TITLE_SOURCE: "old-title",
+            KEY_QUOTE_NAMING_SOURCE: "old-name"
+        });
+        let edit = json!({
+            KEY_WORKSPACE_MENTIONS: [{"path": "b.rs"}],
+            KEY_QUOTE_TITLE_SOURCE: "new-title"
+        });
+        PayloadMapMut::new(updated.as_object_mut().unwrap())
+            .sync_quote_source_metadata_from(PayloadRef::new(&edit));
+        assert_eq!(
+            PayloadRef::new(&updated).workspace_mentions_value(),
+            Some(&json!([{"path": "b.rs"}]))
+        );
+        assert_eq!(
+            PayloadRef::new(&updated).quote_title_source(),
+            Some("new-title")
+        );
+        assert_eq!(PayloadRef::new(&updated).quote_naming_source(), None);
+
+        let mention_ok = json!({
+            "path": "src/lib.rs",
+            "name": "lib.rs",
+            "isDir": false,
+            KEY_OFFSET: 1,
+            KEY_ORDER: 0
+        });
+        let mention_bad = json!({ "path": "src/lib.rs", "extra": 1 });
+        assert!(
+            PayloadMapRef::new(mention_ok.as_object().unwrap())
+                .has_only_allowed_draft_file_mention_keys()
+        );
+        assert!(
+            !PayloadMapRef::new(mention_bad.as_object().unwrap())
+                .has_only_allowed_draft_file_mention_keys()
+        );
+
+        let inline_ok = json!({
+            "id": "q-1",
+            "kind": "text",
+            "text": "abc",
+            KEY_OFFSET: 2,
+            KEY_ORDER: 1
+        });
+        let inline_bad = json!({ "id": "q-1", "unknown": true });
+        assert!(
+            PayloadMapRef::new(inline_ok.as_object().unwrap())
+                .has_only_allowed_draft_inline_quote_keys()
+        );
+        assert!(
+            !PayloadMapRef::new(inline_bad.as_object().unwrap())
+                .has_only_allowed_draft_inline_quote_keys()
+        );
     }
 }

@@ -21,6 +21,8 @@ import {
   collectImportFallbackChecks,
   collectLegacyWindowStateFields,
   collectRetirementDeadlines,
+  loadInternalKeyDefinitions,
+  parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 
 export {
@@ -29,6 +31,8 @@ export {
   collectImportFallbackChecks,
   collectLegacyWindowStateFields,
   collectRetirementDeadlines,
+  loadInternalKeyDefinitions,
+  parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
 
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
@@ -2038,6 +2042,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
 
   // 2~7) Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
+  const internalKeyDefs = options.internalKeyDefs || loadInternalKeyDefinitions(root);
   const functionsGte500 = [];
   const functionsGte300 = [];
   const internalKeyCounts = new Map();
@@ -2072,7 +2077,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       if (!internalKeyFirstLoc.has(k)) internalKeyFirstLoc.set(k, keys.firstLocation.get(k));
     }
 
-    for (const h of collectDirectInternalKeyAccess(tokens, file.relPath)) {
+    for (const h of collectDirectInternalKeyAccess(tokens, file.relPath, { internalKeyDefs })) {
       directInternalKeyHits.push(h);
     }
 
@@ -2584,7 +2589,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
-  // 14) ARCH-R14: 直接读写内部键（4 类写法，只降不升，目标 0）
+  // 14) ARCH-R14 / ARCH-R19: 直接引用内部键常量名或键值字面量（只降不升，目标 0）
   if (b.directInternalKeyAccess) {
     const bm = b.directInternalKeyAccess;
     const cur = metrics.directInternalKeyAccess.count;
@@ -2601,7 +2606,9 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       `≤ ${bm.maxCount}（目标 0）`,
       ok,
       ok ? "通过" : "违规（直接读写内部键次数上升）",
-      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`],
+      ok
+        ? []
+        : [`数量超基线：${cur} > ${bm.maxCount}`, ...metrics.directInternalKeyAccess.hits.slice(0, 20).map(h => `${h.file}:${h.line} [${h.kind}] ${h.key}`)],
     );
   }
 

@@ -1,9 +1,10 @@
 /**
- * ARCH-R14 门禁口径补强模块（零外部依赖）。
+ * ARCH-R14 / ARCH-R19 门禁口径补强模块（零外部依赖）。
  *
- * 用户与复核执行要求（见 `docs/待跟进/2026-12-12-ARCH-复核整改执行提示词.md` R14）：
- * 1. directInternalKeyAccess：统计 Rust 生产代码中直接读写内部键的四种写法（排除测试、`#[cfg(test)]`、
- *    常量定义文件 `internal_keys.rs` 与访问器模块 `item_ref.rs`），目标 0；
+ * 用户与复核执行要求（见 `docs/待跟进/2026-12-12-ARCH-二次复核返工执行提示词.md` R19 与 R14）：
+ * 1. directInternalKeyAccess：动态解析 `crates/elves-protocol-types/src/internal_keys.rs` 中全部
+ *    `pub const KEY_*: &str = "..."` 的常量名与键值，在 Rust 生产代码（排除测试、`#[cfg(test)]` 块
+ *    及 5 个明确豁免模块）中统计两类出现：① 任意位置出现的常量名；② 与常量值相同的字符串字面量（含内嵌 JSON 键），目标 0；
  * 2. legacyWindowStateFields：统计 `assets/harness`（排除 `vendor/`、`management/`）中
  *    `historyCursor` / `windowHasOlder` / `windowHasNewer` / `windowTotalTurns` 引用次数，目标 0；
  * 3. importFallbackChecks：统计 `assets/harness`（排除 `vendor/`、`management/`）中对相对路径模块导入
@@ -16,74 +17,20 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
-const INTERNAL_KEY_LITERAL_RE = /^_[A-Za-z][A-Za-z0-9]+$/;
-const EMBEDDED_INTERNAL_KEY_OBJECT_RE = /"(_[A-Za-z][A-Za-z0-9]+)"\s*:/g;
-const INTERNAL_KEY_CONST_RE = /^KEY_[A-Z0-9_]+$/;
+export const INTERNAL_KEYS_REL_PATH = "crates/elves-protocol-types/src/internal_keys.rs";
 
-// 外部协议或第三方 CLI 官方 schema 保留键（非 Elves 内部 JSON 键）：
-// - `_meta`：MCP / ACP 公开协议字段
-// - `_default`：Codex CLI 官方 `apps._default` 配置节名
-const NON_ELVES_UNDERSCORE_JSON_KEYS = new Set(["_meta", "_default"]);
+const DEFAULT_REPO_ROOT = resolve(import.meta.dirname, "..");
+const EMBEDDED_INTERNAL_KEY_OBJECT_RE = /"(_[A-Za-z][A-Za-z0-9]*)"\s*:/g;
+const INTERNAL_KEY_DECL_RE = /\bpub\s+const\s+(KEY_[A-Z0-9_]+)\s*:\s*&\s*str\s*=\s*"([^"]+)"\s*;/g;
 
-// Windows 注册表权限常量（windows-sys / windows crate），非 Elves JSON 内部键常量。
-const NON_INTERNAL_KEY_CONSTS = new Set([
-  "KEY_READ",
-  "KEY_WRITE",
-  "KEY_EXECUTE",
-  "KEY_ALL_ACCESS",
-  "KEY_SET_VALUE",
-  "KEY_QUERY_VALUE",
-  "KEY_CREATE_SUB_KEY",
-  "KEY_ENUMERATE_SUB_KEYS",
-  "KEY_NOTIFY",
-  "KEY_WOW64_32KEY",
-  "KEY_WOW64_64KEY",
-]);
-
-// 直接读写内部键统计中按提示词要求排除的常量定义与强类型访问器模块。
+// ARCH-R19：内部键门禁豁免文件仅限以下 5 个模块（常量定义、两个强类型访问器与两个出口清洗模块）。
 export const DIRECT_INTERNAL_KEY_EXEMPT_FILES = new Set([
   "crates/elves-protocol-types/src/internal_keys.rs",
   "crates/elves-protocol-types/src/item_ref.rs",
   "crates/elves-harness/src/item_ref.rs",
+  "crates/elves-protocol-types/src/public_sanitize.rs",
+  "crates/elves-harness/src/public_sanitize.rs",
 ]);
-
-// 不构成“可索引接收者”的前导关键字，用于区分 `expr[KEY_*]` 索引与 `&[KEY_*]` / `return [KEY_*]` 切片或数组字面量。
-const NON_INDEXABLE_PREV_KEYWORDS = new Set([
-  "as",
-  "break",
-  "const",
-  "continue",
-  "else",
-  "enum",
-  "extern",
-  "fn",
-  "for",
-  "if",
-  "impl",
-  "in",
-  "let",
-  "loop",
-  "match",
-  "mod",
-  "move",
-  "mut",
-  "pub",
-  "ref",
-  "return",
-  "static",
-  "struct",
-  "trait",
-  "type",
-  "unsafe",
-  "use",
-  "where",
-  "while",
-]);
-
-const MAP_KEY_METHODS = new Set(["get", "get_mut", "insert", "remove", "contains_key", "entry", "pointer"]);
-
-const GENERIC_ACCESSOR_METHOD_RE =
-  /^(?:(?:get|set|insert|remove|take|has|contains|read|write|delete|update|clear|mutate|patch|put|with)_(?:[a-z0-9_]*)(?:field|key|prop|attr|entry|meta|flag|value|str|bool|u64|i64|usize|array|object)|(?:set|get|get_mut|remove|take|has|insert|delete|clear)_(?:field|key|prop|attr|entry))$/;
 
 export const LEGACY_WINDOW_STATE_FIELDS = new Set(["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"]);
 
@@ -105,10 +52,6 @@ function compareAscii(a, b) {
   return 0;
 }
 
-function isInternalKeyConstIdent(text) {
-  return INTERNAL_KEY_CONST_RE.test(text) && !NON_INTERNAL_KEY_CONSTS.has(text);
-}
-
 function findMatchingDelim(tokens, openIdx, openCh, closeCh) {
   let depth = 0;
   for (let i = openIdx; i < tokens.length; i++) {
@@ -122,46 +65,129 @@ function findMatchingDelim(tokens, openIdx, openCh, closeCh) {
   return tokens.length - 1;
 }
 
-function isIndexableReceiver(prevToken) {
-  if (!prevToken) return false;
-  if (prevToken.kind === "punct") {
-    return prevToken.text === ")" || prevToken.text === "]" || prevToken.text === "?";
+function stripRustCommentsForConstParse(source) {
+  const src = String(source || "");
+  let out = "";
+  let i = 0;
+  let blockDepth = 0;
+  let inString = false;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (blockDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockDepth++;
+        i += 2;
+      } else if (ch === "*" && next === "/") {
+        blockDepth--;
+        i += 2;
+      } else {
+        if (ch === "\n") out += "\n";
+        i++;
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
   }
-  if (prevToken.kind === "ident") {
-    return !NON_INDEXABLE_PREV_KEYWORDS.has(prevToken.text);
-  }
-  return false;
-}
-
-function isElvesInternalKeyLiteral(value) {
-  return INTERNAL_KEY_LITERAL_RE.test(value) && !NON_ELVES_UNDERSCORE_JSON_KEYS.has(value);
+  return out;
 }
 
 /**
- * 统计 Rust 生产代码中直接读写内部键的四类写法（ARCH-R14）：
- * 1) JSON 键位置上的 `"_xxx"` 字面量（`expr["_xxx"]`、`json!({"_xxx": ...})`、Map/通用访问器参数及内嵌 JSON 对象键，
- *    排除非 Elves 外部协议键 `"_meta"`/`"_default"` 以及非 JSON 键的字符串后缀如 `strip_suffix("_tokens")`）；
- * 2) `expr[KEY_*]` 索引（兼容模块路径前缀如 `internal_keys::KEY_*`）；
- * 3) `.get`/`.get_mut`/`.insert`/`.remove`/`.contains_key`/`.entry`/`.pointer` 参数含 `KEY_*` 或 `"_xxx"`；
- * 4) 键名作参数的通用访问器（`set_field`、`remove_field` 等）传入 `KEY_*` 或 `"_xxx"`。
- *
- * 同一 token 位置按去重原则最多计入一次。
+ * 解析 `internal_keys.rs` 中全部 `pub const KEY_*: &str = "..."` 常量名与键值。
  */
-export function collectDirectInternalKeyAccess(tokens, fileRel) {
+export function parseInternalKeyDefinitions(source) {
+  const cleaned = stripRustCommentsForConstParse(source);
+  const names = new Set();
+  const values = new Set();
+  const nameToValue = new Map();
+  INTERNAL_KEY_DECL_RE.lastIndex = 0;
+  let match;
+  while ((match = INTERNAL_KEY_DECL_RE.exec(cleaned)) !== null) {
+    const [, name, value] = match;
+    names.add(name);
+    values.add(value);
+    nameToValue.set(name, value);
+  }
+  return { names, values, nameToValue };
+}
+
+const cachedInternalKeyDefsByPath = new Map();
+
+export function loadInternalKeyDefinitions(repoRoot = DEFAULT_REPO_ROOT) {
+  const candidate = join(resolve(repoRoot), INTERNAL_KEYS_REL_PATH);
+  const targetPath = existsSync(candidate) ? candidate : join(DEFAULT_REPO_ROOT, INTERNAL_KEYS_REL_PATH);
+  if (!existsSync(targetPath)) {
+    throw new Error(`未找到内部键常量真源文件：${targetPath}`);
+  }
+  const raw = readFileSync(targetPath, "utf8");
+  const cached = cachedInternalKeyDefsByPath.get(targetPath);
+  if (cached && cached.raw === raw) {
+    return cached.defs;
+  }
+  const defs = parseInternalKeyDefinitions(raw);
+  if (defs.names.size === 0) {
+    throw new Error(`内部键常量真源文件未解析到任何 pub const KEY_* 定义：${targetPath}`);
+  }
+  cachedInternalKeyDefsByPath.set(targetPath, { raw, defs });
+  return defs;
+}
+
+/**
+ * 统计 Rust 生产代码中直接引用内部键常量名或与常量值相同字面量的全部出现（ARCH-R19）：
+ * 1) 常量名出现在生产代码 token 流的任意位置（`use` 导入、`internal_keys::KEY_X` 路径、数组元素、
+ *    比较、`match` 分支、任意函数实参、常量别名、索引、循环变量等）；
+ * 2) 与常量值相同的字符串字面量（含原始字符串内嵌 JSON 对象键 `r#"{"_key": ...}"#`）；
+ * 3) 值不在常量表里的下划线字面量（如 `"_meta"`、`"_default"`、`"_unknown"`）不计入。
+ */
+export function collectDirectInternalKeyAccess(tokens, fileRel, options = {}) {
   const rel = normalizeRelPath(fileRel);
   if (DIRECT_INTERNAL_KEY_EXEMPT_FILES.has(rel)) {
     return [];
   }
+  const defs = options.internalKeyDefs || loadInternalKeyDefinitions(options.repoRoot || DEFAULT_REPO_ROOT);
 
   const hits = [];
-  const countedTokens = new Set();
-
-  // 1a) JSON 对象字面量键（如 `json!({ "_foo": ... })` 中的 `"_foo" :`）与原始字符串内嵌 JSON 键 `r#"{"_foo": ...}"#`
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t.kind === "ident" && defs.names.has(t.text)) {
+      hits.push({
+        file: rel,
+        line: t.line,
+        kind: "const_ref",
+        key: t.text,
+      });
+      continue;
+    }
     if (t.kind !== "string") continue;
-    if (isElvesInternalKeyLiteral(t.value) && tokens[i + 1]?.kind === "punct" && tokens[i + 1].text === ":") {
-      countedTokens.add(i);
+    if (defs.values.has(t.value)) {
       hits.push({
         file: rel,
         line: t.line,
@@ -174,131 +200,13 @@ export function collectDirectInternalKeyAccess(tokens, fileRel) {
     let m;
     while ((m = EMBEDDED_INTERNAL_KEY_OBJECT_RE.exec(t.value)) !== null) {
       const key = m[1];
-      if (!isElvesInternalKeyLiteral(key)) continue;
+      if (!defs.values.has(key)) continue;
       hits.push({
         file: rel,
         line: t.line,
-        kind: "literal",
+        kind: "embedded_literal",
         key,
       });
-    }
-  }
-
-  // 2) `expr[KEY_*]` 与 `expr["_xxx"]` 索引（允许路径前缀 `a::b::KEY_FOO`）
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.kind !== "punct" || t.text !== "[") continue;
-    if (!isIndexableReceiver(tokens[i - 1])) continue;
-    const closeIdx = findMatchingDelim(tokens, i, "[", "]");
-    if (closeIdx <= i + 1) continue;
-
-    // 2a) `expr["_xxx"]`
-    if (closeIdx === i + 2 && tokens[i + 1].kind === "string" && isElvesInternalKeyLiteral(tokens[i + 1].value)) {
-      if (!countedTokens.has(i + 1)) {
-        countedTokens.add(i + 1);
-        hits.push({
-          file: rel,
-          line: tokens[i + 1].line,
-          kind: "literal",
-          key: tokens[i + 1].value,
-        });
-      }
-      continue;
-    }
-
-    // 2b) 校验括号内是否为 `[path::...::KEY_*]`（捕获 `x[KEY_A]` 与 `x[foo::KEY_A]`）
-    let validPath = true;
-    let lastIdentIdx = -1;
-    for (let k = i + 1; k < closeIdx; k++) {
-      const tk = tokens[k];
-      if (tk.kind === "ident") {
-        lastIdentIdx = k;
-      } else if (tk.kind === "punct" && tk.text === "::") {
-        continue;
-      } else {
-        validPath = false;
-        break;
-      }
-    }
-    if (validPath && lastIdentIdx === closeIdx - 1 && isInternalKeyConstIdent(tokens[lastIdentIdx].text)) {
-      if (!countedTokens.has(lastIdentIdx)) {
-        countedTokens.add(lastIdentIdx);
-        hits.push({
-          file: rel,
-          line: tokens[lastIdentIdx].line,
-          kind: "index",
-          key: tokens[lastIdentIdx].text,
-        });
-      }
-    }
-  }
-
-  // 3) `.get/.get_mut/.insert/.remove/.contains_key/.entry/.pointer(...KEY_* / "_xxx"...)`
-  // 4) 键名作参数的通用访问器（`set_field`/`remove_field` 等）传入 `KEY_*` 或 `"_xxx"`
-  for (let i = 0; i + 2 < tokens.length; i++) {
-    const t = tokens[i];
-    if (t.kind !== "ident") continue;
-
-    let openParen = -1;
-    let kind = null;
-    if (tokens[i - 1]?.kind === "punct" && tokens[i - 1].text === ".") {
-      if (MAP_KEY_METHODS.has(t.text)) {
-        kind = "map_method";
-      } else if (GENERIC_ACCESSOR_METHOD_RE.test(t.text)) {
-        kind = "generic_accessor";
-      }
-    } else if (GENERIC_ACCESSOR_METHOD_RE.test(t.text)) {
-      // 非方法形式的自由函数通用访问器（如 `set_field(&mut v, KEY_X, ...)`），跳过 `fn set_field` 声明本身
-      if (tokens[i - 1]?.kind === "ident" && tokens[i - 1].text === "fn") continue;
-      kind = "generic_accessor";
-    }
-    if (!kind) continue;
-
-    // 跳过可选 turbofish `::<...>`
-    let j = i + 1;
-    if (tokens[j]?.kind === "punct" && tokens[j].text === "::" && tokens[j + 1]?.text === "<") {
-      let angle = 0;
-      j += 1;
-      while (j < tokens.length) {
-        if (tokens[j].text === "<") angle++;
-        else if (tokens[j].text === ">") {
-          angle--;
-          if (angle === 0) {
-            j++;
-            break;
-          }
-        }
-        j++;
-      }
-    }
-    if (tokens[j]?.kind === "punct" && tokens[j].text === "(") {
-      openParen = j;
-    }
-    if (openParen < 0) continue;
-
-    const closeParen = findMatchingDelim(tokens, openParen, "(", ")");
-    for (let k = openParen + 1; k < closeParen; k++) {
-      const tk = tokens[k];
-      if (countedTokens.has(k)) continue;
-      if (tk.kind === "ident" && isInternalKeyConstIdent(tk.text)) {
-        countedTokens.add(k);
-        hits.push({
-          file: rel,
-          line: tk.line,
-          kind,
-          method: t.text,
-          key: tk.text,
-        });
-      } else if (tk.kind === "string" && isElvesInternalKeyLiteral(tk.value)) {
-        countedTokens.add(k);
-        hits.push({
-          file: rel,
-          line: tk.line,
-          kind: "literal",
-          method: t.text,
-          key: tk.value,
-        });
-      }
     }
   }
 

@@ -27,6 +27,7 @@ import {
   isRustProductionFile,
   measureModulepreload,
   measureRustFunctions,
+  parseInternalKeyDefinitions,
   resolveBiomeBinary,
   runCli,
   runFrontendFormatCheck,
@@ -473,52 +474,157 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
   }
 });
 
-test("ARCH-R14 直接读写内部键：计入 [KEY_*]、方法参数、set_field/remove_field 与字面量，排除常量数组/Win32/豁免模块", () => {
+test("ARCH-R19 直接读写内部键：按 internal_keys.rs 常量名与键值计数，覆盖全写法、#[cfg(test)] 后生产函数、非表内字面量排除与 5 个豁免文件", () => {
+  const internalKeysSrc = [
+    '// 注释里的 pub const KEY_COMMENTED: &str = "_commented"; 不计入',
+    'pub const KEY_A: &str = "_a";',
+    'pub const KEY_B: &str = "_b";',
+  ].join("\n");
+  const defs = parseInternalKeyDefinitions(internalKeysSrc);
+  assert.deepEqual([...defs.names].sort(), ["KEY_A", "KEY_B"]);
+  assert.deepEqual([...defs.values].sort(), ["_a", "_b"]);
+
   const prodSrc = [
-    "pub const LIST: &[&str] = &[KEY_NATIVE_PREVIEW];",
-    "pub fn mutate_turn(turn: &mut Value, obj: &mut Map<String, Value>, tm: &mut TurnMut) {",
-    "    let _a = turn[KEY_NATIVE_PREVIEW].clone();",
-    "    let _b = turn[elves_protocol_types::internal_keys::KEY_ACP_USAGE].clone();",
-    "    let _c = obj.get(KEY_PENDING_PROMPTS);",
-    "    obj.insert(KEY_STOP_REQUESTED.into(), json!(true));",
-    "    obj.remove(KEY_SESSION_MISSING);",
-    "    tm.set_field(KEY_AGY_SPAWN_ACCEPTED, json!(true));",
-    "    tm.remove_field(KEY_SIDE_BOUNDARY_INJECTED);",
-    '    let _lit1 = turn["_rawLeak"].clone();',
-    '    let _lit2 = json!({ "_rawObjKey": true, "_meta": 1, "_default": 2 });',
-    '    let _suffix_ok = s.strip_suffix("_tokens");',
-    "    let _reg = RegOpenKeyExW(HKEY_CURRENT_USER, KEY_READ);",
-    "}",
+    "use elves_protocol_types::internal_keys::KEY_A;",
+    "pub const LIST: &[&str] = &[KEY_A];",
+    "const ALIAS_X: &str = KEY_A;",
     "#[cfg(test)]",
-    "mod tests {",
+    "mod mid_tests {",
+    "    use elves_protocol_types::internal_keys::KEY_A;",
     "    fn ignored(v: &mut Value) {",
-    "        let _ = v[KEY_ONLY_IN_TEST].clone();",
-    "        v.set_field(KEY_ONLY_IN_TEST, json!(1));",
+    "        let _ = v[KEY_A].clone();",
+    '        let _ = "_a";',
     "    }",
+    "}",
+    "pub fn after_mid_tests(v: &mut Value, m: &mut Map<String, Value>, k: &str) {",
+    "    for item in [KEY_A] { m.remove(item); }",
+    "    let _cmp = k == KEY_A;",
+    "    let _arg = required(v, KEY_A);",
+    "    let _path = internal_keys::KEY_A;",
+    '    let _lit = "_a";',
+    '    let _embed = r#"{"_b": 1, "_notInTable": 2}"#;',
+    '    let _ignored_unknown = "_notInTable";',
+    '    let _ignored_meta = "_meta";',
+    '    let _ignored_default = "_default";',
+    "    let _reg = RegOpenKeyExW(HKEY_CURRENT_USER, KEY_READ);",
     "}",
   ].join("\n");
 
   const tokens = stripRustProductionTokens(prodSrc);
-  const hits = collectDirectInternalKeyAccess(tokens, "crates/elves-harness/src/demo.rs");
-  assert.equal(hits.length, 9);
+  const hits = collectDirectInternalKeyAccess(tokens, "crates/elves-harness/src/demo.rs", { internalKeyDefs: defs });
   assert.deepEqual(
     hits.map(h => `${h.kind}:${h.key}`),
     [
-      "literal:_rawObjKey",
-      "index:KEY_NATIVE_PREVIEW",
-      "index:KEY_ACP_USAGE",
-      "literal:_rawLeak",
-      "map_method:KEY_PENDING_PROMPTS",
-      "map_method:KEY_STOP_REQUESTED",
-      "map_method:KEY_SESSION_MISSING",
-      "generic_accessor:KEY_AGY_SPAWN_ACCEPTED",
-      "generic_accessor:KEY_SIDE_BOUNDARY_INJECTED",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "const_ref:KEY_A",
+      "literal:_a",
+      "embedded_literal:_b",
     ],
   );
 
-  // 常量定义与访问器模块自身豁免
-  assert.deepEqual(collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/internal_keys.rs"), []);
-  assert.deepEqual(collectDirectInternalKeyAccess(tokens, "crates/elves-protocol-types/src/item_ref.rs"), []);
+  // 仅 5 个指定模块豁免
+  for (const exempt of [
+    "crates/elves-protocol-types/src/internal_keys.rs",
+    "crates/elves-protocol-types/src/item_ref.rs",
+    "crates/elves-harness/src/item_ref.rs",
+    "crates/elves-protocol-types/src/public_sanitize.rs",
+    "crates/elves-harness/src/public_sanitize.rs",
+  ]) {
+    assert.deepEqual(collectDirectInternalKeyAccess(tokens, exempt, { internalKeyDefs: defs }), [], `${exempt} 必须豁免`);
+  }
+  assert.ok(
+    collectDirectInternalKeyAccess(tokens, "crates/elves-harness/src/other_helper.rs", { internalKeyDefs: defs }).length > 0,
+    "非豁免辅助模块必须计入违规",
+  );
+});
+
+test("ARCH-R19 CLI 门禁拦截：每种违规写法单独注入均以非零码退出", async () => {
+  const injectionCases = [
+    { name: "循环变量", body: "pub fn f(m: &mut Map<String, Value>) { for k in [KEY_A] { m.remove(k); } }\n" },
+    { name: "数组元素", body: "pub const KEYS: &[&str] = &[KEY_A];\n" },
+    { name: "比较", body: "pub fn f(k: &str) -> bool { k == KEY_A }\n" },
+    { name: "任意函数实参", body: "pub fn f(v: &Value) { required(v, KEY_A); }\n" },
+    { name: "路径限定", body: "pub fn f() -> &'static str { internal_keys::KEY_A }\n" },
+    { name: "use 导入", body: "use elves_protocol_types::internal_keys::KEY_A;\npub fn f() {}\n" },
+    { name: "常量别名", body: "const X: &str = KEY_A;\npub fn f() -> &'static str { X }\n" },
+    { name: "同值字符串字面量", body: 'pub fn f() -> &\'static str { "_a" }\n' },
+    { name: "cfg(test) 后的生产函数", body: '#[cfg(test)]\nmod t { fn x() { let _ = KEY_A; } }\npub fn after() -> &\'static str { "_a" }\n' },
+  ];
+
+  const tempRoot = await mkdtemp(join(tmpdir(), "elves-r19-injections-"));
+  try {
+    await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_A: &str = "_a";\n');
+    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
+    await writeText(tempRoot, "assets/harness/core/a.js", "export const ok = 1;\n");
+    await writeText(
+      tempRoot,
+      "assets/harness/index.html",
+      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
+    );
+
+    const mockFmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
+    const initMetrics = collectArchRatchetMetrics(tempRoot, {
+      rustfmtRunner: mockFmtOk,
+      frontendFormatRunner: mockFmtOk,
+      largeFrontendFiles: ["assets/harness/core/a.js"],
+    });
+    assert.equal(initMetrics.directInternalKeyAccess.count, 0);
+
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const baselineDoc = {
+      schemaVersion: 2,
+      baselineCommit: "0000000000000000000000000000000000000000",
+      measuredOnCleanArchive: true,
+      measuredAt: "2026-12-12",
+      metrics: {
+        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+        rustFunctionsGte300: { maxCount: 0 },
+        internalUnderscoreKeys: { maxOccurrences: 10, allowedKeys: ["_a"] },
+        directInternalKeyAccess: { maxCount: 0, target: 0 },
+        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
+        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
+        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
+        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
+        frontendExportLet: { maxCount: 0 },
+        legacyWindowStateFields: { maxCount: 0, target: 0 },
+        importFallbackChecks: { maxCount: 0, target: 0 },
+        modulepreload: {
+          maxEntries: initMetrics.modulepreload.entries,
+          maxBytes: initMetrics.modulepreload.totalBytes + 128,
+        },
+        cssImportant: { maxCount: 0 },
+        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
+        runtimeContextsPubCrateFields: { maxCount: 0 },
+      },
+    };
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
+
+    for (const item of injectionCases) {
+      await writeText(tempRoot, "crates/elves-harness/src/injected.rs", item.body);
+      const code = runCli(["--root", tempRoot, "--baseline", baselinePath], {
+        rustfmtRunner: mockFmtOk,
+        frontendFormatRunner: mockFmtOk,
+      });
+      assert.equal(code, 1, `注入违规「${item.name}」必须被门禁拦截（非零退出）`);
+    }
+
+    // 值不在常量表里的下划线字面量不计入
+    await writeText(tempRoot, "crates/elves-harness/src/injected.rs", 'pub fn clean() -> &\'static str { "_notInTable" }\n');
+    const cleanBaseline = structuredClone(baselineDoc);
+    cleanBaseline.metrics.internalUnderscoreKeys.allowedKeys = ["_a", "_notInTable"];
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(cleanBaseline, null, 2)}\n`);
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });
 
 test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn、ns.fn?.() 与 export let 可空槽排除", async () => {

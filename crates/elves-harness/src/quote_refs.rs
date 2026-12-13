@@ -8,7 +8,6 @@
 //! 5. 仅当前工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝，防止远程设备路径泄漏。
 
 use anyhow::{Context, ensure};
-use elves_protocol_types::internal_keys::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,7 +17,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use crate::item_ref::{PayloadMapMut, PayloadMapRef};
+use crate::item_ref::{PayloadMapMut, PayloadMapRef, PayloadMut};
 use crate::{ApiError, storage};
 
 /// 用户定稿上限：单条消息顶部块级引用最多 5 条。
@@ -892,20 +891,7 @@ pub(crate) fn item_text_hash(item: &Value) -> Option<String> {
 
 /// 剥离外部客户端不得伪造的服务端内部下划线控制字段（必须在 `call_authorized` 最前端调用）。
 pub(crate) fn strip_internal_fields(payload: &mut Value) {
-    let Some(obj) = payload.as_object_mut() else {
-        return;
-    };
-    for key in [
-        KEY_WORKSPACE_MENTIONS,
-        KEY_PREVIOUS_QUOTE_WORKSPACE_PATHS,
-        KEY_QUOTE_TITLE_SOURCE,
-        KEY_QUOTE_NAMING_SOURCE,
-        KEY_NAMING_INPUT,
-        KEY_QUEUE_EDIT_FINGERPRINT,
-        KEY_AGY_EXTERNAL_MEDIA_BLOCKS,
-    ] {
-        obj.remove(key);
-    }
+    PayloadMut::new(payload).strip_client_forged_internal_fields();
 }
 
 fn extract_item_raw_text(item: &Value) -> Option<String> {
@@ -1234,23 +1220,7 @@ pub(crate) fn validate_draft_inline_quotes(value: &Value) -> Result<(), ApiError
         let Some(obj) = item.as_object() else {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         };
-        if obj.keys().any(|k| {
-            ![
-                "id",
-                "kind",
-                "role",
-                "label",
-                "sourceMessageId",
-                "sourceThreadId",
-                "language",
-                "text",
-                "preview",
-                "placement",
-                KEY_OFFSET,
-                KEY_ORDER,
-            ]
-            .contains(&k.as_str())
-        }) {
+        if !PayloadMapRef::new(obj).has_only_allowed_draft_inline_quote_keys() {
             return Err(ApiError::new(400, "输入草稿格式无效"));
         }
         let offset_ok = PayloadMapRef::new(obj)

@@ -1,5 +1,4 @@
 //! 排队编辑与普通发送共用的输入内容；恢复用元数据不参与原生执行。
-use elves_protocol_types::internal_keys::*;
 use serde_json::{Value, json};
 
 use super::ApiError;
@@ -236,18 +235,7 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
                 let Some(obj) = item.as_object() else {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 };
-                if obj.keys().any(|k| {
-                    ![
-                        "path",
-                        "name",
-                        "isDir",
-                        "projectId",
-                        KEY_OFFSET,
-                        KEY_ORDER,
-                        "promptRange",
-                    ]
-                    .contains(&k.as_str())
-                }) {
+                if !PayloadMapRef::new(obj).has_only_allowed_draft_file_mention_keys() {
                     return Err(ApiError::new(400, "输入草稿格式无效"));
                 }
                 let path_ok = obj
@@ -399,17 +387,9 @@ pub(crate) fn edit_content(
     let updated_obj = updated
         .as_object_mut()
         .ok_or_else(|| ApiError::new(400, "排队消息载荷必须是对象"))?;
-    PayloadMapMut::new(updated_obj).clear_agy_external_media_blocks();
-    for internal_key in [
-        KEY_WORKSPACE_MENTIONS,
-        KEY_QUOTE_TITLE_SOURCE,
-        KEY_QUOTE_NAMING_SOURCE,
-    ] {
-        updated_obj.remove(internal_key);
-        if let Some(value) = edit.get(internal_key) {
-            updated_obj.insert(internal_key.into(), value.clone());
-        }
-    }
+    let mut updated_payload = PayloadMapMut::new(updated_obj);
+    updated_payload.clear_agy_external_media_blocks();
+    updated_payload.sync_quote_source_metadata_from(PayloadRef::new(edit));
     updated_obj.remove("composerDraft");
     if let Some(draft) = edit.get("composerDraft") {
         updated_obj.insert("composerDraft".into(), draft.clone());

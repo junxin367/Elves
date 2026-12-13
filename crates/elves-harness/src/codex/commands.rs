@@ -6,7 +6,7 @@ use super::{CodexHarness, error, required, sent_key};
 use crate::codex_service::{
     attached_parent_id, normalize_session_response, normalize_thread_response,
 };
-use crate::item_ref::{PayloadMapMut, PayloadRef};
+use crate::item_ref::{FrameRef, PayloadMapMut, PayloadRef};
 
 #[cfg(test)]
 mod timing_tests {
@@ -328,6 +328,70 @@ mod timing_tests {
 
             controller.engines.codex().release().await;
         }
+    }
+
+    #[tokio::test]
+    async fn approve_missing_generation_returns_chinese_error_without_internal_key_name() {
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let created = controller
+            .call_authorized(
+                "create",
+                json!({"projectId": "project-a", "prompt": "wait"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let thread_id = created["threadId"].as_str().unwrap().to_owned();
+        let method = "item/commandExecution/requestApproval";
+        controller
+            .engines
+            .codex()
+            .projection
+            .write()
+            .await
+            .requests
+            .insert(
+                "missing-gen:req-1".into(),
+                json!({
+                    "id": "req-1",
+                    "method": method,
+                    "params": {
+                        "threadId": thread_id,
+                        "availableDecisions": ["accept", "decline"]
+                    }
+                }),
+            );
+
+        let err = controller
+            .engines
+            .codex()
+            .command(
+                "approve",
+                json!({
+                    "threadId": thread_id,
+                    "requestId": "req-1",
+                    "method": method,
+                    "decision": "accept"
+                }),
+                &authorization,
+            )
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            !message.contains("_generation"),
+            "审批连接代次缺失报错不得暴露内部键名: {message}"
+        );
+        assert!(
+            message.contains("连接代次无效"),
+            "审批连接代次缺失应返回中文提示: {message}"
+        );
+        let api_err = err
+            .downcast_ref::<crate::ApiError>()
+            .expect("审批错误应为 ApiError");
+        assert_eq!(api_err.status_code(), 409);
+        controller.engines.codex().release().await;
     }
 }
 
@@ -1756,10 +1820,10 @@ impl CodexHarness {
             .cloned()
             .ok_or_else(|| error(409, "此审批或询问不属于当前服务连接，或已结束"))?;
         let result = approval_response(action, method, payload, &request)?;
-        let generation = required(
-            &request,
-            elves_protocol_types::internal_keys::KEY_GENERATION,
-        )?;
+        let generation = FrameRef::new(&request)
+            .generation()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| error(409, "此审批或询问连接代次无效，请刷新后重试"))?;
         self.runtime
             .respond(generation, request["id"].clone(), result, authorization)
             .await?;

@@ -1,8 +1,6 @@
 //! Claude 原生历史、Token 统计与流式帧投影纯函数。
 
-use elves_protocol_types::{
-    ContentPartMut, ContentPartRef, FrameMut, TurnMut, TurnRef, internal_keys::KEY_SDK_TASK_RESULT,
-};
+use elves_protocol_types::{ContentPartMut, ContentPartRef, FrameMut, ItemRef, TurnMut, TurnRef};
 
 use super::*;
 
@@ -161,22 +159,12 @@ pub(super) fn shared_history_has_new_content<T: std::borrow::Borrow<Value>>(
             return false;
         }
         previous.get(&key).is_none_or(|old| {
-            item.as_object().is_some_and(|fields| {
-                fields.iter().any(|(field, value)| {
-                    // 用户要求已读不因离线、重连恢复蓝点；后台运行/未知状态是观察元数据，不是新增正文。
-                    // 仅忽略状态字段，真实新增工具输出及任务完成通知仍沿用内容与消息身份判断。
-                    !matches!(
-                        field.as_str(),
-                        "id" | "clientId"
-                            | "status"
-                            | "sentAtMs"
-                            | "backgroundStatus"
-                            | "statusOnly"
-                            | "ambient"
-                            | KEY_SDK_TASK_RESULT
-                            | "startedAtMs"
-                            | "backgroundEndedAtMs"
-                    ) && if key.1 == "claudeTaskNotification" && field == "type" {
+            // 用户要求已读不因离线、重连恢复蓝点；后台运行/未知状态是观察元数据，不是新增正文。
+            // 仅忽略状态字段，真实新增工具输出及任务完成通知仍沿用内容与消息身份判断。
+            ItemRef::new(item)
+                .unread_content_fields()
+                .any(|(field, value)| {
+                    if key.1 == "claudeTaskNotification" && field == "type" {
                         false
                     } else if field == "backgroundSummary"
                         && item["backgroundTaskId"]
@@ -192,7 +180,6 @@ pub(super) fn shared_history_has_new_content<T: std::borrow::Borrow<Value>>(
                         old.get(field) != Some(value)
                     }
                 })
-            })
         })
     })
 }
