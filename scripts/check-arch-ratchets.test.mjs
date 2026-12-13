@@ -30,7 +30,9 @@ import {
   measureRustFunctions,
   parseInternalKeyDefinitions,
   resolveBiomeBinary,
+  resolveJscpdEntry,
   runCli,
+  runDuplicationCheck,
   runFrontendFormatCheck,
   stripRustProductionTokens,
   tokenizeJs,
@@ -52,6 +54,35 @@ function makeFunctionLines(name, totalLines) {
   }
   lines.push("}");
   return lines.join("\n");
+}
+
+function createMinimalRatchetBaseline(metricOverrides = {}, measuredAt = "2026-12-13") {
+  return {
+    schemaVersion: 2,
+    baselineCommit: "0000000000000000000000000000000000000000",
+    measuredOnCleanArchive: true,
+    measuredAt,
+    metrics: {
+      rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+      frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
+      rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+      rustFunctionsGte300: { maxCount: 0 },
+      internalUnderscoreKeys: { maxOccurrences: 0, allowedKeys: [] },
+      directInternalKeyAccess: { maxCount: 0, target: 0 },
+      mutUnwrapOrExpect: { maxCount: 0, target: 0 },
+      errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
+      elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
+      testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
+      frontendExportLet: { maxCount: 0 },
+      legacyWindowStateFields: { maxCount: 0, target: 0 },
+      importFallbackChecks: { maxCount: 0, target: 0 },
+      modulepreload: { maxEntries: 0, maxBytes: 128 },
+      cssImportant: { maxCount: 0 },
+      frontendLargeFileLines: { maxByFile: {} },
+      runtimeContextsPubCrateFields: { maxCount: 0 },
+      ...metricOverrides,
+    },
+  };
 }
 
 test("isRustProductionFile 严格区分 crates/*/src 生产代码与测试文件", () => {
@@ -364,6 +395,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
+      collectDuplication: false,
       largeFrontendFiles: trackedLarge,
     });
 
@@ -572,6 +604,7 @@ test("ARCH-R19 CLI 门禁拦截：每种违规写法单独注入均以非零码�
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
+      collectDuplication: false,
       largeFrontendFiles: ["assets/harness/core/a.js"],
     });
     assert.equal(initMetrics.directInternalKeyAccess.count, 0);
@@ -748,40 +781,23 @@ test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratch
     const trackedLarge = ["assets/harness/core/a.js"];
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockRustfmtOk,
+      collectDuplication: false,
       largeFrontendFiles: trackedLarge,
     });
     assert.equal(initMetrics.frontendFormat.ok, true);
     assert.deepEqual(initMetrics.frontendFormat.unformattedFiles, []);
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
-    const baselineDoc = {
-      schemaVersion: 2,
-      baselineCommit: "0000000000000000000000000000000000000000",
-      measuredOnCleanArchive: true,
-      measuredAt: "2026-12-12",
-      metrics: {
-        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
-        rustFunctionsGte300: { maxCount: 0 },
-        internalUnderscoreKeys: { maxOccurrences: 0, allowedKeys: [] },
-        directInternalKeyAccess: { maxCount: 0, target: 0 },
-        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
-        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
-        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
-        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
-        frontendExportLet: { maxCount: 0 },
-        legacyWindowStateFields: { maxCount: 0, target: 0 },
-        importFallbackChecks: { maxCount: 0, target: 0 },
+    const baselineDoc = createMinimalRatchetBaseline(
+      {
         modulepreload: {
           maxEntries: initMetrics.modulepreload.entries,
           maxBytes: initMetrics.modulepreload.totalBytes + 128,
         },
-        cssImportant: { maxCount: 0 },
         frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
-        runtimeContextsPubCrateFields: { maxCount: 0 },
       },
-    };
+      "2026-12-12",
+    );
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
 
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockRustfmtOk }), 0);
@@ -852,40 +868,21 @@ test("ARCH-R20 生产 Rust 测试条件分叉数：计入 #[cfg(not(test))]、�
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
+      collectDuplication: false,
       largeFrontendFiles: ["assets/harness/core/a.js"],
     });
     assert.equal(initMetrics.rustProductionTestCfgForks.count, 0, "测试文件与 #[cfg(test)] 块内不得计入");
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
-    const baselineDoc = {
-      schemaVersion: 2,
-      baselineCommit: "0000000000000000000000000000000000000000",
-      measuredOnCleanArchive: true,
-      measuredAt: "2026-12-13",
-      metrics: {
-        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
-        rustFunctionsGte300: { maxCount: 0 },
-        internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_a"] },
-        directInternalKeyAccess: { maxCount: 0, target: 0 },
-        rustProductionTestCfgForks: { maxCount: 0 },
-        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
-        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
-        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
-        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
-        frontendExportLet: { maxCount: 0 },
-        legacyWindowStateFields: { maxCount: 0, target: 0 },
-        importFallbackChecks: { maxCount: 0, target: 0 },
-        modulepreload: {
-          maxEntries: initMetrics.modulepreload.entries,
-          maxBytes: initMetrics.modulepreload.totalBytes + 128,
-        },
-        cssImportant: { maxCount: 0 },
-        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
-        runtimeContextsPubCrateFields: { maxCount: 0 },
+    const baselineDoc = createMinimalRatchetBaseline({
+      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_a"] },
+      rustProductionTestCfgForks: { maxCount: 0 },
+      modulepreload: {
+        maxEntries: initMetrics.modulepreload.entries,
+        maxBytes: initMetrics.modulepreload.totalBytes + 128,
       },
-    };
+      frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
+    });
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
 
@@ -896,6 +893,112 @@ test("ARCH-R20 生产 Rust 测试条件分叉数：计入 #[cfg(not(test))]、�
     // 注入 cfg!(test) 必须失败
     await writeText(tempRoot, "crates/elves-harness/src/lib.rs", "pub fn prod_fork() -> bool { cfg!(test) }\n");
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块计入指标，再加一份副本门禁非零退出", async () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const tempBase = join(repoRoot, "temp");
+  await mkdir(tempBase, { recursive: true });
+  const tempRoot = await mkdtemp(join(tempBase, "elves-r23-dup-"));
+  try {
+    assert.ok(resolveJscpdEntry(tempRoot), "应能定位已安装的 jscpd 入口");
+    const duplicatedTenLines = [
+      "export function computeScopedDigest(records, weight, offset, ceiling) {",
+      "  let accumulator = Number(offset) || 0;",
+      "  for (const item of records) {",
+      "    const score = (Number(item.value) * weight + accumulator) % ceiling;",
+      "    accumulator = score > 0 ? score + item.priority : ceiling - item.priority;",
+      "  }",
+      "  const bounded = Math.max(0, Math.min(ceiling, accumulator));",
+      "  const ratio = ceiling > 0 ? bounded / ceiling : 0;",
+      "  return { total: bounded, ratio, count: records.length };",
+      "}",
+    ].join("\n");
+
+    await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_R23: &str = "_r23";\n');
+    await writeText(
+      tempRoot,
+      "crates/elves-harness/src/runtime_contexts.rs",
+      [
+        "pub(crate) struct DupCtx {",
+        "    alpha: u32,",
+        "    beta: u64,",
+        "}",
+        "impl DupCtx {",
+        "    pub(crate) fn sum(&self) -> u64 { self.alpha as u64 + self.beta }",
+        "}",
+      ].join("\n") + "\n",
+    );
+    await writeText(
+      tempRoot,
+      "crates/elves-harness/src/tests.rs",
+      ["fn sample_rust_test() {", "    let left = 11;", "    let right = 31;", "    let sum = left + right;", "    assert_eq!(sum, 42);", "}"].join("\n") +
+        "\n",
+    );
+    await writeText(tempRoot, "apps/elves/src-tauri/src/lib.rs", "pub fn desktop_stub() -> u32 { 1 }\n");
+    await writeText(tempRoot, "apps/elves-manager/src-tauri/src/lib.rs", "pub fn manager_stub() -> u32 { 2 }\n");
+    await writeText(
+      tempRoot,
+      "scripts/sample.test.mjs",
+      [
+        "export function uniqueTestHelper(seed) {",
+        "  const first = seed + 13;",
+        "  const second = first * 3;",
+        "  const third = second - 7;",
+        "  return third;",
+        "}",
+      ].join("\n") + "\n",
+    );
+    await writeText(tempRoot, "assets/harness/core/dup-a.js", `${duplicatedTenLines}\n`);
+    await writeText(tempRoot, "assets/harness/core/dup-b.js", `${duplicatedTenLines}\n`);
+    await writeText(
+      tempRoot,
+      "assets/harness/index.html",
+      `<!doctype html><head>${MODULEPRELOAD_START_MARKER}<link rel="modulepreload" href="/core/dup-a.js">${MODULEPRELOAD_END_MARKER}</head>\n`,
+    );
+
+    const dupInit = runDuplicationCheck(tempRoot);
+    assert.equal(dupInit.ok, true, `首次四范围 jscpd 应成功：${dupInit.toolError}`);
+    const initialFrontendDup = dupInit.byScope["frontend-prod"].duplicatedLines;
+    assert.ok(initialFrontendDup >= 9, `两份相同 10 行代码块必须计入前端生产重复行数，实得 ${initialFrontendDup}`);
+    assert.equal(dupInit.byScope["frontend-test"].duplicatedLines, 0);
+    assert.equal(dupInit.byScope["rust-prod"].duplicatedLines, 0);
+    assert.equal(dupInit.byScope["rust-test"].duplicatedLines, 0);
+
+    const mockFmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
+    const preloadStats = measureModulepreload(tempRoot);
+    const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
+    const r23Baseline = createMinimalRatchetBaseline({
+      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r23"] },
+      rustProductionTestCfgForks: { maxCount: 0 },
+      modulepreload: { maxEntries: preloadStats.entries, maxBytes: preloadStats.totalBytes + 128 },
+      frontendLargeFileLines: { maxByFile: { "assets/harness/core/dup-a.js": 20 } },
+      duplicatedLines: {
+        maxByScope: {
+          "frontend-prod": initialFrontendDup,
+          "frontend-test": 0,
+          "rust-prod": 0,
+          "rust-test": 0,
+        },
+      },
+    });
+    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(r23Baseline, null, 2)}\n`);
+
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
+
+    // 再加一份相同副本，重复行数上升，门禁必须以非零码退出且 --update 必须拒绝调高
+    await writeText(tempRoot, "assets/harness/core/dup-c.js", `${duplicatedTenLines}\n`);
+    const dupAfterCopy = runDuplicationCheck(tempRoot);
+    assert.equal(dupAfterCopy.ok, true);
+    assert.ok(
+      dupAfterCopy.byScope["frontend-prod"].duplicatedLines > initialFrontendDup,
+      `增加第三份副本后重复行数必须高于基线 ${initialFrontendDup}，实得 ${dupAfterCopy.byScope["frontend-prod"].duplicatedLines}`,
+    );
+    assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
+    assert.equal(runCli(["--update", "--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

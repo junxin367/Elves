@@ -25,6 +25,7 @@ import {
   loadInternalKeyDefinitions,
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
+import { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
 
 export {
   collectDirectInternalKeyAccess,
@@ -36,6 +37,7 @@ export {
   loadInternalKeyDefinitions,
   parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
+export { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
 
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
@@ -2041,6 +2043,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   // 1) cargo fmt --all -- --check 与 biome ci assets/harness scripts
   const rustfmt = runRustfmtCheck(root, options);
   const frontendFormat = runFrontendFormatCheck(root, options);
+  const duplicatedLines = options.collectDuplication === false ? null : runDuplicationCheck(root, options);
 
   // 2~7) Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
@@ -2270,6 +2273,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       missing: !runtimeContextsExists,
     },
     retirementDeadlines,
+    duplicatedLines,
   };
 }
 
@@ -2703,6 +2707,39 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
+  // 19) ARCH-R23: jscpd 四范围重复行数（各自设基线，只降不升）
+  if (b.duplicatedLines) {
+    const maxByScope = b.duplicatedLines.maxByScope || {};
+    const dup = metrics.duplicatedLines || { ok: false, toolError: "未采集 duplicatedLines 指标", byScope: {} };
+    for (const scope of DUPLICATION_SCOPES) {
+      const cap = maxByScope[scope.id];
+      const scopeData = dup.byScope?.[scope.id] || null;
+      const details = [];
+      if (typeof cap !== "number" || !Number.isFinite(cap)) {
+        details.push(`基线缺少 ${scope.label}（${scope.id}）重复行数上限`);
+      }
+      if (dup.toolError) {
+        details.push(dup.toolError);
+      } else if (!scopeData) {
+        details.push(`缺少 ${scope.label}（${scope.id}）jscpd 统计结果`);
+      } else if (typeof cap === "number" && scopeData.duplicatedLines > cap) {
+        details.push(`重复行数超基线：${scopeData.duplicatedLines} > ${cap}`);
+      }
+      const ok = details.length === 0;
+      const currentDisplay = scopeData ? `${scopeData.duplicatedLines} 行（${scopeData.clones} 处 / ${scopeData.sources} 文件）` : "执行异常";
+      const baselineDisplay = typeof cap === "number" ? `≤ ${cap} 行` : "未配置";
+      pushItem(
+        `duplicatedLines:${scope.id}`,
+        `重复行数（${scope.label}）`,
+        currentDisplay,
+        baselineDisplay,
+        ok,
+        ok ? "通过" : `违规（${scope.label}重复行数上升或 jscpd 执行异常）`,
+        details,
+      );
+    }
+  }
+
   return {
     ok: violations.length === 0,
     items,
@@ -2868,6 +2905,18 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     changed = true;
   }
 
+  // 19) ARCH-R23: jscpd 四范围重复行数（各自严格单调收紧）
+  if (prev.duplicatedLines?.maxByScope && metrics.duplicatedLines?.byScope) {
+    for (const scope of DUPLICATION_SCOPES) {
+      const prevCap = prev.duplicatedLines.maxByScope[scope.id];
+      const curVal = metrics.duplicatedLines.byScope[scope.id]?.duplicatedLines;
+      if (typeof prevCap === "number" && typeof curVal === "number" && curVal < prevCap) {
+        nextMetrics.duplicatedLines.maxByScope[scope.id] = curVal;
+        changed = true;
+      }
+    }
+  }
+
   const nextBaseline = {
     ...baselineDoc,
     ...(changed && meta.commit ? { baselineCommit: meta.commit } : {}),
@@ -2941,8 +2990,13 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
   }
   const baselineDoc = JSON.parse(readFileSync(cli.baseline, "utf8"));
   const trackedLargeFiles = Object.keys(baselineDoc?.metrics?.frontendLargeFileLines?.maxByFile || {});
+  const collectDuplication =
+    typeof options.collectDuplication === "boolean"
+      ? options.collectDuplication
+      : Boolean(baselineDoc?.metrics?.duplicatedLines) || typeof options.duplicationRunner === "function";
   const metrics = collectArchRatchetMetrics(cli.root, {
     ...options,
+    collectDuplication,
     errorAdapterAllowlist: baselineDoc?.metrics?.errorTextSubstringChecks?.adapterAllowlist || [],
     largeFrontendFiles: trackedLargeFiles.length > 0 ? trackedLargeFiles : DEFAULT_LARGE_FRONTEND_FILES,
   });
