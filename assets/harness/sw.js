@@ -36,6 +36,7 @@ const deferredResourcePaths = new Set([
   "/features/scheduled-tasks.js",
   "/features/remote-access.js",
   "/features/desktop-update.js",
+  "/features/approval-deck-render.js",
   "/features/composer/prompt-optimization.js",
   "/features/settings/conversation-naming.js",
   "/features/settings/remote-settings.js",

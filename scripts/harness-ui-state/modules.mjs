@@ -137,6 +137,7 @@ const modules = {
       handleOverlayEscape: () => false,
       WORKSPACE_READER_SELECTOR: ".workspace-reader",
       resolvePaneFromEvent: () => null,
+      resolveOverlayOwnerPaneId: () => null,
       getOpenOverlaySnapshot: () => [],
       unregisterOverlay: noop,
     }),

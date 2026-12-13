@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
-import { localPage, nextTick, cleanupStack, deferred } from "./fixtures.mjs";
+import { localPage, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { TestElement, testNode } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -3461,6 +3461,7 @@ async function verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule
 test("问答与审核重构：文档流停靠、问答展开/收起均叠在排队上、两行紧凑输入区与三态联动、多题步进与双端拆分按钮", async () => {
   const sheet = loadHarnessCss();
   const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
+  await deckModule.preloadApprovalDeckRenderer();
   const rulesModule = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
   verifyApprovalDeckCssContracts(sheet);
   await verifyApprovalDeckComposerFocusAndPromptEditor();
@@ -3529,6 +3530,7 @@ async function withAutoAdvanceDeckEnv(run) {
 
   try {
     const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
+    await deckModule.preloadApprovalDeckRenderer();
     return await run({ deckModule, makeMockNode, timers, docListeners, advanceClock });
   } finally {
     globalThis.setTimeout = prevSetTimeout;
@@ -4904,6 +4906,7 @@ test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续�
 
   try {
     const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
+    await deckModule.preloadApprovalDeckRenderer();
     const elicitationModule = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
     const root = makeNode("div", "approval-area");
 
@@ -5182,4 +5185,91 @@ test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续�
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
   }
+});
+
+test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置取消与失败中文重试", async () => {
+  const notices = [];
+  const loadCalls = [];
+  const renderedCalls = [];
+  let pendingLoad = null;
+  const loader = loadFixture(["overlayCoordinator"], {
+    dom: { element: (tag, cls = "", text = "") => new MiniDomNode(tag, cls, text) },
+    button: { createButton: ({ label, onClick }) => Object.assign(new MiniDomNode("button", "", label), { onclick: onClick }) },
+    notice: { notice: (msg, isError) => notices.push({ msg, isError }) },
+    lazyPage: {
+      loadDeferredModule: (cacheKey, _loadModule, opts) => {
+        loadCalls.push({ cacheKey, preloadDeps: opts?.preloadDeps });
+        pendingLoad = deferred();
+        return pendingLoad.promise;
+      },
+    },
+  });
+  const deckModule = await loader.importModule("features/approval-deck.js");
+  const root = new MiniDomNode("div", "approval-area");
+  const card = new MiniDomNode("section", "approval-card");
+  card.remoteRequestKey = '["t-r38","cmd","r1"]';
+  card.remoteRequestSignature = "sig-r38-1";
+  const req = { id: "r1", method: "item/commandExecution/requestApproval" };
+
+  // 1) 首屏空态同步清理，绝不触发延迟模块下载
+  deckModule.applyCompactApprovalDeck(root, [], []);
+  assert.equal(loadCalls.length, 0, "无待处理审批/问答请求时不得加载 approval-deck-render.js");
+  assert.equal(deckModule.hasActiveApprovalRequests(root), false);
+
+  // 2) 非空请求加载中若会话被重置，迟到的延迟加载不得挂载陈旧卡片
+  let activatedCount = 0;
+  let fitCount = 0;
+  const applyDeckWithCallbacks = () =>
+    deckModule.applyCompactApprovalDeck(root, [card], [req], {
+      onCardActivated: () => {
+        activatedCount += 1;
+      },
+      onFit: () => {
+        fitCount += 1;
+      },
+    });
+  applyDeckWithCallbacks();
+  assert.equal(loadCalls.length, 1);
+  assert.equal(loadCalls[0].cacheKey, "approval-deck-render");
+  assert.deepEqual(loadCalls[0].preloadDeps, ["/features/approval-deck-render.js"]);
+  assert.equal(deckModule.hasActiveApprovalRequests(root), true);
+  deckModule.resetApprovalPanelState(root);
+  pendingLoad.reject(new Error("raw english abort error"));
+  await flushMicrotasks();
+  assert.equal(notices.length, 0, "重置面板后迟到的加载失败不得弹出陈旧提示");
+
+  // 3) 首次加载失败应展示规范中文错误与重试按钮（不得暴露英文 error.message），点击重试成功后渲染并回调 onCardActivated/onFit
+  applyDeckWithCallbacks();
+  assert.equal(loadCalls.length, 2);
+  pendingLoad.reject(new Error("Failed to fetch approval-deck-render.js"));
+  await flushMicrotasks();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].msg, "审批与问答卡片加载失败，请重试。");
+  assert.equal(notices[0].isError, true);
+  const errorCard = root.querySelector(".approval-deck-load-error");
+  assert.ok(errorCard, "加载失败应在审批槽渲染可重试占位卡");
+  const retryBtn = errorCard.querySelector("button");
+  assert.equal(retryBtn?.textContent, "重试");
+  assert.equal(fitCount, 1);
+
+  retryBtn.onclick();
+  assert.equal(loadCalls.length, 3);
+  pendingLoad.resolve({
+    renderCompactApprovalDeck: (_r, _state, cards, reqs, opts) => {
+      renderedCalls.push({ count: cards.length, reqId: reqs[0]?.id, newlyAppeared: opts?.newlyAppeared });
+    },
+    updateQuestionScrollShadows: noop,
+  });
+  await flushMicrotasks();
+  assert.equal(renderedCalls.length, 1);
+  assert.equal(renderedCalls[0].count, 1);
+  assert.equal(renderedCalls[0].reqId, "r1");
+  assert.equal(activatedCount, 1, "首次按需加载完成后须触发 onCardActivated");
+  assert.equal(fitCount, 2, "首次按需加载完成后须触发 onFit");
+
+  // 4) 加载缓存就绪后后续调用走同步路径，不再触发 loadDeferredModule
+  deckModule.applyCompactApprovalDeck(root, [card], [req]);
+  assert.equal(loadCalls.length, 3);
+  assert.equal(renderedCalls.length, 2);
+  deckModule.resetApprovalPanelState(root, { dispose: true });
 });
