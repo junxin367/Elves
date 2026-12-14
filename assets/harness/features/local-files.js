@@ -744,6 +744,52 @@ export function buildFileContextMenuOptions({
   );
 }
 
+// 用户拍板（2026-12-08）：正文文件链接与侧栏文件树/变更列表右键「引用此文件/目录到输入框」统一直接向编辑框光标处插入行内 `@path` 芯片，
+// 不再塞入顶部引用胶囊栏；目录判定优先采用菜单透传的权威 capabilities.kind（兼容变更列表 target.kind 恒为 "change"），
+// 移动端全屏文件/变更页插入后按需仅弹轻提示，不误记顶部引用胶囊计数。
+export function insertWorkspaceFileMentionFromMenu({
+  trigger,
+  relPath,
+  info = null,
+  capabilities = null,
+  isDirectory = false,
+  sourceThreadId = "",
+  sourceProjectId = "",
+  showMobileSuccessNotice = false,
+}) {
+  const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: sourceThreadId || "" });
+  if (!targetPane?.composer?.insertFileMention) return null;
+  const inMobileFullScreen = Boolean(trigger?.closest?.(".session-tools-screen") && !trigger?.closest?.(".workspace-reader"));
+  const isDir = info?.isDirectory === true || capabilities?.kind === "directory" || isDirectory === true;
+  const normalizedProjectId = String(sourceProjectId || "").trim();
+  const res = targetPane.composer.insertFileMention(
+    {
+      path: relPath,
+      isDir,
+      ...(normalizedProjectId ? { projectId: normalizedProjectId } : {}),
+    },
+    {
+      focus: !inMobileFullScreen,
+      expandApproval: !inMobileFullScreen,
+    },
+  );
+  if (!res?.ok) {
+    if (res?.error) notice(res.error, !res.duplicate);
+    return res;
+  }
+  if (showMobileSuccessNotice && inMobileFullScreen) {
+    const baseName =
+      res.baseName ||
+      String(relPath || "")
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .at(-1) ||
+      relPath;
+    notice(`已插入 @${baseName}${isDir ? "/" : ""}`);
+  }
+  return res;
+}
+
 export function localFileReferenceActions({ openFile, getThread = null, getThreadId = null, getParentThreadId = null } = {}) {
   // 用户要求缓存正文恢复后文件菜单正常可用：渲染时只固定授权和所属会话，完整工作区身份在打开菜单或点击时读取。
   // 不能永久捕获尚未返回的 thread，也不能让旧正文借用切换后的会话；每次打开的菜单仍固定自己的完整身份。
@@ -884,23 +930,14 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
       onQuoteFile: (relPath, info) => {
         if (!owns(owner)) return;
-        const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
-        if (!targetPane?.composer?.insertFileMention) return;
-        const inMobileFullScreen = Boolean(triggerNode?.closest?.(".session-tools-screen") && !triggerNode?.closest?.(".workspace-reader"));
-        const isDir = info?.isDirectory === true || capabilities?.kind === "directory";
-        const sourceProjectId = String(owner?.item?.projectId || "").trim();
-        const res = targetPane.composer.insertFileMention(
-          {
-            path: relPath,
-            isDir,
-            ...(sourceProjectId ? { projectId: sourceProjectId } : {}),
-          },
-          {
-            focus: !inMobileFullScreen,
-            expandApproval: !inMobileFullScreen,
-          },
-        );
-        if (!res?.ok && res?.error) notice(res.error, !res.duplicate);
+        insertWorkspaceFileMentionFromMenu({
+          trigger: triggerNode,
+          relPath,
+          info,
+          capabilities,
+          sourceThreadId: owner?.item?.id || "",
+          sourceProjectId: owner?.item?.projectId || "",
+        });
       },
       fullPath,
       relativePath,

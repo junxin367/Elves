@@ -5421,3 +5421,106 @@ test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授�
   await verifyLivePoolAuditRegressions();
   await verifySelectionBackoffAndTranscriptAudit();
 });
+
+test("insertWorkspaceFileMentionFromMenu 表驱动：目录来源、重复提示级别与移动端全屏成功提示", async () => {
+  const notices = [];
+  const inserted = [];
+  let activePane = null;
+  const loader = openModules(
+    [
+      "platform",
+      "fileReference",
+      "skillPath",
+      "workspacePreview",
+      "clipboard",
+      "popup",
+      "paneRegistry",
+      "coreState",
+      "objectCapabilities",
+      "api",
+      "capabilities",
+      "openIn",
+      "relatedState",
+    ],
+    {
+      notice: { notice: (msg, isError) => notices.push({ msg, isError }) },
+      quotesSelection: {
+        resolveTargetWritablePane: (_trigger, opts) => (activePane ? { ...activePane, sourceThreadId: opts?.sourceThreadId } : null),
+      },
+    },
+  );
+  const { insertWorkspaceFileMentionFromMenu } = await loader.importModule("features/local-files.js");
+
+  const makeTrigger = ({ mobileScreen = false, reader = false } = {}) => ({
+    closest: selector => {
+      if (selector === ".session-tools-screen") return mobileScreen ? {} : null;
+      if (selector === ".workspace-reader") return reader ? {} : null;
+      return null;
+    },
+  });
+
+  const cases = [
+    {
+      name: "桌面普通文件成功插入且无移动端轻提示",
+      input: { relPath: "src/app.js", sourceProjectId: " p-1 ", showMobileSuccessNotice: false },
+      trigger: makeTrigger(),
+      reply: { ok: true, baseName: "app.js" },
+      expectItem: { path: "src/app.js", isDir: false, projectId: "p-1" },
+      expectOpts: { focus: true, expandApproval: true },
+      expectNotices: [],
+    },
+    {
+      name: "移动端全屏目录（isDirectory=true）插入成功按 showMobileSuccessNotice 弹轻提示",
+      input: { relPath: "src/dir/", isDirectory: true, showMobileSuccessNotice: true },
+      trigger: makeTrigger({ mobileScreen: true }),
+      reply: { ok: true },
+      expectItem: { path: "src/dir/", isDir: true },
+      expectOpts: { focus: false, expandApproval: false },
+      expectNotices: [{ msg: "已插入 @dir/", isError: undefined }],
+    },
+    {
+      name: "PC 右侧 reader 内目录（capabilities.kind=directory）视为非移动端全屏且聚焦",
+      input: { relPath: "docs", capabilities: { kind: "directory" }, showMobileSuccessNotice: true },
+      trigger: makeTrigger({ mobileScreen: true, reader: true }),
+      reply: { ok: true, baseName: "docs" },
+      expectItem: { path: "docs", isDir: true },
+      expectOpts: { focus: true, expandApproval: true },
+      expectNotices: [],
+    },
+    {
+      name: "重复引用失败按 !res.duplicate 走非错误轻提示",
+      input: { relPath: "src/dup.js", info: { isDirectory: true }, showMobileSuccessNotice: true },
+      trigger: makeTrigger({ mobileScreen: true }),
+      reply: { ok: false, duplicate: true, error: "已引用该路径" },
+      expectItem: { path: "src/dup.js", isDir: true },
+      expectOpts: { focus: false, expandApproval: false },
+      expectNotices: [{ msg: "已引用该路径", isError: false }],
+    },
+    {
+      name: "非重复失败走错误提示",
+      input: { relPath: "src/fail.js", showMobileSuccessNotice: false },
+      trigger: makeTrigger(),
+      reply: { ok: false, duplicate: false, error: "超出数量上限" },
+      expectItem: { path: "src/fail.js", isDir: false },
+      expectOpts: { focus: true, expandApproval: true },
+      expectNotices: [{ msg: "超出数量上限", isError: true }],
+    },
+  ];
+
+  for (const c of cases) {
+    notices.length = 0;
+    inserted.length = 0;
+    activePane = {
+      composer: {
+        insertFileMention: (item, opts) => {
+          inserted.push({ item, opts });
+          return c.reply;
+        },
+      },
+    };
+    const res = insertWorkspaceFileMentionFromMenu({ trigger: c.trigger, ...c.input });
+    assert.deepEqual(res, c.reply, c.name);
+    assert.deepEqual(inserted, [{ item: c.expectItem, opts: c.expectOpts }], c.name);
+    assert.deepEqual(notices, c.expectNotices, c.name);
+  }
+});

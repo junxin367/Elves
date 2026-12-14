@@ -219,23 +219,19 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
           },
         });
       if (ownsPending()) {
-        const unsent = own();
-        markReceiptFeedback(unsent, "failed", {
-          ok: false,
-          notSent: true,
-          message: error.message,
-          code: error.code,
-          ...backendAuth(error),
+        await settleFailedPendingReceipt(own(), {
+          own,
+          action,
+          payload,
+          feedbackResult: {
+            ok: false,
+            notSent: true,
+            message: error.message,
+            code: error.code,
+            ...backendAuth(error),
+          },
+          errorCode: error?.errorCode,
         });
-        try {
-          if (!retainsInlineAgyOnboardingEdit(action, payload, error?.errorCode)) {
-            await recoverFailedInput(unsent);
-          }
-          if (own() === unsent) savePending(null, unsent);
-        } catch (restoreError) {
-          receiptNotice(unsent, restoreError.message, true);
-          retryReceipt(unsent, 5000, resolvePending);
-        }
       }
       throw error;
     }
@@ -259,22 +255,18 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     }
     if (reliable) {
       if (failureState === "failed" && ownsPending()) {
-        const rejected = own();
-        markReceiptFeedback(rejected, "failed", {
-          ok: false,
-          message: error.message,
-          code: error.code,
-          ...backendAuth(error),
+        await settleFailedPendingReceipt(own(), {
+          own,
+          action,
+          payload,
+          feedbackResult: {
+            ok: false,
+            message: error.message,
+            code: error.code,
+            ...backendAuth(error),
+          },
+          errorCode: error?.errorCode,
         });
-        try {
-          if (!retainsInlineAgyOnboardingEdit(action, payload, error?.errorCode)) {
-            await recoverFailedInput(rejected);
-          }
-          if (own() === rejected) savePending(null, rejected);
-        } catch (restoreError) {
-          receiptNotice(rejected, restoreError.message, true);
-          retryReceipt(rejected, 5000, resolvePending);
-        }
       } else {
         if (own()?.agySending) own().agySending = false;
         if (ownsPending() && error.operationState !== "failed") {
@@ -368,7 +360,6 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     if (ownsPending()) void resolvePending(own());
     throw Object.assign(new Error("分支回执不完整或身份不匹配，请核对原请求，不要重复创建"), { receiptId: id, outcomeUnknown: true });
   }
-  let recovered = true;
   if (action === "withdrawScheduledMessage" && result.state === "completed" && ownsPending()) {
     try {
       await applyScheduledMessageWithdrawal(own(), result.result);
@@ -378,20 +369,19 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       throw Object.assign(error, { receiptId: id, operationState: "unknown", outcomeUnknown: true });
     }
   }
-  if (ownsPending() && result.state === "failed") {
-    const rejected = own();
-    markReceiptFeedback(rejected, "failed", result.result);
-    if (!retainsInlineAgyOnboardingEdit(action, payload, result.result?.errorCode)) {
-      try {
-        await recoverFailedInput(rejected);
-      } catch (restoreError) {
-        recovered = false;
-        receiptNotice(rejected, restoreError.message, true);
-        retryReceipt(rejected, 5000, resolvePending);
-      }
+  if (result.state === "failed") {
+    if (ownsPending()) {
+      await settleFailedPendingReceipt(own(), {
+        own,
+        action,
+        payload,
+        feedbackResult: result.result,
+        errorCode: result.result?.errorCode,
+      });
     }
+  } else if (ownsPending()) {
+    savePending(null, own());
   }
-  if (ownsPending() && recovered) savePending(null, own());
   if (result.state === "failed") {
     // 切走再切回原新建页时 selectionVersion 会递增；改为按归属键 receiptInView 判定是否仍在原新建页，
     // 避免已建出 threadId 时因旧版本号跳过切入而滞留空白新建页。
@@ -416,6 +406,23 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   return result.result;
 }
 const postingReceipts = new WeakSet();
+// 失败回执统一收口：先标记失败反馈，按需恢复失败草稿，并在 await 后以严格引用恒等 own() === record 守卫清除 pending；
+// 恢复失败时弹回执提示并预约 5 秒后重试，返回草稿是否已完成恢复。
+export async function settleFailedPendingReceipt(record, { own, action, payload, feedbackResult, errorCode = null } = {}) {
+  if (!record) return false;
+  markReceiptFeedback(record, "failed", feedbackResult);
+  try {
+    if (!retainsInlineAgyOnboardingEdit(action, payload, errorCode)) {
+      await recoverFailedInput(record);
+    }
+    if (own?.() === record) savePending(null, record);
+    return true;
+  } catch (restoreError) {
+    receiptNotice(record, restoreError.message, true);
+    retryReceipt(record, 5000, resolvePending);
+    return false;
+  }
+}
 function markReceiptFeedback(record, state, result) {
   if (!record || receiptById(record.id) !== record || (record.receiptState === state && !record.receiptMissing)) return;
   if (record.receiptState === "failed" && state !== "failed") return;

@@ -140,6 +140,11 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 会话与侧栏筛选实例下拉选项构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`buildInstanceSelectOption` |
 | 审批与异步问答请求数组按半区分区替换 | `js-lock-approval-state` | `assets/harness/features/approval-state.js`：`replaceApprovalRequests`（同时锁定已删除旧名 `replaceBlockingRequests`、`replaceAsyncQuestions` 防复活） |
 | 模型目录 Ultra 思考深度选项过滤 | `js-lock-catalog-resource` | `assets/harness/features/composer/catalog-resource.js`：`filterModelUltraReasoningEfforts` |
+| 文件右键菜单插入工作区行内文件提及 | `js-lock-local-files` | `assets/harness/features/local-files.js`：`insertWorkspaceFileMentionFromMenu` |
+| 侧栏已读抑制窗口延迟后台刷新与抑制令牌执行协调器 | `js-lock-sidebar-list-state` | `assets/harness/features/sidebar/list-state.js`：`createDeferredSidebarReload`、`runWithSidebarReadSuppression` |
+| 发送操作失败回执收口与草稿恢复 | `js-lock-pending` | `assets/harness/features/conversation/pending.js`：`settleFailedPendingReceipt` |
+| 人工确认解除压缩锁定 | `js-lock-compaction` | `assets/harness/features/conversation/compaction.js`：`manuallyUnlockCompaction` |
+| 已初始化主会话面板正文重绘门控调度 | `js-lock-pane-registry` | `assets/harness/core/pane-registry.js`：`scheduleInitializedMainPaneMessages`（同时锁定已删除旧名 `scheduleMainPaneAfterPendingClear` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

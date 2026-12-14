@@ -15,6 +15,7 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { getConnected, session, getSidebar } from "../../core/state.js";
 import {
   buildFileContextMenuOptions,
+  insertWorkspaceFileMentionFromMenu,
   openLocalFileInBrowser,
   openPopupWithFileCapabilities,
   prefetchFileMenuCapabilities,
@@ -27,14 +28,13 @@ import { resolveTargetWritablePane } from "../quotes/selection.js";
 import { relatedThreadViews } from "../session/related-state.js";
 import { threadDeleted, threadDeletionLocked } from "./deletion-state.js";
 import {
-  beginSidebarReadSuppression,
-  cancelSidebarReadSuppression,
   clearManualUnreadHold,
   holdManualUnread,
   invalidatePendingSidebarReads,
   markSidebarPriorityDeferredReadRefresh,
   markSidebarThreadReadLocally,
   markSidebarThreadUnreadLocally,
+  runWithSidebarReadSuppression,
 } from "./list-state.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
@@ -75,25 +75,24 @@ export async function toggleSidebarThreadUnread(item, { markUnread = true } = {}
     }
     return;
   }
-  const suppressionToken = beginSidebarReadSuppression(id, {
-    isCurrentScope: () => currentScope() === scope,
-    onDeferredReload: () => {
-      void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
-    },
-  });
   try {
-    await mutate("markRead", { threadId: id });
-    if (currentScope() !== scope) return;
-    // 仅在 markRead 成功后解除手动未读保护，避免请求失败或离线时提前拆除防反冲保护。
-    clearManualUnreadHold(id, scope);
-    getMainConversationPane()?.markThreadReadLocally?.({ threadId: id });
-    const sidebarChanged = markSidebarThreadReadLocally(id);
-    invalidatePendingSidebarReads();
-    if (sidebarChanged) markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
-    renderSidebar();
-  } catch (error) {
-    cancelSidebarReadSuppression(id, suppressionToken);
-    notice(error.message || "标记为已读失败，请重试。", true);
+    await runWithSidebarReadSuppression(id, {
+      isCurrentScope: () => currentScope() === scope,
+      loadSidebar,
+      run: () => mutate("markRead", { threadId: id }),
+      onApplied: suppressionToken => {
+        // 仅在 markRead 成功后解除手动未读保护，避免请求失败或离线时提前拆除防反冲保护。
+        clearManualUnreadHold(id, scope);
+        getMainConversationPane()?.markThreadReadLocally?.({ threadId: id });
+        const sidebarChanged = markSidebarThreadReadLocally(id);
+        invalidatePendingSidebarReads();
+        if (sidebarChanged) markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
+        renderSidebar();
+      },
+      onError: error => {
+        notice(error.message || "标记为已读失败，请重试。", true);
+      },
+    });
   } finally {
     threadUnreadPending.delete(id);
     if (currentScope() === scope) renderSidebar();
@@ -583,39 +582,19 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       ),
       onQuoteFile: (relPath, info) => {
         if (!owns()) return;
-        const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
-        if (!targetPane?.composer?.insertFileMention) return;
-        const inMobileFullScreen = Boolean(trigger?.closest?.(".session-tools-screen") && !trigger?.closest?.(".workspace-reader"));
         // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件；
         // 用户选择方案 A：文件树/变更列表右键「引用此文件/目录到输入框」改为直接插入行内 `@` 工作区提及原子节点，
         // 移动端全屏文件/变更页插入后仅弹轻提示，不误记顶部引用胶囊计数。
-        const isDir = info?.isDirectory === true || capabilities?.kind === "directory" || target.kind === "directory";
-        const sourceProjectId = String(target.projectId || resolveThreadItem()?.projectId || "").trim();
-        const res = targetPane.composer.insertFileMention(
-          {
-            path: relPath,
-            isDir,
-            ...(sourceProjectId ? { projectId: sourceProjectId } : {}),
-          },
-          {
-            focus: !inMobileFullScreen,
-            expandApproval: !inMobileFullScreen,
-          },
-        );
-        if (!res?.ok) {
-          if (res?.error) notice(res.error, true);
-          return;
-        }
-        if (inMobileFullScreen) {
-          const baseName =
-            res.baseName ||
-            String(relPath || "")
-              .replace(/[\\/]+$/, "")
-              .split(/[\\/]/)
-              .at(-1) ||
-            relPath;
-          notice(`已插入 @${baseName}${isDir ? "/" : ""}`);
-        }
+        insertWorkspaceFileMentionFromMenu({
+          trigger,
+          relPath,
+          info,
+          capabilities,
+          isDirectory: target.kind === "directory",
+          sourceThreadId: target.threadId || "",
+          sourceProjectId: target.projectId || resolveThreadItem()?.projectId || "",
+          showMobileSuccessNotice: true,
+        });
       },
       fullPath,
       relativePath,

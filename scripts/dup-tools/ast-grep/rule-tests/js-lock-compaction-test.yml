@@ -1,0 +1,11 @@
+id: js-lock-compaction
+valid:
+  - 'import { manuallyUnlockCompaction } from "./compaction.js";'
+  - 'await manuallyUnlockCompaction(id, { onUnlocked });'
+  - 'function manuallyUnlockCompactionLocal() {}'
+  - 'export { manuallyUnlockCompactionLocal } from "./other.js";'
+invalid:
+  - 'async function manuallyUnlockCompaction(id) { return false; }'
+  - 'export const manuallyUnlockCompaction = async id => Boolean(id);'
+  - 'export { manuallyUnlockCompaction } from "./compaction.js";'
+  - 'export { helper as manuallyUnlockCompaction };'

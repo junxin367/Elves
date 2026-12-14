@@ -512,3 +512,109 @@ test("定向审查回归（P1-2）：Codex 原生 firstUnread=null 在 hold 期�
   });
   assert.equal(dispatchedEvents.length, 0, "hold 期间原生 firstUnread=null 不得派发给订阅面板覆写 state.thread.hasUnreadTurn");
 });
+
+test("runWithSidebarReadSuppression 与 createDeferredSidebarReload 表驱动：scope 守卫、错误传播与 5 秒后台补拉", async () => {
+  const scheduledTimers = [];
+  const reloadCalls = [];
+  let sidebarValue = {
+    recentPriorityIds: ["t-1"],
+    recentPriorityClearableIds: [],
+  };
+  const loader = loadFixture(
+    ["backgroundTasks", "capabilities"],
+    {
+      coreState: { getSidebar: () => sidebarValue },
+    },
+    {
+      document: { hidden: false },
+      setTimeout: fn => {
+        scheduledTimers.push(fn);
+        return scheduledTimers.length;
+      },
+      clearTimeout: noop,
+    },
+  );
+  const listState = await loader.importModule("features/sidebar/list-state.js");
+  const cases = [
+    {
+      name: "成功且仍在原 scope：执行 onApplied 并在 5 秒到期后以 background fresh 补拉",
+      sameScope: true,
+      shouldFail: false,
+      withOnError: false,
+      expectReturn: true,
+      expectApplied: true,
+      expectSuppressed: true,
+      expectDeferredReloads: [[null, { fresh: true, resourcePriority: "background" }]],
+    },
+    {
+      name: "成功但 scope 已切换：跳过 onApplied",
+      sameScope: false,
+      shouldFail: false,
+      withOnError: false,
+      expectReturn: false,
+      expectApplied: false,
+      expectSuppressed: true,
+      expectDeferredReloads: [],
+    },
+    {
+      name: "失败且提供 onError：取消抑制并吞错回调",
+      sameScope: true,
+      shouldFail: true,
+      withOnError: true,
+      expectReturn: false,
+      expectApplied: false,
+      expectSuppressed: false,
+      expectDeferredReloads: [],
+    },
+    {
+      name: "失败且未提供 onError：取消抑制并原样重抛",
+      sameScope: true,
+      shouldFail: true,
+      withOnError: false,
+      expectReject: true,
+      expectApplied: false,
+      expectSuppressed: false,
+      expectDeferredReloads: [],
+    },
+  ];
+
+  for (const c of cases) {
+    scheduledTimers.length = 0;
+    reloadCalls.length = 0;
+    listState.cancelSidebarReadSuppression("t-1");
+    let appliedToken = null;
+    let caughtError = null;
+    const exec = () =>
+      listState.runWithSidebarReadSuppression("t-1", {
+        isCurrentScope: () => c.sameScope,
+        loadSidebar: async (...args) => {
+          reloadCalls.push(args);
+        },
+        run: async () => {
+          if (c.shouldFail) throw new Error("markRead failed");
+        },
+        onApplied: token => {
+          appliedToken = token;
+          listState.markSidebarPriorityDeferredReadRefresh("t-1", token);
+        },
+        onError: c.withOnError
+          ? err => {
+              caughtError = err;
+            }
+          : null,
+      });
+
+    if (c.expectReject) {
+      await assert.rejects(exec, /markRead failed/, c.name);
+    } else {
+      const ok = await exec();
+      assert.equal(ok, c.expectReturn, c.name);
+    }
+    assert.equal(appliedToken !== null, c.expectApplied, c.name);
+    assert.equal(Boolean(caughtError), Boolean(c.withOnError && c.shouldFail), c.name);
+    assert.equal(listState.sidebarReadRefreshSuppressions.has("t-1"), c.expectSuppressed, c.name);
+    if (scheduledTimers.length) scheduledTimers.at(-1)();
+    assert.deepEqual(reloadCalls, c.expectDeferredReloads, c.name);
+    listState.cancelSidebarReadSuppression("t-1");
+  }
+});

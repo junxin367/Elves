@@ -5611,3 +5611,105 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
   mh.controller.renderSkillMenu("", { reason: "passive" });
   assert.equal(mh.menu.dataset.state, undefined, "关闭后再重绘不得残留上次关闭前的旧错误文案");
 });
+
+test("manuallyUnlockCompaction 表驱动：前置锁定守卫、确认结果、并发重验与可选 onUnlocked", async () => {
+  const cases = [
+    {
+      name: "未锁定态直接返回 false 且不弹确认框",
+      initialRecord: { state: "idle", deviceId: "dev-1" },
+      confirmResult: true,
+      mutateDuringConfirm: false,
+      withOnUnlocked: true,
+      expectResult: false,
+      expectConfirmCalls: 0,
+      expectOnUnlockedCalls: 0,
+      expectFinalState: "idle",
+    },
+    {
+      name: "锁定态确认解除且带 onUnlocked 回调",
+      initialRecord: { state: "unknown", deviceId: "dev-1", turnId: "t1", itemId: "i1" },
+      confirmResult: true,
+      mutateDuringConfirm: false,
+      withOnUnlocked: true,
+      expectResult: true,
+      expectConfirmCalls: 1,
+      expectOnUnlockedCalls: 1,
+      expectFinalState: "idle",
+    },
+    {
+      name: "锁定态确认解除且不传 onUnlocked 回调",
+      initialRecord: { state: "unknown", deviceId: "dev-1", turnId: "t1", itemId: "i1" },
+      confirmResult: true,
+      mutateDuringConfirm: false,
+      withOnUnlocked: false,
+      expectResult: true,
+      expectConfirmCalls: 1,
+      expectOnUnlockedCalls: 0,
+      expectFinalState: "idle",
+    },
+    {
+      name: "用户取消确认保持锁定态",
+      initialRecord: { state: "unknown", deviceId: "dev-1" },
+      confirmResult: false,
+      mutateDuringConfirm: false,
+      withOnUnlocked: true,
+      expectResult: false,
+      expectConfirmCalls: 1,
+      expectOnUnlockedCalls: 0,
+      expectFinalState: "unknown",
+    },
+    {
+      name: "确认期间压缩记录已变更：并发重验拒绝覆写",
+      initialRecord: { state: "unknown", deviceId: "dev-1" },
+      confirmResult: true,
+      mutateDuringConfirm: true,
+      withOnUnlocked: true,
+      expectResult: false,
+      expectConfirmCalls: 1,
+      expectOnUnlockedCalls: 0,
+      expectFinalState: "running",
+    },
+  ];
+
+  for (const c of cases) {
+    let confirmCalls = 0;
+    let unlockedCalls = 0;
+    let compactionMod = null;
+    const loader = loadFixture(
+      ["button", "dom", "notice", "coreActions", "paneRegistry", "api", "sendState", "receiptContext", "capabilities", "threadCache"],
+      {
+        dialog: {
+          confirmAction: async () => {
+            confirmCalls += 1;
+            if (c.mutateDuringConfirm) compactionMod.compactions.set("main-1", { state: "running", deviceId: "dev-1" });
+            return c.confirmResult;
+          },
+        },
+        paneRegistry: {
+          readMainSessionState: () => ({ selectedId: "main-1", thread: { id: "main-1", backend: "codex" } }),
+        },
+        coreState: {
+          session: { device: { id: "dev-1" }, capabilities: {} },
+          getConnected: () => true,
+        },
+      },
+      { sessionStorage: createBrowserStorage() },
+    );
+    compactionMod = await loader.importModule("features/conversation/compaction.js");
+    compactionMod.compactions.set("main-1", c.initialRecord);
+    const unlocked = await compactionMod.manuallyUnlockCompaction(
+      "main-1",
+      c.withOnUnlocked
+        ? {
+            onUnlocked: () => {
+              unlockedCalls += 1;
+            },
+          }
+        : undefined,
+    );
+    assert.equal(unlocked, c.expectResult, c.name);
+    assert.equal(confirmCalls, c.expectConfirmCalls, c.name);
+    assert.equal(unlockedCalls, c.expectOnUnlockedCalls, c.name);
+    assert.equal(compactionMod.compactions.get("main-1")?.state, c.expectFinalState, c.name);
+  }
+});

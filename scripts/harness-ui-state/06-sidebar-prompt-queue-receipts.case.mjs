@@ -6523,3 +6523,197 @@ test("后台只取消显示读取，保留原写请求、未知回执、草稿�
   assert.equal(context.turns, turns);
   assert.equal(context.drafts.get("thread-a"), "保留原草稿");
 });
+
+test("settleFailedPendingReceipt 表驱动：草稿恢复、AGY 引导保留、严格引用恒等守卫与恢复失败重试", async () => {
+  const cases = [
+    {
+      name: "常规失败且恢复成功、own() 引用未变：清 pending 并返回 true",
+      action: "send",
+      payload: { threadId: "t-1" },
+      errorCode: null,
+      replaceOwnDuringRecover: false,
+      failRecover: false,
+      expectRecoverCalls: 1,
+      expectCleared: true,
+      expectRetryCalls: 0,
+      expectNoticeCalls: 0,
+      expectReturn: true,
+    },
+    {
+      name: "await recoverFailedInput 期间 own() 被同 id 新引用替换：不误清 pending",
+      action: "send",
+      payload: { threadId: "t-1" },
+      errorCode: null,
+      replaceOwnDuringRecover: true,
+      failRecover: false,
+      expectRecoverCalls: 1,
+      expectCleared: false,
+      expectRetryCalls: 0,
+      expectNoticeCalls: 0,
+      expectReturn: true,
+    },
+    {
+      name: "AGY 引导内联编辑错误码：跳过草稿恢复但仍清除 pending",
+      action: "editMessage",
+      payload: { threadId: "t-1" },
+      errorCode: "agyOnboardingRequired",
+      replaceOwnDuringRecover: false,
+      failRecover: false,
+      expectRecoverCalls: 0,
+      expectCleared: true,
+      expectRetryCalls: 0,
+      expectNoticeCalls: 0,
+      expectReturn: true,
+    },
+    {
+      name: "草稿恢复抛错：不清除 pending，弹回执提示并预约 5 秒重试，返回 false",
+      action: "send",
+      payload: { threadId: "t-1" },
+      errorCode: null,
+      replaceOwnDuringRecover: false,
+      failRecover: true,
+      expectRecoverCalls: 1,
+      expectCleared: false,
+      expectRetryCalls: 1,
+      expectNoticeCalls: 1,
+      expectReturn: false,
+    },
+  ];
+
+  for (const c of cases) {
+    let activeRec = { id: "rec-1", action: c.action, payload: c.payload, receiptState: "pending" };
+    const originalRec = activeRec;
+    let recoverCalls = 0;
+    const savedClears = [];
+    const retryCalls = [];
+    const noticeCalls = [];
+    const loader = loadFixture(
+      [
+        "coreActions",
+        "paneRegistry",
+        "coreState",
+        "stores",
+        "util",
+        "api",
+        "fork",
+        "drafts",
+        "newChatSettings",
+        "scheduledMessage",
+        "pendingState",
+        "composerSubmission",
+        "goalState",
+        "queue",
+        "queuedEditRecovery",
+        "queuedEdit",
+        "sentDisplay",
+        "capabilities",
+        "listState",
+      ],
+      {
+        messageEdit: {
+          editingMessage: { threadId: "t-1" },
+        },
+        queueState: {
+          pendingSteer: null,
+          queuedEditActions: new Set(),
+          queuedEditById: () => null,
+          setPendingSteer: () => {},
+        },
+        recoveryStore: { recoveryStorageMessage: () => "" },
+        pendingStore: {
+          savePending: (next, rec) => {
+            if (next === null) savedClears.push(rec);
+          },
+        },
+        draftRestore: {
+          clearSubmittedDraft: () => {},
+          restorePrivateInputs: () => {},
+          recoverFailedInput: async () => {
+            recoverCalls += 1;
+            if (c.failRecover) throw new Error("恢复失败");
+            if (c.replaceOwnDuringRecover) activeRec = { id: "rec-1", replaced: true };
+          },
+        },
+        receiptContext: {
+          beginReceiptActivity: () => {},
+          captureReceiptOwner: () => null,
+          receiptInView: () => true,
+          receiptNotice: (...args) => noticeCalls.push(args),
+          receiptSurface: () => "main",
+        },
+        receiptRegistry: {
+          receiptById: id => (activeRec?.id === id ? activeRec : null),
+          reserveReceipt: () => () => {},
+          retryReceipt: (...args) => retryCalls.push(args),
+        },
+      },
+    );
+    const { settleFailedPendingReceipt } = await loader.importModule("features/conversation/pending.js");
+    const ok = await settleFailedPendingReceipt(originalRec, {
+      own: () => activeRec,
+      action: c.action,
+      payload: c.payload,
+      feedbackResult: { ok: false, message: "boom" },
+      errorCode: c.errorCode,
+    });
+    assert.equal(ok, c.expectReturn, c.name);
+    assert.equal(originalRec.receiptState, "failed", c.name);
+    assert.equal(recoverCalls, c.expectRecoverCalls, c.name);
+    assert.equal(savedClears.length === 1 && savedClears[0] === originalRec, c.expectCleared, c.name);
+    assert.equal(retryCalls.length, c.expectRetryCalls, c.name);
+    assert.equal(noticeCalls.length, c.expectNoticeCalls, c.name);
+  }
+});
+
+test("scheduleInitializedMainPaneMessages 表驱动：初始化、新建态、requireTurns 与 threadId 门控", async () => {
+  const loader = loadFixture(["diagnostics"]);
+  const paneRegistry = await loader.importModule("core/pane-registry.js");
+  const cases = [
+    {
+      name: "无主面板不调度",
+      pane: null,
+      options: undefined,
+      expectScheduled: false,
+    },
+    {
+      name: "pending 清零（requireTurns=false）：已初始化且 turns 为空仍调度",
+      pane: { threadId: "t-1", state: { historyInitialized: true, creating: false, turns: new Map() } },
+      options: undefined,
+      expectScheduled: true,
+    },
+    {
+      name: "退出排队编辑（requireTurns=true）：turns 为空不调度",
+      pane: { threadId: "t-1", state: { historyInitialized: true, creating: false, turns: new Map() } },
+      options: { requireTurns: true, threadId: "t-1" },
+      expectScheduled: false,
+    },
+    {
+      name: "退出排队编辑（requireTurns=true）：同线程且 turns 非空时调度",
+      pane: { threadId: "t-1", state: { historyInitialized: true, creating: false, turns: new Map([["turn-1", {}]]) } },
+      options: { requireTurns: true, threadId: "t-1" },
+      expectScheduled: true,
+    },
+    {
+      name: "退出排队编辑：threadId 不匹配时不调度",
+      pane: { threadId: "t-2", state: { historyInitialized: true, creating: false, turns: new Map([["turn-1", {}]]) } },
+      options: { requireTurns: true, threadId: "t-1" },
+      expectScheduled: false,
+    },
+    {
+      name: "新建态或未初始化时不调度",
+      pane: { threadId: "t-1", state: { historyInitialized: true, creating: true, turns: new Map([["turn-1", {}]]) } },
+      options: { requireTurns: false },
+      expectScheduled: false,
+    },
+  ];
+
+  for (const c of cases) {
+    let calls = 0;
+    const pane = c.pane ? { ...c.pane, scheduleMessages: () => ++calls } : null;
+    if (pane) paneRegistry.registerMainConversationPane(pane);
+    const scheduled = paneRegistry.scheduleInitializedMainPaneMessages(c.options);
+    assert.equal(scheduled, c.expectScheduled, c.name);
+    assert.equal(calls, c.expectScheduled ? 1 : 0, c.name);
+    if (pane) paneRegistry.unregisterMainConversationPane(pane);
+  }
+});

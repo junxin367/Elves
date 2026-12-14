@@ -232,24 +232,7 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
         variant: "text",
         size: "sm",
         ...(compactButtons ? { compact: true } : {}),
-        onClick: async () => {
-          const current = compactions.get(id);
-          if (
-            (await confirmAction(
-              "解除压缩锁定",
-              "请先检查本机原生会话。解除锁定不会重新压缩；仅在已确认压缩已完成或未执行后继续。",
-              "已核对，解除锁定",
-              true,
-            )) &&
-            compactions.get(id) === current
-          ) {
-            setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
-            updateComposer();
-            if (readMainSessionState().selectedId === id) scheduleMessages();
-            notifySidePanesCompactionChanged(id);
-            options?.onUnlocked?.();
-          }
-        },
+        onClick: () => manuallyUnlockCompaction(id, { onUnlocked: options?.onUnlocked }),
       }),
     );
   }
@@ -585,7 +568,7 @@ export function receiveCompactionLifecycle(event, params) {
     receiptNotice(captureReceiptOwner({ threadId: id }), "上下文压缩失败，请查看原生会话。", true);
   }
 }
-export async function manuallyUnlockCompaction(id) {
+export async function manuallyUnlockCompaction(id, { onUnlocked } = {}) {
   const current = compactions.get(id);
   if (!current || !compactionLocked(id)) return false;
   if (!(await confirmAction("解除压缩锁定", "请先检查本机原生会话。解除锁定不会重新压缩；仅在已确认压缩已完成或未执行后继续。", "已核对，解除锁定", true)))
@@ -595,5 +578,6 @@ export async function manuallyUnlockCompaction(id) {
   updateComposer();
   if (readMainSessionState().selectedId === id) scheduleMessages();
   notifySidePanesCompactionChanged(id);
+  onUnlocked?.();
   return true;
 }

@@ -154,15 +154,32 @@ const modules = {
   ],
   paneRegistry: [
     "core/pane-registry.js",
-    () => ({
-      ...inactivePaneRegistry(),
-      readMainSessionState: () => ({}),
-      readMainComposerState: () => ({}),
-      canPaneTakeFocus: () => true,
-      reportPaneHandlerError: noop,
-      syncAllSidePanePresences: noop,
-      unregisterMainConversationPane: noop,
-    }),
+    () => {
+      const reg = {
+        ...inactivePaneRegistry(),
+        readMainSessionState: () => ({}),
+        readMainComposerState: () => ({}),
+        canPaneTakeFocus: () => true,
+        reportPaneHandlerError: noop,
+        syncAllSidePanePresences: noop,
+        unregisterMainConversationPane: noop,
+      };
+      reg.scheduleInitializedMainPaneMessages = ({ requireTurns = false, threadId = "" } = {}) => {
+        const pane = reg.getMainConversationPane?.();
+        if (
+          pane?.threadId &&
+          pane.state?.historyInitialized &&
+          !pane.state?.creating &&
+          (!requireTurns || pane.state?.turns?.size > 0) &&
+          (!threadId || pane.threadId === threadId)
+        ) {
+          pane.scheduleMessages?.();
+          return true;
+        }
+        return false;
+      };
+      return reg;
+    },
   ],
   requestScheduler: ["core/request-scheduler.js"],
   coreState: [
@@ -1180,6 +1197,7 @@ const modules = {
     "features/local-files.js",
     () => ({
       cancelPendingFileContextMenu: noop,
+      insertWorkspaceFileMentionFromMenu: noop,
       invalidateFileMenuCapabilities: noop,
       localFileReferenceActions: () => ({}),
     }),
@@ -1924,54 +1942,79 @@ const modules = {
   ],
   listState: [
     "features/sidebar/list-state.js",
-    () => ({
-      sidebarReadRefreshSuppressions: new Set(),
-      beginSidebarReadSuppression: () => 1,
-      cancelSidebarReadSuppression: noop,
-      markSidebarPriorityDeferredReadRefresh: noop,
-      holdManualUnread: noop,
-      clearManualUnreadHold: noop,
-      isManualUnreadHeld: () => false,
-      clearAllManualUnreadHolds: noop,
-      invalidatePendingSidebarReads: noop,
-      clearThreadUnreadAfterSend: () => false,
-      projectVisibleThreadCounts: new Map(),
-      setSidebarRequest: noop,
-      sidebarRequest: null,
-      sidebarDeferredReadRefreshIds: new Set(),
-      applySidebarThreadQueue: () => false,
-      setRecentLimit: noop,
-      sidebarPriorityRefreshSuppressions: new Map(),
-      setSidebarVersion: noop,
-      sidebarVersion: 1,
-      applySidebarThreadTitle: () => false,
-      recentLimit: 100,
-      search: "",
-      applySidebarThreadStarted: () => false,
-      applySidebarThreadStatus: () => false,
-      applySidebarThreadOutcome: () => false,
-      applySidebarThreadReadState: () => false,
-      markSidebarThreadReadLocally: noop,
-      markSidebarThreadUnreadLocally: () => false,
-      collapsedSidebarSections: new Set(),
-      sidebarRecentDateGroups: items => (items.length ? [{ key: "today", label: "今天", items }] : []),
-      cancelSidebarClearableRetry: noop,
-      recentPrioritySelectionSuppressions: new Set(),
-      mergeIncompleteSidebar: (_p, c) => c,
-      applySidebarThreadOwnership: noop,
-      collapsed: new Set(),
-      sidebarFilterDeviceId: null,
-      setSidebarFilterDeviceId: noop,
-      sidebarSideActiveQueues: new Map(),
-      clientUnreadBadgeTimer: null,
-      clientUnreadBadgeRequest: null,
-      setClientUnreadBadgeTimer: noop,
-      setClientUnreadBadgeRequest: noop,
-      clientUnreadThreadCount: () => 0,
-      sidebarTimestamp: () => 0,
-      sidebarUpdatedAt: () => 0,
-      sidebarAttentionState: () => "idle",
-    }),
+    () => {
+      const state = {
+        sidebarReadRefreshSuppressions: new Set(),
+        beginSidebarReadSuppression: () => 1,
+        cancelSidebarReadSuppression: noop,
+        markSidebarPriorityDeferredReadRefresh: noop,
+        createDeferredSidebarReload: loadSidebar => () => {
+          void loadSidebar?.(null, { fresh: true, resourcePriority: "background" })?.catch?.(() => {});
+        },
+        holdManualUnread: noop,
+        clearManualUnreadHold: noop,
+        isManualUnreadHeld: () => false,
+        clearAllManualUnreadHolds: noop,
+        invalidatePendingSidebarReads: noop,
+        clearThreadUnreadAfterSend: () => false,
+        projectVisibleThreadCounts: new Map(),
+        setSidebarRequest: noop,
+        sidebarRequest: null,
+        sidebarDeferredReadRefreshIds: new Set(),
+        applySidebarThreadQueue: () => false,
+        setRecentLimit: noop,
+        sidebarPriorityRefreshSuppressions: new Map(),
+        setSidebarVersion: noop,
+        sidebarVersion: 1,
+        applySidebarThreadTitle: () => false,
+        recentLimit: 100,
+        search: "",
+        applySidebarThreadStarted: () => false,
+        applySidebarThreadStatus: () => false,
+        applySidebarThreadOutcome: () => false,
+        applySidebarThreadReadState: () => false,
+        markSidebarThreadReadLocally: noop,
+        markSidebarThreadUnreadLocally: () => false,
+        collapsedSidebarSections: new Set(),
+        sidebarRecentDateGroups: items => (items.length ? [{ key: "today", label: "今天", items }] : []),
+        cancelSidebarClearableRetry: noop,
+        recentPrioritySelectionSuppressions: new Set(),
+        mergeIncompleteSidebar: (_p, c) => c,
+        applySidebarThreadOwnership: noop,
+        collapsed: new Set(),
+        sidebarFilterDeviceId: null,
+        setSidebarFilterDeviceId: noop,
+        sidebarSideActiveQueues: new Map(),
+        clientUnreadBadgeTimer: null,
+        clientUnreadBadgeRequest: null,
+        setClientUnreadBadgeTimer: noop,
+        setClientUnreadBadgeRequest: noop,
+        clientUnreadThreadCount: () => 0,
+        sidebarTimestamp: () => 0,
+        sidebarUpdatedAt: () => 0,
+        sidebarAttentionState: () => "idle",
+      };
+      state.runWithSidebarReadSuppression = async (id, { isCurrentScope, loadSidebar, onDeferredReload = null, run, onApplied, onError = null } = {}) => {
+        const token = state.beginSidebarReadSuppression(id, {
+          isCurrentScope,
+          onDeferredReload: onDeferredReload || (loadSidebar ? state.createDeferredSidebarReload(loadSidebar) : null),
+        });
+        try {
+          await run();
+        } catch (error) {
+          state.cancelSidebarReadSuppression(id, token);
+          if (typeof onError === "function") {
+            onError(error);
+            return false;
+          }
+          throw error;
+        }
+        if (typeof isCurrentScope === "function" && !isCurrentScope()) return false;
+        await onApplied?.(token);
+        return true;
+      };
+      return state;
+    },
   ],
   list: [
     "features/sidebar/list.js",
@@ -2424,6 +2467,7 @@ export function inactivePaneRegistry() {
     refitAllSidePaneMenus: noop,
     registerConversationPane: noop,
     registerMainConversationPane: noop,
+    scheduleInitializedMainPaneMessages: noop,
     setFocusedConversationPane: noop,
     unregisterConversationPane: noop,
   };

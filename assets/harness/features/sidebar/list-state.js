@@ -98,6 +98,33 @@ export function markSidebarPriorityDeferredReadRefresh(id, token) {
   const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
   if (inPriority && !alreadyClearable) sidebarDeferredReadRefreshIds.add(id);
 }
+// 5 秒已读抑制窗口到期且仍缺服务端 recentPriorityClearableIds 时，发起一次静默后台侧栏补拉。
+export function createDeferredSidebarReload(loadSidebar) {
+  return () => {
+    void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
+  };
+}
+// 共用已读抑制令牌生命周期协调器：先登记 5 秒防重复刷新令牌并挂接延迟补拉，执行 markRead；
+// 异常时取消抑制（交由 onError 处理或原样重抛），成功且仍在原授权 scope 时执行 onApplied(suppressionToken)。
+export async function runWithSidebarReadSuppression(id, { isCurrentScope, loadSidebar, onDeferredReload = null, run, onApplied, onError = null } = {}) {
+  const suppressionToken = beginSidebarReadSuppression(id, {
+    isCurrentScope,
+    onDeferredReload: onDeferredReload || (loadSidebar ? createDeferredSidebarReload(loadSidebar) : null),
+  });
+  try {
+    await run();
+  } catch (error) {
+    cancelSidebarReadSuppression(id, suppressionToken);
+    if (typeof onError === "function") {
+      onError(error);
+      return false;
+    }
+    throw error;
+  }
+  if (typeof isCurrentScope === "function" && !isCurrentScope()) return false;
+  await onApplied?.(suppressionToken);
+  return true;
+}
 // 服务端并发更新 priorityRevision 导致 recentPriorityClearableComplete=false 时的有界延迟重试状态。
 export const sidebarClearableRetryState = { timer: null, attempts: 0 };
 export function cancelSidebarClearableRetry() {

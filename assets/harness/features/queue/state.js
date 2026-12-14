@@ -3,7 +3,7 @@
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
 import { updateComposer } from "../../core/actions.js";
-import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { getMainConversationPane, readMainSessionState, scheduleInitializedMainPaneMessages } from "../../core/pane-registry.js";
 import { validFileMentionSelection } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
@@ -17,16 +17,7 @@ export function setEditingQueuedMessage(value) {
   // history-view.js 的消息操作栏以 !editingQueuedMessage 门控编辑按钮；
   // 退出排队编辑（提交/撤销/取消/结案）时通知已初始化且仍有正文的主面板重绘，切会话 resetMessages 后 turns 为空不误触发。
   if (previous && !value) {
-    const mainPane = getMainConversationPane();
-    if (
-      mainPane?.threadId &&
-      mainPane.state?.historyInitialized &&
-      !mainPane.state?.creating &&
-      mainPane.state?.turns?.size > 0 &&
-      (!previous.threadId || mainPane.threadId === previous.threadId)
-    ) {
-      mainPane.scheduleMessages?.();
-    }
+    scheduleInitializedMainPaneMessages({ requireTurns: true, threadId: previous.threadId || "" });
   }
   return editingQueuedMessage;
 }

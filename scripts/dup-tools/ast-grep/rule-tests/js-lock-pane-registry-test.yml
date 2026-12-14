@@ -1,0 +1,13 @@
+id: js-lock-pane-registry
+valid:
+  - 'import { scheduleInitializedMainPaneMessages } from "../../core/pane-registry.js";'
+  - 'scheduleInitializedMainPaneMessages({ requireTurns: true, threadId: "t1" });'
+  - 'function scheduleInitializedMainPaneMessagesLocal() {}'
+  - 'export { scheduleInitializedMainPaneMessagesLocal } from "./other.js";'
+invalid:
+  - 'function scheduleInitializedMainPaneMessages(opts) { return Boolean(opts); }'
+  - 'function scheduleMainPaneAfterPendingClear() {}'
+  - 'export const scheduleInitializedMainPaneMessages = () => false;'
+  - 'export { scheduleInitializedMainPaneMessages } from "../../core/pane-registry.js";'
+  - 'export { helper as scheduleInitializedMainPaneMessages };'
+  - 'export { helper as scheduleMainPaneAfterPendingClear };'

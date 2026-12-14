@@ -33,12 +33,11 @@ import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import {
-  beginSidebarReadSuppression,
-  cancelSidebarReadSuppression,
   clearManualUnreadHold,
   isManualUnreadHeld,
   markSidebarPriorityDeferredReadRefresh,
   markSidebarThreadReadLocally,
+  runWithSidebarReadSuppression,
 } from "../sidebar/list-state.js";
 
 export const readMarkRequests = new Map();
@@ -382,39 +381,33 @@ export async function markVisibleThreadRead(
   const isSideThread = isSidePane || activeThread?.viewKind === "side";
   // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端统一保留 5 秒防重复刷新；
   // 5 秒到期时若该优先事项会话的已读刷新曾被抑制且仍未拿到服务端 recentPriorityClearableIds，自动后台补拉一次侧栏。
-  const suppressionToken = beginSidebarReadSuppression(id, {
+  const request = runWithSidebarReadSuppression(id, {
     isCurrentScope: () => currentReadScope() === readScope,
-    onDeferredReload: () => {
-      void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
+    loadSidebar,
+    run: () => mutate("markRead", { threadId: id }),
+    onApplied: suppressionToken => {
+      if (explicitClearHold) {
+        clearManualUnreadHold(id, readScope);
+      } else if (!isSidePane && isManualUnreadHeld(id, readScope)) {
+        // 在途自动已读返回期间用户已手动标未读：放弃迟到的已读收尾，防止反冲抹掉刚标好的未读蓝点。
+        return;
+      }
+      const hadThreadUnread = targetPane?.markThreadReadLocally
+        ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion })
+        : false;
+      sessionMenu?.markSideThreadRead(id);
+      const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
+      // 若服务端幂等短路未广播 remote/sidebarChanged，但本端刚清掉优先事项主会话未读且尚缺清除资格，
+      // 且本次抑制令牌未被 turn/started 或断连作废，仍登记待补拉以同步最新 recentPriorityClearableIds。
+      if (!isSideThread && sidebarUnreadChanged === true) {
+        markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
+      }
+      syncSideThreadUnread();
+      // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。
+      if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();
+      if (pane) pane.callbacks?.onThreadRead?.(id);
     },
   });
-  const request = (async () => {
-    try {
-      await mutate("markRead", { threadId: id });
-    } catch (error) {
-      cancelSidebarReadSuppression(id, suppressionToken);
-      throw error;
-    }
-    if (currentReadScope() !== readScope) return;
-    if (explicitClearHold) {
-      clearManualUnreadHold(id, readScope);
-    } else if (!isSidePane && isManualUnreadHeld(id, readScope)) {
-      // 在途自动已读返回期间用户已手动标未读：放弃迟到的已读收尾，防止反冲抹掉刚标好的未读蓝点。
-      return;
-    }
-    const hadThreadUnread = targetPane?.markThreadReadLocally ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion }) : false;
-    sessionMenu?.markSideThreadRead(id);
-    const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
-    // 若服务端幂等短路未广播 remote/sidebarChanged，但本端刚清掉优先事项主会话未读且尚缺清除资格，
-    // 且本次抑制令牌未被 turn/started 或断连作废，仍登记待补拉以同步最新 recentPriorityClearableIds。
-    if (!isSideThread && sidebarUnreadChanged === true) {
-      markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
-    }
-    syncSideThreadUnread();
-    // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。
-    if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();
-    if (pane) pane.callbacks?.onThreadRead?.(id);
-  })();
   readMarkRequests.set(id, request);
   try {
     await request;

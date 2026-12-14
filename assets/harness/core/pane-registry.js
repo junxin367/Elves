@@ -70,6 +70,24 @@ export function getMainConversationPane() {
   return mainPane;
 }
 
+// 通知已初始化且未处于新建页的主会话面板重绘正文；
+// 供 pending 清零（receipt-registry.js）与退出排队编辑（queue/state.js）复用，
+// 退出排队编辑场景通过 requireTurns 与 threadId 防止切会话 resetMessages 后 turns 为空或错线程误触发。
+export function scheduleInitializedMainPaneMessages({ requireTurns = false, threadId = "" } = {}) {
+  const pane = getMainConversationPane();
+  if (
+    pane?.threadId &&
+    pane.state?.historyInitialized &&
+    !pane.state?.creating &&
+    (!requireTurns || pane.state?.turns?.size > 0) &&
+    (!threadId || pane.threadId === threadId)
+  ) {
+    pane.scheduleMessages?.();
+    return true;
+  }
+  return false;
+}
+
 export function getMainPaneRef(key) {
   return typeof key === "string" && key ? getMainConversationPane()?.refs?.[key] || null : null;
 }

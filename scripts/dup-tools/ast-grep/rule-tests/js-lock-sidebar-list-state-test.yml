@@ -1,0 +1,14 @@
+id: js-lock-sidebar-list-state
+valid:
+  - 'import { createDeferredSidebarReload, runWithSidebarReadSuppression } from "./list-state.js";'
+  - 'const reload = createDeferredSidebarReload(loadSidebar);'
+  - 'await runWithSidebarReadSuppression(id, { run });'
+  - 'function createDeferredSidebarReloadLocal() {}'
+  - 'export { createDeferredSidebarReloadLocal } from "./other.js";'
+invalid:
+  - 'function createDeferredSidebarReload(load) { return () => load(); }'
+  - 'export async function runWithSidebarReadSuppression(id, opts) { return opts; }'
+  - 'export const runWithSidebarReadSuppression = async () => {};'
+  - 'export { createDeferredSidebarReload } from "./list-state.js";'
+  - 'export { helper as runWithSidebarReadSuppression };'
+  - 'export { helper as createDeferredSidebarReload } from "./list-state.js";'
