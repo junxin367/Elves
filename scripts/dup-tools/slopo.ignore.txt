@@ -228,3 +228,5 @@ a052e8c648fe # I3 Claude/Antigravity 与测试替身 impl QueuedEditStore::norma
 062a2ef8de2f # I3 codex/store.rs::queue 与 antigravity/queue.rs::snapshot 外层快照构造差异（Codex 无 queuePaused 且按 queue_gates 覆写 pausedReason），核心已复用 message.view() 与 build_queued_edits_snapshot（2026-12-15 00:17 用户批准「按推荐处理」）
 42fad68dc501 # I1 R33-Q71：gateway/anthropic.rs::decode_response 解析 Anthropic /v1/messages 的 content/stop_reason/usage（入口 gateway/mod.rs:1315），gateway/responses.rs::decode_response 解析 OpenAI /v1/responses 的 output/status+incomplete_details/usage（入口 gateway/mod.rs:1313），两套独立协议反序列化规范仅外层骨架相似（2026-12-15 00:27 用户批准「按推荐处理」）
 a209c659458a # I3 R33-Q77：sw.js 为经典非模块 Service Worker（register 未启用 type:module），无法与 ESM 模块 cache-recovery.js 共享 import，需各自保留 5 行大端 uint64 编码辅助（2026-12-15 00:27 用户批准「按推荐处理」）
+905dea46590b # I4 全部单元位于 crates/elves-harness/src/wsl_python.rs 的 #[cfg(test)] mod tests 辅助函数 strip_rust_comments 内（协调者逐行核对确认）
+8e830dd7d133 # I4 全部单元位于 crates/elves-harness/src/wsl_python.rs 的 #[cfg(test)] mod tests 内（strip_rust_comments 与 scan_quoted_string_end，协调者逐行核对确认）
