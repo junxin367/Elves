@@ -1219,7 +1219,6 @@ impl Antigravity {
             )
             .await;
         let client = host.client.clone();
-        let account = host.account.clone();
 
         // 持本实例 `discover:<inst_id>` 互斥锁包裹 session/fork + SavedStore 落盘，
         // 防止后台发现线程抢先扫到刚落盘的原生摘要行并将其误导入普通主会话列表；
@@ -1261,19 +1260,8 @@ impl Antigravity {
                 setup
             }
             Err(err) => {
-                if let Some(account) = &account
-                    && acp::needs_login(&err)
-                {
-                    self.update_quota_identity(
-                        &parent.config,
-                        Some((&account.scope, None, None, true)),
-                    )
+                self.handle_session_fork_error(&parent.config, &host, source_fork_lease, &err)
                     .await;
-                    self.acp_pool.drain_host(&host, "auth_required");
-                } else if host.client.is_writer_broken() {
-                    self.acp_pool.drain_host(&host, "writer_broken");
-                }
-                drop(source_fork_lease);
                 return Err(err);
             }
         };

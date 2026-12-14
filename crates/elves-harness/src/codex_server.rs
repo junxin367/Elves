@@ -564,6 +564,39 @@ async fn read_response(
     }
 }
 
+/// 异步逐行读取子进程 `stderr`，忽略空白行并按字符上限截断后写入诊断日志。
+pub(crate) fn spawn_stderr_diagnostic_logger<R>(
+    stderr: Option<R>,
+    event: &'static str,
+    executable: Option<String>,
+    max_chars: usize,
+    logger: crate::diagnostic_log::DiagnosticLogger,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let stderr = stderr?;
+    Some(tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let message: String = line.chars().take(max_chars).collect();
+            let payload = match &executable {
+                Some(executable) => json!({
+                    "executable": executable,
+                    "message": message,
+                }),
+                None => json!({
+                    "message": message,
+                }),
+            };
+            let _ = logger.append(event, payload);
+        }
+    }))
+}
+
 /// 启动 `codex app-server proxy` 并在它的 stdio 上完成 WebSocket 握手，返回按行 JSON 的读写端。
 pub(crate) async fn connect(
     mut command: Command,
@@ -578,19 +611,13 @@ pub(crate) async fn connect(
     let mut child = command.spawn().context("启动 Codex proxy 失败")?;
     let stdin = child.stdin.take().context("Codex proxy 标准输入不可用")?;
     let stdout = child.stdout.take().context("Codex proxy 标准输出不可用")?;
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !line.trim().is_empty() {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "remote_access.codex_server.proxy_stderr",
-                        json!({"message":line.chars().take(500).collect::<String>()}),
-                    );
-                }
-            }
-        });
-    }
+    spawn_stderr_diagnostic_logger(
+        child.stderr.take(),
+        "remote_access.codex_server.proxy_stderr",
+        None,
+        500,
+        crate::diagnostic_log::DiagnosticLogger::default(),
+    );
     let config = WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None);
@@ -976,5 +1003,98 @@ mod tests {
             proc(300, 999, "node.exe", 4),   // 其他树进程不计入
         ];
         assert_eq!(count_non_conhost_descendants(100, &with_mcp), 4);
+    }
+
+    #[tokio::test]
+    async fn spawn_stderr_diagnostic_logger_respects_event_executable_and_char_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let none_path = dir.path().join("none.log");
+        let none_handle = spawn_stderr_diagnostic_logger::<&[u8]>(
+            None,
+            "remote_access.codex_server.proxy_stderr",
+            None,
+            500,
+            crate::diagnostic_log::DiagnosticLogger::with_path(none_path.clone()),
+        );
+        assert!(none_handle.is_none());
+        assert!(!none_path.exists());
+
+        let cases = [
+            (
+                "codex_service_stderr",
+                "remote_access.codex_service.stderr",
+                Some("C:\\bin\\codex.exe".to_string()),
+                1_000usize,
+            ),
+            (
+                "isolated_inference_stderr",
+                "remote_access.isolated_inference.codex_stderr",
+                Some("/usr/bin/codex".to_string()),
+                1_000usize,
+            ),
+            (
+                "proxy_stderr",
+                "remote_access.codex_server.proxy_stderr",
+                None,
+                500usize,
+            ),
+        ];
+
+        for (name, event, executable, max_chars) in cases {
+            let log_path = dir.path().join(format!("{name}.log"));
+            let logger = crate::diagnostic_log::DiagnosticLogger::with_path(log_path.clone());
+            let (mut writer, reader) = tokio::io::duplex(16 * 1024);
+            let handle = spawn_stderr_diagnostic_logger(
+                Some(reader),
+                event,
+                executable.clone(),
+                max_chars,
+                logger,
+            )
+            .expect("should spawn logger task");
+
+            let long_line = "中".repeat(max_chars + 17);
+            let input = format!("   \n\t\nhello stderr\n{long_line}\n");
+            writer.write_all(input.as_bytes()).await.unwrap();
+            drop(writer);
+            handle.await.unwrap();
+
+            let content = std::fs::read_to_string(&log_path).unwrap();
+            let records: Vec<Value> = content
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 2, "case={name}: 空白行应跳过");
+            assert_eq!(records[0]["event"], event, "case={name}");
+            assert_eq!(
+                records[0]["detail"]["message"], "hello stderr",
+                "case={name}"
+            );
+            assert_eq!(
+                records[1]["detail"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count(),
+                max_chars,
+                "case={name}: 超长行应按字符数上限精确截断"
+            );
+            match executable.as_deref() {
+                Some(exe) => {
+                    assert_eq!(records[0]["detail"]["executable"], exe, "case={name}");
+                    assert_eq!(records[1]["detail"]["executable"], exe, "case={name}");
+                }
+                None => {
+                    assert!(
+                        records[0]["detail"].get("executable").is_none(),
+                        "case={name}: proxy_stderr 不应含 executable 字段"
+                    );
+                    assert!(
+                        records[1]["detail"].get("executable").is_none(),
+                        "case={name}: proxy_stderr 不应含 executable 字段"
+                    );
+                }
+            }
+        }
     }
 }

@@ -792,6 +792,36 @@ impl Process {
 /// 控制请求耗时达到这个值才写诊断日志。
 const SLOW_CONTROL: Duration = Duration::from_secs(1);
 
+/// 回收满足超时且非活跃非本机条件的 Claude 只读辅助进程槽位，并标记其通道失活。
+async fn reclaim_idle_native_reader_slots<T>(
+    slots: Vec<Arc<Mutex<T>>>,
+    active_instances: &std::collections::HashSet<String>,
+    idle_limit: Duration,
+    mut parts: impl FnMut(
+        &mut T,
+    ) -> (
+        &Option<WslConfig>,
+        Option<Instant>,
+        &mut Option<Arc<Process>>,
+    ),
+) -> usize {
+    let mut reclaimed = 0usize;
+    for slot in slots {
+        let mut state = slot.lock().await;
+        let (config, last_used_at, process_slot) = parts(&mut state);
+        let should_reclaim = process_slot.is_some()
+            && config.as_ref().is_some_and(|cfg| {
+                !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
+            })
+            && last_used_at.is_some_and(|at| at.elapsed() >= idle_limit);
+        if should_reclaim && let Some(process) = process_slot.take() {
+            process.channel.live.store(false, Ordering::Release);
+            reclaimed += 1;
+        }
+    }
+    reclaimed
+}
+
 #[derive(Default)]
 struct DiscoveryState {
     config: Option<WslConfig>,
@@ -1556,36 +1586,18 @@ impl Claude {
         let mut reclaimed = 0usize;
         let disc_states: Vec<Arc<Mutex<DiscoveryState>>> =
             self.discovery.lock().await.values().cloned().collect();
-        for slot in disc_states {
-            let mut state = slot.lock().await;
-            let should_reclaim = state.process.is_some()
-                && state.config.as_ref().is_some_and(|cfg| {
-                    !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
-                })
-                && state
-                    .last_used_at
-                    .is_some_and(|at| at.elapsed() >= idle_limit);
-            if should_reclaim && let Some(process) = state.process.take() {
-                process.channel.live.store(false, Ordering::Release);
-                reclaimed += 1;
-            }
-        }
+        reclaimed +=
+            reclaim_idle_native_reader_slots(disc_states, &active_instances, idle_limit, |state| {
+                (&state.config, state.last_used_at, &mut state.process)
+            })
+            .await;
         let fast_states: Vec<Arc<Mutex<FastReaderState>>> =
             self.fast_readers.lock().await.values().cloned().collect();
-        for slot in fast_states {
-            let mut state = slot.lock().await;
-            let should_reclaim = state.process.is_some()
-                && state.config.as_ref().is_some_and(|cfg| {
-                    !cfg.is_local() && !active_instances.contains(&cfg.instance_id())
-                })
-                && state
-                    .last_used_at
-                    .is_some_and(|at| at.elapsed() >= idle_limit);
-            if should_reclaim && let Some(process) = state.process.take() {
-                process.channel.live.store(false, Ordering::Release);
-                reclaimed += 1;
-            }
-        }
+        reclaimed +=
+            reclaim_idle_native_reader_slots(fast_states, &active_instances, idle_limit, |state| {
+                (&state.config, state.last_used_at, &mut state.process)
+            })
+            .await;
         reclaimed
     }
 

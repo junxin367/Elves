@@ -5,3 +5,5 @@ valid:
 invalid:
   - 'async fn close_wsl_child_process() {}'
   - 'pub(super) async fn close_wsl_child_process() {}'
+  - 'async fn cleanup_and_force_kill_child() {}'
+  - 'pub(super) async fn cleanup_and_force_kill_child() {}'

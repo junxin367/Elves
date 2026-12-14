@@ -87,7 +87,7 @@ impl Antigravity {
 
         let mut mount = {
             let _stage = crate::send_timing::stage("agyEnsureRuntimeMs");
-            self.start_runtime(&temp_conv, true).await?
+            self.start_runtime(&temp_conv, true, None).await?
         };
         let buffered_updates = self
             .await_initial_commands_for_goal(
@@ -2683,7 +2683,6 @@ impl Antigravity {
             None
         };
         let client = host.client.clone();
-        let account = host.account.clone();
         // 与本实例后台发现互斥（沿用 deletion.rs 的 conv_lock -> discover:<inst_id> -> saved 锁序），
         // 防止 `session/fork` 在磁盘落盘新会话后、`saved.conversations.insert` 完成前被 `discover_in_core`
         // 并发抢注为空壳会话并导致此处误报身份冲突。
@@ -2713,16 +2712,8 @@ impl Antigravity {
                 setup
             }
             Err(err) => {
-                if let Some(account) = &account
-                    && acp::needs_login(&err)
-                {
-                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
-                        .await;
-                    self.acp_pool.drain_host(&host, "auth_required");
-                } else if host.client.is_writer_broken() {
-                    self.acp_pool.drain_host(&host, "writer_broken");
-                }
-                drop(source_fork_lease);
+                self.handle_session_fork_error(&c.config, &host, source_fork_lease, &err)
+                    .await;
                 return Err(err);
             }
         };
@@ -3402,6 +3393,27 @@ impl Antigravity {
             "status": "ok",
             "changed": true,
         }))
+    }
+
+    /// 主会话分支与侧边会话 `session/fork` 失败后的统一收尾：
+    /// 按需登录或写入通道断开状态更新额度身份、排空宿主并释放源会话过渡租约。
+    pub(super) async fn handle_session_fork_error(
+        &self,
+        config: &EnvConfig,
+        host: &Arc<acp_pool::AcpHost>,
+        source_fork_lease: Option<OwnedSessionLease>,
+        err: &anyhow::Error,
+    ) {
+        if let Some(account) = &host.account
+            && acp::needs_login(err)
+        {
+            self.update_quota_identity(config, Some((&account.scope, None, None, true)))
+                .await;
+            self.acp_pool.drain_host(host, "auth_required");
+        } else if host.client.is_writer_broken() {
+            self.acp_pool.drain_host(host, "writer_broken");
+        }
+        drop(source_fork_lease);
     }
 }
 

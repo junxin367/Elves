@@ -862,43 +862,21 @@ impl Antigravity {
         }
     }
 
-    pub(super) async fn finish_start_runtime(
-        self: &Arc<Self>,
-        prewarmed: PrewarmedAcpClient,
-        c: &Conversation,
-        create_new: bool,
-    ) -> anyhow::Result<PendingRuntimeMount> {
-        let version_epoch_before = self
-            .quota_version_epoch
-            .load(std::sync::atomic::Ordering::Acquire);
-        let intent = HostAcquireIntent::from_bind(c, create_new, true);
-        let (reservation, effective_cwd, cold_start) =
-            self.acquire_shared_host(c, intent, Some(prewarmed)).await?;
-        crate::send_timing::set_cold_start(cold_start);
-        self.bind_session_on_host(
-            reservation,
-            &effective_cwd,
-            c,
-            create_new,
-            cold_start,
-            version_epoch_before,
-        )
-        .await
-    }
-
-    /// 从共享进程池复用或启动匹配的 `agy acp` 宿主并建/恢会话，返回尚未挂载监听泵的挂载事务，
-    /// 供新建会话在写入正式会话 ID 后再经 `install()` 绑定 `spawn_runtime_pumps`，避免事件误投到临时 ID。
+    /// 从共享进程池复用或启动匹配的 `agy acp` 宿主并建/恢会话（可选接管预热 ACP 客户端），
+    /// 返回尚未挂载监听泵的挂载事务，供新建会话在写入正式会话 ID 后再经 `install()` 绑定 `spawn_runtime_pumps`，
+    /// 避免事件误投到临时 ID。
     pub(super) async fn start_runtime(
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
+        prewarmed: Option<PrewarmedAcpClient>,
     ) -> anyhow::Result<PendingRuntimeMount> {
         let version_epoch_before = self
             .quota_version_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        let intent = HostAcquireIntent::from_bind(c, create_new, false);
+        let intent = HostAcquireIntent::from_bind(c, create_new, prewarmed.is_some());
         let (reservation, effective_cwd, cold_start) =
-            self.acquire_shared_host(c, intent, None).await?;
+            self.acquire_shared_host(c, intent, prewarmed).await?;
         crate::send_timing::set_cold_start(cold_start);
         self.bind_session_on_host(
             reservation,

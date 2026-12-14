@@ -1266,12 +1266,12 @@ impl Antigravity {
         self.publish_reverted_and_reload(id, c, &mut prewarmed)
             .await?;
         let mount = match prewarmed {
-            Some(p) if p.is_compatible(c, true) => self.finish_start_runtime(p, c, true).await?,
+            Some(p) if p.is_compatible(c, true) => self.start_runtime(c, true, Some(p)).await?,
             Some(p) => {
                 p.bundle.client.close().await;
-                self.start_runtime(c, true).await?
+                self.start_runtime(c, true, None).await?
             }
-            None => self.start_runtime(c, true).await?,
+            None => self.start_runtime(c, true, None).await?,
         };
         let prepared = async {
             Self::apply_acp_options(&mount.runtime, c, edited_payload).await?;

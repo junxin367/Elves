@@ -1,0 +1,9 @@
+id: rust-lock-antigravity-runtime-host
+valid:
+  - 'async fn launch(&self, c: &Conversation) { let _ = self.start_runtime(c, true, None).await; }'
+  - 'async fn start_runtime_for_test() {}'
+invalid:
+  - 'async fn start_runtime() {}'
+  - 'pub(super) async fn start_runtime() {}'
+  - 'async fn finish_start_runtime() {}'
+  - 'pub(super) async fn finish_start_runtime() {}'

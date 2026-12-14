@@ -545,6 +545,30 @@ impl Drop for AcpClient {
     }
 }
 
+/// ACP 进程初始等待超时后的统一收尾：按需在 Linux 侧清理 WSL 进程，再等待 1500ms 复核，
+/// 仍未退出时按需终止 `ProcessTree` 并执行 `start_kill` + 2s 等待。
+async fn cleanup_and_force_kill_child<Fut>(
+    child: &mut Child,
+    tree: Option<&ProcessTree>,
+    cleanup_wsl_host: Option<Fut>,
+) where
+    Fut: std::future::Future<Output = ()>,
+{
+    if let Some(cleanup) = cleanup_wsl_host {
+        cleanup.await;
+    }
+    if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+        .await
+        .is_err()
+    {
+        if let Some(tree) = tree {
+            tree.terminate();
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+}
+
 /// AGY-012：WSL 实例禁止先硬杀 Windows ProcessJob，统一按以下顺序收尾：
 /// 1. 持 `child` 锁先等待 `initial_wait`，让收到 stdin EOF 的 `agy acp` 优雅退出；
 /// 2. 按 `ELVES_ACP_CONN_ID` 在 Linux 侧收敛全部子进程（`cleanup_when_empty == false` 且槽位已空时跳过）；
@@ -570,18 +594,10 @@ async fn close_wsl_child_process<F, Fut>(
     {
         exited = true;
     }
-    if has_child || cleanup_when_empty {
+    if !exited && let Some(child) = slot.as_mut() {
+        cleanup_and_force_kill_child(child, Some(tree), Some(cleanup_wsl_host())).await;
+    } else if has_child || cleanup_when_empty {
         cleanup_wsl_host().await;
-    }
-    if !exited
-        && let Some(child) = slot.as_mut()
-        && tokio::time::timeout(Duration::from_millis(1500), child.wait())
-            .await
-            .is_err()
-    {
-        tree.terminate();
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
     slot.take();
 }
@@ -1027,23 +1043,17 @@ impl AcpReadLoopContext {
                     match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
                         Ok(Ok(status)) => exit_code = status.code(),
                         _ => {
-                            if let Some(ref wsl) = self.wsl_identity {
+                            let cleanup = self.wsl_identity.as_ref().map(|wsl| {
                                 super::wsl_lifecycle::terminate_wsl_processes_by_env(
                                     &wsl.distribution,
                                     &wsl.user,
                                     ELVES_ACP_CONN_ID_ENV,
                                     &wsl.conn_id,
                                 )
-                                .await;
+                            });
+                            cleanup_and_force_kill_child(c, None, cleanup).await;
+                            if self.wsl_identity.is_some() {
                                 wsl_cleaned = true;
-                            }
-                            if tokio::time::timeout(Duration::from_millis(1500), c.wait())
-                                .await
-                                .is_err()
-                            {
-                                let _ = c.start_kill();
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
                             }
                         }
                     }
@@ -2557,6 +2567,75 @@ mod error_mapping_regression_tests {
                 is_session_not_found(&err),
                 "真实会话缺失 404 应被识别：{real_session_404}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_and_force_kill_child_respects_tree_and_wsl_cleanup_options() {
+        let cases = [
+            (
+                "quick_exit_with_wsl_cleanup_no_tree",
+                false,
+                true,
+                false,
+                1usize,
+            ),
+            (
+                "quick_exit_no_wsl_cleanup_with_tree",
+                false,
+                false,
+                true,
+                0usize,
+            ),
+            (
+                "hanging_with_tree_and_wsl_cleanup",
+                true,
+                true,
+                true,
+                1usize,
+            ),
+            ("hanging_no_tree_no_wsl_cleanup", true, false, false, 0usize),
+        ];
+
+        for (name, hanging, with_cleanup, with_tree, expected_cleanups) in cases {
+            let mut cmd = crate::process::hidden_tokio_command("node");
+            if hanging {
+                cmd.args(["-e", "setInterval(()=>{}, 1000)"]);
+            } else {
+                cmd.args(["-e", "process.exit(0)"]);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().expect("spawn test node child");
+            let tree = ProcessTree::attach(&child);
+            let cleanup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cleanup_fut = with_cleanup.then(|| {
+                let counter = cleanup_calls.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let started = std::time::Instant::now();
+            cleanup_and_force_kill_child(&mut child, with_tree.then_some(&tree), cleanup_fut).await;
+            let elapsed = started.elapsed();
+
+            assert_eq!(
+                cleanup_calls.load(Ordering::SeqCst),
+                expected_cleanups,
+                "case={name}"
+            );
+            assert!(
+                child.try_wait().expect("try_wait").is_some(),
+                "case={name}: 子进程退出或强杀后应已终止"
+            );
+            if !hanging {
+                assert!(
+                    elapsed < Duration::from_millis(1200),
+                    "case={name}: 已退出子进程不应拖满 1500ms 等待，实际 {elapsed:?}"
+                );
+            }
         }
     }
 }

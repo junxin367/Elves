@@ -1,0 +1,7 @@
+id: rust-lock-claude
+valid:
+  - 'async fn run() { let _ = reclaim_idle_native_reader_slots; }'
+  - 'async fn reclaim_idle_native_reader_slots_helper() {}'
+invalid:
+  - 'async fn reclaim_idle_native_reader_slots() {}'
+  - 'pub(super) async fn reclaim_idle_native_reader_slots() {}'

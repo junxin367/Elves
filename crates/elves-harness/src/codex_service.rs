@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
@@ -474,24 +474,13 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
         .stdout
         .take()
         .context("Codex CLI service 标准输出不可用")?;
-    if let Some(stderr) = child.stderr.take() {
-        let executable = candidate.path.to_string_lossy().to_string();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "remote_access.codex_service.stderr",
-                    json!({
-                        "executable": executable,
-                        "message": truncate_error(&line)
-                    }),
-                );
-            }
-        });
-    }
+    crate::codex_server::spawn_stderr_diagnostic_logger(
+        child.stderr.take(),
+        "remote_access.codex_service.stderr",
+        Some(candidate.path.to_string_lossy().to_string()),
+        MAX_ERROR_CHARS,
+        crate::diagnostic_log::DiagnosticLogger::default(),
+    );
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
@@ -532,24 +521,13 @@ fn stdio_isolated_service(
         .stdout
         .take()
         .context("Codex CLI 隔离进程标准输出不可用")?;
-    if let Some(stderr) = child.stderr.take() {
-        let executable = candidate.path.to_string_lossy().to_string();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "remote_access.isolated_inference.codex_stderr",
-                    json!({
-                        "executable": executable,
-                        "message": truncate_error(&line)
-                    }),
-                );
-            }
-        });
-    }
+    crate::codex_server::spawn_stderr_diagnostic_logger(
+        child.stderr.take(),
+        "remote_access.isolated_inference.codex_stderr",
+        Some(candidate.path.to_string_lossy().to_string()),
+        MAX_ERROR_CHARS,
+        crate::diagnostic_log::DiagnosticLogger::default(),
+    );
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
@@ -1132,8 +1110,9 @@ fn provisional_title(preview: &str) -> String {
     one_line
 }
 
+const MAX_ERROR_CHARS: usize = 1_000;
+
 fn truncate_error(value: &str) -> String {
-    const MAX_ERROR_CHARS: usize = 1_000;
     value.chars().take(MAX_ERROR_CHARS).collect()
 }
 

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(defer_message_while_active|build_queued_steering_fallback_response)$
+    regex: ^(defer_message_while_active|build_queued_steering_fallback_response|handle_session_fork_error)$

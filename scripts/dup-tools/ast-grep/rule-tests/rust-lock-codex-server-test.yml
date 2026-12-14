@@ -1,0 +1,7 @@
+id: rust-lock-codex-server
+valid:
+  - 'fn start() { let _ = crate::codex_server::spawn_stderr_diagnostic_logger; }'
+  - 'fn spawn_stderr_diagnostic_logger_helper() {}'
+invalid:
+  - 'fn spawn_stderr_diagnostic_logger() {}'
+  - 'pub(crate) fn spawn_stderr_diagnostic_logger() {}'
