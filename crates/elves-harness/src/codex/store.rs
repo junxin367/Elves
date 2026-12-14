@@ -50,32 +50,16 @@ impl Queued {
     }
 
     pub fn view(&self) -> Value {
-        let images: Vec<_> = self.payload["images"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|image| json!({"src":image.get("localPath").unwrap_or(&image["dataUrl"]),"name":image["name"]}))
-            .collect();
-        let files = crate::queue_input::files(&self.payload);
-        json!({"id":self.id,"clientUserMessageId":self.payload["clientUserMessageId"],
-            "action":if self.compact {"compact"} else {"send"},
-            "text":if self.compact {json!("压缩上下文")} else {self.payload["prompt"].clone()},
-            "prompt":self.payload["prompt"],"createdAt":self.created_at,
-            "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
-            "paused":self.state=="paused",
-            "manualPaused":self.state=="paused" && self.manual_paused,
-            "pausedReason":match self.state.as_str() {
-                "unknown" => json!("消息送达状态待核对"),
-                "paused" if self.manual_paused => json!("已暂停自动发送，点击重试恢复"),
-                "paused" => json!("消息已暂停"),
-                _ => Value::Null },
-            "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
-            "submission":{"status":match self.state.as_str(){"unknown"=>"outcome-unknown","sending"=>"sending",_=>"queued"}},
-            "context":{"prompt":self.payload["prompt"],"imageAttachments":images,"fileAttachments":files,
-                "skills":self.payload["skills"],"quotes":self.payload["quotes"],
-                "composerDraft":self.payload["composerDraft"],"completeInput":true},
-            "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
-                "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})
+        crate::queue_input::build_queued_message_view(crate::queue_input::QueuedMessageViewInput {
+            id: &self.id,
+            payload: &self.payload,
+            compact: self.compact,
+            created_at: self.created_at,
+            state: &self.state,
+            manual_paused: self.manual_paused,
+            reason: "",
+            queue_paused: false,
+        })
     }
 }
 

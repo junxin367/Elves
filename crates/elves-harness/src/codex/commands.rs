@@ -2789,7 +2789,13 @@ fn apply_queue_edit_mutation(
 
     if action == "reorderQueued" {
         let queue = data.queues.entry(id.to_owned()).or_default();
-        apply_reorder_queued(queue, payload)?;
+        crate::queue_input::reorder_visible_items(
+            queue,
+            payload,
+            |q| q.state != "editing" && !q.state.starts_with("direct-"),
+            |q| q.id.as_str(),
+            |q| q.state.as_str(),
+        )?;
         return Ok(true);
     }
     if matches!(
@@ -2923,50 +2929,6 @@ fn apply_queue_edit_mutation(
         ctx.editing_compacting,
     );
     Ok(true)
-}
-
-fn apply_reorder_queued(queue: &mut [Queued], payload: &Value) -> anyhow::Result<()> {
-    let visible: Vec<_> = queue
-        .iter()
-        .filter(|q| q.state != "editing" && !q.state.starts_with("direct-"))
-        .collect();
-    let ids = payload["messageIds"]
-        .as_array()
-        .ok_or_else(|| error(400, "队列顺序无效"))?;
-    let expected = payload["expectedMessageIds"]
-        .as_array()
-        .ok_or_else(|| error(400, "缺少队列顺序基线"))?;
-    if ids.len() != visible.len()
-        || expected.len() != visible.len()
-        || visible
-            .iter()
-            .zip(expected)
-            .any(|(q, id)| id != &json!(q.id))
-        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
-        || visible
-            .iter()
-            .any(|q| !["queued", "paused"].contains(&q.state.as_str()))
-        || ids
-            .iter()
-            .any(|id| !visible.iter().any(|q| id == &json!(q.id)))
-    {
-        return Err(error(409, "队列顺序已变化"));
-    }
-    // 只重排仍可见的待发项，取回草稿的槽位留在原处。
-    let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
-    reordered.sort_by_key(|q| {
-        ids.iter()
-            .position(|id| id == &json!(q.id))
-            .unwrap_or(usize::MAX)
-    });
-    for (slot, message) in queue
-        .iter_mut()
-        .filter(|q| q.state != "editing" && !q.state.starts_with("direct-"))
-        .zip(reordered)
-    {
-        *slot = message;
-    }
-    Ok(())
 }
 
 fn locate_editable_queued_index(

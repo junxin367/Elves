@@ -177,37 +177,16 @@ fn required<'a>(payload: &'a Value, key: &str) -> anyhow::Result<&'a str> {
 
 impl Message {
     fn view(&self, paused: bool) -> Value {
-        let images: Vec<_> = self.payload["images"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|i| json!({"src":i.get("localPath").unwrap_or(&i["dataUrl"]),"name":i["name"]}))
-            .collect();
-        json!({"id":self.id,"clientUserMessageId":self.payload["clientUserMessageId"],
-            "action":if self.compact {"compact"} else {"send"},
-            "text":if self.compact {json!("压缩上下文")} else {crate::queue_input::prompt(&self.payload).clone()},
-            "createdAt":self.created_at,"remoteQueueSource":"remote",
-            "canSendNow":matches!(self.state.as_str(),"queued"|"paused"),
-            "paused":self.state=="paused" || paused,
-            "manualPaused":self.state=="paused" && self.manual_paused,
-            "pausedReason":if self.reason.is_empty() {
-                if self.state == "paused" && self.manual_paused {
-                    json!("已暂停自动发送，点击重试恢复")
-                } else if paused {
-                    json!("队列已暂停")
-                } else {
-                    Value::Null
-                }
-            } else {json!(self.reason)},
-            "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
-            "submission":{"status":match self.state.as_str() {
-                "sending"=>"sending","unknown"=>"outcome-unknown",_=>"queued"}},
-            "context":{"prompt":crate::queue_input::prompt(&self.payload),"imageAttachments":images,
-                "fileAttachments":crate::queue_input::files(&self.payload),"skills":self.payload["skills"],
-                "quotes":self.payload["quotes"],
-                "composerDraft":self.payload["composerDraft"],"completeInput":true},
-            "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
-                "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})
+        crate::queue_input::build_queued_message_view(crate::queue_input::QueuedMessageViewInput {
+            id: &self.id,
+            payload: &self.payload,
+            compact: self.compact,
+            created_at: self.created_at,
+            state: &self.state,
+            manual_paused: self.manual_paused,
+            reason: &self.reason,
+            queue_paused: paused,
+        })
     }
 }
 
@@ -2030,43 +2009,13 @@ impl RemoteQueue {
     ) -> anyhow::Result<(Value, bool)> {
         let mut response = json!({"ok":true});
         if action == "reorderQueued" {
-            let visible: Vec<_> = self
-                .messages
-                .iter()
-                .filter(|m| !m.direct && m.state != "editing")
-                .collect();
-            let ids = payload["messageIds"]
-                .as_array()
-                .ok_or_else(|| error(400, "队列顺序无效"))?;
-            let expected = payload["expectedMessageIds"]
-                .as_array()
-                .ok_or_else(|| error(400, "缺少队列顺序基线"))?;
-            if !(ids.len() == visible.len()
-                && expected.len() == visible.len()
-                && visible
-                    .iter()
-                    .zip(expected)
-                    .all(|(m, id)| id == &json!(m.id))
-                && ids.iter().collect::<HashSet<_>>().len() == ids.len()
-                && visible
-                    .iter()
-                    .all(|m| matches!(m.state.as_str(), "queued" | "paused"))
-                && ids
-                    .iter()
-                    .all(|id| visible.iter().any(|m| id == &json!(m.id))))
-            {
-                return Err(error(409, "队列顺序已变化，请刷新后重试"));
-            }
-            let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
-            reordered.sort_by_key(|m| ids.iter().position(|id| id == &json!(m.id)).unwrap());
-            for (slot, message) in self
-                .messages
-                .iter_mut()
-                .filter(|m| !m.direct && m.state != "editing")
-                .zip(reordered)
-            {
-                *slot = message;
-            }
+            crate::queue_input::reorder_visible_items(
+                &mut self.messages,
+                payload,
+                |m| !m.direct && m.state != "editing",
+                |m| m.id.as_str(),
+                |m| m.state.as_str(),
+            )?;
             return Ok((response, true));
         }
         if action == "beginQueuedEdit" {

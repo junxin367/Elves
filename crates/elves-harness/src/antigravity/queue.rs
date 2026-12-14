@@ -59,51 +59,15 @@ pub(crate) struct QueuedEdit {
 
 impl QueuedMessage {
     pub(crate) fn view(&self, paused: bool) -> Value {
-        let images: Vec<_> = self.payload["images"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|i| json!({ "src": i.get("localPath").unwrap_or(&i["dataUrl"]), "name": i["name"] }))
-            .collect();
-        let status = match self.state.as_str() {
-            "sending" => "sending",
-            "unknown" => "outcome-unknown",
-            _ => "queued",
-        };
-        json!({
-            "id": self.id,
-            "clientUserMessageId": self.payload["clientUserMessageId"],
-            "action": if self.compact { "compact" } else { "send" },
-            "text": if self.compact { json!("压缩上下文") } else { crate::queue_input::prompt(&self.payload).clone() },
-            "createdAt": self.created_at,
-            "remoteQueueSource": "remote",
-            "canSendNow": matches!(self.state.as_str(), "queued" | "paused" | ""),
-            "paused": self.state == "paused" || paused,
-            "manualPaused": self.state == "paused" && self.manual_paused,
-            "pausedReason": if !self.reason.is_empty() {
-                json!(self.reason)
-            } else if self.state == "paused" && self.manual_paused {
-                json!(MANUAL_PAUSED_REASON)
-            } else if paused {
-                json!("队列已暂停")
-            } else {
-                Value::Null
-            },
-            "remoteDeliveryState": if status == "outcome-unknown" { "outcome-unknown" } else { "queued" },
-            "submission": { "status": status },
-            "context": {
-                "prompt": crate::queue_input::prompt(&self.payload),
-                "imageAttachments": images,
-                "fileAttachments": crate::queue_input::files(&self.payload),
-                "skills": self.payload["skills"],
-                "quotes": self.payload["quotes"],
-                "composerDraft": self.payload["composerDraft"], "completeInput": true,
-            },
-            "submissionOptions": {
-                "clientUserMessageId": self.payload["clientUserMessageId"],
-                "model": self.payload["model"],
-                "reasoningEffort": self.payload["reasoningEffort"],
-            }
+        crate::queue_input::build_queued_message_view(crate::queue_input::QueuedMessageViewInput {
+            id: &self.id,
+            payload: &self.payload,
+            compact: self.compact,
+            created_at: self.created_at,
+            state: &self.state,
+            manual_paused: self.manual_paused,
+            reason: &self.reason,
+            queue_paused: paused,
         })
     }
 }

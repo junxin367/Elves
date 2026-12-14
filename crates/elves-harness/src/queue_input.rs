@@ -257,12 +257,139 @@ pub(crate) fn image_source(image: &Value) -> String {
 }
 
 pub(crate) fn inline_image_source(image: &Value) -> String {
-    use sha2::{Digest, Sha256};
     image["dataUrl"]
         .as_str()
         .and_then(|s| super::decode_data_image(s, super::MAX_INPUT_IMAGE_BYTES).ok())
-        .map(|i| format!("inline:{:x}", Sha256::digest(&i.bytes)))
+        .map(|i| format!("inline:{}", elves_core::sha256_hex(&i.bytes)))
         .unwrap_or_default()
+}
+
+/// 从队列消息载荷中映射前端视图所需的图片附件列表，优先取 `localPath` 兜底 `dataUrl`（R33-D8）。
+pub(crate) fn image_attachments(payload: &Value) -> Vec<Value> {
+    payload["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|image| {
+            json!({
+                "src": image.get("localPath").unwrap_or(&image["dataUrl"]),
+                "name": image["name"],
+            })
+        })
+        .collect()
+}
+
+/// 跨后端排队消息只读视图输入参数（R33-Q28 统一模型，纯数据无后端名分支）。
+pub(crate) struct QueuedMessageViewInput<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) payload: &'a Value,
+    pub(crate) compact: bool,
+    pub(crate) created_at: u64,
+    pub(crate) state: &'a str,
+    pub(crate) manual_paused: bool,
+    pub(crate) reason: &'a str,
+    pub(crate) queue_paused: bool,
+}
+
+/// 构造三后端统一的排队消息只读视图（R33-Q28 方案 B）。
+/// `pausedReason` 优先级：`reason` 非空 > `unknown` > `manual_paused` > `paused` 默认兜底 > `null`。
+pub(crate) fn build_queued_message_view(input: QueuedMessageViewInput<'_>) -> Value {
+    let prompt_value = prompt(input.payload);
+    let paused = input.state == "paused" || input.queue_paused;
+    let manual_paused = input.state == "paused" && input.manual_paused;
+    let paused_reason = if !input.reason.is_empty() {
+        json!(input.reason)
+    } else if input.state == "unknown" {
+        json!("消息送达状态待核对")
+    } else if manual_paused {
+        json!("已暂停自动发送，点击重试恢复")
+    } else if paused {
+        json!("队列已暂停")
+    } else {
+        Value::Null
+    };
+    let status = match input.state {
+        "sending" => "sending",
+        "unknown" => "outcome-unknown",
+        _ => "queued",
+    };
+    json!({
+        "id": input.id,
+        "clientUserMessageId": input.payload["clientUserMessageId"],
+        "action": if input.compact { "compact" } else { "send" },
+        "text": if input.compact { json!("压缩上下文") } else { prompt_value.clone() },
+        "prompt": prompt_value,
+        "createdAt": input.created_at,
+        "remoteQueueSource": "remote",
+        "canSendNow": matches!(input.state, "queued" | "paused" | ""),
+        "paused": paused,
+        "manualPaused": manual_paused,
+        "pausedReason": paused_reason,
+        "remoteDeliveryState": if input.state == "unknown" { "outcome-unknown" } else { "queued" },
+        "submission": { "status": status },
+        "context": {
+            "prompt": prompt_value,
+            "imageAttachments": image_attachments(input.payload),
+            "fileAttachments": files(input.payload),
+            "skills": input.payload["skills"],
+            "quotes": input.payload["quotes"],
+            "composerDraft": input.payload["composerDraft"],
+            "completeInput": true,
+        },
+        "submissionOptions": {
+            "clientUserMessageId": input.payload["clientUserMessageId"],
+            "model": input.payload["model"],
+            "reasoningEffort": input.payload["reasoningEffort"],
+        },
+    })
+}
+
+/// 校验并原地重排队列中的可见待发项（`queued` / `paused`），隐藏项或编辑中槽位保留在原位（R33-Q29）。
+pub(crate) fn reorder_visible_items<T: Clone>(
+    items: &mut [T],
+    payload: &Value,
+    is_visible: impl Fn(&T) -> bool,
+    item_id: impl Fn(&T) -> &str,
+    item_state: impl Fn(&T) -> &str,
+) -> Result<(), ApiError> {
+    let visible: Vec<_> = items.iter().filter(|item| is_visible(item)).collect();
+    let ids = payload["messageIds"]
+        .as_array()
+        .ok_or_else(|| ApiError::new(400, "队列顺序无效"))?;
+    let expected = payload["expectedMessageIds"]
+        .as_array()
+        .ok_or_else(|| ApiError::new(400, "缺少队列顺序基线"))?;
+    if ids.len() != visible.len()
+        || expected.len() != visible.len()
+        || visible
+            .iter()
+            .zip(expected)
+            .any(|(item, id)| id != &json!(item_id(item)))
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+        || visible
+            .iter()
+            .any(|item| !matches!(item_state(item), "queued" | "paused"))
+        || ids
+            .iter()
+            .any(|id| !visible.iter().any(|item| id == &json!(item_id(item))))
+    {
+        return Err(ApiError::new(409, "队列顺序已变化，请刷新后重试"));
+    }
+    // 只重排仍可见的待发项，取回草稿的槽位留在原处。
+    let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
+    reordered.sort_by_key(|item| {
+        ids.iter()
+            .position(|id| id == &json!(item_id(item)))
+            .unwrap_or(usize::MAX)
+    });
+    for (slot, message) in items
+        .iter_mut()
+        .filter(|item| is_visible(item))
+        .zip(reordered)
+    {
+        *slot = message;
+    }
+    Ok(())
 }
 
 pub(crate) fn files(payload: &Value) -> Vec<Value> {
@@ -942,6 +1069,166 @@ mod tests {
             true,
         ));
         assert_eq!(idle_rev, 3);
+    }
+
+    #[test]
+    fn build_queued_message_view_and_image_attachments_cover_differences() {
+        let payload = json!({
+            "prompt": "p0", "inputPrompt": "p1", "clientUserMessageId": "c1", "model": "m",
+            "reasoningEffort": "high", "skills": ["s"], "quotes": ["q"], "composerDraft": {"text": "d"},
+            "files": [{"name": "a.txt"}],
+            "images": [{"localPath": "/a.png", "dataUrl": "d1", "name": "a"}, {"dataUrl": "d2", "name": "b"}]
+        });
+        let imgs = image_attachments(&payload);
+        assert_eq!(
+            imgs,
+            vec![
+                json!({"src": "/a.png", "name": "a"}),
+                json!({"src": "d2", "name": "b"})
+            ]
+        );
+        assert!(image_attachments(&json!({})).is_empty());
+        let rows: &[(&str, bool, &str, bool, bool, bool, Option<&str>)] = &[
+            ("", false, "", false, false, true, None),
+            ("queued", false, "", true, true, true, Some("队列已暂停")),
+            (
+                "paused",
+                true,
+                "",
+                false,
+                false,
+                true,
+                Some("已暂停自动发送，点击重试恢复"),
+            ),
+            ("paused", false, "", false, false, true, Some("队列已暂停")),
+            (
+                "unknown",
+                false,
+                "",
+                false,
+                false,
+                false,
+                Some("消息送达状态待核对"),
+            ),
+            (
+                "unknown",
+                true,
+                "自定义",
+                true,
+                false,
+                false,
+                Some("自定义"),
+            ),
+            ("sending", false, "", false, false, false, None),
+        ];
+        for &(state, manual, reason, q_paused, compact, can_send, expected_reason) in rows {
+            let v = build_queued_message_view(QueuedMessageViewInput {
+                id: "m1",
+                payload: &payload,
+                compact,
+                created_at: 42,
+                state,
+                manual_paused: manual,
+                reason,
+                queue_paused: q_paused,
+            });
+            assert_eq!(v["remoteQueueSource"], "remote");
+            assert_eq!(v["prompt"], "p1");
+            assert_eq!(v["text"], if compact { "压缩上下文" } else { "p1" });
+            assert_eq!(v["canSendNow"], can_send);
+            assert_eq!(v["paused"], state == "paused" || q_paused);
+            assert_eq!(v["manualPaused"], state == "paused" && manual);
+            assert_eq!(v["pausedReason"], json!(expected_reason));
+            assert_eq!(v["context"]["imageAttachments"], json!(imgs));
+            assert_eq!(v["submissionOptions"]["model"], "m");
+        }
+    }
+
+    #[test]
+    fn reorder_visible_items_validates_conflicts_and_preserves_hidden() {
+        let base = || {
+            vec![
+                ("d", "direct-sending"),
+                ("a", "queued"),
+                ("e", "editing"),
+                ("b", "paused"),
+            ]
+        };
+        let is_vis = |x: &(&str, &str)| x.1 != "editing" && !x.1.starts_with("direct-");
+        let conflict = "队列顺序已变化，请刷新后重试";
+        for (payload, code, msg) in [
+            (
+                json!({"expectedMessageIds": ["a", "b"]}),
+                400,
+                "队列顺序无效",
+            ),
+            (json!({"messageIds": ["b", "a"]}), 400, "缺少队列顺序基线"),
+            (
+                json!({"messageIds": ["a"], "expectedMessageIds": ["a", "b"]}),
+                409,
+                conflict,
+            ),
+            (
+                json!({"messageIds": ["b", "a"], "expectedMessageIds": ["b", "a"]}),
+                409,
+                conflict,
+            ),
+            (
+                json!({"messageIds": ["a", "a"], "expectedMessageIds": ["a", "b"]}),
+                409,
+                conflict,
+            ),
+            (
+                json!({"messageIds": ["a", "x"], "expectedMessageIds": ["a", "b"]}),
+                409,
+                conflict,
+            ),
+        ] {
+            let err =
+                reorder_visible_items(&mut base(), &payload, is_vis, |x| x.0, |x| x.1).unwrap_err();
+            assert_eq!((err.status_code(), err.message.as_str()), (code, msg));
+        }
+        let ok_req = json!({"messageIds": ["b", "a"], "expectedMessageIds": ["a", "b"]});
+        let mut sending = vec![("a", "sending"), ("b", "queued")];
+        assert_eq!(
+            reorder_visible_items(&mut sending, &ok_req, |_| true, |x| x.0, |x| x.1)
+                .unwrap_err()
+                .status_code(),
+            409
+        );
+        let mut items = base();
+        reorder_visible_items(&mut items, &ok_req, is_vis, |x| x.0, |x| x.1).unwrap();
+        assert_eq!(
+            items,
+            vec![
+                ("d", "direct-sending"),
+                ("b", "paused"),
+                ("e", "editing"),
+                ("a", "queued")
+            ]
+        );
+    }
+
+    #[test]
+    fn image_source_and_inline_image_source_boundaries() {
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+        let bytes = super::super::decode_data_image(url, super::super::MAX_INPUT_IMAGE_BYTES)
+            .unwrap()
+            .bytes;
+        let inline = format!("inline:{}", elves_core::sha256_hex(bytes));
+        for (img, expect_src, expect_inline) in [
+            (
+                json!({"localPath": "/p.png", "dataUrl": url}),
+                "/p.png",
+                inline.as_str(),
+            ),
+            (json!({"dataUrl": url}), inline.as_str(), inline.as_str()),
+            (json!({"dataUrl": "bad"}), "", ""),
+            (json!({}), "", ""),
+        ] {
+            assert_eq!(image_source(&img), expect_src);
+            assert_eq!(inline_image_source(&img), expect_inline);
+        }
     }
 }
 
