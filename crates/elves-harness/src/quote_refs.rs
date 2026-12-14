@@ -168,23 +168,8 @@ pub(crate) struct AssembledMessage {
 
 impl AssembledMessage {
     /// 将 Codex 实际解析并写入原生 `UserInput::Mention` 的物理路径回填至 `QuoteSummary.resolved_path`，
-    /// 使编辑剥离与前端气泡去重共享同一份已核验真源。
-    #[allow(dead_code)]
-    pub(crate) fn attach_resolved_workspace_paths(&mut self, resolved: &HashMap<String, String>) {
-        if resolved.is_empty() {
-            return;
-        }
-        for summary in &mut self.entry.quotes {
-            if summary.kind == "workspaceFile"
-                && let Some(rel) = summary.path.as_deref()
-                && let Some(full) = resolved.get(rel)
-            {
-                summary.resolved_path = Some(full.clone());
-            }
-        }
-    }
-
-    /// 跨项目作用域版物理路径回填：优先按 `(source_project_id, path)` 命中，未指定来源项目时退回 `(None, path)`。
+    /// 使编辑剥离与前端气泡去重共享同一份已核验真源；
+    /// 跨项目作用域版优先按 `(source_project_id, path)` 命中，未命中时退回 `(None, path)`。
     pub(crate) fn attach_resolved_workspace_paths_scoped(
         &mut self,
         resolved: &HashMap<(Option<String>, String), String>,
@@ -297,6 +282,61 @@ impl CacheState {
         }
         self.pending.remove(key).map(|item| item.entry)
     }
+
+    fn lookup_entry_for_attach(
+        &self,
+        thread_id: &str,
+        client_id: Option<&str>,
+        target_digest: &str,
+        use_collapsed_hash: bool,
+    ) -> Option<MessageQuoteEntry> {
+        let bucket_known = self.buckets.contains_key(thread_id);
+        if let Some(entry) = self.buckets.get(thread_id).and_then(|bucket| {
+            find_matching_entry(
+                &bucket.entries,
+                client_id,
+                target_digest,
+                use_collapsed_hash,
+            )
+        }) {
+            return Some(entry.clone());
+        }
+        if let Some(cid) = client_id
+            && let Some(pending) = self.pending.get(cid)
+            && pending_entry_matches(
+                pending,
+                target_digest,
+                PendingThreadMatch::AnyOrExact(thread_id),
+                use_collapsed_hash,
+            )
+        {
+            return Some(pending.entry.clone());
+        }
+        if let Some(pending) = self.pending.values().find(|pending| {
+            pending_entry_matches(
+                pending,
+                target_digest,
+                PendingThreadMatch::Exact(thread_id),
+                use_collapsed_hash,
+            )
+        }) {
+            return Some(pending.entry.clone());
+        }
+        if !bucket_known
+            && let Some(pending) = self.pending.values().find(|pending| {
+                pending_entry_matches(
+                    pending,
+                    target_digest,
+                    PendingThreadMatch::Unassigned,
+                    use_collapsed_hash,
+                )
+            })
+        {
+            // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
+            return Some(pending.entry.clone());
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -405,6 +445,39 @@ impl QuoteStore {
         (resolved_out, rel_out)
     }
 
+    fn resolve_cached_quote_match<F>(
+        &self,
+        digest: &str,
+        direct_text: &str,
+        restore_input: &str,
+        collapsed_expanded: Option<String>,
+        expanded_digest: Option<&str>,
+        lookup: F,
+    ) -> Option<(MessageQuoteEntry, String, Option<String>)>
+    where
+        F: Fn(&CacheState, &str, bool) -> Option<MessageQuoteEntry>,
+    {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = lookup(&cache, digest, false) {
+            Some((entry, direct_text.to_owned(), None))
+        } else if let Some(entry) = lookup(&cache, digest, true) {
+            if let Some(sep) = entry.collapsed_separator.as_deref()
+                && let Some(restored) = restore_collapsed_slash_text(restore_input, sep)
+            {
+                let sep_owned = sep.to_owned();
+                Some((entry, restored, Some(sep_owned)))
+            } else {
+                collapsed_expanded.map(|expanded| (entry, expanded, None))
+            }
+        } else if let (Some(expanded), Some(exp_digest)) = (collapsed_expanded, expanded_digest)
+            && let Some(entry) = lookup(&cache, exp_digest, false)
+        {
+            Some((entry, expanded, None))
+        } else {
+            None
+        }
+    }
+
     /// 供自动命名在后台读取上下文时统一还原带引用首条消息的「纯提问置前 + 引用出处摘要」文本：
     /// 严格按剥离尾端上传文件后的规范化 SHA-256 精确命中 `QuoteStore`（含同会话/未绑定 pending 槽位），
     /// 既覆盖三引擎且兼容历史编辑后重命名，又绝不误伤普通以 `>` 开头的 Markdown 消息。
@@ -427,55 +500,42 @@ impl QuoteStore {
         let collapsed_expanded = expand_claude_collapsed_slash_skill(hash_input);
         let expanded_digest = collapsed_expanded.as_deref().map(elves_core::sha256_hex);
         self.ensure_thread_loaded(thread_id);
-        let lookup = |cache: &CacheState, target_digest: &str, use_collapsed_hash: bool| {
-            cache
-                .buckets
-                .get(thread_id)
-                .and_then(|bucket| {
-                    if use_collapsed_hash {
-                        find_matching_collapsed_entry(&bucket.entries, target_digest, None)
-                    } else {
-                        find_matching_entry(&bucket.entries, target_digest, None)
-                    }
-                    .cloned()
-                })
-                .or_else(|| {
-                    cache
-                        .pending
-                        .values()
-                        .filter(|item| {
-                            pending_entry_matches(
-                                item,
-                                target_digest,
-                                PendingThreadMatch::AnyOrExact(thread_id),
-                                use_collapsed_hash,
-                            )
-                        })
-                        .max_by_key(|item| item.entry.updated_at_ms)
-                        .map(|item| item.entry.clone())
-                })
-        };
-        let (matched, effective_text) = {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = lookup(&cache, &digest, false) {
-                (entry, normalized_body.trim_matches('\n').to_owned())
-            } else if let Some(entry) = lookup(&cache, &digest, true)
-                && let Some(restored) = entry
-                    .collapsed_separator
-                    .as_deref()
-                    .and_then(|sep| restore_collapsed_slash_text(hash_input, sep))
-                    .or_else(|| collapsed_expanded.clone())
-            {
-                (entry, restored)
-            } else if let (Some(expanded), Some(exp_digest)) =
-                (collapsed_expanded.as_deref(), expanded_digest.as_deref())
-                && let Some(entry) = lookup(&cache, exp_digest, false)
-            {
-                (entry, expanded.to_owned())
-            } else {
-                return None;
-            }
-        };
+        let (matched, effective_text, _) = self.resolve_cached_quote_match(
+            &digest,
+            normalized_body.trim_matches('\n'),
+            hash_input,
+            collapsed_expanded,
+            expanded_digest.as_deref(),
+            |cache, target_digest, use_collapsed_hash| {
+                cache
+                    .buckets
+                    .get(thread_id)
+                    .and_then(|bucket| {
+                        find_matching_entry(
+                            &bucket.entries,
+                            None,
+                            target_digest,
+                            use_collapsed_hash,
+                        )
+                        .cloned()
+                    })
+                    .or_else(|| {
+                        cache
+                            .pending
+                            .values()
+                            .filter(|item| {
+                                pending_entry_matches(
+                                    item,
+                                    target_digest,
+                                    PendingThreadMatch::AnyOrExact(thread_id),
+                                    use_collapsed_hash,
+                                )
+                            })
+                            .max_by_key(|item| item.entry.updated_at_ms)
+                            .map(|item| item.entry.clone())
+                    })
+            },
+        )?;
         let lines: Vec<&str> = effective_text.split('\n').collect();
         let pure_prompt = matched
             .prompt_line_range
@@ -713,75 +773,22 @@ impl QuoteStore {
 
         let normalized_lines_len = normalized.split('\n').count();
         // 严格纯内存只读投影（不抢写锁、不触发 SQLite 写入），落盘统一由命令确认回调 commit_pending 负责。
-        let lookup = |cache: &CacheState, target_digest: &str, use_collapsed_hash: bool| {
-            let bucket_known = cache.buckets.contains_key(thread_id);
-            let bucket_match = cache.buckets.get(thread_id).and_then(|bucket| {
-                if use_collapsed_hash {
-                    find_matching_collapsed_entry(&bucket.entries, target_digest, client_id)
-                } else {
-                    find_matching_entry(&bucket.entries, target_digest, client_id)
-                }
-            });
-            if let Some(entry) = bucket_match {
-                Some(entry.clone())
-            } else if let Some(cid) = client_id
-                && let Some(pending) = cache.pending.get(cid)
-                && pending_entry_matches(
-                    pending,
+        let Some((entry, effective_text, matched_collapsed_sep)) = self.resolve_cached_quote_match(
+            &digest,
+            &normalized,
+            &normalized,
+            collapsed_expanded,
+            expanded_digest.as_deref(),
+            |cache, target_digest, use_collapsed_hash| {
+                cache.lookup_entry_for_attach(
+                    thread_id,
+                    client_id,
                     target_digest,
-                    PendingThreadMatch::AnyOrExact(thread_id),
                     use_collapsed_hash,
                 )
-            {
-                Some(pending.entry.clone())
-            } else if let Some(pending) = cache.pending.values().find(|pending| {
-                pending_entry_matches(
-                    pending,
-                    target_digest,
-                    PendingThreadMatch::Exact(thread_id),
-                    use_collapsed_hash,
-                )
-            }) {
-                Some(pending.entry.clone())
-            } else if !bucket_known
-                && let Some(pending) = cache.pending.values().find(|pending| {
-                    pending_entry_matches(
-                        pending,
-                        target_digest,
-                        PendingThreadMatch::Unassigned,
-                        use_collapsed_hash,
-                    )
-                })
-            {
-                // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
-                Some(pending.entry.clone())
-            } else {
-                None
-            }
-        };
-        let (entry, effective_text, matched_collapsed_sep) = {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = lookup(&cache, &digest, false) {
-                (entry, normalized, None)
-            } else if let Some(entry) = lookup(&cache, &digest, true) {
-                if let Some(sep) = entry.collapsed_separator.as_deref()
-                    && let Some(restored) = restore_collapsed_slash_text(&normalized, sep)
-                {
-                    let sep_owned = sep.to_owned();
-                    (entry, restored, Some(sep_owned))
-                } else if let Some(expanded) = collapsed_expanded {
-                    (entry, expanded, None)
-                } else {
-                    return;
-                }
-            } else if let (Some(expanded), Some(exp_digest)) =
-                (collapsed_expanded, expanded_digest.as_deref())
-                && let Some(entry) = lookup(&cache, exp_digest, false)
-            {
-                (entry, expanded, None)
-            } else {
-                return;
-            }
+            },
+        ) else {
+            return;
         };
 
         let lines: Vec<&str> = effective_text.split('\n').collect();
@@ -854,36 +861,25 @@ impl QuoteStore {
 
 fn find_matching_entry<'a>(
     entries: &'a [MessageQuoteEntry],
-    digest: &str,
     client_id: Option<&str>,
-) -> Option<&'a MessageQuoteEntry> {
-    if let Some(cid) = client_id
-        && let Some(exact) = entries.iter().rev().find(|entry| {
-            entry.hash == digest && entry.client_user_message_id.as_deref() == Some(cid)
-        })
-    {
-        return Some(exact);
-    }
-    entries.iter().rev().find(|entry| entry.hash == digest)
-}
-
-fn find_matching_collapsed_entry<'a>(
-    entries: &'a [MessageQuoteEntry],
     digest: &str,
-    client_id: Option<&str>,
+    use_collapsed_hash: bool,
 ) -> Option<&'a MessageQuoteEntry> {
-    if let Some(cid) = client_id
-        && let Some(exact) = entries.iter().rev().find(|entry| {
+    let matches_digest = |entry: &MessageQuoteEntry| {
+        if use_collapsed_hash {
             entry.collapsed_hash.as_deref() == Some(digest)
-                && entry.client_user_message_id.as_deref() == Some(cid)
+        } else {
+            entry.hash == digest
+        }
+    };
+    if let Some(cid) = client_id
+        && let Some(exact) = entries.iter().rev().find(|entry| {
+            matches_digest(entry) && entry.client_user_message_id.as_deref() == Some(cid)
         })
     {
         return Some(exact);
     }
-    entries
-        .iter()
-        .rev()
-        .find(|entry| entry.collapsed_hash.as_deref() == Some(digest))
+    entries.iter().rev().find(|entry| matches_digest(entry))
 }
 
 /// 计算单条用户消息项（含 `userMessage` / `steeringUserMessage`）剥离尾端 `input_files` 后的规范化内容哈希。
@@ -1317,40 +1313,22 @@ fn clean_quote_body(raw: &str) -> String {
     trimmed_lines.trim_end().to_owned()
 }
 
-/// 判断输入正文首词是否为 `/goal` 目标模式前缀（与引用互斥）。
-/// 严格要求 `/` 后紧邻非空白命令名，与前端 `/^\/([^\s]+)/` 及 `antigravity::strip_leading_goal_command` 保持一致。
+/// 提取输入正文句首 `/` 命令名（不含前导 `/`），供 `/goal` 目标模式互斥判定与句首 `/skill` 引用排布共用：
+/// 严格要求 `/` 后紧邻非空白命令名，避免将 `"/ hello"`、`"/\nhello"` 误判为斜杠命令，
+/// 与前端 `/^\/([^\s]+)/` 及 `antigravity::strip_leading_goal_command` 保持一致。
 /// 同步核对：assets/harness/features/quotes/model.js（isLeadingSlashSkillPrompt）。
-pub(crate) fn is_goal_slash_prompt(prompt: &str) -> bool {
-    let trimmed = prompt.trim_start();
-    let Some(rest) = trimmed.strip_prefix('/') else {
-        return false;
-    };
+pub(crate) fn leading_slash_command(prompt: &str) -> Option<&str> {
+    let rest = prompt.trim_start().strip_prefix('/')?;
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        return false;
+        return None;
     }
-    let cmd = rest.split_whitespace().next().unwrap_or("");
-    cmd.eq_ignore_ascii_case("goal")
-}
-
-/// 判断输入正文是否以可附带引用的句首 `/` 技能或指令开头（排除 `/goal` 目标模式）。
-/// 严格要求 `/` 后紧邻非空白命令名，避免将 `"/ hello"`、`"/\nhello"` 误判为技能命令。
-/// 同步核对：assets/harness/features/quotes/model.js（isLeadingSlashSkillPrompt）。
-pub(crate) fn is_leading_slash_skill_prompt(prompt: &str) -> bool {
-    let trimmed = prompt.trim_start();
-    let Some(rest) = trimmed.strip_prefix('/') else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let cmd = rest.split_whitespace().next().unwrap_or("");
-    !cmd.is_empty() && !cmd.eq_ignore_ascii_case("goal")
+    rest.split_whitespace().next().filter(|cmd| !cmd.is_empty())
 }
 
 /// 将句首 `/skill` 首词与后续非空正文之间的非常规空白（如 `\n`、`\n\n`、`\t`、多空格）规整为单空格，
 /// 返回 `(规整后文本, 原始分隔空白)`，与 Claude 原生 `<command-name>/<command-args>` 空白规整一致。
 fn collapse_slash_skill_head(text: &str) -> Option<(String, String)> {
-    if !is_leading_slash_skill_prompt(text) {
+    if !leading_slash_command(text).is_some_and(|cmd| !cmd.eq_ignore_ascii_case("goal")) {
         return None;
     }
     let cmd_start = text.len() - text.trim_start().len();
@@ -1389,7 +1367,9 @@ fn restore_collapsed_slash_text(collapsed_text: &str, sep: &str) -> Option<Strin
 /// 仅在直接哈希与 `collapsed_hash` 均未命中时展开回双换行形态并经 SHA-256 精确核验。
 fn expand_claude_collapsed_slash_skill(normalized: &str) -> Option<String> {
     let (head, rest) = normalized.split_once(' ')?;
-    if !is_leading_slash_skill_prompt(head) || head.contains('\n') {
+    if !leading_slash_command(head).is_some_and(|cmd| !cmd.eq_ignore_ascii_case("goal"))
+        || head.contains('\n')
+    {
         return None;
     }
     let trimmed_rest = rest.trim_start();
@@ -1429,10 +1409,11 @@ pub(crate) fn assemble_message_with_cross_project_paths(
     let pure_prompt = normalize_for_hash(raw_prompt);
     // 用户要求（2026-12-08）：去除“斜杠命令暂不支持附带引用”限制与提示，使用技能及句首 `/` 指令均可正常附带引用，
     // 仅 `/goal` 目标模式与引用互斥。
-    if is_goal_slash_prompt(&pure_prompt) {
+    let leading_cmd = leading_slash_command(&pure_prompt);
+    if leading_cmd.is_some_and(|cmd| cmd.eq_ignore_ascii_case("goal")) {
         return Err(ApiError::new(400, "目标模式暂不支持携带引用内容"));
     }
-    let prompt_first = is_leading_slash_skill_prompt(&pure_prompt);
+    let prompt_first = leading_cmd.is_some();
 
     let mut top_quotes: Vec<QuotedReferenceInput> = Vec::new();
     let mut inline_quotes: Vec<QuotedReferenceInput> = Vec::new();
@@ -1995,7 +1976,9 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
                 return true;
             }
         }
-    } else if is_leading_slash_skill_prompt(&normalized) {
+    } else if leading_slash_command(&normalized)
+        .is_some_and(|cmd| !cmd.eq_ignore_ascii_case("goal"))
+    {
         // 兼容句首 `/skill` 带引用时的「提问在前、引用在后」组装形态（含 Claude 裸技能单空格规整）。
         // 先基于未展开原文检查是否已具备「句首 /skill 正文 + 尾部引用块」结构；仅未命中时再回退展开，
         // 避免把带参消息（如 `/fai-ops > 检查这段\n\n> [AI] 内容`）误展开为裸技能而错判手动标题 `/fai-ops`。
@@ -3266,8 +3249,11 @@ mod tests {
         )
         .unwrap();
         let mut resolved_map = HashMap::new();
-        resolved_map.insert("src/alias.rs".into(), r"E:\repo\real\impl.rs".into());
-        assembled.attach_resolved_workspace_paths(&resolved_map);
+        resolved_map.insert(
+            (None, "src/alias.rs".into()),
+            r"E:\repo\real\impl.rs".into(),
+        );
+        assembled.attach_resolved_workspace_paths_scoped(&resolved_map);
         store.register("thread-r3", assembled.entry.clone());
 
         let sanitized = store
@@ -3330,13 +3316,10 @@ mod tests {
     #[test]
     fn slash_predicates_require_adjacent_command_name_without_whitespace() {
         for not_slash_cmd in ["/ goal", "/\ngoal", "/ hello", "/\nhello", "/", "/   "] {
-            assert!(
-                !is_goal_slash_prompt(not_slash_cmd),
-                "{not_slash_cmd:?} 不应被误判为 /goal"
-            );
-            assert!(
-                !is_leading_slash_skill_prompt(not_slash_cmd),
-                "{not_slash_cmd:?} 不应被误判为句首 /skill"
+            assert_eq!(
+                leading_slash_command(not_slash_cmd),
+                None,
+                "{not_slash_cmd:?} 不应被误判为 /goal 或句首 /skill"
             );
         }
         // `/ goal` 和 `/\ngoal` 不是目标模式，应允许附带引用并按普通「引用在前、提问在后」组装。
@@ -3363,11 +3346,11 @@ mod tests {
                 .starts_with("> [AI] 上下文\n\n/\ngoal 说明一下")
         );
 
-        assert!(is_goal_slash_prompt("/goal"));
-        assert!(is_goal_slash_prompt("  /GOAL\n目标"));
-        assert!(!is_leading_slash_skill_prompt("/goal"));
-        assert!(is_leading_slash_skill_prompt("/fai-ops\n123"));
-        assert!(is_leading_slash_skill_prompt("/ns:skill\t参数"));
+        assert_eq!(leading_slash_command("/goal"), Some("goal"));
+        assert_eq!(leading_slash_command("  /GOAL\n目标"), Some("GOAL"));
+        assert!(leading_slash_command("/goal").is_some_and(|cmd| cmd.eq_ignore_ascii_case("goal")));
+        assert_eq!(leading_slash_command("/fai-ops\n123"), Some("fai-ops"));
+        assert_eq!(leading_slash_command("/ns:skill\t参数"), Some("ns:skill"));
     }
 
     #[test]
@@ -3846,5 +3829,265 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn find_matching_entry_covers_hash_and_collapsed_modes() {
+        let make_entry =
+            |hash: &str, collapsed: Option<&str>, cid: Option<&str>, ts: u64| MessageQuoteEntry {
+                hash: hash.to_owned(),
+                collapsed_hash: collapsed.map(str::to_owned),
+                collapsed_separator: None,
+                client_user_message_id: cid.map(str::to_owned),
+                prompt_line_range: None,
+                quotes: Vec::new(),
+                updated_at_ms: ts,
+            };
+        let entries = vec![
+            make_entry("h1", Some("c1"), Some("cid-1"), 1),
+            make_entry("h1", Some("c1"), Some("cid-2"), 2),
+            make_entry("h2", None, Some("cid-3"), 3),
+        ];
+        for (client_id, digest, use_collapsed, expected_ts) in [
+            (Some("cid-1"), "h1", false, Some(1)),
+            (Some("cid-miss"), "h1", false, Some(2)),
+            (None, "h1", false, Some(2)),
+            (Some("cid-1"), "c1", true, Some(1)),
+            (Some("cid-miss"), "c1", true, Some(2)),
+            (None, "c1", true, Some(2)),
+            (None, "h2", true, None),
+            (None, "missing", false, None),
+        ] {
+            let got = find_matching_entry(&entries, client_id, digest, use_collapsed)
+                .map(|entry| entry.updated_at_ms);
+            assert_eq!(got, expected_ts);
+        }
+    }
+
+    #[test]
+    fn lookup_entry_for_attach_covers_priority_and_hash_modes() {
+        let make_entry =
+            |hash: &str, collapsed: Option<&str>, cid: Option<&str>, ts: u64| MessageQuoteEntry {
+                hash: hash.to_owned(),
+                collapsed_hash: collapsed.map(str::to_owned),
+                collapsed_separator: None,
+                client_user_message_id: cid.map(str::to_owned),
+                prompt_line_range: None,
+                quotes: Vec::new(),
+                updated_at_ms: ts,
+            };
+        let mut cache = CacheState::default();
+        cache.insert(
+            "t-known".into(),
+            ThreadQuoteBucket {
+                thread_id: "t-known".into(),
+                entries: vec![make_entry("h-bucket", Some("c-bucket"), Some("cid-b"), 10)],
+                updated_at_ms: 10,
+            },
+        );
+        cache.stage_pending(
+            "cid-p".into(),
+            Some("t-known".into()),
+            make_entry("h-cid", Some("c-cid"), Some("cid-p"), 20),
+        );
+        cache.stage_pending(
+            "other-key".into(),
+            Some("t-known".into()),
+            make_entry("h-exact", Some("c-exact"), None, 30),
+        );
+        cache.stage_pending(
+            "new-key".into(),
+            None,
+            make_entry("h-unassigned", Some("c-unassigned"), None, 40),
+        );
+
+        for (tid, cid, digest, use_collapsed, expected_ts) in [
+            ("t-known", Some("cid-b"), "h-bucket", false, Some(10)),
+            ("t-known", Some("cid-b"), "c-bucket", true, Some(10)),
+            ("t-known", Some("cid-p"), "h-cid", false, Some(20)),
+            ("t-known", Some("cid-p"), "c-cid", true, Some(20)),
+            ("t-known", None, "h-exact", false, Some(30)),
+            ("t-known", None, "c-exact", true, Some(30)),
+            // 已知旧会话不得被未分配 pending 误绑
+            ("t-known", None, "h-unassigned", false, None),
+            ("t-known", None, "c-unassigned", true, None),
+            // 尚未落桶的新建会话允许未分配 pending 兜底
+            ("t-new", None, "h-unassigned", false, Some(40)),
+            ("t-new", None, "c-unassigned", true, Some(40)),
+        ] {
+            let got = cache
+                .lookup_entry_for_attach(tid, cid, digest, use_collapsed)
+                .map(|entry| entry.updated_at_ms);
+            assert_eq!(got, expected_ts);
+        }
+    }
+
+    #[test]
+    fn resolve_cached_quote_match_covers_direct_collapsed_and_expanded_paths() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        let make_entry =
+            |hash: &str, collapsed: Option<&str>, sep: Option<&str>, ts: u64| MessageQuoteEntry {
+                hash: hash.to_owned(),
+                collapsed_hash: collapsed.map(str::to_owned),
+                collapsed_separator: sep.map(str::to_owned),
+                client_user_message_id: None,
+                prompt_line_range: None,
+                quotes: Vec::new(),
+                updated_at_ms: ts,
+            };
+        let direct_entry = make_entry("d-direct", None, None, 1);
+        let sep_entry = make_entry("d-orig", Some("d-sep"), Some("\n"), 2);
+        let no_sep_entry = make_entry("d-orig2", Some("d-nosep"), None, 3);
+        let expanded_entry = make_entry("d-exp", None, None, 4);
+
+        let cases = [
+            // (digest, direct_text, restore_input, collapsed_expanded, expanded_digest, expected)
+            (
+                "d-direct",
+                "  /skill arg  ",
+                "/skill arg",
+                None,
+                None,
+                Some((1u64, "  /skill arg  ".to_owned(), None)),
+            ),
+            (
+                "d-sep",
+                "/skill arg",
+                "/skill arg",
+                Some("/skill\n\narg".to_owned()),
+                Some("d-exp"),
+                Some((2u64, "/skill\narg".to_owned(), Some("\n".to_owned()))),
+            ),
+            (
+                "d-nosep",
+                "/skill arg",
+                "/skill arg",
+                Some("/skill\n\narg".to_owned()),
+                None,
+                Some((3u64, "/skill\n\narg".to_owned(), None)),
+            ),
+            ("d-nosep", "/skill arg", "/skill arg", None, None, None),
+            (
+                "d-miss",
+                "/skill arg",
+                "/skill arg",
+                Some("/skill\n\narg".to_owned()),
+                Some("d-exp"),
+                Some((4u64, "/skill\n\narg".to_owned(), None)),
+            ),
+            ("d-miss", "/skill arg", "/skill arg", None, None, None),
+        ];
+
+        for (digest, direct_text, restore_input, collapsed_expanded, expanded_digest, expected) in
+            cases
+        {
+            let got = store
+                .resolve_cached_quote_match(
+                    digest,
+                    direct_text,
+                    restore_input,
+                    collapsed_expanded,
+                    expanded_digest,
+                    |_, target, use_collapsed| match (target, use_collapsed) {
+                        ("d-direct", false) => Some(direct_entry.clone()),
+                        ("d-sep", true) => Some(sep_entry.clone()),
+                        ("d-nosep", true) => Some(no_sep_entry.clone()),
+                        ("d-exp", false) => Some(expanded_entry.clone()),
+                        _ => None,
+                    },
+                )
+                .map(|(entry, text, sep)| (entry.updated_at_ms, text, sep));
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn attach_resolved_workspace_paths_scoped_covers_project_scope_and_fallback() {
+        let make_ws_quote = |id: &str, project_id: Option<&str>, path: &str| QuotedReferenceInput {
+            id: id.into(),
+            kind: "workspaceFile".into(),
+            role: None,
+            label: None,
+            source_message_id: None,
+            source_thread_id: None,
+            source_project_id: project_id.map(str::to_owned),
+            path: Some(path.into()),
+            line_start: None,
+            line_end: None,
+            language: None,
+            section: None,
+            repository: None,
+            location: None,
+            file_kind: Some("file".into()),
+            placement: None,
+            prompt_range: None,
+            text: String::new(),
+        };
+        let mut msg_quote = sample_message_quote("普通引用");
+        msg_quote.path = Some("src/shared.rs".into());
+        let mut assembled = assemble_message(
+            "检查文件",
+            vec![
+                make_ws_quote("q-scoped", Some("proj-a"), "src/shared.rs"),
+                make_ws_quote("q-fallback", Some("proj-b"), "src/shared.rs"),
+                make_ws_quote("q-unscoped", None, "src/shared.rs"),
+                make_ws_quote("q-only-scoped", None, "src/only_a.rs"),
+                msg_quote,
+            ],
+            None,
+        )
+        .unwrap();
+
+        // 空表不改写
+        assembled.attach_resolved_workspace_paths_scoped(&HashMap::new());
+        assert!(
+            assembled
+                .entry
+                .quotes
+                .iter()
+                .all(|q| q.resolved_path.is_none())
+        );
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            (Some("proj-a".into()), "src/shared.rs".into()),
+            r"E:\proj-a\src\shared.rs".into(),
+        );
+        resolved.insert(
+            (None, "src/shared.rs".into()),
+            r"E:\default\src\shared.rs".into(),
+        );
+        resolved.insert(
+            (Some("proj-a".into()), "src/only_a.rs".into()),
+            r"E:\proj-a\src\only_a.rs".into(),
+        );
+        assembled.attach_resolved_workspace_paths_scoped(&resolved);
+
+        let expected = [
+            ("q-scoped", Some(r"E:\proj-a\src\shared.rs")),
+            ("q-fallback", Some(r"E:\default\src\shared.rs")),
+            ("q-unscoped", Some(r"E:\default\src\shared.rs")),
+            ("q-only-scoped", None),
+        ];
+        for (id, want) in expected {
+            let got = assembled
+                .entry
+                .quotes
+                .iter()
+                .find(|q| q.id == id)
+                .and_then(|q| q.resolved_path.as_deref());
+            assert_eq!(got, want, "quote id={id}");
+        }
+        assert!(
+            assembled
+                .entry
+                .quotes
+                .iter()
+                .find(|q| q.kind == "message")
+                .and_then(|q| q.resolved_path.as_deref())
+                .is_none()
+        );
     }
 }
