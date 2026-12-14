@@ -165,3 +165,10 @@ e376f0809c2b # I4 全部单元为事件名明确标为 test.concurrent_a/b 且�
 75ddcbbb5f2c # I5 全部单元位于 build.rs（SHA-256 64 轮压缩循环），按 ARCH-R26 构建脚本各留一份
 1618d49ac824 # I1 R33-Q22 用户批准（2026-12-14 12:36）：legacy_migration::remove_path_if_exists 删除目录/文件/符号链接并返回 io::Result，isolated_inference::try_remove_dir_once 仅删非链接目录且拒绝碰文件与链接并返回 bool 重试信号，职责与安全边界截然不同
 fa377e2db7e0 # I2 R33-Q23 用户批准（2026-12-14 12:36）：lib.rs:728 与 quote_refs.rs:673 仅 1 行 serde_json::Value 非空 threadId 惯用读取链，不含业务常量或判断
+f30dcb1505b3 # I4 全部单元位于 #[cfg(test)] 模块内（wsl_python.rs:1252-1261 在 L386 后、wsl_lifecycle.rs:980-989 在 L976 后），均为 UTF-16LE 编码单测辅助函数
+7f6188fbecba # I4 全部 3 个单元位于 #[cfg(test)] 模块内（cli_wrapper.rs:428-435/486-550 在 L423 后、codex_builtin_catalog.rs:518-536 在 L378 后），均为版本排序单元测试函数
+9a5638e5a8c1 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:782-788/844-850 在 L425 后），均为路径比较键单测局部闭包
+630d1e309126 # I4 全部单元位于 #[cfg(test)] 模块内（diagnostic_log.rs:417-422 在 L352 后、paths.rs:550-555 在 L404 后），均为路径构造单测局部闭包
+564d7aed0a34 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:914-939/988-1021 在 L425 后），均为单测函数
+71e00ad7c268 # I4 全部单元位于 #[cfg(test)] 模块内（diagnostic_log.rs:415-492 在 L352 后、paths.rs:549-664 在 L404 后），均为 Cargo 测试可执行文件识别单测函数
+d81669f87007 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:779-840/843-898 在 L425 后），均为路径比较键单测函数
