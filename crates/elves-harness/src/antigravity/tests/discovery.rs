@@ -957,7 +957,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
     let conv = ag.conversation(id).await.unwrap();
     let mut reply_view = conv.view(true, "audit", None, None);
     assert_eq!(reply_view["status"]["activeFlags"], json!([]));
-    apply_waiting_requests(
+    crate::service_history::apply_waiting_requests(
         &mut reply_view,
         vec![json!({ "method": "item/tool/requestUserInput" })],
     );
@@ -969,7 +969,7 @@ async fn agy_sidebar_projects_persistent_error_rate_limit_and_exact_waiting_flag
     assert_eq!(reply_view["priority"]["attentionState"], "waiting");
 
     let mut approval_view = conv.view(true, "audit", None, None);
-    apply_waiting_requests(
+    crate::service_history::apply_waiting_requests(
         &mut approval_view,
         vec![json!({ "method": "item/fileChange/requestApproval" })],
     );

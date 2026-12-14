@@ -3088,7 +3088,7 @@ impl Antigravity {
         {
             thread["capabilities"]["supportsSteering"] = json!(rt.supports_steering);
         }
-        apply_waiting_requests(&mut thread, req_list);
+        crate::service_history::apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));

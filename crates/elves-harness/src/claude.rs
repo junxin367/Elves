@@ -674,22 +674,6 @@ fn public_requests(mut requests: Vec<Value>) -> Vec<Value> {
     requests
 }
 
-fn apply_claude_waiting_requests(view: &mut Value, requests: Vec<Value>) {
-    let requests = public_requests(requests);
-    if !requests.is_empty() {
-        let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
-        let waiting_status = json!({"type":"waiting","activeFlags":flags});
-        view["status"] = waiting_status.clone();
-        if !view["priority"].is_object() {
-            view["priority"] = json!({});
-        }
-        view["priority"]["status"] = waiting_status;
-        // 保留 waiting 执行/删除保护；网页再按请求方法选择审批或回复图标。
-        view["priority"]["attentionState"] = json!("waiting");
-    }
-    view["requests"] = json!(requests);
-}
-
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Saved {
     conversations: Conversations,

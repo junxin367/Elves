@@ -401,7 +401,10 @@ impl Antigravity {
                 None,
                 None,
             );
-            apply_waiting_requests(&mut view, waiting.get(&c.id).cloned().unwrap_or_default());
+            crate::service_history::apply_waiting_requests(
+                &mut view,
+                waiting.get(&c.id).cloned().unwrap_or_default(),
+            );
             rows.push(view);
         }
         if !rows.is_empty() && !side_entries.is_empty() {
@@ -559,7 +562,10 @@ impl Antigravity {
                 instance_fork_history_support.get(&inst_id).copied(),
                 instance_side_support.get(&inst_id).copied(),
             );
-            apply_waiting_requests(&mut view, waiting.get(&c.id).cloned().unwrap_or_default());
+            crate::service_history::apply_waiting_requests(
+                &mut view,
+                waiting.get(&c.id).cloned().unwrap_or_default(),
+            );
             rows.push(view);
         }
         let attention_by_parent = Self::aggregate_sidebar_sides(sidebar, &side_entries, &waiting);

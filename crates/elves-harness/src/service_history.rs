@@ -487,6 +487,25 @@ pub(crate) fn waiting_active_flags_from_requests(requests: &[Value]) -> Vec<&'st
     flags
 }
 
+/// 将挂起审批/提问请求统一脱敏后写入会话视图，非空时同步写入 `waiting` 状态与 `priority.attentionState`。
+pub(crate) fn apply_waiting_requests(view: &mut Value, mut requests: Vec<Value>) {
+    for request in &mut requests {
+        crate::public_sanitize::sanitize_public_request(request);
+    }
+    if !requests.is_empty() {
+        let flags = waiting_active_flags_from_requests(&requests);
+        let status = json!({ "type": "waiting", "activeFlags": flags });
+        view["status"] = status.clone();
+        if !view["priority"].is_object() {
+            view["priority"] = json!({});
+        }
+        view["priority"]["status"] = status;
+        // 保留 waiting 执行/删除保护；网页再按请求方法选择审批或回复图标。
+        view["priority"]["attentionState"] = json!("waiting");
+    }
+    view["requests"] = json!(requests);
+}
+
 /// 判断原生 `status.activeFlags` 是否包含等待审批（`waitingOnApproval`）或等待用户输入（`waitingOnUserInput`）标记。
 pub(crate) fn status_has_waiting_active_flags(status: &Value) -> bool {
     status["activeFlags"].as_array().is_some_and(|flags| {

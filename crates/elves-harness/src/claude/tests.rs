@@ -5222,7 +5222,7 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
     assert!(shown.get("_stopRequested").is_none());
     assert!(shown.get("_claudeMessage").is_none());
 
-    // 2) apply_claude_waiting_requests 与 requests_changed 必须剥离 _claude 原始请求体。
+    // 2) apply_waiting_requests 与 requests_changed 必须剥离 _claude 原始请求体。
     let raw_req = permission_request(
         &c.id,
         "req-1",
@@ -5238,7 +5238,7 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
         "内存原始请求仍保留 _claude 供 respond 使用"
     );
     let mut view = c.view();
-    apply_claude_waiting_requests(&mut view, vec![raw_req.clone()]);
+    crate::service_history::apply_waiting_requests(&mut view, vec![raw_req.clone()]);
     crate::public_sanitize::assert_no_leaked_internal_keys(
         &view,
         crate::public_sanitize::SanitizeProfile::ClaudeCompat,

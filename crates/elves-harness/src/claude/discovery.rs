@@ -677,7 +677,7 @@ impl Claude {
                     .get(row["id"].as_str().unwrap_or(""))
                     .cloned()
                     .unwrap_or_default();
-                apply_claude_waiting_requests(&mut row, row_requests);
+                crate::service_history::apply_waiting_requests(&mut row, row_requests);
                 row
             })
             .collect()
@@ -829,7 +829,7 @@ impl Claude {
                 .get(row["id"].as_str().unwrap_or(""))
                 .cloned()
                 .unwrap_or_default();
-            apply_claude_waiting_requests(&mut row, row_requests);
+            crate::service_history::apply_waiting_requests(&mut row, row_requests);
             // 用户要求共享 App 添加的项目；历史 Claude 记录中的 App 项目 ID 映射到同一目录的原生 ID。
             if let Some(project) =
                 sidebar["projects"]
@@ -960,7 +960,7 @@ impl Claude {
                 .map(|r| r.values().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
-        apply_claude_waiting_requests(&mut thread, req_list);
+        crate::service_history::apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
         thread["requestsRevision"] = json!(self.request_revision.load(Ordering::Acquire));

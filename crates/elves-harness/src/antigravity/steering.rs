@@ -277,11 +277,8 @@ impl Antigravity {
             .filter(|_| c.native_id == runtime.native_session_id)
             .and_then(|_| input_receipt::matchable_input(blocks, &c.turns))
             .filter(|expected| {
-                !c.remote_queue.messages.iter().any(|m| {
-                    m.id != message_id
-                        && matches!(m.state.as_str(), "sending" | "unknown")
-                        && super::queue_payload_matches_expected_prompt(&m.payload, &expected.text)
-                })
+                !c.remote_queue
+                    .has_conflicting_in_flight_prompt(message_id, &expected.text)
             });
         let promotion_matcher =
             input_receipt::promotion_matcher_for_blocks(blocks, exact_expected.as_ref());

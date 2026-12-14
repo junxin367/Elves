@@ -1340,23 +1340,6 @@ impl Conversation {
     }
 }
 
-pub(super) fn apply_waiting_requests(view: &mut Value, mut requests: Vec<Value>) {
-    for request in &mut requests {
-        crate::public_sanitize::sanitize_public_request(request);
-    }
-    if !requests.is_empty() {
-        let flags = crate::service_history::waiting_active_flags_from_requests(&requests);
-        let status = json!({ "type": "waiting", "activeFlags": flags });
-        view["status"] = status.clone();
-        if !view["priority"].is_object() {
-            view["priority"] = json!({});
-        }
-        view["priority"]["status"] = status;
-        view["priority"]["attentionState"] = json!("waiting");
-    }
-    view["requests"] = json!(requests);
-}
-
 /// 参与自动更新的实例：已识别可接入、在「设置 → 会话实例」里显式启用，且未开启「禁用自动升级」。
 /// Antigravity 实例默认关闭，没启用或用户已禁用自动升级的实例不替用户自动更新。
 pub(super) fn update_targets(

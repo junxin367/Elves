@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(enqueue_checked_unpausing|enqueue_checked|freeze_pending_items|find_ready_index)$
+    regex: ^(enqueue_checked_unpausing|enqueue_checked|freeze_pending_items|find_ready_index|has_conflicting_in_flight_prompt)$

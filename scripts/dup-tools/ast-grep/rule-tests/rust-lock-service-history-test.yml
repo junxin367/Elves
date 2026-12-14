@@ -13,3 +13,5 @@ invalid:
   - 'pub(crate) fn resolve_turn_items_from_slice() {}'
   - 'pub(crate) fn build_subagent_models_response(thread: &serde_json::Value, backend: &str) -> serde_json::Value { serde_json::Value::Null }'
   - 'pub(crate) fn parse_api_error_http_status(text: &str) -> Option<u16> { None }'
+  - 'pub(crate) fn apply_waiting_requests(view: &mut serde_json::Value, requests: Vec<serde_json::Value>) {}'
+  - 'fn apply_claude_waiting_requests(view: &mut serde_json::Value, requests: Vec<serde_json::Value>) {}'

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(parse_http_status_value|parse_api_error_http_status|status_has_waiting_active_flags|waiting_on_user|resolve_turn_items_from_slice|build_subagent_models_response)$
+    regex: ^(parse_http_status_value|parse_api_error_http_status|status_has_waiting_active_flags|waiting_on_user|resolve_turn_items_from_slice|build_subagent_models_response|apply_waiting_requests|apply_claude_waiting_requests)$

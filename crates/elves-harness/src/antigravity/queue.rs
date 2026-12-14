@@ -525,6 +525,20 @@ impl AntigravityQueue {
         Ok(idx)
     }
 
+    /// 判断除 `exclude_message_id` 外是否存在状态为 `sending`/`unknown` 且载荷与 `expected_text` 匹配的在途队列消息。
+    // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 /goal 规范化后双口径）。
+    pub(crate) fn has_conflicting_in_flight_prompt(
+        &self,
+        exclude_message_id: &str,
+        expected_text: &str,
+    ) -> bool {
+        self.messages.iter().any(|m| {
+            m.id != exclude_message_id
+                && matches!(m.state.as_str(), "sending" | "unknown")
+                && super::queue_payload_matches_expected_prompt(&m.payload, expected_text)
+        })
+    }
+
     pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
         let idx = self.find_ready_index(id, false, 404)?;
         Ok(self.messages[idx].clone())

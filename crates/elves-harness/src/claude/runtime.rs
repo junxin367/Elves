@@ -1674,7 +1674,10 @@ impl Claude {
         }
         if let Some(mut params) = update {
             // 将本帧挂起请求同步写入 thread 视图，避免晚于 remote/requestsChanged 发送的快照覆盖精确等待状态。
-            apply_claude_waiting_requests(&mut params["thread"], snapshot_requests);
+            crate::service_history::apply_waiting_requests(
+                &mut params["thread"],
+                snapshot_requests,
+            );
             self.publish(json!({"method":"claude/history/updated","params":params}));
             self.publish(json!({"method":"remote/sidebarChanged","params":{"threadId":id}}));
         }

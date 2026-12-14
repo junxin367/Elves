@@ -638,13 +638,9 @@ impl Antigravity {
                 .as_ref()
                 .filter(|_| c.native_id == runtime.native_session_id)
                 .and_then(|_| input_receipt::matchable_input(&dispatched_blocks, &c.turns))
-                // 另一条在途或结果未知的队列消息也可能迟到落盘；同文时仍由原 ACP 请求确认（同时兼容原串与 `/goal` 规范化后双口径）。
                 .filter(|expected| {
-                    !c.remote_queue.messages.iter().any(|m| {
-                        m.id != client_msg_id
-                            && matches!(m.state.as_str(), "unknown" | "sending")
-                            && queue_payload_matches_expected_prompt(&m.payload, &expected.text)
-                    })
+                    !c.remote_queue
+                        .has_conflicting_in_flight_prompt(client_msg_id, &expected.text)
                 });
             (
                 transcript_origin,
