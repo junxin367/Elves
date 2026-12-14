@@ -1585,13 +1585,13 @@ test("本地附件验证保留文件、嵌套目录和空目录，拒绝越界�
   assert.throws(() => validateLocalInputs([large]), /12 MiB/);
 });
 
-test("普通浏览器没有本机文件入口，同源客户端侧边页可复用原生入口", () => {
+test("普通网页无本机附件入口，本机窗口使用注入的原生入口", () => {
   const previous = globalThis.window;
   try {
     globalThis.window = { __TAURI__: { core: { invoke() {} } } };
     assert.equal(localInputBridge(), null);
     const bridge = { pick() {}, paste() {} };
-    globalThis.window = { parent: { __ELVES_LOCAL_INPUTS__: bridge } };
+    globalThis.window = { __ELVES_LOCAL_INPUTS__: bridge };
     assert.equal(localInputBridge(), bridge);
   } finally {
     if (previous === undefined) delete globalThis.window;

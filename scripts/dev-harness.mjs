@@ -340,8 +340,7 @@ const server = createServer(async (req, res) => {
     fail(res, 404, "调试入口不存在");
     return;
   }
-  const sideThreadPanel = url.pathname === "/side-thread";
-  const file = files.get(sideThreadPanel ? "/" : url.pathname) || recoveryFiles.get(url.pathname);
+  const file = files.get(url.pathname) || recoveryFiles.get(url.pathname);
   if (!file && url.pathname !== "/app-resources.json") {
     fail(res, 404, "调试入口不存在");
     return;
@@ -349,13 +348,7 @@ const server = createServer(async (req, res) => {
   try {
     const body = url.pathname === "/app-resources.json" ? await appResourcesBody() : await staticBody(url.pathname, file);
     const contentType = url.pathname === "/app-resources.json" ? "application/json; charset=utf-8" : file[1];
-    const panelHeaders = sideThreadPanel
-      ? {
-          "x-frame-options": "SAMEORIGIN",
-          "content-security-policy": securityHeaders["content-security-policy"].replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
-        }
-      : {};
-    res.writeHead(200, { ...securityHeaders, ...panelHeaders, "content-type": contentType, "content-length": body.length });
+    res.writeHead(200, { ...securityHeaders, "content-type": contentType, "content-length": body.length });
     res.end(req.method === "HEAD" ? undefined : body);
   } catch {
     fail(res, 500, "无法读取网页源码，请确认在完整的 Elves 工作区中运行");

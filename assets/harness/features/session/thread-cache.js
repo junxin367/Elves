@@ -565,7 +565,7 @@ export function sidebarSnapshot(value) {
   const projects = value.projects.filter(project => !project.synthetic);
   const projectIds = new Set(projects.map(project => project.id));
   const displayThread = item => {
-    // 用户要求占用和后台执行均由本次原生读取确认；冷启动缓存不能恢复旧锁、旧后台任务或 iframe 状态投影。
+    // 用户要求占用和后台执行均由本次原生读取确认；冷启动缓存不能恢复旧锁、旧后台任务或旧面板状态。
     // 同时标记 statusUnverified，防止冷启动缓存或 mergeIncompleteSidebar 合并的旧条目在状态优先排序中被误判为空闲已读。
     const {
       status,

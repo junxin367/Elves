@@ -3,7 +3,7 @@ import { setDiagnosticSink } from "./diagnostics.js";
 
 const subscribers = new Map();
 // 按端口追踪在途 WS 只读 RPC、已上报的有效双通道配置及是否曾提交已知测速，
-// 既防止新标签/侧边 iframe 冷启动 null 或占位 unknown 冲掉活跃配置/测速，又允许已测速端口主动重置。
+// 防止新连接的端口用冷启动 null 或占位 unknown 冲掉活跃配置/测速，仍允许已测速端口主动重置。
 const portRpcs = new Map();
 const portConfigs = new Set();
 const portMeasured = new Set();

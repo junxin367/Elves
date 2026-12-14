@@ -33,7 +33,7 @@ export function createReceiptFixture({ doc, createWindow, side, refresh, session
   const controls = receiptControls(doc);
   const { queuedArea, pendingArea } = controls.aux;
   const window = createWindow(doc);
-  window.location = new URL(side ? `http://127.0.0.1:45222/side-thread#thread=${side}` : "http://127.0.0.1:45222/");
+  window.location = new URL("http://127.0.0.1:45222/");
   const requests = [];
   const refreshes = [];
   const clearedDrafts = [];

@@ -2481,7 +2481,7 @@ test("后台图标只接受原生任务明细或摘要，空明细撤下旧摘�
   h.api.dispose();
 });
 
-test("父会话的回复不会盖住侧边审批，未知等待保留综合提示且 iframe 不能自选图标", () => {
+test("父会话的回复不会盖住侧边审批，未知等待保留综合提示且忽略面板上报的图标", () => {
   const item = { requests: [{ method: "remote/requestUserInputAsync" }], sideThreadAttention: { waiting: true, approval: true } };
   assert.deepEqual(sessionStatusPresentation(item), { state: "approval", label: "等待你的回复或审批", icon: "textCheck" });
   item.sideThreadAttention = { waiting: true, reply: true };

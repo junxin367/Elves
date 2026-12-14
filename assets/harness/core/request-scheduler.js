@@ -1,9 +1,8 @@
 // 统一前端请求优先级调度器与在途只读去重：
 // - P0（核心读取 thread/history/turnIndex/turnsAround/hydrateOutput、用户主动写操作、会话鉴权/回执）：直通不排队，且在途时暂停低优 P2/P3 新派发让路；
 // - P1（当前会话必要辅助：定时消息、权限、模型、队列、Fast）：核心之后派发；
-// - P2（界面辅助：关联会话、open-in、skills、侧栏、统计、额度）：HTTP 降级路径限并发 <= 2（侧边 iframe <= 1）；
+// - P2（界面辅助：关联会话、open-in、skills、侧栏、统计、额度）：HTTP 辅助请求总并发 <= 2（侧边面板合计 <= 1）；
 // - P3（后台低优与轮询）：空闲时派发；
-// - 同源多 iframe 经 window.top 共享并发计数，防止多标签叠加挤爆 HTTP/1.1 6 连接池；
 // - 同参数无副作用只读请求在途去重，支持多调用方各自独立 AbortSignal（仅全员取消才中止底层请求）。
 
 import { abortError } from "../channels.js";
@@ -42,44 +41,16 @@ export function classifyApiPriority(path, { resourcePriority = "foreground" } = 
   return REQUEST_PRIORITY.P2;
 }
 
-function attachHostSchedulerMethods(coord) {
-  coord.drain = () => drainQueue(coord);
-  coord.clearYield = () => {
-    if (coord.yieldTimer != null) {
-      clearTimeout(coord.yieldTimer);
-      coord.yieldTimer = null;
-    }
-  };
-  coord.scheduleYield = delayMs => {
-    if (coord.yieldTimer != null) return;
-    coord.yieldTimer = setTimeout(() => {
-      coord.yieldTimer = null;
-      drainQueue(coord);
-    }, delayMs);
-  };
-}
-
-function createSharedCoordinator(hostWindow = null) {
-  const coord = {
-    hostWindow,
-    p0Active: 0,
-    auxActive: 0,
-    sideAuxActive: 0,
-    yieldUntil: 0,
-    queue: [],
-    yieldTimer: null,
-    mutationEpoch: 0,
-    drain: null,
-    clearYield: null,
-    scheduleYield: null,
-  };
-  if (!hostWindow || hostWindow === (globalThis.window || globalThis)) {
-    attachHostSchedulerMethods(coord);
-  }
-  return coord;
-}
-
-const localCoordinator = createSharedCoordinator(globalThis.window || globalThis);
+// 主会话、侧边会话与子智能体共用当前文档的模块实例，不向其他窗口共享计数或定时器。
+const localCoordinator = {
+  p0Active: 0,
+  auxActive: 0,
+  sideAuxActive: 0,
+  yieldUntil: 0,
+  queue: [],
+  yieldTimer: null,
+  mutationEpoch: 0,
+};
 const inFlightReads = new Map();
 const localActiveReleases = new Set();
 const localPendingEntries = new Set();
@@ -112,52 +83,17 @@ export function promoteScheduledSignal(signal, nextPriority) {
   for (const promoter of [...set]) promoter.promote(nextPriority);
 }
 
-function getCoordinator() {
-  try {
-    const top = globalThis.window?.top;
-    if (top && top !== globalThis.window && top.location?.origin === globalThis.location?.origin) {
-      if (!top.__elvesHttpScheduler) top.__elvesHttpScheduler = createSharedCoordinator(top);
-      return top.__elvesHttpScheduler;
-    }
-  } catch {
-    // 跨域或受限沙箱环境自动退回本窗口独立调度器。
-  }
-  if (globalThis.window) {
-    if (!globalThis.window.__elvesHttpScheduler) {
-      globalThis.window.__elvesHttpScheduler = localCoordinator;
-    } else if (!globalThis.window.__elvesHttpScheduler.scheduleYield) {
-      // 主窗口接管由子 iframe 先行初始化的 coordinator，确保 yieldTimer 闭包常驻主窗口 realm。
-      attachHostSchedulerMethods(globalThis.window.__elvesHttpScheduler);
-    }
-    return globalThis.window.__elvesHttpScheduler;
-  }
-  return localCoordinator;
-}
-
 export function getReadMutationEpoch() {
-  return getCoordinator().mutationEpoch || 0;
+  return localCoordinator.mutationEpoch;
 }
 
 export function bumpReadMutationEpoch() {
-  const coord = getCoordinator();
-  coord.mutationEpoch = (coord.mutationEpoch || 0) + 1;
-  return coord.mutationEpoch;
+  return ++localCoordinator.mutationEpoch;
 }
 
 function clearYieldTimer(coord) {
-  if (typeof coord.clearYield === "function") {
-    try {
-      coord.clearYield();
-      return;
-    } catch {}
-  }
   if (coord.yieldTimer != null) {
-    const timerHost = coord.hostWindow || globalThis;
-    try {
-      timerHost.clearTimeout(coord.yieldTimer);
-    } catch {
-      clearTimeout(coord.yieldTimer);
-    }
+    clearTimeout(coord.yieldTimer);
     coord.yieldTimer = null;
   }
 }
@@ -195,7 +131,7 @@ function drainQueue(coord) {
     progressed = false;
     for (let i = 0; i < coord.queue.length; i++) {
       const entry = coord.queue[i];
-      if (entry.canceled || entry.granted || isWindowClosed(entry.ownerWindow)) {
+      if (entry.canceled || entry.granted) {
         coord.queue.splice(i, 1);
         progressed = true;
         break;
@@ -210,7 +146,7 @@ function drainQueue(coord) {
       try {
         entry.grant();
       } catch {
-        // 所属 iframe 上下文若已释放，立即回退占用的并发计数防止槽位永久泄漏。
+        // 请求交接失败时归还计数，避免阻塞后续排队请求。
         coord.auxActive = Math.max(0, coord.auxActive - 1);
         if (entry.isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
       }
@@ -221,17 +157,10 @@ function drainQueue(coord) {
   if (yieldingForP0 && coord.queue.some(item => !item.canceled && !item.granted && item.priority >= REQUEST_PRIORITY.P2)) {
     if (coord.yieldTimer == null) {
       const delayMs = Math.max(10, coord.yieldUntil - Date.now());
-      // 优先通过宿主窗口（window.top）安装的 scheduleYield 回调挂定时器，避免子 iframe 闭包滞留或被回收。
-      if (typeof coord.scheduleYield === "function") {
-        coord.scheduleYield(delayMs);
-      } else {
-        const timerHost = coord.hostWindow || globalThis;
-        const schedule = typeof timerHost?.setTimeout === "function" ? timerHost.setTimeout.bind(timerHost) : setTimeout;
-        coord.yieldTimer = schedule(() => {
-          coord.yieldTimer = null;
-          (coord.drain || (() => drainQueue(coord)))();
-        }, delayMs);
-      }
+      coord.yieldTimer = setTimeout(() => {
+        coord.yieldTimer = null;
+        drainQueue(coord);
+      }, delayMs);
     }
   } else {
     clearYieldTimer(coord);
@@ -241,7 +170,7 @@ function drainQueue(coord) {
 function trackRelease(release) {
   let called = false;
   // 必须将带 called 幂等守卫的包装函数本身存入 localActiveReleases，
-  // 防止 pagehide 强回收与在途请求 finally { releaseSlot() } 双重扣减跨 iframe 共享并发计数。
+  // 防止 pagehide 强回收与在途请求 finally { releaseSlot() } 重复扣减同一槽位。
   const guarded = () => {
     if (called) return;
     called = true;
@@ -257,7 +186,7 @@ let localWindowUnloaded = false;
 
 function releaseLocalWindowResources() {
   localWindowUnloading = true;
-  const coord = getCoordinator();
+  const coord = localCoordinator;
   for (const entry of [...localPendingEntries]) {
     localPendingEntries.delete(entry);
     entry.canceled = true;
@@ -283,7 +212,7 @@ function releaseLocalWindowResources() {
 }
 
 if (typeof globalThis.window?.addEventListener === "function") {
-  // 侧边 iframe 被销毁或整页离开时强制归还本窗口占用的共享并发槽位与排队项，避免拖死主窗口调度；
+  // 整页离开时归还本页并发槽位并取消排队请求；
   // 同步支持移动浏览器/WebView 的 pagehide → visibilitychange(hidden=false) 与 pageshow 回前台恢复路径，
   // 仅真正 unload 后的窗口保持永久拒收。
   globalThis.window.addEventListener("pagehide", releaseLocalWindowResources);
@@ -315,7 +244,7 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   if (localWindowUnloading || localWindowUnloaded || isWindowClosed(globalThis.window)) {
     return Promise.reject(abortError("窗口已卸载"));
   }
-  const coord = getCoordinator();
+  const coord = localCoordinator;
   const grantP0Release = () => {
     coord.p0Active++;
     // P0 发出后的 250ms 内让 P2/P3 HTTP 辅助请求短暂让路，避免抢占核心切会话首包连接。
@@ -341,7 +270,6 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
     const entry = {
       priority,
       isSidePanel: !!isSidePanel,
-      ownerWindow: globalThis.window || null,
       canceled: false,
       granted: false,
       grant: null,
@@ -552,13 +480,11 @@ export function resetRequestSchedulerForTests() {
   inFlightReads.clear();
   localActiveReleases.clear();
   localPendingEntries.clear();
-  for (const coord of new Set([localCoordinator, getCoordinator()])) {
-    clearYieldTimer(coord);
-    coord.p0Active = 0;
-    coord.auxActive = 0;
-    coord.sideAuxActive = 0;
-    coord.yieldUntil = 0;
-    coord.mutationEpoch = 0;
-    coord.queue.length = 0;
-  }
+  clearYieldTimer(localCoordinator);
+  localCoordinator.p0Active = 0;
+  localCoordinator.auxActive = 0;
+  localCoordinator.sideAuxActive = 0;
+  localCoordinator.yieldUntil = 0;
+  localCoordinator.mutationEpoch = 0;
+  localCoordinator.queue.length = 0;
 }

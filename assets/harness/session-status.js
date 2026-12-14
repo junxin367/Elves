@@ -228,7 +228,7 @@ export function sessionWaitingLabel(item) {
  */
 export function normalizeSessionStatus(value) {
   if (!value || !isSessionStatusState(value.state) || typeof value.label !== "string" || !value.label || value.label.length > 256) return null;
-  // iframe 只能提供已登记的展示状态和纯文字说明，图标名称由本页决定。
+  // 只接受已登记的状态和纯文字说明，图标由本地状态映射决定。
   return { state: value.state, label: value.label, icon: stateIcons[value.state] };
 }
 

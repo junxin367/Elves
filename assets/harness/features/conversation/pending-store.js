@@ -13,19 +13,7 @@ import { queuedEditActions } from "../queue/state.js";
 // 从会话存储恢复未完成的写操作回执；校验失败时记为无效，交由恢复流程提示用户。
 export function restoreStoredPending() {
   try {
-    let raw = JSON.parse(sessionStorage.getItem(receiptStorageKey) || "null");
-    if (!raw && receiptStorageKey !== "elves-pending") {
-      // 早期同源 iframe 共用单键；只迁移未标来源、线程完全相同的旧记录，保留其它窗口的数据。
-      const legacy = JSON.parse(sessionStorage.getItem("elves-pending") || "null");
-      const entries = Array.isArray(legacy) ? legacy : legacy ? [legacy] : [];
-      raw = entries.filter(r => !r?.receiptSurface && receiptBelongsHere(r));
-      if (raw.length) {
-        sessionStorage.setItem(receiptStorageKey, JSON.stringify(raw));
-        const rest = entries.filter(r => !raw.includes(r));
-        if (rest.length) sessionStorage.setItem("elves-pending", JSON.stringify(rest.length === 1 ? rest[0] : rest));
-        else sessionStorage.removeItem("elves-pending");
-      }
-    }
+    const raw = JSON.parse(sessionStorage.getItem(receiptStorageKey) || "null");
     for (const entry of Array.isArray(raw) ? raw : raw ? [raw] : []) {
       const stored = hydrateGoalComposerRecord(entry);
       if (stored && receiptBelongsHere(stored))

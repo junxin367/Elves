@@ -1655,7 +1655,7 @@ export function mountSessionMenu({
       startPositionTracking();
     }
   });
-  // 关联整页或 PC 侧边 iframe 处于 covered 状态时，主菜单节点须冻结保留原父会话内容；
+  // 关联会话覆盖主菜单时，主菜单节点须冻结并保留原父会话内容；
   // 此时输入框仍归属当前可见会话，需独立跟踪当前会话的实时后台任务并防止断线/切换前的旧快照复燃。
   let activeBackgroundSource = null,
     activeBackgroundScope = "",
@@ -1806,7 +1806,7 @@ export function mountSessionMenu({
       if (!normalizeSessionStatus(snapshot?.displayStatus)) return;
       for (const entry of entries.values()) {
         if (!accepts(entry) || !entry.snapshot?.data.sideThreads.some(item => item.id === threadId)) continue;
-        // iframe 的实时状态先于在途目录读取；推进本页代次，迟到旧快照不能把新图标回退。
+        // 面板的实时状态优先于在途目录读取；推进本页代次，迟到旧快照不能把新图标回退。
         ++entry.revision;
         entry.request?.controller?.abort();
         entry.request = null;

@@ -94,7 +94,7 @@ function sharedStream() {
       item.reject(error);
     }
   };
-  // PC / WebView2 / 侧边 iframe 在 SharedWorker 模式下通过 MessagePort 复用单一 /api/events/ws 承载只读查询，
+  // 支持 SharedWorker 的工作区通过 MessagePort 复用单一 /api/events/ws 承载只读查询，
   // 断连、离线（含离线防抖期）或回落直连时立即撤销桥接并把在途请求平滑回落 HTTP。
   const unregisterRpcBridge = setReadOverWsBridge((action, payload, signal) => {
     if (closed || fallback || !online || offlineTimer != null || !workerRpcSupported || readyState !== READY_STATE.OPEN) {

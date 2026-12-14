@@ -43,7 +43,7 @@ import { connect, reconnectChangedAuthorization } from "./features/session/lifec
 import { installNativeProjectListener, openPendingNativeProject } from "./features/session/native-projects.js";
 import { handleInitialConnectionError, requireAuthentication, showLogin } from "./features/session/login.js";
 import { installPageLifecycle, retryConnectionRecovery } from "./features/session/page-lifecycle.js";
-import { applyWorkspaceWindowMode, installSidePanelMessageListener } from "./features/session/side-panel.js";
+import { applyWorkspaceWindowMode, installSidePanelLifecycle } from "./features/session/side-panel.js";
 import { shell } from "./features/shell.js";
 import { installSidebarPreferenceSync } from "./features/sidebar/actions.js";
 import { restoreThreadDeletions } from "./features/sidebar/deletion-state.js";
@@ -109,7 +109,7 @@ registerAppMenuCloser(closeComposerMenus);
 installMarkdownRefresh();
 installStreamPacer({ onTick: flushStreamingTick });
 installNotificationOpenListener();
-installSidePanelMessageListener();
+installSidePanelLifecycle();
 installPageLifecycle();
 installNativeProjectListener();
 postPlatformMessage("ready");

@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph FrontendTransport["前端调度与多路复用层 (assets/harness/)"]
-        ReqSched["RequestScheduler (P0-P3 优先级 · 去重 · 跨 iframe 限流)"]
+        ReqSched["RequestScheduler (P0-P3 优先级 · 去重 · 同文档面板共享限流)"]
         SharedW["SharedWorker elves-events-v4 (移动/受限环境直连)"]
         WsFast["Read-Over-WS 快车道 (/api/events/ws?bin=1 · 6 字节 gzip)"]
         HttpMedia["HTTP 写/回落与媒体流 (413/429 回落 · 4 MiB Range)"]
@@ -114,10 +114,10 @@ Harness 不提供代理设置和会话管理页面或管理 API；代理管理�
 
 ```mermaid
 flowchart LR
-    subgraph Client["前端工作区 (主窗口 / 侧边 iframe / 移动端)"]
+    subgraph Client["前端工作区 (PC 同文档面板 / 移动端整页)"]
         UI["业务模块 (api.js / session-files.js / session-tools.js)"]
-        Sched["RequestScheduler (P0 核心直通 · P1-P3 分级 · 在途去重 · 跨 iframe 限流)"]
-        Worker["SharedWorker elves-events-v4 (多标签/iframe 共享单 WS · FIFO 解码链)"]
+        Sched["RequestScheduler (P0 核心直通 · P1-P3 分级 · 在途去重 · 同文档限流)"]
+        Worker["SharedWorker elves-events-v4 (同源标签共享单 WS · FIFO 解码链)"]
         VideoUI["媒体播放器 (弹窗打开卸载页内流 · 关窗恢复进度)"]
     end
 
@@ -153,7 +153,7 @@ flowchart LR
 
 | 层级 | 关键机制 | 已落地参数与边界 |
 | --- | --- | --- |
-| 前端请求调度 (`core/request-scheduler.js`) | P0–P3 四级优先级、同参数在途只读去重、多调用方独立 `AbortSignal`、跨 iframe 经 `window.top` 协调槽位 | P0（`thread` / `history` / `session` / 写操作 / 回执）直通且让 P2/P3 让路；HTTP 降级路径 P2 限并发 `<= 2`（侧边 iframe `<= 1`） |
+| 前端请求调度 (`core/request-scheduler.js`) | P0–P3 四级优先级、同参数在途只读去重、多调用方独立 `AbortSignal`、同文档面板共用调度实例 | P0（`thread` / `history` / `session` / 写操作 / 回执）直通且让 P2/P3 让路；HTTP 辅助请求总并发 `<= 2`（侧边面板共占 `<= 1`） |
 | 共享连接与只读快车道 (`events-client.js` / `events-worker.js` / `channels.js`) | `SharedWorker (elves-events-v4)` 复用单条 `/api/events/ws?bin=1`（不支持时自动直连）；覆盖 `/api/read/*`、`/api/workspace/*`、只读 `/api/settings/*` | 单连接最多 `32` 路在途只读 RPC；前端取消发 `rpcCancel` 穿透中止后端任务；遇 `413` / `429` / 断连自动回落 HTTP 并经非枚举 `excludedOrigins` 规避单次故障次通道 |
 | WS 二进制 gzip 帧 (`lib.rs` / `channels.js`) | 固定 6 字节协议头 `[0x7A][0x01][inflatedLen u32 LE]` + RFC 1952 gzip；前端串行 `decodeChain` 保序解压 | `>= 4 KiB` 启用 fast gzip，`< 4 KiB` 保持明文；线上单帧上限 `1 MiB`，明文与 Zip Bomb 硬上限 `8 MiB`（超限回 `413` 改走 HTTP）；支持 `ELVES_DISABLE_WS_GZIP=1` 应急降级 |
 | HTTP/2 与隧道兼容 (`configure_http_server` / `frp_tunnel.rs`) | 本机回环、远程监听、FRP 隧道与后台服务统一开启 H1 + H2；FRP TLS 协商 ALPN `["h2", "http/1.1"]` | H1 `keep_alive(true)` + `95s` `header_read_timeout`；H2 自适应窗口 + `20s` PING / `30s` 超时 + `256` 并发流；不开 RFC 8441 Extended CONNECT 保持 WS 通用 H1 Upgrade；`request_host` 支持 `:authority` 并拒重名冲突 `Host`，`cookie_value` 合并 RFC 9113 多条 `cookie` 头 |

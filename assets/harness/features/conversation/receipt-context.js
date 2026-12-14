@@ -6,15 +6,12 @@ import { creationBackend, creationInstanceId, creationProject } from "../compose
 import { sending, setSending } from "../composer/send-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
-export function receiptSurfaceForLocation() {
-  // 同文档多实例架构下主会话与所有右侧面板共用主文档，回执归属按 payload.threadId 精确隔离。
-  return "main";
-}
-export const receiptSurface = receiptSurfaceForLocation(globalThis.location);
+// 同文档回执保留落盘来源值，实际面板归属仍按 payload.threadId 隔离。
+export const receiptSurface = "main";
 export const receiptStorageKey = "elves-pending";
 export const goalReceiptStorageKey = "elves-goal-composer-recoveries";
 export function clearStoredReceipts(scope) {
-  // 只有显式退出或换授权时才清理同源主/侧边存档；别的窗口已写入的新授权记录必须留下。
+  // 仅在显式退出或换授权时清理旧版分窗存档；保留不属于本次失效授权的记录。
   const bases = ["elves-pending", "elves-goal-composer-recoveries"];
   try {
     const keys = new Set([...bases, receiptStorageKey, goalReceiptStorageKey]);
@@ -43,9 +40,7 @@ export function clearStoredReceipts(scope) {
   }
 }
 export function receiptBelongsHere(record) {
-  return record?.receiptSurface
-    ? record.receiptSurface === receiptSurface
-    : receiptSurface === "main" || receiptSurface === `side:${record?.payload?.threadId}`;
+  return !record?.receiptSurface || record.receiptSurface === receiptSurface;
 }
 export function receiptOwnerKey(payload) {
   if (typeof payload?.threadId === "string" && payload.threadId) return JSON.stringify(["thread", payload.threadId]);

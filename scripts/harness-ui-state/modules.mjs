@@ -1061,7 +1061,6 @@ const modules = {
       goalReceiptStorageKey: () => "",
       syncReceiptActivity: noop,
       syncReceiptNotices: noop,
-      receiptSurfaceForLocation: () => "main",
       receiptStorageKey: "elves-pending",
       clearStoredReceipts: noop,
       clearReceiptActivity: noop,

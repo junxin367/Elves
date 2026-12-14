@@ -110,7 +110,7 @@ export function syncRequestedSideInput() {
   if (!focusPromptEnd(prompt)) focusPromptEditor(prompt, { intent: "passive-restore", requireFocusGuard: false });
 }
 // 页面可见性与离开事件：结束主页面与所有同文档侧边会话面板的查看租约，并取消待消费的手机侧边聚焦请求。
-export function installSidePanelMessageListener() {
+export function installSidePanelLifecycle() {
   for (const type of ["pointerdown", "keydown", "visibilitychange"])
     document.addEventListener(
       type,

@@ -1473,7 +1473,7 @@ test("统一请求调度器与 WS 只读快车道：P0 抢占让路、在途去�
   await assert.rejects(pC, err => err?.name === "AbortError");
   assert.equal(allAborted, true, "全部订阅者取消后必须中止底层共享请求");
 
-  // 2) HTTP 并发预算：辅助请求并发上限 <= 2（侧边 iframe <= 1），P0 在途时 P2 让路。
+  // 2) HTTP 并发预算：辅助请求并发上限 <= 2（侧边面板合计 <= 1），P0 在途时 P2 让路。
   const started = [];
   const gates = [];
   const startHttp = (label, priority, isSidePanel = false) =>
@@ -2078,7 +2078,7 @@ test("四轮深审回归：trackRelease 幂等防双重扣减、共享 signal �
   scheduler.resetRequestSchedulerForTests();
 });
 
-test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavailable 标脏，且卸载窗口拒收新槽位不污染 window.top", async () => {
+test("五轮深审回归：requestRemote 尊重不可用标记，同文档调度取消旧请求并按页面状态恢复", async () => {
   const channels = await import("../../assets/harness/channels.js");
   const origLoc = globalThis.location;
   const origFetch = globalThis.fetch;
@@ -2123,97 +2123,53 @@ test("五轮深审回归：requestRemote remainingRoutes 尊重调用方 unavail
     globalThis.location = origLoc;
   }
 
-  // 2) 模拟独立 iframe 模块上下文：验证 trackRelease 幂等与 pagehide 后卸载守卫不泄漏 window.top 槽位。
-  const listeners = new Map();
-  const topWin = { location: { origin: "http://127.0.0.1:45223" }, setTimeout, clearTimeout };
-  const iframeWin = {
-    top: topWin,
-    closed: false,
-    location: { origin: "http://127.0.0.1:45223", pathname: "/side-thread" },
-    addEventListener: (name, fn) => {
-      if (!listeners.has(name)) listeners.set(name, []);
-      listeners.get(name).push(fn);
-    },
-  };
+  // 2) 同一文档隐藏时取消排队并归还槽位；回前台后旧请求的迟到释放不能唤醒新队列。
+  const page = new EventTarget();
+  const pageDocument = Object.assign(new EventTarget(), { hidden: false });
   const origWin = globalThis.window;
   const origDoc = globalThis.document;
-  const origLocIframe = globalThis.location;
-  const docListeners = new Map();
-  const fakeDoc = {
-    hidden: false,
-    addEventListener: (name, fn) => {
-      if (!docListeners.has(name)) docListeners.set(name, []);
-      docListeners.get(name).push(fn);
-    },
-  };
-  globalThis.window = iframeWin;
-  globalThis.document = fakeDoc;
-  globalThis.location = iframeWin.location;
+  globalThis.window = page;
+  globalThis.document = pageDocument;
   try {
     const freshScheduler = await import(`../../assets/harness/core/request-scheduler.js?round5=${Date.now()}`);
-    let releaseSlotFn = null;
-    await freshScheduler.runScheduledRequest({
-      priority: freshScheduler.REQUEST_PRIORITY.P2,
-      isSidePanel: true,
-      run: async (_sig, acquireSlot) => {
-        releaseSlotFn = await acquireSlot();
-      },
-    });
-    assert.equal(topWin.__elvesHttpScheduler.auxActive, 1);
-    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 1);
-    // 触发 pagehide：释放一次槽位并将本窗口置为 unloading。
-    for (const fn of listeners.get("pagehide") || []) fn();
-    assert.equal(topWin.__elvesHttpScheduler.auxActive, 0);
-    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 0);
-    // 主窗口模拟新占 1 个槽位，此时旧 iframe 的 finally 再调 releaseSlotFn() 不得误扣主窗口计数！
-    topWin.__elvesHttpScheduler.auxActive = 1;
-    topWin.__elvesHttpScheduler.sideAuxActive = 1;
-    releaseSlotFn();
-    assert.equal(topWin.__elvesHttpScheduler.auxActive, 1, "trackRelease 幂等守卫必须阻止双重扣减");
-    assert.equal(topWin.__elvesHttpScheduler.sideAuxActive, 1);
-    // 离开期间的微任务试图申请新槽位必须直接拒收，绝不污染 window.top。
-    await assert.rejects(
+    const startSide = () =>
       freshScheduler.runScheduledRequest({
-        priority: freshScheduler.REQUEST_PRIORITY.P3,
+        priority: freshScheduler.REQUEST_PRIORITY.P2,
         isSidePanel: true,
-        run: async (_sig, acquireSlot) => {
-          await acquireSlot();
-        },
-      }),
-      err => err?.name === "AbortError",
-    );
-    // 模拟移动浏览器 pagehide → visibilitychange(hidden=false) 回前台恢复（无 pageshow）：必须能重新正常申请槽位。
-    topWin.__elvesHttpScheduler.auxActive = 0;
-    topWin.__elvesHttpScheduler.sideAuxActive = 0;
-    fakeDoc.hidden = false;
-    for (const fn of docListeners.get("visibilitychange") || []) fn();
-    let resumedOk = false;
-    await freshScheduler.runScheduledRequest({
-      priority: freshScheduler.REQUEST_PRIORITY.P0,
-      run: async (_sig, acquireSlot) => {
-        const rel = await acquireSlot();
-        resumedOk = true;
-        rel();
-      },
+        run: (_sig, acquireSlot) => acquireSlot(),
+      });
+    const releaseOld = await startSide();
+    const queuedBeforeHide = assert.rejects(startSide(), { name: "AbortError" });
+    pageDocument.hidden = true;
+    page.dispatchEvent(new Event("pagehide"));
+    await queuedBeforeHide;
+    await assert.rejects(startSide(), { name: "AbortError" });
+
+    pageDocument.hidden = false;
+    pageDocument.dispatchEvent(new Event("visibilitychange"));
+    const releaseCurrent = await startSide();
+    let nextGranted = false;
+    const next = startSide().then(release => {
+      nextGranted = true;
+      release();
     });
-    assert.equal(resumedOk, true, "pagehide → visibilitychange(visible) 回前台后必须恢复 HTTP 调度");
-    // 真正触发 unload 后，即便再收到 visibilitychange 也不得恢复申请槽位。
-    for (const fn of listeners.get("unload") || []) fn();
-    for (const fn of docListeners.get("visibilitychange") || []) fn();
-    await assert.rejects(
-      freshScheduler.runScheduledRequest({
-        priority: freshScheduler.REQUEST_PRIORITY.P0,
-        run: async (_sig, acquireSlot) => {
-          await acquireSlot();
-        },
-      }),
-      err => err?.name === "AbortError",
-    );
+    releaseOld();
+    await flushMicrotasks();
+    assert.equal(nextGranted, false, "旧请求迟到释放不能扣减回前台后的侧边槽位");
+    releaseCurrent();
+    await next;
+
+    page.dispatchEvent(new Event("pagehide"));
+    await assert.rejects(startSide(), { name: "AbortError" });
+    page.dispatchEvent(new Event("pageshow"));
+    (await startSide())();
+    page.dispatchEvent(new Event("unload"));
+    pageDocument.dispatchEvent(new Event("visibilitychange"));
+    await assert.rejects(startSide(), { name: "AbortError" });
     freshScheduler.resetRequestSchedulerForTests();
   } finally {
     globalThis.window = origWin;
     globalThis.document = origDoc;
-    globalThis.location = origLocIframe;
   }
 
   // 3) 真实串联 events-worker.js + channels.js：次通道 WS 断连时，rpcResult（携带 origin & secondaryChannel）必须早于 error 抵达客户端。

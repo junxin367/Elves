@@ -218,7 +218,7 @@ test("installSessionActiveAnimationSync 单元测试：对齐星轨彗星动画�
           lifecycle: { connect: asyncNoop, reconnectChangedAuthorization: asyncNoop },
           nativeProjects: { installNativeProjectListener: noop, openPendingNativeProject: asyncNoop },
           login: { requireAuthentication: noop, showLogin: noop },
-          sidePanel: { installSidePanelMessageListener: noop },
+          sidePanel: { installSidePanelLifecycle: noop },
           sidebarActions: { installSidebarPreferenceSync: noop },
           globalInput: { installBackNavigationHandlers: noop, installGlobalInputHandlers: noop },
           pageLifecycle: { installPageLifecycle: noop, retryConnectionRecovery: noop },

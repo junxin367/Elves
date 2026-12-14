@@ -463,7 +463,6 @@ const PARTIAL_MOCK_DEFAULTS = {
     sidebarWaitingLabel: () => "",
   }),
   receiptContext: () => ({
-    receiptSurfaceForLocation: () => "web",
     receiptSurface: "web",
     goalReceiptStorageKey: "elves-goal-composer-recoveries",
     receiptOwnerKey: () => "main",
@@ -672,7 +671,7 @@ const PARTIAL_MOCK_DEFAULTS = {
     beginConnectionGrace: () => false,
   }),
   login: () => ({ showLogin: noop, requireAuthentication: noop }),
-  sidePanel: () => ({ installSidePanelMessageListener: noop }),
+  sidePanel: () => ({ installSidePanelLifecycle: noop }),
   stores: () => ({
     recoveryStore: { observe: async () => null, put: asyncNoop, remove: asyncNoop },
     readCache: { activate: asyncNoop, get: async () => null, put: asyncNoop, remove: asyncNoop },
@@ -4726,7 +4725,7 @@ test("页面可见性监听同步主页面与所有同文档侧边面板租约�
           thread: { id: "pane-side-1", serviceSide: true },
           visible: !leaving,
         });
-      sidePanelMod.installSidePanelMessageListener();
+      sidePanelMod.installSidePanelLifecycle();
       sidePanelMod.syncPaneSidePresence("pane-1", {
         threadId: "pane-side-1",
         thread: { id: "pane-side-1", serviceSide: true },
