@@ -26,21 +26,6 @@ pub(crate) const COMPLETION_MARKER: &str = "migrations/harness-storage-v1.done.j
 // 用户要求旧独立提示词优化设置仅在安装阶段迁入 shared_settings 并清理，运行时业务代码不做旧文件兼容。
 pub(crate) const LEGACY_PROMPT_OPTIMIZATION_FILE: &str = "prompt-optimize-settings.json";
 
-pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // 与旧目录迁移保持相同边界：拒绝所有 reparse point，包括非普通符号链接的 Windows 路径。
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn entry_exists(path: &Path) -> anyhow::Result<bool> {
     // 损坏链接仍是已有数据的证据；权限、磁盘及路径检查失败不能按“不存在”处理。
     match path.symlink_metadata() {
@@ -80,7 +65,7 @@ pub(crate) fn check_format_marker(directory: &Path) -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     };
     ensure!(
-        meta.is_file() && !is_link(&meta) && meta.len() <= 1024,
+        meta.is_file() && !elves_core::is_link_metadata(&meta) && meta.len() <= 1024,
         "Harness 存储格式标记无效，未覆盖数据"
     );
     let marker: Value = serde_json::from_slice(&std::fs::read(&path)?)
@@ -402,7 +387,10 @@ pub(crate) fn legacy_present(directory: &Path) -> anyhow::Result<bool> {
 
 fn lock_file(path: &Path) -> anyhow::Result<File> {
     match path.symlink_metadata() {
-        Ok(meta) => ensure!(meta.is_file() && !is_link(&meta), "存储锁路径不是普通文件"),
+        Ok(meta) => ensure!(
+            meta.is_file() && !elves_core::is_link_metadata(&meta),
+            "存储锁路径不是普通文件"
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("无法核对存储锁"),
     }
@@ -417,7 +405,7 @@ fn lock_file(path: &Path) -> anyhow::Result<File> {
 fn ensure_runtime_ready(directory: &Path) -> anyhow::Result<()> {
     match directory.join("migrations").symlink_metadata() {
         Ok(metadata) => ensure!(
-            metadata.is_dir() && !is_link(&metadata),
+            metadata.is_dir() && !elves_core::is_link_metadata(&metadata),
             "Harness 迁移目录不是普通目录"
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -948,7 +936,7 @@ fn open_connection_with_wal(
 ) -> anyhow::Result<Connection> {
     match path.symlink_metadata() {
         Ok(meta) => ensure!(
-            meta.is_file() && !is_link(&meta),
+            meta.is_file() && !elves_core::is_link_metadata(&meta),
             "Harness 数据库路径不是普通文件"
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1058,7 +1046,7 @@ pub(crate) fn read_only(directory: &Path, domain: Domain) -> anyhow::Result<Opti
     }
     let metadata = path.symlink_metadata()?;
     ensure!(
-        metadata.is_file() && !is_link(&metadata),
+        metadata.is_file() && !elves_core::is_link_metadata(&metadata),
         "Harness 数据库路径不是普通文件"
     );
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

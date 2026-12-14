@@ -15,18 +15,6 @@ const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 const MAX_IDS: usize = 4096;
 
-fn is_link_meta(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
 fn validate_uuid(sid: &str) -> anyhow::Result<String> {
     let parsed = uuid::Uuid::parse_str(sid).context("原生会话 ID 无效")?;
     ensure!(parsed.to_string() == sid, "原生会话 ID 无效");
@@ -43,7 +31,10 @@ fn safe_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
         };
         cur.push(part);
         match fs::symlink_metadata(&cur) {
-            Ok(meta) => ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除"),
+            Ok(meta) => ensure!(
+                !elves_core::is_link_metadata(&meta),
+                "会话数据包含链接或重解析点，未删除"
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -171,7 +162,10 @@ fn claude_index_mentions(data: &[u8], sid: &str) -> anyhow::Result<bool> {
 
 fn canonical_root(root: &Path) -> anyhow::Result<PathBuf> {
     let meta = fs::symlink_metadata(root).context("原生会话目录不存在，未删除")?;
-    ensure!(!is_link_meta(&meta), "原生会话目录是符号链接，未删除");
+    ensure!(
+        !elves_core::is_link_metadata(&meta),
+        "原生会话目录是符号链接，未删除"
+    );
     ensure!(meta.is_dir(), "原生会话目录不存在，未删除");
     Ok(elves_core::strip_verbatim_prefix(
         &fs::canonicalize(root)?,
@@ -194,7 +188,10 @@ fn collect_tree(
         let rel = rel_slash(&child, root)?;
         let safe_child = safe_path(root, &rel)?;
         let meta = fs::symlink_metadata(&safe_child)?;
-        ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除");
+        ensure!(
+            !elves_core::is_link_metadata(&meta),
+            "会话数据包含链接或重解析点，未删除"
+        );
         if meta.is_dir() {
             collect_tree(root, &safe_child, files, directories, file_counter)?;
         } else {
@@ -220,7 +217,7 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
         let Ok(meta) = fs::symlink_metadata(&dir_path) else {
             continue;
         };
-        if is_link_meta(&meta) || !meta.is_dir() {
+        if elves_core::is_link_metadata(&meta) || !meta.is_dir() {
             continue;
         }
         let candidate = dir_path.join(&target_name);
@@ -257,7 +254,7 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
             let Ok(meta) = fs::symlink_metadata(&dir) else {
                 continue;
             };
-            if is_link_meta(&meta) || !meta.is_dir() {
+            if elves_core::is_link_metadata(&meta) || !meta.is_dir() {
                 continue;
             }
             paths.push(rel_slash(&dir.join(sid), &root)?);
@@ -321,7 +318,10 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
             continue;
         }
         let meta = fs::symlink_metadata(&target)?;
-        ensure!(!is_link_meta(&meta), "会话数据包含链接或重解析点，未删除");
+        ensure!(
+            !elves_core::is_link_metadata(&meta),
+            "会话数据包含链接或重解析点，未删除"
+        );
         if meta.is_dir() {
             collect_tree(
                 &root,

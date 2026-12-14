@@ -237,7 +237,7 @@ pub(crate) fn safe_descendant_path_strict(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("无法读取原生路径元数据：{err}")),
         };
-        if is_symlink_or_reparse(&meta) {
+        if elves_core::is_link_metadata(&meta) {
             return Err("原生路径包含符号链接或重解析点".into());
         }
         if idx + 1 < components.len() && !meta.is_dir() {

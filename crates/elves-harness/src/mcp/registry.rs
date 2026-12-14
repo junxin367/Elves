@@ -24,7 +24,7 @@ fn lock_registry(state_dir: &Path) -> Result<File, McpError> {
     fs::create_dir_all(state_dir).map_err(|_| McpError::new(503, "无法创建统一 MCP 仓库目录"))?;
     let lock_path = state_dir.join(REGISTRY_LOCK);
     if let Ok(meta) = lock_path.symlink_metadata()
-        && (!meta.is_file() || crate::storage::is_link(&meta))
+        && (!meta.is_file() || elves_core::is_link_metadata(&meta))
     {
         return Err(McpError::new(403, "统一 MCP 仓库锁路径无效"));
     }
@@ -44,7 +44,7 @@ fn read_unlocked(state_dir: &Path) -> Result<(RegistryDocument, String), McpErro
     let path = registry_path(state_dir);
     let (bytes, exists) = match fs::symlink_metadata(&path) {
         Ok(meta) => {
-            if crate::storage::is_link(&meta)
+            if elves_core::is_link_metadata(&meta)
                 || !meta.is_file()
                 || meta.len() > MAX_REGISTRY_BYTES as u64
             {

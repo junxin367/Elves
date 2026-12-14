@@ -81,18 +81,6 @@ fn identity(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
 fn safe(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
     let mut result = root.to_path_buf();
     for part in Path::new(relative).components() {
@@ -101,7 +89,10 @@ fn safe(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
         };
         result.push(part);
         match fs::symlink_metadata(&result) {
-            Ok(meta) => ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除"),
+            Ok(meta) => ensure!(
+                !elves_core::is_link_metadata(&meta),
+                "会话数据包含链接或重解析点，未删除"
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -631,7 +622,10 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
     }
 
     let root_meta = fs::symlink_metadata(root_dir)?;
-    ensure!(!link(&root_meta), "会话数据包含链接或重解析点，未删除");
+    ensure!(
+        !elves_core::is_link_metadata(&root_meta),
+        "会话数据包含链接或重解析点，未删除"
+    );
     ensure!(root_meta.is_dir(), "会话目录状态异常，未删除");
     let root_readonly = root_meta.permissions().readonly();
     let mut hasher = Sha256::new();
@@ -692,7 +686,10 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
             );
             let child_path = entry.path();
             let meta = fs::symlink_metadata(&child_path)?;
-            ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+            ensure!(
+                !elves_core::is_link_metadata(&meta),
+                "会话数据包含链接或重解析点，未删除"
+            );
             let child_rel = if rel_prefix.is_empty() {
                 name
             } else {
@@ -729,7 +726,10 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
     }
 
     let root_meta = fs::symlink_metadata(root_dir)?;
-    ensure!(!link(&root_meta), "会话数据包含链接或重解析点，未删除");
+    ensure!(
+        !elves_core::is_link_metadata(&root_meta),
+        "会话数据包含链接或重解析点，未删除"
+    );
     ensure!(root_meta.is_dir(), "会话目录状态异常，未删除");
     let root_readonly = root_meta.permissions().readonly();
     let mut hasher = Sha256::new();
@@ -786,7 +786,7 @@ fn resolve_scope(
     }
     normalized_extras.sort();
     ensure!(
-        !link(&fs::symlink_metadata(root)?),
+        !elves_core::is_link_metadata(&fs::symlink_metadata(root)?),
         "原生数据根目录是链接，未删除"
     );
     let root = root.canonicalize()?;
@@ -1032,7 +1032,10 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
-        ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+        ensure!(
+            !elves_core::is_link_metadata(&meta),
+            "会话数据包含链接或重解析点，未删除"
+        );
         if meta.is_dir() {
             let digest = scan_brain_tree(&path, &mut total_files)?;
             plan.brain_trees.insert(relative.clone(), digest);
@@ -1237,7 +1240,10 @@ fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    ensure!(!link(&meta), "暂存清理目录包含链接或重解析点，停止清理");
+    ensure!(
+        !elves_core::is_link_metadata(&meta),
+        "暂存清理目录包含链接或重解析点，停止清理"
+    );
     if !meta.is_dir() {
         remove_isolated_file(dir, &meta)?;
         return Ok(());
@@ -1252,7 +1258,7 @@ fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
             Err(err) => return Err(err.into()),
         };
         ensure!(
-            !link(&child_meta),
+            !elves_core::is_link_metadata(&child_meta),
             "暂存清理目录包含链接或重解析点，停止清理"
         );
         if child_meta.is_dir() {
@@ -1320,7 +1326,7 @@ pub(crate) fn sweep_stale_trash(root: &Path) {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return;
     };
-    if !root_meta.is_dir() || link(&root_meta) {
+    if !root_meta.is_dir() || elves_core::is_link_metadata(&root_meta) {
         return;
     }
     let Ok(canonical_root) = root.canonicalize() else {
@@ -1336,7 +1342,7 @@ pub(crate) fn sweep_stale_trash(root: &Path) {
         let Ok(trash_meta) = fs::symlink_metadata(&trash_root) else {
             return;
         };
-        if !trash_meta.is_dir() || link(&trash_meta) {
+        if !trash_meta.is_dir() || elves_core::is_link_metadata(&trash_meta) {
             return;
         }
         let Ok(entries) = fs::read_dir(&trash_root) else {
@@ -1421,7 +1427,7 @@ impl StagingGuard {
         let trash_root = safe(root, TRASH_ROOT_DIR)?;
         fs::create_dir_all(&trash_root)?;
         ensure!(
-            !link(&fs::symlink_metadata(&trash_root)?),
+            !elves_core::is_link_metadata(&fs::symlink_metadata(&trash_root)?),
             "暂存清理目录包含链接或重解析点，未删除"
         );
         let nonce = uuid::Uuid::new_v4().to_string();
@@ -1536,7 +1542,10 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
             continue;
         }
         let meta = fs::symlink_metadata(&path)?;
-        ensure!(!link(&meta), "会话数据包含链接或重解析点，未删除");
+        ensure!(
+            !elves_core::is_link_metadata(&meta),
+            "会话数据包含链接或重解析点，未删除"
+        );
         if meta.is_dir() {
             existing_dirs.insert(relative.clone());
         } else {

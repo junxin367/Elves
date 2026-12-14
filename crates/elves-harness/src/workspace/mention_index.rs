@@ -215,7 +215,7 @@ pub(super) fn index_from_git_ls_files(
         for parent in dirs_to_check.into_iter().rev() {
             let full = root.join(parent);
             let allowed = match std::fs::symlink_metadata(&full) {
-                Ok(meta) if is_link(&meta) => {
+                Ok(meta) if elves_core::is_link_metadata(&meta) => {
                     match (std::fs::metadata(&full), std::fs::canonicalize(&full)) {
                         (Ok(target_meta), Ok(canon)) => {
                             target_meta.is_dir()
@@ -280,7 +280,7 @@ pub(super) fn index_from_git_ls_files(
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
         };
-        let is_dir = if is_link(&meta) {
+        let is_dir = if elves_core::is_link_metadata(&meta) {
             let (Ok(target_meta), Ok(canon)) =
                 (std::fs::metadata(&full), std::fs::canonicalize(&full))
             else {
@@ -395,7 +395,7 @@ pub(super) fn index_from_bfs_scan(
             let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if is_link(&meta) {
+            if elves_core::is_link_metadata(&meta) {
                 let (Ok(target_meta), Ok(canon)) = (
                     std::fs::metadata(&entry_path),
                     std::fs::canonicalize(&entry_path),

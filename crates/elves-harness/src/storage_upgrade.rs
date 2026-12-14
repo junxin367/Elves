@@ -186,7 +186,7 @@ fn regular(path: &Path) -> anyhow::Result<bool> {
     match path.symlink_metadata() {
         Ok(meta) => {
             ensure!(
-                meta.is_file() && !storage::is_link(&meta),
+                meta.is_file() && !elves_core::is_link_metadata(&meta),
                 "迁移来源不是普通文件：{}",
                 path.display()
             );
@@ -333,7 +333,7 @@ impl Pending {
             .join(format!("harness-storage-{}", self.id));
         match path.symlink_metadata() {
             Ok(metadata) => ensure!(
-                metadata.is_dir() && !storage::is_link(&metadata),
+                metadata.is_dir() && !elves_core::is_link_metadata(&metadata),
                 "升级备份路径不是普通目录"
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -386,7 +386,7 @@ impl Pending {
         while let Some(path) = parent.filter(|p| *p != root) {
             match path.symlink_metadata() {
                 Ok(meta) => ensure!(
-                    meta.is_dir() && !storage::is_link(&meta),
+                    meta.is_dir() && !elves_core::is_link_metadata(&meta),
                     "迁移目录存在符号链接或非目录"
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -748,7 +748,7 @@ fn cleanup_backup(
     );
     let metadata = directory.symlink_metadata()?;
     ensure!(
-        metadata.is_dir() && !storage::is_link(&metadata),
+        metadata.is_dir() && !elves_core::is_link_metadata(&metadata),
         "安装备份不是普通目录"
     );
     let entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
@@ -764,7 +764,9 @@ fn cleanup_backup(
             .map_err(|_| anyhow::anyhow!("备份文件名无效"))?;
         let metadata = entry.path().symlink_metadata()?;
         ensure!(
-            installer_backup_file(&name) && metadata.is_file() && !storage::is_link(&metadata),
+            installer_backup_file(&name)
+                && metadata.is_file()
+                && !elves_core::is_link_metadata(&metadata),
             "备份目录包含未知文件、子目录或链接，整批保留：{}",
             entry.path().display()
         );
@@ -790,7 +792,7 @@ fn cleanup_completed_backups(state: &Path) -> CleanupReport {
         let migrations = state.join("migrations");
         let metadata = migrations.symlink_metadata()?;
         ensure!(
-            metadata.is_dir() && !storage::is_link(&metadata),
+            metadata.is_dir() && !elves_core::is_link_metadata(&metadata),
             "迁移目录不是普通目录"
         );
         for entry in std::fs::read_dir(&migrations)? {
@@ -1213,7 +1215,7 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
     std::fs::create_dir_all(state.join("migrations"))?;
     let migrations = state.join("migrations").symlink_metadata()?;
     ensure!(
-        migrations.is_dir() && !storage::is_link(&migrations),
+        migrations.is_dir() && !elves_core::is_link_metadata(&migrations),
         "迁移备份目录不能是符号链接"
     );
     // 同时阻止当前库使用者与尚未支持新存储锁的旧 Harness 服务重新启动。

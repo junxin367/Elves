@@ -31,9 +31,8 @@ pub(super) mod live;
 pub(super) mod preview;
 
 use fs_policy::{
-    EntryTarget, StrictWorkspacePathKind, canonical_target_allowed, classify_entry, is_link,
-    open_local, probe_strict_workspace_kind, resolve_branch_dir, safe_local_path,
-    tracked_local_target,
+    EntryTarget, StrictWorkspacePathKind, canonical_target_allowed, classify_entry, open_local,
+    probe_strict_workspace_kind, resolve_branch_dir, safe_local_path, tracked_local_target,
 };
 
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;

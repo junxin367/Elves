@@ -865,11 +865,7 @@ struct InstallerCloseTokenRecord {
 
 #[cfg(windows)]
 fn is_reparse_or_symlink(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.file_type().is_symlink() || (meta.file_attributes() & 0x400) != 0,
-        Err(_) => false,
-    }
+    std::fs::symlink_metadata(path).is_ok_and(|meta| crate::is_link_metadata(&meta))
 }
 
 #[cfg(windows)]

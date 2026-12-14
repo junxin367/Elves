@@ -11,7 +11,7 @@ pub(crate) fn valid_slash_command_name(name: &str) -> bool {
 /// 校验技能文件为非符号链接/NTFS Junction 且体积未超限的普通文件。
 pub(super) fn valid_skill_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        !is_symlink_or_reparse(&meta) && meta.is_file() && meta.len() <= MAX_SKILL_BYTES
+        !elves_core::is_link_metadata(&meta) && meta.is_file() && meta.len() <= MAX_SKILL_BYTES
     })
 }
 
@@ -138,7 +138,7 @@ pub(super) fn resolve_skill_entry_file(folder: &Path) -> Option<PathBuf> {
     }
     let stable_dir = folder.join("stable");
     if let Ok(meta) = std::fs::symlink_metadata(&stable_dir)
-        && !is_symlink_or_reparse(&meta)
+        && !elves_core::is_link_metadata(&meta)
         && meta.is_dir()
     {
         let stable_file = stable_dir.join("SKILL.md");
@@ -153,7 +153,7 @@ pub(super) fn resolve_skill_entry_file(folder: &Path) -> Option<PathBuf> {
         let Ok(sub_meta) = std::fs::symlink_metadata(&sub) else {
             continue;
         };
-        if is_symlink_or_reparse(&sub_meta) || !sub_meta.is_dir() {
+        if elves_core::is_link_metadata(&sub_meta) || !sub_meta.is_dir() {
             continue;
         }
         let sub_name = entry.file_name().to_string_lossy().into_owned();
@@ -239,7 +239,7 @@ fn collect_excludes_from_manifest(
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+    if elves_core::is_link_metadata(&meta) || !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return;
     }
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -287,7 +287,7 @@ pub(super) fn read_skills_json_excludes(
 fn resolve_skill_folder_entry(folder: &Path) -> Option<PathBuf> {
     let folder_meta = std::fs::symlink_metadata(folder).ok()?;
     // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
-    let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
+    let resolved_folder = if elves_core::is_link_metadata(&folder_meta) {
         let canonical = std::fs::canonicalize(folder).ok()?;
         if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
             return None;

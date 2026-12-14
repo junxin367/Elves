@@ -1,6 +1,6 @@
 //! 工作区文件/目录路径与目标安全策略的单一真源：
 //! 显式区分逻辑路径身份（供客户端展示、缓存与二次鉴权匹配）和物理规范目标（供边界拦截、Git 分支解析与防环搜索）。
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use elves_core::strip_verbatim_prefix;
@@ -75,18 +75,6 @@ pub(super) enum EntryTarget {
     Unsupported,
 }
 
-pub(super) fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 // 用户要求放开符号链接与 Windows 重解析点预览限制，允许目标指向本机或同 WSL 内的真实文件/目录；
 // 仍始终拦截 .git 内部路径以及 SMB/网络路径与跨 WSL 发行版路径。
 pub(super) fn canonical_target_allowed(anchor: &Path, candidate: &Path) -> bool {
@@ -145,7 +133,7 @@ pub(super) fn classify_entry(
     resolve_regular_dir_canonical: bool,
 ) -> std::io::Result<EntryTarget> {
     let metadata = std::fs::symlink_metadata(entry_path)?;
-    let is_symlink = is_link(&metadata);
+    let is_symlink = elves_core::is_link_metadata(&metadata);
     if is_symlink {
         return Ok(
             match (

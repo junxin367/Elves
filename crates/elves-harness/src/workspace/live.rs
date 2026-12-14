@@ -409,7 +409,10 @@ fn watch_paths(root: &Path) -> (Vec<(PathBuf, RecursiveMode)>, bool) {
         paths.push((directory.clone(), RecursiveMode::NonRecursive));
         let marker = directory.join(".git");
         if let Ok(metadata) = std::fs::symlink_metadata(&marker) {
-            if metadata.is_file() && !is_link(&metadata) && metadata.len() <= 16_384 {
+            if metadata.is_file()
+                && !elves_core::is_link_metadata(&metadata)
+                && metadata.len() <= 16_384
+            {
                 if let Ok(text) = std::fs::read_to_string(&marker) {
                     if let Some(path) = text.trim().strip_prefix("gitdir: ") {
                         if let Ok(git_dir) = std::fs::canonicalize(directory.join(path)) {
@@ -427,7 +430,7 @@ fn watch_paths(root: &Path) -> (Vec<(PathBuf, RecursiveMode)>, bool) {
                         }
                     }
                 }
-            } else if metadata.is_dir() && !is_link(&metadata) {
+            } else if metadata.is_dir() && !elves_core::is_link_metadata(&metadata) {
                 add_git_paths(&marker, &mut paths);
             }
         }
@@ -447,7 +450,8 @@ fn watch_paths(root: &Path) -> (Vec<(PathBuf, RecursiveMode)>, bool) {
             let path = child.path();
             if relevant_path(root, &path)
                 && child.file_name() != ".git"
-                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !is_link(&m))
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_dir() && !elves_core::is_link_metadata(&m))
             {
                 pending.push_back(path);
             }
@@ -463,7 +467,9 @@ fn watch_paths(root: &Path) -> (Vec<(PathBuf, RecursiveMode)>, bool) {
 fn add_git_paths(root: &Path, paths: &mut Vec<(PathBuf, RecursiveMode)>) {
     paths.push((root.to_path_buf(), RecursiveMode::NonRecursive));
     let refs = root.join("refs");
-    if std::fs::symlink_metadata(&refs).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+    if std::fs::symlink_metadata(&refs)
+        .is_ok_and(|m| m.is_dir() && !elves_core::is_link_metadata(&m))
+    {
         paths.push((refs, RecursiveMode::Recursive));
     }
 }

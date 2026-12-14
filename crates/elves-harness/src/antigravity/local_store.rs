@@ -19,20 +19,6 @@ const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 64 * 1024;
 const MAX_CANDIDATE_SCAN_ENTRIES: usize = 2000;
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
 /// 逐级校验目标路径的所有中间目录与末级条目均不是符号链接或 Windows NTFS Junction（重解析点），
 /// 并通过 `canonicalize` 确认最终真实路径严格位于 `root` 之内，防止路径穿越。
 fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, std::fs::Metadata)> {
@@ -68,7 +54,7 @@ pub(super) fn safe_descendant_path_checked(
         let Some(meta) = optional(std::fs::symlink_metadata(&current))? else {
             return Ok(None);
         };
-        if is_symlink_or_reparse(&meta) {
+        if elves_core::is_link_metadata(&meta) {
             return Ok(None);
         }
         if idx + 1 < components.len() && !meta.is_dir() {
@@ -557,7 +543,7 @@ pub(super) fn probe_summary_db_watermark(gemini_root: &Path) -> u64 {
         for name in ["conversation_summaries.db", "conversation_summaries.db-wal"] {
             let path = gemini_root.join(product).join(name);
             if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && !is_symlink_or_reparse(&meta)
+                && !elves_core::is_link_metadata(&meta)
                 && meta.is_file()
             {
                 found_any = true;
@@ -1992,7 +1978,7 @@ pub(super) fn confirm_transcript_absent(gemini_root: &Path, native_id: &str) -> 
     let Ok(root_meta) = std::fs::symlink_metadata(gemini_root) else {
         return false;
     };
-    if !root_meta.is_dir() || is_symlink_or_reparse(&root_meta) {
+    if !root_meta.is_dir() || elves_core::is_link_metadata(&root_meta) {
         return false;
     }
     if std::fs::canonicalize(gemini_root).is_err() || std::fs::read_dir(gemini_root).is_err() {
@@ -2005,7 +1991,7 @@ pub(super) fn confirm_transcript_absent(gemini_root: &Path, native_id: &str) -> 
             current.push(part);
             match std::fs::symlink_metadata(&current) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) {
+                    if elves_core::is_link_metadata(&meta) {
                         return false;
                     }
                     if !meta.is_dir() {
@@ -2027,7 +2013,7 @@ pub(super) fn confirm_transcript_absent(gemini_root: &Path, native_id: &str) -> 
             let candidate = current.join(filename);
             match std::fs::symlink_metadata(&candidate) {
                 Ok(meta) => {
-                    if is_symlink_or_reparse(&meta) || meta.is_file() {
+                    if elves_core::is_link_metadata(&meta) || meta.is_file() {
                         return false;
                     }
                 }
@@ -2214,7 +2200,7 @@ pub(crate) fn list_local_transcript_candidates(gemini_root: &Path, limit: usize)
             let Ok(entry_meta) = std::fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if is_symlink_or_reparse(&entry_meta) || !entry_meta.is_dir() {
+            if elves_core::is_link_metadata(&entry_meta) || !entry_meta.is_dir() {
                 continue;
             }
             let Some(native_id) = entry.file_name().to_str().map(str::to_owned) else {

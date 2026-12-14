@@ -111,17 +111,7 @@ fn is_regular_non_link_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    true
+    meta.is_file() && !crate::is_link_metadata(&meta)
 }
 
 struct TempFileGuard {

@@ -81,7 +81,7 @@ pub(super) fn local_stamp(root: &Path, relative: &str) -> Result<Option<FileStam
 pub(super) fn read_symlink_or_local(root: &Path, relative: &str) -> Result<Side, ApiError> {
     let path = safe_local_path(root, relative)?;
     match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if is_link(&metadata) => {
+        Ok(metadata) if elves_core::is_link_metadata(&metadata) => {
             if let Ok(target) = std::fs::read_link(&path) {
                 let bytes = target.to_string_lossy().into_owned().into_bytes();
                 let size = bytes.len() as u64;

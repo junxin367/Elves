@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn git_marker_fingerprint(dir: &Path) -> Option<GitMarkerFingerprint> {
     let metadata = std::fs::symlink_metadata(dir.join(".git")).ok()?;
-    if is_link(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
+    if elves_core::is_link_metadata(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
         return None;
     }
     Some(GitMarkerFingerprint {
@@ -148,8 +148,9 @@ pub(crate) async fn resolve_workspace_root(
 }
 
 pub(super) fn has_repository_marker(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join(".git"))
-        .is_ok_and(|metadata| !is_link(&metadata) && (metadata.is_dir() || metadata.is_file()))
+    std::fs::symlink_metadata(root.join(".git")).is_ok_and(|metadata| {
+        !elves_core::is_link_metadata(&metadata) && (metadata.is_dir() || metadata.is_file())
+    })
 }
 
 pub(super) async fn repository_in_workspace(
@@ -284,7 +285,9 @@ impl WorkspaceRepositories {
                 }
                 // Windows 目录联接不一定被 file_type 标为 symlink，额外按重解析属性阻断。
                 match std::fs::symlink_metadata(entry.path()) {
-                    Ok(metadata) if !is_link(&metadata) => pending.push_back(child),
+                    Ok(metadata) if !elves_core::is_link_metadata(&metadata) => {
+                        pending.push_back(child)
+                    }
                     Ok(_) => {}
                     Err(_) => truncated = true,
                 }

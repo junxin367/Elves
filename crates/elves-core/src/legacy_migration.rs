@@ -1079,17 +1079,7 @@ fn is_reparse_or_symlink(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() {
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(crate::is_link_metadata(&metadata))
 }
 
 fn is_temp_or_lock_filename(name: &str) -> bool {

@@ -200,6 +200,19 @@ pub fn normalized_fs_path_key(path: &std::path::Path) -> String {
     }
 }
 
+/// 判断文件元数据是否表示符号链接或 Windows 重解析点（含 NTFS 目录联接点等 `FILE_ATTRIBUTE_REPARSE_POINT`）。
+pub fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -224,9 +237,9 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, command_line_tokens, file_modified_time, is_canonical_uuid,
-        is_file_locked_error, metadata_mtime_nanos, normalized_fs_path_key, now_ms, now_ms_i64,
-        sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds,
-        valid_safe_int,
+        is_file_locked_error, is_link_metadata, metadata_mtime_nanos, normalized_fs_path_key,
+        now_ms, now_ms_i64, sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
+        unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -632,5 +645,60 @@ mod common_util_tests {
 
         // 空路径返回空串
         assert_eq!(normalized_fs_path_key(Path::new("")), "");
+    }
+
+    #[test]
+    fn is_link_metadata_distinguishes_regular_entries_from_links_and_reparse_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular_dir = dir.path().join("regular-dir");
+        std::fs::create_dir(&regular_dir).unwrap();
+        let regular_file = regular_dir.join("sample.txt");
+        std::fs::write(&regular_file, b"hello").unwrap();
+
+        let file_meta = std::fs::symlink_metadata(&regular_file).unwrap();
+        let dir_meta = std::fs::symlink_metadata(&regular_dir).unwrap();
+        assert!(!is_link_metadata(&file_meta));
+        assert!(!is_link_metadata(&dir_meta));
+
+        #[cfg(windows)]
+        {
+            // Windows 目录联接点（FILE_ATTRIBUTE_REPARSE_POINT = 0x0400）无需管理员权限，可稳定验证重解析点判定。
+            let junction_path = dir.path().join("dir-junction");
+            let created = crate::process::hidden_command("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_path.to_string_lossy(),
+                    &regular_dir.to_string_lossy(),
+                ])
+                .status()
+                .is_ok_and(|status| status.success());
+            assert!(created, "创建测试用 Windows 目录联接点失败");
+            let junction_meta = std::fs::symlink_metadata(&junction_path).unwrap();
+            assert!(is_link_metadata(&junction_meta));
+            let _ = std::fs::remove_dir(&junction_path);
+
+            // 若当前环境允许创建符号链接，同步验证文件符号链接。
+            let file_symlink = dir.path().join("file-symlink.txt");
+            if std::os::windows::fs::symlink_file(&regular_file, &file_symlink).is_ok() {
+                let symlink_meta = std::fs::symlink_metadata(&file_symlink).unwrap();
+                assert!(is_link_metadata(&symlink_meta));
+                let _ = std::fs::remove_file(&file_symlink);
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let file_symlink = dir.path().join("file-symlink.txt");
+            std::os::unix::fs::symlink(&regular_file, &file_symlink).unwrap();
+            let file_link_meta = std::fs::symlink_metadata(&file_symlink).unwrap();
+            assert!(is_link_metadata(&file_link_meta));
+
+            let dir_symlink = dir.path().join("dir-symlink");
+            std::os::unix::fs::symlink(&regular_dir, &dir_symlink).unwrap();
+            let dir_link_meta = std::fs::symlink_metadata(&dir_symlink).unwrap();
+            assert!(is_link_metadata(&dir_link_meta));
+        }
     }
 }

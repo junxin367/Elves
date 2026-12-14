@@ -77,7 +77,7 @@ pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !is_reparse_metadata(&meta) {
+    if !elves_core::is_link_metadata(&meta) {
         return false;
     }
     #[cfg(windows)]
@@ -138,18 +138,6 @@ fn is_windows_disallowed_reparse_point(path: &Path) -> bool {
         return false;
     }
     !is_safe_transparent_reparse_tag(info.ReparseTag)
-}
-
-pub(super) fn is_reparse_metadata(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
 }
 
 /// 校验 `path` 规范化后位于 `root` 目录之内（防跨目录与符号链接越界）。
