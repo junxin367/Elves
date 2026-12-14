@@ -11,6 +11,7 @@ import {
   enterMobileScreen,
   exitMobileScreen,
   hasTopModalOrPopup,
+  hasVisibleMobileFullScreen,
   releaseWorkspaceInertLock,
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
@@ -726,15 +727,14 @@ export function mountMobileSubagentsView(workspace, options) {
       ignoringFocusIn = false;
     }
   };
-  const hasTopOverlay = () => {
-    if (hasTopModalOrPopup()) return true;
+  const hasTopOverlay = () =>
+    hasTopModalOrPopup() ||
     // 排除挂载在 .workspace-reader-view 或 [hidden]/[inert] 祖先内的桌面标签页（缩窄窗口后外层 dock 隐藏，内部 screen 仍保留原状）。
-    const screens = document.querySelectorAll?.(".session-tools-screen:not(.subagents-mobile):not([hidden])") || [];
-    for (const screen of screens) {
-      if (screen !== panel && !screen.closest?.(".workspace-reader-view, [hidden], [inert]")) return true;
-    }
-    return false;
-  };
+    hasVisibleMobileFullScreen({
+      selector: ".session-tools-screen:not(.subagents-mobile):not([hidden])",
+      excludeNode: panel,
+      excludeClosest: ".workspace-reader-view, [hidden], [inert]",
+    });
 
   function lockWorkspace() {
     // 统一通过 ui/mobile-screen.js 的引用计数锁排除 .workspace-reader 并锁定同级 .main-navigation，

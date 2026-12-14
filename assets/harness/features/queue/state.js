@@ -7,7 +7,7 @@ import { getMainConversationPane, readMainSessionState, scheduleInitializedMainP
 import { validFileMentionSelection } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
-import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry } from "../quotes/model.js";
+import { validOptionalInlineQuotes } from "../quotes/model.js";
 
 export let editingQueuedMessage = null;
 const paneEditingQueuedMessages = new Map();
@@ -67,11 +67,6 @@ export const queuedEditChecks = new Map();
 export let queuedEditCheckVersion = 0;
 export function setQueuedEditCheckVersion(value) {
   return (queuedEditCheckVersion = value);
-}
-function validOptionalInlineQuotes(value) {
-  if (value == null) return true;
-  if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
-  return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
 }
 export function validQueuedMessageEdit(edit, depth = 0) {
   if (depth >= 32) return false;

@@ -1,6 +1,7 @@
 id: js-lock-format
 valid:
-  - 'import { isPlainObject, pad2, finiteTime, formatByteSize, formatMediaTime, nonempty, normalizeUnixTimestampMs, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'import { isPlainObject, pad2, finiteTime, formatByteSize, formatMediaTime, nonempty, normalizeUnixTimestampMs, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes, escapeHtml, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'const safeText = escapeHtml("<a&b>");'
   - 'const sizeLabel = formatByteSize(2048);'
   - 'const normalizedTs = normalizeUnixTimestampMs(1700000000, 0);'
   - 'const clock = formatMediaTime(65);'
@@ -69,3 +70,9 @@ invalid:
   - 'export { normalizeUnixTimestampMs } from "./format.js";'
   - 'export { goalTimestampMs };'
   - 'export { foo as sidebarTimestamp } from "./format.js";'
+  - 'function escapeHtml(value) { return String(value ?? ""); }'
+  - 'const escapeHtml = value => String(value ?? "");'
+  - 'function escapeRichHtml(value) { return String(value ?? ""); }'
+  - 'export { escapeHtml } from "./format.js";'
+  - 'export { escapeRichHtml };'
+  - 'export { foo as escapeHtml } from "./format.js";'

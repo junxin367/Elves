@@ -1,4 +1,5 @@
 import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "./file-reference.js";
+import { escapeHtml } from "./format.js";
 import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 
@@ -10,14 +11,6 @@ let loading = null;
 let status = "deferred";
 let attempt = 0;
 const modules = new Map();
-
-const escapeHtml = value =>
-  String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 
 function updateFallbackStatus() {
   for (const node of document.querySelectorAll(".markdown-deferred-status")) {

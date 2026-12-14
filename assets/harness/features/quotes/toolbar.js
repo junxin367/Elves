@@ -8,6 +8,7 @@
 import { copyText } from "../../ui/clipboard.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { hasVisibleMobileFullScreen } from "../../ui/mobile-screen.js";
 import { notice } from "../../ui/notice.js";
 import { pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
 import { isAndroidContainer } from "../../platform.js";
@@ -44,14 +45,6 @@ function scheduleDesktopSelectionRefresh() {
     desktopRefreshTimer = null;
     refreshSelectionUI({ forTouch: false });
   }, 0);
-}
-
-function hasVisibleMobileFullScreen() {
-  const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)") || [];
-  for (const screen of screens) {
-    if (!screen.closest?.(".workspace-reader")) return true;
-  }
-  return false;
 }
 
 function isTouchMobileMode() {

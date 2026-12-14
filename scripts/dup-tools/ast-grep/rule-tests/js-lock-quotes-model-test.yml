@@ -1,7 +1,8 @@
 id: js-lock-quotes-model
 valid:
-  - 'import { matchesWorkspaceRelativeMentionPath } from "../quotes/model.js";'
+  - 'import { matchesWorkspaceRelativeMentionPath, validOptionalInlineQuotes } from "../quotes/model.js";'
   - 'if (matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel)) return true;'
+  - 'const ok = validOptionalInlineQuotes(draft.inlineQuotes);'
   - 'function matchesWorkspaceRelativeMentionPathLike(a, b, c) { return Boolean(a && b && c); }'
   - 'export { matchesWorkspaceRelativeMentionPathLike } from "./other.js";'
 invalid:
@@ -15,3 +16,10 @@ invalid:
   - 'function quoteRenderSignatureTuple(quote) { return [quote?.id || ""]; }'
   - 'export { quoteRenderSignatureTuple } from "../quotes/model.js";'
   - 'export { helper as quoteRenderSignatureTuple };'
+  - 'function validOptionalInlineQuotes(value) { return value == null; }'
+  - 'export function validInlineQuoteSelection(value) { return value == null; }'
+  - 'const validOptionalInlineQuotes = value => value == null;'
+  - 'export { validOptionalInlineQuotes } from "../quotes/model.js";'
+  - 'export { validInlineQuoteSelection };'
+  - 'export { helper as validOptionalInlineQuotes };'
+  - 'export { helper as validInlineQuoteSelection } from "../quotes/model.js";'

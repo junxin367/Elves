@@ -143,6 +143,21 @@ export function countChar(text, target) {
 }
 
 /**
+ * 对 HTML 文本与属性值中的 5 个特殊字符（& < > " '）执行实体转义；空值（null/undefined）归一化为空串。
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/**
  * 按 32768 字节分块将 Uint8Array 编码为 Base64 字符串，避免大数组展开触发调用栈溢出。
  *
  * @param {Uint8Array} bytes

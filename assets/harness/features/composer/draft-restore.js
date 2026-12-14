@@ -50,11 +50,10 @@ import {
   storeDraft,
   storedDraft,
   submittedDrafts,
-  validInlineQuoteSelection,
 } from "./drafts.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, validFileMentionSelection } from "./file-mentions.js";
 import { shouldResetComposerModelChoice } from "./composer-rules.js";
-import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, normalizeQuoteInput, splitQuotesByPlacement } from "../quotes/model.js";
+import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, normalizeQuoteInput, splitQuotesByPlacement, validOptionalInlineQuotes } from "../quotes/model.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
@@ -269,7 +268,7 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
       typeof draft?.text !== "string" ||
       !validSkillSelection(draft.skills) ||
       !validFileMentionSelection(draft.fileMentions) ||
-      !validInlineQuoteSelection(draft.inlineQuotes) ||
+      !validOptionalInlineQuotes(draft.inlineQuotes) ||
       !Array.isArray(draft.attachments)
     ) {
       if (legacyNew) legacyCleanupTasks.push(() => recoveryStore.remove(scope, "draft", savedId));

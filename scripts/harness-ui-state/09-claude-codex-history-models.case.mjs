@@ -1459,7 +1459,6 @@ async function createSessionComposerSendHarness({
         smallInputStorageRecord: () => null,
         snapshotDraft: () => ({ text: promptValue, skills: [], attachments: [], quotes: [] }),
         storedDraft: () => ({ text: "", skills: [], attachments: [], quotes: [] }),
-        validInlineQuoteSelection: () => [],
       },
       fileMentions: {
         MAX_FILE_MENTIONS: 20,

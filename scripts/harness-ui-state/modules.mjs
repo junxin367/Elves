@@ -485,7 +485,6 @@ const modules = {
         draftWrites: new Map(),
         setRecoveryGeneration: noop,
         NEW_DRAFT_KEY: "$new",
-        validInlineQuoteSelection: () => true,
         persistInputDraft: noop,
         ordinaryInputRecord: value => value,
         draftStorageError: "",
@@ -1499,6 +1498,7 @@ const modules = {
     () => ({
       MAX_INLINE_QUOTES: 10,
       normalizeInlineQuoteEntry: value => value,
+      validOptionalInlineQuotes: () => true,
       MAX_QUOTES: 5,
       normalizeQuoteInput: value => value,
       isGoalSlashPrompt: () => false,
@@ -2384,6 +2384,7 @@ const modules = {
       clearOwnedMobileHistoryRoute: noop,
       enterMobileScreen: noop,
       hasTopModalOrPopup: () => false,
+      hasVisibleMobileFullScreen: () => false,
       trapMobileScreenTabFocus: noop,
       acquireWorkspaceInertLock: noop,
       releaseWorkspaceInertLock: noop,

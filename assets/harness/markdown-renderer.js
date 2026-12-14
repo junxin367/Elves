@@ -1,6 +1,6 @@
 import { videoPreviewMarkup } from "./attachments.js";
 import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath, scanQuotedStringEnd } from "./file-reference.js";
-import { countChar } from "./format.js";
+import { countChar, escapeHtml } from "./format.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
@@ -235,14 +235,6 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
     makeCjkDelimiterExtension("cjkDel", "~~", "del", false),
   ];
-
-  const escapeHtml = value =>
-    String(value ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
 
   // 行内 `@` 工作区文件/目录提及的纯规则（markdown-renderer.js 位于 root 层，严禁跨层依赖 features/）：
   // 规范化与边界口径与 features/composer/file-mentions.js、quotes/model.js 及后端 quote_refs.rs 保持 100% 同构。

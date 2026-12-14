@@ -344,6 +344,12 @@ export function normalizeInlineQuoteEntry(raw, maxOffset = null, options = {}) {
   return entry;
 }
 
+export function validOptionalInlineQuotes(value) {
+  if (value == null) return true;
+  if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
+  return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
+}
+
 export function serializeInlineQuoteDraftEntry(entry, maxOffset = null) {
   const normalized = normalizeInlineQuoteEntry(entry, maxOffset);
   if (!normalized) return null;

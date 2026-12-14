@@ -21,7 +21,7 @@ import { createReaderTransitionFilter } from "../assets/harness/session-tools/re
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
 import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
 import { stepCalendarMonth } from "../assets/harness/ui/datetime.js";
-import { formatByteSize, maskAccountEmail, normalizeUnixTimestampMs } from "../assets/harness/format.js";
+import { escapeHtml, formatByteSize, maskAccountEmail, normalizeUnixTimestampMs } from "../assets/harness/format.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -5285,5 +5285,23 @@ test("[ARCH-R45] format.js::normalizeUnixTimestampMs 表驱动秒/毫秒/非法�
   ];
   for (const [input, fallback, expected] of cases) {
     assert.equal(fallback === undefined ? normalizeUnixTimestampMs(input) : normalizeUnixTimestampMs(input, fallback), expected);
+  }
+});
+
+test("[ARCH-R45] format.js::escapeHtml 表驱动边界校验", () => {
+  const cases = [
+    ["", ""],
+    [null, ""],
+    [undefined, ""],
+    [0, "0"],
+    [42, "42"],
+    [false, "false"],
+    ["plain text", "plain text"],
+    [`&<>"'`, "&amp;&lt;&gt;&quot;&#39;"],
+    [`<a href="x" title='y'>a & b</a>`, "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"],
+    ["中文 & 😀 <tag>", "中文 &amp; 😀 &lt;tag&gt;"],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(escapeHtml(input), expected);
   }
 });

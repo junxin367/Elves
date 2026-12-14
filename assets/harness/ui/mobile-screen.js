@@ -218,6 +218,19 @@ export function hasTopModalOrPopup() {
   }
 }
 
+const DEFAULT_MOBILE_FULLSCREEN_SELECTOR = ".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)";
+
+export function hasVisibleMobileFullScreen({ selector = DEFAULT_MOBILE_FULLSCREEN_SELECTOR, excludeNode = null, excludeClosest = ".workspace-reader" } = {}) {
+  if (typeof document === "undefined") return false;
+  const screens = document.querySelectorAll?.(selector) || [];
+  for (const screen of screens) {
+    if (excludeNode && screen === excludeNode) continue;
+    if (excludeClosest && screen.closest?.(excludeClosest)) continue;
+    return true;
+  }
+  return false;
+}
+
 export function restoreMobileScreenFocus(trigger, workspace) {
   const triggerVisible = Boolean(
     trigger?.isConnected &&

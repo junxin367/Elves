@@ -17,7 +17,14 @@ import { cancelPromptOptimizationForScope, promptOptimizationScopeKey } from "./
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
-import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, sameInlineQuotesList, sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
+import {
+  MAX_INLINE_QUOTES,
+  normalizeInlineQuoteEntry,
+  sameInlineQuotesList,
+  sameQuotesList,
+  serializeQuotesPayload,
+  validOptionalInlineQuotes,
+} from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -75,11 +82,6 @@ export function newDraftKey(_projectId, _backend = "codex", _instanceId = "") {
   // 用户要求对齐 Codex App（方案 B）：新建会话使用全局单一草稿槽位 `$new`，
   // 切换项目或切换会话实例时不再按 (实例, 项目) 拆分隔离草稿导致已填写正文与附件消失。
   return NEW_DRAFT_KEY;
-}
-export function validInlineQuoteSelection(value) {
-  if (value == null) return true;
-  if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
-  return value.every(entry => Boolean(normalizeInlineQuoteEntry(entry)));
 }
 export function snapshotDraft() {
   const composer = getMainPaneComposer();
@@ -355,7 +357,7 @@ export function restoreSmallInputRecoveries() {
           typeof record.draft?.text === "string" &&
           validSkillSelection(record.draft.skills) &&
           validFileMentionSelection(record.draft.fileMentions) &&
-          validInlineQuoteSelection(record.draft.inlineQuotes)
+          validOptionalInlineQuotes(record.draft.inlineQuotes)
         )
           failedInputRecoveries.set(record.id, record);
       }
