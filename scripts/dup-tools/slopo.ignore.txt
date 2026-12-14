@@ -265,3 +265,16 @@ e9b6ab701c71 # I3 antigravity/acp.rs::close 与 close_gracefully/cleanup_wsl_hos
 a1bb82b32f2d # I3 antigravity/acp.rs::close_wsl_child_process 与 cleanup_wsl_host_processes 分别在运行态与回收态驱动不同生命周期参数与超时，底层强杀等待已统一（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 abaad546820e # I3 antigravity/wsl_lifecycle.rs::terminate_wsl_command_gracefully（异步）与 sync_fallback_cleanup_child_and_job（Drop 同步兜底，不能 .await），按运行模型故意分治（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 df70d0daf400 # I1 instance_settings_api.rs 拼接 WSL 交互登录 AGY 脚本（写 'ok\n' 与登录提示，不 exit），open_in/windows.rs::render_wsl_agy_onboarding_shell 拼接首次引导脚本（写 'done\n'、引导提示并 exit "$code"），两处已共用 push_wsl_exit_signal_trap_lines（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+44cb28a95c1a # I3 claude.rs::instance_id 与 antigravity/mod.rs::instance_id 分别为两后端结构体 6 行成员访问方法，经 subagents::parse_id 解析父 ID 后查本后端锁表 config.instance_id()（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+a039a63155d8 # I3 antigravity/discovery_read.rs 与 claude/discovery.rs 三处已统一调用 session_deletion::is_visible_conversation，仅外层传入各自结构字段的多行过滤闭包样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+a053c0ff5d53 # I3 antigravity/mod.rs:1513-1517 与 claude.rs:1384-1388 已统一调用 turn_cache::refresh_published_after_evict，仅外层 Weak::upgrade 5 行回调注册样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+16797ec61eee # I2 claude/projection.rs:218 与 conversation_naming.rs:1087 单行 Rust 惯用 .flat_map 展平 turn["items"] 数组迭代器（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d3a34fdf3d1c # I1 antigravity/mod.rs:3574-3586 为 AGY 非侧边 36 字默认标题（含 "Antigravity 会话"/"新会话"），claude/discovery.rs:867-876 为 Claude 30 字默认标题（受 native_title.is_empty() 门控）（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d73484adaac3 # I3 antigravity/mod.rs::naming_context 与 claude/discovery.rs::naming_context 已统一调用 conversation_naming::assemble_naming_context_from_turns，外层分别承载 AGY 侧边只读/36 字规则与 Claude sync_discovered_inner/30 字规则（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+0bfa287ad28f # I1 antigravity/occupancy_sync.rs:530-537 校验全零无基线确认无转录，:1662-1667 校验 require_transcript_watermark_unchanged 水印未变，公共守卫已合并至 matches_passive_transcript_guard（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+60971dd755d7 # I4 全部单元位于 antigravity/discovery_read.rs:2530-2536 与 antigravity/projection.rs:4676-4682 的 #[cfg(test)] 单测断言映射（协调者逐行核对确认）
+5b4dbd594c83 # I1 antigravity/turn_sync.rs 的 is_agy_conversation_turn、is_managed_turn、is_local_turn 为三个 3 行不同轮次前缀谓词（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+536ef4c11188 # I1 antigravity/turn_sync.rs:952-957 forward_ok（120s 前向窗口只查后继）与 :958-965 backward_ok（10s 后向窗口查前序与后继）为两套不同时间边界校验闭包（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d7af33a1cdeb # I3 claude.rs::change 与 change_if_changed 已统一调用 begin_saved_transaction 与 commit_transaction_write_result，外层按返回类型 T vs (T, bool) 与 !changed 早退回滚分治（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+1166a06e610e # I3 storage.rs:645-647 submit_record 与 :746-748 call 已统一调用 write_direct_map_tx，仅外层异步/同步提交的 3 行薄回调样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+79fa822eef9e # I1 elves-data/src/storage.rs::read_rollout_usage_tail_report（尾部跳读 read_rollout_usage_tail_scan）与 read_rollout_usage_history（全量流式消费 consume_rollout_usage_lines 与含 include_history 缓存键），两者已共用 insert_rollout_lru_cache（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）

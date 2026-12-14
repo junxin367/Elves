@@ -598,7 +598,7 @@ impl SessionStoreBridge {
                 .sync_turns_incremental(&meta_with_gen, &patch)?;
             writer_state.aligned_sessions.insert(session_id.clone());
         }
-        self.mark_content_persisted(&session_id, generation);
+        self.mark_content_persisted(&session_id, generation, false);
         Ok(())
     }
 
@@ -761,7 +761,16 @@ impl SessionStoreBridge {
             .is_some_and(|s| s.persisted_content >= min_generation)
     }
 
-    fn mark_content_persisted(&self, session_id: &str, generation: u64) {
+    /// 推进指定会话的 `persisted_content` 水位并唤醒等待中的只读请求。
+    /// ARCH-R39 S1-1：当 `advance_content_watermark == true`（热会话在 `commit_update_meta_sync`
+    /// 单写锁内发现库内尚无该会话行并顺带完成完整轮次补入库）时，同步提升 `content` 至少至本次
+    /// `generation`，确保后续只读与增量代次水位一致。
+    fn mark_content_persisted(
+        &self,
+        session_id: &str,
+        generation: u64,
+        advance_content_watermark: bool,
+    ) {
         {
             let mut guard = self
                 .inner
@@ -769,23 +778,9 @@ impl SessionStoreBridge {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let state = guard.entry(session_id.to_owned()).or_default();
-            state.persisted_content = state.persisted_content.max(generation);
-        }
-        self.inner.mirror_notify.notify_waiters();
-    }
-
-    /// ARCH-R39 S1-1：热会话在 `commit_update_meta_sync` 单写锁内发现库内尚无该会话行并顺带完成
-    /// 完整轮次补入库后，同步提升 `content` 与 `persisted_content` 至少至本次 `generation`
-    /// 并唤醒等待中的只读请求，确保后续只读与增量代次水位一致。
-    fn mark_fallback_content_persisted(&self, session_id: &str, generation: u64) {
-        {
-            let mut guard = self
-                .inner
-                .mirror_generations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let state = guard.entry(session_id.to_owned()).or_default();
-            state.content = state.content.max(generation);
+            if advance_content_watermark {
+                state.content = state.content.max(generation);
+            }
             state.persisted_content = state.persisted_content.max(generation);
         }
         self.inner.mirror_notify.notify_waiters();
@@ -963,7 +958,7 @@ impl SessionStoreBridge {
                     }
                     #[cfg(not(test))]
                     let _ = report;
-                    bridge.mark_content_persisted(&session_id, generation);
+                    bridge.mark_content_persisted(&session_id, generation, false);
                     Ok(true)
                 }
                 Err(err) => {
@@ -1023,7 +1018,7 @@ impl SessionStoreBridge {
             writer_state.aligned_sessions.remove(&session_id);
             drop(writer_state);
             bridge.clear_deferred_dirty(&session_id);
-            bridge.mark_content_persisted(&session_id, generation);
+            bridge.mark_content_persisted(&session_id, generation, false);
             Ok(true)
         })
         .await
@@ -1081,7 +1076,7 @@ impl SessionStoreBridge {
                 .sync_turns_incremental(&meta_with_gen, &patch)?;
             writer_state.aligned_sessions.insert(session_id.clone());
             drop(writer_state);
-            bridge.mark_fallback_content_persisted(&session_id, generation);
+            bridge.mark_content_persisted(&session_id, generation, true);
             Ok(true)
         })
         .await
@@ -4813,6 +4808,33 @@ mod tests {
                 SessionStoreCommit::Incremental(_) => panic!("case={name}: 预期 UpdateMeta"),
             }
             assert_eq!(bridge.expected_content_generation(sid), 0, "case={name}");
+        }
+    }
+
+    #[test]
+    fn mark_content_persisted_respects_advance_content_watermark() {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let cases = [
+            ("普通落盘不推 content 水位", "sid-mark-normal", 5, false, 0),
+            (
+                "补入库同步推进 content 水位",
+                "sid-mark-fallback",
+                7,
+                true,
+                7,
+            ),
+        ];
+        for (name, sid, gen_num, advance_content, expect_content) in cases {
+            bridge.mark_content_persisted(sid, gen_num, advance_content);
+            assert!(
+                bridge.is_content_generation_persisted(sid, gen_num),
+                "case={name}"
+            );
+            assert_eq!(
+                bridge.expected_content_generation(sid),
+                expect_content,
+                "case={name}"
+            );
         }
     }
 }

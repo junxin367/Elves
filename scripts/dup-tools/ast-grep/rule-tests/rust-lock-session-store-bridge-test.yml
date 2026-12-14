@@ -22,3 +22,5 @@ invalid:
   - 'async fn read_history_from_session_store() {}'
   - 'async fn history_via_session_store(&self) {}'
   - 'fn last_turn_outcome_value(&self) {}'
+  - 'fn mark_content_persisted(&self, session_id: &str, generation: u64, advance: bool) {}'
+  - 'fn mark_fallback_content_persisted(&self, session_id: &str, generation: u64) {}'
