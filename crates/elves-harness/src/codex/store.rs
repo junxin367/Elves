@@ -152,6 +152,8 @@ pub(super) struct Data {
     pub sent: BTreeMap<String, Value>,
     pub sent_hashes: BTreeMap<String, String>,
     pub thread_pins: BTreeSet<String>,
+    /// OPT-017：Codex 主会话手动“标记为未读”的本地叠加集合（离线/无轮次/全版本 CLI 一致，不改写外部 Codex App）。
+    pub manual_unread_threads: BTreeSet<String>,
     pub project_pins: BTreeSet<String>,
     pub project_pin_overrides: BTreeMap<String, bool>,
     pub project_pin_desktop_revisions: BTreeMap<String, String>,

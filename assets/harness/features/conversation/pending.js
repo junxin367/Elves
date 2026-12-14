@@ -1,8 +1,14 @@
 // 写操作与回执：发送/创建/编辑等写入的幂等提交与待确认回执的核对；待发送状态在 pending-state.js，本地保存与恢复在 pending-store.js。
 
 import { recoveryStorageMessage } from "../../recovery-store.js";
-import { applyQueuedSendResult, reloadThread, scheduleMessages, selectThread, updateComposer } from "../../core/actions.js";
-import { dispatchToSubscribedPanes, getSubscribedConversationPanes, reportPaneHandlerError, readMainSessionState } from "../../core/pane-registry.js";
+import { applyQueuedSendResult, reloadThread, renderSidebar, scheduleMessages, selectThread, updateComposer } from "../../core/actions.js";
+import {
+  dispatchToSubscribedPanes,
+  getMainConversationPane,
+  getSubscribedConversationPanes,
+  reportPaneHandlerError,
+  readMainSessionState,
+} from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
@@ -31,6 +37,16 @@ import { applyWithdrawnQueuedMessageDraft, completeQueuedEditAction, finishQueue
 import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
 import { pendingSteer, queuedEditActions, queuedEditById, setPendingSteer } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
+
+function clearSettledUnread(threadId, scope) {
+  if (!threadId) return;
+  clearThreadUnreadAfterSend(threadId, {
+    scope,
+    pane: getMainConversationPane(),
+    onChanged: renderSidebar,
+  });
+}
 
 function retainsInlineAgyOnboardingEdit(action, payload, errorCode) {
   return (
@@ -690,6 +706,9 @@ async function checkOriginalReceipt(current) {
       );
     let editHandoff = null;
     if (receipt.state === "completed") {
+      if (["send", "editMessage", "steerQueued", "setGoal", "retryTurn"].includes(current.action)) {
+        clearSettledUnread(current.payload?.threadId, operationScope);
+      }
       if (current.action === "editMessage") {
         // 用户要求（2026-12-03）：回执核对确认编辑送达后同样执行原位原子接替，不走 selectThread(force: true) 清屏。
         editHandoff = applyAcceptedMessageEdit({
@@ -858,6 +877,7 @@ async function checkOriginalReceipt(current) {
             await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
         } else if (confirmed && stillCurrent()) {
           savePending(null, current);
+          clearSettledUnread(current.payload?.threadId, operationScope);
           if (isEdit) {
             const editHandoff = applyAcceptedMessageEdit({
               threadId: current.payload.threadId,

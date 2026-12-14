@@ -30,6 +30,7 @@ import {
   filterSideThreadSidebar,
   hasPendingRecentPrioritySort,
   independentThreadWindowAvailable,
+  isThreadUnreadPending,
   openIndependentThreadWindow,
   renameSidebarThread,
   restoreSidebarPreferences,
@@ -39,6 +40,7 @@ import {
   sidebarBusy,
   sidebarFilters,
   toggleRecentPinnedVisible,
+  toggleSidebarThreadUnread,
 } from "./actions.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
 import { filterDeletedSidebar, threadDeletionChecks, threadDeletionKey, threadDeletions } from "./deletion-state.js";
@@ -109,7 +111,8 @@ function clientUnreadBadgeAvailable() {
   return typeof window.__ELVES_UNREAD_BADGE__?.setCount === "function";
 }
 
-// 本机菜单固定为重命名、置顶、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
+// 本机菜单固定为重命名、置顶、（标记为未读/已读）、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
+// OPT-017：已读主会话显示“标记为未读”，未读主会话切换显示“标记为已读”；执行中或待审批/回复会话隐藏该项且不留禁用占位。
 // 最近会话的“优先事项”分组额外在“删除会话”上方提供“移出分组”并加分割线（与顶部清除已读同口径，仅空闲且已读可点）。
 // 复制和本机打开方式使用二级菜单。
 // 用户要求统一封装会话 ID 复制逻辑（见 session-id-copy.js）：
@@ -123,6 +126,7 @@ export function threadMenuOptions(
     independentWindow = false,
     deletionCheckPending = false,
     deletionConflict = false,
+    unreadToggle = null,
     openIn = null,
     removeFromPriority = null,
     openWindow,
@@ -146,6 +150,17 @@ export function threadMenuOptions(
   return [
     { value: "rename", label: "重命名", icon: "edit", disabled: !!deletion, action: rename },
     { value: "pin", label: pinned ? "取消置顶" : "置顶", icon: "pin", disabled: !!deletion, action: togglePinned },
+    ...(unreadToggle
+      ? [
+          {
+            value: unreadToggle.unread ? "markRead" : "markUnread",
+            label: unreadToggle.unread ? "标记为已读" : "标记为未读",
+            icon: unreadToggle.unread ? "markRead" : "markUnread",
+            disabled: !!deletion || !!unreadToggle.disabled,
+            action: unreadToggle.action,
+          },
+        ]
+      : []),
     ...(independentWindow ? [{ value: "openWindow", label: "独立窗口打开", icon: "window", disabled: !!deletion, action: openWindow }] : []),
     {
       value: "copy",
@@ -1632,12 +1647,23 @@ export function renderSidebar() {
     if (!readOnly) {
       const pinned = pinnedIds.has(item.id) || item.pinned;
       const menuLabel = `${item.title} 的会话菜单`;
+      // 用户要求（OPT-017）：穿透 externalWriter 检查真实运行/等待态，
+      // 防止被其他客户端占用叠加执行中/等待态的主会话误显菜单项并点击报 409。
+      const effectiveAttention = sidebarAttentionState({ ...item, externalWriter: false });
+      const hideUnreadToggle = effectiveAttention === "active" || effectiveAttention === "waiting";
       const buildOptions = () =>
         threadMenuOptions(item, {
           pinned,
           deletion,
           deleting,
           independentWindow: independentThreadWindowAvailable(),
+          unreadToggle: hideUnreadToggle
+            ? null
+            : {
+                unread: item.hasUnreadTurn === true,
+                disabled: isThreadUnreadPending(item.id),
+                action: () => void toggleSidebarThreadUnread(item, { markUnread: item.hasUnreadTurn !== true }),
+              },
           openIn: threadOpenInMenu(item, {
             isAvailable: () => !threadDeletions.has(threadDeletionKey(item.id)),
           }),

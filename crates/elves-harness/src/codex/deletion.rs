@@ -545,6 +545,7 @@ impl Data {
         self.queues.remove(id);
         self.edits.retain(|_, edit| edit.thread_id != id);
         self.thread_pins.remove(id);
+        self.manual_unread_threads.remove(id);
         self.settings.remove(id);
         self.fork_sources.remove(id);
         self.persistent_sides.remove(id);

@@ -494,20 +494,10 @@ impl HarnessController {
         Ok(pending_quote_commit)
     }
 
-    /// 后端返回错误时收敛旁路引用暂存：明确拒绝丢弃，已有会话结果未知时保守落盘。
-    pub(super) async fn finalize_quote_commit_on_error(
-        &self,
-        pending: PendingQuoteCommit,
-        error: &anyhow::Error,
-    ) {
+    /// 统一收敛旁路引用暂存：满足提交条件且有已知会话 ID 时落盘，否则丢弃。
+    async fn finish_quote_commit(&self, pending: PendingQuoteCommit, should_commit: bool) {
         let (pending_key, target_tid, entry) = pending;
-        // 仅明确拒绝（!outcome_unknown）或新建会话无已知 threadId 时丢弃暂存；
-        // 已有会话在“结果未知”（如传输断连/确认通道关闭）时须同 Ok(outcomeUnknown) 一样落盘，
-        // 防止实际已写入原生历史的消息永久丢失旁路引用索引。
-        let definite_reject = error
-            .downcast_ref::<ApiError>()
-            .is_some_and(|api_err| !api_err.outcome_unknown);
-        if !definite_reject && let Some(tid) = target_tid {
+        if should_commit && let Some(tid) = target_tid {
             let quote_refs_commit = self.engines.quote_refs().clone();
             let _ = tokio::task::spawn_blocking(move || {
                 quote_refs_commit.commit_pending(&pending_key, &tid, entry);
@@ -516,6 +506,21 @@ impl HarnessController {
         } else {
             self.engines.quote_refs().discard_pending(&pending_key);
         }
+    }
+
+    /// 后端返回错误时收敛旁路引用暂存：明确拒绝丢弃，已有会话结果未知时保守落盘。
+    pub(super) async fn finalize_quote_commit_on_error(
+        &self,
+        pending: PendingQuoteCommit,
+        error: &anyhow::Error,
+    ) {
+        // 仅明确拒绝（!outcome_unknown）或新建会话无已知 threadId 时丢弃暂存；
+        // 已有会话在“结果未知”（如传输断连/确认通道关闭）时须同 Ok(outcomeUnknown) 一样落盘，
+        // 防止实际已写入原生历史的消息永久丢失旁路引用索引。
+        let definite_reject = error
+            .downcast_ref::<ApiError>()
+            .is_some_and(|api_err| !api_err.outcome_unknown);
+        self.finish_quote_commit(pending, !definite_reject).await;
     }
 
     /// 后端返回 `Ok` 后收敛旁路引用暂存：确认接受或 `outcomeUnknown` 时落盘，否则丢弃。
@@ -531,17 +536,9 @@ impl HarnessController {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or(target_tid);
-        if (value["ok"] == true || value["outcomeUnknown"] == true)
-            && let Some(tid) = committed_tid
-        {
-            let quote_refs_commit = self.engines.quote_refs().clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                quote_refs_commit.commit_pending(&pending_key, &tid, entry);
-            })
+        let should_commit = value["ok"] == true || value["outcomeUnknown"] == true;
+        self.finish_quote_commit((pending_key, committed_tid, entry), should_commit)
             .await;
-        } else {
-            self.engines.quote_refs().discard_pending(&pending_key);
-        }
     }
 
     /// 后端调用成功后的统一后处理：分叉拷贝引用、清理定时消息、优先事项/定时消息标注、命名回调、模型过滤、权限落盘与上下文回填。

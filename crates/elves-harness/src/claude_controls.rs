@@ -730,6 +730,18 @@ impl Claude {
                 effective_command_id.as_deref(),
             )
             .await;
+        if dispatched.is_ok() && action == "setGoal" && c.unread {
+            let id = c.id.clone();
+            let _ = self
+                .change(|saved| {
+                    if let Some(current) = saved.conversations.get_mut(&id) {
+                        current.unread = false;
+                    }
+                    Ok(())
+                })
+                .await;
+            c.unread = false;
+        }
         if dispatched.is_err() && switched_restore.is_some() {
             // /compact 未发出时立刻切回原模型，不能停留在压缩模型。
             let _ = self

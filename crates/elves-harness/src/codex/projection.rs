@@ -31,6 +31,8 @@ pub(super) struct Projection {
     generation_index: u64,
     hidden_threads: HashSet<String>,
     deleted_threads: HashSet<String>,
+    /// OPT-017：与 `Store::data.manual_unread_threads` 同步的 Codex 主会话手动未读集合，供侧栏与详情单源投影。
+    manual_unread: HashSet<String>,
     pub threads: HashMap<String, Value>,
     pub subagents: super::subagents::SubagentState,
     pub sides: super::sides::SideState,
@@ -85,6 +87,7 @@ impl Default for Projection {
             generation_index: 0,
             hidden_threads: HashSet::new(),
             deleted_threads: HashSet::new(),
+            manual_unread: HashSet::new(),
             threads: HashMap::new(),
             subagents: super::subagents::SubagentState::default(),
             sides: super::sides::SideState::default(),
@@ -246,6 +249,7 @@ impl Projection {
 
     pub fn forget_deleted_thread(&mut self, id: &str) {
         // 删除事实跨引擎重连保留；迟到的原生快照、状态和审批不能复活此 ID。
+        self.manual_unread.remove(id);
         if self.deleted_threads.insert(id.to_owned())
             && let Some(priority) = &self.recent_priority
         {
@@ -372,6 +376,31 @@ impl Projection {
             .collect()
     }
 
+    /// OPT-017：更新 Codex 主会话手动未读叠加态（仅与持久化 `manual_unread_threads` 同步）。
+    pub(super) fn set_manual_unread(&mut self, id: &str, unread: bool) -> bool {
+        if unread {
+            self.manual_unread.insert(id.to_owned())
+        } else {
+            self.manual_unread.remove(id)
+        }
+    }
+
+    pub(super) fn is_manual_unread(&self, id: &str) -> bool {
+        self.manual_unread.contains(id)
+    }
+
+    /// 结合内存投影与最新原生快照判断主会话是否处于执行中或待审批/回复态。
+    pub(super) fn is_active_or_waiting(&self, thread_id: &str, thread: &Value) -> bool {
+        let status = thread["status"]
+            .as_str()
+            .or_else(|| thread["status"]["type"].as_str());
+        let active = self.active.contains_key(thread_id)
+            || matches!(status, Some("active" | "inProgress" | "running"));
+        let waiting = self.is_waiting_interaction(thread_id)
+            || Self::status_waiting_interaction(&thread["status"]);
+        active || waiting
+    }
+
     /// OPT-003：判断快照 `status` 是否处于审批或问答等待态（兼容重连/重启后内存请求表清空但原生 `activeFlags` 仍保留等待态的场景）。
     pub(super) fn status_waiting_interaction(status: &Value) -> bool {
         let kind = status.as_str().or_else(|| status["type"].as_str());
@@ -426,6 +455,14 @@ impl Projection {
             .filter(|_| thread["serviceSide"] != true || thread["ephemeral"] == false)
         {
             thread["hasUnreadTurn"] = json!(unread);
+        }
+        // OPT-017：主会话本地手动未读叠加层（排除侧边/子智能体/归档），防止原生 firstUnread=null 快照覆盖用户手动标未读。
+        let is_main_thread = thread["archived"] != true
+            && thread["serviceSide"] != true
+            && thread["attachedToThreadId"].is_null()
+            && thread["threadSource"] != "subagent";
+        if is_main_thread && self.manual_unread.contains(thread_id) {
+            thread["hasUnreadTurn"] = json!(true);
         }
         thread["requests"] = json!(self.requests_for(thread_id));
         thread["requestsKnown"] = json!(thread["status"]["type"] != "unknown");
@@ -1182,6 +1219,12 @@ impl Projection {
                 thread["hasUnreadTurn"] =
                     json!(!frame["params"]["readState"]["firstUnread"].is_null());
             }
+            "thread/archived" => {
+                self.manual_unread.remove(&id);
+                self.threads.entry(id.clone()).or_insert_with(|| json!({}))["archived"] =
+                    json!(true);
+                self.priority_runtime_changed();
+            }
             "error" => self.ingest_terminal_error(&frame, &id),
             "turn/started" => self.ingest_turn_started(&frame, &id),
             "turn/completed" => {
@@ -1630,6 +1673,7 @@ impl Projection {
     }
 
     fn ingest_turn_started(&mut self, frame: &Value, id: &str) {
+        self.manual_unread.remove(id);
         if let Some(turn_id) = frame["params"]["turn"]["id"].as_str() {
             self.last_turn_ids.insert(id.to_owned(), turn_id.to_owned());
             if self
@@ -1879,6 +1923,7 @@ impl Projection {
     }
 
     pub fn started(&mut self, thread_id: &str, turn_id: &str) {
+        self.manual_unread.remove(thread_id);
         if !self.completed.contains(&format!("{thread_id}:{turn_id}")) {
             self.activity_changed(thread_id);
             if self

@@ -19,6 +19,7 @@ import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleReload } from "../conversation/event-sync.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
 import { editingMessage } from "../messages/message-edit.js";
+import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
 import { beginQueuedMessageEdit, finishQueuedMessageEdit } from "./queued-edit.js";
 import {
   confirmSendDisplay,
@@ -962,6 +963,9 @@ function resumeQueuedMessage(threadId, messageId, pane = null) {
     onApplied: ctx => {
       const active = ctx.isSide ? pane.isActiveThread?.() === true : isActiveThread();
       if (!active) {
+        if (!ctx.isSide) {
+          clearThreadUnreadAfterSend(threadId, { scope: privateInputScope(session), pane: getMainConversationPane(), onChanged: renderSidebar });
+        }
         if (ctx.isSide) pane.scheduleReload?.();
         else scheduleReload();
       }
@@ -1054,6 +1058,9 @@ async function steerQueuedMessage(threadId, messageId, pane = null) {
     }
     const postSyncStarted = timing?.now();
     if (sendDisplay) confirmSendDisplay(sendDisplay.payload, result, { steering: true, ...(isSide ? { paneTurns: pane.state?.turns } : {}) });
+    if (!isSide) {
+      clearThreadUnreadAfterSend(threadId, { scope: privateInputScope(session), pane: getMainConversationPane(), onChanged: renderSidebar });
+    }
     if (pendingSteer === preview) setPendingSteer(null);
     if (currentThreadId() === threadId && currentThread()?.id === threadId) {
       const fallbackMessages = (currentThread().queuedMessages || []).filter(message => message?.id !== messageId);

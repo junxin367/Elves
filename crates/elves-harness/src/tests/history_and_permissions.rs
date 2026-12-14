@@ -1662,6 +1662,7 @@ async fn harness_subagent_history_pages_and_all_write_guards_remain_separate() {
         "setGoal",
         "updateGoal",
         "markRead",
+        "markUnread",
         "removeQueued",
         "reorderQueued",
         "beginQueuedEdit",

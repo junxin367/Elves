@@ -25,6 +25,79 @@ export const sidebarReadRefreshSuppressions = new Set();
 // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话已读统一保留 5 秒防重复刷新；
 // 记录 5 秒窗口内被抑制刷新的优先事项会话 ID，待保护期下沉或 5 秒到期时再按需后台补拉一次侧栏解锁“移出分组”。
 export const sidebarDeferredReadRefreshIds = new Set();
+// 用户要求（OPT-017）：对当前打开会话手动“标记为未读”后留在当前页并保持未读蓝点，
+// 按 authScope + threadId 登记视图保护，抑制 loadSidebar/reload/切回前台/回底等被动自动已读反冲；
+// 仅在切离该会话、再次主动点击该侧栏行、发新消息、右键“标记为已读”或切换授权时解除。
+const manualUnreadHolds = new Set();
+function manualUnreadHoldKey(id, scope = null) {
+  return typeof id === "string" && id ? `${scope || "default"}:${id}` : "";
+}
+export function holdManualUnread(id, scope = null) {
+  const key = manualUnreadHoldKey(id, scope);
+  if (key) manualUnreadHolds.add(key);
+}
+export function clearManualUnreadHold(id, scope = null) {
+  if (typeof id !== "string" || !id) return;
+  if (scope != null) {
+    manualUnreadHolds.delete(manualUnreadHoldKey(id, scope));
+    return;
+  }
+  const suffix = `:${id}`;
+  for (const key of [...manualUnreadHolds]) {
+    if (key.endsWith(suffix)) manualUnreadHolds.delete(key);
+  }
+}
+export function isManualUnreadHeld(id, scope = null) {
+  const key = manualUnreadHoldKey(id, scope);
+  return Boolean(key && manualUnreadHolds.has(key));
+}
+export function clearAllManualUnreadHolds() {
+  manualUnreadHolds.clear();
+}
+// 共用 5 秒已读防重复刷新窗口：供正文自动已读（user-content.js）与右键“标记为已读”（actions.js）复用。
+export function beginSidebarReadSuppression(id, { isCurrentScope, onDeferredReload } = {}) {
+  const tokens = sidebarReadRefreshSuppressions._tokens || (sidebarReadRefreshSuppressions._tokens = new Map());
+  const timers = sidebarReadRefreshSuppressions._timers || (sidebarReadRefreshSuppressions._timers = new Map());
+  const prevTimer = timers.get(id);
+  if (prevTimer !== undefined) clearTimeout(prevTimer);
+  const token = (tokens.get(id) || 0) + 1;
+  tokens.set(id, token);
+  sidebarReadRefreshSuppressions.add(id);
+  const timer = setTimeout(() => {
+    if (tokens.get(id) !== token) return;
+    tokens.delete(id);
+    timers.delete(id);
+    sidebarReadRefreshSuppressions.delete(id);
+    const hadDeferred = sidebarDeferredReadRefreshIds.delete(id);
+    if (!hadDeferred || (typeof isCurrentScope === "function" && !isCurrentScope()) || (typeof document !== "undefined" && document.hidden)) return;
+    const currentSidebar = getSidebar() ?? null;
+    const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
+    const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
+    if (inPriority && !alreadyClearable) onDeferredReload?.();
+  }, 5_000);
+  timers.set(id, timer);
+  return token;
+}
+export function cancelSidebarReadSuppression(id, token = null) {
+  const tokens = sidebarReadRefreshSuppressions._tokens;
+  if (token !== null && tokens?.get(id) !== token) return;
+  const timers = sidebarReadRefreshSuppressions._timers;
+  const timer = timers?.get(id);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    timers.delete(id);
+  }
+  tokens?.delete(id);
+  sidebarReadRefreshSuppressions.delete(id);
+  sidebarDeferredReadRefreshIds.delete(id);
+}
+export function markSidebarPriorityDeferredReadRefresh(id, token) {
+  if (sidebarReadRefreshSuppressions._tokens?.get(id) !== token) return;
+  const currentSidebar = getSidebar() ?? null;
+  const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
+  const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
+  if (inPriority && !alreadyClearable) sidebarDeferredReadRefreshIds.add(id);
+}
 // 服务端并发更新 priorityRevision 导致 recentPriorityClearableComplete=false 时的有界延迟重试状态。
 export const sidebarClearableRetryState = { timer: null, attempts: 0 };
 export function cancelSidebarClearableRetry() {
@@ -45,6 +118,14 @@ export function setSidebarFilterDeviceId(value) {
 export let sidebarRequest = null;
 export function setSidebarRequest(value) {
   return (sidebarRequest = value);
+}
+// 本地未读/已读状态变更时递增版本并中止更早发起的在途侧栏请求，防止慢响应旧快照整棵覆盖刚更新的蓝点与优先事项。
+export function invalidatePendingSidebarReads() {
+  ++sidebarVersion;
+  if (sidebarRequest) {
+    sidebarRequest.controller?.abort?.();
+    sidebarRequest = null;
+  }
 }
 export function mergeIncompleteSidebar(previous, current) {
   if (current.complete !== false || current.nativeBridge !== "harness" || previous?.nativeBridge !== "harness") return current;
@@ -356,8 +437,9 @@ export function applySidebarThreadStarted(id, turn) {
     if (turnId && item.lastTurnOutcome?.turnId === turnId && ["completed", "failed", "interrupted"].includes(item.lastTurnOutcome.status)) return false;
     const previous = item.lastTurnOutcome;
     const status = turn?.status || { type: "active" };
-    const changed = previous != null || item.priority?.active !== true || JSON.stringify(item.status) !== JSON.stringify(status);
+    const changed = previous != null || item.hasUnreadTurn === true || item.priority?.active !== true || JSON.stringify(item.status) !== JSON.stringify(status);
     item.lastTurnOutcome = null;
+    item.hasUnreadTurn = false;
     item.status = status;
     item.priority = {
       ...(item.priority || {}),
@@ -581,6 +663,50 @@ export function markSidebarThreadReadLocally(id, value = getSidebar()) {
   value.pinnedThreads.forEach(update);
   value.projects.forEach(project => project.threads.forEach(update));
   return changed;
+}
+// 用户要求（OPT-017）：主会话“标记为未读”成功后即时在本地侧栏生效：
+// 置 hasUnreadTurn=true、从可清除名单移出、自动加入优先事项队头并清除残留的已读刷新抑制。
+export function markSidebarThreadUnreadLocally(id, value = getSidebar()) {
+  if (!value || typeof id !== "string" || !id) return false;
+  cancelSidebarReadSuppression(id);
+  let changed = false;
+  const update = item => {
+    if (!item || item.id !== id) return;
+    if (item.hasUnreadTurn !== true) changed = true;
+    item.hasUnreadTurn = true;
+    const currentAttention = item.priority?.attentionState;
+    if (!currentAttention || currentAttention === "idle") {
+      changed = true;
+      item.priority = { ...(item.priority || {}), attentionState: "unread" };
+    }
+  };
+  value.recent?.forEach(update);
+  value.pinnedThreads?.forEach(update);
+  value.projects?.forEach(project => project.threads?.forEach(update));
+  if (Array.isArray(value.recentPriorityClearableIds)) {
+    const nextClearable = value.recentPriorityClearableIds.filter(itemId => itemId !== id);
+    if (nextClearable.length !== value.recentPriorityClearableIds.length) {
+      value.recentPriorityClearableIds = nextClearable;
+      changed = true;
+    }
+  }
+  if (Array.isArray(value.recentPriorityIds) && !value.recentPriorityIds.includes(id)) {
+    value.recentPriorityIds = [id, ...value.recentPriorityIds];
+    changed = true;
+  }
+  if (changed && value === getSidebar()) invalidatePendingSidebarReads();
+  return changed;
+}
+// 用户要求（OPT-017）：发送、编辑重发、目标发送、失败轮重试、队列引导/恢复及慢回执结案时，
+// 统一解除手动未读保护并清除本地面板/侧栏未读蓝点。
+export function clearThreadUnreadAfterSend(id, { scope = null, pane = null, onChanged = null } = {}) {
+  if (typeof id !== "string" || !id) return false;
+  clearManualUnreadHold(id, scope);
+  const paneCleared = pane?.markThreadReadLocally?.({ threadId: id }) === true;
+  const sidebarCleared = markSidebarThreadReadLocally(id) === true;
+  if (sidebarCleared) invalidatePendingSidebarReads();
+  if (paneCleared || sidebarCleared) onChanged?.();
+  return paneCleared || sidebarCleared;
 }
 export function sidebarAttentionState(item) {
   return sessionAttentionState(item);

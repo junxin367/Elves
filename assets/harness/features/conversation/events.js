@@ -53,6 +53,11 @@ import {
   applySidebarThreadStarted,
   applySidebarThreadStatus,
   applySidebarThreadTitle,
+  clearManualUnreadHold,
+  holdManualUnread,
+  isManualUnreadHeld,
+  markSidebarThreadReadLocally,
+  markSidebarThreadUnreadLocally,
   sidebarDeferredReadRefreshIds,
   sidebarPriorityRefreshSuppressions,
   sidebarReadRefreshSuppressions,
@@ -586,8 +591,32 @@ export function receive(event) {
     sessionTools?.updateThreadTitle?.(eventThreadId, params.name);
     sidebarChanged = applySidebarThreadTitle(eventThreadId, params.name) || sidebarChanged;
   }
+  const authScope = privateInputScope(session);
+  if (event.method === "remote/sidebarChanged" && typeof eventThreadId === "string") {
+    if (rawParams.reason === "unread") {
+      // 用户要求（OPT-017）：另一窗口或设备对当前打开主会话标未读时，本窗口同样登记保护并同步蓝点，
+      // 避免随后侧栏刷新把远端刚标上的未读反冲回已读。
+      if (eventThreadId === selectedId) {
+        holdManualUnread(eventThreadId, authScope);
+        getMainConversationPane()?.markThreadUnreadLocally?.({ threadId: eventThreadId, broadcast: false });
+      }
+      if (markSidebarThreadUnreadLocally(eventThreadId)) sidebarChanged = true;
+    } else if (rawParams.reason === "read" && !isSuppressedReadEvent) {
+      clearManualUnreadHold(eventThreadId, authScope);
+      const paneCleared = getMainConversationPane()?.markThreadReadLocally?.({ threadId: eventThreadId, broadcast: false }) === true;
+      const sidebarCleared = markSidebarThreadReadLocally(eventThreadId) === true;
+      if (paneCleared || sidebarCleared) sidebarChanged = true;
+    }
+  }
+  const suppressHeldReadState =
+    ["thread/readState/updated", "thread/readState/changed"].includes(event.method) &&
+    typeof eventThreadId === "string" &&
+    params.readState?.firstUnread === null &&
+    isManualUnreadHeld(eventThreadId, authScope);
   if (["thread/readState/updated", "thread/readState/changed"].includes(event.method) && typeof eventThreadId === "string") {
-    sidebarChanged = applySidebarThreadReadState(eventThreadId, params.readState) || sidebarChanged;
+    if (!suppressHeldReadState) {
+      sidebarChanged = applySidebarThreadReadState(eventThreadId, params.readState) || sidebarChanged;
+    }
   }
   if (event.method === "turn/completed" && typeof eventThreadId === "string") {
     // 对齐 Codex App：当前会话且仍跟随最新消息时不计未读；
@@ -597,6 +626,7 @@ export function receive(event) {
     sidebarChanged = applySidebarThreadOutcome(eventThreadId, params.turn, { unread }) || sidebarChanged;
   }
   if (event.method === "turn/started" && typeof eventThreadId === "string") {
+    clearManualUnreadHold(eventThreadId, authScope);
     clearThreadInlineError(eventThreadId);
     if (editingMessage?.threadId === eventThreadId) {
       abortIdleMessageEdit(eventThreadId, { reason: "会话已开始新轮次" });
@@ -782,7 +812,7 @@ export function receive(event) {
   const targetThreadId = eventThreadId ?? nativeError?.threadId ?? params.threadId;
   const eventScope = privateInputScope(session);
   let ingestResult = false;
-  if (typeof targetThreadId === "string" && targetThreadId) {
+  if (typeof targetThreadId === "string" && targetThreadId && !suppressHeldReadState) {
     // 所有会话（主会话/侧边/子智能体）唯一通过 live-ingest 写入共享 liveStore，
     // 再经 dispatchBusEvent 推送给各订阅面板隔离克隆拉取，确保每个 turn.items 只有一个所有者。
     const foregroundUnread = targetThreadId === selectedId ? !mainState.followMessages || (typeof document !== "undefined" && document.hidden) : undefined;

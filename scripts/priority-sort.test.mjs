@@ -2315,15 +2315,21 @@ test("loadSidebar 在并发 recentPriorityClearableComplete=false 时保留同�
   );
 });
 
-test("三端 Rust 后端 markRead 事件口径一致：主会话统一 reason=read，侧边会话统一 reason=sideRead 且推进修订号", async () => {
-  const [codexCommands, codexSides, claudeCommands, agyDispatch] = await Promise.all([
+test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统一 reason=read/unread，侧边会话统一 reason=sideRead 且推进修订号", async () => {
+  const [codexCommands, codexSides, claudeCommands, agyDispatch, commandGuard] = await Promise.all([
     readFile(new URL("../crates/elves-harness/src/codex/commands.rs", import.meta.url), "utf8"),
     readFile(new URL("../crates/elves-harness/src/codex/sides.rs", import.meta.url), "utf8"),
     readFile(new URL("../crates/elves-harness/src/claude/commands.rs", import.meta.url), "utf8"),
     readFile(new URL("../crates/elves-harness/src/antigravity/turn_dispatch.rs", import.meta.url), "utf8"),
+    readFile(new URL("../crates/elves-harness/src/session_command_guard.rs", import.meta.url), "utf8"),
   ]);
   assert.equal(codexCommands.includes('"priorityRead"'), false, "Codex 主会话 markRead 不得继续发 priorityRead 绕过前端 5 秒防重复刷新");
   assert.match(codexCommands, /"method":"remote\/sidebarChanged","params":\{"threadId":id,"reason":"read"\}/);
+  assert.match(
+    codexCommands,
+    /"method":\s*"remote\/sidebarChanged",\s*"params":\s*\{\s*"threadId":\s*id,\s*"reason":\s*"unread"\s*\}/,
+    "Codex 主会话 markUnread 必须广播 reason=unread",
+  );
   assert.match(
     codexCommands,
     /"method":"remote\/sidebarChanged","params":\{"threadId":parent,"reason":"sideRead"\}/,
@@ -2339,7 +2345,12 @@ test("三端 Rust 后端 markRead 事件口径一致：主会话统一 reason=re
     /change_if_changed[\s\S]*if !c\.unread \{[\s\S]*return Ok\(\(\(\), false\)\);/,
     "Claude markRead 须在写锁内二次复核未读态实现并发幂等短路",
   );
-  assert.match(claudeCommands, /"reason":\s*if action == "markRead" \{ "read" \} else \{ "metadata" \}/);
+  assert.match(claudeCommands, /metadata_sidebar_reason\(action\)/);
   assert.match(agyDispatch, /"params":\s*\{\s*"threadId":\s*parent_id,\s*"reason":\s*"sideRead"\s*\}/);
-  assert.match(agyDispatch, /"reason":\s*if action == "markRead" \{ "read" \} else \{ "metadata" \}/);
+  assert.match(agyDispatch, /metadata_sidebar_reason\(action\)/);
+  assert.match(
+    commandGuard,
+    /"markRead"\s*=>\s*"read"[\s\S]*"markUnread"\s*=>\s*"unread"[\s\S]*_\s*=>\s*"metadata"/,
+    "Claude 与 Antigravity 共享的 metadata_sidebar_reason 必须统一输出 read / unread / metadata",
+  );
 });

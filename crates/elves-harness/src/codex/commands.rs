@@ -393,6 +393,277 @@ mod timing_tests {
         assert_eq!(api_err.status_code(), 409);
         controller.engines.codex().release().await;
     }
+
+    #[tokio::test]
+    async fn codex_mark_unread_persists_overlays_projection_rejects_side_or_active_and_clears_on_read_and_send()
+     {
+        let (directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let codex = controller.engines.codex();
+
+        let created = controller
+            .call_authorized(
+                "create",
+                json!({"projectId":"project-a","prompt":"hello"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let thread_id = created["threadId"].as_str().unwrap().to_owned();
+        // 0) 刚创建仍在执行中时必须拒绝 markUnread（409）。
+        let busy_err = controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            busy_err
+                .downcast_ref::<crate::ApiError>()
+                .unwrap()
+                .status_code(),
+            409
+        );
+        // 等待假 app-server 首轮（~20ms）进入空闲态后再测空闲已读主会话标未读。
+        for _ in 0..100 {
+            let detail = controller
+                .call_authorized("thread", json!({"threadId":thread_id}), &authorization)
+                .await
+                .unwrap();
+            if detail["thread"]["priority"]["active"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        // 先标记已读确保初始处于已读空闲态。
+        controller
+            .call_authorized("markRead", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+
+        // 1) 主会话 markUnread 写入本地叠加层、自动加入优先事项，且即使原生 readState.firstUnread=null 仍保持 hasUnreadTurn=true。
+        let resp = controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["changed"], true);
+        assert!(
+            codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id)
+        );
+        assert!(codex.projection.read().await.is_manual_unread(&thread_id));
+
+        let sidebar = controller
+            .call_authorized("sidebar", json!({"cursor":null}), &authorization)
+            .await
+            .unwrap();
+        let row = sidebar["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == thread_id)
+            .expect("sidebar should contain codex thread");
+        assert_eq!(row["hasUnreadTurn"], true);
+        assert_eq!(row["priority"]["attentionState"], "unread");
+        assert!(
+            sidebar["recentPriorityIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == &thread_id),
+            "标未读后必须自动加入优先事项"
+        );
+        assert!(
+            !sidebar["recentPriorityClearableIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == &thread_id),
+            "未读主会话不得被标为可一键清除"
+        );
+
+        // 重开 Store + 新建 CodexHarness 后仍持久恢复手动未读。
+        let reopened = CodexHarness::new(directory.path()).unwrap();
+        assert!(
+            reopened
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id)
+        );
+        assert!(
+            reopened
+                .projection
+                .read()
+                .await
+                .is_manual_unread(&thread_id)
+        );
+
+        // 2) 重复 markUnread 幂等返回 changed=false。
+        let dup = controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+        assert_eq!(dup["ok"], true);
+        assert_eq!(dup["changed"], false);
+
+        // 3) 侧边会话与执行中主会话拒绝 markUnread（409）。
+        let side = controller
+            .call_authorized(
+                "createSideThread",
+                json!({"threadId":thread_id}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let side_id = side["threadId"].as_str().unwrap().to_owned();
+        let side_err = controller
+            .call_authorized("markUnread", json!({"threadId":side_id}), &authorization)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            side_err
+                .downcast_ref::<crate::ApiError>()
+                .unwrap()
+                .status_code(),
+            409
+        );
+
+        // 4) markRead 同步清除 manual_unread_threads 并使侧栏恢复已读。
+        controller
+            .call_authorized("markRead", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+        assert!(
+            !codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id)
+        );
+        assert!(!codex.projection.read().await.is_manual_unread(&thread_id));
+
+        // 5) 再次标未读后发送新消息（send），自动清除 manual_unread_threads。
+        controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+        assert!(
+            codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id)
+        );
+        controller
+            .call_authorized(
+                "send",
+                json!({"threadId":thread_id,"prompt":"follow up","clientUserMessageId":"opt017-send"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id),
+            "发送新消息后必须自动清除 Codex 手动未读叠加层"
+        );
+
+        // 6) 执行中主会话拒绝 markUnread（409）。
+        codex
+            .projection
+            .write()
+            .await
+            .active
+            .insert(thread_id.clone(), "turn-active".into());
+        let active_err = controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            active_err
+                .downcast_ref::<crate::ApiError>()
+                .unwrap()
+                .status_code(),
+            409
+        );
+        codex.projection.write().await.active.remove(&thread_id);
+        // 等待第 5 步 send 触发的模拟轮次（~20ms）进入空闲态，再继续归档与离线回归校验。
+        for _ in 0..100 {
+            let detail = controller
+                .call_authorized("thread", json!({"threadId":thread_id}), &authorization)
+                .await
+                .unwrap();
+            if detail["thread"]["priority"]["active"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // 7) 审查回归（P1-6）：thread/archived 通知自动清除内存与持久化 manual_unread。
+        controller
+            .call_authorized("markUnread", json!({"threadId":thread_id}), &authorization)
+            .await
+            .unwrap();
+        assert!(codex.projection.read().await.is_manual_unread(&thread_id));
+        codex.projection.write().await.ingest(json!({
+            "method": "thread/archived",
+            "params": { "threadId": thread_id }
+        }));
+        assert!(
+            !codex.projection.read().await.is_manual_unread(&thread_id),
+            "归档通知必须立即清除内存 manual_unread"
+        );
+        // 恢复非归档以便继续验证离线读写本地叠加层。
+        if let Some(row) = codex.projection.write().await.threads.get_mut(&thread_id) {
+            row["archived"] = json!(false);
+        }
+        let _ = codex.clear_manual_unread_if_present(&thread_id, None).await;
+
+        // 8) 审查回归（P1-5）：释放引擎后（离线）仍可读写本地 manual_unread_threads。
+        codex.release().await;
+        let offline_unread = codex
+            .offline_unread_command(
+                elves_protocol_types::action::CommandAction::MarkUnread,
+                &thread_id,
+                &authorization,
+                anyhow::anyhow!("app-server offline"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(offline_unread["ok"], true);
+        assert_eq!(offline_unread["changed"], true);
+        assert!(
+            codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id),
+            "离线 markUnread 必须成功落盘本地叠加层"
+        );
+        codex
+            .offline_unread_command(
+                elves_protocol_types::action::CommandAction::MarkRead,
+                &thread_id,
+                &authorization,
+                anyhow::anyhow!("app-server offline"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !codex
+                .store_read()
+                .0
+                .manual_unread_threads
+                .contains(&thread_id),
+            "离线 markRead 必须成功清除本地叠加层"
+        );
+    }
 }
 
 impl CodexHarness {
@@ -482,15 +753,31 @@ impl CodexHarness {
         }
         let id = required(&payload, "threadId")?.to_owned();
         // 所有写入口先核对持久主会话；子智能体只读查看不能通过自行构造请求变成写入或接管。
+        // OPT-017：离线或 app-server 不可用时，markRead/markUnread 仍可读写本地 manual_unread_threads 叠加层。
         let identity = {
             let _stage = crate::send_timing::stage("codexReadIdentityMs");
-            self.runtime
+            match self
+                .runtime
                 .request(
                     "thread/read",
                     json!({"threadId":id,"includeTurns":false}),
                     None,
                 )
-                .await?
+                .await
+            {
+                Ok(identity) => identity,
+                Err(read_err)
+                    if matches!(
+                        action_kind,
+                        Some(CommandAction::MarkRead | CommandAction::MarkUnread)
+                    ) =>
+                {
+                    return self
+                        .offline_unread_command(action_kind.unwrap(), &id, authorization, read_err)
+                        .await;
+                }
+                Err(read_err) => return Err(read_err),
+            }
         };
         normalize_session_response(&identity)?;
         let attached_parent = attached_parent_id(&identity["thread"]).map(str::to_owned);
@@ -559,6 +846,9 @@ impl CodexHarness {
             CommandAction::MarkRead => {
                 self.mark_thread_read(&id, &identity, attached_parent.as_deref(), authorization)
                     .await
+            }
+            CommandAction::MarkUnread => {
+                self.mark_thread_unread(&id, &identity, authorization).await
             }
             CommandAction::SetGoal => self.set_goal(&id, &payload, authorization).await,
             CommandAction::UpdateGoal => self.update_goal(&id, &payload, authorization).await,
@@ -657,6 +947,261 @@ impl CodexHarness {
         Ok(json!({"ok":true,"threadId":id}))
     }
 
+    pub(super) async fn clear_manual_unread_if_present(
+        &self,
+        id: &str,
+        authorization: Option<&HarnessAuthorization>,
+    ) -> anyhow::Result<bool> {
+        let has_manual = self.store_read().0.manual_unread_threads.contains(id);
+        let mut removed = false;
+        if has_manual {
+            let mut store = self.store.lock().await;
+            if let Some(auth) = authorization {
+                let permit = auth.prepare_dispatch().await?;
+                permit.commit(|| {
+                    store.commit(|data| {
+                        removed = data.manual_unread_threads.remove(id);
+                        Ok(())
+                    })
+                })?;
+            } else {
+                store.commit(|data| {
+                    removed = data.manual_unread_threads.remove(id);
+                    Ok(())
+                })?;
+            }
+        }
+        let proj_removed = self.projection.write().await.set_manual_unread(id, false);
+        if removed || proj_removed {
+            self.recent_priority.runtime_changed();
+        }
+        Ok(removed || proj_removed)
+    }
+
+    async fn clear_main_manual_unread(
+        &self,
+        id: &str,
+        attached_parent: Option<&str>,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<bool> {
+        if attached_parent.is_none() {
+            self.clear_manual_unread_if_present(id, Some(authorization))
+                .await
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn clear_projection_unread(&self, id: &str) -> bool {
+        let mut projection = self.projection.write().await;
+        let had = projection
+            .threads
+            .get(id)
+            .is_some_and(|row| row["hasUnreadTurn"] == true);
+        if let Some(row) = projection.threads.get_mut(id) {
+            row["hasUnreadTurn"] = json!(false);
+        }
+        had
+    }
+
+    async fn notify_thread_read(&self, id: &str, attached_parent: Option<&str>) {
+        // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话 markRead 统一广播 reason: "read"，
+        // 配合前端 5 秒防重复刷新及下沉/到期补拉侧栏机制；持久侧边与临时侧边统一向父会话广播 reason: "sideRead"。
+        self.recent_priority.runtime_changed();
+        if let Some(parent) = attached_parent {
+            self.projection.write().await.push(json!({
+                "method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}
+            }));
+        } else {
+            self.projection.write().await.push(json!({
+                "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}
+            }));
+        }
+    }
+
+    async fn offline_unread_command(
+        &self,
+        action: elves_protocol_types::action::CommandAction,
+        id: &str,
+        authorization: &HarnessAuthorization,
+        read_err: anyhow::Error,
+    ) -> anyhow::Result<Value> {
+        use elves_protocol_types::action::CommandAction;
+
+        if read_err
+            .downcast_ref::<crate::ApiError>()
+            .is_some_and(|err| err.status_code() < 500)
+        {
+            return Err(read_err);
+        }
+        authorization.check().await?;
+        let (is_persistent_side, has_local_record) = {
+            let store = self.store_read();
+            (
+                store.0.persistent_sides.contains_key(id),
+                store.0.manual_unread_threads.contains(id) || store.0.thread_pins.contains(id),
+            )
+        };
+        if is_persistent_side {
+            return if action == CommandAction::MarkUnread {
+                Err(error(409, "持久侧边不支持此操作，请返回主会话"))
+            } else {
+                Err(read_err)
+            };
+        }
+        let (deleted, is_subagent, cached_thread) = {
+            let projection = self.projection.read().await;
+            (
+                projection.is_deleted(id),
+                projection.subagents.threads.contains_key(id),
+                projection.threads.get(id).cloned(),
+            )
+        };
+        if deleted {
+            return Err(error(404, "会话不存在或已删除"));
+        }
+        if is_subagent {
+            return Err(error(403, "子智能体会话只读，不支持此操作"));
+        }
+        if cached_thread.is_none() && !has_local_record {
+            return Err(read_err);
+        }
+        let snapshot = cached_thread.unwrap_or(Value::Null);
+        match action {
+            CommandAction::MarkUnread => {
+                if snapshot["archived"] == true {
+                    return Err(error(409, "归档会话不支持标记为未读"));
+                }
+                self.commit_mark_thread_unread(id, &snapshot, false, authorization)
+                    .await
+            }
+            CommandAction::MarkRead => {
+                let cleared_manual = self
+                    .clear_manual_unread_if_present(id, Some(authorization))
+                    .await?;
+                let cleared_cached = self.clear_projection_unread(id).await;
+                if cleared_manual || cleared_cached {
+                    self.notify_thread_read(id, None).await;
+                }
+                Ok(json!({"ok":true,"threadId":id}))
+            }
+            _ => Err(read_err),
+        }
+    }
+
+    async fn commit_mark_thread_unread(
+        &self,
+        id: &str,
+        thread_snapshot: &Value,
+        native_unread: bool,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let (busy_or_waiting, already_manual) = {
+            let projection = self.projection.read().await;
+            (
+                projection.is_active_or_waiting(id, thread_snapshot),
+                projection.is_manual_unread(id),
+            )
+        };
+        crate::session_command_guard::check_mark_unread_eligibility(false, busy_or_waiting, false)?;
+        if already_manual {
+            return Ok(crate::session_command_guard::metadata_unchanged_response(
+                id,
+            ));
+        }
+        if native_unread {
+            // 若原生已未读但内存投影滞后（hasUnreadTurn != true），补齐投影并广播 unread 避免界面卡在已读。
+            let synced = {
+                let mut projection = self.projection.write().await;
+                let was_unread = projection
+                    .threads
+                    .get(id)
+                    .is_some_and(|row| row["hasUnreadTurn"] == true);
+                if !was_unread {
+                    projection
+                        .threads
+                        .entry(id.to_owned())
+                        .or_insert_with(|| json!({}))["hasUnreadTurn"] = json!(true);
+                    self.recent_priority.promote(id);
+                    self.recent_priority.runtime_changed();
+                    projection.push(json!({
+                        "method": "remote/sidebarChanged",
+                        "params": { "threadId": id, "reason": "unread" }
+                    }));
+                    true
+                } else {
+                    false
+                }
+            };
+            return if synced {
+                Ok(json!({"ok":true,"threadId":id,"status":"ok","changed":true}))
+            } else {
+                Ok(crate::session_command_guard::metadata_unchanged_response(
+                    id,
+                ))
+            };
+        }
+        let mut inserted = false;
+        {
+            let mut store = self.store.lock().await;
+            let permit = authorization.prepare_dispatch().await?;
+            permit.commit(|| {
+                store.commit(|data| {
+                    inserted = data.manual_unread_threads.insert(id.to_owned());
+                    Ok(())
+                })
+            })?;
+        }
+        // 写盘后在 projection 写锁内二次复核实时运行/等待/删除态，彻底消除与事件循环 ingest 间的 TOCTOU。
+        let became_ineligible = {
+            let mut projection = self.projection.write().await;
+            if projection.is_deleted(id) || projection.is_active_or_waiting(id, thread_snapshot) {
+                true
+            } else {
+                projection.set_manual_unread(id, true);
+                if inserted {
+                    self.recent_priority.promote(id);
+                    self.recent_priority.runtime_changed();
+                    projection.push(json!({
+                        "method": "remote/sidebarChanged",
+                        "params": { "threadId": id, "reason": "unread" }
+                    }));
+                }
+                false
+            }
+        };
+        if became_ineligible {
+            if inserted {
+                let mut store = self.store.lock().await;
+                let _ = store.commit(|data| {
+                    data.manual_unread_threads.remove(id);
+                    Ok(())
+                });
+            }
+            return Err(error(409, "执行中或等待处理的会话暂不支持标记为未读"));
+        }
+        Ok(json!({"ok":true,"threadId":id,"status":"ok","changed":inserted}))
+    }
+
+    /// OPT-017：将空闲且非归档的 Codex 主会话写入本地手动未读叠加层（`harness.db` `Domain::Codex`），
+    /// 并同步更新 `Projection`、优先事项与 `remote/sidebarChanged(reason: "unread")` 广播。
+    async fn mark_thread_unread(
+        &self,
+        id: &str,
+        identity: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        authorization.check().await?;
+        if identity["thread"]["archived"] == true {
+            return Err(error(409, "归档会话不支持标记为未读"));
+        }
+        let native_unread = identity["readState"]
+            .get("firstUnread")
+            .is_some_and(|value| !value.is_null());
+        self.commit_mark_thread_unread(id, &identity["thread"], native_unread, authorization)
+            .await
+    }
+
     async fn mark_thread_read(
         &self,
         id: &str,
@@ -665,11 +1210,14 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         // 最新原生快照已明确无未读（firstUnread: null）时跳过多余 thread/readState/update 写 RPC，
-        // 但仍须以该原生快照同步 catalog 与 projection，防止外部已读或 turn/completed 残留的 hasUnreadTurn 蓝点卡死。
+        // 但仍须以该原生快照同步 catalog 与 projection，防止外部已读、手动未读或 turn/completed 残留的 hasUnreadTurn 蓝点卡死。
         if identity["readState"]
             .get("firstUnread")
             .is_some_and(Value::is_null)
         {
+            let cleared_manual = self
+                .clear_main_manual_unread(id, attached_parent, authorization)
+                .await?;
             let event = json!({
                 "method":"thread/readState/changed",
                 "emittedAtMs":elves_core::now_ms(),
@@ -684,19 +1232,8 @@ impl CodexHarness {
                 projection.ingest(event);
                 had_unread
             };
-            if cleared_stale_unread {
-                // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话 markRead 统一广播 reason: "read"，
-                // 配合前端 5 秒防重复刷新及下沉/到期补拉侧栏机制；持久侧边与临时侧边统一向父会话广播 reason: "sideRead"。
-                self.recent_priority.runtime_changed();
-                if let Some(parent) = attached_parent {
-                    self.projection.write().await.push(json!({
-                        "method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}
-                    }));
-                } else {
-                    self.projection.write().await.push(json!({
-                        "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}
-                    }));
-                }
+            if cleared_manual || cleared_stale_unread {
+                self.notify_thread_read(id, attached_parent).await;
             }
             return Ok(json!({"ok":true,"threadId":id}));
         }
@@ -710,6 +1247,10 @@ impl CodexHarness {
                     Some(authorization),
                 )
                 .await?;
+            // 仅在上游 thread/readState/update 成功后清除本地手动未读，避免 RPC 失败提前擦除未读。
+            let cleared_manual = self
+                .clear_main_manual_unread(id, attached_parent, authorization)
+                .await?;
             let event = json!({
                 "method":"thread/readState/changed",
                 "emittedAtMs":elves_core::now_ms(),
@@ -717,23 +1258,22 @@ impl CodexHarness {
             });
             self.catalog.observe(&event).await;
             self.projection.write().await.ingest(event);
-            if !identity["readState"]["firstUnread"].is_null()
-                && read["readState"]
-                    .get("firstUnread")
-                    .is_some_and(Value::is_null)
+            if cleared_manual
+                || (!identity["readState"]["firstUnread"].is_null()
+                    && read["readState"]
+                        .get("firstUnread")
+                        .is_some_and(Value::is_null))
             {
-                // 已读只刷新各端的清除资格；即使原生只返回回执，也不能直接移出共享名单。
-                // 用户要求（2026-12-10）：三端主会话 markRead 统一广播 reason: "read"，持久侧边统一向父会话广播 reason: "sideRead"。
-                self.recent_priority.runtime_changed();
-                if let Some(parent) = attached_parent {
-                    self.projection.write().await.push(json!({
-                        "method":"remote/sidebarChanged","params":{"threadId":parent,"reason":"sideRead"}
-                    }));
-                } else {
-                    self.projection.write().await.push(json!({
-                        "method":"remote/sidebarChanged","params":{"threadId":id,"reason":"read"}
-                    }));
-                }
+                self.notify_thread_read(id, attached_parent).await;
+            }
+        } else {
+            // 新建无轮次或原生未返回字符串 readState.revision 的会话：同步清除本地手动未读与投影残留蓝点。
+            let cleared_manual = self
+                .clear_main_manual_unread(id, attached_parent, authorization)
+                .await?;
+            let cleared_stale = self.clear_projection_unread(id).await;
+            if cleared_manual || cleared_stale {
+                self.notify_thread_read(id, attached_parent).await;
             }
         }
         Ok(json!({"ok":true,"threadId":id}))
@@ -1023,6 +1563,7 @@ impl CodexHarness {
             message.state = "direct-sending".into();
         }
         let permit = authorization.prepare_dispatch().await?;
+        let mut cleared_manual_unread = false;
         permit.commit(|| {
             store.commit(|data| {
                 let queue = data.queues.entry(id.to_owned()).or_default();
@@ -1050,10 +1591,18 @@ impl CodexHarness {
                 if let Some((turn, compacting)) = anchor {
                     data.wait_queue(id, turn, compacting);
                 }
+                // 仅在真正确认排队入队时清除手动未读；直发路径等 turn/start 或 steer 确认后再清除，避免发送被拒误擦未读。
+                if !direct && !direct_steer {
+                    cleared_manual_unread = data.manual_unread_threads.remove(id);
+                }
                 Ok(())
             })
         })?;
         drop(store);
+        if cleared_manual_unread {
+            self.projection.write().await.set_manual_unread(id, false);
+            self.recent_priority.runtime_changed();
+        }
         crate::send_timing::record_stage("codexStoreCommitMs", store_commit_started.elapsed());
         if direct {
             return self.dispatch_direct(id, &message, authorization).await;
@@ -1224,6 +1773,7 @@ impl CodexHarness {
         if let Some(response) = result? {
             return Ok(response);
         }
+        let _ = self.clear_manual_unread_if_present(id, None).await;
         crate::send_timing::set_delivery_state("queued");
         let mut response = self.queue(id).await;
         response["messageId"] = json!(message.id);
@@ -1327,6 +1877,7 @@ impl CodexHarness {
         if let Some(response) = result? {
             return Ok(response);
         }
+        let _ = self.clear_manual_unread_if_present(id, None).await;
         crate::send_timing::set_delivery_state("queued");
         self.queue_changed(id).await;
         let mut response = self.queue(id).await;
@@ -1516,6 +2067,7 @@ impl CodexHarness {
         self.remember_queue_wait(id, Some(turn_id.to_owned()), false)
             .await?;
         self.projection.write().await.started(id, turn_id);
+        let _ = self.clear_manual_unread_if_present(id, None).await;
         if is_retry {
             // 原位重试不回写空的 model/reasoningEffort，仅在本次解析出有效 serviceTier 时同步该字段。
             if !applied_tier.is_null() {
@@ -1566,6 +2118,7 @@ impl CodexHarness {
                     Some(authorization),
                 )
                 .await?;
+            let _ = self.clear_manual_unread_if_present(id, None).await;
             Ok(
                 json!({"ok":true,"threadId":id,"confirmed":true,"deliveryState":"accepted","steered":true,
                 "clientUserMessageId":client_id,"turnId":response["turnId"]}),

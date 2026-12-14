@@ -1090,6 +1090,7 @@ fn normalize_thread_metadata_with_preview(
         "hasUnreadTurn": unread,
         "lastTurnOutcome": thread.get("lastTurnOutcome").cloned().unwrap_or(Value::Null),
         "readOnly": false,
+        "archived": thread.get("archived").and_then(Value::as_bool).unwrap_or(false),
         "viewKind": "main",
         "parentThreadId": Value::Null,
         "ephemeral": thread.get("ephemeral").cloned().unwrap_or(Value::Null),

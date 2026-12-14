@@ -1166,6 +1166,10 @@ impl Claude {
                     c.remote_queue.freeze_other_queued_if_paused(&client_id);
                     c.remote_queue.paused = false;
                 }
+                if !direct {
+                    // 用户要求（OPT-017）：排队消息确认入队落盘时自动清除已留存的未读标记。
+                    c.unread = false;
+                }
                 c.remote_queue.revision += 1;
                 c.updated_at = now_ms();
                 Ok((direct, direct_steer, fallback_reason))
@@ -1532,6 +1536,10 @@ impl Claude {
                 if let Some((model, effort)) = &edit_settings {
                     c.model = model.clone();
                     c.effort = effort.clone();
+                }
+                if !message.compact {
+                    // 用户要求（OPT-017）：Claude 共享会话普通发送/编辑重发/队列出队/引导确认投递后清除未读。
+                    c.unread = false;
                 }
                 c.remote_queue.messages.retain(|m| m.id != message.id);
                 c.remote_queue

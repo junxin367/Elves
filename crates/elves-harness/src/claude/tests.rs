@@ -4752,6 +4752,185 @@ async fn mark_read_short_circuits_when_already_read_without_disk_write() {
     );
 }
 
+#[tokio::test]
+async fn mark_unread_persists_broadcasts_rejects_active_or_waiting_and_clears_on_read() {
+    let (directory, _auth_directory, service, mut c, auth, mut events) = subscribed_fixture().await;
+    c.unread = false;
+    c.turns.clear();
+    service
+        .change(|saved| {
+            saved.conversations.insert(c.id.clone(), c.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    while events.try_recv().is_ok() {}
+
+    // 1) 已读空闲主会话 markUnread 必须落盘、设置 unread=true 并广播 reason="unread"。
+    let before = crate::storage::test_changes(directory.path());
+    let resp = service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["changed"], true);
+    assert!(service.conversation(&c.id).await.unwrap().unread);
+    assert!(crate::storage::test_changes(directory.path()) > before);
+    let mut saw_unread_event = false;
+    while let Ok(ev) = events.try_recv() {
+        if ev["method"] == "remote/sidebarChanged"
+            && ev["params"]["threadId"] == c.id
+            && ev["params"]["reason"] == "unread"
+        {
+            saw_unread_event = true;
+        }
+    }
+    assert!(saw_unread_event, "Claude markUnread 必须广播 reason=unread");
+
+    // 2) 重复 markUnread 幂等短路：不写盘、不重复广播。
+    let after_first = crate::storage::test_changes(directory.path());
+    let dup = service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(dup["ok"], true);
+    assert_eq!(dup["changed"], false);
+    assert_eq!(crate::storage::test_changes(directory.path()), after_first);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // 3) 对称 markRead 立即清除未读并广播 reason="read"。
+    let read_resp = service
+        .command("markRead", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(read_resp["ok"], true);
+    assert!(!service.conversation(&c.id).await.unwrap().unread);
+
+    // 4) 待审批/问答请求态与执行中态拒绝 markUnread（返回 409）。
+    service.requests.lock().await.insert(
+        c.id.clone(),
+        [(
+            "req-1".into(),
+            json!({"id":"req-1","method":"item/commandExecution/requestApproval"}),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let waiting_err = service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        waiting_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+    service.requests.lock().await.remove(&c.id);
+
+    service
+        .change(|saved| {
+            saved
+                .conversations
+                .get_mut(&c.id)
+                .unwrap()
+                .turns
+                .push(json!({"id":"active-turn","status":"inProgress","items":[]}));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let active_err = service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        active_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+
+    // 5) 审查回归（P1-7 & P0-1）：共享会话原生 waiting 态拒绝 markUnread（409），
+    // 且共享会话（c.shared=true）排队入队发送时必须清除 c.unread。
+    service
+        .change(|saved| {
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.turns.clear();
+            conv.shared = true;
+            conv.unread = false;
+            conv.native_status = json!({"sessionStatus":"waiting","tempo":"idle"});
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let native_waiting_err = service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        native_waiting_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+
+    service
+        .change(|saved| {
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.native_status = json!({"sessionStatus":"idle","tempo":"idle"});
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .command("markUnread", &json!({ "threadId": c.id }), &auth)
+        .await
+        .unwrap();
+    assert!(service.conversation(&c.id).await.unwrap().unread);
+    // 模拟共享会话进入运行态后排队发送（走 enqueue_shared -> !direct 路径），确认自动清除 c.unread。
+    service
+        .change(|saved| {
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.native_status = json!({"sessionStatus":"running","tempo":"running"});
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (mock_proc, channel, output) = mock_duplex_process(
+        "gen-opt017",
+        json!({"models":[{"value":"test-model","id":"test-model","displayName":"Test Model","supportedEffortLevels":["low"]}]}),
+        0,
+    );
+    let responder = tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            reply_pending(&channel, &frame, Ok(json!({"ok": true}))).await;
+        }
+    });
+    service
+        .enqueue_shared(
+            &c.id,
+            &mock_proc,
+            &json!({"threadId": c.id, "prompt": "shared queued follow-up", "clientUserMessageId": "claude-opt017-q1"}),
+            &auth,
+        )
+        .await
+        .unwrap();
+    responder.abort();
+    assert!(
+        !service.conversation(&c.id).await.unwrap().unread,
+        "Claude 共享会话发送入队后必须清除未读标记"
+    );
+}
+
 #[test]
 fn merge_spent_request_merges_billing_parts_and_clears_mismatched_snapshots() {
     let prices = json!({

@@ -8,7 +8,7 @@ use std::future::Future;
 
 use anyhow::Context;
 use elves_protocol_types::action::CommandAction;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{ApiError, HarnessAuthorization};
 
@@ -108,4 +108,56 @@ where
         check.await?;
     }
     reload.await
+}
+
+/// 三后端共用的元数据幂等短路响应（未发生状态变更时返回 `changed: false`）。
+pub(crate) fn metadata_unchanged_response(id: &str) -> Value {
+    json!({
+        "ok": true,
+        "threadId": id,
+        "status": "ok",
+        "changed": false,
+    })
+}
+
+/// 用户要求（OPT-017）：三后端共用的手动标记未读资格校验——仅主会话且空闲无待处理请求时允许。
+pub(crate) fn check_mark_unread_eligibility(
+    is_side: bool,
+    is_active: bool,
+    has_pending_requests: bool,
+) -> anyhow::Result<()> {
+    if is_side {
+        return Err(ApiError::new(409, "侧边会话不支持标记为未读").into());
+    }
+    if is_active || has_pending_requests {
+        return Err(ApiError::new(409, "执行中或等待处理的会话暂不支持标记为未读").into());
+    }
+    Ok(())
+}
+
+/// Antigravity 与 Claude 共享的重命名标题校验（自动命名 `expectedName` 并发防覆盖 + 1–200 字符长度限制）。
+pub(crate) fn validate_rename_title(
+    current_title: &str,
+    payload: &Value,
+) -> anyhow::Result<String> {
+    if let Some(expected) = payload["expectedName"].as_str()
+        && current_title != expected
+    {
+        return Err(ApiError::new(409, "会话名称已变化，已丢弃自动命名结果").into());
+    }
+    let title = payload["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() || title.chars().count() > 200 {
+        return Err(ApiError::new(400, "标题需为 1–200 个字符").into());
+    }
+    Ok(title.to_owned())
+}
+
+/// 用户要求（2026-12-10 & OPT-017）：主会话元数据变更统一广播 reason 口径
+///（`markRead` -> `"read"`，`markUnread` -> `"unread"`，其余 -> `"metadata"`）。
+pub(crate) fn metadata_sidebar_reason(action: &str) -> &'static str {
+    match action {
+        "markRead" => "read",
+        "markUnread" => "unread",
+        _ => "metadata",
+    }
 }

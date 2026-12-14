@@ -705,6 +705,8 @@ impl Antigravity {
         }
         c.turns.push(turn.clone());
         c.active_turn_id = Some(turn_id.to_owned());
+        // 用户要求（OPT-017）：发送新消息启动新轮次时自动清除此前保留的未读标记。
+        c.unread = false;
         let prev_mtime = c.local_transcript_mtime_ms;
         let prev_len = c.local_transcript_len;
         c.passive_wakeup
@@ -3241,14 +3243,33 @@ impl Antigravity {
         }))
     }
 
+    /// 按 Antigravity 全局锁序（`saved -> requests / runtimes`，两把子锁分步释放、不嵌套）
+    /// 检查指定会话是否存在待处理审批或实时提问表单。
+    async fn has_pending_interaction_locked(&self, id: &str) -> bool {
+        let has_req = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty());
+        if has_req {
+            return true;
+        }
+        self.runtimes
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|rt| rt.client.is_live() && rt.has_pending_elicitation())
+    }
+
     pub(super) async fn change_metadata(
         &self,
         action: &str,
         id: &str,
         payload: &Value,
     ) -> anyhow::Result<Value> {
-        if action == "markRead" {
-            // 切会话高频 markRead 幂等快速路径：走无锁快照，已读时免抢 write 锁、免落盘、免广播。
+        if matches!(action, "markRead" | "markUnread") {
+            // 切会话高频 markRead 与重复 markUnread 幂等快速路径：走无锁快照，免抢 write 锁、免落盘、免广播。
             let snap = self.saved.read_snapshot();
             let c = snap
                 .conversations
@@ -3257,18 +3278,34 @@ impl Antigravity {
                 .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
             self.deletions
                 .barrier(&c.config.instance_id(), &c.native_id)?;
-            if !c.unread {
-                return Ok(json!({
-                    "ok": true,
-                    "threadId": id,
-                    "status": "ok",
-                }));
+            if action == "markRead" && !c.unread {
+                return Ok(crate::session_command_guard::metadata_unchanged_response(
+                    id,
+                ));
+            }
+            if action == "markUnread" {
+                let pending = self.has_pending_interaction_locked(id).await;
+                crate::session_command_guard::check_mark_unread_eligibility(
+                    c.is_side(),
+                    c.active(),
+                    pending,
+                )?;
+                if c.unread {
+                    return Ok(crate::session_command_guard::metadata_unchanged_response(
+                        id,
+                    ));
+                }
             }
         }
         let mut renamed_title: Option<String> = None;
         let mut side_parent_id: Option<String> = None;
         {
             let mut saved = self.saved.lock().await;
+            let pending = if action == "markUnread" {
+                self.has_pending_interaction_locked(id).await
+            } else {
+                false
+            };
             let c = saved
                 .conversations
                 .get_mut(id)
@@ -3281,14 +3318,26 @@ impl Antigravity {
                     // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
                     // 跳过 persist_locked 全量落盘与 remote/sidebarChanged 全员侧栏刷新广播。
                     if !c.unread {
-                        return Ok(json!({
-                            "ok": true,
-                            "threadId": id,
-                            "status": "ok",
-                        }));
+                        return Ok(crate::session_command_guard::metadata_unchanged_response(
+                            id,
+                        ));
                     }
                     c.unread = false;
                     side_parent_id = c.side.as_ref().map(|side| side.parent_id.clone());
+                }
+                "markUnread" => {
+                    // 持 saved 写锁内按 `saved -> requests / runtimes` 复核实时审批与提问表单，彻底消除 TOCTOU。
+                    crate::session_command_guard::check_mark_unread_eligibility(
+                        c.is_side(),
+                        c.active(),
+                        pending,
+                    )?;
+                    if c.unread {
+                        return Ok(crate::session_command_guard::metadata_unchanged_response(
+                            id,
+                        ));
+                    }
+                    c.unread = true;
                 }
                 "pinThread" => {
                     if c.is_side() {
@@ -3300,16 +3349,8 @@ impl Antigravity {
                     if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
                         return Err(error(409, reason));
                     }
-                    if let Some(expected) = payload["expectedName"].as_str()
-                        && c.title != expected
-                    {
-                        return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
-                    }
-                    let title = payload["title"].as_str().unwrap_or("").trim();
-                    if title.is_empty() || title.chars().count() > 200 {
-                        return Err(error(400, "标题需为 1–200 个字符"));
-                    }
-                    c.title = title.to_owned();
+                    c.title =
+                        crate::session_command_guard::validate_rename_title(&c.title, payload)?;
                     if let Some(side) = c.side.as_mut() {
                         // 手动改名或自动命名落定后不再被首条 15 字回退名覆盖。
                         side.initial_title_applied = true;
@@ -3340,9 +3381,10 @@ impl Antigravity {
                     "params": { "threadId": parent_id, "reason": "sideRead" }
                 }));
             } else {
+                let reason = crate::session_command_guard::metadata_sidebar_reason(action);
                 self.publish(json!({
                     "method": "remote/sidebarChanged",
-                    "params": { "threadId": id, "reason": if action == "markRead" { "read" } else { "metadata" } }
+                    "params": { "threadId": id, "reason": reason }
                 }));
             }
         }
@@ -3350,6 +3392,7 @@ impl Antigravity {
             "ok": true,
             "threadId": id,
             "status": "ok",
+            "changed": true,
         }))
     }
 }

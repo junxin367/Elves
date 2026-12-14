@@ -226,6 +226,7 @@ impl Antigravity {
             | CommandAction::CreateSideThread
             | CommandAction::CloseSideThread
             | CommandAction::MarkRead
+            | CommandAction::MarkUnread
             | CommandAction::PinThread
             | CommandAction::Rename
             | CommandAction::PinProject

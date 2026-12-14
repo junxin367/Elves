@@ -11,7 +11,7 @@ import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
-import { readMainSessionState } from "../../core/pane-registry.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, session, getSidebar } from "../../core/state.js";
 import {
   buildFileContextMenuOptions,
@@ -21,12 +21,84 @@ import {
   resolveFileCopyPaths,
 } from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
-import { anyBackendConnected, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
+import { anyBackendConnected, backendConnected, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { fileOpenInMenu } from "../session/open-in.js";
 import { resolveTargetWritablePane } from "../quotes/selection.js";
 import { relatedThreadViews } from "../session/related-state.js";
 import { threadDeleted, threadDeletionLocked } from "./deletion-state.js";
+import {
+  beginSidebarReadSuppression,
+  cancelSidebarReadSuppression,
+  clearManualUnreadHold,
+  holdManualUnread,
+  invalidatePendingSidebarReads,
+  markSidebarPriorityDeferredReadRefresh,
+  markSidebarThreadReadLocally,
+  markSidebarThreadUnreadLocally,
+} from "./list-state.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
+
+const threadUnreadPending = new Set();
+export function isThreadUnreadPending(id) {
+  return typeof id === "string" && threadUnreadPending.has(id);
+}
+
+// 用户要求（OPT-017）：左侧主会话列表右键/三点/长按/键盘对称切换“标记为未读 / 标记为已读”；
+// 当前正在查看的会话标未读后留在当前页并按 scope+threadId 保护未读蓝点不被被动自动已读反冲，
+// 标未读沿用现有规则自动进入共享优先事项并同步任务栏角标，失败时恢复原保护态并提示原因。
+export async function toggleSidebarThreadUnread(item, { markUnread = true } = {}) {
+  const id = typeof item?.id === "string" ? item.id : "";
+  if (!id || !session || session.readOnly || !backendConnected(item)) return;
+  if (threadUnreadPending.has(id) || threadDeletionLocked(id) || threadDeleted(id)) return;
+  const scope = privateInputScope(session);
+  const currentScope = () => privateInputScope(session);
+  const selectedAtStart = readMainSessionState().selectedId === id;
+  threadUnreadPending.add(id);
+  renderSidebar();
+  if (markUnread) {
+    if (selectedAtStart) holdManualUnread(id, scope);
+    try {
+      await mutate("markUnread", { threadId: id });
+      if (currentScope() !== scope) return;
+      if (readMainSessionState().selectedId === id) {
+        holdManualUnread(id, scope);
+        getMainConversationPane()?.markThreadUnreadLocally?.({ threadId: id });
+      }
+      if (!markSidebarThreadUnreadLocally(id)) invalidatePendingSidebarReads();
+      renderSidebar();
+    } catch (error) {
+      if (selectedAtStart && currentScope() === scope) clearManualUnreadHold(id, scope);
+      notice(error.message || "标记为未读失败，请重试。", true);
+    } finally {
+      threadUnreadPending.delete(id);
+      if (currentScope() === scope) renderSidebar();
+    }
+    return;
+  }
+  const suppressionToken = beginSidebarReadSuppression(id, {
+    isCurrentScope: () => currentScope() === scope,
+    onDeferredReload: () => {
+      void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
+    },
+  });
+  try {
+    await mutate("markRead", { threadId: id });
+    if (currentScope() !== scope) return;
+    // 仅在 markRead 成功后解除手动未读保护，避免请求失败或离线时提前拆除防反冲保护。
+    clearManualUnreadHold(id, scope);
+    getMainConversationPane()?.markThreadReadLocally?.({ threadId: id });
+    const sidebarChanged = markSidebarThreadReadLocally(id);
+    invalidatePendingSidebarReads();
+    if (sidebarChanged) markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
+    renderSidebar();
+  } catch (error) {
+    cancelSidebarReadSuppression(id, suppressionToken);
+    notice(error.message || "标记为已读失败，请重试。", true);
+  } finally {
+    threadUnreadPending.delete(id);
+    if (currentScope() === scope) renderSidebar();
+  }
+}
 
 export let sidebarBusy = false;
 export function setSidebarBusy(value) {

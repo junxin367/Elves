@@ -7,7 +7,17 @@ import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { api } from "../api.js";
-import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderMessages, scheduleMessages, selectThread, updateComposer } from "../../core/actions.js";
+import {
+  closeComposerMenus,
+  loadSidebar,
+  mutate,
+  reloadThread,
+  renderMessages,
+  renderSidebar,
+  scheduleMessages,
+  selectThread,
+  updateComposer,
+} from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import { getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
@@ -37,6 +47,7 @@ import {
 import { closeQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { messageEditText, textContent } from "./user-content.js";
 import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
+import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedActionBusy, syncEditableMessageMetadata } from "../queue/state.js";
 import { antigravityUnsupportedGoalControl } from "../goal/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
@@ -1243,6 +1254,7 @@ async function submitMessageEdit() {
       { reliable: true },
     );
     editCommitted = true;
+    clearThreadUnreadAfterSend(edit.threadId, { scope: submitScope, pane: getMainConversationPane(), onChanged: renderSidebar });
     // 用户要求（2026-12-03）：编辑消息确认送达后不走 selectThread(force: true) 清屏，
     // 而是原位保留编辑前历史与新发送气泡，随后用静默 reloadThread 对齐服务端元数据与分页游标。
     const handoff =

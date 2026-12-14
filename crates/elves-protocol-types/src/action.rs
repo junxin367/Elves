@@ -2,7 +2,7 @@
 //!
 //! 将 `call_backend` 与三后端 `command()` 分发从裸字符串收敛为两层强类型枚举：
 //! - `ReadAction`（22 个只读动作）；
-//! - `CommandAction`（33 个写动作，其中 8 个队列编辑动作归入 `QueueAction`）；
+//! - `CommandAction`（34 个写动作，其中 8 个队列编辑动作归入 `QueueAction`）；
 //! - `HarnessAction::Other(String)` 保留未知动作原样，确保既有错误码与审计日志不变。
 //! 三个后端的 `command_action` 对 `CommandAction` 做无 `_ =>` 通配臂的穷尽匹配，
 //! 新增写动作时编译器会在三处同步提示显式处理或拒绝。
@@ -42,7 +42,7 @@ pub enum ReadAction {
     Events,
 }
 
-/// 三后端 `command()` 的穷尽写动作集（25 个独立写动作 + 8 个队列编辑动作 = 33 个）。
+/// 三后端 `command()` 的穷尽写动作集（26 个独立写动作 + 8 个队列编辑动作 = 34 个）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandAction {
     Send,
@@ -63,6 +63,7 @@ pub enum CommandAction {
     CreateSideThread,
     CloseSideThread,
     MarkRead,
+    MarkUnread,
     PinThread,
     Rename,
     PinProject,
@@ -182,6 +183,7 @@ impl CommandAction {
             Self::CreateSideThread => "createSideThread",
             Self::CloseSideThread => "closeSideThread",
             Self::MarkRead => "markRead",
+            Self::MarkUnread => "markUnread",
             Self::PinThread => "pinThread",
             Self::Rename => "rename",
             Self::PinProject => "pinProject",
@@ -193,9 +195,12 @@ impl CommandAction {
         }
     }
 
-    /// 判断是否为会话元数据变更（已读/置顶/重命名），用于免取会话发送锁的前置短路。
+    /// 判断是否为会话元数据变更（已读/标未读/置顶/重命名），用于免取会话发送锁的前置短路。
     pub const fn is_metadata(self) -> bool {
-        matches!(self, Self::MarkRead | Self::PinThread | Self::Rename)
+        matches!(
+            self,
+            Self::MarkRead | Self::MarkUnread | Self::PinThread | Self::Rename
+        )
     }
 }
 
@@ -225,7 +230,7 @@ impl HarnessAction {
             "notifications" => Self::Read(ReadAction::Notifications),
             "sidePresence" => Self::Read(ReadAction::SidePresence),
             "events" => Self::Read(ReadAction::Events),
-            // CommandAction (33)
+            // CommandAction (34)
             "send" => Self::Command(CommandAction::Send),
             "retryTurn" => Self::Command(CommandAction::RetryTurn),
             "stop" => Self::Command(CommandAction::Stop),
@@ -251,6 +256,7 @@ impl HarnessAction {
             "createSideThread" => Self::Command(CommandAction::CreateSideThread),
             "closeSideThread" => Self::Command(CommandAction::CloseSideThread),
             "markRead" => Self::Command(CommandAction::MarkRead),
+            "markUnread" => Self::Command(CommandAction::MarkUnread),
             "pinThread" => Self::Command(CommandAction::PinThread),
             "rename" => Self::Command(CommandAction::Rename),
             "pinProject" => Self::Command(CommandAction::PinProject),
@@ -284,7 +290,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_55_known_actions_round_trip_identically() {
+    fn all_56_known_actions_round_trip_identically() {
         let all = [
             // 22 ReadAction
             HarnessAction::Read(ReadAction::Sidebar),
@@ -309,7 +315,7 @@ mod tests {
             HarnessAction::Read(ReadAction::Notifications),
             HarnessAction::Read(ReadAction::SidePresence),
             HarnessAction::Read(ReadAction::Events),
-            // 33 CommandAction
+            // 34 CommandAction
             HarnessAction::Command(CommandAction::Send),
             HarnessAction::Command(CommandAction::RetryTurn),
             HarnessAction::Command(CommandAction::Stop),
@@ -335,6 +341,7 @@ mod tests {
             HarnessAction::Command(CommandAction::CreateSideThread),
             HarnessAction::Command(CommandAction::CloseSideThread),
             HarnessAction::Command(CommandAction::MarkRead),
+            HarnessAction::Command(CommandAction::MarkUnread),
             HarnessAction::Command(CommandAction::PinThread),
             HarnessAction::Command(CommandAction::Rename),
             HarnessAction::Command(CommandAction::PinProject),
@@ -344,7 +351,8 @@ mod tests {
             HarnessAction::Command(CommandAction::StopBackgroundTask),
             HarnessAction::Command(CommandAction::ReleaseExternalHolders),
         ];
-        assert_eq!(all.len(), 55);
+        assert_eq!(all.len(), 56);
+        assert!(CommandAction::MarkUnread.is_metadata());
         let mut seen = std::collections::HashSet::new();
         for variant in &all {
             let name = variant.as_str();

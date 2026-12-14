@@ -2220,3 +2220,171 @@ async fn mark_read_short_circuits_when_already_read_and_shared_turns_cow() {
         "未读 Antigravity 会话 markRead 必须落盘清除未读"
     );
 }
+
+#[tokio::test]
+async fn mark_unread_persists_broadcasts_rejects_side_and_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    *ag.test_gemini_root.lock().unwrap() = Some(dir.path().to_path_buf());
+    let (_auth_dir, auth) = crate::tests::service_dispatch_fixture().await;
+    let _ = ag.controller.set(Arc::downgrade(&auth.controller));
+    let mut events = auth.controller.tunnel.subscribe_events();
+
+    let main_id = "antigravity-mark-unread-main";
+    let side_id = "antigravity-mark-unread-side";
+    {
+        let mut main_conv = test_conversation(
+            main_id,
+            "22222222-2222-4222-8222-222222222222",
+            default_local_env_config(),
+        );
+        main_conv.cwd = dir.path().to_string_lossy().into_owned();
+        main_conv.title = "主会话标未读测试".into();
+        main_conv.unread = false;
+
+        let mut side_conv = test_conversation(
+            side_id,
+            "33333333-3333-4333-8333-333333333333",
+            default_local_env_config(),
+        );
+        side_conv.cwd = dir.path().to_string_lossy().into_owned();
+        side_conv.title = "侧边会话".into();
+        side_conv.side = Some(SideConversationState {
+            parent_id: main_id.to_owned(),
+            parent_native_id: Some("22222222-2222-4222-8222-222222222222".to_owned()),
+            ephemeral: false,
+            anchor_user_turns: None,
+            boundary_injected: false,
+            fork_parent_latest_turn_ms: None,
+            forked_at_ms: 1,
+            closed: false,
+            expired: false,
+            idle_released: false,
+            idle_release_unknown: false,
+            native_cleaned: false,
+            initial_title_applied: true,
+            default_title_fallback: None,
+        });
+
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.insert(main_id.to_owned(), main_conv);
+        saved.conversations.insert(side_id.to_owned(), side_conv);
+        ag.persist_locked(&mut saved, None).await.unwrap();
+    }
+    while events.try_recv().is_ok() {}
+
+    // 1) 主会话标未读落盘、广播 reason="unread"，重开实例后持久保留。
+    let before = crate::storage::test_changes(dir.path());
+    let resp = ag
+        .command("markUnread", &json!({ "threadId": main_id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["changed"], true);
+    assert!(ag.conversation(main_id).await.unwrap().unread);
+    assert!(crate::storage::test_changes(dir.path()) > before);
+    let mut saw_unread_event = false;
+    while let Ok(ev) = events.try_recv() {
+        if ev["method"] == "remote/sidebarChanged"
+            && ev["params"]["threadId"] == main_id
+            && ev["params"]["reason"] == "unread"
+        {
+            saw_unread_event = true;
+        }
+    }
+    assert!(
+        saw_unread_event,
+        "Antigravity markUnread 必须广播 reason=unread"
+    );
+
+    let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+    assert!(
+        reopened.conversation(main_id).await.unwrap().unread,
+        "重开服务后 Antigravity 手动未读必须持久保留"
+    );
+
+    // 2) 重复 markUnread 幂等短路。
+    let after_first = crate::storage::test_changes(dir.path());
+    let dup = ag
+        .command("markUnread", &json!({ "threadId": main_id }), &auth)
+        .await
+        .unwrap();
+    assert_eq!(dup["ok"], true);
+    assert_eq!(dup["changed"], false);
+    assert_eq!(crate::storage::test_changes(dir.path()), after_first);
+
+    // 3) 侧边会话、待处理请求与执行中主会话一律拒绝（409）。
+    let side_err = ag
+        .command("markUnread", &json!({ "threadId": side_id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        side_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+
+    ag.command("markRead", &json!({ "threadId": main_id }), &auth)
+        .await
+        .unwrap();
+    assert!(!ag.conversation(main_id).await.unwrap().unread);
+
+    let dummy_runtime = Arc::new(ActiveRuntime::standalone(
+        acp::AcpClient::test_closed_writer(),
+        "22222222-2222-4222-8222-222222222222".into(),
+        None,
+        Value::Null,
+        false,
+        true,
+        false,
+    ));
+    ag.requests.lock().await.insert(
+        main_id.to_owned(),
+        [(
+            "req-agy-1".into(),
+            PendingRequest {
+                rpc_id: json!(7),
+                runtime: dummy_runtime,
+                turn_id: None,
+                response_gate: Arc::new(tokio::sync::Mutex::new(())),
+                kind: PendingRequestKind::Permission(projection::map_permission_request(
+                    main_id,
+                    "req-agy-1",
+                    &json!({}),
+                )),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let waiting_err = ag
+        .command("markUnread", &json!({ "threadId": main_id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        waiting_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+    ag.requests.lock().await.remove(main_id);
+
+    {
+        let mut saved = ag.saved.lock().await;
+        saved.conversations.get_mut(main_id).unwrap().active_turn_id = Some("turn-running".into());
+    }
+    let active_err = ag
+        .command("markUnread", &json!({ "threadId": main_id }), &auth)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        active_err
+            .downcast_ref::<crate::ApiError>()
+            .unwrap()
+            .status_code(),
+        409
+    );
+}

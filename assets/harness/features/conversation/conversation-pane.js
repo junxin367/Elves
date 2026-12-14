@@ -61,6 +61,7 @@ import { cloneTurnsMap, getLiveThreadStore, pruneLiveThreadStores, removeLiveThr
 import { beginReceiptActivity, syncReceiptNotices } from "./receipt-context.js";
 import {
   acquireSessionLease,
+  createPaneThreadUnreadControls,
   createSessionLifecycleState,
   getSessionLeaseCount,
   getSessionLeaseOwners,
@@ -2463,18 +2464,13 @@ export function createSessionPanel({
     return true;
   }
 
-  function markThreadReadLocally({ threadId = null, expectedMessageVersion = null, broadcast = true } = {}) {
-    if (disposed) return false;
-    const targetId = threadId || currentThreadId();
-    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId) return false;
-    if (expectedMessageVersion !== null && expectedMessageVersion !== state.messageVersion) return false;
-    const hadUnread = state.thread.hasUnreadTurn === true;
-    state.readMarkVersion += 1;
-    state.thread = { ...state.thread, hasUnreadTurn: false };
-    dataController.mirrorThreadMetaToLiveStore({ hasUnreadTurn: false }, { broadcast });
-    syncTabState(true);
-    return hadUnread;
-  }
+  const { markThreadReadLocally, markThreadUnreadLocally } = createPaneThreadUnreadControls({
+    state,
+    isDisposed: () => disposed,
+    currentThreadId,
+    mirrorThreadMeta: (patch, opts) => dataController.mirrorThreadMetaToLiveStore(patch, opts),
+    syncTabState,
+  });
 
   function resetNotifiedSnapshots({ bumpQueueVersion = false, clearQueueTracking = false } = {}) {
     if (disposed) return;
@@ -2627,6 +2623,7 @@ export function createSessionPanel({
     applyScheduledMessagesSummary,
     applySessionMetrics,
     markThreadReadLocally,
+    markThreadUnreadLocally,
     resetNotifiedSnapshots,
     abortReads: reason => {
       abortMessageImageRefreshes({ pane });

@@ -2186,6 +2186,7 @@ pub(super) async fn action(
             | "optimizePrompt"
             | "cancelPromptOptimize"
             | "markRead"
+            | "markUnread"
             | "clearRecentPriority"
             | "removeQueued"
             | "pauseQueued"

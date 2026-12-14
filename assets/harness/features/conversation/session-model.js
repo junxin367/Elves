@@ -1397,3 +1397,34 @@ export function publishSessionStoreUpdate(scope, threadId, sourceOwnerId = null,
     }
   }
 }
+
+/**
+ * 创建面板本地已读/未读状态同步控制器（供 `conversation-pane.js` 复用，统一更新 `state.thread.hasUnreadTurn` 并镜像到 LiveStore）。
+ *
+ * @param {{
+ *   state: any,
+ *   isDisposed: () => boolean,
+ *   currentThreadId: () => string,
+ *   mirrorThreadMeta: (patch: { hasUnreadTurn: boolean }, options: { broadcast: boolean }) => void,
+ *   syncTabState: (force: boolean) => void,
+ * }} deps
+ */
+export function createPaneThreadUnreadControls({ state, isDisposed, currentThreadId, mirrorThreadMeta, syncTabState }) {
+  function setThreadUnreadLocally(unread, { threadId = null, expectedMessageVersion = null, broadcast = true } = {}) {
+    if (isDisposed()) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId) return false;
+    if (expectedMessageVersion !== null && expectedMessageVersion !== state.messageVersion) return false;
+    const previousUnread = state.thread.hasUnreadTurn === true;
+    state.readMarkVersion += 1;
+    state.thread = { ...state.thread, hasUnreadTurn: unread };
+    mirrorThreadMeta({ hasUnreadTurn: unread }, { broadcast });
+    syncTabState(true);
+    return previousUnread !== unread;
+  }
+
+  return {
+    markThreadReadLocally: (options = {}) => setThreadUnreadLocally(false, options),
+    markThreadUnreadLocally: (options = {}) => setThreadUnreadLocally(true, options),
+  };
+}

@@ -599,7 +599,10 @@ impl Claude {
             CommandAction::DeleteThread => {
                 self.delete_permanently(&c, payload, authorization).await
             }
-            CommandAction::MarkRead | CommandAction::PinThread | CommandAction::Rename => {
+            CommandAction::MarkRead
+            | CommandAction::MarkUnread
+            | CommandAction::PinThread
+            | CommandAction::Rename => {
                 self.change_metadata(cmd.as_str(), id, payload, authorization)
                     .await
             }
@@ -675,7 +678,17 @@ impl Claude {
             .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))
     }
 
-    /// 已读、置顶、重命名、删除：只修改会话记录。已读等三项不取会话锁（见 `command`），删除仍在会话锁内。
+    fn ensure_mark_unread_eligible(
+        c: &Conversation,
+        has_pending_requests: bool,
+    ) -> anyhow::Result<()> {
+        let waiting = has_pending_requests
+            || c.is_waiting_interaction()
+            || (c.shared && c.native_status["sessionStatus"] == "waiting");
+        crate::session_command_guard::check_mark_unread_eligibility(false, c.active(), waiting)
+    }
+
+    /// 已读、标未读、置顶、重命名、删除：只修改会话记录。元数据四项不取会话锁（见 `command`），删除仍在会话锁内。
     pub(super) async fn change_metadata(
         &self,
         action: &str,
@@ -684,9 +697,18 @@ impl Claude {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         authorization.check().await?;
-        if action == "markRead" {
-            // 已读会话切入也会上报 markRead：权威状态本就是已读时幂等短路，
-            // 避免无意义的 SQLite 同步落盘与 remote/sidebarChanged 广播引发全员重拉侧栏。
+        // 严守锁序：先在任何 saved 写锁前读取待处理审批/问答请求表，防止持 saved 锁再取 requests 锁。
+        let has_pending_requests = if action == "markUnread" {
+            self.requests
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|map| !map.is_empty())
+        } else {
+            false
+        };
+        if matches!(action, "markRead" | "markUnread") {
+            // 高频已读/重复标未读幂等快速路径：走无锁快照，避免无意义的落盘与侧栏广播。
             let conversations = self.saved.read_snapshot();
             let c = conversations
                 .get(id)
@@ -694,8 +716,18 @@ impl Claude {
                 .context("Claude 会话不存在")?;
             self.deletions
                 .barrier(&c.config.instance_id(), &c.native_id)?;
-            if !c.unread {
-                return Ok(json!({"ok":true,"threadId":id,"status":"ok"}));
+            if action == "markRead" && !c.unread {
+                return Ok(crate::session_command_guard::metadata_unchanged_response(
+                    id,
+                ));
+            }
+            if action == "markUnread" {
+                Self::ensure_mark_unread_eligible(c, has_pending_requests)?;
+                if c.unread {
+                    return Ok(crate::session_command_guard::metadata_unchanged_response(
+                        id,
+                    ));
+                }
             }
         }
         let (_, changed) = self
@@ -703,6 +735,7 @@ impl Claude {
                 let c = saved
                     .conversations
                     .get_mut(id)
+                    .filter(|c| !c.deleted)
                     .context("Claude 会话不存在")?;
                 // 元数据快路径不取会话锁，仍须在真正写入时复核删除保护。
                 self.deletions
@@ -715,36 +748,59 @@ impl Claude {
                         }
                         c.unread = false;
                     }
+                    "markUnread" => {
+                        Self::ensure_mark_unread_eligible(c, has_pending_requests)?;
+                        if c.unread {
+                            return Ok(((), false));
+                        }
+                        c.unread = true;
+                    }
                     "pinThread" => c.pinned = payload["pinned"] == true,
                     "rename" => {
-                        if let Some(expected) = payload["expectedName"].as_str()
-                            && c.title != expected
-                        {
-                            return Err(error(409, "会话名称已变化，已丢弃自动命名结果"));
-                        }
-                        let title = payload["title"].as_str().unwrap_or("").trim();
-                        if title.is_empty() || title.chars().count() > 200 {
-                            return Err(error(400, "标题需为 1–200 个字符"));
-                        }
-                        c.title = title.into();
+                        c.title =
+                            crate::session_command_guard::validate_rename_title(&c.title, payload)?;
                     }
                     _ => unreachable!(),
                 }
                 Ok(((), true))
             })
             .await?;
+        if changed && action == "markUnread" {
+            // 严守 Claude 锁序（不持 saved 锁拿 requests 锁），写盘后二次复核待处理请求消除 TOCTOU；
+            // 若期间新进入审批/问答请求，立即回滚 unread=false 并返回 409。
+            let late_pending = self
+                .requests
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|map| !map.is_empty());
+            if late_pending {
+                let _ = self
+                    .change_if_changed(|saved| {
+                        let Some(c) = saved.conversations.get_mut(id) else {
+                            return Ok(((), false));
+                        };
+                        if !c.unread {
+                            return Ok(((), false));
+                        }
+                        c.unread = false;
+                        Ok(((), true))
+                    })
+                    .await;
+                crate::session_command_guard::check_mark_unread_eligibility(false, false, true)?;
+            }
+        }
         if changed {
-            // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端主会话 markRead 统一广播 reason: "read"，
-            // 使三端一致纳入前端 5 秒防重复刷新与保护期后自动补拉侧栏机制。
+            let reason = crate::session_command_guard::metadata_sidebar_reason(action);
             self.publish(json!({
                 "method": "remote/sidebarChanged",
                 "params": {
                     "threadId": id,
-                    "reason": if action == "markRead" { "read" } else { "metadata" }
+                    "reason": reason
                 }
             }));
         }
-        Ok(json!({"ok":true,"threadId":id,"status":"ok"}))
+        Ok(json!({"ok":true,"threadId":id,"status":"ok","changed":changed}))
     }
 
     pub async fn permission_selection(

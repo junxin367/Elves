@@ -1036,6 +1036,8 @@ impl Claude {
             }
             c.turns.push(turn);
             c.updated_at = now_ms();
+            // 用户要求（OPT-017）：发送新消息开始新轮次时同步清除此前保留的手动/自动未读标记。
+            c.unread = false;
             // 发送前持久保存原生会话身份和派发意图；成功写入后不再因另一次落盘失败误报“未发送”。
             c.resumed = true;
             Ok(())

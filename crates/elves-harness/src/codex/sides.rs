@@ -1820,6 +1820,10 @@ impl CodexHarness {
         use elves_protocol_types::action::CommandAction;
 
         let id = required(payload, "threadId")?;
+        // 用户要求（OPT-017）：临时侧边恒不支持手动标未读，在连接 runtime / 查 generation 前直接返回 409。
+        if action == CommandAction::MarkUnread {
+            return Err(error(409, "侧边会话不支持标记为未读"));
+        }
         if matches!(
             action,
             CommandAction::MarkRead | CommandAction::CloseSideThread
@@ -2008,6 +2012,7 @@ impl CodexHarness {
             | CommandAction::WarmSession
             | CommandAction::CreateSideThread
             | CommandAction::MarkRead
+            | CommandAction::MarkUnread
             | CommandAction::PinThread
             | CommandAction::PinProject
             | CommandAction::Sort

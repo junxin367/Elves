@@ -4,7 +4,7 @@ import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSidebar, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { getConnected, session, getSidebar } from "../../core/state.js";
+import { getConnected, session } from "../../core/state.js";
 import { resolveSessionSkillList } from "../composer/composer-rules.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
@@ -32,7 +32,14 @@ import {
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
-import { markSidebarThreadReadLocally, sidebarDeferredReadRefreshIds, sidebarReadRefreshSuppressions } from "../sidebar/list-state.js";
+import {
+  beginSidebarReadSuppression,
+  cancelSidebarReadSuppression,
+  clearManualUnreadHold,
+  isManualUnreadHeld,
+  markSidebarPriorityDeferredReadRefresh,
+  markSidebarThreadReadLocally,
+} from "../sidebar/list-state.js";
 
 export const readMarkRequests = new Map();
 // 兼容普通 userMessage（content）、Codex 引导 steeringUserMessage（input）与纯 text 条目。
@@ -331,7 +338,10 @@ export function loadMessageSkillChoices(items, options = null) {
   // 目录只用于历史显示名与旧消息的精确匹配；失败不阻塞记录，也不循环重试。
   void loadSkillChoices(scope, payload).catch(() => {});
 }
-export async function markVisibleThreadRead(id = readMainSessionState().selectedId, { opened = false, pane = null } = {}) {
+export async function markVisibleThreadRead(
+  id = readMainSessionState().selectedId,
+  { opened = false, pane = null, clearManualUnreadHold: explicitClearHold = false } = {},
+) {
   // 用户要求显式进入会话后立即提交已读；opened 只由正文初始化完成的导航路径传入，
   // 绕过 followMessages，避免恢复旧阅读位置时点击会话仍残留蓝点。
   const explicitOpen = opened === true;
@@ -346,6 +356,12 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
   const activeThread = st.thread;
   if (pane && (pane.disposed || !pane.visible)) return;
   const isSidePane = Boolean(targetPane && !targetPane.primaryMain);
+  const readScope = privateInputScope(session);
+  // 用户要求（OPT-017）：对当前打开会话手动标未读后留在当前页并保持蓝点，
+  // 拦截 loadSidebar/reload/切回前台/回底等被动自动已读反冲；显式解除也必须等到前置校验与 markRead 成功后生效。
+  if (!explicitClearHold && !isSidePane && isManualUnreadHeld(id, readScope)) {
+    return;
+  }
   const paneOnline = isSidePane ? backendConnected(activeThread || id) : getConnected();
   if (
     !id ||
@@ -362,56 +378,37 @@ export async function markVisibleThreadRead(id = readMainSessionState().selected
     return;
   if (readMarkRequests.has(id)) return readMarkRequests.get(id);
   const readVersion = st.messageVersion;
-  const readScope = privateInputScope(session);
   const currentReadScope = () => privateInputScope(session);
   const isSideThread = isSidePane || activeThread?.viewKind === "side";
-  const suppressionTokens = sidebarReadRefreshSuppressions._tokens || (sidebarReadRefreshSuppressions._tokens = new Map());
-  const suppressionToken = (suppressionTokens.get(id) || 0) + 1;
-  suppressionTokens.set(id, suppressionToken);
-  sidebarReadRefreshSuppressions.add(id);
   // 用户要求（2026-12-10）：Codex / Claude / Antigravity 三端统一保留 5 秒防重复刷新；
-  // 5 秒到期时若该优先事项会话的已读刷新曾被抑制且仍未拿到服务端 recentPriorityClearableIds，
-  // 自动后台补拉一次侧栏（加入顺序到期即解锁；状态优先下在保护期超过 5 秒时提前预热、保护期短于 5 秒时由下沉路径接管并去重）。
-  setTimeout(() => {
-    if (suppressionTokens.get(id) !== suppressionToken) return;
-    suppressionTokens.delete(id);
-    sidebarReadRefreshSuppressions.delete(id);
-    const hadDeferred = typeof sidebarDeferredReadRefreshIds !== "undefined" && sidebarDeferredReadRefreshIds.delete(id);
-    if (!hadDeferred || currentReadScope() !== readScope || document.hidden) return;
-    const currentSidebar = getSidebar() ?? null;
-    const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
-    const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
-    if (inPriority && !alreadyClearable) {
+  // 5 秒到期时若该优先事项会话的已读刷新曾被抑制且仍未拿到服务端 recentPriorityClearableIds，自动后台补拉一次侧栏。
+  const suppressionToken = beginSidebarReadSuppression(id, {
+    isCurrentScope: () => currentReadScope() === readScope,
+    onDeferredReload: () => {
       void loadSidebar(null, { fresh: true, resourcePriority: "background" }).catch(() => {});
-    }
-  }, 5_000);
+    },
+  });
   const request = (async () => {
     try {
       await mutate("markRead", { threadId: id });
     } catch (error) {
-      if (suppressionTokens.get(id) === suppressionToken) {
-        suppressionTokens.delete(id);
-        sidebarReadRefreshSuppressions.delete(id);
-        if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.delete(id);
-      }
+      cancelSidebarReadSuppression(id, suppressionToken);
       throw error;
     }
     if (currentReadScope() !== readScope) return;
+    if (explicitClearHold) {
+      clearManualUnreadHold(id, readScope);
+    } else if (!isSidePane && isManualUnreadHeld(id, readScope)) {
+      // 在途自动已读返回期间用户已手动标未读：放弃迟到的已读收尾，防止反冲抹掉刚标好的未读蓝点。
+      return;
+    }
     const hadThreadUnread = targetPane?.markThreadReadLocally ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion }) : false;
     sessionMenu?.markSideThreadRead(id);
     const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
     // 若服务端幂等短路未广播 remote/sidebarChanged，但本端刚清掉优先事项主会话未读且尚缺清除资格，
     // 且本次抑制令牌未被 turn/started 或断连作废，仍登记待补拉以同步最新 recentPriorityClearableIds。
-    if (
-      !isSideThread &&
-      sidebarUnreadChanged === true &&
-      suppressionTokens.get(id) === suppressionToken &&
-      typeof sidebarDeferredReadRefreshIds !== "undefined"
-    ) {
-      const currentSidebar = getSidebar() ?? null;
-      const inPriority = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
-      const alreadyClearable = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
-      if (inPriority && !alreadyClearable) sidebarDeferredReadRefreshIds.add(id);
+    if (!isSideThread && sidebarUnreadChanged === true) {
+      markSidebarPriorityDeferredReadRefresh(id, suppressionToken);
     }
     syncSideThreadUnread();
     // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。

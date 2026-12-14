@@ -395,6 +395,11 @@ export function threadReadOnlyApartFromOwnership(id = readMainSessionState().sel
 export function threadActionReadOnly(action, id = readMainSessionState().selectedId) {
   // “关闭其他占用”本身就是占用提示上的操作：会话因被占用而只读时仍要能提交，其他只读原因照旧拒绝。
   if (action === "releaseExternalHolders") return threadReadOnlyApartFromOwnership(id);
+  // 用户要求（OPT-017）：被其他客户端占用的主会话允许继续标记未读/已读（三端后端元数据通道放行），
+  // 避免打开态与非打开态行为分裂及已读死锁；设备只读授权、子代理、关闭/过期等其他只读原因仍照旧拒绝。
+  if ((action === "markRead" || action === "markUnread") && threadOwnedElsewhere(id)) {
+    return threadReadOnlyApartFromOwnership(id);
+  }
   if (!threadReadOnly(id)) return false;
   const target = resolveThreadRecordById(id);
   // 用户要求过期/闲置退订临时侧边阅读后可确认已读；三个操作入口共用此判断，设备只读授权和子代理仍禁止提交。

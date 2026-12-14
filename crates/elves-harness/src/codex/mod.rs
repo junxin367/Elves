@@ -268,6 +268,9 @@ impl CodexHarness {
                 .persistent_sides
                 .insert(id.clone(), side.parent.clone());
         }
+        for id in &store.data.manual_unread_threads {
+            initial_projection.set_manual_unread(id, true);
+        }
         for (id, deletion) in &store.data.deletions {
             if deletion.state == "deleted" {
                 initial_projection.forget_deleted_thread(id);
@@ -440,6 +443,10 @@ impl CodexHarness {
                             }
                         };
                         let affected = frame["params"]["threadId"].as_str().map(str::to_owned);
+                        let clear_persisted_manual_unread = matches!(
+                            frame["method"].as_str(),
+                            Some("turn/started" | "thread/archived")
+                        );
                         let generation_finished = frame["method"] == "turn/completed"
                             && !FrameRef::new(&frame).is_queue_recovery_check();
                         let is_compaction_end = frame["method"] == "turn/completed"
@@ -504,6 +511,9 @@ impl CodexHarness {
                             };
                             (compaction_fact, goal_fact, missing_turn)
                         };
+                        if clear_persisted_manual_unread && let Some(id) = affected.as_deref() {
+                            let _ = service.clear_manual_unread_if_present(id, None).await;
+                        }
                         if let Some((id, turn, item)) = facts {
                             if let Err(err) =
                                 service.save_compaction_detail(&id, &turn, &item).await

@@ -44,6 +44,7 @@ import { relatedBackPending, relatedSessionView } from "../session/related-state
 import { cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
 import { sidebarBusy } from "./actions.js";
+import { clearManualUnreadHold } from "./list-state.js";
 import {
   clearThreadDeletionPoll,
   filterDeletedSidebar,
@@ -108,6 +109,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   // 后台未打开面板的会话也可能存在在途提示词优化，删除会话时统一按 threadId 取消并清理。
   cancelPromptOptimizationsForThread(id);
   readMarkRequests.delete(id);
+  clearManualUnreadHold(id);
   const queuedEdit = queuedEdits.get(id);
   if (queuedEdit) {
     // 连续编辑栈可能在 IndexedDB 留存多层记录，删除会话时逐层彻底清理，防止重启后复活旧草稿。

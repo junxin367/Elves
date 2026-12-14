@@ -333,6 +333,12 @@ impl HarnessController {
                 {
                     priority.promote(id)
                 }
+                Some("remote/sidebarChanged") if event["params"]["reason"] == "unread" => {
+                    // 用户要求（OPT-017）：在事件对外广播前单点 promote + 推进 revision，
+                    // 保证跨窗口收到 unread 后拉取侧栏即可拿到位于队头的优先事项。
+                    priority.promote(id);
+                    priority.runtime_changed();
+                }
                 Some("turn/completed" | "remote/requestsChanged" | "remote/sidebarChanged") => {
                     priority.runtime_changed()
                 }
@@ -375,6 +381,10 @@ impl HarnessController {
                         .is_some_and(|requests| !requests.is_empty()) =>
                 {
                     priority.promote(target_id);
+                }
+                Some("remote/sidebarChanged") if event["params"]["reason"] == "unread" => {
+                    priority.promote(target_id);
+                    priority.runtime_changed();
                 }
                 Some("turn/completed" | "remote/requestsChanged" | "remote/sidebarChanged") => {
                     priority.runtime_changed();

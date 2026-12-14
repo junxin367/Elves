@@ -108,6 +108,7 @@ import {
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { closeMobileSidebar, messagesWidthAnchor, sessionMenu, sessionTools } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
+import { clearManualUnreadHold } from "../sidebar/list-state.js";
 import { applyThreadDeletion } from "../sidebar/thread-deletion.js";
 import { mergeBlockingRequestsRead } from "../approval-requests.js";
 import { blockingRequestState } from "../approval-state.js";
@@ -143,7 +144,10 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
     rememberDraft();
     rememberTranscript({ retainView: true });
   }
-  if (readMainSessionState().selectedId) clearThreadInlineError(readMainSessionState().selectedId);
+  if (readMainSessionState().selectedId) {
+    clearThreadInlineError(readMainSessionState().selectedId);
+    clearManualUnreadHold(readMainSessionState().selectedId, privateInputScope(session));
+  }
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setEditingQueuedMessage(null);
@@ -330,9 +334,9 @@ export async function selectThread(
     const activeMainPane = getMainConversationPane();
     if (selectedThreadReadIncomplete() && !selectionController && !activeMainPane?.hasInFlightRead?.()) await reloadThread();
     if (focusRelatedInput) syncRequestedSideInput();
-    // 用户要求当前会话再次点击也能立即清除蓝点；同一会话的快速路径不会重新读取详情，
-    // 因此这里必须复用已读提交，不能只依赖首次切换会话的异步流程。
-    if (!isActiveThread()) void markVisibleThreadRead(id, { opened: true }).catch(error => notice(error.message, true));
+    // 用户要求当前会话再次点击也能立即清除蓝点（含 OPT-017 手动标记未读的会话）；
+    // 同一会话的快速路径不会重新读取详情，因此这里显式解除手动未读保护并复用已读提交。
+    if (!isActiveThread()) void markVisibleThreadRead(id, { opened: true, clearManualUnreadHold: true }).catch(error => notice(error.message, true));
     return;
   }
   // 仅在真正切换会话或视图时推进 relatedSelectionVersion，避免退出动画期间再次点击同会话误取消已预发的 /api/read/thread。
@@ -358,7 +362,10 @@ export async function selectThread(
   if (!returningToParent && nextRelatedView?.kind !== "side") sessionMenu?.close();
   clearTimeout(relatedMenuTimer);
   setRelatedMenuTimer(null);
-  if (mainState.selectedId && mainState.selectedId !== id) clearThreadInlineError(mainState.selectedId);
+  if (mainState.selectedId && mainState.selectedId !== id) {
+    clearThreadInlineError(mainState.selectedId);
+    clearManualUnreadHold(mainState.selectedId, privateInputScope(session));
+  }
   resetMessages();
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.invalidate();
   setPendingSteer(null);
@@ -561,6 +568,7 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
     return;
   }
   cancelMessageEdit({ focus: false });
+  if (readMainSessionState().selectedId) clearManualUnreadHold(readMainSessionState().selectedId, privateInputScope(session));
   if (!clearHash) {
     rememberDraft();
     rememberTranscript({ retainView: true });

@@ -6,7 +6,7 @@ import { validateRemoteReceipt } from "../../channels.js";
 import { isCommandSkillPath } from "../../skill-path.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
-import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
+import { applyQueuedSendResult, loadModels, loadSidebar, mutate, renderSidebar, resolvePending, selectThread } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
@@ -41,6 +41,7 @@ import { receiptById, receiptForPayload, retryReceipt } from "../conversation/re
 import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
 import { flushStreamPacer } from "../conversation/stream-pacer.js";
 import { isRetryableTurnError } from "../conversation/turn-error.js";
+import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
 import { antigravityUnsupportedGoalControl, goalComposerReason as mainGoalComposerReason } from "../goal/composer.js";
 import { applyGoalComposerReceipt } from "../goal/composer-submission.js";
 import { goalComposerRecoveries } from "../goal/state.js";
@@ -2119,6 +2120,9 @@ export function createSessionSendController({
           { state: "completed", result },
           { allowSelection: capabilities.allowCreating === true },
         );
+        if (!wasCreating && id) {
+          clearThreadUnreadAfterSend(id, { scope: privateInputScope(session), pane, onChanged: renderSidebar });
+        }
         clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
         if (isOnOriginTarget()) pane.scheduleMessages();
         timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
@@ -2166,6 +2170,10 @@ export function createSessionSendController({
         persistDelete: true,
         allowModelReset: pane.bindingEpoch === startEpoch && !activeSteerSubmission,
       });
+      if (!wasCreating && action === "send" && id) {
+        // 用户要求（OPT-017）：发送新消息确认受理/入队后解除手动未读保护并清除本地未读蓝点。
+        clearThreadUnreadAfterSend(id, { scope: privateInputScope(session), pane, onChanged: renderSidebar });
+      }
       if (queued) {
         timing?.setContext({ outcome: "queued" });
         if (isOnOriginTarget()) void pane.reloadThread().catch(() => {});
@@ -2418,6 +2426,7 @@ export function createSessionSendController({
     updateComposer();
     try {
       await mutate("retryTurn", { threadId: id, expectedFailedTurnId: turnId });
+      clearThreadUnreadAfterSend(id, { scope: startScope, pane, onChanged: renderSidebar });
       if (isScopeValid() && currentScope() === startScope && pane.bindingEpoch === startEpoch && currentThreadId() === id) {
         void pane.reloadThread().catch(() => {});
       }

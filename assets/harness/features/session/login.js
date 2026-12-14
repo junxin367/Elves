@@ -85,6 +85,7 @@ import {
 import { setSidebarBusy, setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
   cancelSidebarClearableRetry,
+  clearAllManualUnreadHolds,
   collapsedSidebarSections,
   projectVisibleThreadCounts,
   sidebarDeferredReadRefreshIds,
@@ -145,6 +146,7 @@ export function showLogin() {
   setSidebar(null);
   sidebarReadRefreshSuppressions.clear();
   sidebarReadRefreshSuppressions._tokens?.clear();
+  clearAllManualUnreadHolds();
   if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
   cancelSidebarClearableRetry();
   if (typeof sidebarPriorityRefreshSuppressions !== "undefined") sidebarPriorityRefreshSuppressions.clear();

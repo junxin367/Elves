@@ -135,6 +135,7 @@ import { cancelPendingFileContextMenu, invalidateFileMenuCapabilities } from "..
 import { setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
   cancelSidebarClearableRetry,
+  clearAllManualUnreadHolds,
   setSidebarRequest,
   setSidebarVersion,
   sidebarDeferredReadRefreshIds,
@@ -189,6 +190,7 @@ export function disconnect() {
   setTransportConnected(false);
   sidebarReadRefreshSuppressions.clear();
   sidebarReadRefreshSuppressions._tokens?.clear();
+  clearAllManualUnreadHolds();
   if (typeof sidebarDeferredReadRefreshIds !== "undefined") sidebarDeferredReadRefreshIds.clear();
   cancelSidebarClearableRetry();
   clearAllThreadInlineErrors();
