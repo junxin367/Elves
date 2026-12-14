@@ -15,6 +15,7 @@ import {
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
 import { duration, finiteTime, nonempty } from "./format.js";
+import { pausePollingState } from "./channels.js";
 
 function normalizeSnapshot(value, threadId) {
   const validItem = item => item && nonempty(item.id);
@@ -94,11 +95,8 @@ export function mountSubagentsView(
 
   let visible = false;
   let disposed = false;
-  let controller = null;
-  let pollTimer = null;
+  const polling = { epoch: 0, controller: null, inFlight: false, timer: null };
   let tickTimer = null;
-  let epoch = 0;
-  let inFlight = false;
   let snapshot = null;
   let loadedAtMs = 0;
   let frozenNowMs = null;
@@ -388,20 +386,9 @@ export function mountSubagentsView(
   }
 
   function schedule(ms) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-    if (owned()) pollTimer = setTimeout(() => void refresh(), ms);
-  }
-
-  function pause() {
-    ++epoch;
-    controller?.abort();
-    controller = null;
-    inFlight = false;
-    setHeadingSync(false);
-    clearTimeout(pollTimer);
-    pollTimer = null;
-    stopTicker();
+    clearTimeout(polling.timer);
+    polling.timer = null;
+    if (owned()) polling.timer = setTimeout(() => void refresh(), ms);
   }
 
   function primeFromCache() {
@@ -415,9 +402,9 @@ export function mountSubagentsView(
   }
 
   async function refresh() {
-    if (!owned() || inFlight) return;
-    clearTimeout(pollTimer);
-    pollTimer = null;
+    if (!owned() || polling.inFlight) return;
+    clearTimeout(polling.timer);
+    polling.timer = null;
     const c = getContext() || {};
     // 1) 在线且正在等待主会话 thread 读回能力时：保留既有列表不清空、不闪烁“不支持”提示。
     if (c.subagentsPending === true) return;
@@ -472,11 +459,11 @@ export function mountSubagentsView(
       noteText("当前会话无法读取子智能体");
       return;
     }
-    const seq = ++epoch;
+    const seq = ++polling.epoch;
     const identity = scope();
     const abort = typeof AbortController === "function" ? new AbortController() : null;
-    controller = abort;
-    inFlight = true;
+    polling.controller = abort;
+    polling.inFlight = true;
     // 仅真正首次冷读取（无快照且尚未失败过）显示等高纯骨架；失败后的后台重试保持原错误提示并点亮标题微旋转环，避免闪烁。
     if (!snapshot && !attempted) {
       noteText("");
@@ -492,7 +479,7 @@ export function mountSubagentsView(
     attempted = true;
     try {
       const result = await read(threadId, abort?.signal);
-      if (!owned() || seq !== epoch || scope() !== identity) return;
+      if (!owned() || seq !== polling.epoch || scope() !== identity) return;
       const normalized = normalizeSnapshot(result, threadId);
       const merged = mergeWithPrevious(normalized, Date.now());
       readReason = "";
@@ -500,7 +487,7 @@ export function mountSubagentsView(
       const busy = merged.data.subagents.length > 0 || merged.data.subagentsLoading === true || merged.data.subagentsComplete === false;
       schedule(busy ? 2000 : 5000);
     } catch (error) {
-      if (!owned() || seq !== epoch || abort?.signal?.aborted || error?.name === "AbortError") return;
+      if (!owned() || seq !== polling.epoch || abort?.signal?.aborted || error?.name === "AbortError") return;
       readReason = error?.message || "子智能体列表读取失败";
       if (snapshot) {
         renderSnapshot(snapshot, loadedAtMs);
@@ -511,9 +498,9 @@ export function mountSubagentsView(
       }
       schedule(5000);
     } finally {
-      if (seq === epoch) {
-        inFlight = false;
-        controller = null;
+      if (seq === polling.epoch) {
+        polling.inFlight = false;
+        polling.controller = null;
         setHeadingSync(false);
       }
     }
@@ -530,13 +517,13 @@ export function mountSubagentsView(
       const normalized = normalizeSnapshot(data, threadId);
       const merged = mergeWithPrevious(normalized, nextStamp);
       // 外部同步推入较新快照时推进代次并中止在途旧请求，避免早发的 refresh() 滞后覆写新快照。
-      ++epoch;
-      controller?.abort();
-      controller = null;
-      inFlight = false;
+      ++polling.epoch;
+      polling.controller?.abort();
+      polling.controller = null;
+      polling.inFlight = false;
       setHeadingSync(false);
-      clearTimeout(pollTimer);
-      pollTimer = null;
+      clearTimeout(polling.timer);
+      polling.timer = null;
       readReason = c.connected === false ? "连接已断开，当前显示上次记录" : "";
       attempted = true;
       if (c.connected === false) {
@@ -560,7 +547,7 @@ export function mountSubagentsView(
     // 视图绑定固定主会话 threadId：若当前全局上下文处于其他会话或 H2 -> H1 popstate 捕获期过渡态，
     // 仅暂停轮询与计时，不更新 lastIdentity 也不清空本会话已渲染快照和行节点。
     if ((c.threadId || "") !== threadId) {
-      pause();
+      pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
       return;
     }
     const id = identity();
@@ -569,7 +556,7 @@ export function mountSubagentsView(
     if (lastScope !== next) {
       const identityChanged = lastIdentity !== null && lastIdentity !== id;
       lastScope = next;
-      pause();
+      pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
       if (identityChanged) {
         snapshot = null;
         loadedAtMs = 0;
@@ -608,7 +595,7 @@ export function mountSubagentsView(
   }
 
   function visibility() {
-    pause();
+    pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
     if (owned()) {
       const c = getContext() || {};
       if (snapshot && activeEntries.length > 0 && c.connected !== false && c.subagentsCapabilityUnknown !== true && c.subagentsPending !== true) {
@@ -647,14 +634,14 @@ export function mountSubagentsView(
 
   return {
     open() {
-      if (owned() && !inFlight) void refresh();
+      if (owned() && !polling.inFlight) void refresh();
     },
     updateContext,
     applySnapshot,
     setVisible(nextVisible) {
       if (nextVisible === visible) return;
       visible = nextVisible;
-      pause();
+      pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
       if (nextVisible) {
         observeAncestors();
         lastScope = null;
@@ -664,7 +651,7 @@ export function mountSubagentsView(
     dispose() {
       if (disposed) return;
       disposed = true;
-      pause();
+      pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
       document.removeEventListener("visibilitychange", visibility);
       ancestorObserver?.disconnect();
       observedAncestors.clear();

@@ -1,6 +1,6 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import { canonicalImageMime } from "../../assets/harness/attachments.js";
-import { abortError, notifyStreamOnlineIfNotGuarded, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
+import { abortError, notifyStreamOnlineIfNotGuarded, pausePollingState, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
 import { awaitWithAbort } from "../../assets/harness/core/util.js";
@@ -77,6 +77,7 @@ const modules = {
         measurementsExcludingOrigin: () => [],
         abortError,
         notifyStreamOnlineIfNotGuarded,
+        pausePollingState,
         requestRemote: asyncNoop,
         prepareRemoteTunnelAccess: noop,
         handleRemoteChannelEvent: () => false,

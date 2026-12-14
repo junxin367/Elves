@@ -1279,6 +1279,19 @@ export function notifyStreamOnlineIfNotGuarded({ inactive = false, explicitOffli
   return true;
 }
 
+// ARCH-R45：统一侧栏只读轮询视图（subagent-views.js / task-views.js）的暂停收口：
+// 推进代次、中止在途请求、复位在途标记、关闭标题同步状态、清理轮询定时器，并按需执行收尾回调（如停止 1 秒计时器）。
+export function pausePollingState(state, { setHeadingSync = null, onAfterPause = null } = {}) {
+  ++state.epoch;
+  state.controller?.abort();
+  state.controller = null;
+  state.inFlight = false;
+  setHeadingSync?.(false);
+  clearTimeout(state.timer);
+  state.timer = null;
+  onAfterPause?.();
+}
+
 export function createChannelEventStream() {
   const sockets = new Map();
   const retries = new Map();

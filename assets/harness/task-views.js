@@ -14,6 +14,7 @@ import {
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "./format.js";
+import { pausePollingState } from "./channels.js";
 
 const states = { running: "执行中", completed: "已完成", failed: "失败", stopped: "已停止", cancelled: "已取消", unknown: "状态待核对" };
 const ended = s => ["completed", "failed", "stopped", "cancelled"].includes(s);
@@ -467,13 +468,10 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
   note.hidden = true;
   let visible = false,
     disposed = false,
-    controller = null,
-    timer = null,
-    epoch = 0,
     latest = null,
     signature = null,
-    inFlight = false,
     hasRecords = false;
+  const polling = { epoch: 0, controller: null, inFlight: false, timer: null };
   let liveOutput = null,
     lastScope = null,
     lastIdentity = null,
@@ -544,8 +542,8 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     }
   }
   function schedule(ms) {
-    clearTimeout(timer);
-    if (owned()) timer = setTimeout(refresh, ms);
+    clearTimeout(polling.timer);
+    if (owned()) polling.timer = setTimeout(refresh, ms);
   }
   function clearRecords() {
     recordNodes.clear();
@@ -669,9 +667,9 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     }
   }
   async function refresh() {
-    if (!owned() || inFlight) return;
-    clearTimeout(timer);
-    timer = null;
+    if (!owned() || polling.inFlight) return;
+    clearTimeout(polling.timer);
+    polling.timer = null;
     if (getContext().connected === false) {
       unavailable("连接已断开，任务状态待核对");
       return;
@@ -680,10 +678,10 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
       noteText("当前会话无法读取后台任务");
       return;
     }
-    const seq = ++epoch,
+    const seq = ++polling.epoch,
       identity = scope();
-    const abort = (controller = new AbortController());
-    inFlight = true;
+    const abort = (polling.controller = new AbortController());
+    polling.inFlight = true;
     // 用户要求：首次无数据读取使用等高纯骨架（不再在顶部插入“正在读取…”顶推列表）；已有列表静默同步仅展示标题栏右侧微旋转环。
     if (isDetail) {
       if (!latest && signature === null) {
@@ -698,7 +696,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     }
     try {
       const r = await read(isDetail ? "backgroundTaskDetail" : "backgroundTaskRecords", { threadId: id, ...(task ? { taskId: task } : {}) }, abort.signal);
-      if (!owned() || epoch !== seq || scope() !== identity) return;
+      if (!owned() || polling.epoch !== seq || scope() !== identity) return;
       if (
         r?.ok !== true ||
         r.threadId !== id ||
@@ -758,13 +756,13 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
         schedule(6000);
       }
     } catch (error) {
-      if (!owned() || seq !== epoch || abort.signal.aborted) return;
+      if (!owned() || seq !== polling.epoch || abort.signal.aborted) return;
       unavailable(error.message || "任务读取失败");
       schedule(5500);
     } finally {
-      if (seq === epoch) {
-        inFlight = false;
-        controller = null;
+      if (seq === polling.epoch) {
+        polling.inFlight = false;
+        polling.controller = null;
         setHeadingSync(false);
       }
     }
@@ -801,15 +799,6 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
       void refresh();
     }
   }
-  function pause() {
-    ++epoch;
-    controller?.abort();
-    controller = null;
-    inFlight = false;
-    setHeadingSync(false);
-    clearTimeout(timer);
-    timer = null;
-  }
   function updateContext() {
     const s = scope(),
       c = getContext();
@@ -819,7 +808,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     if (lastScope !== next) {
       const identityChanged = lastIdentity !== null && lastIdentity !== s;
       lastScope = next;
-      pause();
+      pausePollingState(polling, { setHeadingSync });
       readFailed = true;
       if (isDetail || identityChanged) signature = null;
       if (identityChanged) {
@@ -838,19 +827,19 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     }
   }
   function visibility() {
-    pause();
+    pausePollingState(polling, { setHeadingSync });
     if (owned()) void refresh();
   }
   document.addEventListener("visibilitychange", visibility);
   return {
     open() {
-      if (owned() && !inFlight) void refresh();
+      if (owned() && !polling.inFlight) void refresh();
     },
     updateContext,
     setVisible(v) {
       if (v === visible) return;
       visible = v;
-      pause();
+      pausePollingState(polling, { setHeadingSync });
       if (v) {
         lastScope = null;
         updateContext();
@@ -858,7 +847,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     },
     dispose() {
       disposed = true;
-      pause();
+      pausePollingState(polling, { setHeadingSync });
       document.removeEventListener("visibilitychange", visibility);
       section.remove();
     },

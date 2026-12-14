@@ -1,6 +1,7 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
+import { pausePollingState } from "../assets/harness/channels.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS, computePanelExitDurationMs } from "../assets/harness/ui/motion.js";
 import { planWorkspacePushTransition } from "../assets/harness/ui/panel-push-motion.js";
@@ -11488,5 +11489,60 @@ test("[ARCH-R45 单元测试] reader-layout.js::startReaderPushMotion 覆盖入�
     }
   } finally {
     globalThis.setTimeout = prevSetTimeout;
+  }
+});
+
+test("[ARCH-R45 单元测试] channels.js::pausePollingState 覆盖 onAfterPause 缺省与回调分支及代次/中止/定时器清理顺序", () => {
+  const prevClearTimeout = globalThis.clearTimeout;
+  const cleared = [];
+  globalThis.clearTimeout = id => cleared.push(id);
+  try {
+    const cases = [
+      {
+        name: "task-views 路径（无 onAfterPause、含活跃 controller 与 timer）",
+        initial: { epoch: 2, inFlight: true, timer: 42 },
+        withController: true,
+        withAfter: false,
+        expectedOrder: ["abort@3", "heading:false", "clear:42"],
+      },
+      {
+        name: "subagent-views 路径（传 onAfterPause 停计时器、含活跃 controller 与 timer）",
+        initial: { epoch: 0, inFlight: true, timer: 99 },
+        withController: true,
+        withAfter: true,
+        expectedOrder: ["abort@1", "heading:false", "clear:99", "after"],
+      },
+      {
+        name: "空闲边界（controller 与 timer 均为 null、带 onAfterPause）",
+        initial: { epoch: 5, inFlight: false, timer: null },
+        withController: false,
+        withAfter: true,
+        expectedOrder: ["heading:false", "clear:null", "after"],
+      },
+    ];
+    for (const row of cases) {
+      cleared.length = 0;
+      const trace = [];
+      globalThis.clearTimeout = id => {
+        cleared.push(id);
+        trace.push(`clear:${id}`);
+      };
+      const state = {
+        ...row.initial,
+        controller: row.withController ? { abort: () => trace.push(`abort@${state.epoch}`) } : null,
+      };
+      pausePollingState(state, {
+        setHeadingSync: active => trace.push(`heading:${active}`),
+        ...(row.withAfter ? { onAfterPause: () => trace.push("after") } : {}),
+      });
+      assert.equal(state.epoch, row.initial.epoch + 1, row.name);
+      assert.equal(state.controller, null, row.name);
+      assert.equal(state.inFlight, false, row.name);
+      assert.equal(state.timer, null, row.name);
+      assert.deepEqual(cleared, [row.initial.timer], row.name);
+      assert.deepEqual(trace, row.expectedOrder, row.name);
+    }
+  } finally {
+    globalThis.clearTimeout = prevClearTimeout;
   }
 });

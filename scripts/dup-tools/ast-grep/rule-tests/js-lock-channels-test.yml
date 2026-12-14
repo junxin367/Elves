@@ -27,3 +27,7 @@ invalid:
   - 'export { readWs as readJsonOverWsOrFallback };'
   - 'export { excludeOrigin as measurementsExcludingOrigin } from "../channels.js";'
   - 'export { readWs as readJsonOverWsOrFallback } from "../channels.js";'
+  - 'function pausePollingState(state) { ++state.epoch; }'
+  - 'export const pausePollingState = state => { ++state.epoch; };'
+  - 'export { pausePollingState } from "../channels.js";'
+  - 'export { stopPolling as pausePollingState };'
