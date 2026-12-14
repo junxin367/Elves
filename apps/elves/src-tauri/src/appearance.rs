@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+/// 按给定混合比例 `amount` 对 RGB 背景色与前景色逐通道做线性插值。
+///
+/// - `amount = 0.0` 返回 `background`，`amount = 1.0` 返回 `foreground`；
+/// - 中间值按各通道四舍五入后转为 `u8`；
+/// - `amount < 0.0`、`amount > 1.0` 时按 Rust 浮点转整数语义饱和截断到 `[0, 255]`，`f64::NAN` 结果为 `0`。
+pub fn blend(background: [u8; 3], foreground: [u8; 3], amount: f64) -> [u8; 3] {
+    std::array::from_fn(|i| {
+        (f64::from(background[i]) * (1.0 - amount) + f64::from(foreground[i]) * amount).round()
+            as u8
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TitlebarTheme {
@@ -105,5 +117,25 @@ mod tests {
             theme: middle.clone(),
         }));
         assert_eq!(appearance.theme, middle);
+    }
+
+    #[test]
+    fn blend_interpolates_endpoints_midpoint_and_rounds_channels() {
+        let bg = [10, 20, 200];
+        let fg = [250, 21, 100];
+        assert_eq!(blend(bg, fg, 0.0), bg);
+        assert_eq!(blend(bg, fg, 1.0), fg);
+        assert_eq!(blend([0, 10, 200], [255, 21, 100], 0.5), [128, 16, 150]);
+        assert_eq!(blend([0, 0, 0], [10, 10, 10], 0.24), [2, 2, 2]);
+        assert_eq!(blend([0, 0, 0], [10, 10, 10], 0.26), [3, 3, 3]);
+    }
+
+    #[test]
+    fn blend_saturates_out_of_range_amounts_and_handles_nan() {
+        let bg = [10, 200, 100];
+        let fg = [200, 10, 100];
+        assert_eq!(blend(bg, fg, -0.5), [0, 255, 100]);
+        assert_eq!(blend(bg, fg, 1.5), [255, 0, 100]);
+        assert_eq!(blend(bg, fg, f64::NAN), [0, 0, 0]);
     }
 }

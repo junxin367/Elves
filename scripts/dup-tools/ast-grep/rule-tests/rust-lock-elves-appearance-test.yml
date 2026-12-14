@@ -1,0 +1,8 @@
+id: rust-lock-elves-appearance
+valid:
+  - 'use crate::appearance::blend;'
+  - 'fn muted(bg: [u8; 3], fg: [u8; 3]) -> [u8; 3] { crate::appearance::blend(bg, fg, 0.5) }'
+  - 'fn blend_with_alpha(bg: [u8; 3], fg: [u8; 3]) -> [u8; 3] { bg }'
+invalid:
+  - 'fn blend(bg: [u8; 3], fg: [u8; 3], amount: f64) -> [u8; 3] { bg }'
+  - 'impl Palette { fn blend(&self, bg: [u8; 3], fg: [u8; 3], amount: f64) -> [u8; 3] { bg } }'

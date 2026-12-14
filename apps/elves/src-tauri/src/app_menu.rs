@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app_bar::BarStatusTone;
-use crate::appearance::TitlebarTheme;
+use crate::appearance::{TitlebarTheme, blend};
 
 const CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("ElvesAppPopupMenu");
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -212,13 +212,6 @@ fn px(logical: f64, scale: f64) -> i32 {
 
 fn color(rgb: [u8; 3]) -> u32 {
     u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16)
-}
-
-fn blend(background: [u8; 3], foreground: [u8; 3], amount: f64) -> [u8; 3] {
-    std::array::from_fn(|i| {
-        (f64::from(background[i]) * (1.0 - amount) + f64::from(foreground[i]) * amount).round()
-            as u8
-    })
 }
 
 fn compute_layout(spec: &PopupMenuSpec, scale: f64, strip_btn_text_width: i32) -> MenuLayout {

@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::appearance::{AppBarAppearance, ThemeSnapshot, TitlebarTheme};
+use crate::appearance::{AppBarAppearance, ThemeSnapshot, TitlebarTheme, blend};
 
 // 用户要求此处作为放置程序标题及后续程序菜单的原生应用顶栏，固定 36 个逻辑像素。
 // desktop.rs 的网页起点共用此高度；文件、帮助菜单放在同一行，不增设第二条菜单栏。
@@ -130,13 +130,6 @@ fn px(logical: f64, scale: f64) -> i32 {
 
 fn color(rgb: [u8; 3]) -> u32 {
     u32::from(rgb[0]) | u32::from(rgb[1]) << 8 | u32::from(rgb[2]) << 16
-}
-
-fn blend(background: [u8; 3], foreground: [u8; 3], amount: f64) -> [u8; 3] {
-    std::array::from_fn(|i| {
-        (f64::from(background[i]) * (1.0 - amount) + f64::from(foreground[i]) * amount).round()
-            as u8
-    })
 }
 
 unsafe fn state(hwnd: HWND) -> *mut Bar {
