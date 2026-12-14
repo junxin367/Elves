@@ -1487,3 +1487,97 @@ rl.on('line', () => {
     let email = client.login_email().await;
     assert_eq!(email.as_deref(), Some("alice@example.com"));
 }
+
+#[tokio::test]
+async fn close_wsl_child_process_respects_cleanup_flag_and_timeout_fallback() {
+    enum ChildMode {
+        Empty,
+        QuickExit,
+        Hanging,
+    }
+    let cases = [
+        (
+            "drop_empty_skips_cleanup",
+            ChildMode::Empty,
+            Duration::from_millis(50),
+            false,
+            0usize,
+        ),
+        (
+            "close_empty_runs_cleanup",
+            ChildMode::Empty,
+            Duration::from_millis(50),
+            true,
+            1usize,
+        ),
+        (
+            "quick_exit_runs_cleanup_without_fallback_wait",
+            ChildMode::QuickExit,
+            Duration::from_secs(2),
+            false,
+            1usize,
+        ),
+        (
+            "hanging_child_runs_cleanup_and_force_kills",
+            ChildMode::Hanging,
+            Duration::from_millis(60),
+            true,
+            1usize,
+        ),
+    ];
+
+    for (name, mode, initial_wait, cleanup_when_empty, expected_cleanups) in cases {
+        let child_opt = match mode {
+            ChildMode::Empty => None,
+            ChildMode::QuickExit => {
+                let mut cmd = crate::process::hidden_tokio_command("node");
+                cmd.args(["-e", "process.exit(0)"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                Some(cmd.spawn().expect("spawn quick-exit node"))
+            }
+            ChildMode::Hanging => {
+                let mut cmd = crate::process::hidden_tokio_command("node");
+                cmd.args(["-e", "setInterval(()=>{}, 1000)"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                Some(cmd.spawn().expect("spawn hanging node"))
+            }
+        };
+        let tree = match child_opt.as_ref() {
+            Some(c) => ProcessTree::attach(c),
+            None => ProcessTree::default(),
+        };
+        let child_slot = Mutex::new(child_opt);
+        let cleanup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cleanup_calls_clone = cleanup_calls.clone();
+        let started = std::time::Instant::now();
+        close_wsl_child_process(&child_slot, &tree, initial_wait, cleanup_when_empty, || {
+            let counter = cleanup_calls_clone.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            cleanup_calls.load(Ordering::SeqCst),
+            expected_cleanups,
+            "case={name}"
+        );
+        assert!(
+            child_slot.lock().await.is_none(),
+            "case={name}: 槽位应被清空"
+        );
+        if matches!(mode, ChildMode::QuickExit) {
+            assert!(
+                elapsed < Duration::from_millis(1200),
+                "case={name}: 早退子进程不应进入 1500ms 二次等待，实际耗时 {elapsed:?}"
+            );
+        }
+    }
+}

@@ -1,0 +1,7 @@
+id: rust-lock-claude-sdk-peer
+valid:
+  - 'fn release_cli_for_generation_for_test() {}'
+  - 'async fn cleanup(inner: &Inner) { let _ = inner.release_cli_for_generation(1).await; }'
+invalid:
+  - 'async fn release_cli_for_generation(&self, generation: u64) -> bool { false }'
+  - 'async fn drop_cli(&self, generation: u64) {}'

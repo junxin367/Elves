@@ -348,27 +348,12 @@ impl Drop for CommittedSessionGuard {
         if self.disarmed {
             return;
         }
-        let pool = self.pool.clone();
-        let host = self.host.clone();
-        let sid = self.native_session_id.clone();
-        let token = self.attach_token;
-        let lease = self.lease.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _lease = lease;
-                if !sid.is_empty() && host.client.is_live() && host.has_attached_token(&sid, token)
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        host.client.session_close(&sid),
-                    )
-                    .await;
-                }
-                pool.detach_session_with_token(&host, &sid, Some(token), true);
-            });
-        } else {
-            pool.detach_session_with_token(&host, &sid, Some(token), true);
-        }
+        self.pool.spawn_close_and_detach_session(
+            self.host.clone(),
+            self.native_session_id.clone(),
+            self.attach_token,
+            self.lease.take(),
+        );
     }
 }
 
@@ -737,6 +722,37 @@ impl AcpPool {
     #[cfg(test)]
     pub(super) fn detach_session(self: &Arc<Self>, host: &Arc<AcpHost>, native_session_id: &str) {
         self.detach_session_with_token(host, native_session_id, None, true);
+    }
+
+    /// 在会话守卫（`CommittedSessionGuard` / `PreAttachGuard`）Drop 回滚时，
+    /// 若处于 Tokio 运行时内则在不可取消后台任务中持过渡租约按 3s 超时发起 `session/close`，
+    /// 随后一律按附着代次令牌解绑会话；无 Tokio 运行时时同步回落直接解绑。
+    pub(super) fn spawn_close_and_detach_session(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        native_session_id: String,
+        attach_token: u64,
+        lease: Option<super::OwnedSessionLease>,
+    ) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = self.clone();
+            handle.spawn(async move {
+                let _lease = lease;
+                if !native_session_id.is_empty()
+                    && host.client.is_live()
+                    && host.has_attached_token(&native_session_id, attach_token)
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        host.client.session_close(&native_session_id),
+                    )
+                    .await;
+                }
+                pool.detach_session_with_token(&host, &native_session_id, Some(attach_token), true);
+            });
+        } else {
+            self.detach_session_with_token(&host, &native_session_id, Some(attach_token), true);
+        }
     }
 
     /// 按附着代次令牌解绑单个会话：

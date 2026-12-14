@@ -139,6 +139,22 @@ impl Store {
         Ok(())
     }
 
+    /// 校验会话主 `native_id`（非空时）与历史 `superseded_native_ids` 是否命中永久删除屏障。
+    pub fn check_conversation_barriers(
+        &self,
+        instance_id: &str,
+        native_id: &str,
+        superseded_native_ids: &[String],
+    ) -> anyhow::Result<()> {
+        if !native_id.is_empty() {
+            self.barrier(instance_id, native_id)?;
+        }
+        for old_id in superseded_native_ids {
+            self.barrier(instance_id, old_id)?;
+        }
+        Ok(())
+    }
+
     pub fn deleted(&self, instance: &str, native: &str) -> bool {
         self.records.lock().unwrap().values().any(|r| {
             r.instance_id == instance

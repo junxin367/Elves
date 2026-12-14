@@ -699,7 +699,7 @@ impl Inner {
         let attached_at = started.elapsed();
         if !attached {
             if attach_only {
-                self.drop_cli(generation).await;
+                let _ = self.release_cli_for_generation(generation).await;
                 return Ok(false);
             }
             let reason = self.explain_exit("Claude CLI 未能启动：宿主没有响应".into());
@@ -923,13 +923,18 @@ impl Inner {
         if detail.is_empty() { fallback } else { detail }
     }
 
-    async fn drop_cli(self: &Arc<Self>, generation: u64) {
+    /// 释放与 `generation` 匹配的活跃 CLI 句柄，并返回该代次是否仍是当前连接（允许继续执行退出收尾）。
+    /// 若已有其他代次句柄在位或全局 `cli_generation` 已推进，返回 `false` 防止旧连接收尾影响新连接。
+    async fn release_cli_for_generation(&self, generation: u64) -> bool {
         let mut guard = self.cli.lock().await;
         if guard
             .as_ref()
             .is_some_and(|cli| cli.generation == generation)
         {
             guard.take();
+            true
+        } else {
+            guard.is_none() && self.cli_generation.load(Ordering::Acquire) == generation
         }
     }
 
@@ -1196,17 +1201,9 @@ impl Inner {
     }
 
     async fn on_cli_exit(self: &Arc<Self>, generation: u64) {
-        {
-            let mut guard = self.cli.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|cli| cli.generation == generation)
-            {
-                guard.take();
-            } else if guard.is_some() || self.cli_generation.load(Ordering::Acquire) != generation {
-                // 已经被更新的连接取代，旧连接的收尾不能影响新连接。
-                return;
-            }
+        if !self.release_cli_for_generation(generation).await {
+            // 已经被更新的连接取代，旧连接的收尾不能影响新连接。
+            return;
         }
         *lock(&self.cli_pid) = None;
         *lock(&self.link) = Link::Gone;

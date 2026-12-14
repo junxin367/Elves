@@ -6,3 +6,4 @@ valid:
 invalid:
   - 'fn is_permanently_deleted_completed_receipt() -> bool { false }'
   - 'async fn recover_receipt() {}'
+  - 'fn check_conversation_barriers(&self) -> anyhow::Result<()> { Ok(()) }'

@@ -1794,21 +1794,19 @@ impl Antigravity {
         })
     }
 
-    /// 校验侧边会话是否命中待核对（pending）永久删除保护屏障；命中时禁止后台退订或启动清盘二次删盘。
-    pub(super) fn has_deletion_barrier(&self, c: &Conversation) -> bool {
-        let inst_id = c.config.instance_id();
-        (!c.native_id.is_empty() && self.deletions.barrier(&inst_id, &c.native_id).is_err())
-            || c.superseded_native_ids
-                .iter()
-                .any(|old| self.deletions.barrier(&inst_id, old).is_err())
-    }
-
     /// 在调用方已持有 `discover:<inst_id>` 锁的前提下，执行单会话原生磁盘清理并核验。
     async fn cleanup_native_disk_unlocked(&self, c: &Conversation) -> bool {
-        if c.native_id.is_empty() || self.has_deletion_barrier(c) {
+        let inst_id = c.config.instance_id();
+        if c.native_id.is_empty()
+            || crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                &self.deletions,
+                &inst_id,
+                &c.native_id,
+                &c.superseded_native_ids,
+            )
+        {
             return false;
         }
-        let inst_id = c.config.instance_id();
         match self
             .acp_pool
             .close_hosts_for_native_if_idle(&inst_id, &[c.native_id.clone()], true)
@@ -1869,7 +1867,12 @@ impl Antigravity {
     /// - 当已处于 `side.closed = true` 时进一步标 `deleted = true`、清除 `turns/{id}.json` 并广播 `thread/deleted`；
     /// - 墓碑记录保留在 `SavedStore` 中（配合 `merge_discovered_session` 防重导）；若临时被外部文件锁阻挡，待后续主会话删除或下次启动清盘。
     pub(super) async fn cleanup_ephemeral_side_native(&self, c: &Conversation) -> bool {
-        if self.has_deletion_barrier(c) {
+        if crate::session_store_bridge::is_blocked_by_deletion_barrier(
+            &self.deletions,
+            &c.config.instance_id(),
+            &c.native_id,
+            &c.superseded_native_ids,
+        ) {
             return false;
         }
         let already_cleaned =
@@ -1959,7 +1962,12 @@ impl Antigravity {
                             .edits
                             .values()
                             .any(|e| !matches!(e.state.as_str(), "committed" | "canceled"))
-                        || self.has_deletion_barrier(c)
+                        || crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                            &self.deletions,
+                            &c.config.instance_id(),
+                            &c.native_id,
+                            &c.superseded_native_ids,
+                        )
                     {
                         return None;
                     }
@@ -2019,24 +2027,29 @@ impl Antigravity {
                     && !has_requests
                     && !runtime_busy
                     && saved.conversations.get(&id).is_some_and(|c| {
-                        !self.has_deletion_barrier(c)
-                            && c.side.as_ref().is_some_and(|s| {
-                                !c.deleted
-                                    && s.ephemeral
-                                    && !s.closed
-                                    && !s.expired
-                                    && !s.idle_released
-                                    && !s.idle_release_unknown
-                                    && !c.active()
-                                    && !c.compacting()
-                                    && c.remote_queue.messages.is_empty()
-                                    && c.remote_queue.edits.values().all(|e| {
-                                        matches!(e.state.as_str(), "committed" | "canceled")
-                                    })
-                                    && now_ms().saturating_sub(
-                                        c.updated_at.max(s.forked_at_ms).max(last_viewed),
-                                    ) >= limit_ms
-                            })
+                        !crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                            &self.deletions,
+                            &c.config.instance_id(),
+                            &c.native_id,
+                            &c.superseded_native_ids,
+                        ) && c.side.as_ref().is_some_and(|s| {
+                            !c.deleted
+                                && s.ephemeral
+                                && !s.closed
+                                && !s.expired
+                                && !s.idle_released
+                                && !s.idle_release_unknown
+                                && !c.active()
+                                && !c.compacting()
+                                && c.remote_queue.messages.is_empty()
+                                && c.remote_queue
+                                    .edits
+                                    .values()
+                                    .all(|e| matches!(e.state.as_str(), "committed" | "canceled"))
+                                && now_ms().saturating_sub(
+                                    c.updated_at.max(s.forked_at_ms).max(last_viewed),
+                                ) >= limit_ms
+                        })
                     });
                 if ok {
                     let inst_id = saved
@@ -2158,7 +2171,14 @@ impl Antigravity {
             .conversations
             .values()
             .filter_map(|c| {
-                if c.deleted || self.has_deletion_barrier(c) {
+                if c.deleted
+                    || crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                        &self.deletions,
+                        &c.config.instance_id(),
+                        &c.native_id,
+                        &c.superseded_native_ids,
+                    )
+                {
                     return None;
                 }
                 let side = c.side.as_ref()?;
@@ -2205,7 +2225,12 @@ impl Antigravity {
                 .get(&id)
                 .filter(|c| {
                     !c.deleted
-                        && !self.has_deletion_barrier(c)
+                        && !crate::session_store_bridge::is_blocked_by_deletion_barrier(
+                            &self.deletions,
+                            &c.config.instance_id(),
+                            &c.native_id,
+                            &c.superseded_native_ids,
+                        )
                         && c.side.as_ref().is_some_and(|s| {
                             let still_needs_disk = !c.native_id.is_empty() && !s.native_cleaned;
                             s.ephemeral && (s.closed || (s.idle_released && still_needs_disk))

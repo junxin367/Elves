@@ -10,3 +10,4 @@ invalid:
   - 'async fn commit_batch_sync_counted() {}'
   - 'fn claim_update_meta_commit_with_fallback() {}'
   - 'fn is_exportable_session_id() -> bool { true }'
+  - 'fn has_deletion_barrier(&self) -> bool { false }'

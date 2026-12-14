@@ -11,7 +11,7 @@ impl Claude {
             .filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Claude 会话不存在或已删除"))?;
         self.deletions
-            .barrier(&c.config.instance_id(), &c.native_id)
+            .check_conversation_barriers(&c.config.instance_id(), &c.native_id, &[])
     }
 
     async fn deletion_plan(&self, c: &Conversation) -> anyhow::Result<Value> {

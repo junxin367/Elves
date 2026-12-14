@@ -519,38 +519,15 @@ impl Drop for AcpClient {
                 if let Some(task) = writer_task {
                     let _ = task.await;
                 }
-                let mut slot = child.lock().await;
-                if let Some(mut c) = slot.take() {
-                    if tokio::time::timeout(Duration::from_millis(800), c.wait())
-                        .await
-                        .is_err()
-                    {
-                        super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                            &wsl.distribution,
-                            &wsl.user,
-                            ELVES_ACP_CONN_ID_ENV,
-                            &wsl.conn_id,
-                        )
-                        .await;
-                        if tokio::time::timeout(Duration::from_millis(1500), c.wait())
-                            .await
-                            .is_err()
-                        {
-                            tree.terminate();
-                            let _ = c.start_kill();
-                            let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
-                        }
-                    } else {
-                        super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                            &wsl.distribution,
-                            &wsl.user,
-                            ELVES_ACP_CONN_ID_ENV,
-                            &wsl.conn_id,
-                        )
-                        .await;
-                    }
-                }
-                drop(slot);
+                close_wsl_child_process(&child, &tree, Duration::from_millis(800), false, || {
+                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                        &wsl.distribution,
+                        &wsl.user,
+                        ELVES_ACP_CONN_ID_ENV,
+                        &wsl.conn_id,
+                    )
+                })
+                .await;
                 drop(tree);
                 let _ = exited_tx.send(true);
             });
@@ -566,6 +543,47 @@ impl Drop for AcpClient {
         }
         let _ = self.exited_tx.send(true);
     }
+}
+
+/// AGY-012：WSL 实例禁止先硬杀 Windows ProcessJob，统一按以下顺序收尾：
+/// 1. 持 `child` 锁先等待 `initial_wait`，让收到 stdin EOF 的 `agy acp` 优雅退出；
+/// 2. 按 `ELVES_ACP_CONN_ID` 在 Linux 侧收敛全部子进程（`cleanup_when_empty == false` 且槽位已空时跳过）；
+/// 3. 若根进程仍未退出，再等待 1500ms 复核，超时才由 `ProcessTree` 终止 + `start_kill` + 2s 等待兜底；
+/// 4. 清空槽位。
+async fn close_wsl_child_process<F, Fut>(
+    child_slot: &Mutex<Option<Child>>,
+    tree: &ProcessTree,
+    initial_wait: Duration,
+    cleanup_when_empty: bool,
+    cleanup_wsl_host: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut slot = child_slot.lock().await;
+    let has_child = slot.is_some();
+    let mut exited = false;
+    if let Some(child) = slot.as_mut()
+        && tokio::time::timeout(initial_wait, child.wait())
+            .await
+            .is_ok()
+    {
+        exited = true;
+    }
+    if has_child || cleanup_when_empty {
+        cleanup_wsl_host().await;
+    }
+    if !exited
+        && let Some(child) = slot.as_mut()
+        && tokio::time::timeout(Duration::from_millis(1500), child.wait())
+            .await
+            .is_err()
+    {
+        tree.terminate();
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+    slot.take();
 }
 
 pub(crate) struct AcpChannels {
@@ -1719,28 +1737,14 @@ impl AcpClient {
             // AGY-012：WSL 实例禁止先硬杀 Windows ProcessJob，先关 stdin 让 agy acp 优雅退出，
             // 再按 ELVES_ACP_CONN_ID 在 Linux 侧收敛全部子进程，仅在仍未退出时才由 ProcessTree 兜底。
             self.abort_writer_task().await;
-            let mut slot = self.child.lock().await;
-            let mut exited = false;
-            if let Some(child) = slot.as_mut() {
-                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
-                    .await
-                    .is_ok()
-                {
-                    exited = true;
-                }
-            }
-            self.cleanup_wsl_host_processes().await;
-            if !exited && let Some(child) = slot.as_mut() {
-                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
-                    .await
-                    .is_err()
-                {
-                    self.tree.terminate();
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                }
-            }
-            slot.take();
+            close_wsl_child_process(
+                &self.child,
+                &self.tree,
+                Duration::from_millis(1500),
+                true,
+                || self.cleanup_wsl_host_processes(),
+            )
+            .await;
             let _ = self.exited_tx.send(true);
             return;
         }
@@ -1761,29 +1765,15 @@ impl AcpClient {
         self.closing_managed.store(true, Ordering::Release);
         self.live.store(false, Ordering::Release);
         self.abort_writer_task().await;
-        let mut slot = self.child.lock().await;
         if self.wsl_identity.is_some() {
-            let mut exited = false;
-            if let Some(child) = slot.as_mut() {
-                if tokio::time::timeout(wait, child.wait()).await.is_ok() {
-                    exited = true;
-                }
-            }
-            self.cleanup_wsl_host_processes().await;
-            if !exited && let Some(child) = slot.as_mut() {
-                if tokio::time::timeout(Duration::from_millis(1500), child.wait())
-                    .await
-                    .is_err()
-                {
-                    self.tree.terminate();
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                }
-            }
-            slot.take();
+            close_wsl_child_process(&self.child, &self.tree, wait, true, || {
+                self.cleanup_wsl_host_processes()
+            })
+            .await;
             let _ = self.exited_tx.send(true);
             return;
         }
+        let mut slot = self.child.lock().await;
         if let Some(child) = slot.as_mut() {
             if tokio::time::timeout(wait, child.wait()).await.is_err() {
                 self.tree.terminate();

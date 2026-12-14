@@ -466,26 +466,12 @@ impl Antigravity {
                         .detach_session_if_token(&self.native_id, Some(self.attach_token));
                     return;
                 }
-                let pool = self.pool.clone();
-                let host = self.host.clone();
-                let sid = self.native_id.clone();
-                let token = self.attach_token;
-                let lease = self.lease.take();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _lease = lease;
-                        if host.client.is_live() && host.has_attached_token(&sid, token) {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(3),
-                                host.client.session_close(&sid),
-                            )
-                            .await;
-                        }
-                        pool.detach_session_with_token(&host, &sid, Some(token), true);
-                    });
-                } else {
-                    pool.detach_session_with_token(&host, &sid, Some(token), true);
-                }
+                self.pool.spawn_close_and_detach_session(
+                    self.host.clone(),
+                    self.native_id.clone(),
+                    self.attach_token,
+                    self.lease.take(),
+                );
             }
         }
         let mut startup_lease: Option<OwnedSessionLease> = None;

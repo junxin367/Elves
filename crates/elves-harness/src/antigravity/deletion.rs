@@ -79,14 +79,11 @@ impl Antigravity {
             .get(id)
             .filter(|c| !c.deleted)
             .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
-        let inst_id = c.config.instance_id();
-        if !c.native_id.is_empty() {
-            self.deletions.barrier(&inst_id, &c.native_id)?;
-        }
-        for old_id in &c.superseded_native_ids {
-            self.deletions.barrier(&inst_id, old_id)?;
-        }
-        Ok(())
+        self.deletions.check_conversation_barriers(
+            &c.config.instance_id(),
+            &c.native_id,
+            &c.superseded_native_ids,
+        )
     }
 
     pub(super) async fn native_delete_call(
