@@ -1,0 +1,9 @@
+id: rust-lock-session-store-turn-store
+valid:
+  - 'use elves_session_store::collapse_whitespace_text;'
+  - 'fn preview(raw: &str) -> String { elves_session_store::collapse_whitespace_text(raw) }'
+  - 'fn collapse_whitespace_text_for_test() {}'
+invalid:
+  - 'fn collapse_whitespace_text(text: &str) -> String { String::new() }'
+  - 'pub(super) fn collapse_whitespace_text(text: &str) -> String { text.to_owned() }'
+  - 'impl Store { fn collapse_whitespace_text(&self, text: &str) -> String { text.to_owned() } }'

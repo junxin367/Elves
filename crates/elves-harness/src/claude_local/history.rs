@@ -130,10 +130,6 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-pub(super) fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 pub(super) fn native_interruption(row: &Value) -> bool {
     if row.get("type").and_then(Value::as_str) != Some("user") {
         return false;

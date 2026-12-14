@@ -1394,7 +1394,7 @@ fn extract_role_and_user_preview(turn_payload: &Value) -> (String, String) {
             continue;
         }
         let raw_text = extract_item_text(item.as_value());
-        let compact = collapse_whitespace(&raw_text);
+        let compact = collapse_whitespace_text(&raw_text);
         return (
             "user".to_owned(),
             build_text_preview(&compact, USER_PREVIEW_MAX_CHARS),
@@ -1415,7 +1415,7 @@ fn extract_role_and_user_preview(turn_payload: &Value) -> (String, String) {
             .to_owned();
         return (
             role,
-            build_text_preview(&collapse_whitespace(preview), USER_PREVIEW_MAX_CHARS),
+            build_text_preview(&collapse_whitespace_text(preview), USER_PREVIEW_MAX_CHARS),
         );
     }
 
@@ -1459,7 +1459,8 @@ fn extract_item_text(item: &Value) -> String {
         .to_owned()
 }
 
-fn collapse_whitespace(text: &str) -> String {
+/// 将文本中任意连续空白字符（含空格、换行、制表符及 Unicode 空白）折叠为单个 ASCII 空格，并去除首尾空白。
+pub fn collapse_whitespace_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

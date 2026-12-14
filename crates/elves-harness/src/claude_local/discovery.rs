@@ -14,9 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader, Dup
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::history::{
-    NativeSubagents, collapse_whitespace, is_elves_internal_title, is_valid_agent_id,
-    native_control_command, native_history_updated_at, native_status_projection, native_time,
-    real_user, truncate_chars,
+    NativeSubagents, is_elves_internal_title, is_valid_agent_id, native_control_command,
+    native_history_updated_at, native_status_projection, native_time, real_user, truncate_chars,
 };
 use super::holders::{
     native_session_holders, native_session_holders_by_id, release_native_holders,
@@ -144,7 +143,8 @@ impl LocalNativeDiscovery {
                 if kind == Some("custom-title")
                     && let Some(ct) = row.get("customTitle").and_then(Value::as_str)
                 {
-                    cached.custom_title = truncate_chars(&collapse_whitespace(ct), 120);
+                    cached.custom_title =
+                        truncate_chars(&elves_session_store::collapse_whitespace_text(ct), 120);
                 }
                 let is_real = real_user(&row);
                 if is_real {
@@ -173,7 +173,10 @@ impl LocalNativeDiscovery {
                         } else {
                             String::new()
                         };
-                        let compact = truncate_chars(&collapse_whitespace(&text), 60);
+                        let compact = truncate_chars(
+                            &elves_session_store::collapse_whitespace_text(&text),
+                            60,
+                        );
                         cached.title = if compact.is_empty() {
                             "图片会话".to_owned()
                         } else {

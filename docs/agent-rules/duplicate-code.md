@@ -34,6 +34,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Cargo 测试可执行文件识别与未配置测试跳过默认状态目录判定 | `rust-lock-paths` | `crates/elves-core/src/paths.rs`：`is_cargo_test_executable`、`skip_default_state_dir_for_unconfigured_test`（同时锁定已删除旧名 `skip_unconfigured_test_write` 防复活） |
 | Codex CLI 版本解析与比较链 | `rust-lock-cli-wrapper` | `crates/elves-core/src/cli_wrapper.rs`：`parse_codex_cli_version`、`compare_codex_versions`、`compare_numeric_components`、`compare_prerelease`、`compare_version_identifiers`（附 `CodexCliVersion`） |
 | 诊断日志失败事件 JSON 错误行构造 | `rust-lock-diagnostic-log` | `crates/elves-core/src/diagnostic_log.rs`：`diagnostic_error_line`（同时锁定已删除旧名 `rotation_failed_line` 防复活） |
+| 空白折叠归一化文本（连续空白含换行/制表符/Unicode 空白折叠为单空格并去首尾空白） | `rust-lock-session-store-turn-store` | `crates/elves-session-store/src/turn_store.rs`：`collapse_whitespace_text`（经 `crates/elves-session-store/src/lib.rs` 同名再导出；因表外 `crates/elves-data/src/markdown.rs` 仍有同名 `collapse_whitespace` 暂不锁旧名） |
 | Codex 绝对项目根路径规范化去重 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root` |
 | HTTP 实体标识校验 | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |
 | 账号邮箱校验与小写归一化 | `rust-lock-account-profile` | `crates/elves-harness/src/account_profile.rs`：`normalize_email`（同时锁定已删除旧名 `normalize_codex_email` 防复活） |
