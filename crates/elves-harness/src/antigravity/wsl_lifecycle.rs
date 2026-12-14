@@ -600,12 +600,6 @@ impl WslBackoffTracker {
         distribution.trim().to_ascii_lowercase()
     }
 
-    fn delay_for_failures(failures: u32) -> Duration {
-        let shift = failures.saturating_sub(1).min(4);
-        let secs = WSL_BACKOFF_BASE.as_secs().saturating_mul(1u64 << shift);
-        Duration::from_secs(secs).min(WSL_BACKOFF_MAX)
-    }
-
     pub(crate) fn check(&self, distribution: &str) -> Option<(Duration, String)> {
         self.check_at(distribution, Instant::now())
     }
@@ -639,7 +633,11 @@ impl WslBackoffTracker {
         let next_failures = guard
             .get(&key)
             .map_or(1, |entry| entry.failures.saturating_add(1));
-        let delay = Self::delay_for_failures(next_failures);
+        let delay = crate::preferences::wsl_exponential_backoff(
+            next_failures,
+            WSL_BACKOFF_BASE,
+            WSL_BACKOFF_MAX,
+        );
         guard.insert(
             key,
             BackoffEntry {

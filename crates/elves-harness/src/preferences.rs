@@ -706,15 +706,11 @@ fn save_persisted_wsl_environments(directory: &Path, values: &[PersistedWslEnvir
     let _ = crate::settings::atomic_write(&path, &serialized);
 }
 
-fn wsl_probe_backoff(failures: u32) -> Duration {
+/// 按连续失败次数计算 WSL 探测/生命周期指数退避时长（饱和左移上限 2^4=16 倍，并封顶于 `max`）。
+pub(crate) fn wsl_exponential_backoff(failures: u32, base: Duration, max: Duration) -> Duration {
     let shift = failures.saturating_sub(1).min(4);
-    let multiplier = 1u64 << shift;
-    Duration::from_secs(
-        WSL_PROBE_BACKOFF_BASE
-            .as_secs()
-            .saturating_mul(multiplier)
-            .min(WSL_PROBE_BACKOFF_MAX.as_secs()),
-    )
+    let secs = base.as_secs().saturating_mul(1u64 << shift);
+    Duration::from_secs(secs).min(max)
 }
 
 fn normalize_reused_wsl_environment(
@@ -968,7 +964,11 @@ async fn probe_all_environments(directory: PathBuf, seq: u64, force: bool) -> Ar
                             // 仅当存在与当前目标用户匹配的历史有效元数据时平滑回退，避免串用旧用户路由。
                             let prev_failures = matching_prev.map_or(0, |rec| rec.failures);
                             let failures = prev_failures.saturating_add(1);
-                            let retry_after = wsl_probe_backoff(failures);
+                            let retry_after = wsl_exponential_backoff(
+                                failures,
+                                WSL_PROBE_BACKOFF_BASE,
+                                WSL_PROBE_BACKOFF_MAX,
+                            );
                             let fallback = prev_valid
                                 .as_ref()
                                 .map(|entry| {
@@ -2317,9 +2317,48 @@ mod tests {
             ),
             other => panic!("退避期内不得立即重探：{other:?}"),
         }
-        assert_eq!(wsl_probe_backoff(1), Duration::from_secs(30));
-        assert_eq!(wsl_probe_backoff(2), Duration::from_secs(60));
-        assert_eq!(wsl_probe_backoff(10), WSL_PROBE_BACKOFF_MAX);
+        assert_eq!(
+            wsl_exponential_backoff(1, WSL_PROBE_BACKOFF_BASE, WSL_PROBE_BACKOFF_MAX),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            wsl_exponential_backoff(2, WSL_PROBE_BACKOFF_BASE, WSL_PROBE_BACKOFF_MAX),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            wsl_exponential_backoff(10, WSL_PROBE_BACKOFF_BASE, WSL_PROBE_BACKOFF_MAX),
+            WSL_PROBE_BACKOFF_MAX
+        );
+    }
+
+    #[test]
+    fn wsl_exponential_backoff_covers_curves_and_saturation() {
+        let cases = [
+            (0, Duration::from_secs(30), Duration::from_secs(300), 30),
+            (1, Duration::from_secs(30), Duration::from_secs(300), 30),
+            (4, Duration::from_secs(30), Duration::from_secs(300), 240),
+            (5, Duration::from_secs(30), Duration::from_secs(300), 300),
+            (
+                u32::MAX,
+                Duration::from_secs(10),
+                Duration::from_secs(200),
+                160,
+            ),
+            (
+                3,
+                Duration::from_secs(u64::MAX),
+                Duration::from_secs(300),
+                300,
+            ),
+            (1, Duration::from_secs(60), Duration::from_secs(20), 20),
+        ];
+        for (failures, base, max, expected_secs) in cases {
+            assert_eq!(
+                wsl_exponential_backoff(failures, base, max),
+                Duration::from_secs(expected_secs),
+                "failures={failures}, base={base:?}, max={max:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{BackendSettings, SettingsStore};
 
 pub const PROXY_SERVICE_ARG: &str = "--proxy-service";
-const PROXY_SERVICE_LOCK_FILE: &str = "local-proxy-service.lock";
+pub(crate) const PROXY_SERVICE_LOCK_FILE: &str = "local-proxy-service.lock";
 const PROXY_SERVICE_STATUS_FILE: &str = "local-proxy-service.json";
 const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const MONITOR_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -78,7 +78,7 @@ fn remember_error(message: Option<String>) {
         .unwrap_or_else(|error| error.into_inner()) = message;
 }
 
-fn service_lock_is_held(state_dir: &Path) -> bool {
+pub(crate) fn service_lock_is_held(state_dir: &Path) -> bool {
     let lock_path = state_dir.join(PROXY_SERVICE_LOCK_FILE);
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
         return false;

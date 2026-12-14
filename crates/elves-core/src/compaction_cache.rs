@@ -5,12 +5,15 @@
 //! the helper intentionally resets all leases to unknown.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -28,7 +31,8 @@ const MAX_CACHE_LEASES: usize = 256;
 const MAX_PENDING_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// 独立 `--proxy-service` 进程持久化的会话倒计时快照文件名，供 Harness 进程跨进程读取。
 const SESSION_COUNTDOWN_SNAPSHOT_FILE: &str = "local-proxy-session-cache.json";
-const PROXY_SERVICE_LOCK_FILE: &str = "local-proxy-service.lock";
+#[cfg(test)]
+use crate::local_proxy_service::PROXY_SERVICE_LOCK_FILE;
 const PROXY_SERVICE_STATUS_FILE: &str = "local-proxy-service.json";
 const MAX_PERSISTED_SESSION_COUNTDOWNS: usize = 256;
 static NEXT_OBSERVATION: AtomicU64 = AtomicU64::new(1);
@@ -370,30 +374,10 @@ fn snapshot_write_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn service_lock_is_held(state_dir: &Path) -> bool {
-    let lock_path = state_dir.join(PROXY_SERVICE_LOCK_FILE);
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-        return false;
-    };
-    match file.try_lock_exclusive() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(error)
-            if error.kind() == std::io::ErrorKind::WouldBlock
-                || matches!(error.raw_os_error(), Some(32 | 33)) =>
-        {
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 fn read_verified_proxy_runtime_state(
     state_dir: &Path,
 ) -> Option<crate::local_proxy_service::ProxyServiceRuntimeState> {
-    if !service_lock_is_held(state_dir) {
+    if !crate::local_proxy_service::service_lock_is_held(state_dir) {
         return None;
     }
     let bytes = fs::read(state_dir.join(PROXY_SERVICE_STATUS_FILE)).ok()?;
