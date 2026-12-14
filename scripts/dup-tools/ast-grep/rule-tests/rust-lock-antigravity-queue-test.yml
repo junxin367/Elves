@@ -1,0 +1,9 @@
+id: rust-lock-antigravity-queue
+valid:
+  - 'fn send(queue: &mut AntigravityQueue, payload: serde_json::Value) { let _ = queue.enqueue_checked_unpausing(payload, 1); }'
+  - 'fn enqueue_checked_unpausing_for_test() {}'
+invalid:
+  - 'fn enqueue_checked_unpausing() {}'
+  - 'pub(crate) fn enqueue_checked_unpausing() {}'
+  - 'fn enqueue_checked() {}'
+  - 'pub(crate) fn enqueue_checked() {}'

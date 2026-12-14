@@ -326,29 +326,6 @@ impl AntigravityQueue {
         Ok(self.enqueue(payload, now_ms))
     }
 
-    /// 兼容调用方只做同 ID 校验的入队入口。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn enqueue_checked(
-        &mut self,
-        payload: Value,
-        now_ms: u64,
-    ) -> Result<QueuedMessage, ApiError> {
-        let id = payload["clientUserMessageId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
-            if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
-                return Err(
-                    ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission()
-                );
-            }
-            return Ok(existing.clone());
-        }
-        Ok(self.enqueue(payload, now_ms))
-    }
-
     /// OPT-003：写入对可见队列隐藏的执行中直发引导保护项，不改变或解冻已有队列。
     pub(crate) fn enqueue_direct(
         &mut self,
@@ -1336,7 +1313,7 @@ mod tests {
         assert_eq!(queue.messages[0].id, visible.id);
         assert_eq!(queue.messages[0].state, "queued");
 
-        // 3) 未知结果转为可见 unknown（不暂停可见兄弟项，杜绝僵尸死锁），阻塞并发直发与 enqueue_checked，且可经人工确认清理
+        // 3) 未知结果转为可见 unknown（不暂停可见兄弟项，杜绝僵尸死锁），阻塞并发直发与 enqueue_checked_unpausing，且可经人工确认清理
         let direct_unknown = queue
             .enqueue_direct(json!({"prompt":"未知直发","clientUserMessageId":"d2"}), 3)
             .unwrap();
@@ -1362,7 +1339,7 @@ mod tests {
         );
         assert_eq!(
             queue
-                .enqueue_checked(
+                .enqueue_checked_unpausing(
                     json!({"prompt":"重复普通入队","clientUserMessageId":"d2"}),
                     4
                 )
@@ -1479,5 +1456,114 @@ mod tests {
         let snap = queue.snapshot("t", "ep");
         assert_eq!(snap["queuedMessages"].as_array().unwrap().len(), 2);
         assert_eq!(snap["queuedEdits"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn enqueue_checked_unpausing_handles_conflict_idempotency_and_unpause_freezing() {
+        let mut queue = AntigravityQueue::default();
+        let queued_sibling = queue.enqueue(
+            json!({"prompt":"未发兄弟","clientUserMessageId":"q-sib"}),
+            1,
+        );
+        let manual_sibling = queue.enqueue(
+            json!({"prompt":"手动暂停兄弟","clientUserMessageId":"q-man"}),
+            2,
+        );
+        let editing_sibling = queue.enqueue(
+            json!({"prompt":"编辑中兄弟","clientUserMessageId":"q-ed"}),
+            3,
+        );
+        queue.pause_item(&manual_sibling.id).unwrap();
+        queue
+            .begin_edit(
+                &editing_sibling.id,
+                "edit-sib",
+                &json!({"originalText":"编辑中兄弟","clientUserMessageId":"q-ed","createdAt":3}),
+            )
+            .unwrap();
+        let direct_item = queue
+            .enqueue_direct(json!({"prompt":"隐藏直发","clientUserMessageId":"d-1"}), 4)
+            .unwrap();
+        queue.paused = true;
+        let rev_before_reject = queue.revision;
+
+        // 1) 同 ID 命中 direct 保护项返回 409 after_admission，不解暂停、不冻结兄弟项、不推进 revision
+        let err = queue
+            .enqueue_checked_unpausing(
+                json!({"prompt":"重复直发","clientUserMessageId":direct_item.id}),
+                5,
+            )
+            .err()
+            .expect("同 ID 命中 direct 项必须返回 409");
+        assert_eq!(err.status_code(), 409);
+        assert_eq!(err.error_payload(false)["outcomeUnknown"], true);
+        assert!(queue.paused);
+        assert_eq!(queue.messages[0].state, "queued");
+        assert!(queue.messages[1].manual_paused);
+        assert_eq!(queue.revision, rev_before_reject);
+
+        // 2) 同 ID 命中已有可见 queued 项幂等返回原项，不解暂停、不推进 revision
+        let idem = queue
+            .enqueue_checked_unpausing(
+                json!({"prompt":"幂等重试","clientUserMessageId":queued_sibling.id}),
+                6,
+            )
+            .unwrap();
+        assert_eq!(idem.id, queued_sibling.id);
+        assert!(queue.paused);
+        assert_eq!(queue.revision, rev_before_reject);
+
+        // 3) 同 ID 命中 sending 项返回 409 after_admission，不改写整队 paused 与兄弟项状态
+        let sending_item = queue.enqueue(json!({"prompt":"发送中","clientUserMessageId":"s-1"}), 7);
+        queue.mark_sending(&sending_item.id).unwrap();
+        let rev_before_sending_err = queue.revision;
+        let sending_err = queue
+            .enqueue_checked_unpausing(
+                json!({"prompt":"重复发送中","clientUserMessageId":"s-1"}),
+                8,
+            )
+            .err()
+            .expect("同 ID 命中 sending 项必须返回 409");
+        assert_eq!(sending_err.status_code(), 409);
+        assert_eq!(sending_err.error_payload(false)["outcomeUnknown"], true);
+        assert!(queue.paused);
+        assert_eq!(queue.revision, rev_before_sending_err);
+
+        // 4) 全新 ID 在整队 paused 下入队：冻结原 queued/manual_paused 兄弟与编辑原件，清零 paused 并入队新项
+        let fresh = queue
+            .enqueue_checked_unpausing(
+                json!({"prompt":"全新入队","clientUserMessageId":"new-1"}),
+                9,
+            )
+            .unwrap();
+        assert_eq!(fresh.id, "new-1");
+        assert_eq!(fresh.state, "queued");
+        assert!(!queue.paused, "新项校验通过入队后必须清零整队 paused");
+        assert_eq!(queue.messages[0].state, "paused");
+        assert!(!queue.messages[0].manual_paused);
+        assert_eq!(queue.messages[0].reason, "原队列已暂停，请手动重试");
+        assert_eq!(queue.messages[1].state, "paused");
+        assert!(!queue.messages[1].manual_paused);
+        assert_eq!(queue.messages[1].reason, "原队列已暂停，请手动重试");
+        assert_eq!(queue.edits["edit-sib"].original.state, "paused");
+        assert!(!queue.edits["edit-sib"].original.manual_paused);
+        assert_eq!(
+            queue.edits["edit-sib"].original.reason,
+            "原队列已暂停，请手动重试"
+        );
+        assert!(queue.revision > rev_before_sending_err);
+
+        // 5) 未暂停状态下全新入队正常追加，不影响已有项
+        let rev_before_normal = queue.revision;
+        let normal = queue
+            .enqueue_checked_unpausing(
+                json!({"prompt":"正常追加","clientUserMessageId":"new-2"}),
+                10,
+            )
+            .unwrap();
+        assert_eq!(normal.id, "new-2");
+        assert_eq!(normal.state, "queued");
+        assert!(!queue.paused);
+        assert_eq!(queue.revision, rev_before_normal + 1);
     }
 }
