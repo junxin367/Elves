@@ -506,6 +506,39 @@ fn record_access_denied(report: &mut ClientShutdownReport, pid: u32) {
     }
 }
 
+/// 安装器关闭单个客户端或代理管理器进程：按需先等待优雅退出并隐藏可见窗口，
+/// 超时或直接强杀时调用 `terminate_process_status` 并等待 2 秒确认退出；
+/// 遇到权限不足记入 `report.access_denied_pids`，强杀后仍存活记入 `report.still_running_clients`，
+/// 成功关闭返回 `true` 供调用方写入对应的已关闭列表。
+#[cfg(windows)]
+fn terminate_installer_target(
+    report: &mut ClientShutdownReport,
+    pid: u32,
+    graceful_wait: Option<Duration>,
+    hide_before_kill: bool,
+) -> bool {
+    if let Some(wait) = graceful_wait
+        && elves_core::windows_integration::wait_for_process_exit(pid, wait)
+    {
+        return true;
+    }
+    if hide_before_kill {
+        let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
+    }
+    if elves_core::windows_integration::terminate_process_status(pid)
+        == elves_core::windows_integration::ProcessAccessStatus::AccessDenied
+    {
+        record_access_denied(report, pid);
+        return false;
+    }
+    if elves_core::windows_integration::wait_for_process_exit(pid, Duration::from_secs(2)) {
+        true
+    } else {
+        report.still_running_clients.push(pid);
+        false
+    }
+}
+
 /// 安装或卸载阶段先关闭运行中的 Elves 桌面客户端与代理管理器，保留 `--harness-service` 给后续
 /// `--prepare-shutdown` 执行优雅停服，防止服务端先断开导致客户端页面显示连接失败。
 pub fn stop_clients_for_installer() -> ClientShutdownReport {
@@ -616,21 +649,8 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
                 record_access_denied(&mut report, pid);
                 continue;
             }
-            if elves_core::windows_integration::wait_for_process_exit(pid, Duration::from_secs(2)) {
+            if terminate_installer_target(&mut report, pid, Some(Duration::from_secs(2)), true) {
                 report.closed_managers.push(pid);
-                continue;
-            }
-            let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
-            if elves_core::windows_integration::terminate_process_status(pid)
-                == ProcessAccessStatus::AccessDenied
-            {
-                record_access_denied(&mut report, pid);
-                continue;
-            }
-            if elves_core::windows_integration::wait_for_process_exit(pid, Duration::from_secs(2)) {
-                report.closed_managers.push(pid);
-            } else {
-                report.still_running_clients.push(pid);
             }
         }
 
@@ -653,27 +673,13 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
                 3_000,
             ) {
                 InstallerCloseRequestStatus::Acknowledged => {
-                    if elves_core::windows_integration::wait_for_process_exit(
+                    if terminate_installer_target(
+                        &mut report,
                         pid,
-                        Duration::from_secs(5),
+                        Some(Duration::from_secs(5)),
+                        true,
                     ) {
                         report.closed_clients.push(pid);
-                        continue;
-                    }
-                    let _ = elves_core::windows_integration::hide_visible_process_windows(pid);
-                    if elves_core::windows_integration::terminate_process_status(pid)
-                        == ProcessAccessStatus::AccessDenied
-                    {
-                        record_access_denied(&mut report, pid);
-                        continue;
-                    }
-                    if elves_core::windows_integration::wait_for_process_exit(
-                        pid,
-                        Duration::from_secs(2),
-                    ) {
-                        report.closed_clients.push(pid);
-                    } else {
-                        report.still_running_clients.push(pid);
                     }
                     continue;
                 }
@@ -697,21 +703,8 @@ pub fn stop_clients_for_installer() -> ClientShutdownReport {
 
             if target.owns_live_harness_service || !target.confirmed_non_service {
                 report.hidden_legacy_clients.push(pid);
-            } else {
-                if elves_core::windows_integration::terminate_process_status(pid)
-                    == ProcessAccessStatus::AccessDenied
-                {
-                    record_access_denied(&mut report, pid);
-                    continue;
-                }
-                if elves_core::windows_integration::wait_for_process_exit(
-                    pid,
-                    Duration::from_secs(2),
-                ) {
-                    report.closed_clients.push(pid);
-                } else {
-                    report.still_running_clients.push(pid);
-                }
+            } else if terminate_installer_target(&mut report, pid, None, false) {
+                report.closed_clients.push(pid);
             }
         }
         drop(close_token);
@@ -2448,5 +2441,46 @@ mod tests {
                 first as isize
             )
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminate_installer_target_handles_graceful_wait_and_kill_modes() {
+        let cases = [
+            (
+                "already_exited_graceful_2s_hide",
+                true,
+                Some(Duration::from_secs(2)),
+                true,
+            ),
+            (
+                "running_graceful_timeout_then_hide_and_kill",
+                false,
+                Some(Duration::from_millis(50)),
+                true,
+            ),
+            ("running_direct_kill_without_hide", false, None, false),
+        ];
+        for (name, pre_exit, graceful_wait, hide_before_kill) in cases {
+            let mut child = spawn_sleeping_powershell_child();
+            let pid = child.id();
+            if pre_exit {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let mut report = ClientShutdownReport::default();
+            let closed =
+                terminate_installer_target(&mut report, pid, graceful_wait, hide_before_kill);
+            assert!(closed, "{name}: 应确认目标进程已关闭");
+            assert!(
+                report.still_running_clients.is_empty(),
+                "{name}: 不应残留 still_running_clients"
+            );
+            assert!(
+                !report.elevation_required && report.access_denied_pids.is_empty(),
+                "{name}: 正常子进程不应触发提权标记"
+            );
+            let _ = child.wait();
+        }
     }
 }

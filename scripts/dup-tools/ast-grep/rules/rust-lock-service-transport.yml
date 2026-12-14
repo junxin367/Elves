@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_confirmed_not_sent|definite_failure)$
+    regex: ^(is_confirmed_not_sent|definite_failure|is_unwritten_dispatch_failure)$

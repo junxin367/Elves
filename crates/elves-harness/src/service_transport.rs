@@ -131,15 +131,21 @@ pub(crate) async fn guarded_write(
     Ok(())
 }
 
+/// 判定一次派发失败是否属于通道写入前即被取消或拒绝的 `DispatchFailure { dispatched: false }`。
+/// 与 `is_confirmed_not_sent` 不同，不匹配 `ApiError { outcome_unknown: false }`（例如 504 超时），
+/// 供主/侧边空闲退订等需精确区分“守卫未写入取消”与“远端/超时失败”的调用方复用。
+pub(crate) fn is_unwritten_dispatch_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DispatchFailure>()
+        .is_some_and(|failure| !failure.dispatched)
+}
+
 /// 架构收敛（OPT-003 方案 B）：跨 Codex 主/侧边、Claude 与 Antigravity 统一判定一次派发失败是否“明确未送达”。
 /// 覆盖业务/参数显式拒绝（`ApiError { outcome_unknown: false }`）与通道写入前失败（`DispatchFailure { dispatched: false }`），
 /// 杜绝各引擎手写 downcast 遗漏分支导致明确未发出的消息误落入 `unknown` 锁死队列。
 pub(crate) fn is_confirmed_not_sent(err: &anyhow::Error) -> bool {
     err.downcast_ref::<crate::ApiError>()
         .is_some_and(|error| !error.outcome_unknown)
-        || err
-            .downcast_ref::<DispatchFailure>()
-            .is_some_and(|error| !error.dispatched)
+        || is_unwritten_dispatch_failure(err)
 }
 
 /// 架构收敛（OPT-003 方案 B）：统一判定发送/创建回执是否属于“已确认被原生接受”，

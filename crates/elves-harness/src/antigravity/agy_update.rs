@@ -480,16 +480,13 @@ async fn wait_for_updates_matching(wait: Duration, matches: impl Fn(&str) -> boo
 fn update_command(config: &EnvConfig) -> anyhow::Result<tokio::process::Command> {
     config.validate()?;
     if config.is_local() {
-        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
         // `agy update` 本身必须能更新：显式清除可能继承来的禁用变量。
-        cmd.arg("update").env_remove(AGY_DISABLE_AUTO_UPDATE_ENV);
-        if let Some(base) = directories::BaseDirs::new() {
-            let home = base.home_dir();
-            if home.is_dir() {
-                cmd.current_dir(home);
-            }
-        }
-        Ok(cmd)
+        Ok(
+            crate::instance_settings::runtime::build_local_cli_update_command(
+                &config.executable,
+                AGY_DISABLE_AUTO_UPDATE_ENV,
+            ),
+        )
     } else {
         anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
         let mut cmd = crate::process::hidden_tokio_command("wsl.exe");

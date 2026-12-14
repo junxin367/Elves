@@ -3,7 +3,11 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
+};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub(crate) mod agy;
@@ -282,6 +286,28 @@ pub(crate) fn read_bounded_index(
         "{oversize_error}"
     );
     Ok(std::fs::read(path)?)
+}
+
+/// 将相对路径逐段拼接到 `root` 下，拒绝任何非普通路径段（如绝对根、`.`、`..`、盘符前缀），
+/// 并对每一级已存在的路径执行 `symlink_metadata` 校验，阻断符号链接与 Windows 重解析点；
+/// 缺失路径（`NotFound`）放行，其余 IO 错误原样返回。
+pub(crate) fn join_non_link_components(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in Path::new(relative).components() {
+        let Component::Normal(part) = component else {
+            anyhow::bail!("删除路径越界");
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => anyhow::ensure!(
+                !elves_core::is_link_metadata(&meta),
+                "会话数据包含链接或重解析点，未删除"
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(current)
 }
 
 /// 原生删除的后端适配。永久删除的事务骨架（落盘意图、应答分类、状态推进、对账、回执恢复）统一在本模块，
@@ -842,5 +868,103 @@ mod tests {
             "00000000-0000-0000-0000-000000000000",
             true
         ));
+    }
+
+    #[test]
+    fn join_non_link_components_validates_segments_and_rejects_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let existing_dir = root.join("sub");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("file.json"), b"{}").unwrap();
+        let external_dir = temp.path().join("external");
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        #[cfg(windows)]
+        let absolute_case = r"C:\evil\session.json";
+        #[cfg(not(windows))]
+        let absolute_case = "/evil/session.json";
+
+        let cases = [
+            ("empty_relative", "", Ok(root.clone())),
+            (
+                "existing_nested_file",
+                "sub/file.json",
+                Ok(existing_dir.join("file.json")),
+            ),
+            (
+                "missing_nested_allowed",
+                "sub/missing/next.json",
+                Ok(existing_dir.join("missing").join("next.json")),
+            ),
+            ("parent_dir_escape", "../outside", Err("删除路径越界")),
+            (
+                "nested_parent_escape",
+                "sub/../file.json",
+                Err("删除路径越界"),
+            ),
+            ("cur_dir_segment", "./sub", Err("删除路径越界")),
+            ("absolute_path", absolute_case, Err("删除路径越界")),
+        ];
+        for (name, relative, expected) in cases {
+            let actual = join_non_link_components(&root, relative);
+            match expected {
+                Ok(path) => assert_eq!(actual.expect(name), path, "{name}"),
+                Err(needle) => {
+                    let msg = format!("{:#}", actual.expect_err(name));
+                    assert!(msg.contains(needle), "{name}: {msg}");
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let junction = root.join("link-dir");
+            let created = elves_core::process::hidden_command("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &external_dir.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            assert!(created, "创建测试用目录联接点失败");
+            for (name, rel) in [
+                ("link_leaf", "link-dir"),
+                ("link_intermediate", "link-dir/child.json"),
+            ] {
+                let err = format!(
+                    "{:#}",
+                    join_non_link_components(&root, rel).expect_err(name)
+                );
+                assert!(
+                    err.contains("会话数据包含链接或重解析点，未删除"),
+                    "{name}: {err}"
+                );
+            }
+            let _ = std::fs::remove_dir(&junction);
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("link-dir");
+            std::os::unix::fs::symlink(&external_dir, &link).unwrap();
+            for (name, rel) in [
+                ("link_leaf", "link-dir"),
+                ("link_intermediate", "link-dir/child.json"),
+            ] {
+                let err = format!(
+                    "{:#}",
+                    join_non_link_components(&root, rel).expect_err(name)
+                );
+                assert!(
+                    err.contains("会话数据包含链接或重解析点，未删除"),
+                    "{name}: {err}"
+                );
+            }
+        }
     }
 }

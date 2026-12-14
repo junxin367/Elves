@@ -932,6 +932,23 @@ pub(crate) async fn collect_child_output_with_timeout(
     }
 }
 
+/// 构造本机 CLI 的无窗口 `update` 命令：显式清除可能继承的禁用自动更新环境变量，
+/// 并在用户家目录存在时将其设为工作目录。
+/// 必须经 `crate::process::hidden_tokio_command` 创建以遵守无窗口启动约束。
+pub(crate) fn build_local_cli_update_command(
+    executable: &str,
+    disable_auto_update_env: &str,
+) -> tokio::process::Command {
+    let mut cmd = crate::process::hidden_tokio_command(executable);
+    cmd.arg("update").env_remove(disable_auto_update_env);
+    if let Some(base) = directories::BaseDirs::new()
+        && base.home_dir().is_dir()
+    {
+        cmd.current_dir(base.home_dir());
+    }
+    cmd
+}
+
 async fn run_command_with_output(
     mut command: tokio::process::Command,
     label: &str,
@@ -1199,14 +1216,7 @@ pub(super) async fn execute_manual_upgrade(
             let before_version = probe_claude_version(config, true).await.ok();
             // 手动升级必须清除可能继承的 DISABLE_AUTOUPDATER，并通过目标环境的原生 Claude CLI 执行 `claude update`。
             let command = if config.distribution.is_empty() {
-                let mut cmd = crate::process::hidden_tokio_command(&config.executable);
-                cmd.arg("update").env_remove("DISABLE_AUTOUPDATER");
-                if let Some(base) = directories::BaseDirs::new()
-                    && base.home_dir().is_dir()
-                {
-                    cmd.current_dir(base.home_dir());
-                }
-                cmd
+                build_local_cli_update_command(&config.executable, "DISABLE_AUTOUPDATER")
             } else {
                 let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
                 cmd.args([

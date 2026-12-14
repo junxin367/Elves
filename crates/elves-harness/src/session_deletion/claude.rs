@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, bail, ensure};
@@ -22,23 +22,8 @@ fn validate_uuid(sid: &str) -> anyhow::Result<String> {
 }
 
 fn safe_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
-    let rel = Path::new(relative);
-    ensure!(!rel.is_absolute(), "删除路径越界");
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        let Component::Normal(part) = comp else {
-            bail!("删除路径越界");
-        };
-        cur.push(part);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => ensure!(
-                !elves_core::is_link_metadata(&meta),
-                "会话数据包含链接或重解析点，未删除"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    ensure!(!Path::new(relative).is_absolute(), "删除路径越界");
+    let cur = super::join_non_link_components(root, relative)?;
     let root_key = elves_core::normalized_fs_path_key(root);
     let cur_key = elves_core::normalized_fs_path_key(&cur);
     let prefix = if root_key.ends_with('/') {

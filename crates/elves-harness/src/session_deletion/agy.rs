@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{OnceLock, mpsc},
     time::{Duration, UNIX_EPOCH},
 };
@@ -82,21 +82,7 @@ fn identity(id: &str) -> anyhow::Result<()> {
 }
 
 fn safe(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
-    let mut result = root.to_path_buf();
-    for part in Path::new(relative).components() {
-        let Component::Normal(part) = part else {
-            anyhow::bail!("删除路径越界");
-        };
-        result.push(part);
-        match fs::symlink_metadata(&result) {
-            Ok(meta) => ensure!(
-                !elves_core::is_link_metadata(&meta),
-                "会话数据包含链接或重解析点，未删除"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let result = super::join_non_link_components(root, relative)?;
     ensure!(result.starts_with(root), "删除路径越界");
     Ok(result)
 }

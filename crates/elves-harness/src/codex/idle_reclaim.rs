@@ -462,11 +462,10 @@ impl CodexHarness {
                 Ok(res) => res,
                 Err(_) => Err(error(504, "主会话空闲退订超时")),
             };
-            let canceled = result.as_ref().err().is_some_and(|failure| {
-                failure
-                    .downcast_ref::<crate::service_transport::DispatchFailure>()
-                    .is_some_and(|failure| !failure.dispatched)
-            });
+            let canceled = result
+                .as_ref()
+                .err()
+                .is_some_and(crate::service_transport::is_unwritten_dispatch_failure);
             let confirmed = matches!(&result, Ok(Some(response)) if matches!(
                 response["status"].as_str(),
                 Some("unsubscribed" | "notLoaded" | "notSubscribed")
