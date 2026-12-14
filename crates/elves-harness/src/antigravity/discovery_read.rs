@@ -1893,17 +1893,7 @@ impl Antigravity {
                 .and_then(|s| current.observe_checkpoints(&s.checkpoints))
         };
         if let Some((before, after, model, inst_id)) = usage_broadcast {
-            let configured_window = self.configured_context_window(&inst_id);
-            let effective_before =
-                projection::apply_configured_context_window(&before, &model, configured_window);
-            let effective_after =
-                projection::apply_configured_context_window(&after, &model, configured_window);
-            if projection::context_usage_display_changed(&effective_before, &effective_after) {
-                self.publish(json!({
-                    "method": "thread/tokenUsage/updated",
-                    "params": { "threadId": c.id, "tokenUsage": effective_after },
-                }));
-            }
+            self.publish_token_usage_if_display_changed(&c.id, &before, &after, &model, &inst_id);
         }
         if let Some(updates) = new_checkpoint {
             // 只发布原生已完成的检查点；不推测开始，不解除其他手动压缩锁。旧网页仍可按 resync 恢复。

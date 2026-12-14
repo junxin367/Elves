@@ -61,6 +61,16 @@ fn parse_base64_data_uri(raw: &str, default_media_type: &str) -> Option<(String,
     Some((media_type, normalize_base64_payload(raw_data)))
 }
 
+/// 将跨协议图片或文档来源统一序列化为 `data:<media_type>;base64,<data>` 或原始 URL 字符串：
+/// - `Some(media_type)`：按 Base64 Data URI 格式化；
+/// - `None`：按原始 URL 字符串返回。
+pub fn format_media_source_data_uri_or_url(media_type: Option<&str>, data_or_url: &str) -> String {
+    match media_type {
+        Some(media_type) => format!("data:{media_type};base64,{data_or_url}"),
+        None => data_or_url.to_string(),
+    }
+}
+
 impl ImageSource {
     /// 解析 `data:<media>[;params];base64,<payload>` 或普通 HTTP(S) URL：
     /// 忽略 `;base64` 大小写、剥离 `;charset=...` 等附加参数、移除空白并将 URL-safe / 无 padding base64 规范化为标准 padded base64。
@@ -73,10 +83,11 @@ impl ImageSource {
     }
 
     pub fn to_data_uri_or_url(&self) -> String {
-        match self {
-            Self::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
-            Self::Url(url) => url.clone(),
-        }
+        let (media_type, payload) = match self {
+            Self::Base64 { media_type, data } => (Some(media_type.as_str()), data.as_str()),
+            Self::Url(url) => (None, url.as_str()),
+        };
+        format_media_source_data_uri_or_url(media_type, payload)
     }
 }
 
@@ -100,13 +111,6 @@ impl DocumentSource {
                 media_type: default_media_type.to_ascii_lowercase(),
                 data: normalize_base64_payload(trimmed),
             }
-        }
-    }
-
-    pub fn to_data_uri_or_url(&self) -> String {
-        match self {
-            Self::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
-            Self::Url(url) => url.clone(),
         }
     }
 
@@ -3647,5 +3651,44 @@ mod tests {
         for (source, filename, nested, expected) in cases {
             assert_eq!(encode_openai_file_block(source, filename, nested), expected);
         }
+    }
+
+    #[test]
+    fn format_media_source_data_uri_or_url_formats_base64_and_url() {
+        let cases = [
+            (
+                Some("image/png"),
+                "YWJjZA==",
+                "data:image/png;base64,YWJjZA==",
+            ),
+            (
+                Some("application/pdf"),
+                "JVBERi0=",
+                "data:application/pdf;base64,JVBERi0=",
+            ),
+            (
+                None,
+                "https://example.com/asset.png",
+                "https://example.com/asset.png",
+            ),
+        ];
+        for (media_type, payload, expected) in cases {
+            assert_eq!(
+                format_media_source_data_uri_or_url(media_type, payload),
+                expected
+            );
+        }
+        assert_eq!(
+            ImageSource::Base64 {
+                media_type: "image/jpeg".into(),
+                data: "/9j/4AAQ".into(),
+            }
+            .to_data_uri_or_url(),
+            "data:image/jpeg;base64,/9j/4AAQ"
+        );
+        assert_eq!(
+            ImageSource::Url("https://example.com/photo.jpg".into()).to_data_uri_or_url(),
+            "https://example.com/photo.jpg"
+        );
     }
 }

@@ -36,3 +36,5 @@ invalid:
   - 'fn decode_anthropic_output_format(val: &Value) -> Option<IrResponseFormat> { None }'
   - 'fn encode_chat_file_block(source: &DocumentSource, filename: Option<&str>) -> Value { Value::Null }'
   - 'fn encode_responses_input_file(source: &DocumentSource, filename: Option<&str>) -> Value { Value::Null }'
+  - 'fn format_media_source_data_uri_or_url(media_type: Option<&str>, data_or_url: &str) -> String { String::new() }'
+  - 'pub fn format_media_source_data_uri_or_url(media_type: Option<&str>, data_or_url: &str) -> String { String::new() }'

@@ -715,15 +715,13 @@ impl Antigravity {
                 }
             };
             if let Some((before, after, model, inst_id)) = usage_broadcast {
-                let configured_window = service.configured_context_window(&inst_id);
-                let effective_before = projection::apply_configured_context_window(&before, &model, configured_window);
-                let effective_after = projection::apply_configured_context_window(&after, &model, configured_window);
-                if projection::context_usage_display_changed(&effective_before, &effective_after) {
-                    service.publish(json!({
-                        "method": "thread/tokenUsage/updated",
-                        "params": { "threadId": thread_id_owned, "tokenUsage": effective_after },
-                    }));
-                }
+                service.publish_token_usage_if_display_changed(
+                    &thread_id_owned,
+                    &before,
+                    &after,
+                    &model,
+                    &inst_id,
+                );
             }
             if let Some((rt, closing_lease)) = stale_runtime {
                 let inst_id = rt
@@ -1690,6 +1688,28 @@ impl Antigravity {
                 // 仅清除元数据水位，未改动正文，不重写侧文件。
                 let _ = self.persist_locked(&mut saved, None).await;
             }
+        }
+    }
+
+    /// 按实例配置的上下文窗口投影前后用量，并在展示口径变化时广播 `thread/tokenUsage/updated`。
+    pub(super) fn publish_token_usage_if_display_changed(
+        &self,
+        thread_id: &str,
+        before: &Value,
+        after: &Value,
+        model: &str,
+        instance_id: &str,
+    ) {
+        let configured_window = self.configured_context_window(instance_id);
+        let effective_before =
+            projection::apply_configured_context_window(before, model, configured_window);
+        let effective_after =
+            projection::apply_configured_context_window(after, model, configured_window);
+        if projection::context_usage_display_changed(&effective_before, &effective_after) {
+            self.publish(json!({
+                "method": "thread/tokenUsage/updated",
+                "params": { "threadId": thread_id, "tokenUsage": effective_after },
+            }));
         }
     }
 }
