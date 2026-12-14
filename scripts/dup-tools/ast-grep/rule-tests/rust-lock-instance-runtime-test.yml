@@ -1,0 +1,11 @@
+id: rust-lock-instance-runtime
+valid:
+  - 'use crate::instance_settings::runtime::parse_semver_display;'
+  - 'fn parse_ver(raw: &str) -> Option<(u64, u64, u64)> { crate::instance_settings::runtime::parse_semver_display(raw).map(|(v, _)| v) }'
+  - 'fn parse_semver_display_for_test() {}'
+invalid:
+  - 'fn parse_semver_display(text: &str) -> Option<((u64, u64, u64), String)> { None }'
+  - 'pub(crate) fn parse_semver_display(text: &str) -> Option<((u64, u64, u64), String)> { None }'
+  - 'fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None }'
+  - 'pub(crate) fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None }'
+  - 'fn outer() { fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None } }'

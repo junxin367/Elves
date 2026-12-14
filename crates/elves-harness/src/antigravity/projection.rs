@@ -367,28 +367,6 @@ pub(crate) fn extract_tier(value: &Value) -> Option<Value> {
     }))
 }
 
-/// 解析 `agy` 版本号三元组 `(major, minor, patch)`，兼容 `v1.5.28` / `1.5.28-beta.1` / `agy 1.5.28` 等常见格式。
-pub(crate) fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    for token in raw.split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | ',' | ';')) {
-        let trimmed = token.trim().trim_start_matches(['v', 'V']);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let core = trimmed.split(['-', '+']).next().unwrap_or("");
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u64>().ok();
-        let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
-        let patch = parts
-            .next()
-            .and_then(|p| p.parse::<u64>().ok())
-            .unwrap_or(0);
-        if let (Some(maj), Some(min)) = (major, minor) {
-            return Some((maj, min, patch));
-        }
-    }
-    None
-}
-
 /// 1.5.28 新增能力最低版本门槛：
 /// - `agy login` / `agy login --status` / `agy logout` 顶层认证子命令；
 /// - `agy acp` `session/fork` 按轮次分叉（`_meta.jetbrains.air.fork.messageId`）。
@@ -398,7 +376,8 @@ pub(crate) const AGY_1_5_28_MIN_VERSION: (u64, u64, u64) = (1, 5, 28);
 pub(crate) fn supports_prompt_steering(init: &Value) -> bool {
     let Some((major, minor, _)) = init["agentInfo"]["version"]
         .as_str()
-        .and_then(parse_cli_semver)
+        .and_then(crate::instance_settings::runtime::parse_semver_display)
+        .map(|(ver, _)| ver)
     else {
         return false;
     };
@@ -424,7 +403,8 @@ pub(crate) fn supports_session_fork_at_turn(init: &Value) -> bool {
     supports_session_fork(init)
         && init["agentInfo"]["version"]
             .as_str()
-            .and_then(parse_cli_semver)
+            .and_then(crate::instance_settings::runtime::parse_semver_display)
+            .map(|(ver, _)| ver)
             .is_some_and(|ver| ver >= AGY_1_5_28_MIN_VERSION)
 }
 
@@ -432,8 +412,8 @@ pub(crate) fn supports_session_fork_at_turn(init: &Value) -> bool {
 pub(crate) fn agent_info_supports_1_5_28(agent_info: &Value) -> Option<bool> {
     agent_info["version"]
         .as_str()
-        .and_then(parse_cli_semver)
-        .map(|ver| ver >= AGY_1_5_28_MIN_VERSION)
+        .and_then(crate::instance_settings::runtime::parse_semver_display)
+        .map(|(ver, _)| ver >= AGY_1_5_28_MIN_VERSION)
 }
 
 /// 判断 `agy acp` 在 `initialize` 握手中是否宣告了 `_meta.antigravity.systemPrompt.append` 能力。

@@ -155,8 +155,9 @@ pub(super) fn parse_semver_tuple(text: &str) -> Option<(u64, u64, u64)> {
     parse_semver_display(text).map(|(tuple, _)| tuple)
 }
 
-/// 从 CLI `--version` 输出中提取版本号（支持 `1.5.24`、`2.1.336 (Claude Code)`、`codex-cli 0.169.0-alpha.11.1`）。
-pub(super) fn parse_semver_display(text: &str) -> Option<((u64, u64, u64), String)> {
+/// 从 CLI `--version` 或 ACP `agentInfo.version` 输出中提取严格三段 SemVer 版本号
+/// （支持 `1.5.24`、`v1.5.28`、`2.1.336 (Claude Code)`、`agy 2.4.10-beta.1`、`codex-cli 0.169.0-alpha.11.1`）。
+pub(crate) fn parse_semver_display(text: &str) -> Option<((u64, u64, u64), String)> {
     for raw_token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
         let token = raw_token.trim().trim_start_matches(['v', 'V']);
         if token.is_empty() {
@@ -1578,6 +1579,47 @@ mod tests {
             Some(((0, 169, 0), "0.169.0-alpha.11.1".into()))
         );
         assert_eq!(parse_semver_display("unknown output"), None);
+    }
+
+    #[test]
+    fn parse_semver_display_enforces_strict_three_part_semver() {
+        assert_eq!(
+            parse_semver_display("v1.2.3"),
+            Some(((1, 2, 3), "1.2.3".into()))
+        );
+        assert_eq!(
+            parse_semver_display("V1.5.28"),
+            Some(((1, 5, 28), "1.5.28".into()))
+        );
+        assert_eq!(
+            parse_semver_display("agy 2.4.10-beta.1"),
+            Some(((2, 4, 10), "2.4.10-beta.1".into()))
+        );
+        assert_eq!(
+            parse_semver_display("agy 1.5.28+build.9"),
+            Some(((1, 5, 28), "1.5.28+build.9".into()))
+        );
+
+        // 严格三段 SemVer 语义：两段与四段版本号一律拒绝
+        assert_eq!(parse_semver_display("1.2"), None);
+        assert_eq!(parse_semver_display("v1.2"), None);
+        assert_eq!(parse_semver_display("1.2.3.4"), None);
+        assert_eq!(parse_semver_display("agy 1.2.3.4-beta.1"), None);
+
+        // 前导干扰文本（含非三段数字）后跟合法三段版本时继续扫描并命中后者
+        assert_eq!(
+            parse_semver_display("release 1.2 (v1.5.28); build 1.2.3.4"),
+            Some(((1, 5, 28), "1.5.28".into()))
+        );
+        assert_eq!(
+            parse_semver_display("1.2.3.4 agy 2.4.10-beta.1"),
+            Some(((2, 4, 10), "2.4.10-beta.1".into()))
+        );
+
+        // 无版本号或非法数字片段返回 None
+        assert_eq!(parse_semver_display(""), None);
+        assert_eq!(parse_semver_display("agy cli ready"), None);
+        assert_eq!(parse_semver_display("v1.a.3"), None);
     }
 
     #[test]
