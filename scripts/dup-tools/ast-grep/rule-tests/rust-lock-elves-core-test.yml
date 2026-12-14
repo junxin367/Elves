@@ -9,6 +9,9 @@ valid:
   - 'fn mtime(path: &std::path::Path) -> Option<std::time::SystemTime> { elves_core::file_modified_time(path) }'
   - 'use elves_core::file_modified_time;'
   - 'fn file_modified_time_label() -> Option<u64> { None }'
+  - 'fn created_at() -> u64 { elves_core::unix_now_seconds() }'
+  - 'use elves_core::unix_now_seconds;'
+  - 'fn unix_now_seconds_label() -> u64 { 0 }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -17,3 +20,5 @@ invalid:
   - 'fn is_locked_io_error(error: &std::io::Error) -> bool { false }'
   - 'fn file_modified_time(path: &std::path::Path) -> Option<std::time::SystemTime> { None }'
   - 'pub fn file_modified_time(path: &std::path::Path) -> Option<std::time::SystemTime> { None }'
+  - 'fn unix_now_seconds() -> u64 { 0 }'
+  - 'pub fn unix_now_seconds() -> u64 { 0 }'

@@ -7,7 +7,6 @@
 //! - 严禁把中途断流、`pause_turn` 或 `max_tokens`/`content_filter` 截断的工具调用错报为正常可执行完成；完整输出 5m/1h 缓存 TTL 与 `server_tool_use` usage。
 
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -1699,7 +1698,7 @@ pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContex
         return json!({
             "id": ensure_resp_id_prefix(&resp.id),
             "object": "response",
-            "created_at": unix_now_seconds(),
+            "created_at": crate::unix_now_seconds(),
             "status": "failed",
             "model": resp.model,
             "error": {
@@ -1784,7 +1783,7 @@ pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContex
                     return json!({
                         "id": ensure_resp_id_prefix(&resp.id),
                         "object": "response",
-                        "created_at": unix_now_seconds(),
+                        "created_at": crate::unix_now_seconds(),
                         "status": "failed",
                         "model": resp.model,
                         "error": {
@@ -1836,7 +1835,7 @@ pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContex
     json!({
         "id": ensure_resp_id_prefix(&resp.id),
         "object": "response",
-        "created_at": unix_now_seconds(),
+        "created_at": crate::unix_now_seconds(),
         "status": status,
         "incomplete_details": incomplete_details,
         "model": resp.model,
@@ -1989,13 +1988,6 @@ fn ensure_resp_id_prefix(id: &str) -> String {
     } else {
         format!("resp_{trimmed}")
     }
-}
-
-fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 pub fn decode_responses_usage(usage: Option<&Value>) -> IrUsage {
@@ -2480,7 +2472,7 @@ impl ResponsesStreamEncoder {
         Self {
             response_id: generate_id("resp"),
             model: default_model,
-            created_at: unix_now_seconds(),
+            created_at: crate::unix_now_seconds(),
             ctx,
             started: false,
             finished: false,

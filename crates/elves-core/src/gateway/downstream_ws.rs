@@ -9,7 +9,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -289,7 +288,7 @@ impl DownstreamWsState {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let created_at = unix_now_seconds();
+        let created_at = crate::unix_now_seconds();
         push_held_turn(
             &mut self.held_turns,
             HeldTurn {
@@ -913,7 +912,7 @@ async fn send_interrupt_outcome(
                 "response": {
                     "id": response_id,
                     "object": "response",
-                    "created_at": unix_now_seconds(),
+                    "created_at": crate::unix_now_seconds(),
                     "status": "incomplete",
                     "incomplete_details": {"reason": "interrupted"},
                     "output": []
@@ -923,13 +922,6 @@ async fn send_interrupt_outcome(
             .into(),
         ))
         .await
-}
-
-fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn push_held_turn(held_turns: &mut VecDeque<HeldTurn>, turn: HeldTurn) {

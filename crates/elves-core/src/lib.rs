@@ -57,6 +57,14 @@ pub fn now_ms_i64() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// 返回当前 Unix 秒级时间戳（`u64`，系统时间早于 `UNIX_EPOCH` 归 0）。
+pub fn unix_now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// 计算字节切片的 64 位小写 SHA-256 十六进制摘要。
 pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
@@ -97,8 +105,20 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 
 #[cfg(test)]
 mod common_util_tests {
-    use super::{file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex};
+    use super::{
+        file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex, unix_now_seconds,
+    };
     use std::io;
+
+    #[test]
+    fn unix_now_seconds_returns_recent_epoch_seconds_matching_now_ms() {
+        let ms_before = now_ms();
+        let secs = unix_now_seconds();
+        let ms_after = now_ms();
+        assert!(secs > 1_700_000_000);
+        assert!(secs.abs_diff(ms_before / 1000) <= 2);
+        assert!(secs.abs_diff(ms_after / 1000) <= 2);
+    }
 
     #[test]
     fn now_ms_and_sha256_hex_match_expected_contracts() {
