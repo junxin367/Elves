@@ -1436,13 +1436,6 @@ fn apply_live_claude_api_retry(turn: &mut Value, frame: &Value, recorded_retry: 
 
 /// 提取 Claude API 错误中的真实上游 HTTP 状态码（仅限 400–599；不伪造或猜测状态码）。
 pub(super) fn extract_claude_http_status_code(row: Option<&Value>, message: &str) -> Option<u16> {
-    let parse_code = |value: &Value| -> Option<u16> {
-        let code = value
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .or_else(|| value.as_str()?.trim().parse::<u16>().ok())?;
-        (400..=599).contains(&code).then_some(code)
-    };
     if let Some(row) = row {
         for pointer in [
             "/error_status",
@@ -1456,7 +1449,10 @@ pub(super) fn extract_claude_http_status_code(row: Option<&Value>, message: &str
             "/error/status_code",
             "/error/status",
         ] {
-            if let Some(code) = row.pointer(pointer).and_then(parse_code) {
+            if let Some(code) = row
+                .pointer(pointer)
+                .and_then(crate::service_history::parse_http_status_value)
+            {
                 return Some(code);
             }
         }
@@ -1487,7 +1483,10 @@ pub(super) fn extract_claude_http_status_code(row: Option<&Value>, message: &str
             "/error/status_code",
             "/error/status",
         ] {
-            if let Some(code) = parsed.pointer(pointer).and_then(parse_code) {
+            if let Some(code) = parsed
+                .pointer(pointer)
+                .and_then(crate::service_history::parse_http_status_value)
+            {
                 return Some(code);
             }
         }

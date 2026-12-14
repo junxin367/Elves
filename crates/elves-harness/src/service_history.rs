@@ -63,7 +63,7 @@ fn is_meaningful_error(value: &Value) -> bool {
     }
 }
 
-fn parse_http_status_value(value: &Value) -> Option<u16> {
+pub(crate) fn parse_http_status_value(value: &Value) -> Option<u16> {
     let code = value
         .as_u64()
         .and_then(|v| u16::try_from(v).ok())
@@ -1604,5 +1604,53 @@ mod tests {
                 "{label} 的 latest_turn_outcome 必须判为 failed"
             );
         }
+    }
+
+    #[test]
+    fn parse_http_status_value_accepts_4xx_5xx_numbers_and_trimmed_strings_and_rejects_invalid() {
+        for (value, expected) in [
+            (json!(400), Some(400)),
+            (json!(429), Some(429)),
+            (json!(500), Some(500)),
+            (json!(599), Some(599)),
+            (json!("400"), Some(400)),
+            (json!(" 429 "), Some(429)),
+            (json!("\t500\n"), Some(500)),
+            (json!("  599  "), Some(599)),
+            (json!(200), None),
+            (json!(399), None),
+            (json!(600), None),
+            (json!(0), None),
+            (json!(-429), None),
+            (json!(70_000), None),
+            (json!(429.0), None),
+            (json!("200"), None),
+            (json!("399"), None),
+            (json!("600"), None),
+            (json!("0"), None),
+            (json!("-429"), None),
+            (json!("70000"), None),
+            (json!(""), None),
+            (json!("   "), None),
+            (json!("abc"), None),
+            (json!("429ms"), None),
+            (json!("HTTP 429"), None),
+            (Value::Null, None),
+            (json!(true), None),
+            (json!(false), None),
+            (json!({}), None),
+            (json!([]), None),
+        ] {
+            assert_eq!(
+                parse_http_status_value(&value),
+                expected,
+                "unexpected parse_http_status_value result for {value}"
+            );
+        }
+        assert_eq!(
+            None::<&Value>.and_then(parse_http_status_value),
+            None,
+            "missing JSON pointer value should return None"
+        );
     }
 }

@@ -2085,13 +2085,6 @@ fn turn_outcome_kind(turn: &Value) -> &'static str {
 }
 
 pub(super) fn error_status_code(error: &Value) -> Option<u16> {
-    let parse_code = |value: &Value| -> Option<u16> {
-        let code = value
-            .as_u64()
-            .and_then(|value| u16::try_from(value).ok())
-            .or_else(|| value.as_str()?.trim().parse::<u16>().ok())?;
-        (400..=599).contains(&code).then_some(code)
-    };
     if let Some(code) = [
         "/upstreamStatusCode",
         "/statusCode",
@@ -2113,7 +2106,7 @@ pub(super) fn error_status_code(error: &Value) -> Option<u16> {
     ]
     .iter()
     .filter_map(|pointer| error.pointer(pointer))
-    .find_map(parse_code)
+    .find_map(crate::service_history::parse_http_status_value)
     {
         return Some(code);
     }
@@ -2144,7 +2137,10 @@ pub(super) fn error_status_code(error: &Value) -> Option<u16> {
                 "/error/status_code",
                 "/error/status",
             ] {
-                if let Some(code) = parsed.pointer(pointer).and_then(parse_code) {
+                if let Some(code) = parsed
+                    .pointer(pointer)
+                    .and_then(crate::service_history::parse_http_status_value)
+                {
                     return Some(code);
                 }
             }

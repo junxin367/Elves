@@ -1,0 +1,9 @@
+id: rust-lock-service-history
+valid:
+  - 'use crate::service_history::parse_http_status_value;'
+  - 'fn extract(value: &serde_json::Value) -> Option<u16> { crate::service_history::parse_http_status_value(value) }'
+  - 'fn parse_http_status_value_for_test() -> Option<u16> { None }'
+invalid:
+  - 'fn parse_http_status_value(value: &serde_json::Value) -> Option<u16> { None }'
+  - 'pub(crate) fn parse_http_status_value(value: &serde_json::Value) -> Option<u16> { None }'
+  - 'fn outer() { fn parse_http_status_value(value: &serde_json::Value) -> Option<u16> { None } }'
