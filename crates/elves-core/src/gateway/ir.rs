@@ -400,6 +400,125 @@ pub fn encode_openai_file_block(
     }
 }
 
+/// 提取 usage 对象中的 5m/1h 缓存写入 TTL 明细与总缓存写入 token 数（缺失显式总值时回退 `c5 + c1h`）。
+/// 返回 `(cache_creation_total, ephemeral_5m, ephemeral_1h)`。
+pub fn decode_cache_creation_ttl_tokens(
+    usage: &Value,
+    explicit_total: Option<&Value>,
+) -> (u64, u64, u64) {
+    let c5 = usage
+        .pointer("/cache_creation/ephemeral_5m_input_tokens")
+        .or_else(|| usage.get("cache_creation_5m_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let c1h = usage
+        .pointer("/cache_creation/ephemeral_1h_input_tokens")
+        .or_else(|| usage.get("cache_creation_1h_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = explicit_total
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| c5.saturating_add(c1h));
+    (total, c5, c1h)
+}
+
+/// 解码 OpenAI Chat / Responses `function` 工具定义为统一 `IrTool`。
+/// - `namespace_description` 或 `trim_empty_description == true` 时经 `combine_namespace_description` 合并并把纯空白描述折叠为 `None`；
+/// - `trim_empty_description == false` 且无命名空间描述时保留原始 `description` 字符串；
+/// - `fallback_outer_strict == true` 时在 `func.strict` 缺失时回退外层 `raw.strict`。
+pub fn decode_openai_function_tool(
+    raw: &Value,
+    namespace: Option<String>,
+    namespace_description: Option<&str>,
+    fallback_outer_strict: bool,
+    trim_empty_description: bool,
+) -> Option<IrTool> {
+    let func = raw.get("function").unwrap_or(raw);
+    let name = func
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let raw_desc = func.get("description").and_then(Value::as_str);
+    let description = if trim_empty_description || namespace_description.is_some() {
+        let combined = combine_namespace_description(
+            namespace_description.unwrap_or_default(),
+            raw_desc.unwrap_or_default(),
+        );
+        (!combined.is_empty()).then_some(combined)
+    } else {
+        raw_desc.map(ToOwned::to_owned)
+    };
+    let strict_val = if fallback_outer_strict {
+        func.get("strict").or_else(|| raw.get("strict"))
+    } else {
+        func.get("strict")
+    };
+    Some(IrTool {
+        name,
+        namespace,
+        description,
+        parameters: func
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+        strict: strict_val.and_then(Value::as_bool),
+        tool_type: "function".to_string(),
+        raw: None,
+        cache_control: None,
+    })
+}
+
+/// 将统一 `IrToolChoice` 编码为 OpenAI 家族（Chat / Responses）`tool_choice` JSON：
+/// - `Auto` / `None` / `Required` 统一映射为 `"auto"` / `"none"` / `"required"`；
+/// - `Tool` 与 `AllowedTools` 交给调用方回调按协议格式编码。
+pub fn encode_openai_tool_choice(
+    choice: &IrToolChoice,
+    encode_tool: impl FnOnce(&str) -> Option<Value>,
+    encode_allowed_tools: impl FnOnce(bool, &[String]) -> Option<Value>,
+) -> Option<Value> {
+    match choice {
+        IrToolChoice::Auto => Some(json!("auto")),
+        IrToolChoice::None => Some(json!("none")),
+        IrToolChoice::Required => Some(json!("required")),
+        IrToolChoice::Tool(name) => encode_tool(name),
+        IrToolChoice::AllowedTools { required, tools } => encode_allowed_tools(*required, tools),
+    }
+}
+
+/// 统一处理流解码器 `finish` 的幂等收尾守卫：
+/// - 已完成时直接返回空列表；
+/// - 首次收尾时置位 `emitted_done`，上游未发出终态事件即断流时返回 `incomplete_upstream_stream` 错误，绝不伪造正常完成；
+/// - 否则执行 `build_done` 构造最终 `IrEvent::Done` 或协议特有终态校验错误。
+pub fn finish_stream_tail(
+    emitted_done: &mut bool,
+    saw_terminal: bool,
+    incomplete_message: &str,
+    build_done: impl FnOnce() -> Result<(IrStopReason, Option<IrUsage>), (&'static str, &'static str)>,
+) -> Vec<IrEvent> {
+    if *emitted_done {
+        return Vec::new();
+    }
+    *emitted_done = true;
+    if !saw_terminal {
+        return vec![IrEvent::Error {
+            code: Some("incomplete_upstream_stream".to_string()),
+            message: incomplete_message.to_string(),
+        }];
+    }
+    match build_done() {
+        Ok((stop_reason, usage)) => vec![IrEvent::Done { stop_reason, usage }],
+        Err((code, message)) => vec![IrEvent::Error {
+            code: Some(code.to_string()),
+            message: message.to_string(),
+        }],
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSystemBlock {
     pub text: String,
@@ -3689,6 +3808,264 @@ mod tests {
         assert_eq!(
             ImageSource::Url("https://example.com/photo.jpg".into()).to_data_uri_or_url(),
             "https://example.com/photo.jpg"
+        );
+    }
+
+    #[test]
+    fn decode_cache_creation_ttl_tokens_handles_nested_flat_explicit_and_fallback() {
+        let cases = [
+            (
+                json!({
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 120,
+                        "ephemeral_1h_input_tokens": 30
+                    }
+                }),
+                None,
+                (150, 120, 30),
+            ),
+            (
+                json!({
+                    "cache_creation_5m_input_tokens": 40,
+                    "cache_creation_1h_input_tokens": 60,
+                    "cache_creation_input_tokens": 999
+                }),
+                Some(json!(999)),
+                (999, 40, 60),
+            ),
+            (
+                json!({
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": u64::MAX,
+                        "ephemeral_1h_input_tokens": 5
+                    }
+                }),
+                Some(Value::Null),
+                (u64::MAX, u64::MAX, 5),
+            ),
+            (json!({}), None, (0, 0, 0)),
+        ];
+        for (usage, explicit, expected) in cases {
+            assert_eq!(
+                decode_cache_creation_ttl_tokens(&usage, explicit.as_ref()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn decode_openai_function_tool_preserves_description_namespace_and_strict_modes() {
+        let wrapped = json!({
+            "type": "function",
+            "strict": true,
+            "function": {
+                "name": "  read_file  ",
+                "description": "  keep spaces  ",
+                "parameters": {"type": "object", "properties": {"p": {"type": "string"}}}
+            }
+        });
+        let blank_desc = json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "   "
+            }
+        });
+        let null_inner_strict = json!({
+            "type": "function",
+            "strict": true,
+            "function": {
+                "name": "strict_null",
+                "strict": null
+            }
+        });
+        let empty_name = json!({"type": "function", "function": {"name": "   "}});
+
+        let cases = [
+            (
+                &wrapped,
+                None,
+                None,
+                false,
+                false,
+                Some((
+                    "read_file",
+                    None,
+                    Some("  keep spaces  "),
+                    None,
+                    json!({"type": "object", "properties": {"p": {"type": "string"}}}),
+                )),
+            ),
+            (
+                &wrapped,
+                Some("fs"),
+                Some("Filesystem tools"),
+                true,
+                true,
+                Some((
+                    "read_file",
+                    Some("fs"),
+                    Some("Filesystem tools\n\nkeep spaces"),
+                    Some(true),
+                    json!({"type": "object", "properties": {"p": {"type": "string"}}}),
+                )),
+            ),
+            (
+                &blank_desc,
+                None,
+                None,
+                false,
+                false,
+                Some((
+                    "ping",
+                    None,
+                    Some("   "),
+                    None,
+                    json!({"type": "object", "properties": {}}),
+                )),
+            ),
+            (
+                &blank_desc,
+                None,
+                None,
+                true,
+                true,
+                Some((
+                    "ping",
+                    None,
+                    None,
+                    None,
+                    json!({"type": "object", "properties": {}}),
+                )),
+            ),
+            (
+                &null_inner_strict,
+                None,
+                None,
+                true,
+                true,
+                Some((
+                    "strict_null",
+                    None,
+                    None,
+                    None,
+                    json!({"type": "object", "properties": {}}),
+                )),
+            ),
+            (&empty_name, None, None, false, false, None),
+        ];
+
+        for (raw, ns, ns_desc, fallback_strict, trim_empty, expected) in cases {
+            let decoded = decode_openai_function_tool(
+                raw,
+                ns.map(ToOwned::to_owned),
+                ns_desc,
+                fallback_strict,
+                trim_empty,
+            );
+            match expected {
+                None => assert!(decoded.is_none()),
+                Some((exp_name, exp_ns, exp_desc, exp_strict, exp_params)) => {
+                    let tool = decoded.expect("expected decoded tool");
+                    assert_eq!(tool.name, exp_name);
+                    assert_eq!(tool.namespace.as_deref(), exp_ns);
+                    assert_eq!(tool.description.as_deref(), exp_desc);
+                    assert_eq!(tool.strict, exp_strict);
+                    assert_eq!(tool.parameters, exp_params);
+                    assert_eq!(tool.tool_type, "function");
+                    assert!(tool.raw.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_openai_tool_choice_maps_standard_modes_and_delegates_callbacks() {
+        let cases = [
+            (IrToolChoice::Auto, Some(json!("auto"))),
+            (IrToolChoice::None, Some(json!("none"))),
+            (IrToolChoice::Required, Some(json!("required"))),
+            (
+                IrToolChoice::Tool("search".into()),
+                Some(json!({"custom_tool": "search"})),
+            ),
+            (IrToolChoice::Tool("missing".into()), None),
+            (
+                IrToolChoice::AllowedTools {
+                    required: true,
+                    tools: vec!["a".into(), "b".into()],
+                },
+                Some(json!({"req": true, "count": 2})),
+            ),
+        ];
+        for (choice, expected) in cases {
+            let actual = encode_openai_tool_choice(
+                &choice,
+                |name| (name != "missing").then(|| json!({"custom_tool": name})),
+                |required, tools| Some(json!({"req": required, "count": tools.len()})),
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn finish_stream_tail_enforces_idempotency_terminal_guard_and_finalize_result() {
+        let mut already_done = true;
+        assert!(
+            finish_stream_tail(&mut already_done, true, "eof", || {
+                unreachable!("already emitted_done must short-circuit")
+            })
+            .is_empty()
+        );
+
+        let mut incomplete = false;
+        let incomplete_events = finish_stream_tail(&mut incomplete, false, "truncated", || {
+            unreachable!("missing terminal must short-circuit")
+        });
+        assert!(incomplete);
+        assert_eq!(
+            incomplete_events,
+            vec![IrEvent::Error {
+                code: Some("incomplete_upstream_stream".to_string()),
+                message: "truncated".to_string(),
+            }]
+        );
+        assert!(
+            finish_stream_tail(&mut incomplete, true, "truncated", || {
+                unreachable!("second call must be idempotent")
+            })
+            .is_empty()
+        );
+
+        let mut err_done = false;
+        let err_events = finish_stream_tail(&mut err_done, true, "eof", || {
+            Err(("pause_turn", "need continuation"))
+        });
+        assert!(err_done);
+        assert_eq!(
+            err_events,
+            vec![IrEvent::Error {
+                code: Some("pause_turn".to_string()),
+                message: "need continuation".to_string(),
+            }]
+        );
+
+        let mut ok_done = false;
+        let usage = IrUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..IrUsage::default()
+        };
+        let ok_events = finish_stream_tail(&mut ok_done, true, "eof", || {
+            Ok((IrStopReason::ToolUse, Some(usage.clone())))
+        });
+        assert!(ok_done);
+        assert_eq!(
+            ok_events,
+            vec![IrEvent::Done {
+                stop_reason: IrStopReason::ToolUse,
+                usage: Some(usage),
+            }]
         );
     }
 }

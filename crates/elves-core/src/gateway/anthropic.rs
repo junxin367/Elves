@@ -17,12 +17,13 @@ use crate::gateway::ir::{
     IrResponseFormat, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice,
     IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
     anthropic_model_max_tokens_cap, clamp_reasoning_effort_for_model, claude_major_minor,
-    decode_json_schema_response_format, default_anthropic_max_tokens,
-    default_anthropic_reasoning_effort, default_thinking_budget_for_effort, format_sse_frame,
-    generate_id, is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model,
-    is_kimi_model, is_swe_model, is_web_search_tool_type, join_non_empty_text_parts,
-    join_tool_result_text, parse_tool_args_object, resolve_replayable_anthropic_signature,
-    restore_anthropic_call_id, safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
+    decode_cache_creation_ttl_tokens, decode_json_schema_response_format,
+    default_anthropic_max_tokens, default_anthropic_reasoning_effort,
+    default_thinking_budget_for_effort, finish_stream_tail, format_sse_frame, generate_id,
+    is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model, is_kimi_model,
+    is_swe_model, is_web_search_tool_type, join_non_empty_text_parts, join_tool_result_text,
+    parse_tool_args_object, resolve_replayable_anthropic_signature, restore_anthropic_call_id,
+    safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
     supports_anthropic_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
@@ -1773,20 +1774,8 @@ pub fn decode_anthropic_usage(usage: Option<&Value>) -> IrUsage {
         .get("cache_read_input_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let c5 = u
-        .pointer("/cache_creation/ephemeral_5m_input_tokens")
-        .or_else(|| u.get("cache_creation_5m_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let c1h = u
-        .pointer("/cache_creation/ephemeral_1h_input_tokens")
-        .or_else(|| u.get("cache_creation_1h_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation = u
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| c5.saturating_add(c1h));
+    let (cache_creation, c5, c1h) =
+        decode_cache_creation_ttl_tokens(u, u.get("cache_creation_input_tokens"));
     let total_input = if base_input > 0 || cache_read > 0 || cache_creation > 0 {
         base_input
             .saturating_add(cache_read)
@@ -2121,37 +2110,33 @@ impl AnthropicStreamDecoder {
     }
 
     pub fn finish(&mut self) -> Vec<IrEvent> {
-        if self.emitted_done {
-            return Vec::new();
-        }
-        self.emitted_done = true;
-
-        if !self.saw_message_stop {
-            return vec![IrEvent::Error {
-                code: Some("incomplete_upstream_stream".to_string()),
-                message: "上游 Anthropic 流在收到 message_stop 前意外中断".to_string(),
-            }];
-        }
-        if !self.open_blocks.is_empty() {
-            return vec![IrEvent::Error {
-                code: Some("incomplete_message_stop".to_string()),
-                message: "上游 Anthropic 流在内容块尚未闭合时发出 message_stop".to_string(),
-            }];
-        }
-        let mut stop_reason = self.stop_reason.clone().unwrap_or(IrStopReason::EndTurn);
-        if matches!(&stop_reason, IrStopReason::Other(s) if s == "pause_turn") {
-            return vec![IrEvent::Error {
-                code: Some("pause_turn".to_string()),
-                message: "Anthropic pause_turn requires upstream continuation.".to_string(),
-            }];
-        }
-        if self.has_tool_calls && stop_reason == IrStopReason::EndTurn {
-            stop_reason = IrStopReason::ToolUse;
-        }
-        vec![IrEvent::Done {
-            stop_reason,
-            usage: (!self.usage.is_empty()).then(|| self.usage.clone()),
-        }]
+        finish_stream_tail(
+            &mut self.emitted_done,
+            self.saw_message_stop,
+            "上游 Anthropic 流在收到 message_stop 前意外中断",
+            || {
+                if !self.open_blocks.is_empty() {
+                    return Err((
+                        "incomplete_message_stop",
+                        "上游 Anthropic 流在内容块尚未闭合时发出 message_stop",
+                    ));
+                }
+                let mut stop_reason = self.stop_reason.clone().unwrap_or(IrStopReason::EndTurn);
+                if matches!(&stop_reason, IrStopReason::Other(s) if s == "pause_turn") {
+                    return Err((
+                        "pause_turn",
+                        "Anthropic pause_turn requires upstream continuation.",
+                    ));
+                }
+                if self.has_tool_calls && stop_reason == IrStopReason::EndTurn {
+                    stop_reason = IrStopReason::ToolUse;
+                }
+                Ok((
+                    stop_reason,
+                    (!self.usage.is_empty()).then(|| self.usage.clone()),
+                ))
+            },
+        )
     }
 }
 

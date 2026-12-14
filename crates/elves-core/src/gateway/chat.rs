@@ -12,14 +12,15 @@ use serde_json::{Map, Value, json};
 
 use crate::gateway::ir::{
     ChatReasoningStyle, DocumentSource, ImageSource, IrEvent, IrMessage, IrPart, IrRequest,
-    IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice, IrToolResultContent,
-    IrUsage, ProtocolCodecContext, ToolCatalog, build_tool_call_part,
-    clamp_reasoning_effort_for_model, decode_response_format, encode_openai_file_block,
-    encode_response_format, extract_image_url_value, format_sse_frame, generate_id,
-    infer_chat_reasoning_style, is_deepseek_model, is_glm_model, is_kimi_model, is_mimo_model,
-    is_minimax_model, is_openai_reasoning_model, is_openai_responses_family, is_qwen_model,
-    join_non_empty_text_parts, normalize_tool_arguments_json, remember_gemini_thought_signature,
-    resolve_emitted_allowed_tools, safe_openai_call_id, supports_chat_reasoning_effort,
+    IrResponse, IrRole, IrStopReason, IrSystemBlock, IrToolChoice, IrToolResultContent, IrUsage,
+    ProtocolCodecContext, ToolCatalog, build_tool_call_part, clamp_reasoning_effort_for_model,
+    decode_openai_function_tool, decode_response_format, encode_openai_file_block,
+    encode_openai_tool_choice, encode_response_format, extract_image_url_value, format_sse_frame,
+    generate_id, infer_chat_reasoning_style, is_deepseek_model, is_glm_model, is_kimi_model,
+    is_mimo_model, is_minimax_model, is_openai_reasoning_model, is_openai_responses_family,
+    is_qwen_model, join_non_empty_text_parts, normalize_tool_arguments_json,
+    remember_gemini_thought_signature, resolve_emitted_allowed_tools, safe_openai_call_id,
+    supports_chat_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -122,32 +123,9 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
     let mut tools = Vec::new();
     if let Some(raw_tools) = body.get("tools").and_then(Value::as_array) {
         for raw in raw_tools {
-            let func = raw.get("function").unwrap_or(raw);
-            let name = func
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                continue;
+            if let Some(tool) = decode_openai_function_tool(raw, None, None, false, false) {
+                tools.push(tool);
             }
-            tools.push(IrTool {
-                name,
-                namespace: None,
-                description: func
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                parameters: func
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                strict: func.get("strict").and_then(Value::as_bool),
-                tool_type: "function".to_string(),
-                raw: None,
-                cache_control: None,
-            });
         }
     }
 
@@ -684,20 +662,18 @@ pub fn encode_request(req: &IrRequest) -> Value {
 
     if !fn_tools.is_empty() {
         obj.insert("tools".into(), Value::Array(fn_tools));
-        if let Some(choice) = &req.tool_choice {
-            let maybe_val = match choice {
-                IrToolChoice::Auto => Some(json!("auto")),
-                IrToolChoice::None => Some(json!("none")),
-                IrToolChoice::Required => Some(json!("required")),
-                IrToolChoice::Tool(name) => {
+        if let Some(val) = req.tool_choice.as_ref().and_then(|choice| {
+            encode_openai_tool_choice(
+                choice,
+                |name| {
                     let target = req
                         .tool_catalog
                         .resolve_tool_choice_name_for_function_protocol(name);
                     emitted_names
                         .contains(&target)
                         .then(|| json!({"type": "function", "function": {"name": target}}))
-                }
-                IrToolChoice::AllowedTools { required, tools } => {
+                },
+                |required, tools| {
                     resolve_emitted_allowed_tools(&req.tool_catalog, tools, &emitted_names).map(
                         |allowed| {
                             let allowed_tools: Vec<Value> = allowed
@@ -707,17 +683,16 @@ pub fn encode_request(req: &IrRequest) -> Value {
                             json!({
                                 "type": "allowed_tools",
                                 "allowed_tools": {
-                                    "mode": if *required { "required" } else { "auto" },
+                                    "mode": if required { "required" } else { "auto" },
                                     "tools": allowed_tools
                                 }
                             })
                         },
                     )
-                }
-            };
-            if let Some(val) = maybe_val {
-                obj.insert("tool_choice".into(), val);
-            }
+                },
+            )
+        }) {
+            obj.insert("tool_choice".into(), val);
         }
         if let Some(parallel) = req.parallel_tool_calls {
             obj.insert("parallel_tool_calls".into(), json!(parallel));

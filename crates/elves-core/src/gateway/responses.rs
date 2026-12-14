@@ -15,13 +15,15 @@ use crate::gateway::ir::{
     IrMessage, IrPart, IrRequest, IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool,
     IrToolChoice, IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
     WEB_SEARCH_DISCOVERY_QUERY, WEB_SEARCH_UNAVAILABLE_ERROR, build_web_search_fallback_arguments,
-    clamp_reasoning_effort_for_model, combine_namespace_description, decode_response_format,
+    clamp_reasoning_effort_for_model, combine_namespace_description,
+    decode_cache_creation_ttl_tokens, decode_openai_function_tool, decode_response_format,
     decode_server_content_envelope, decode_thinking_signature_envelope, encode_openai_file_block,
-    encode_response_format, encode_server_content_envelope, encode_thinking_signature_envelope,
-    extract_image_url_value, format_sse_frame, generate_id, is_builtin_proxy_tool_type,
-    is_local_encrypted_content, is_openai_reasoning_model, is_web_search_tool_type,
-    join_tool_result_text, lookup_gemini_thought_signature, normalized_model_slug,
-    parse_tool_args_object, safe_openai_call_id,
+    encode_openai_tool_choice, encode_response_format, encode_server_content_envelope,
+    encode_thinking_signature_envelope, extract_image_url_value, finish_stream_tail,
+    format_sse_frame, generate_id, is_builtin_proxy_tool_type, is_local_encrypted_content,
+    is_openai_reasoning_model, is_web_search_tool_type, join_tool_result_text,
+    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
+    safe_openai_call_id,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -360,36 +362,11 @@ fn decode_responses_tool(
 
     match tool_type.as_str() {
         "function" => {
-            let func = raw.get("function").unwrap_or(raw);
-            let name = func
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if name.is_empty() {
-                return;
+            if let Some(tool) =
+                decode_openai_function_tool(raw, effective_ns, parent_ns_desc, true, true)
+            {
+                tools.push(tool);
             }
-            let desc = merge_namespace_description(
-                parent_ns_desc,
-                func.get("description").and_then(Value::as_str),
-            );
-            tools.push(IrTool {
-                name,
-                namespace: effective_ns,
-                description: desc,
-                parameters: func
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                strict: func
-                    .get("strict")
-                    .or_else(|| raw.get("strict"))
-                    .and_then(Value::as_bool),
-                tool_type: "function".to_string(),
-                raw: None,
-                cache_control: None,
-            });
         }
         "custom" => {
             // Codex `apply_patch` / `exec` 等 `custom` 工具（含命名空间内 custom 工具）：
@@ -1360,12 +1337,10 @@ pub fn encode_request(req: &IrRequest) -> Value {
         if !encoded_tools.is_empty() {
             obj.insert("tools".into(), Value::Array(encoded_tools));
 
-            if let Some(choice) = &req.tool_choice {
-                let maybe_val = match choice {
-                    IrToolChoice::Auto => Some(json!("auto")),
-                    IrToolChoice::None => Some(json!("none")),
-                    IrToolChoice::Required => Some(json!("required")),
-                    IrToolChoice::Tool(name) => {
+            if let Some(val) = req.tool_choice.as_ref().and_then(|choice| {
+                encode_openai_tool_choice(
+                    choice,
+                    |name| {
                         if req.tool_catalog.is_web_search_alias(name) && has_web_search_emitted {
                             Some(json!({"type": "web_search"}))
                         } else if emitted_names.contains(name) {
@@ -1373,8 +1348,8 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         } else {
                             None
                         }
-                    }
-                    IrToolChoice::AllowedTools { required, tools } => {
+                    },
+                    |required, tools| {
                         let list: Vec<Value> = tools
                             .iter()
                             .filter(|n| emitted_names.contains(*n))
@@ -1389,15 +1364,14 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         (!list.is_empty()).then(|| {
                             json!({
                                 "type": "allowed_tools",
-                                "mode": if *required { "required" } else { "auto" },
+                                "mode": if required { "required" } else { "auto" },
                                 "tools": list
                             })
                         })
-                    }
-                };
-                if let Some(val) = maybe_val {
-                    obj.insert("tool_choice".into(), val);
-                }
+                    },
+                )
+            }) {
+                obj.insert("tool_choice".into(), val);
             }
             if let Some(parallel) = req.parallel_tool_calls {
                 obj.insert("parallel_tool_calls".into(), Value::Bool(parallel));
@@ -1919,21 +1893,11 @@ pub fn decode_responses_usage(usage: Option<&Value>) -> IrUsage {
     let Some(u) = usage else {
         return IrUsage::default();
     };
-    let c5 = u
-        .pointer("/cache_creation/ephemeral_5m_input_tokens")
-        .or_else(|| u.get("cache_creation_5m_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let c1h = u
-        .pointer("/cache_creation/ephemeral_1h_input_tokens")
-        .or_else(|| u.get("cache_creation_1h_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_write = u
-        .pointer("/input_tokens_details/cache_write_tokens")
-        .or_else(|| u.get("cache_creation_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| c5.saturating_add(c1h));
+    let (cache_write, c5, c1h) = decode_cache_creation_ttl_tokens(
+        u,
+        u.pointer("/input_tokens_details/cache_write_tokens")
+            .or_else(|| u.get("cache_creation_input_tokens")),
+    );
     IrUsage {
         input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
         output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
@@ -2289,25 +2253,20 @@ impl ResponsesStreamDecoder {
     }
 
     pub fn finish(&mut self) -> Vec<IrEvent> {
-        if self.emitted_done {
-            return Vec::new();
-        }
-        self.emitted_done = true;
         // 上游未发出任何终态事件即断流：必须报错，绝不伪造正常完成。
-        if !self.saw_terminal {
-            return vec![IrEvent::Error {
-                code: Some("incomplete_upstream_stream".to_string()),
-                message: "上游 Responses 流在收到 response.completed 前意外中断".to_string(),
-            }];
-        }
-        vec![IrEvent::Done {
-            stop_reason: if self.has_tool_calls {
-                IrStopReason::ToolUse
-            } else {
-                IrStopReason::EndTurn
+        finish_stream_tail(
+            &mut self.emitted_done,
+            self.saw_terminal,
+            "上游 Responses 流在收到 response.completed 前意外中断",
+            || {
+                let stop_reason = if self.has_tool_calls {
+                    IrStopReason::ToolUse
+                } else {
+                    IrStopReason::EndTurn
+                };
+                Ok((stop_reason, None))
             },
-            usage: None,
-        }]
+        )
     }
 }
 

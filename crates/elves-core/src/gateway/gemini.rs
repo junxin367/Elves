@@ -12,10 +12,10 @@ use serde_json::{Map, Value, json};
 use crate::gateway::ir::{
     DocumentSource, ImageSource, IrEvent, IrPart, IrRequest, IrResponse, IrResponseFormat, IrRole,
     IrStopReason, IrToolChoice, IrToolResultContent, IrUsage, build_tool_call_part,
-    default_thinking_budget_for_effort, generate_id, is_gemini_3_pro_without_medium,
-    is_gemini_4_xhigh_model, join_non_empty_text_parts, join_tool_result_text,
-    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
-    remember_gemini_thought_signature, resolve_emitted_allowed_tools,
+    default_thinking_budget_for_effort, finish_stream_tail, generate_id,
+    is_gemini_3_pro_without_medium, is_gemini_4_xhigh_model, join_non_empty_text_parts,
+    join_tool_result_text, lookup_gemini_thought_signature, normalized_model_slug,
+    parse_tool_args_object, remember_gemini_thought_signature, resolve_emitted_allowed_tools,
 };
 
 const SKIP_THOUGHT_SIG_VALIDATOR: &str = "skip_thought_signature_validator";
@@ -1177,27 +1177,21 @@ impl GeminiStreamDecoder {
     }
 
     pub fn finish(&mut self) -> Vec<IrEvent> {
-        if self.emitted_done {
-            return Vec::new();
-        }
-        self.emitted_done = true;
-        if !self.saw_terminal {
-            return vec![IrEvent::Error {
-                code: Some("incomplete_upstream_stream".to_string()),
-                message: "上游 Gemini 流在收到 finishReason 前意外中断".to_string(),
-            }];
-        }
-        let stop_reason = if self.has_tool_calls {
-            IrStopReason::ToolUse
-        } else {
-            self.last_stop_reason
-                .clone()
-                .unwrap_or(IrStopReason::EndTurn)
-        };
-        vec![IrEvent::Done {
-            stop_reason,
-            usage: self.last_usage.clone(),
-        }]
+        finish_stream_tail(
+            &mut self.emitted_done,
+            self.saw_terminal,
+            "上游 Gemini 流在收到 finishReason 前意外中断",
+            || {
+                let stop_reason = if self.has_tool_calls {
+                    IrStopReason::ToolUse
+                } else {
+                    self.last_stop_reason
+                        .clone()
+                        .unwrap_or(IrStopReason::EndTurn)
+                };
+                Ok((stop_reason, self.last_usage.clone()))
+            },
+        )
     }
 }
 
