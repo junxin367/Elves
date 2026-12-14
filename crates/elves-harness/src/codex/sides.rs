@@ -1065,98 +1065,102 @@ impl SideThread {
         (allowed, excluded, excluded_from_avg)
     }
 
+    fn observe_token_usage(&mut self, frame: &Value, params: &Value) {
+        let turn_id = params["turnId"].as_str().unwrap_or("");
+        let observed_at = frame["emittedAtMs"].as_u64().unwrap_or_else(now_ms);
+        let model = self.metadata["model"].as_str().unwrap_or("");
+        let mut usage = params["tokenUsage"].clone();
+        if let Some(fields) = usage.as_object_mut() {
+            fields.insert("serviceTier".into(), self.metadata["serviceTier"].clone());
+        }
+        let matched_turn = self
+            .turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, turn)| turn["id"] == params["turnId"]);
+        // 独立 /compact（未进 turns）以及新版 Codex 仅含 contextCompaction 的纯压缩轮次
+        // 统一路由至 observe_non_round_usage，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
+        // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），保守只定基线并标 total_incomplete。
+        let is_compaction_only_turn = !turn_id.is_empty()
+            && self
+                .standalone_compaction_turns
+                .iter()
+                .any(|seen| seen == turn_id)
+            && matched_turn.is_none_or(|(_, turn)| self.is_turn_compaction_only(turn));
+        if is_compaction_only_turn {
+            self.metrics
+                .observe_non_round_usage(&usage, model, observed_at, |base| {
+                    if base > 0 {
+                        MissingBaselineDecision::BaselineOnly {
+                            mark_incomplete: true,
+                        }
+                    } else {
+                        MissingBaselineDecision::Record
+                    }
+                });
+            return;
+        }
+        let Some((turn_idx, turn)) = matched_turn.filter(|(_, turn)| {
+            matches!(
+                turn["status"].as_str(),
+                Some("inProgress" | "completed" | "interrupted" | "failed")
+            )
+        }) else {
+            return;
+        };
+        let Some(id) = turn["id"].as_str() else {
+            return;
+        };
+        // 首次通知可能仅复述 fork 带入的用量。等侧边收到模型条目，不能把刚写入的用户消息当作模型输出。
+        let has_model_output = turn["items"].as_array().into_iter().flatten().any(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some(
+                    "agentMessage"
+                        | "reasoning"
+                        | "plan"
+                        | "dynamicToolCall"
+                        | "mcpToolCall"
+                        | "commandExecution"
+                        | "webSearch"
+                        | "fileChange"
+                        | "imageView"
+                        | "imageGeneration"
+                        | "collabAgentToolCall"
+                        | "collabToolCall"
+                        | "sleep"
+                )
+            )
+        });
+        // 仅当后续存在更新的非纯压缩轮次且当前展示 round 已切换到其他轮次时，
+        // 才走 observe_non_round_usage（推进基线且不覆写新轮 round）；
+        // 若新轮尚未产生 tokenUsage（round 仍为空或指向本轮）或后面仅跟纯压缩轮，照常走 observe 补全本轮明细。
+        let superseded_by_newer_chat_turn = self.turns[turn_idx + 1..]
+            .iter()
+            .any(|later| !self.is_turn_compaction_only(later))
+            && self.metrics.current_round_id().is_some_and(|rid| rid != id);
+        if superseded_by_newer_chat_turn {
+            self.metrics
+                .observe_non_round_usage(&usage, model, observed_at, |_| {
+                    if has_model_output {
+                        MissingBaselineDecision::Record
+                    } else {
+                        MissingBaselineDecision::BaselineOnly {
+                            mark_incomplete: false,
+                        }
+                    }
+                });
+            return;
+        }
+        self.metrics
+            .observe(id, &usage, model, observed_at, has_model_output);
+    }
+
     fn observe(&mut self, frame: &Value) {
         let params = &frame["params"];
         if frame["method"] == "thread/tokenUsage/updated" {
-            let turn_id = params["turnId"].as_str().unwrap_or("");
-            let observed_at = frame["emittedAtMs"].as_u64().unwrap_or_else(now_ms);
-            let model = self.metadata["model"].as_str().unwrap_or("");
-            let mut usage = params["tokenUsage"].clone();
-            if let Some(fields) = usage.as_object_mut() {
-                fields.insert("serviceTier".into(), self.metadata["serviceTier"].clone());
-            }
-            let matched_turn = self
-                .turns
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, turn)| turn["id"] == params["turnId"]);
-            // 独立 /compact（未进 turns）以及新版 Codex 仅含 contextCompaction 的纯压缩轮次
-            // 统一路由至 observe_non_round_usage，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
-            // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），保守只定基线并标 total_incomplete。
-            let is_compaction_only_turn = !turn_id.is_empty()
-                && self
-                    .standalone_compaction_turns
-                    .iter()
-                    .any(|seen| seen == turn_id)
-                && matched_turn.is_none_or(|(_, turn)| self.is_turn_compaction_only(turn));
-            if is_compaction_only_turn {
-                self.metrics
-                    .observe_non_round_usage(&usage, model, observed_at, |base| {
-                        if base > 0 {
-                            MissingBaselineDecision::BaselineOnly {
-                                mark_incomplete: true,
-                            }
-                        } else {
-                            MissingBaselineDecision::Record
-                        }
-                    });
-                return;
-            }
-            let Some((turn_idx, turn)) = matched_turn.filter(|(_, turn)| {
-                matches!(
-                    turn["status"].as_str(),
-                    Some("inProgress" | "completed" | "interrupted" | "failed")
-                )
-            }) else {
-                return;
-            };
-            let Some(id) = turn["id"].as_str() else {
-                return;
-            };
-            // 首次通知可能仅复述 fork 带入的用量。等侧边收到模型条目，不能把刚写入的用户消息当作模型输出。
-            let has_model_output = turn["items"].as_array().into_iter().flatten().any(|item| {
-                matches!(
-                    item["type"].as_str(),
-                    Some(
-                        "agentMessage"
-                            | "reasoning"
-                            | "plan"
-                            | "dynamicToolCall"
-                            | "mcpToolCall"
-                            | "commandExecution"
-                            | "webSearch"
-                            | "fileChange"
-                            | "imageView"
-                            | "imageGeneration"
-                            | "collabAgentToolCall"
-                            | "collabToolCall"
-                            | "sleep"
-                    )
-                )
-            });
-            // 仅当后续存在更新的非纯压缩轮次且当前展示 round 已切换到其他轮次时，
-            // 才走 observe_non_round_usage（推进基线且不覆写新轮 round）；
-            // 若新轮尚未产生 tokenUsage（round 仍为空或指向本轮）或后面仅跟纯压缩轮，照常走 observe 补全本轮明细。
-            let superseded_by_newer_chat_turn = self.turns[turn_idx + 1..]
-                .iter()
-                .any(|later| !self.is_turn_compaction_only(later))
-                && self.metrics.current_round_id().is_some_and(|rid| rid != id);
-            if superseded_by_newer_chat_turn {
-                self.metrics
-                    .observe_non_round_usage(&usage, model, observed_at, |_| {
-                        if has_model_output {
-                            MissingBaselineDecision::Record
-                        } else {
-                            MissingBaselineDecision::BaselineOnly {
-                                mark_incomplete: false,
-                            }
-                        }
-                    });
-                return;
-            }
-            self.metrics
-                .observe(id, &usage, model, observed_at, has_model_output);
+            self.observe_token_usage(frame, params);
             return;
         }
         match frame["method"].as_str().unwrap_or("") {

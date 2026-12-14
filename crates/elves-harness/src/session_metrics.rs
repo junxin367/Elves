@@ -1886,21 +1886,22 @@ mod live_and_non_round_tests {
                 false,
             ),
         ];
+        let standalone_policy = |base: u64| {
+            if base > 0 {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: true,
+                }
+            } else {
+                MissingBaselineDecision::Record
+            }
+        };
         for (name, init, standalone, exp_native, exp_total, exp_incomplete, exp_cache) in cases {
             let mut m = CodexSideMetrics {
                 native_total: *init,
                 ..Default::default()
             };
             if *standalone {
-                m.observe_non_round_usage(&usage, "gpt-5.4", 20_000, |base| {
-                    if base > 0 {
-                        MissingBaselineDecision::BaselineOnly {
-                            mark_incomplete: true,
-                        }
-                    } else {
-                        MissingBaselineDecision::Record
-                    }
-                });
+                m.observe_non_round_usage(&usage, "gpt-5.4", 20_000, standalone_policy);
             } else {
                 m.observe_non_round_usage(&usage, "gpt-5.4", 20_000, |_| {
                     MissingBaselineDecision::BaselineOnly {
@@ -1920,15 +1921,7 @@ mod live_and_non_round_tests {
             "last": {"inputTokens": 200, "outputTokens": 100, "totalTokens": 300}
         });
         let mut m0 = CodexSideMetrics::default();
-        m0.observe_non_round_usage(&base_zero, "gpt-5.4", 10_000, |base| {
-            if base > 0 {
-                MissingBaselineDecision::BaselineOnly {
-                    mark_incomplete: true,
-                }
-            } else {
-                MissingBaselineDecision::Record
-            }
-        });
+        m0.observe_non_round_usage(&base_zero, "gpt-5.4", 10_000, standalone_policy);
         assert_eq!(m0.native_total, Some(300));
         assert_eq!(m0.total, 300);
         assert!(!m0.total_incomplete);

@@ -13,6 +13,16 @@ fn turn(id: &str) -> Value {
         "items":[{"type":"userMessage"}]})
 }
 
+fn standalone_missing_baseline(base: u64) -> MissingBaselineDecision {
+    if base > 0 {
+        MissingBaselineDecision::BaselineOnly {
+            mark_incomplete: true,
+        }
+    } else {
+        MissingBaselineDecision::Record
+    }
+}
+
 #[test]
 fn session_fee_long_claude_history_reprices_without_guessing_or_counting_duplicates() {
     let mut reqs = serde_json::Map::new();
@@ -1057,15 +1067,7 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         }),
         "gpt-5.4",
         10_000,
-        |base| {
-            if base > 0 {
-                MissingBaselineDecision::BaselineOnly {
-                    mark_incomplete: true,
-                }
-            } else {
-                MissingBaselineDecision::Record
-            }
-        },
+        standalone_missing_baseline,
     );
     assert!(
         forked_side.cache.is_none(),
@@ -1315,15 +1317,7 @@ fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
         &json!({"total":{"totalTokens":1600},"last":{"inputTokens":450,"cachedInputTokens":0,"outputTokens":50,"totalTokens":500}}),
         "model-a",
         1500,
-        |base| {
-            if base > 0 {
-                MissingBaselineDecision::BaselineOnly {
-                    mark_incomplete: true,
-                }
-            } else {
-                MissingBaselineDecision::Record
-            }
-        },
+        standalone_missing_baseline,
     );
     side.observe(
         "s2",
