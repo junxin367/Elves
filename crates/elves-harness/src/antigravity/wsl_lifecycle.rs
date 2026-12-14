@@ -122,7 +122,7 @@ pub(crate) fn next_wsl_cmd_token() -> String {
 #[derive(Default)]
 pub(crate) struct OptionalProcessJob {
     #[cfg(windows)]
-    inner: Option<super::quota_tui::ProcessJob>,
+    inner: Option<elves_core::windows_integration::ProcessJob>,
 }
 
 impl OptionalProcessJob {
@@ -130,7 +130,9 @@ impl OptionalProcessJob {
         #[cfg(windows)]
         {
             Self {
-                inner: super::quota_tui::ProcessJob::attach(child.raw_handle()).ok(),
+                inner: child.raw_handle().and_then(|handle| {
+                    elves_core::windows_integration::ProcessJob::attach(handle, false).ok()
+                }),
             }
         }
         #[cfg(not(windows))]

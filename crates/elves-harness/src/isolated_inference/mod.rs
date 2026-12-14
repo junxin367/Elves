@@ -127,62 +127,20 @@ impl DispatchError {
     }
 }
 
-#[cfg(windows)]
-struct ProcessJob(windows::Win32::Foundation::HANDLE);
-
-// SAFETY: Windows Job Object 内核句柄无线程亲和性，由 ProcessJob 独占所有权并在 Drop 时关闭。
-#[cfg(windows)]
-unsafe impl Send for ProcessJob {}
-
-#[cfg(windows)]
-impl ProcessJob {
-    fn attach(process: Option<std::os::windows::io::RawHandle>) -> Option<Self> {
-        use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
-        let process = process?;
-        unsafe {
-            let job = Self(CreateJobObjectW(None, None).ok()?);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as _,
-                std::mem::size_of_val(&limits) as u32,
-            )
-            .ok()?;
-            AssignProcessToJobObject(job.0, HANDLE(process)).ok()?;
-            Some(job)
-        }
-    }
-
-    fn terminate(&self) {
-        unsafe {
-            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 0);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessJob {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
 pub(crate) struct ProcessKillGuard {
     pub(crate) child: Option<tokio::process::Child>,
     // Windows 下绑定 KILL_ON_JOB_CLOSE 作业对象，确保结束隔离推理时连带回收包装器与孙子进程，
     // 防止残余子进程占用隔离 CODEX_HOME 或空 cwd 导致目录无法清理（OS Error 32）。
     #[cfg(windows)]
-    job: Option<ProcessJob>,
+    job: Option<elves_core::windows_integration::ProcessJob>,
 }
 
 impl ProcessKillGuard {
     pub(crate) fn new(child: tokio::process::Child) -> Self {
         #[cfg(windows)]
-        let job = ProcessJob::attach(child.raw_handle());
+        let job = child.raw_handle().and_then(|handle| {
+            elves_core::windows_integration::ProcessJob::attach(handle, false).ok()
+        });
         Self {
             child: Some(child),
             #[cfg(windows)]

@@ -1451,7 +1451,7 @@ struct Terminal {
     directory: tempfile::TempDir,
     ready: bool,
     #[cfg(windows)]
-    job: ProcessJob,
+    job: elves_core::windows_integration::ProcessJob,
     /// 额度终端存活期间登记在 `agy_update` 里，`agy update` 看到它在运行就让路（见 `agy_update`）。
     _lease: super::agy_update::AgyProcessLease,
 }
@@ -1486,7 +1486,11 @@ impl Terminal {
         // 通过 RAII guard 在 Err 返回路径自动清理该 WSL 临时目录，成功构造 Terminal 后 disarm。
         let mut wsl_cleanup = WslTempDirCleanup::new(config, directory.path());
         #[cfg(windows)]
-        let job = match ProcessJob::attach(child.as_raw_handle()) {
+        let job = match child
+            .as_raw_handle()
+            .context("AGY 后台进程句柄不可用")
+            .and_then(|handle| elves_core::windows_integration::ProcessJob::attach(handle, false))
+        {
             Ok(job) => job,
             Err(error) => {
                 // WSL 实例启动回滚同样须先清理 Linux 侧再结束 Windows wsl.exe，避免 Interop 孤儿滞留（AGY-012）。
@@ -2032,47 +2036,4 @@ fn join_pty_reader_with_timeouts(
     let _ = cancel_timeout;
     drop(reader);
     ReaderShutdownOutcome::ReaderAbandoned
-}
-
-#[cfg(windows)]
-pub(super) struct ProcessJob(windows::Win32::Foundation::HANDLE);
-// SAFETY: Windows Job Object 内核句柄无线程亲和性，且由 ProcessJob 独占所有权并在 Drop 中统一关闭。
-#[cfg(windows)]
-unsafe impl Send for ProcessJob {}
-// SAFETY: 句柄只通过 `&self` 调用 `TerminateJobObject`（内核保证可被多个线程并发调用）；创建只发生在 `attach`，关闭只发生在 `Drop`。
-// `AcpClient` 放在 `Arc` 里跨线程共享并持有该句柄，需要 `Sync`。
-#[cfg(windows)]
-unsafe impl Sync for ProcessJob {}
-#[cfg(windows)]
-impl ProcessJob {
-    pub(super) fn attach(process: Option<std::os::windows::io::RawHandle>) -> anyhow::Result<Self> {
-        use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
-        let process = process.context("AGY 后台进程句柄不可用")?;
-        unsafe {
-            let job = Self(CreateJobObjectW(None, None)?);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                &limits as *const _ as _,
-                std::mem::size_of_val(&limits) as u32,
-            )?;
-            AssignProcessToJobObject(job.0, HANDLE(process))?;
-            Ok(job)
-        }
-    }
-    pub(super) fn terminate(&self) {
-        unsafe {
-            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 0);
-        }
-    }
-}
-#[cfg(windows)]
-impl Drop for ProcessJob {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
 }

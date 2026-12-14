@@ -35,6 +35,12 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 #[cfg(windows)]
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject,
+};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
     RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
@@ -1544,6 +1550,95 @@ impl Drop for RegistryKeyGuard {
     }
 }
 
+/// Windows 子进程树作业对象（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。
+///
+/// 绑定到子进程后，在 `terminate()` 或 `Drop` 时回收整棵子进程树（含包装器及孙进程）：
+/// - `terminate_on_drop = false`：`Drop` 仅 `CloseHandle`，依赖 `KILL_ON_JOB_CLOSE` 语义回收，
+///   保留 AGY WSL 等场景在 Linux 侧优雅收敛前不额外主动强杀的约束（AGY-012）；
+/// - `terminate_on_drop = true`：`Drop` 先调用 `TerminateJobObject(handle, 0)` 再 `CloseHandle`，
+///   保留 Codex stdio 兜底释放时同步终结后代进程树、避免持锁残留的行为。
+#[cfg(windows)]
+pub struct ProcessJob {
+    handle: HANDLE,
+    terminate_on_drop: bool,
+}
+
+// SAFETY: Windows Job Object 内核句柄无线程亲和性，由 ProcessJob 独占所有权并在 Drop 中统一关闭。
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
+
+// SAFETY: 句柄只通过 `&self` 调用 `TerminateJobObject`（内核保证可被多个线程并发调用）；
+// 创建只发生在 `attach`，关闭只发生在 `Drop`；跨线程共享（如 `Arc<AcpClient>`）安全。
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    /// 创建带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的作业对象并绑定到给定进程句柄。
+    pub fn attach(
+        raw_handle: std::os::windows::io::RawHandle,
+        terminate_on_drop: bool,
+    ) -> anyhow::Result<Self> {
+        attach_process_job(raw_handle, terminate_on_drop)
+    }
+
+    /// 显式终止作业对象内的全部进程。
+    pub fn terminate(&self) {
+        // SAFETY: 句柄由当前实例有效持有，直至 Drop 才关闭。
+        unsafe {
+            let _ = TerminateJobObject(self.handle, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_process_job(
+    raw_handle: std::os::windows::io::RawHandle,
+    terminate_on_drop: bool,
+) -> anyhow::Result<ProcessJob> {
+    // SAFETY: 仅操作本函数创建的作业句柄与调用方传入的存活进程句柄；若配置或绑定失败，
+    // `job` 提前返回时会 Drop 并关闭作业句柄（此时 terminate_on_drop 为 false，避免误发终止调用）。
+    unsafe {
+        let mut job = ProcessJob {
+            handle: CreateJobObjectW(None, None)?,
+            terminate_on_drop: false,
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job.handle,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )?;
+        AssignProcessToJobObject(job.handle, HANDLE(raw_handle))?;
+        job.terminate_on_drop = terminate_on_drop;
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由当前实例独占所有权，仅在 Drop 时终结（若启用）并关闭。
+        unsafe {
+            if self.terminate_on_drop {
+                let _ = TerminateJobObject(self.handle, 0);
+            }
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// 非 Windows 平台上的零大小空壳占位类型，供跨平台结构（如 `RunningService`）直接持有。
+#[cfg(not(windows))]
+pub struct ProcessJob;
+
+#[cfg(not(windows))]
+impl ProcessJob {
+    pub fn terminate(&self) {}
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1990,5 +2085,76 @@ mod tests {
             temp.path(),
             initial_nonce as isize
         ));
+    }
+
+    #[test]
+    fn process_job_attach_terminate_and_drop_table() {
+        use std::os::windows::io::AsRawHandle;
+
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ProcessJob>();
+
+        struct Case {
+            name: &'static str,
+            terminate_on_drop: bool,
+            explicit_terminate: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "close_only_drop_recycles_via_kill_on_job_close",
+                terminate_on_drop: false,
+                explicit_terminate: false,
+            },
+            Case {
+                name: "close_only_explicit_terminate_stops_child",
+                terminate_on_drop: false,
+                explicit_terminate: true,
+            },
+            Case {
+                name: "terminate_on_drop_stops_child_on_drop",
+                terminate_on_drop: true,
+                explicit_terminate: false,
+            },
+        ];
+
+        for case in cases {
+            assert!(
+                ProcessJob::attach(std::ptr::null_mut(), case.terminate_on_drop).is_err(),
+                "{}: 空进程句柄应返回 Err",
+                case.name
+            );
+
+            let mut child = crate::process::hidden_command("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("启动测试子进程失败");
+            let job = ProcessJob::attach(child.as_raw_handle(), case.terminate_on_drop)
+                .expect("绑定 ProcessJob 应成功");
+            assert_eq!(job.terminate_on_drop, case.terminate_on_drop);
+
+            if case.explicit_terminate {
+                job.terminate();
+            }
+            drop(job);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if child.try_wait().expect("查询子进程状态失败").is_some() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assert!(exited, "{}: 子进程应在作业终结或释放后退出", case.name);
+        }
     }
 }

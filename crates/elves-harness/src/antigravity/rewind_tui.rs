@@ -7,8 +7,6 @@
 mod picker;
 
 use super::acp::EnvConfig;
-#[cfg(windows)]
-use super::quota_tui::ProcessJob;
 use super::quota_tui::{
     AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE, ReaderShutdownOutcome,
     WslTempDirCleanup, cleanup_wsl_dir_path, hidden_conpty_command, join_pty_reader_bounded,
@@ -16,6 +14,8 @@ use super::quota_tui::{
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
+#[cfg(windows)]
+use elves_core::windows_integration::ProcessJob;
 use picker::{Candidate, Evidence, Focus, PickerInspection, PickerScreenDiag, Target};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
@@ -913,7 +913,11 @@ impl RewindTerminal {
         drop(pair.slave);
         let mut wsl_cleanup = WslTempDirCleanup::new(config, directory.path());
         #[cfg(windows)]
-        let job = match ProcessJob::attach(child.as_raw_handle()) {
+        let job = match child
+            .as_raw_handle()
+            .context("AGY 后台进程句柄不可用")
+            .and_then(|handle| ProcessJob::attach(handle, false))
+        {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();

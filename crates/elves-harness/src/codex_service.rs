@@ -48,73 +48,11 @@ impl ServiceTransport {
     }
 }
 
-/// Windows 下为 stdio 兜底的 Codex 子进程树绑定 `KILL_ON_JOB_CLOSE` 作业对象：
-/// 连接关闭或 Elves 进程被直接结束时，内核同步终止包装器（如 `cmd.exe → node.exe → codex.exe`）
-/// 整棵子进程树，避免孤儿 stdio 进程残留并持续占用 `thread-writer-locks`。
-#[cfg(windows)]
-pub(crate) struct StdioProcessJob(isize);
-
-#[cfg(windows)]
-impl StdioProcessJob {
-    fn attach(child: &Child) -> Option<Self> {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-
-        let raw_process = child.raw_handle()?;
-        // SAFETY: CreateJobObjectW / SetInformationJobObject / AssignProcessToJobObject 仅操作本函数创建的作业句柄与当前存活子进程句柄。
-        unsafe {
-            let job = CreateJobObjectW(None, None).ok()?;
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let configured = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .is_ok();
-            let assigned = configured && AssignProcessToJobObject(job, HANDLE(raw_process)).is_ok();
-            if !assigned {
-                let _ = CloseHandle(job);
-                return None;
-            }
-            Some(Self(job.0 as isize))
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for StdioProcessJob {
-    fn drop(&mut self) {
-        use windows::Win32::Foundation::{CloseHandle, HANDLE};
-        use windows::Win32::System::JobObjects::TerminateJobObject;
-        let handle = HANDLE(self.0 as *mut std::ffi::c_void);
-        // SAFETY: 句柄唯一归当前实例所有，仅在 Drop 时终止作业并关闭句柄。
-        unsafe {
-            let _ = TerminateJobObject(handle, 0);
-            let _ = CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) struct StdioProcessJob;
-
-#[cfg(not(windows))]
-impl StdioProcessJob {
-    fn attach(_child: &Child) -> Option<Self> {
-        None
-    }
-}
-
 pub(crate) struct RunningService {
     pub(crate) child: Child,
-    // 仅 stdio 主会话兜底持有 Windows KILL_ON_JOB_CLOSE 作业对象；私有服务脱离作业存活，隔离推理由调用方自行托管。
-    pub(crate) process_job: Option<StdioProcessJob>,
+    // 仅 stdio 主会话兜底持有 Windows KILL_ON_JOB_CLOSE 作业对象（Drop 时同步 TerminateJobObject 终结包装器后代树，
+    // 避免孤儿 stdio 进程残留并持续占用 thread-writer-locks）；私有服务脱离作业存活，隔离推理由调用方自行托管。
+    pub(crate) process_job: Option<elves_core::windows_integration::ProcessJob>,
     // 占用检查绑定实际启动的实例目录，不能借用后来切换的设置或其他 Codex Home。
     pub(crate) codex_home: Option<PathBuf>,
     pub(crate) transport: ServiceTransport,
@@ -463,8 +401,13 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
     let mut child = command
         .spawn()
         .with_context(|| format!("启动 {} 失败", candidate.path.display()))?;
-    // Windows 下同时挂入 KILL_ON_JOB_CLOSE 作业对象，防止强杀 Elves 时 `.cmd → node → codex` 孙进程残留持锁。
-    let process_job = StdioProcessJob::attach(&child);
+    // Windows 下同时挂入 KILL_ON_JOB_CLOSE 作业对象（Drop 时主动终结整棵进程树），防止强杀 Elves 时 `.cmd → node → codex` 孙进程残留持锁。
+    #[cfg(windows)]
+    let process_job = child
+        .raw_handle()
+        .and_then(|handle| elves_core::windows_integration::ProcessJob::attach(handle, true).ok());
+    #[cfg(not(windows))]
+    let process_job = None;
     let stdin = child
         .stdin
         .take()

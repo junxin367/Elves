@@ -417,13 +417,17 @@ impl Drop for SessionInFlightGuard {
 #[derive(Default)]
 struct ProcessTree {
     #[cfg(windows)]
-    job: Option<super::quota_tui::ProcessJob>,
+    job: Option<elves_core::windows_integration::ProcessJob>,
 }
 
 impl ProcessTree {
     #[cfg(windows)]
     fn attach(child: &Child) -> Self {
-        match super::quota_tui::ProcessJob::attach(child.raw_handle()) {
+        match child
+            .raw_handle()
+            .context("AGY 后台进程句柄不可用")
+            .and_then(|handle| elves_core::windows_integration::ProcessJob::attach(handle, false))
+        {
             Ok(job) => Self { job: Some(job) },
             Err(error) => {
                 // 绑定失败不影响会话本身，退回只结束根进程；写诊断日志，不静默。
