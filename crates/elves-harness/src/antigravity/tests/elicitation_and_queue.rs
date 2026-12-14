@@ -1244,52 +1244,6 @@ async fn command_remove_queued_return_draft_preflight_unified_r33_q32() {
         ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
     }
 
-    // 1) 空 messageId 返 400
-    let empty_id_err = ag
-        .command(
-            "removeQueued",
-            &json!({"threadId": tid, "messageId": "", "returnDraft": true}),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        empty_id_err
-            .downcast_ref::<ApiError>()
-            .unwrap()
-            .status_code(),
-        400
-    );
-
-    // 2) 不存在与 direct 隐藏项统一返 409 "队列消息已变化"
-    for target in ["no-such", "rd-direct"] {
-        let missing_err = ag
-            .command(
-                "removeQueued",
-                &json!({"threadId": tid, "messageId": target, "returnDraft": true}),
-                &auth,
-            )
-            .await
-            .unwrap_err();
-        let api_err = missing_err.downcast_ref::<ApiError>().unwrap();
-        assert_eq!(api_err.status_code(), 409);
-        assert_eq!(api_err.message, "队列消息已变化");
-    }
-
-    // 3) sending 状态返 409 "消息正在编辑、发送或等待核对"
-    let busy_err = ag
-        .command(
-            "removeQueued",
-            &json!({"threadId": tid, "messageId": "rd-sending", "returnDraft": true}),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    let busy_api = busy_err.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(busy_api.status_code(), 409);
-    assert_eq!(busy_api.message, "消息正在编辑、发送或等待核对");
-
-    // 4) 压缩项返 400 "排队压缩不能编辑，只能删除或调整顺序"
     let compact_id = {
         let saved = ag.saved.lock().await;
         saved.conversations[tid]
@@ -1301,55 +1255,12 @@ async fn command_remove_queued_return_draft_preflight_unified_r33_q32() {
             .id
             .clone()
     };
-    let compact_err = ag
-        .command(
-            "removeQueued",
-            &json!({"threadId": tid, "messageId": compact_id, "returnDraft": true}),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    let compact_api = compact_err.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(compact_api.status_code(), 400);
-    assert_eq!(compact_api.message, "排队压缩不能编辑，只能删除或调整顺序");
-
-    // 5) expectedCreatedAt / expectedClientUserMessageId 冲突返 409
-    let conflict_err = ag
-        .command(
-            "removeQueued",
-            &json!({
-                "threadId": tid,
-                "messageId": "rd-empty",
-                "returnDraft": true,
-                "expectedCreatedAt": 999
-            }),
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    let conflict_api = conflict_err.downcast_ref::<ApiError>().unwrap();
-    assert_eq!(conflict_api.status_code(), 409);
-    assert_eq!(conflict_api.message, "队列消息的内容或身份已变化");
-
-    // 6) 旧空串状态 state=="" 放行并原子返回 draft 与后续可见锚点 queueInsertBeforeIds
-    let returned = ag
-        .command(
-            "removeQueued",
-            &json!({
-                "threadId": tid,
-                "messageId": "rd-empty",
-                "returnDraft": true,
-                "expectedClientUserMessageId": "rd-empty",
-                "expectedCreatedAt": 100
-            }),
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert_eq!(returned["messageId"], "rd-empty");
-    assert_eq!(returned["draft"]["prompt"], "旧空状态草稿");
-    let before_ids = returned["queueInsertBeforeIds"].as_array().unwrap();
-    assert!(before_ids.iter().any(|id| id == "rd-tail"));
+    crate::queue_input::assert_remove_queued_return_draft_preflight(tid, &compact_id, |payload| {
+        let ag = &ag;
+        let auth = &auth;
+        async move { ag.command("removeQueued", &payload, auth).await }
+    })
+    .await;
 
     rt.client.close().await;
 }

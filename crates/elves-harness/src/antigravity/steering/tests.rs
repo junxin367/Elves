@@ -932,69 +932,53 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
         "普通文本"
     ));
 
-    // 2) `TranscriptOrigin` 单一真源校验：fork 会话在 `ClearedToNewSession`（superseded 非空）后回到 FreshNew。
+    // 2) `TranscriptOrigin` 单一真源校验：fork 会话在 `ClearedToNewSession`（superseded 非空）后回到 FreshNew；
+    // 派发要求非继承轮次 == 0 才判首轮；引导允许 <= 1（首轮尚未建盘），>= 2 时均为 Existing。
     {
+        use input_receipt::TranscriptOrigin::{
+            Existing, ForkedFromParent, FreshNew, RewoundInPlace,
+        };
         let mut conv = service.conversation(THREAD_ID).await.unwrap();
-        conv.turns.clear();
-        conv.rewound_transcript_len = None;
         conv.forked_from = Some(json!({ "threadId": "parent-1" }));
-        conv.superseded_native_ids.clear();
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        );
-        conv.superseded_native_ids.push("old-native".into());
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::FreshNew
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::FreshNew
-        );
-        conv.rewound_transcript_len = Some(128);
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::RewoundInPlace
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::FreshNew
-        );
-        // 派发要求非继承轮次 == 0 才判首轮；引导允许 <= 1（首轮尚未建盘），>= 2 时均为 Existing。
-        conv.rewound_transcript_len = None;
-        conv.turns = vec![json!({"id": "inherited-1", "_agyInheritedHistory": true})].into();
-        conv.superseded_native_ids.clear();
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        );
-        conv.turns = vec![json!({"id": "own-1"})].into();
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::Existing
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        );
-        conv.turns = vec![json!({"id": "own-1"}), json!({"id": "own-2"})].into();
-        assert_eq!(
-            conv.transcript_origin(true, 0),
-            input_receipt::TranscriptOrigin::Existing
-        );
-        assert_eq!(
-            conv.transcript_origin(false, 1),
-            input_receipt::TranscriptOrigin::Existing
-        );
+        let cases = [
+            (vec![], None, vec![], ForkedFromParent, ForkedFromParent),
+            (vec![], None, vec!["old-native"], FreshNew, FreshNew),
+            (
+                vec![],
+                Some(128),
+                vec!["old-native"],
+                RewoundInPlace,
+                FreshNew,
+            ),
+            (
+                vec![json!({"id": "inherited-1", "_agyInheritedHistory": true})],
+                None,
+                vec![],
+                ForkedFromParent,
+                ForkedFromParent,
+            ),
+            (
+                vec![json!({"id": "own-1"})],
+                None,
+                vec![],
+                Existing,
+                ForkedFromParent,
+            ),
+            (
+                vec![json!({"id": "own-1"}), json!({"id": "own-2"})],
+                None,
+                vec![],
+                Existing,
+                Existing,
+            ),
+        ];
+        for (turns, rewound_len, superseded, dispatch_expected, steer_expected) in cases {
+            conv.turns = turns.into();
+            conv.rewound_transcript_len = rewound_len;
+            conv.superseded_native_ids = superseded.into_iter().map(str::to_owned).collect();
+            assert_eq!(conv.transcript_origin(true, 0), dispatch_expected);
+            assert_eq!(conv.transcript_origin(false, 1), steer_expected);
+        }
     }
 
     // 3) 前序引导处于 `pendingSteering: true` 时，后续引导走 Direct / 终态 PromptComplete 不得倒序插到前序之前，
