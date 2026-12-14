@@ -210,3 +210,19 @@ b26d218bdb6b # I2 惯用结构体字面量映射：`controller_dispatch/backend_
 7e3649e2251f # I1 三处分别负责记录定时消息（`scheduled_messages`）、定时任务（`scheduled_tasks`）与近期优先级（`recent_priority`）三个独立存储域各自的失败事件名，底层均已复用唯一的 `diagnostic_log::append_diagnostic_log`，无跨模块一致性或共同修改约束（2026-12-14 21:58 用户批准小簇盲审方案 A）
 b3f4ca7c27f0 # I4 全部 6 处单元位于 #[cfg(test)] 模块内（codex/queue_gate.rs:804/958/1019 在 L674 后、codex/store.rs:680/744/999 在 L674 后、codex/sides.rs:752 在 L150 后），均为 Queued 测试数据构造闭包
 5c5f17b355cd # I4 全部 2 处单元位于 #[cfg(test)] 模块内（antigravity/queue.rs:1305-1314 与 1364-1373，均在 L755 #[cfg(test)] mod tests 后），均为 QueuedMessage 测试数据构造闭包
+cd9d8fd2c6d0 # I3 三后端各自消息结构体字段投影到 QueuedMessageViewInput 后调唯一实现 queue_input::build_queued_message_view 的适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+0cbcaafa35c8 # I3 三后端 impl QueuedEditStore::get_edit 将各自持久化 Edit 字段投影为 QueuedEditRecord 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+df1e3c2a6164 # I3 Claude 与 Antigravity impl QueuedEditStore::compact_completed_edits 调用唯一实现 queue_edit::compact_edits_map 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+dad50ac8729e # I3 三后端各自将持久化 Edit 结构体字段投影为 QueuedEditRef 视图的适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+96b23c720616 # I3 三后端 impl QueuedEditStore::replace_editing_message 与 mark_message_editing 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+3edb411b8e7c # I3 三后端与测试替身 impl QueuedEditMessage 字段映射的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+292bb6ce0b72 # I3 Claude 与 Antigravity impl QueuedEditStore::find_message 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+a052e8c648fe # I3 Claude/Antigravity 与测试替身 impl QueuedEditStore::normalize_canceled_message 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+7914b09e046d # I3 Codex 与测试替身 impl QueuedEditStore::find_message 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+5fb3e08bee3b # I3 Claude 与 Antigravity impl QueueMessageAccess::as_queue_message_mut 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+368edc3ec54d # I3 Codex 与 Claude impl QueuedEditStore::upsert_edit 的 Trait 适配样板（2026-12-15 00:17 用户批准「按推荐处理」）
+6de7e0e6fee6 # I3 Claude 与 Antigravity subagent_models 各自查自家 subagent_detail 后调唯一实现 service_history::build_subagent_models_response 的薄入口（2026-12-15 00:17 用户批准「按推荐处理」）
+5731eca2c9a5 # I2 codex/store.rs:608-619 has_queue 与 retain 内各 4 行惯用调用 queue_has_non_direct（2026-12-15 00:17 用户批准「按推荐处理」）
+26f45f63ebda # I3 claude_queue.rs 与 antigravity/commands.rs if return_draft 外层各自按不同锁结构取消息的胶水块，内层已共用 validate_return_draft_preflight 与 restage_return_draft（2026-12-15 00:17 用户批准「按推荐处理」）
+31c724b569cb # I3 26f45f63ebda 的嵌套子块，内层已共用 validate_return_draft_preflight，外层各自按不同锁结构定位消息（2026-12-15 00:17 用户批准「按推荐处理」）
+062a2ef8de2f # I3 codex/store.rs::queue 与 antigravity/queue.rs::snapshot 外层快照构造差异（Codex 无 queuePaused 且按 queue_gates 覆写 pausedReason），核心已复用 message.view() 与 build_queued_edits_snapshot（2026-12-15 00:17 用户批准「按推荐处理」）
