@@ -10,7 +10,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader, DuplexStream};
+use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader, DuplexStream};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::history::{
@@ -24,6 +24,7 @@ use super::reader::LocalSdkReader;
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
     is_valid_local_cwd, is_within_root, list_all_project_jsonl, open_shared_read,
+    spawn_duplex_write_pump,
 };
 
 const READER_LRU_CAP: usize = 16;
@@ -501,7 +502,7 @@ pub(crate) fn spawn_local_discovery_in(
     let (disc_tx_pipe, host_reader) = tokio::io::duplex(1 << 20);
 
     let (in_tx, in_rx) = std_mpsc::channel::<Option<Vec<u8>>>();
-    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
 
     tokio::spawn(async move {
         let mut reader = AsyncBufReader::new(disc_rx_pipe);
@@ -520,18 +521,7 @@ pub(crate) fn spawn_local_discovery_in(
         let _ = in_tx.send(None);
     });
 
-    tokio::spawn(async move {
-        let mut writer = disc_tx_pipe;
-        while let Some(bytes) = out_rx.recv().await {
-            if writer.write_all(&bytes).await.is_err() {
-                break;
-            }
-            if writer.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
+    spawn_duplex_write_pump(disc_tx_pipe, out_rx);
 
     std::thread::Builder::new()
         .name("elves-claude-local-discovery".into())

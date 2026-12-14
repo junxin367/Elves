@@ -1,0 +1,7 @@
+id: rust-lock-claude-local-history
+valid:
+  - 'use super::history::is_meaningful_user_content_part;'
+  - 'fn check(parts: &[serde_json::Value]) -> bool { parts.iter().any(super::history::is_meaningful_user_content_part) }'
+invalid:
+  - 'fn is_meaningful_user_content_part(part: &serde_json::Value) -> bool { false }'
+  - 'pub(super) fn is_meaningful_user_content_part(part: &serde_json::Value) -> bool { false }'

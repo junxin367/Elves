@@ -1,0 +1,6 @@
+id: rust-lock-claude-local-session
+valid:
+  - 'fn stop(session: &mut NativeSession, id: &str) { session.mark_compaction_interrupted(id); }'
+invalid:
+  - 'fn mark_compaction_interrupted(id: &str) {}'
+  - 'impl Other { pub(super) fn mark_compaction_interrupted(&mut self, id: &str) {} }'

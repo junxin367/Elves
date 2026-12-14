@@ -184,18 +184,24 @@ pub(super) fn shared_history_has_new_content<T: std::borrow::Borrow<Value>>(
     })
 }
 
-pub(super) fn repaired_history_baseline<T: std::borrow::Borrow<Value>>(
-    previous: &[T],
-    frame: &Value,
-) -> Option<Vec<Value>> {
-    let rows = frame["messages"].as_array()?;
-    let users: HashMap<_, _> = previous
+fn index_turns_by_native_user_id<'a, T: std::borrow::Borrow<Value>>(
+    turns: &'a [T],
+) -> HashMap<&'a str, &'a Value> {
+    turns
         .iter()
         .filter_map(|turn_item| {
             let turn = turn_item.borrow();
             TurnRef::new(turn).native_user_id().map(|id| (id, turn))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn repaired_history_baseline<T: std::borrow::Borrow<Value>>(
+    previous: &[T],
+    frame: &Value,
+) -> Option<Vec<Value>> {
+    let rows = frame["messages"].as_array()?;
+    let users = index_turns_by_native_user_id(previous);
     if !rows.iter().any(|row| {
         (row["isCompactSummary"] == true
             || row["isVisibleInTranscriptOnly"] == true
@@ -466,15 +472,7 @@ pub(super) fn restore_shared_images<T: std::borrow::Borrow<Value>>(
     current: &mut [Value],
 ) {
     // 用户要求重连不丢已受理原图：原图文件暂不可读时复用已持久化的图片；不把全历史 Base64 再塞进 initialize 控制帧。
-    let old_turns: HashMap<_, _> = previous
-        .iter()
-        .filter_map(|turn_item| {
-            let turn = turn_item.borrow();
-            TurnRef::new(turn)
-                .native_user_id()
-                .map(|native| (native, turn))
-        })
-        .collect();
+    let old_turns = index_turns_by_native_user_id(previous);
     for turn in current {
         let Some(old) = TurnRef::new(turn)
             .native_user_id()
@@ -521,6 +519,13 @@ pub(super) fn restore_shared_images<T: std::borrow::Borrow<Value>>(
     }
 }
 
+pub(crate) fn interruption_response_id<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+    row.get(field)
+        .and_then(|v| v.get("responseId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
 pub(super) fn native_interruption(row: &Value) -> Option<(&str, &str)> {
     // 用户要求只修正经原生元数据确认的中断，不能误删用户引用或仅文字相同的消息。
     // 工具中断可能缺少直接回复 ID；连接端必须先核对同一原生 prompt、工具拒绝结果及调用链再提供关联。
@@ -530,17 +535,9 @@ pub(super) fn native_interruption(row: &Value) -> Option<(&str, &str)> {
     let response = row["interruptedMessageId"]
         .as_str()
         .filter(|id| !id.trim().is_empty())
-        .or_else(|| {
-            row["nativeToolInterruption"]["responseId"]
-                .as_str()
-                .filter(|id| !id.trim().is_empty())
-        })
+        .or_else(|| interruption_response_id(row, "nativeToolInterruption"))
         // SDK 传输用 interrupt 中止回复时，读取器核对原生元数据（见 claude_shared.py native_sdk_interruption）后给出的证据。
-        .or_else(|| {
-            row["nativeSdkInterruption"]["responseId"]
-                .as_str()
-                .filter(|id| !id.trim().is_empty())
-        })?;
+        .or_else(|| interruption_response_id(row, "nativeSdkInterruption"))?;
     let content = row["message"]["content"].as_array()?;
     if content.len() != 1 || content[0]["type"] != "text" {
         return None;
@@ -735,6 +732,26 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
         }
     }
 
+    fn push_synthetic_completed_turn(
+        &mut self,
+        turn_id: String,
+        item: Value,
+        native_user_id: Value,
+    ) {
+        let mut turn = json!({
+            "id": turn_id,
+            "status": "completed",
+            "itemsComplete": true,
+            "items": [item],
+        });
+        {
+            let mut turn_mut = TurnMut::new(&mut turn);
+            turn_mut.set_native_user_id(native_user_id);
+            turn_mut.set_native_done(true);
+        }
+        self.turns.push(turn);
+    }
+
     /// 消费单条原生历史行：按事件类型分派至专用投影分支，并更新轮次归属与锚点索引。
     fn observe_row(&mut self, row: &'a Value) {
         let agent_notification = subagents::observe_notification(&mut self.turns, row);
@@ -762,20 +779,11 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                         items.push(item);
                     }
                 }
-                None => {
-                    let mut turn = json!({
-                        "id": format!("event-{item_id}"),
-                        "status": "completed",
-                        "itemsComplete": true,
-                        "items": [item]
-                    });
-                    {
-                        let mut turn_mut = TurnMut::new(&mut turn);
-                        turn_mut.set_native_user_id(row["uuid"].clone());
-                        turn_mut.set_native_done(true);
-                    }
-                    self.turns.push(turn);
-                }
+                None => self.push_synthetic_completed_turn(
+                    format!("event-{item_id}"),
+                    item,
+                    row["uuid"].clone(),
+                ),
             }
             if let Some(id) = row["uuid"].as_str() {
                 let idx = self.turns.len() - 1;
@@ -911,18 +919,7 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             } else {
                 format!("goal-{native_uuid}")
             };
-            let mut turn = json!({
-                "id": turn_id,
-                "status": "completed",
-                "itemsComplete": true,
-                "items": [item],
-            });
-            {
-                let mut turn_mut = TurnMut::new(&mut turn);
-                turn_mut.set_native_user_id(row["uuid"].clone());
-                turn_mut.set_native_done(true);
-            }
-            self.turns.push(turn);
+            self.push_synthetic_completed_turn(turn_id, item, row["uuid"].clone());
         }
         if !native_uuid.is_empty() {
             self.native_positions
@@ -983,18 +980,11 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
                 items.push(item);
             }
         } else {
-            let mut turn = json!({
-                "id": format!("compact-{}", row["uuid"].as_str().unwrap_or("")),
-                "status": "completed",
-                "itemsComplete": true,
-                "items": [item]
-            });
-            {
-                let mut turn_mut = TurnMut::new(&mut turn);
-                turn_mut.set_native_user_id(row["uuid"].clone());
-                turn_mut.set_native_done(true);
-            }
-            self.turns.push(turn);
+            self.push_synthetic_completed_turn(
+                format!("compact-{}", row["uuid"].as_str().unwrap_or("")),
+                item,
+                row["uuid"].clone(),
+            );
         }
         if let Some(id) = row["uuid"].as_str() {
             self.native_positions

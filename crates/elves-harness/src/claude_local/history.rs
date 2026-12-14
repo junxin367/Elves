@@ -13,6 +13,7 @@ use chrono::DateTime;
 use elves_protocol_types::LocalIntentRef;
 use serde_json::{Map, Value, json};
 
+use super::super::projection::interruption_response_id;
 use super::{
     FileIdentity, NativeError, file_stat, find_session_jsonl, html_unescape, is_reparse_or_symlink,
     is_within_root, open_shared_read, strip_ansi,
@@ -145,18 +146,8 @@ pub(super) fn native_interruption(row: &Value) -> bool {
         .get("interruptedMessageId")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            row.get("nativeToolInterruption")
-                .and_then(|v| v.get("responseId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            row.get("nativeSdkInterruption")
-                .and_then(|v| v.get("responseId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        });
+        .or_else(|| interruption_response_id(row, "nativeToolInterruption"))
+        .or_else(|| interruption_response_id(row, "nativeSdkInterruption"));
     reference.is_some()
         && content.len() == 1
         && content[0].get("type").and_then(Value::as_str) == Some("text")
@@ -966,6 +957,16 @@ pub(super) fn native_sdk_local_record(row: &Value) -> bool {
     match_local_command_xml(content).is_some() || match_local_output_xml(content).is_some()
 }
 
+fn is_meaningful_user_content_part(part: &Value) -> bool {
+    let kind = part.get("type").and_then(Value::as_str);
+    kind == Some("image")
+        || (kind == Some("text")
+            && part
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty()))
+}
+
 pub(super) fn queued_human_prompt(attachment: Option<&Value>) -> Option<Value> {
     let obj = attachment?.as_object()?;
     if obj.get("type").and_then(Value::as_str) != Some("queued_command")
@@ -999,15 +1000,7 @@ pub(super) fn queued_human_prompt(attachment: Option<&Value>) -> Option<Value> {
     if let Some(arr) = prompt.as_array()
         && !arr.is_empty()
         && arr.iter().all(Value::is_object)
-        && arr.iter().any(|part| {
-            let kind = part.get("type").and_then(Value::as_str);
-            kind == Some("image")
-                || (kind == Some("text")
-                    && part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| !t.trim().is_empty()))
-        })
+        && arr.iter().any(is_meaningful_user_content_part)
     {
         return Some(prompt.clone());
     }
@@ -1082,15 +1075,7 @@ pub(super) fn real_user(row: &Value) -> bool {
     let Some(arr) = content.as_array() else {
         return false;
     };
-    arr.iter().any(|part| {
-        let ptype = part.get("type").and_then(Value::as_str);
-        ptype == Some("image")
-            || (ptype == Some("text")
-                && part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.trim().is_empty()))
-    })
+    arr.iter().any(is_meaningful_user_content_part)
 }
 
 pub(super) fn native_turn_start(row: &Value) -> bool {

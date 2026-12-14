@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use elves_protocol_types::{LocalIntentMut, LocalIntentRef};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::super::sdk::Io;
@@ -19,12 +19,30 @@ use super::history::{
 };
 use super::holders::{HOLDER_RELEASE_WAIT, wait_for_external_holders, wait_for_no_holders};
 use super::session::{NativeSession, RewindError};
-use super::{NativeError, is_valid_local_cwd};
+use super::{NativeError, is_image_content_part, is_valid_local_cwd, spawn_duplex_write_pump};
 
 const SNAPSHOT_FREE_COST: Duration = Duration::from_millis(20);
 const SNAPSHOT_COST_FACTOR: u32 = 8;
 const SNAPSHOT_MAX_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_TICK: Duration = Duration::from_millis(250);
+
+pub(super) fn transition_compact_command_states(
+    commands: &mut [Value],
+    from_states: &[&str],
+    to_state: &str,
+) {
+    for cmd in commands {
+        if let Some(obj) = cmd.as_object_mut()
+            && obj.get("name").and_then(Value::as_str) == Some("compact")
+            && obj
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|state| from_states.contains(&state))
+        {
+            obj.insert("state".to_owned(), json!(to_state));
+        }
+    }
+}
 
 pub(super) struct LocalSdkReader {
     pub session: NativeSession,
@@ -169,14 +187,11 @@ impl LocalSdkReader {
         self.session
             .compaction
             .insert("state".to_owned(), json!("unknown"));
-        for cmd in &mut self.session.native_commands {
-            if let Some(obj) = cmd.as_object_mut()
-                && obj.get("name").and_then(Value::as_str) == Some("compact")
-                && obj.get("state").and_then(Value::as_str) == Some("running")
-            {
-                obj.insert("state".to_owned(), json!("unknown"));
-            }
-        }
+        transition_compact_command_states(
+            &mut self.session.native_commands,
+            &["running"],
+            "unknown",
+        );
     }
 
     pub(super) fn poll(&mut self, force: bool, skip_unchanged: bool) {
@@ -279,9 +294,7 @@ impl LocalSdkReader {
         if parsed.to_string() != native_uuid {
             return Err(ReaderError::native("EINVAL", "Claude 消息格式无效"));
         }
-        let has_image = content
-            .iter()
-            .any(|p| p.get("type").and_then(Value::as_str) == Some("image"));
+        let has_image = content.iter().any(is_image_content_part);
         if has_image && !is_valid_client_id(client_id) {
             return Err(ReaderError::native(
                 "EINVAL",
@@ -602,17 +615,11 @@ impl LocalSdkReader {
                 !resumed,
                 fields,
             );
-            for cmd in &mut self.session.native_commands {
-                if let Some(obj) = cmd.as_object_mut()
-                    && obj.get("name").and_then(Value::as_str) == Some("compact")
-                    && matches!(
-                        obj.get("state").and_then(Value::as_str),
-                        Some("pending" | "unknown")
-                    )
-                {
-                    obj.insert("state".to_owned(), json!("running"));
-                }
-            }
+            transition_compact_command_states(
+                &mut self.session.native_commands,
+                &["pending", "unknown"],
+                "running",
+            );
             self.session
                 .compaction
                 .insert("itemId".to_owned(), json!(identity));
@@ -643,15 +650,7 @@ impl LocalSdkReader {
                 *maybe_end = Some(ended);
             }
             if cur_stopping && let Some(id) = cur_ev_id {
-                self.session
-                    .record_compaction_event(&id, "interrupted", None, true, Map::new());
-                self.session.compaction.clear();
-                self.session
-                    .compaction
-                    .insert("state".to_owned(), json!("idle"));
-                self.session
-                    .compaction
-                    .insert("itemId".to_owned(), json!(id));
+                self.session.mark_compaction_interrupted(&id);
             }
             let mut stopped_ids = Vec::new();
             for cmd in &mut self.session.native_commands {
@@ -667,15 +666,7 @@ impl LocalSdkReader {
                 }
             }
             for id in stopped_ids {
-                self.session
-                    .record_compaction_event(&id, "interrupted", None, true, Map::new());
-                self.session.compaction.clear();
-                self.session
-                    .compaction
-                    .insert("state".to_owned(), json!("idle"));
-                self.session
-                    .compaction
-                    .insert("itemId".to_owned(), json!(id));
+                self.session.mark_compaction_interrupted(&id);
             }
             self.compaction_ended_at = Some(ended);
         }
@@ -766,14 +757,11 @@ impl LocalSdkReader {
             {
                 ev.insert("phase".to_owned(), json!("stopping"));
             }
-            for cmd in &mut self.session.native_commands {
-                if let Some(obj) = cmd.as_object_mut()
-                    && obj.get("name").and_then(Value::as_str) == Some("compact")
-                    && obj.get("state").and_then(Value::as_str) == Some("running")
-                {
-                    obj.insert("state".to_owned(), json!("stopping"));
-                }
-            }
+            transition_compact_command_states(
+                &mut self.session.native_commands,
+                &["running"],
+                "stopping",
+            );
         }
         self.poll(true, false);
         Ok(json!({}))
@@ -1156,7 +1144,7 @@ pub(crate) fn spawn_local_sdk_reader_in(
     let (reader_tx_pipe, peer_reader) = tokio::io::duplex(1 << 20);
 
     let (in_tx, in_rx) = std_mpsc::channel::<Option<Vec<u8>>>();
-    let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
 
     // 异步读泵：从 duplex 读 NDJSON 请求送到同步工作线程。
     tokio::spawn(async move {
@@ -1177,18 +1165,7 @@ pub(crate) fn spawn_local_sdk_reader_in(
     });
 
     // 异步写泵：把工作线程产出的响应与推送帧写回 duplex。
-    tokio::spawn(async move {
-        let mut writer = reader_tx_pipe;
-        while let Some(bytes) = out_rx.recv().await {
-            if writer.write_all(&bytes).await.is_err() {
-                break;
-            }
-            if writer.flush().await.is_err() {
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
+    spawn_duplex_write_pump(reader_tx_pipe, out_rx);
 
     // 专用同步工作线程承载磁盘增量读取、编辑锁与 250ms 轮询，不占 Tokio worker 线程。
     let emit_tx = out_tx.clone();

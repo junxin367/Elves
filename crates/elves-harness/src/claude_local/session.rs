@@ -29,7 +29,7 @@ use super::history::{
 };
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
-    is_reparse_or_symlink, is_valid_local_cwd, open_shared_read, strip_ansi,
+    is_image_content_part, is_reparse_or_symlink, is_valid_local_cwd, open_shared_read, strip_ansi,
 };
 
 /// Claude CLI 系统提示中的 Goal 纯文本状态通知（上游无结构化枚举，收敛到单一纯函数分类）。
@@ -875,6 +875,13 @@ impl NativeSession {
         Value::Object(self.compaction_events.get(identity).unwrap().clone())
     }
 
+    pub(super) fn mark_compaction_interrupted(&mut self, id: &str) {
+        self.record_compaction_event(id, "interrupted", None, true, Map::new());
+        self.compaction.clear();
+        self.compaction.insert("state".to_owned(), json!("idle"));
+        self.compaction.insert("itemId".to_owned(), json!(id));
+    }
+
     fn observe_control_record(&mut self, row: &Value) {
         let kind = row.get("type").and_then(Value::as_str);
         if kind == Some("assistant") && row.get("isSidechain") != Some(&Value::Bool(true)) {
@@ -1375,7 +1382,7 @@ impl NativeSession {
             .join("\n");
         let images: Vec<&Value> = content
             .iter()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+            .filter(|part| is_image_content_part(part))
             .collect();
         if !images.is_empty() {
             if !is_valid_client_id(client_id) {
@@ -1816,7 +1823,7 @@ impl NativeSession {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+            .filter(|part| is_image_content_part(part))
             .collect();
 
         let mut images: Vec<Value> = Vec::new();

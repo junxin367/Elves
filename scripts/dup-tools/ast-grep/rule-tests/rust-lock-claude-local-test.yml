@@ -1,0 +1,10 @@
+id: rust-lock-claude-local
+valid:
+  - 'use super::{is_image_content_part, spawn_duplex_write_pump};'
+  - 'fn has_images(parts: &[serde_json::Value]) -> bool { parts.iter().any(super::is_image_content_part) }'
+  - 'fn start_pump(w: tokio::io::DuplexStream, rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) { super::spawn_duplex_write_pump(w, rx); }'
+invalid:
+  - 'fn is_image_content_part(part: &serde_json::Value) -> bool { false }'
+  - 'pub(super) fn is_image_content_part(part: &serde_json::Value) -> bool { false }'
+  - 'fn spawn_duplex_write_pump() {}'
+  - 'pub(super) fn spawn_duplex_write_pump() {}'

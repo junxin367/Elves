@@ -21,6 +21,9 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+
 /// 与 `claude_shared.py::NativeError` / `RuntimeError` 对应的结构化错误。
 /// `code` 为 `Some` 表示带原生错误码（如 `ENOENT` -> HTTP 404）；`None` 表示普通运行时错误（HTTP 503）。
 #[derive(Debug, Clone)]
@@ -383,10 +386,31 @@ pub(super) fn local_own_markers() -> Vec<String> {
     ]
 }
 
+pub(super) fn is_image_content_part(part: &Value) -> bool {
+    part.get("type").and_then(Value::as_str) == Some("image")
+}
+
+pub(super) fn spawn_duplex_write_pump(
+    mut writer: tokio::io::DuplexStream,
+    mut out_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    tokio::spawn(async move {
+        while let Some(bytes) = out_rx.recv().await {
+            if writer.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if writer.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     #[test]
     fn history_rewind_parallel_tools_and_queued_prompt_match_shared_semantics() {
@@ -1223,5 +1247,22 @@ mod tests {
                 .count(),
             400
         );
+    }
+
+    #[test]
+    fn transition_compact_command_states_transitions_matching_states_only() {
+        let pu: &[&str] = &["pending", "unknown"];
+        for (name, from, to, init, want) in [
+            ("compact", &["running"][..], "unknown", "running", "unknown"),
+            ("compact", pu, "running", "pending", "running"),
+            ("compact", pu, "running", "unknown", "running"),
+            ("compact", &["running"], "stopping", "running", "stopping"),
+            ("compact", &["running"], "stopping", "pending", "pending"),
+            ("model", &["running"], "unknown", "running", "running"),
+        ] {
+            let mut cmds = vec![json!({"name": name, "state": init})];
+            reader::transition_compact_command_states(&mut cmds, from, to);
+            assert_eq!(cmds[0]["state"], want);
+        }
     }
 }

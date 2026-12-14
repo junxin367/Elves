@@ -1,0 +1,10 @@
+id: rust-lock-claude-projection
+valid:
+  - 'use super::super::projection::interruption_response_id;'
+  - 'fn read_id(row: &serde_json::Value) -> Option<&str> { super::projection::interruption_response_id(row, "nativeToolInterruption") }'
+  - 'fn lookup(turns: &[serde_json::Value]) { let _ = super::projection::index_turns_by_native_user_id(turns); }'
+invalid:
+  - "fn interruption_response_id<'a>(row: &'a serde_json::Value, field: &str) -> Option<&'a str> { None }"
+  - "pub(crate) fn interruption_response_id<'a>(row: &'a serde_json::Value, field: &str) -> Option<&'a str> { None }"
+  - "fn index_turns_by_native_user_id<'a>(turns: &'a [serde_json::Value]) {}"
+  - 'impl Other { fn push_synthetic_completed_turn(&mut self, turn_id: String) {} }'
