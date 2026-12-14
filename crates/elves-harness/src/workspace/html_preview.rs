@@ -17,9 +17,8 @@ use elves_core::strip_verbatim_prefix;
 use serde_json::{Value, json};
 
 use super::{
-    ApiError, HarnessAuthorization, PathBase, REQUEST_TIMEOUT, WebState,
-    apply_no_store_safe_headers, browser_file_mime, no_store, path_has_git_component, read_local,
-    resolve_file_target_with_registered_projects,
+    ApiError, PathBase, REQUEST_TIMEOUT, WebState, apply_no_store_safe_headers, browser_file_mime,
+    no_store, path_has_git_component, read_local, resolve_file_target_with_registered_projects,
 };
 
 pub(crate) const PREVIEW_HOST_PREFIX: &str = "elves-preview-";
@@ -106,13 +105,6 @@ pub(crate) fn html_preview_csp(desktop_port: u16) -> String {
          frame-ancestors http://127.0.0.1:{desktop_port}; \
          form-action 'none'"
     )
-}
-
-fn owner_key(auth: &HarnessAuthorization) -> String {
-    elves_core::sha256_hex(&format!(
-        "{}:{}:{}",
-        auth.device.id, auth.device.key_id, auth.device.token_hash
-    ))
 }
 
 fn is_html_extension(path: &str) -> bool {
@@ -492,7 +484,7 @@ pub(crate) async fn create_session(
         .await
         .map_err(crate::authorization_error)?;
 
-    let owner = owner_key(&authorization);
+    let owner = super::preview_owner_key(&authorization);
     let port = state.settings.port;
     let (lease_id, origin_id) = register_lease(
         state.controller.workspace.html_previews(),
@@ -532,7 +524,7 @@ pub(crate) async fn delete_session(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let owner = owner_key(&authorization);
+    let owner = super::preview_owner_key(&authorization);
     let removed = remove_lease(
         state.controller.workspace.html_previews(),
         &lease_id,

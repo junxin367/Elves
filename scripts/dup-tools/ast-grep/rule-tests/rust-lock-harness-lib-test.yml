@@ -5,3 +5,5 @@ valid:
 invalid:
   - 'fn is_active_remote_device(&self, device: &Device) -> bool { false }'
   - 'impl Other { pub(crate) fn is_active_remote_device(&self, device: &Device) -> bool { false } }'
+  - 'fn evict_for_insert(&mut self, incoming_inline_bytes: Option<usize>) {}'
+  - 'impl Other { fn evict_for_insert(&mut self, incoming_inline_bytes: Option<usize>) {} }'

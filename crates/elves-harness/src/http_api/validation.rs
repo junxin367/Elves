@@ -393,6 +393,40 @@ pub(crate) fn validate_fast_payload(action: &str, payload: &Value) -> Result<(),
     Ok(())
 }
 
+/// 校验请求中的 `skills` 选项数组：`strict_keys` 为 `true` 时只允许 `"name"` 与 `"path"` 两键。
+pub(crate) fn validate_skills_selection(
+    skills: Option<&Value>,
+    strict_keys: bool,
+) -> Result<(), ApiError> {
+    let Some(skills) = skills else {
+        return Ok(());
+    };
+    let invalid = skills.as_array().is_none_or(|skills| {
+        skills.len() > 16
+            || skills.iter().any(|skill| {
+                let Some(object) = skill.as_object() else {
+                    return true;
+                };
+                (strict_keys
+                    && object
+                        .keys()
+                        .any(|key| !["name", "path"].contains(&key.as_str())))
+                    || object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_none_or(|name| name.is_empty() || name.len() > 256)
+                    || object
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(|path| path.is_empty() || path.len() > 4096)
+            })
+    });
+    if invalid {
+        return Err(ApiError::new(400, "Skill 选择无效，最多选择 16 项"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_goal_composer_payload(
     action: &str,
     payload: &Value,
@@ -475,28 +509,7 @@ pub(crate) fn validate_goal_composer_payload(
     {
         return Err(ApiError::new(400, "目标不能为空或超过 128 KiB"));
     }
-    if object.get("skills").is_some_and(|skills| {
-        skills.as_array().is_none_or(|skills| {
-            skills.len() > 16
-                || skills.iter().any(|skill| {
-                    skill.as_object().is_none_or(|object| {
-                        object
-                            .keys()
-                            .any(|key| !["name", "path"].contains(&key.as_str()))
-                            || object
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .is_none_or(|name| name.is_empty() || name.len() > 256)
-                            || object
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .is_none_or(|path| path.is_empty() || path.len() > 4096)
-                    })
-                })
-        })
-    }) {
-        return Err(ApiError::new(400, "Skill 选择无效，最多选择 16 项"));
-    }
+    validate_skills_selection(object.get("skills"), true)?;
     for (field, limit) in [("model", 256), ("reasoningEffort", 32)] {
         if object.get(field).is_some_and(|value| {
             value

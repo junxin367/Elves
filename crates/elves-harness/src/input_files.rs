@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Multipart, State, multipart::Field};
+use axum::extract::{Multipart, State};
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -794,9 +794,11 @@ fn upload_io(error: std::io::Error) -> ApiError {
     }
 }
 
-async fn upload_chunk(field: &mut Field<'_>) -> Result<Option<axum::body::Bytes>, ApiError> {
+async fn await_upload_step<T, E>(
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, ApiError> {
     // 只限制等待下一块数据的空闲时间，不按总时长或文件容量拒绝大附件。
-    tokio::time::timeout(Duration::from_secs(60), field.chunk())
+    tokio::time::timeout(Duration::from_secs(60), future)
         .await
         .map_err(|_| ApiError::new(408, "本机附件传输中断，请重新添加"))?
         .map_err(|_| invalid("本机附件传输不完整，请重新添加"))
@@ -957,12 +959,12 @@ async fn upload_inner(
             .await
             .map_err(super::authorization_error)?;
     }
-    let mut field = next_upload_part(&mut parts)
+    let mut field = await_upload_step(parts.next_field())
         .await?
         .filter(|field| field.name() == Some("manifest"))
         .ok_or_else(|| invalid("附件缺少清单"))?;
     let mut json_bytes = Vec::new();
-    while let Some(chunk) = upload_chunk(&mut field).await? {
+    while let Some(chunk) = await_upload_step(field.chunk()).await? {
         if json_bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
             return Err(invalid("附件目录清单过长"));
         }
@@ -997,7 +999,7 @@ async fn upload_inner(
             .await
             .map_err(|_| ApiError::new(503, "附件暂存任务已中断"))??;
     for (path, size) in &batch.targets {
-        let mut field = next_upload_part(&mut parts)
+        let mut field = await_upload_step(parts.next_field())
             .await?
             .filter(|field| field.name() == Some("file"))
             .ok_or_else(|| invalid("附件传输不完整，请重新添加"))?;
@@ -1008,7 +1010,7 @@ async fn upload_inner(
             .await
             .map_err(upload_io)?;
         let mut remaining = *size;
-        while let Some(chunk) = upload_chunk(&mut field).await? {
+        while let Some(chunk) = await_upload_step(field.chunk()).await? {
             remaining = remaining
                 .checked_sub(chunk.len() as u64)
                 .ok_or_else(|| invalid("附件内容已变化，请重新添加"))?;
@@ -1019,7 +1021,7 @@ async fn upload_inner(
         }
         target.flush().await.map_err(upload_io)?;
     }
-    if next_upload_part(&mut parts).await?.is_some() {
+    if await_upload_step(parts.next_field()).await?.is_some() {
         return Err(invalid("附件数据与清单不一致"));
     }
     let permit = authorization
@@ -1036,13 +1038,6 @@ async fn upload_inner(
                 .unwrap_or_else(|| ApiError::new(503, "无法发布附件"))
         })?;
     Ok(Json(json!({"ok":true,"inputs":staged})))
-}
-
-async fn next_upload_part(parts: &mut Multipart) -> Result<Option<Field<'_>>, ApiError> {
-    tokio::time::timeout(Duration::from_secs(60), parts.next_field())
-        .await
-        .map_err(|_| ApiError::new(408, "本机附件传输中断，请重新添加"))?
-        .map_err(|_| invalid("本机附件传输不完整，请重新添加"))
 }
 
 fn directories(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_active_remote_device)$
+    regex: ^(is_active_remote_device|evict_for_insert)$

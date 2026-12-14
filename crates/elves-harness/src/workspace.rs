@@ -1680,6 +1680,14 @@ pub(crate) fn path_has_git_component(path: &Path) -> bool {
     })
 }
 
+/// 计算工作区预览租约的设备归属摘要键（绑定设备 ID、访问密钥 ID 与令牌哈希）。
+pub(crate) fn preview_owner_key(auth: &HarnessAuthorization) -> String {
+    elves_core::sha256_hex(&format!(
+        "{}:{}:{}",
+        auth.device.id, auth.device.key_id, auth.device.token_hash
+    ))
+}
+
 pub(in crate::workspace) fn parse_path_base(payload: &Value) -> Result<PathBase, ApiError> {
     parse_path_base_value(payload.get("pathBase"))
 }

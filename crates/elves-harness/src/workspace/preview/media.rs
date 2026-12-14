@@ -527,12 +527,6 @@ struct Entries {
 }
 #[derive(Default)]
 pub(crate) struct Registry(Mutex<Entries>);
-fn owner(a: &HarnessAuthorization) -> String {
-    elves_core::sha256_hex(&format!(
-        "{}:{}:{}",
-        a.device.id, a.device.key_id, a.device.token_hash
-    ))
-}
 pub(super) fn register(
     state: &WebState,
     auth: &HarnessAuthorization,
@@ -552,7 +546,7 @@ pub(super) fn register(
         identity["pathBase"] = path_base.clone();
     }
     let key = Lease {
-        owner: owner(auth),
+        owner: crate::workspace::preview_owner_key(auth),
         desktop: state.desktop,
         identity,
         root: scope.0,
@@ -590,7 +584,7 @@ pub(super) fn register(
     Ok(id)
 }
 fn lookup(state: &WebState, auth: &HarnessAuthorization, id: &str) -> Result<Lease, ApiError> {
-    let key = owner(auth);
+    let key = crate::workspace::preview_owner_key(auth);
     state
         .controller
         .workspace

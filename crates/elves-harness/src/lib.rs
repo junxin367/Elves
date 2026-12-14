@@ -417,19 +417,16 @@ pub(crate) struct ImageRegistry {
 }
 
 impl ImageRegistry {
-    fn register(&mut self, path: PathBuf) -> String {
-        if let Some(id) = self.paths.get(&path).cloned() {
-            if let Some(position) = self.order.iter().position(|entry| entry == &id) {
-                self.order.remove(position);
-            }
-            self.order.push_back(id.clone());
-            return id;
-        }
-        while self.images.len() >= MAX_REMOTE_IMAGES {
-            let Some(id) = self.order.pop_front() else {
+    fn evict_for_insert(&mut self, incoming_inline_bytes: Option<usize>) {
+        while self.images.len() >= MAX_REMOTE_IMAGES
+            || incoming_inline_bytes.is_some_and(|bytes| {
+                self.inline_bytes.saturating_add(bytes) > MAX_REMOTE_INLINE_IMAGE_BYTES
+            })
+        {
+            let Some(expired_id) = self.order.pop_front() else {
                 break;
             };
-            if let Some(image) = self.images.remove(&id) {
+            if let Some(image) = self.images.remove(&expired_id) {
                 match image.source {
                     RegisteredImageSource::Path(path) => {
                         self.paths.remove(&path);
@@ -440,6 +437,17 @@ impl ImageRegistry {
                 }
             }
         }
+    }
+
+    fn register(&mut self, path: PathBuf) -> String {
+        if let Some(id) = self.paths.get(&path).cloned() {
+            if let Some(position) = self.order.iter().position(|entry| entry == &id) {
+                self.order.remove(position);
+            }
+            self.order.push_back(id.clone());
+            return id;
+        }
+        self.evict_for_insert(None);
         let id = loop {
             let id = random_token();
             if !self.images.contains_key(&id) {
@@ -466,23 +474,7 @@ impl ImageRegistry {
             self.order.push_back(id.clone());
             return id;
         }
-        while self.images.len() >= MAX_REMOTE_IMAGES
-            || self.inline_bytes.saturating_add(bytes.len()) > MAX_REMOTE_INLINE_IMAGE_BYTES
-        {
-            let Some(expired_id) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(image) = self.images.remove(&expired_id) {
-                match image.source {
-                    RegisteredImageSource::Path(path) => {
-                        self.paths.remove(&path);
-                    }
-                    RegisteredImageSource::Inline { bytes, .. } => {
-                        self.inline_bytes = self.inline_bytes.saturating_sub(bytes.len());
-                    }
-                }
-            }
-        }
+        self.evict_for_insert(Some(bytes.len()));
         self.inline_bytes += bytes.len();
         self.images.insert(
             id.clone(),

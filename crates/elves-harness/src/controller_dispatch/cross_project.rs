@@ -12,6 +12,29 @@ struct CrossProjectCandidates {
     attrs_by_key: HashMap<(String, String), (Option<bool>, bool)>,
 }
 
+/// 按规范物理路径去重并追加工作区文件提及 JSON 条目。
+fn push_unique_workspace_mention(
+    mentions: &mut Vec<Value>,
+    seen_physical: &mut std::collections::HashSet<String>,
+    rel_path: &str,
+    full_str: &str,
+    quote_workspace_file: bool,
+) {
+    if seen_physical.insert(quote_refs::normalize_mention_cmp_path(full_str, true)) {
+        let name = std::path::Path::new(rel_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel_path)
+            .to_owned();
+        mentions.push(json!({
+            "name": name,
+            "path": full_str,
+            "relativePath": rel_path,
+            "quoteWorkspaceFile": quote_workspace_file
+        }));
+    }
+}
+
 impl HarnessController {
     /// 为 Codex `editMessage` 预取需要剥离的旧工作区整文件 mention 目标路径集合：
     /// 优先直接消费 `QuoteSummary.resolved_path` 单一真源，并对尚无 `resolved_path` 的老记录经 Git 工作区根与
@@ -372,19 +395,13 @@ impl HarnessController {
                     resolved_scoped
                         .insert((Some(src_pid.clone()), rel_path.clone()), full_str.clone());
                 }
-                if seen_physical.insert(quote_refs::normalize_mention_cmp_path(full_str, true)) {
-                    let name = std::path::Path::new(rel_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(rel_path)
-                        .to_owned();
-                    mentions.push(json!({
-                        "name": name,
-                        "path": full_str,
-                        "relativePath": rel_path,
-                        "quoteWorkspaceFile": *from_quote
-                    }));
-                }
+                push_unique_workspace_mention(
+                    &mut mentions,
+                    &mut seen_physical,
+                    rel_path,
+                    full_str,
+                    *from_quote,
+                );
             }
         }
 
@@ -406,21 +423,13 @@ impl HarnessController {
                         .await
                     {
                         let full_str = canonical_clean.to_string_lossy().into_owned();
-                        if seen_physical
-                            .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
-                        {
-                            let name = std::path::Path::new(&rel_path)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(&rel_path)
-                                .to_owned();
-                            mentions.push(json!({
-                                "name": name,
-                                "path": full_str,
-                                "relativePath": rel_path,
-                                "quoteWorkspaceFile": false
-                            }));
-                        }
+                        push_unique_workspace_mention(
+                            &mut mentions,
+                            &mut seen_physical,
+                            &rel_path,
+                            &full_str,
+                            false,
+                        );
                     }
                 }
             }
@@ -1067,4 +1076,55 @@ pub(crate) fn rewrite_cross_project_mentions_in_prompt(
         q.prompt_range = Some([s, e]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_unique_workspace_mention;
+    use std::collections::HashSet;
+
+    #[test]
+    fn push_unique_workspace_mention_dedups_physical_paths_and_sets_quote_flag() {
+        let mut mentions = Vec::new();
+        let mut seen = HashSet::new();
+        let cases = [
+            (
+                "nested_from_quote",
+                "src/lib.rs",
+                "E:/repo/src/lib.rs",
+                true,
+                Some(("lib.rs", true)),
+            ),
+            (
+                "duplicate_normalized_ignored",
+                "src/lib.rs",
+                "e:\\repo\\src\\lib.rs",
+                false,
+                None,
+            ),
+            (
+                "bare_filename_inline",
+                "README.md",
+                "E:/repo/README.md",
+                false,
+                Some(("README.md", false)),
+            ),
+        ];
+
+        let mut expected_len = 0usize;
+        for (name, rel, full, quote_flag, expected_entry) in cases {
+            push_unique_workspace_mention(&mut mentions, &mut seen, rel, full, quote_flag);
+            if let Some((expected_name, expected_quote)) = expected_entry {
+                expected_len += 1;
+                assert_eq!(mentions.len(), expected_len, "case {name}");
+                let last = mentions.last().unwrap();
+                assert_eq!(last["name"], expected_name, "case {name}");
+                assert_eq!(last["path"], full, "case {name}");
+                assert_eq!(last["relativePath"], rel, "case {name}");
+                assert_eq!(last["quoteWorkspaceFile"], expected_quote, "case {name}");
+            } else {
+                assert_eq!(mentions.len(), expected_len, "case {name}");
+            }
+        }
+    }
 }

@@ -36,7 +36,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 诊断日志失败事件 JSON 错误行构造 | `rust-lock-diagnostic-log` | `crates/elves-core/src/diagnostic_log.rs`：`diagnostic_error_line`（同时锁定已删除旧名 `rotation_failed_line` 防复活） |
 | 空白折叠归一化文本（连续空白含换行/制表符/Unicode 空白折叠为单空格并去首尾空白）与空双向轮次窗口构造 | `rust-lock-session-store-turn-store` | `crates/elves-session-store/src/turn_store.rs`：`collapse_whitespace_text`、`empty_turn_window`（经 `crates/elves-session-store/src/lib.rs` 同名再导出；同时锁定已删除旧名 `empty_window` 防复活；因表外 `crates/elves-data/src/markdown.rs` 仍有同名 `collapse_whitespace` 暂不锁旧名） |
 | Codex 绝对项目根路径规范化去重与项目三字段 ID 匹配 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root`、`matches_project_id` |
-| HTTP 实体标识校验 | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |
+| HTTP 实体标识校验与 Skill 选择数组校验（支持严格键白名单模式） | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`、`validate_skills_selection`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |
 | 账号邮箱归一化、订阅类型安全校验、IANA 时区探测、观测账号档案构造、活跃账号停用、Codex 主目录复用与连接激活判定、账号档案写库判定与 API 模式同步 | `rust-lock-account-profile` | `crates/elves-harness/src/account_profile.rs`：`normalize_email`（同时锁定已删除旧名 `normalize_codex_email`）、`sanitize_subscription_type`、`valid_time_zone`、`time_zone_from_probe`、`build_observed`、`deactivate_active_accounts`、`matches_reusable_codex_home`、`connection_needs_account_activation`、`needs_active_profile_write`、`matches_snapshot`、`sync_api_mode`（附 `ApiModeSyncInput`；同时锁定已删除旧名 `sync_codex_api_mode`、`sync_claude_api_mode` 防复活） |
 | Antigravity 问答条目题干提取、轮次流式文本/思考分片投影、终态工具原始输出文本匹配、未定态条目终态收尾、`available_commands_update` 单帧提取与 `session/prompt` 正常回执终止态/用量解析 | `rust-lock-antigravity-projection` | `crates/elves-harness/src/antigravity/projection.rs`：`append_projected_text_chunk`、`extract_available_commands_update`、`extract_question_titles`、`parse_prompt_ok_outcome`、`raw_output_matches_settled_text`、`settle_item_terminal_status`、`try_close_in_progress_text_item`（附 `PromptOkOutcome`；同时锁定已删除旧名 `extract_question_titles_from_answers` 防复活） |
 | 跨实例扩展矩阵协调器辅助 | `rust-lock-extension-store` | `crates/elves-harness/src/extension_store.rs`：`batch_failure_item`、`dedup_toggle_batch_targets`、`find_import_source_snapshot`、`sorted_sidebar_key`、`summarize_toggle_batch_outcomes`、`with_snapshot_seq`（附 `ToggleBatchSummary`） |
@@ -52,7 +52,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 实例目录、历史会话已知运行环境实例回填与侧栏项目 ID 多键匹配 | `rust-lock-instances` | `crates/elves-harness/src/instances.rs`：`annotate_codex`、`append_known_backend_instances`、`filter_sidebar`、`find_sidebar_project_by_id` |
 | Antigravity 与 Claude 写命令前导门控、锁序与外部占用探测 | `rust-lock-session-command-guard` | `crates/elves-harness/src/session_command_guard.rs`：`enter_command_gate`、`probe_external_occupancy_and_reload`、`reject_mismatched_payload_backend` |
 | 终端打开命令构造、释放校验与图标辅助 | `rust-lock-open-in` | `crates/elves-harness/src/open_in.rs`：`build_local_or_wsl_cli_launch`、`ensure_terminal_release_allowed`、`explorer_icon`、`format_cli_window_title`、`open_agy_onboarding`、`wsl_icon` |
-| 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL）、相对路径防越界规范展开与 `.git` 路径组件检测 | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path`、`expand_contained_relative_paths`、`path_has_git_component` |
+| 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL）、相对路径防越界规范展开、`.git` 路径组件检测与预览租约设备归属摘要键 | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path`、`expand_contained_relative_paths`、`path_has_git_component`、`preview_owner_key`（同时锁定已删除旧名 `owner_key` 防复活；因旧名 `owner` 词面过短易误伤暂未纳入全仓禁用正则） |
 | 缓存冷却剩余重试毫秒计算、额度观测 72 小时保留期（含 30 秒时钟误差容忍）判定与按代次/TTL 保护的进程内占用缓存写入 | `rust-lock-cache` | `crates/elves-harness/src/cache.rs`：`retry_after_ms`、`within_quota_retention`、`insert_epoch_ttl_cache`（同时锁定已删除旧名 `claude_retry_after_ms`、`quota_retry_after_ms`、`within_retention` 防复活） |
 | CLI / ACP 严格三段 SemVer 版本号提取、非交互子进程限长读取及超时输出收集与本机 CLI 无窗口升级命令构造 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`、`read_limited_async`、`collect_child_output_with_timeout`、`build_local_cli_update_command`（附 `ChildOutputOutcome`、`ChildOutputError`；同时锁定已删除旧名 `parse_cli_semver` 防复活；旧名 `read_limited` 因表外 `apps/elves/src-tauri/src/resource_cache.rs` 仍有不同语义的同步文件读取函数暂未纳入正则） |
 | 安装器关闭桌面客户端与独立代理管理器进程（按需优雅等待、隐藏窗口与强杀收口） | `rust-lock-service` | `crates/elves-harness/src/service.rs`：`terminate_installer_target` |
@@ -232,7 +232,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 定时任务持锁替换落盘与运行成功/失败终态收尾 | `rust-lock-scheduled-tasks` | `crates/elves-harness/src/scheduled_tasks.rs`：`save_task_replacement_locked`、`finish_run`（附 `TaskRunOutcome`；同时锁定已删除旧名 `finish_success`、`finish_error_with_thread` 防复活） |
 | 定时消息撤回与草稿快照前置校验、查找与设备附件隔离 | `rust-lock-scheduled-messages` | `crates/elves-harness/src/scheduled_messages.rs`：`find_withdrawable_message` |
 | 远程设备内存有效性校验（按需核对密钥 ID 与令牌哈希） | `rust-lock-auth-runtime` | `crates/elves-harness/src/auth_runtime.rs`：`is_remote_device_valid`（同时锁定已删除旧名 `is_remote_device_active`、`is_remote_device_token_valid` 防复活） |
-| AuthState 活跃远程设备判定（未过期且匹配当前访问密钥） | `rust-lock-harness-lib` | `crates/elves-harness/src/lib.rs`：`is_active_remote_device` |
+| AuthState 活跃远程设备判定（未过期且匹配当前访问密钥）与 ImageRegistry 插入前数量/内联字节上限淘汰 | `rust-lock-harness-lib` | `crates/elves-harness/src/lib.rs`：`is_active_remote_device`、`evict_for_insert` |
 | 访问密钥快照同步加锁加载与远程访问凭据状态聚合 | `rust-lock-credentials` | `crates/elves-harness/src/credentials.rs`：`load_access_key_snapshot_sync`、`remote_access_credentials_status` |
 | 缓存驱逐后已发布快照重建（清空残留局部 `view_pin` 强引用） | `rust-lock-turn-cache` | `crates/elves-harness/src/turn_cache.rs`：`refresh_published_after_evict` |
 | 上游工作树远端存在性校验、请求载荷前后缀解析与源引用验证准备 | `rust-lock-upstream-worktree-git` | `crates/elves-core/src/upstream_worktree/git.rs`：`ensure_remote_exists`、`parse_payload_repo_target`、`parse_payload_source_options`、`resolve_verified_source_ref`（附 `VerifiedSourceRef`） |
@@ -247,6 +247,11 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 实例设置可写连接态 Claude API 渠道同步 | `rust-lock-instance-settings-api` | `crates/elves-harness/src/instance_settings_api.rs`：`sync_claude_api_connection_if_writable` |
 | Antigravity 压缩后原模型与思考深度恢复（含 `thought_level` 支持判定与按需诊断日志） | `rust-lock-antigravity-compaction` | `crates/elves-harness/src/antigravity/compaction.rs`：`restore_compaction_model_options` |
 | Antigravity 自动/手动更新收尾状态写入（退避累加/清零与阻塞标记复位） | `rust-lock-antigravity-agy-update` | `crates/elves-harness/src/antigravity/agy_update.rs`：`finish_update_state` |
+| 同源设备列表按指定摘要字段常量时间匹配 | `rust-lock-http-api` | `crates/elves-harness/src/http_api.rs`：`find_device_index_by_hash` |
+| 会话项与队列消息远程图片登记与内联路径改写 | `rust-lock-runtime-contexts` | `crates/elves-harness/src/runtime_contexts.rs`：`attach_images_with` |
+| 跨项目工作区文件提及物理路径去重追加 | `rust-lock-controller-dispatch-cross-project` | `crates/elves-harness/src/controller_dispatch/cross_project.rs`：`push_unique_workspace_mention` |
+| 附件流式上传单步 60 秒空闲超时等待与错误映射 | `rust-lock-input-files` | `crates/elves-harness/src/input_files.rs`：`await_upload_step`（同时锁定已删除旧名 `upload_chunk`、`next_upload_part` 防复活） |
+| 暂存视频路由设备鉴权与阻塞文件加载 | `rust-lock-desktop-images` | `crates/elves-harness/src/desktop_images.rs`：`load_staged_video` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

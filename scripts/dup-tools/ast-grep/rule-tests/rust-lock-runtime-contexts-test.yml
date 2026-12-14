@@ -1,0 +1,7 @@
+id: rust-lock-runtime-contexts
+valid:
+  - 'fn attach(rt: &WorkspaceRuntime, item: &mut Value) { rt.attach_item_images(item); }'
+  - 'fn attach_images_with_for_test() {}'
+invalid:
+  - 'fn attach_images_with(&self, target: &mut Value) {}'
+  - 'impl Other { fn attach_images_with(&self, target: &mut Value) {} }'

@@ -1269,6 +1269,19 @@ pub(super) async fn persist_login_result(
     .await?
 }
 
+/// 在相同 `public_origin` 范围内按常量时间比对指定设备摘要字段，返回匹配设备索引。
+pub(super) fn find_device_index_by_hash(
+    devices: &[Device],
+    public_origin: &Option<String>,
+    digest: Option<&str>,
+    select_hash: impl Fn(&Device) -> &str,
+) -> Option<usize> {
+    let digest = digest?;
+    devices.iter().position(|device| {
+        device.public_origin == *public_origin && constant_time_eq(select_hash(device), digest)
+    })
+}
+
 pub(super) async fn complete_login(
     state: WebState,
     verified_key: AccessKey,
@@ -1325,20 +1338,21 @@ pub(super) async fn complete_login(
     };
     let cookie_token = cookie_value(&headers, COOKIE_NAME).filter(|value| value.len() <= 256);
     let cookie_hash = cookie_token.map(sha256_hex);
-    let cookie_index = cookie_hash.as_ref().and_then(|digest| {
-        auth.devices.iter().position(|device| {
-            device.public_origin == public_origin && constant_time_eq(&device.token_hash, digest)
-        })
-    });
+    let cookie_index = find_device_index_by_hash(
+        &auth.devices,
+        &public_origin,
+        cookie_hash.as_deref(),
+        |device| &device.token_hash,
+    );
     // 用户要求旧客户端凭有效 Cookie 迁移时保留设备 ID、草稿和队列；丢失 Cookie 后仍须验证密钥才可复用有效客户端。
     // 仅新授权检查既有 32 条上限；过期、换密钥和已撤销记录不参与匹配，不能恢复其旧 ID 或凭据。
     let existing = cookie_index.or_else(|| {
-        client.id_hash.as_ref().and_then(|digest| {
-            auth.devices.iter().position(|device| {
-                device.public_origin == public_origin
-                    && constant_time_eq(&device.client_id_hash, digest)
-            })
-        })
+        find_device_index_by_hash(
+            &auth.devices,
+            &public_origin,
+            client.id_hash.as_deref(),
+            |device| &device.client_id_hash,
+        )
     });
     if existing.is_none() && auth.devices.len() >= MAX_DEVICES {
         return Err(ApiError::new(409, "授权设备已达上限，请撤销旧设备"));
@@ -2348,27 +2362,8 @@ pub(super) async fn action(
         action.as_str(),
         "send" | "create" | "createScheduledMessage"
     ) && payload["goalMode"] != true
-        && payload.get("skills").is_some_and(|skills| {
-            skills.as_array().is_none_or(|skills| {
-                skills.len() > 16
-                    || skills.iter().any(|skill| {
-                        skill["name"]
-                            .as_str()
-                            .is_none_or(|name| name.is_empty() || name.len() > 256)
-                            || skill["path"]
-                                .as_str()
-                                .is_none_or(|path| path.is_empty() || path.len() > 4096)
-                    })
-            })
-        })
     {
-        return Err(ApiError::new(400, "Skill 选择无效，最多选择 16 项"));
-    }
-    if matches!(
-        action.as_str(),
-        "send" | "create" | "createScheduledMessage"
-    ) && payload["goalMode"] != true
-    {
+        validate_skills_selection(payload.get("skills"), false)?;
         validate_input_images(&payload)?;
     }
     if matches!(

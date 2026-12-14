@@ -2309,3 +2309,77 @@ async fn auth_runtime_is_remote_device_valid_table() {
         );
     }
 }
+
+#[test]
+fn find_device_index_by_hash_matches_origin_and_selected_digest() {
+    let make_device = |id: &str, origin: Option<&str>, token: &str, client_id: &str| Device {
+        id: id.into(),
+        name: id.into(),
+        token_hash: sha256_hex(token),
+        client_id_hash: sha256_hex(client_id),
+        key_id: "key-1".into(),
+        created_at_ms: 1,
+        last_seen_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        public_origin: origin.map(str::to_owned),
+    };
+    let devices = vec![
+        make_device("local-0", None, "tok-local", "cid-local"),
+        make_device("pub-1", Some("https://a.example"), "tok-pub-a", "cid-pub-a"),
+        make_device("pub-2", Some("https://b.example"), "tok-pub-b", "cid-pub-b"),
+    ];
+    let tok_local = sha256_hex("tok-local");
+    let tok_pub_a = sha256_hex("tok-pub-a");
+    let cid_pub_b = sha256_hex("cid-pub-b");
+    let unknown = sha256_hex("unknown");
+
+    let cases: [(&str, Option<&str>, Option<&str>, bool, Option<usize>); 7] = [
+        ("none_digest", None, None, true, None),
+        ("token_local_match", None, Some(&tok_local), true, Some(0)),
+        (
+            "token_origin_mismatch",
+            Some("https://b.example"),
+            Some(&tok_pub_a),
+            true,
+            None,
+        ),
+        (
+            "token_pub_match",
+            Some("https://a.example"),
+            Some(&tok_pub_a),
+            true,
+            Some(1),
+        ),
+        (
+            "client_id_pub_match",
+            Some("https://b.example"),
+            Some(&cid_pub_b),
+            false,
+            Some(2),
+        ),
+        (
+            "client_id_does_not_match_token_field",
+            Some("https://b.example"),
+            Some(&cid_pub_b),
+            true,
+            None,
+        ),
+        (
+            "client_id_unknown",
+            Some("https://b.example"),
+            Some(&unknown),
+            false,
+            None,
+        ),
+    ];
+
+    for (name, origin, digest, use_token_field, expected) in cases {
+        let origin = origin.map(str::to_owned);
+        let actual = if use_token_field {
+            find_device_index_by_hash(&devices, &origin, digest, |d| &d.token_hash)
+        } else {
+            find_device_index_by_hash(&devices, &origin, digest, |d| &d.client_id_hash)
+        };
+        assert_eq!(actual, expected, "case {name}");
+    }
+}

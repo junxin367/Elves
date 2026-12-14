@@ -231,6 +231,24 @@ pub(super) async fn staged_thumbnail(
     response(&state, device, id, index, None, true, false, &headers).await
 }
 
+async fn load_staged_video(
+    state: &WebState,
+    headers: &HeaderMap,
+    id: &str,
+    index: usize,
+) -> Result<(super::Device, PathBuf, std::fs::Metadata, &'static str), ApiError> {
+    let device = super::authorized(state, headers).await?;
+    let directory = state.controller.state_dir.clone();
+    let owner = device.id.clone();
+    let batch_id = id.to_owned();
+    let (path, metadata, mime) = tokio::task::spawn_blocking(move || {
+        input_files::staged_video_file(&directory, &owner, &batch_id, index)
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "无法读取暂存视频"))??;
+    Ok((device, path, metadata, mime))
+}
+
 /// 统一暂存视频流式播放 `/api/input-files/{batch}/{index}/video`（支持 GET/HEAD 与 Range 分段）。
 pub(super) async fn staged_video(
     State(state): State<WebState>,
@@ -238,15 +256,7 @@ pub(super) async fn staged_video(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
-    let directory = state.controller.state_dir.clone();
-    let owner = device.id.clone();
-    let batch_id = id.clone();
-    let (path, metadata, mime) = tokio::task::spawn_blocking(move || {
-        input_files::staged_video_file(&directory, &owner, &batch_id, index)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法读取暂存视频"))??;
+    let (device, path, metadata, mime) = load_staged_video(&state, &headers, &id, index).await?;
     let etag_id = format!("staged-video-{id}-{index}");
     super::video::stream_local_video(
         &state, device, &etag_id, path, metadata, mime, method, &headers,
@@ -260,15 +270,7 @@ pub(super) async fn staged_video_poster(
     Path((id, index)): Path<(String, usize)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let device = super::authorized(&state, &headers).await?;
-    let directory = state.controller.state_dir.clone();
-    let owner = device.id.clone();
-    let batch_id = id.clone();
-    let (path, metadata, _mime) = tokio::task::spawn_blocking(move || {
-        input_files::staged_video_file(&directory, &owner, &batch_id, index)
-    })
-    .await
-    .map_err(|_| ApiError::new(503, "无法读取暂存视频"))??;
+    let (device, path, metadata, _mime) = load_staged_video(&state, &headers, &id, index).await?;
     let etag_id = format!("staged-video-poster-{id}-{index}");
     super::video::poster_response_for_path(&state, device, &etag_id, path, &metadata, &headers)
         .await

@@ -280,10 +280,13 @@ impl WorkspaceRuntime {
         }
     }
 
-    /// 扫描会话项中的图片引用，统一登记到 `ImageRegistry` 并改写内联路径与 `remoteImages`。
-    pub(crate) fn attach_item_images(&self, item: &mut Value) {
-        let sources = canonical_item_image_sources(item);
-        if let Some(object) = item.as_object_mut() {
+    fn attach_images_with(
+        &self,
+        target: &mut Value,
+        sources: Vec<String>,
+        replace_inline_sources: impl FnOnce(&mut Value, &HashMap<String, String>),
+    ) {
+        if let Some(object) = target.as_object_mut() {
             object.remove("remoteImages");
         }
         if sources.is_empty() {
@@ -307,41 +310,21 @@ impl WorkspaceRuntime {
             })
             .collect::<Vec<_>>();
         if !images.is_empty() {
-            replace_item_inline_image_sources(item, &replacements);
-            item["remoteImages"] = Value::Array(images);
+            replace_inline_sources(target, &replacements);
+            target["remoteImages"] = Value::Array(images);
         }
+    }
+
+    /// 扫描会话项中的图片引用，统一登记到 `ImageRegistry` 并改写内联路径与 `remoteImages`。
+    pub(crate) fn attach_item_images(&self, item: &mut Value) {
+        let sources = canonical_item_image_sources(item);
+        self.attach_images_with(item, sources, replace_item_inline_image_sources);
     }
 
     /// 登记队列消息中的图片并改写 `remoteImages`。
     pub(crate) fn attach_queue_message_images(&self, message: &mut Value) {
         let sources = canonical_queue_image_sources(message);
-        if let Some(object) = message.as_object_mut() {
-            object.remove("remoteImages");
-        }
-        if sources.is_empty() {
-            return;
-        }
-        let mut registry = self
-            .images
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut replacements = HashMap::new();
-        let images = sources
-            .into_iter()
-            .filter_map(|source| {
-                let image = register_remote_image(&mut registry, &source)?;
-                replacements.insert(source, image.source.clone());
-                Some(json!({
-                    "source": image.source,
-                    "url": format!("/api/images/{}", image.id),
-                    "mime": image.mime
-                }))
-            })
-            .collect::<Vec<_>>();
-        if !images.is_empty() {
-            replace_queue_inline_image_sources(message, &replacements);
-            message["remoteImages"] = Value::Array(images);
-        }
+        self.attach_images_with(message, sources, replace_queue_inline_image_sources);
     }
 
     pub(crate) fn registered_image(&self, id: &str) -> Option<RegisteredImage> {

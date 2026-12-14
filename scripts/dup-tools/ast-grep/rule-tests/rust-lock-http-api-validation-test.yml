@@ -8,3 +8,5 @@ invalid:
   - 'pub(crate) fn notification_thread_id(value: &Value) -> Option<&str> { None }'
   - 'fn outer() { fn valid_workspace_entity_id(value: &Value) -> Option<&str> { None } }'
   - 'fn valid_workspace_entity_id(value: &serde_json::Value) -> Option<&str> { None }'
+  - 'fn validate_skills_selection(skills: Option<&Value>, strict_keys: bool) -> Result<(), ApiError> { Ok(()) }'
+  - 'pub(crate) fn validate_skills_selection(skills: Option<&Value>, strict_keys: bool) -> Result<(), ApiError> { Ok(()) }'
