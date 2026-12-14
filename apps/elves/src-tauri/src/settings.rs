@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use elves_core::paths::safe_relative_path;
 pub use elves_core::window_state::WindowState;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -125,15 +126,8 @@ pub fn preview_window_url(source: &Url, target: &PreviewWindowTarget) -> anyhow:
         let section = target.section.as_deref().unwrap_or("");
         let repository = target.repository.as_deref().unwrap_or("");
         if !matches!(section, "staged" | "unstaged" | "untracked")
-            || repository.len() > 16384
-            || repository.contains(['\\', ':', '\0'])
             || repository.chars().any(char::is_control)
-            || !repository.is_empty()
-                && repository.split('/').any(|part| {
-                    part.is_empty()
-                        || matches!(part, "." | "..")
-                        || part.eq_ignore_ascii_case(".git")
-                })
+            || (!repository.is_empty() && !safe_relative_path(repository))
         {
             bail!("文件差异归属无效。");
         }
@@ -230,6 +224,52 @@ mod tests {
         target.section = None;
         target.repository = None;
         assert!(preview_window_url(&source, &target).is_ok());
+    }
+
+    #[test]
+    fn preview_window_url_validates_change_repository_with_shared_safe_relative_path() {
+        let source = Url::parse("https://remote.example.com:444/").unwrap();
+        let make_target = |repository: Option<&str>| PreviewWindowTarget {
+            kind: "change".into(),
+            path: "src/lib.rs".into(),
+            thread_id: None,
+            project_id: Some("project-1".into()),
+            line: None,
+            section: Some("staged".into()),
+            repository: repository.map(str::to_owned),
+        };
+
+        // 根仓库（None / 空串）与合法嵌套子仓库放行
+        assert!(preview_window_url(&source, &make_target(None)).is_ok());
+        assert!(preview_window_url(&source, &make_target(Some(""))).is_ok());
+        assert!(preview_window_url(&source, &make_target(Some("backend/nested"))).is_ok());
+
+        // 长度超限、控制字符、反斜杠、冒号、空段、./..、.git 大小写，以及 R33-Q6 收紧的尾部空格与尾部点均被拒绝
+        let over_limit = "a".repeat(16 * 1024 + 1);
+        for bad in [
+            over_limit.as_str(),
+            "backend\nnested",
+            "backend\0nested",
+            r"backend\nested",
+            "C:/backend",
+            "/backend",
+            "backend/",
+            "backend//nested",
+            ".",
+            "..",
+            "backend/../outside",
+            ".git",
+            "backend/.GIT",
+            "backend./nested",
+            "backend.",
+            "backend /nested",
+            "backend ",
+        ] {
+            assert!(
+                preview_window_url(&source, &make_target(Some(bad))).is_err(),
+                "expected invalid repository: {bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -1199,19 +1199,6 @@ pub(super) fn parse_status(bytes: &[u8], input_truncated: bool) -> Result<Snapsh
     Ok(Snapshot { files, truncated })
 }
 
-pub(crate) fn safe_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 16 * 1024
-        && !path.contains(['\\', ':', '\0'])
-        && path.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.eq_ignore_ascii_case(".git")
-                && !part.ends_with([' ', '.'])
-        })
-}
-
 pub(super) fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

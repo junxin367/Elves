@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use elves_core::paths::safe_relative_path;
 use elves_core::strip_verbatim_prefix;
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
@@ -2754,8 +2755,8 @@ fn revision_payload(mut payload: Value, if_revision: Option<&str>) -> Result<Val
 }
 
 mod git;
+pub(crate) use git::resolve_workspace_root;
 use git::*;
-pub(crate) use git::{resolve_workspace_root, safe_relative_path};
 mod preview_media;
 use preview_media::*;
 

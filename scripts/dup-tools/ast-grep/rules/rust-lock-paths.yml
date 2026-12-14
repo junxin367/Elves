@@ -1,4 +1,4 @@
-# ARCH-R41：Cargo 测试可执行文件识别与未配置测试跳过默认状态目录判定唯一实现位于 crates/elves-core/src/paths.rs。
+# ARCH-R41：Cargo 测试可执行文件识别、未配置测试跳过默认状态目录判定与工作区相对路径安全校验唯一实现位于 crates/elves-core/src/paths.rs。
 id: rust-lock-paths
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_cargo_test_executable|skip_default_state_dir_for_unconfigured_test|skip_unconfigured_test_write)$
+    regex: ^(is_cargo_test_executable|skip_default_state_dir_for_unconfigured_test|skip_unconfigured_test_write|safe_relative_path)$

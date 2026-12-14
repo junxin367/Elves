@@ -381,6 +381,26 @@ pub fn set_proxy_log_path_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
         .and_then(|mut current| std::mem::replace(&mut *current, path))
 }
 
+/// 校验工作区或子仓库相对路径是否安全：
+/// - 非空且字节长度不超过 `16 * 1024`（16 KiB）；
+/// - 不含反斜杠 `\`、冒号 `:`（防止盘符、协议前缀与 NTFS ADS）或空字符 `\0`；
+/// - 按 `/` 分段后，每段均非空，不为 `.`、`..` 或忽略 ASCII 大小写的 `.git`，且不以空格 `' '` 或点 `'.'` 结尾。
+///
+/// 注意：不拦截 `\n` 等普通控制字符，以兼容 Unix/WSL Git 仓库中的合法文件名；
+/// 若调用方将路径用于 URL 或窗口参数，需额外自行拦截 `char::is_control`。
+pub fn safe_relative_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 16 * 1024
+        && !raw.contains(['\\', ':', '\0'])
+        && raw.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.ends_with([' ', '.'])
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,5 +690,76 @@ mod tests {
             skip_default_state_dir_for_unconfigured_test(),
             !state_dir_redirected()
         );
+    }
+
+    #[test]
+    fn safe_relative_path_validates_segments_boundaries_and_windows_suffixes() {
+        // 合法相对路径：常规路径、点文件、内部空格/点、中文、Unix/WSL 文件名中的换行符
+        for valid in [
+            "README.md",
+            "src/main.rs",
+            "backend/nested",
+            ".gitignore",
+            ".github/workflows/ci.yml",
+            ".gitmodules",
+            ".gitattributes",
+            "v1.2.3/a b.txt",
+            "目录/说明 & #.md",
+            "目录/a b\n[1].txt",
+        ] {
+            assert!(safe_relative_path(valid), "expected valid: {valid:?}");
+        }
+
+        // 长度边界：恰好 16 * 1024 字节放行，超出 1 字节拒绝
+        let exact_limit = "a".repeat(16 * 1024);
+        let over_limit = "a".repeat(16 * 1024 + 1);
+        assert!(safe_relative_path(&exact_limit));
+        assert!(!safe_relative_path(&over_limit));
+
+        // 空串、绝对路径、反斜杠、空段、. / ..、.git 大小写、尾部空格/尾部点、NUL、冒号/盘符
+        for invalid in [
+            "",
+            "/",
+            "/etc/passwd",
+            "a/b/",
+            "a//b",
+            "//server/share",
+            r"a\b",
+            r"\a",
+            r"\\server\share",
+            "C:/secret",
+            "a:b",
+            "file:///etc/passwd",
+            "foo.txt:stream",
+            "\0",
+            "a\0b",
+            ".",
+            "..",
+            "./a",
+            "a/./b",
+            "a/.",
+            "../secret",
+            "a/../b",
+            "a/..",
+            ".git",
+            ".git/config",
+            "a/.git/index",
+            "a/.GIT/index",
+            "a/.Git/HEAD",
+            "a/.gIt",
+            "a./b",
+            "a/b.",
+            "a /b",
+            "a/b ",
+            ".git./config",
+            ".git /config",
+            "...",
+            " ",
+        ] {
+            assert!(
+                !safe_relative_path(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
     }
 }

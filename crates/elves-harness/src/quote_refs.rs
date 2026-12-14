@@ -1253,7 +1253,7 @@ pub(crate) fn validate_draft_inline_quotes(value: &Value) -> Result<(), ApiError
     Ok(())
 }
 
-/// 严格校验工作区相对路径：复用 `workspace::safe_relative_path` 单一安全真源，
+/// 严格校验工作区相对路径：复用 `elves_core::paths::safe_relative_path` 单一安全真源，
 /// 禁止静默裁剪首尾空白与控制字符，拦截 Windows 盘符、任意大小写 `file:`/NTFS ADS 冒号、绝对路径、UNC、目录穿越（`..`）、`.git` 及尾随点/空格。
 pub(crate) fn validate_workspace_relative_path(raw: &str) -> Result<String, ApiError> {
     if raw.is_empty()
@@ -1282,7 +1282,7 @@ pub(crate) fn validate_workspace_relative_path(raw: &str) -> Result<String, ApiE
     if candidate.is_empty() {
         return Err(ApiError::new(400, "引用文件路径无效"));
     }
-    if !crate::workspace::safe_relative_path(&candidate) {
+    if !elves_core::paths::safe_relative_path(&candidate) {
         return Err(ApiError::new(400, "引用文件路径超出工作区安全范围"));
     }
     Ok(candidate)
@@ -3226,7 +3226,7 @@ mod tests {
 
     #[test]
     fn r3_architecture_regression_path_safety_naming_source_resolved_path_and_queue_edit() {
-        // R3-A01：严格复用 workspace::safe_relative_path，拦截 ./C:/...、FILE:///...、NTFS ADS 与 .git. 尾随点绕过
+        // R3-A01：严格复用 elves_core::paths::safe_relative_path，拦截 ./C:/...、FILE:///...、NTFS ADS 与 .git. 尾随点绕过
         for bad in [
             "./C:/Users/victim/.ssh/id_rsa",
             r".\C:\Windows\win.ini",
