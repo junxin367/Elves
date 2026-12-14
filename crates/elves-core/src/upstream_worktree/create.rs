@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::git::{
-    failed_response, git_in_repo, git_output, qualified_remote_ref, remote_names, repo_root,
-    request_from_payload, source_ref, source_request_from_payload,
+    ensure_remote_exists, failed_response, git_in_repo, git_output, remote_names, repo_root,
+    request_from_payload, resolve_verified_source_ref, source_request_from_payload,
 };
 use super::remote::{create_for_remote_project, prepare_for_remote_project, remote_project_for_id};
 use super::types::{UpstreamWorktreeCode, UpstreamWorktreeError, UpstreamWorktreeResult};
@@ -15,17 +15,6 @@ fn normalize_worktree_path(repo_root: &Path, path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         repo_root.join(path)
-    }
-}
-
-fn ensure_remote_exists(remotes: &[String], remote: &str) -> UpstreamWorktreeResult<()> {
-    if remotes.iter().any(|candidate| candidate == remote) {
-        Ok(())
-    } else {
-        Err(UpstreamWorktreeError::new(
-            UpstreamWorktreeCode::RemoteMissing,
-            format!("Remote does not exist: {remote}"),
-        ))
     }
 }
 
@@ -159,18 +148,19 @@ fn prepare_source_ref(payload: &Value) -> UpstreamWorktreeResult<Value> {
     let root = repo_root(&request.repo_path)?;
     let remotes = remote_names(&root)?;
     ensure_remote_exists(&remotes, &request.remote)?;
-    if request.fetch {
-        fetch_remote_branch(&root, &request.remote, &request.base_branch)?;
-    }
-    let display_source_ref = source_ref(&request.remote, &request.base_branch);
-    let qualified_source_ref = qualified_remote_ref(&request.remote, &request.base_branch);
-    let source_head = ensure_source_ref_exists(&root, &qualified_source_ref)?;
+    let source = resolve_verified_source_ref(
+        &request.remote,
+        &request.base_branch,
+        request.fetch,
+        || fetch_remote_branch(&root, &request.remote, &request.base_branch),
+        |qualified_ref| ensure_source_ref_exists(&root, qualified_ref),
+    )?;
     Ok(json!({
         "status": "ok",
         "repoRoot": root.to_string_lossy(),
-        "sourceRef": display_source_ref,
-        "qualifiedSourceRef": qualified_source_ref,
-        "sourceHead": source_head,
+        "sourceRef": source.display_source_ref,
+        "qualifiedSourceRef": source.qualified_source_ref,
+        "sourceHead": source.source_head,
     }))
 }
 
@@ -185,24 +175,25 @@ fn create_worktree(payload: &Value) -> UpstreamWorktreeResult<Value> {
     ensure_branch_is_available(&root, &request.branch_name)?;
     let worktree_path = normalize_worktree_path(&root, &request.worktree_path);
     ensure_worktree_path_available(&worktree_path)?;
-    if request.fetch {
-        fetch_remote_branch(&root, &request.remote, &request.base_branch)?;
-    }
-    let display_source_ref = source_ref(&request.remote, &request.base_branch);
-    let qualified_source_ref = qualified_remote_ref(&request.remote, &request.base_branch);
-    let source_head = ensure_source_ref_exists(&root, &qualified_source_ref)?;
+    let source = resolve_verified_source_ref(
+        &request.remote,
+        &request.base_branch,
+        request.fetch,
+        || fetch_remote_branch(&root, &request.remote, &request.base_branch),
+        |qualified_ref| ensure_source_ref_exists(&root, qualified_ref),
+    )?;
     add_worktree(
         &root,
         &request.branch_name,
         &worktree_path,
-        &qualified_source_ref,
+        &source.qualified_source_ref,
     )?;
     Ok(json!({
         "status": "ok",
         "repoRoot": root.to_string_lossy(),
         "worktreePath": worktree_path.to_string_lossy(),
         "branchName": request.branch_name,
-        "sourceRef": display_source_ref,
-        "sourceHead": source_head,
+        "sourceRef": source.display_source_ref,
+        "sourceHead": source.source_head,
     }))
 }

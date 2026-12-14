@@ -173,11 +173,7 @@ pub(crate) fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> {
         .map(|path| path.join(executable_name))
         .filter(|path| path.is_file())
         .collect::<Vec<_>>();
-    nested.sort_by(|left, right| {
-        crate::file_modified_time(right)
-            .cmp(&crate::file_modified_time(left))
-            .then_with(|| left.cmp(right))
-    });
+    nested.sort_by(|left, right| compare_paths_by_mtime_desc(left, right));
     candidates.extend(nested);
     candidates
 }
@@ -411,6 +407,12 @@ pub fn compare_codex_candidate_order(
     .then_with(|| left_path.cmp(right_path))
 }
 
+fn compare_paths_by_mtime_desc(left: &Path, right: &Path) -> Ordering {
+    crate::file_modified_time(right)
+        .cmp(&crate::file_modified_time(left))
+        .then_with(|| left.cmp(right))
+}
+
 fn sort_codex_paths(paths: &mut Vec<PathBuf>) {
     let mut ranked = paths
         .drain(..)
@@ -428,7 +430,7 @@ fn sort_codex_paths(paths: &mut Vec<PathBuf>) {
             right.1.as_ref(),
             right.2,
             &right.0,
-            || crate::file_modified_time(&right.0).cmp(&crate::file_modified_time(&left.0)),
+            || compare_paths_by_mtime_desc(&left.0, &right.0),
         )
     });
     paths.extend(ranked.into_iter().map(|(path, _, _)| path));

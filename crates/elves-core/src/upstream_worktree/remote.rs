@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::defaults::{default_remote_name, refs_from_output, worktree_branches_from_output};
-use super::git::{qualified_remote_ref, source_ref, string_field};
+use super::git::{ensure_remote_exists, resolve_verified_source_ref, string_field};
 use super::types::{
     GitOutput, RemoteGitCommand, UpstreamRemoteProject, UpstreamWorktreeCode,
     UpstreamWorktreeError, UpstreamWorktreeRequest, UpstreamWorktreeResult,
@@ -113,29 +113,36 @@ fn spawn_remote_git(command_spec: &RemoteGitCommand) -> Result<GitOutput, std::i
     })
 }
 
-fn remote_git(project: &UpstreamRemoteProject, args: &[&str]) -> UpstreamWorktreeResult<GitOutput> {
-    let target = resolve_ssh_target_for_host_id(&project.host_id, None).map_err(|error| {
-        UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
-    })?;
-    let command_spec = remote_git_command(project, &target, args);
-    let output = spawn_remote_git(&command_spec).map_err(|error| {
-        UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
-    })?;
-    Ok(output)
+enum RemoteSshCommand<'a> {
+    Git(&'a [&'a str]),
+    Shell(&'a str),
 }
 
-fn remote_shell(
+impl RemoteSshCommand<'_> {
+    fn into_command_spec(
+        self,
+        project: &UpstreamRemoteProject,
+        target: &SshTarget,
+    ) -> RemoteGitCommand {
+        match self {
+            Self::Git(args) => remote_git_command(project, target, args),
+            Self::Shell(script) => RemoteGitCommand {
+                destination: ssh_destination(target),
+                port: target.port,
+                command: script.to_string(),
+            },
+        }
+    }
+}
+
+fn run_remote_command(
     project: &UpstreamRemoteProject,
-    script: &str,
+    command: RemoteSshCommand<'_>,
 ) -> UpstreamWorktreeResult<GitOutput> {
     let target = resolve_ssh_target_for_host_id(&project.host_id, None).map_err(|error| {
         UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
     })?;
-    let command_spec = RemoteGitCommand {
-        destination: ssh_destination(&target),
-        port: target.port,
-        command: script.to_string(),
-    };
+    let command_spec = command.into_command_spec(project, &target);
     let output = spawn_remote_git(&command_spec).map_err(|error| {
         UpstreamWorktreeError::new(UpstreamWorktreeCode::GitMissing, error.to_string())
     })?;
@@ -224,7 +231,10 @@ fn parse_remote_defaults_snapshot(output: &str) -> RemoteDefaultsSnapshot {
 }
 
 fn remote_repo_root(project: &UpstreamRemoteProject) -> UpstreamWorktreeResult<String> {
-    let output = remote_git(project, &["rev-parse", "--show-toplevel"])?;
+    let output = run_remote_command(
+        project,
+        RemoteSshCommand::Git(&["rev-parse", "--show-toplevel"]),
+    )?;
     if output.status_success && !output.stdout.is_empty() {
         Ok(output.stdout)
     } else {
@@ -240,7 +250,7 @@ fn remote_repo_root(project: &UpstreamRemoteProject) -> UpstreamWorktreeResult<S
 }
 
 fn remote_names(project: &UpstreamRemoteProject) -> UpstreamWorktreeResult<Vec<String>> {
-    let output = remote_git(project, &["remote"])?;
+    let output = run_remote_command(project, RemoteSshCommand::Git(&["remote"]))?;
     if !output.status_success {
         return Err(UpstreamWorktreeError::new(
             UpstreamWorktreeCode::RemoteMissing,
@@ -263,9 +273,9 @@ fn remote_names(project: &UpstreamRemoteProject) -> UpstreamWorktreeResult<Vec<S
 pub fn defaults_for_remote_project(
     project: &UpstreamRemoteProject,
 ) -> UpstreamWorktreeResult<Value> {
-    let output = remote_shell(
+    let output = run_remote_command(
         project,
-        &remote_defaults_snapshot_script(&project.remote_path),
+        RemoteSshCommand::Shell(&remote_defaults_snapshot_script(&project.remote_path)),
     )?;
     if !output.status_success {
         return Err(UpstreamWorktreeError::new(
@@ -322,29 +332,18 @@ fn remote_path_join(root: &str, path: &Path) -> String {
     }
 }
 
-fn ensure_remote_exists(remotes: &[String], remote: &str) -> UpstreamWorktreeResult<()> {
-    if remotes.iter().any(|candidate| candidate == remote) {
-        Ok(())
-    } else {
-        Err(UpstreamWorktreeError::new(
-            UpstreamWorktreeCode::RemoteMissing,
-            format!("Remote does not exist: {remote}"),
-        ))
-    }
-}
-
 fn ensure_remote_branch_is_available(
     project: &UpstreamRemoteProject,
     branch_name: &str,
 ) -> UpstreamWorktreeResult<()> {
-    let output = remote_git(
+    let output = run_remote_command(
         project,
-        &[
+        RemoteSshCommand::Git(&[
             "show-ref",
             "--verify",
             "--quiet",
             &format!("refs/heads/{branch_name}"),
-        ],
+        ]),
     )?;
     if output.status_success {
         Err(UpstreamWorktreeError::new(
@@ -362,7 +361,7 @@ fn fetch_remote_branch(
     base_branch: &str,
 ) -> UpstreamWorktreeResult<()> {
     let refspec = format!("+refs/heads/{base_branch}:refs/remotes/{remote}/{base_branch}");
-    let output = remote_git(project, &["fetch", remote, &refspec])?;
+    let output = run_remote_command(project, RemoteSshCommand::Git(&["fetch", remote, &refspec]))?;
     if output.status_success {
         Ok(())
     } else {
@@ -384,21 +383,22 @@ pub fn prepare_for_remote_project(
     let root = remote_repo_root(project)?;
     let remotes = remote_names(project)?;
     ensure_remote_exists(&remotes, &request.remote)?;
-    if request.fetch {
-        fetch_remote_branch(project, &request.remote, &request.base_branch)?;
-    }
-    let display_source_ref = source_ref(&request.remote, &request.base_branch);
-    let qualified_source_ref = qualified_remote_ref(&request.remote, &request.base_branch);
-    let source_head = ensure_source_ref_exists(project, &qualified_source_ref)?;
+    let source = resolve_verified_source_ref(
+        &request.remote,
+        &request.base_branch,
+        request.fetch,
+        || fetch_remote_branch(project, &request.remote, &request.base_branch),
+        |qualified_ref| ensure_source_ref_exists(project, qualified_ref),
+    )?;
     Ok(json!({
         "status": "ok",
         "remoteProject": true,
         "projectId": project.project_id,
         "hostId": project.host_id,
         "repoRoot": root,
-        "sourceRef": display_source_ref,
-        "qualifiedSourceRef": qualified_source_ref,
-        "sourceHead": source_head,
+        "sourceRef": source.display_source_ref,
+        "qualifiedSourceRef": source.qualified_source_ref,
+        "sourceHead": source.source_head,
     }))
 }
 
@@ -407,7 +407,10 @@ fn ensure_source_ref_exists(
     qualified_ref: &str,
 ) -> UpstreamWorktreeResult<String> {
     let commit_ref = format!("{qualified_ref}^{{commit}}");
-    let output = remote_git(project, &["rev-parse", "--verify", &commit_ref])?;
+    let output = run_remote_command(
+        project,
+        RemoteSshCommand::Git(&["rev-parse", "--verify", &commit_ref]),
+    )?;
     if output.status_success && !output.stdout.is_empty() {
         Ok(output.stdout)
     } else {
@@ -424,16 +427,16 @@ fn add_remote_worktree(
     worktree_path: &str,
     qualified_ref: &str,
 ) -> UpstreamWorktreeResult<()> {
-    let output = remote_git(
+    let output = run_remote_command(
         project,
-        &[
+        RemoteSshCommand::Git(&[
             "worktree",
             "add",
             "-b",
             branch_name,
             worktree_path,
             qualified_ref,
-        ],
+        ]),
     )?;
     if output.status_success {
         Ok(())
@@ -458,17 +461,18 @@ pub fn create_for_remote_project(
     ensure_remote_exists(&remotes, &request.remote)?;
     ensure_remote_branch_is_available(project, &request.branch_name)?;
     let worktree_path = remote_path_join(&root, &request.worktree_path);
-    if request.fetch {
-        fetch_remote_branch(project, &request.remote, &request.base_branch)?;
-    }
-    let display_source_ref = source_ref(&request.remote, &request.base_branch);
-    let qualified_source_ref = qualified_remote_ref(&request.remote, &request.base_branch);
-    let source_head = ensure_source_ref_exists(project, &qualified_source_ref)?;
+    let source = resolve_verified_source_ref(
+        &request.remote,
+        &request.base_branch,
+        request.fetch,
+        || fetch_remote_branch(project, &request.remote, &request.base_branch),
+        |qualified_ref| ensure_source_ref_exists(project, qualified_ref),
+    )?;
     add_remote_worktree(
         project,
         &request.branch_name,
         &worktree_path,
-        &qualified_source_ref,
+        &source.qualified_source_ref,
     )?;
     Ok(json!({
         "status": "ok",
@@ -478,8 +482,8 @@ pub fn create_for_remote_project(
         "repoRoot": root,
         "worktreePath": worktree_path,
         "branchName": request.branch_name,
-        "sourceRef": display_source_ref,
-        "sourceHead": source_head,
+        "sourceRef": source.display_source_ref,
+        "sourceHead": source.source_head,
     }))
 }
 

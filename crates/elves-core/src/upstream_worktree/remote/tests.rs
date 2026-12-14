@@ -3,8 +3,11 @@ use std::path::Path;
 use crate::process::hidden_command;
 use crate::remote_ssh::SshTarget;
 
-use super::{remote_defaults_snapshot_script, remote_git_command, remote_path_join, shell_quote};
-use crate::upstream_worktree::UpstreamRemoteProject;
+use super::{
+    RemoteSshCommand, remote_defaults_snapshot_script, remote_git_command, remote_path_join,
+    run_remote_command, shell_quote,
+};
+use crate::upstream_worktree::{UpstreamRemoteProject, UpstreamWorktreeCode};
 
 fn remote_project_fixture() -> UpstreamRemoteProject {
     UpstreamRemoteProject {
@@ -94,4 +97,62 @@ fn remote_defaults_snapshot_script_is_valid_posix_shell() {
         "snapshot script should be valid POSIX shell\nscript:\n{script}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn remote_ssh_command_table() {
+    let project = remote_project_fixture();
+    let target_with_user = SshTarget {
+        user: "longnv".to_string(),
+        host: "100.125.101.8".to_string(),
+        port: Some(2222),
+    };
+    let target_host_only = SshTarget {
+        user: "  ".to_string(),
+        host: "host.internal".to_string(),
+        port: None,
+    };
+
+    for (name, target, command, expected_dest, expected_port, expected_cmd) in [
+        (
+            "git_quotes_repo_and_args",
+            &target_with_user,
+            RemoteSshCommand::Git(&["status", "--short"]),
+            "longnv@100.125.101.8",
+            Some(2222),
+            "'git' '-C' '/Users/longnv/bin/repo/project' 'status' '--short'",
+        ),
+        (
+            "shell_preserves_raw_script",
+            &target_host_only,
+            RemoteSshCommand::Shell("set -e\necho ok"),
+            "host.internal",
+            None,
+            "set -e\necho ok",
+        ),
+    ] {
+        let spec = command.into_command_spec(&project, target);
+        assert_eq!(spec.destination, expected_dest, "{name}");
+        assert_eq!(spec.port, expected_port, "{name}");
+        assert_eq!(spec.command, expected_cmd, "{name}");
+    }
+
+    let missing_host = UpstreamRemoteProject {
+        host_id: "nonexistent-ssh-host-id-for-test".to_string(),
+        ..project
+    };
+    for (name, command) in [
+        (
+            "git_maps_missing_host_to_git_missing",
+            RemoteSshCommand::Git(&["remote"]),
+        ),
+        (
+            "shell_maps_missing_host_to_git_missing",
+            RemoteSshCommand::Shell("echo hi"),
+        ),
+    ] {
+        let error = run_remote_command(&missing_host, command).expect_err(name);
+        assert_eq!(error.code, UpstreamWorktreeCode::GitMissing, "{name}");
+        assert!(!error.message.is_empty(), "{name}");
+    }
 }

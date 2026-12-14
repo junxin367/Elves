@@ -1,0 +1,8 @@
+id: rust-lock-upstream-worktree-remote
+valid:
+  - 'fn invoke(project: &UpstreamRemoteProject) { let _ = run_remote_command(project, RemoteSshCommand::Git(&["remote"])); }'
+  - 'fn run_remote_command_for_test() {}'
+invalid:
+  - 'fn run_remote_command(project: &UpstreamRemoteProject, command: RemoteSshCommand) -> UpstreamWorktreeResult<GitOutput> { todo!() }'
+  - 'fn remote_git(project: &UpstreamRemoteProject, args: &[&str]) -> UpstreamWorktreeResult<GitOutput> { todo!() }'
+  - 'fn remote_shell(project: &UpstreamRemoteProject, script: &str) -> UpstreamWorktreeResult<GitOutput> { todo!() }'

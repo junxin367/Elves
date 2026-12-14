@@ -42,9 +42,23 @@ pub fn chatgpt_account_identity_from_home(home: &Path) -> Option<(Option<String>
     if !is_chatgpt || !tokens_have_login_secret(tokens) {
         return None;
     }
-    let email = account_label_from_tokens(tokens);
-    let plan = account_plan_from_tokens(tokens);
+    let email = extract_from_auth_tokens(tokens, account_label_from_jwt);
+    let plan = extract_from_auth_tokens(tokens, account_plan_from_jwt);
     Some((email, plan))
+}
+
+/// 从 Codex 模型目录条目读取上下文窗口（优先正整数 `context_window`，否则回退正整数 `max_context_window`）。
+pub fn catalog_entry_context_window(entry: &Value) -> Option<u64> {
+    entry
+        .get("context_window")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .or_else(|| {
+            entry
+                .get("max_context_window")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+        })
 }
 
 /// 从 Codex Home 当前引用的模型目录文件读取已有模型列表，便于 API 设置页回显。
@@ -102,16 +116,7 @@ pub fn read_instance_model_catalog_specs(
             } else {
                 display_name.to_string()
             };
-            let context_window = entry
-                .get("context_window")
-                .and_then(Value::as_u64)
-                .filter(|value| *value > 0)
-                .or_else(|| {
-                    entry
-                        .get("max_context_window")
-                        .and_then(Value::as_u64)
-                        .filter(|value| *value > 0)
-                })
+            let context_window = catalog_entry_context_window(entry)
                 .or_else(|| crate::model_capabilities::known_model_context_window(slug))
                 .unwrap_or(1_000_000);
             specs.push(InstanceApiModelSpec {
@@ -540,30 +545,27 @@ fn is_gpt_fast_service_tier_model(slug: &str) -> bool {
     }
 }
 
+fn usable_prompt_model<'a>(catalog: Option<&'a Value>, slug: &str) -> Option<&'a Value> {
+    catalog
+        .and_then(|catalog| model_catalog_entry(catalog, slug))
+        .filter(|model| model_has_usable_prompt(model))
+}
+
 fn generated_catalog_prompt_fields(
     model: &str,
     codex_catalog: Option<&Value>,
     packaged_model: Option<&Value>,
 ) -> (String, Value) {
-    let codex_model = codex_catalog
-        .and_then(|catalog| model_catalog_entry(catalog, model))
-        .filter(|m| model_has_usable_prompt(m));
+    let codex_model = usable_prompt_model(codex_catalog, model);
     let packaged_model = packaged_model.filter(|m| model_has_usable_prompt(m));
     let source_model = codex_model
         .or(packaged_model)
+        .or_else(|| usable_prompt_model(codex_catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG))
         .or_else(|| {
-            codex_catalog
-                .and_then(|catalog| {
-                    model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG)
-                })
-                .filter(|m| model_has_usable_prompt(m))
-        })
-        .or_else(|| {
-            packaged_model_catalog()
-                .and_then(|catalog| {
-                    model_catalog_entry(catalog, PACKAGED_CATALOG_FALLBACK_MODEL_SLUG)
-                })
-                .filter(|m| model_has_usable_prompt(m))
+            usable_prompt_model(
+                packaged_model_catalog(),
+                PACKAGED_CATALOG_FALLBACK_MODEL_SLUG,
+            )
         });
 
     let base_instructions = source_model
@@ -659,13 +661,10 @@ fn tokens_have_login_secret(tokens: &Value) -> bool {
         })
 }
 
-fn account_label_from_tokens(tokens: &Value) -> Option<String> {
-    ["id_token", "access_token"].iter().find_map(|key| {
-        tokens
-            .get(*key)
-            .and_then(Value::as_str)
-            .and_then(account_label_from_jwt)
-    })
+fn extract_from_auth_tokens(tokens: &Value, extract: fn(&str) -> Option<String>) -> Option<String> {
+    ["id_token", "access_token"]
+        .iter()
+        .find_map(|key| tokens.get(*key).and_then(Value::as_str).and_then(extract))
 }
 
 fn account_label_from_jwt(token: &str) -> Option<String> {
@@ -693,15 +692,6 @@ fn account_label_from_jwt(token: &str) -> Option<String> {
         .map(str::trim)
         .filter(|label| !label.is_empty())
         .map(ToString::to_string)
-}
-
-fn account_plan_from_tokens(tokens: &Value) -> Option<String> {
-    ["id_token", "access_token"].iter().find_map(|key| {
-        tokens
-            .get(*key)
-            .and_then(Value::as_str)
-            .and_then(account_plan_from_jwt)
-    })
 }
 
 fn account_plan_from_jwt(token: &str) -> Option<String> {
@@ -755,6 +745,132 @@ mod tests {
             (json!({}), "gpt-5.4", false),
         ] {
             assert_eq!(model_entry_matches_slug(&entry, target), expected);
+        }
+    }
+
+    #[test]
+    fn catalog_entry_context_window_table() {
+        for (name, entry, expected) in [
+            (
+                "prefers_positive_context_window",
+                json!({"context_window": 200_000, "max_context_window": 400_000}),
+                Some(200_000),
+            ),
+            (
+                "falls_back_when_context_window_missing",
+                json!({"max_context_window": 400_000}),
+                Some(400_000),
+            ),
+            (
+                "falls_back_when_context_window_zero",
+                json!({"context_window": 0, "max_context_window": 300_000}),
+                Some(300_000),
+            ),
+            (
+                "falls_back_when_context_window_negative_or_string",
+                json!({"context_window": -1, "max_context_window": 128_000}),
+                Some(128_000),
+            ),
+            (
+                "rejects_zero_max_context_window",
+                json!({"context_window": "100000", "max_context_window": 0}),
+                None,
+            ),
+            ("rejects_empty_object", json!({}), None),
+            ("rejects_non_object", json!("not-an-object"), None),
+        ] {
+            assert_eq!(catalog_entry_context_window(&entry), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn usable_prompt_model_table() {
+        let catalog = json!({
+            "models": [
+                {"slug": "gpt-5.4", "base_instructions": "Use tools carefully."},
+                {"slug": "gpt-empty", "base_instructions": "   \n\t "},
+                {"slug": "gpt-missing-prompt"}
+            ]
+        });
+        for (name, input_catalog, slug, expected_prompt) in [
+            ("none_catalog", None, "gpt-5.4", None),
+            (
+                "matching_usable_prompt",
+                Some(&catalog),
+                "gpt-5.4",
+                Some("Use tools carefully."),
+            ),
+            (
+                "blank_base_instructions_filtered",
+                Some(&catalog),
+                "gpt-empty",
+                None,
+            ),
+            (
+                "missing_base_instructions_filtered",
+                Some(&catalog),
+                "gpt-missing-prompt",
+                None,
+            ),
+            (
+                "unknown_slug_returns_none",
+                Some(&catalog),
+                "gpt-unknown",
+                None,
+            ),
+        ] {
+            let actual = usable_prompt_model(input_catalog, slug)
+                .and_then(|model| model.get("base_instructions"))
+                .and_then(Value::as_str);
+            assert_eq!(actual, expected_prompt, "{name}");
+        }
+    }
+
+    #[test]
+    fn extract_from_auth_tokens_table() {
+        use base64::Engine;
+        let encode_jwt = |payload: Value| {
+            let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+            format!("hdr.{body}.sig")
+        };
+        let id_email_only = encode_jwt(json!({"email": "id@example.com"}));
+        let access_both = encode_jwt(json!({
+            "email": "access@example.com",
+            "https://api.openai.com/auth": {"chatgpt_plan_type": "team"}
+        }));
+        let invalid_jwt = "not-a-jwt";
+
+        for (name, tokens, extractor, expected) in [
+            (
+                "label_prefers_id_token_over_access_token",
+                json!({"id_token": &id_email_only, "access_token": &access_both}),
+                account_label_from_jwt as fn(&str) -> Option<String>,
+                Some("id@example.com"),
+            ),
+            (
+                "plan_falls_back_from_id_token_to_access_token",
+                json!({"id_token": &id_email_only, "access_token": &access_both}),
+                account_plan_from_jwt as fn(&str) -> Option<String>,
+                Some("Team"),
+            ),
+            (
+                "falls_back_when_id_token_invalid",
+                json!({"id_token": invalid_jwt, "access_token": &access_both}),
+                account_label_from_jwt as fn(&str) -> Option<String>,
+                Some("access@example.com"),
+            ),
+            (
+                "returns_none_for_non_string_or_missing",
+                json!({"id_token": 123, "access_token": null}),
+                account_plan_from_jwt as fn(&str) -> Option<String>,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                extract_from_auth_tokens(&tokens, extractor).as_deref(),
+                expected,
+                "{name}"
+            );
         }
     }
 }

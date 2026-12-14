@@ -1,4 +1,4 @@
-# ARCH-R46：中继模型目录条目 slug 忽略大小写匹配唯一实现位于 crates/elves-core/src/relay_config.rs。
+# ARCH-R46/R47：中继模型目录条目 slug 匹配、上下文窗口解析、可用提示词模型查询与 auth tokens 提取唯一实现位于 crates/elves-core/src/relay_config.rs。
 id: rust-lock-relay-config
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(model_entry_matches_slug)$
+    regex: ^(model_entry_matches_slug|catalog_entry_context_window|usable_prompt_model|extract_from_auth_tokens|account_label_from_tokens|account_plan_from_tokens)$

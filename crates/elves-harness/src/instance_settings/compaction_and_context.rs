@@ -136,14 +136,7 @@ fn read_codex_catalog_entries(codex_home: &Path, config: &Value) -> Vec<(String,
             let Some(slug) = entry["slug"].as_str().filter(|slug| !slug.is_empty()) else {
                 continue;
             };
-            let base = entry["context_window"]
-                .as_u64()
-                .filter(|&value| value > 0)
-                .or_else(|| {
-                    entry["max_context_window"]
-                        .as_u64()
-                        .filter(|&value| value > 0)
-                });
+            let base = elves_core::relay_config::catalog_entry_context_window(entry);
             let max_window = entry["max_context_window"]
                 .as_u64()
                 .filter(|&value| value > 0);
