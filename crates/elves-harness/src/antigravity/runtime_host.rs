@@ -6,6 +6,24 @@ use super::*;
 /// 避免 Google 上游 `loadCodeAssist` 单连接偶发挂起直接导致新建/恢复会话失败；未登录等非超时错误绝不重试。
 const HANDSHAKE_MAX_ATTEMPTS: usize = 2;
 
+/// 非阻塞排空更新通道中已到达的 `available_commands_update` 帧：
+/// `stop_on_first == true` 时命中首条即早退；否则完整排空通道并保留最后一条（丢弃历史回放等非目标帧）。
+pub(super) fn drain_available_commands_updates(
+    updates: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    stop_on_first: bool,
+) -> Option<(Vec<Value>, bool)> {
+    let mut found = None;
+    while let Ok(frame) = updates.try_recv() {
+        if let Some(parsed) = projection::extract_available_commands_update(&frame) {
+            found = Some(parsed);
+            if stop_on_first {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// 在单次冷启动握手预算内依次执行 `initialize`、`session/list` 登录预检与 `authenticate`。
 /// 与 `acp::HANDSHAKE_RPC_TIMEOUT`（18s）联动：三次 RPC 共享单次尝试总预算，避免 `session/list` 与 `authenticate` 叠加等待。
 async fn handshake_client_once(
@@ -737,20 +755,7 @@ impl Antigravity {
 
         // load/resume 返回前的历史回放属于恢复过程，不能被下一次发送误认成接收证据；
         // 但握手期随 session/new/load/resume 到达的 available_commands_update 属于最新能力宣告，必须截留保存。
-        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
-        while let Ok(frame) = channels.updates.try_recv() {
-            if frame["method"] == "session/update" {
-                let update = &frame["params"]["update"];
-                if update["sessionUpdate"] == "available_commands_update"
-                    && let Some(list) = update["availableCommands"].as_array()
-                {
-                    initial_commands = Some((
-                        projection::normalize_available_commands(list),
-                        projection::has_native_goal_command(list),
-                    ));
-                }
-            }
-        }
+        let initial_commands = drain_available_commands_updates(&mut channels.updates, false);
 
         let prompt_caps = projection::PromptCapabilities::from_initialize(&init);
         let supports_steering = projection::supports_prompt_steering(&init);
@@ -828,20 +833,7 @@ impl Antigravity {
             self.remember_quota_login(config, &account.scope, &client, tier.as_ref())
                 .await;
         }
-        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
-        while let Ok(frame) = channels.updates.try_recv() {
-            if frame["method"] == "session/update" {
-                let update = &frame["params"]["update"];
-                if update["sessionUpdate"] == "available_commands_update"
-                    && let Some(list) = update["availableCommands"].as_array()
-                {
-                    initial_commands = Some((
-                        projection::normalize_available_commands(list),
-                        projection::has_native_goal_command(list),
-                    ));
-                }
-            }
-        }
+        let initial_commands = drain_available_commands_updates(&mut channels.updates, false);
         let prompt_caps = projection::PromptCapabilities::from_initialize(&init);
         let supports_steering = projection::supports_prompt_steering(&init);
         let receipt_source = gemini_root.and_then(|root| {

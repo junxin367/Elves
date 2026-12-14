@@ -13,3 +13,4 @@ invalid:
   - 'fn raw_output_matches_settled_text(raw: &Value, text: &str) -> bool { false }'
   - 'pub(super) fn settle_item_terminal_status(item: &mut Value, terminal: &str) {}'
   - 'pub(super) fn try_close_in_progress_text_item(item: &mut Value) -> bool { false }'
+  - 'pub(crate) fn extract_available_commands_update(frame: &Value) -> Option<(Vec<Value>, bool)> { None }'

@@ -804,13 +804,7 @@ impl Conversation {
         events: &[checkpoints::Checkpoint],
     ) -> Option<Vec<Value>> {
         let latest = events.last()?;
-        if self.discovered
-            && !self.turns.iter().any(|t| {
-                t["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("agy-turn-"))
-            })
-        {
+        if self.discovered && !self.turns.iter().any(|t| is_agy_conversation_turn(t)) {
             // 原版 App 正在写入的只读会话可能刚开始新轮，旧页面还没有锚点；每个新边界只唤起一次所属历史读取。
             let signature = latest.signature();
             if self

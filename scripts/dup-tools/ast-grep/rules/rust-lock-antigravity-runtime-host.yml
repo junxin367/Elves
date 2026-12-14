@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(start_runtime|finish_start_runtime)$
+    regex: ^(start_runtime|finish_start_runtime|drain_available_commands_updates)$

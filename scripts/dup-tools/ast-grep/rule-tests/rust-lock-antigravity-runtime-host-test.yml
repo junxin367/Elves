@@ -7,3 +7,4 @@ invalid:
   - 'pub(super) async fn start_runtime() {}'
   - 'async fn finish_start_runtime() {}'
   - 'pub(super) async fn finish_start_runtime() {}'
+  - 'pub(super) fn drain_available_commands_updates() {}'

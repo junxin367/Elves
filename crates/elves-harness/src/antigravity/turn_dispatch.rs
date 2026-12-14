@@ -312,24 +312,12 @@ impl Antigravity {
             && has_typed_goal
             && confirmed_goal_support.is_none()
         {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while let Ok(Some(frame)) =
-                tokio::time::timeout_at(deadline, mount.channels.updates.recv()).await
-            {
-                if frame["method"] == "session/update" {
-                    let update = &frame["params"]["update"];
-                    if update["sessionUpdate"] == "available_commands_update"
-                        && let Some(list) = update["availableCommands"].as_array()
-                    {
-                        mount.initial_commands = Some((
-                            projection::normalize_available_commands(list),
-                            projection::has_native_goal_command(list),
-                        ));
-                        break;
-                    }
-                }
-                buffered_updates.push(frame);
-            }
+            mount.initial_commands = discovery_read::wait_for_available_commands(
+                &mut mount.channels.updates,
+                Duration::from_millis(500),
+                Some(&mut buffered_updates),
+            )
+            .await;
         }
         if let Some((commands, supports_goal)) = mount.initial_commands.take() {
             let cache_key = (

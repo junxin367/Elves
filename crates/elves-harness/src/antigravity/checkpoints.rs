@@ -360,11 +360,7 @@ pub(super) fn recent_updates<T: crate::turn_cache::TurnMut>(
     let Some(last) = turns
         .last()
         .map(crate::turn_cache::TurnMut::as_value)
-        .filter(|t| {
-            t["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("agy-turn-"))
-        })
+        .filter(|t| super::turn_sync::is_agy_conversation_turn(t))
     else {
         return vec![];
     };

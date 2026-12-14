@@ -1105,15 +1105,7 @@ pub(super) fn normalize_loaded_turns<T: crate::turn_cache::TurnMut>(
     } else {
         // 被动唤醒期间若有写操作触发落盘且服务随后重启，末轮虽保持原终态但可能残留进行中非子代理条目；
         // 启动/懒加载恢复时统一收尾，若确有工具被强制中断且存在排队消息则暂停队列等待人工核对。
-        let has_lingering = last_slot
-            .as_value()
-            .get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|it| it["status"] == "inProgress" && it["type"] != "collabAgentToolCall")
-            });
+        let has_lingering = has_lingering_passive_items(last_slot.as_value());
         if !has_lingering {
             return None;
         }
@@ -1160,13 +1152,10 @@ impl Antigravity {
             fn analyze_snap(
                 snap: &crate::session_store_bridge::ReconcileSnapshotView,
             ) -> (bool, Option<Value>) {
-                let has_lingering_passive = snap.last_turn.as_ref().is_some_and(|t| {
-                    t["items"].as_array().is_some_and(|items| {
-                        items.iter().any(|it| {
-                            it["status"] == "inProgress" && it["type"] != "collabAgentToolCall"
-                        })
-                    })
-                });
+                let has_lingering_passive = snap
+                    .last_turn
+                    .as_ref()
+                    .is_some_and(|t| has_lingering_passive_items(t));
                 let needs_interrupt_recovery =
                     snap.last_status == "inProgress" || has_lingering_passive;
                 let derived_outcome = snap.last_turn.as_ref().map(|t| {

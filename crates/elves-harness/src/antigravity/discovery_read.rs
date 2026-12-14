@@ -10,6 +10,25 @@ pub(super) enum NativeCapabilityKind {
     Side,
 }
 
+/// 在 `timeout` 内异步等待首个 `available_commands_update` 帧；
+/// 传入 `buffered` 时将期间收到的其他帧按序暂存供后续重放，否则丢弃非目标帧。
+pub(super) async fn wait_for_available_commands(
+    updates: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    timeout: Duration,
+    mut buffered: Option<&mut Vec<Value>>,
+) -> Option<(Vec<Value>, bool)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, updates.recv()).await {
+        if let Some(parsed) = projection::extract_available_commands_update(&frame) {
+            return Some(parsed);
+        }
+        if let Some(buf) = buffered.as_deref_mut() {
+            buf.push(frame);
+        }
+    }
+    None
+}
+
 impl Antigravity {
     /// 记录实例配置解析或只读发现失败并写入 60s 退避冷却，避免侧栏热路径在实例不可用时反复触发环境探测。
     pub(crate) async fn record_discovery_error(&self, instance_id: &str, message: String) {
@@ -1034,40 +1053,22 @@ impl Antigravity {
                 }
                 let mut commands = Vec::new();
                 let mut supports_native_goal: Option<bool> = None;
-                if need_commands {
+                let parsed_commands = if need_commands {
                     // 在关闭临时会话前等待并接收 available_commands_update（最多 1200ms，收到即提前结束）。
                     // 若 1200ms 超时未收到，supports_native_goal 保持 None（仅短退避 15s），避免冷启动假阴性固化 300s。
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-                    while let Ok(Some(frame)) =
-                        tokio::time::timeout_at(deadline, channels.updates.recv()).await
-                    {
-                        if frame["method"] == "session/update" {
-                            let update = &frame["params"]["update"];
-                            if update["sessionUpdate"] == "available_commands_update"
-                                && let Some(list) = update["availableCommands"].as_array()
-                            {
-                                supports_native_goal =
-                                    Some(projection::has_native_goal_command(list));
-                                commands = projection::normalize_available_commands(list);
-                                break;
-                            }
-                        }
-                    }
+                    wait_for_available_commands(
+                        &mut channels.updates,
+                        Duration::from_millis(1200),
+                        None,
+                    )
+                    .await
                 } else {
                     // 仅需模型/能力目录时不干等 1200ms 斜杠命令帧，仅非阻塞顺带吸收已到达的命令更新。
-                    while let Ok(frame) = channels.updates.try_recv() {
-                        if frame["method"] == "session/update" {
-                            let update = &frame["params"]["update"];
-                            if update["sessionUpdate"] == "available_commands_update"
-                                && let Some(list) = update["availableCommands"].as_array()
-                            {
-                                supports_native_goal =
-                                    Some(projection::has_native_goal_command(list));
-                                commands = projection::normalize_available_commands(list);
-                                break;
-                            }
-                        }
-                    }
+                    runtime_host::drain_available_commands_updates(&mut channels.updates, true)
+                };
+                if let Some((parsed, native_goal)) = parsed_commands {
+                    commands = parsed;
+                    supports_native_goal = Some(native_goal);
                 }
                 let mut models = projection::normalize_models_from_setup(&setup);
                 if models["data"].as_array().is_none_or(Vec::is_empty)
@@ -2457,5 +2458,84 @@ mod tests {
         assert_eq!(conv.supports_native_fork, Some(true));
         assert_eq!(conv.supports_native_fork_history, Some(false));
         assert_eq!(conv.supports_native_side, Some(false));
+    }
+
+    #[tokio::test]
+    async fn wait_for_available_commands_cases() {
+        let non_target = json!({
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "agent_message_chunk", "text": "hello"}}
+        });
+        let first_cmds = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "goal"}, {"name": "first"}]
+                }
+            }
+        });
+        let second_cmds = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "second"}]
+                }
+            }
+        });
+
+        let cases = [
+            (
+                "discard_non_target_and_stop_on_first",
+                vec![non_target.clone(), first_cmds.clone(), second_cmds.clone()],
+                false,
+                true,
+                Some((vec!["first".to_owned()], true)),
+                vec![],
+            ),
+            (
+                "buffer_non_target_and_stop_on_first",
+                vec![non_target.clone(), first_cmds.clone(), second_cmds.clone()],
+                true,
+                true,
+                Some((vec!["first".to_owned()], true)),
+                vec![non_target.clone()],
+            ),
+            (
+                "timeout_without_commands_keeps_buffered_frames",
+                vec![non_target.clone()],
+                true,
+                false,
+                None,
+                vec![non_target.clone()],
+            ),
+        ];
+
+        for (name, frames, keep_buffer, close_tx, expected, expected_buffered) in cases {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for frame in frames {
+                tx.send(frame).unwrap();
+            }
+            if close_tx {
+                drop(tx);
+            }
+            let mut buffered = Vec::new();
+            let result = wait_for_available_commands(
+                &mut rx,
+                Duration::from_millis(25),
+                keep_buffer.then_some(&mut buffered),
+            )
+            .await
+            .map(|(cmds, supports_goal)| {
+                let names = cmds
+                    .into_iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                (names, supports_goal)
+            });
+            assert_eq!(result, expected, "{name}");
+            assert_eq!(buffered, expected_buffered, "{name}");
+        }
     }
 }

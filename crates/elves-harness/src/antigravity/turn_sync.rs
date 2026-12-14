@@ -550,6 +550,13 @@ pub(super) struct SyncLocalTurnsOutcome {
     pub(super) reverted: bool,
 }
 
+/// 判定轮次是否为 Elves 托管的常规 Antigravity 对话轮次（`agy-turn-` 前缀，不含手动压缩轮与本地导入轮）。
+pub(super) fn is_agy_conversation_turn(turn: &Value) -> bool {
+    turn["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("agy-turn-"))
+}
+
 pub(super) fn is_managed_turn(turn: &Value) -> bool {
     turn["id"]
         .as_str()
@@ -560,6 +567,39 @@ pub(super) fn is_local_turn(turn: &Value) -> bool {
     turn["id"]
         .as_str()
         .is_some_and(|id| id.starts_with("agy-local-"))
+}
+
+/// 判定轮次中是否仍残留进行中的非子智能体条目（用于启动/懒加载中断恢复与会话库对账）。
+pub(super) fn has_lingering_passive_items(turn: &Value) -> bool {
+    turn.get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|it| it["status"] == "inProgress" && it["type"] != "collabAgentToolCall")
+        })
+}
+
+/// 判定条目是否为 Antigravity `ask_question` 动态工具调用项。
+pub(super) fn is_agy_ask_question_item(item: &Value) -> bool {
+    item["type"] == "dynamicToolCall"
+        && item["source"] == "antigravity"
+        && item["tool"] == "ask_question"
+}
+
+/// 判定条目是否已附带数组形态的 `questionAnswers`。
+pub(super) fn has_question_answers_array(item: &Value) -> bool {
+    item.get("questionAnswers").is_some_and(Value::is_array)
+}
+
+/// 从轮次序列中查找首个有效 `turnStartedAtMs > 0` 并整秒截断为毫秒时间戳（跳过缺时间戳轮次）。
+pub(super) fn first_valid_turn_started_sec<'a, T: std::borrow::Borrow<Value> + 'a>(
+    turns: impl IntoIterator<Item = &'a T>,
+) -> Option<u64> {
+    turns
+        .into_iter()
+        .find_map(|t| t.borrow()["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
+        .map(|ms| ms / 1000 * 1000)
 }
 
 pub(super) fn is_inherited_turn(turn: &Value) -> bool {
@@ -874,20 +914,6 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
                 .push((at / 1000 * 1000, index));
         }
     }
-    // 预计算每个托管轮次的前序/后继有效起始秒（跳过 turnStartedAtMs == 0 的缺时间戳轮次，避免误封杀前序轮）。
-    let prev_saved_sec = |index: usize| -> Option<u64> {
-        saved_turns[..index]
-            .iter()
-            .rev()
-            .find_map(|t| t.borrow()["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
-            .map(|ms| ms / 1000 * 1000)
-    };
-    let next_saved_sec = |index: usize| -> Option<u64> {
-        saved_turns[index + 1..]
-            .iter()
-            .find_map(|t| t.borrow()["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
-            .map(|ms| ms / 1000 * 1000)
-    };
     // 为每个同指纹托管输入槽位记录占用标记，实现保序分配：
     // 1) 优先未占用正向槽（*start <= at 且延迟 <= 2 分钟、不越过下一有效轮）；
     // 2) 否则优先未占用负向槽（at < *start 且 <= 10 秒 WSL 滞后、不早于前序有效轮、不越过下一有效轮）；
@@ -922,16 +948,20 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
         };
         let used = used_slots.get_mut(&fingerprint).unwrap();
 
+        // 查找托管轮次的前序/后继有效起始秒（跳过 turnStartedAtMs == 0 的缺时间戳轮次，避免误封杀前序轮）。
         let forward_ok = |start: u64, index: usize| -> bool {
             start <= at
                 && at.saturating_sub(start) <= 120_000
-                && next_saved_sec(index).is_none_or(|next| at < next)
+                && first_valid_turn_started_sec(&saved_turns[index + 1..])
+                    .is_none_or(|next| at < next)
         };
         let backward_ok = |start: u64, index: usize| -> bool {
             at < start
                 && start.saturating_sub(at) <= 10_000
-                && prev_saved_sec(index).is_none_or(|prev| at >= prev)
-                && next_saved_sec(index).is_none_or(|next| at < next)
+                && first_valid_turn_started_sec(saved_turns[..index].iter().rev())
+                    .is_none_or(|prev| at >= prev)
+                && first_valid_turn_started_sec(&saved_turns[index + 1..])
+                    .is_none_or(|next| at < next)
         };
 
         let chosen_start = candidates
@@ -1282,12 +1312,7 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| {
-                item["type"] == "dynamicToolCall"
-                    && item["source"] == "antigravity"
-                    && item["tool"] == "ask_question"
-                    && item.get("questionAnswers").is_some_and(Value::is_array)
-            })
+            .filter(|item| is_agy_ask_question_item(item) && has_question_answers_array(item))
             .filter_map(|item| {
                 let answers = item["questionAnswers"].as_array()?;
                 let titles = projection::extract_question_titles(answers);
@@ -1302,12 +1327,9 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
             .get("items")
             .and_then(Value::as_array)
             .is_some_and(|items| {
-                items.iter().any(|item| {
-                    item["type"] == "dynamicToolCall"
-                        && item["source"] == "antigravity"
-                        && item["tool"] == "ask_question"
-                        && !item.get("questionAnswers").is_some_and(Value::is_array)
-                })
+                items
+                    .iter()
+                    .any(|item| is_agy_ask_question_item(item) && !has_question_answers_array(item))
             });
         if !has_missing_answer {
             continue;
@@ -1317,11 +1339,9 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
         };
         let mut used = vec![false; native_answers.len()];
         for item in saved_items.iter_mut() {
-            if item["type"] != "dynamicToolCall"
-                || item["source"] != "antigravity"
-                || item["tool"] != "ask_question"
+            if !is_agy_ask_question_item(item)
                 || item["status"] != "completed"
-                || item.get("questionAnswers").is_some_and(Value::is_array)
+                || has_question_answers_array(item)
             {
                 continue;
             }

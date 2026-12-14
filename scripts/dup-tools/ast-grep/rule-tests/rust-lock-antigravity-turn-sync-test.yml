@@ -1,0 +1,10 @@
+id: rust-lock-antigravity-turn-sync
+valid:
+  - 'fn check(turn: &Value) -> bool { super::turn_sync::is_agy_conversation_turn(turn) }'
+  - 'fn is_agy_conversation_turn_for_test() {}'
+invalid:
+  - 'fn is_agy_conversation_turn(turn: &Value) -> bool { false }'
+  - 'pub(super) fn has_lingering_passive_items(turn: &Value) -> bool { false }'
+  - 'fn is_agy_ask_question_item(item: &Value) -> bool { false }'
+  - 'fn has_question_answers_array(item: &Value) -> bool { false }'
+  - 'pub(super) fn first_valid_turn_started_sec(turns: &[Value]) -> Option<u64> { None }'

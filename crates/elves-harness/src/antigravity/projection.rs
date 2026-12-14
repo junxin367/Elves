@@ -2989,6 +2989,23 @@ pub(crate) fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
     out
 }
 
+/// 从单条 ACP `session/update` 帧提取 `available_commands_update`，
+/// 返回归一化后的斜杠命令列表及是否唯一宣告原生 `/goal` 命令。
+pub(crate) fn extract_available_commands_update(frame: &Value) -> Option<(Vec<Value>, bool)> {
+    if frame["method"] != "session/update" {
+        return None;
+    }
+    let update = &frame["params"]["update"];
+    if update["sessionUpdate"] != "available_commands_update" {
+        return None;
+    }
+    let list = update["availableCommands"].as_array()?;
+    Some((
+        normalize_available_commands(list),
+        has_native_goal_command(list),
+    ))
+}
+
 /// 将 ACP `usage_update` 通知转换为 Elves `tokenUsage` 结构；当同时存在 `used` 与 `totalTokens` 时优先采用单次上下文占用 `used`。
 pub(crate) fn normalize_usage_update(value: &Value) -> Option<Value> {
     let size = value["size"].as_u64();
@@ -4581,6 +4598,89 @@ mod multimodal_tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn extract_available_commands_update_cases() {
+        let cases = [
+            (
+                "non_session_update_method",
+                json!({
+                    "method": "session/other",
+                    "params": {"update": {"sessionUpdate": "available_commands_update", "availableCommands": []}}
+                }),
+                None,
+            ),
+            (
+                "non_commands_session_update",
+                json!({
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "agent_message_chunk", "availableCommands": []}}
+                }),
+                None,
+            ),
+            (
+                "non_array_available_commands",
+                json!({
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "available_commands_update", "availableCommands": {}}}
+                }),
+                None,
+            ),
+            (
+                "empty_array_clears_commands",
+                json!({
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "available_commands_update", "availableCommands": []}}
+                }),
+                Some((vec![], false)),
+            ),
+            (
+                "valid_commands_with_unique_goal",
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [
+                                {"name": "/goal", "description": "Native goal"},
+                                {"name": "compact", "description": "Compact"},
+                                {"name": "review", "description": "Code review"}
+                            ]
+                        }
+                    }
+                }),
+                Some((vec!["review".to_owned()], true)),
+            ),
+            (
+                "duplicate_goal_disables_native_goal",
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [
+                                {"name": "goal"},
+                                {"name": "/goal"},
+                                {"name": "lint"}
+                            ]
+                        }
+                    }
+                }),
+                Some((vec!["lint".to_owned()], false)),
+            ),
+        ];
+
+        for (name, frame, expected) in cases {
+            let actual = extract_available_commands_update(&frame).map(|(cmds, supports_goal)| {
+                let names = cmds
+                    .into_iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                (names, supports_goal)
+            });
+            assert_eq!(actual, expected, "{name}");
         }
     }
 }

@@ -9,3 +9,4 @@ invalid:
   - 'pub(super) async fn record_fork_support(&self) {}'
   - 'pub(super) async fn record_fork_history_support(&self) {}'
   - 'pub(super) async fn record_side_support(&self) {}'
+  - 'pub(super) async fn wait_for_available_commands() {}'

@@ -1663,16 +1663,13 @@ impl Antigravity {
                             PendingRequestKind::Permission(mapped) => {
                                 let tool_item_id = format!("agy-tool-{}", mapped.tool_call_id);
                                 items.iter().rposition(|item| {
-                                    item["id"] == tool_item_id
-                                        && item.get("questionAnswers").is_some_and(Value::is_array)
+                                    item["id"] == tool_item_id && has_question_answers_array(item)
                                 })
                             }
                             PendingRequestKind::Form(_) => (!answer_titles.is_empty())
                                 .then(|| {
                                     items.iter().rposition(|item| {
-                                        item["type"] == "dynamicToolCall"
-                                            && item["source"] == "antigravity"
-                                            && item["tool"] == "ask_question"
+                                        is_agy_ask_question_item(item)
                                             && !item["id"]
                                                 .as_str()
                                                 .is_some_and(|s| s.starts_with("agy-question-reply-"))

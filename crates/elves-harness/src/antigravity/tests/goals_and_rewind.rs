@@ -1797,3 +1797,76 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
         "未确认消息拦截时不得触发 /rewind"
     );
 }
+
+#[test]
+fn drain_available_commands_updates_modes() {
+    let non_target = json!({
+        "method": "session/update",
+        "params": {"update": {"sessionUpdate": "agent_message_chunk", "text": "replay"}}
+    });
+    let first_cmds = json!({
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "goal"}, {"name": "alpha"}]
+            }
+        }
+    });
+    let second_cmds = json!({
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "beta"}]
+            }
+        }
+    });
+
+    let cases = [
+        (
+            "stop_on_first_returns_first_and_leaves_tail",
+            vec![non_target.clone(), first_cmds.clone(), second_cmds.clone()],
+            true,
+            Some((vec!["alpha".to_owned()], true)),
+            true,
+        ),
+        (
+            "drain_all_keeps_last_and_empties_channel",
+            vec![
+                non_target.clone(),
+                first_cmds.clone(),
+                non_target.clone(),
+                second_cmds.clone(),
+            ],
+            false,
+            Some((vec!["beta".to_owned()], false)),
+            false,
+        ),
+        (
+            "non_target_only_returns_none",
+            vec![non_target],
+            false,
+            None,
+            false,
+        ),
+    ];
+
+    for (name, frames, stop_on_first, expected, expect_remaining) in cases {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for frame in frames {
+            tx.send(frame).unwrap();
+        }
+        let actual = runtime_host::drain_available_commands_updates(&mut rx, stop_on_first).map(
+            |(cmds, supports_goal)| {
+                let names = cmds
+                    .into_iter()
+                    .filter_map(|c| c["name"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                (names, supports_goal)
+            },
+        );
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(rx.try_recv().is_ok(), expect_remaining, "{name}");
+    }
+}
