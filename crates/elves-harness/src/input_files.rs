@@ -166,10 +166,6 @@ fn validate_layout<T>(input: &Input<T>, file_path: impl Fn(&T) -> &str) -> Resul
     Ok(count)
 }
 
-fn is_canonical_uuid(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id)
-}
-
 fn parse(value: &Value, _desktop: bool) -> Result<Vec<Attachment>, ApiError> {
     let Some(files) = value.get("files") else {
         return Ok(Vec::new());
@@ -190,7 +186,7 @@ fn parse(value: &Value, _desktop: bool) -> Result<Vec<Attachment>, ApiError> {
             // 允许已授权远程设备引用自身经 /api/input-files 上传的槽位，绝不能越权引用其他设备槽位。
             if !matches!(input.kind.as_str(), "file" | "folder")
                 || !safe_component(&input.name)
-                || !is_canonical_uuid(&input.staged.id)
+                || !elves_core::is_canonical_uuid(&input.staged.id)
                 || input.staged.index >= MAX_ROOTS
                 || input.staged.entries >= MAX_ENTRIES
                 || input.kind == "file" && input.staged.entries != 1
@@ -360,7 +356,7 @@ fn owned_attachment_location(
         || parts[3] != index.to_string()
         || !safe_component(parts[4])
         || if parts[0] == STAGED_ROOT {
-            !is_canonical_uuid(parts[2])
+            !elves_core::is_canonical_uuid(parts[2])
         } else {
             !hex(parts[2])
         }
@@ -678,7 +674,7 @@ fn staged_slot_by_owner_hash(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, StagedInput), ApiError> {
-    if !valid_owner_hash(owner_hash) || !is_canonical_uuid(id) || index >= MAX_ROOTS {
+    if !valid_owner_hash(owner_hash) || !elves_core::is_canonical_uuid(id) || index >= MAX_ROOTS {
         return Err(invalid("暂存附件引用无效，请重新添加"));
     }
     // 不接收客户端路径。只解析指定设备哈希下已完整发布、并与服务端清单相符的引用。
@@ -790,7 +786,7 @@ pub(super) fn any_staged_file_identity<'a>(
     let index: usize = index_str.parse().ok()?;
     let name = parts.next()?.to_str()?;
     (valid_owner_hash(owner_hash)
-        && is_canonical_uuid(id)
+        && elves_core::is_canonical_uuid(id)
         && index < MAX_ROOTS
         && index_str == index.to_string()
         && safe_component(name)

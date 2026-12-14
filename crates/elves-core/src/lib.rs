@@ -105,6 +105,12 @@ pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
+/// 判断字符串是否为规范的 36 位小写连字符 UUID（如 `550e8400-e29b-41d4-a716-446655440000`）；
+/// 拒绝大写十六进制、无连字符、大括号包裹及 `urn:uuid:` 等非规范格式。
+pub fn is_canonical_uuid(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id)
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -128,8 +134,8 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        file_modified_time, is_file_locked_error, metadata_mtime_nanos, now_ms, now_ms_i64,
-        sha256_hex, truncate_to_utf8_byte_limit, unix_now_seconds,
+        file_modified_time, is_canonical_uuid, is_file_locked_error, metadata_mtime_nanos, now_ms,
+        now_ms_i64, sha256_hex, truncate_to_utf8_byte_limit, unix_now_seconds,
     };
     use std::io;
 
@@ -242,5 +248,25 @@ mod common_util_tests {
         assert_eq!(truncate_to_utf8_byte_limit("a😀b", 5), "a😀");
         assert_eq!(truncate_to_utf8_byte_limit("a😀b", 6), "a😀b");
         assert_eq!(truncate_to_utf8_byte_limit("a😀b", 10), "a😀b");
+    }
+
+    #[test]
+    fn is_canonical_uuid_accepts_only_lowercase_hyphenated_uuid() {
+        assert!(is_canonical_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_canonical_uuid("00000000-0000-0000-0000-000000000000"));
+        assert!(is_canonical_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
+
+        assert!(!is_canonical_uuid("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_canonical_uuid("550e8400-E29b-41d4-a716-446655440000"));
+        assert!(!is_canonical_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_canonical_uuid("{550e8400-e29b-41d4-a716-446655440000}"));
+        assert!(!is_canonical_uuid(
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(!is_canonical_uuid(""));
+        assert!(!is_canonical_uuid("not-a-uuid"));
+        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000g"));
+        assert!(!is_canonical_uuid(" 550e8400-e29b-41d4-a716-446655440000 "));
+        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000"));
     }
 }

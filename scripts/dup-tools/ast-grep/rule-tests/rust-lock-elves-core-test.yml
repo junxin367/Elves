@@ -18,6 +18,9 @@ valid:
   - 'fn mtime_ns(meta: &std::fs::Metadata) -> u128 { elves_core::metadata_mtime_nanos(meta) }'
   - 'use elves_core::metadata_mtime_nanos;'
   - 'fn metadata_mtime_nanos_label() -> u128 { 0 }'
+  - 'fn valid_batch(id: &str) -> bool { elves_core::is_canonical_uuid(id) }'
+  - 'use elves_core::is_canonical_uuid;'
+  - 'fn is_canonical_uuid_label() -> bool { false }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -34,3 +37,5 @@ invalid:
   - 'fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 { 0 }'
   - 'pub fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 { 0 }'
   - 'fn modified_ns(meta: &std::fs::Metadata) -> u128 { 0 }'
+  - 'fn is_canonical_uuid(id: &str) -> bool { false }'
+  - 'pub fn is_canonical_uuid(id: &str) -> bool { false }'
