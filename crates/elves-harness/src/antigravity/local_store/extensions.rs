@@ -638,7 +638,7 @@ async fn update_json_toggle_config(
     }
     let mut document = parse_json_config_document(&text, labels.file_label)?;
     apply(&mut document, id, enabled)?;
-    let output = format_json_preserving_style(&text, &document);
+    let output = elves_core::format_json_preserving_style(&text, &document);
     let permit = authorization
         .prepare_dispatch()
         .await
@@ -823,20 +823,4 @@ pub(crate) async fn update_hook_enabled(
         },
     )
     .await
-}
-
-pub(super) fn format_json_preserving_style(original: &str, document: &Value) -> String {
-    let ending = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut output = serde_json::to_string_pretty(document)
-        .expect("JSON 序列化不应失败")
-        .replace('\n', ending);
-    if original.starts_with('\u{feff}') {
-        output.insert(0, '\u{feff}');
-    }
-    output.push_str(ending);
-    output
 }

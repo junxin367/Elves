@@ -2595,8 +2595,7 @@ impl Antigravity {
         let turn_ref = TurnRef::new(turn);
         if let Some(mid) = turn_ref
             .agy_fork_message_id()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .and_then(projection::normalize_message_id)
         {
             return Some(mid.to_owned());
         }

@@ -186,22 +186,6 @@ pub(super) fn decorate_claude_skill_inventory(
     Ok(())
 }
 
-pub(super) fn json_output(original: &str, document: &Value) -> String {
-    let ending = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut output = serde_json::to_string_pretty(document)
-        .expect("JSON 配置文档序列化不应失败")
-        .replace('\n', ending);
-    if original.starts_with('\u{feff}') {
-        output.insert(0, '\u{feff}');
-    }
-    output.push_str(ending);
-    output
-}
-
 pub(super) fn updated_claude_skill_override(
     text: &str,
     change: &Value,
@@ -246,7 +230,7 @@ pub(super) fn updated_claude_skill_override(
             })?;
         overrides.insert(id.to_owned(), json!("off"));
     }
-    Ok(json_output(text, &document))
+    Ok(elves_core::format_json_preserving_style(text, &document))
 }
 
 fn optional_bool(value: &Value) -> Result<Value, ApiError> {
@@ -562,7 +546,7 @@ fn update_claude_native(
             root.insert(key.clone(), value.clone());
         }
     }
-    Ok(json_output(text, &document))
+    Ok(elves_core::format_json_preserving_style(text, &document))
 }
 
 pub(super) fn extension_view(

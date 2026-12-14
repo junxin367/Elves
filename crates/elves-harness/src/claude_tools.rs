@@ -87,7 +87,7 @@ pub(super) fn apply_result(item: &mut Value, block: &Value, frame: &Value) {
     });
     match item["type"].as_str() {
         Some("commandExecution") => {
-            let text = parts_text(&parts);
+            let text = elves_core::join_json_text_parts(&parts);
             // 原生失败命令的结果以“Exit code N”开头；拆出退出码，正文只保留实际输出。
             let (code, output) = if failed {
                 split_exit_code(&text)
@@ -509,14 +509,6 @@ fn result_parts(content: &Value) -> Vec<Value> {
             .collect(),
         other => vec![json!({"type":"text","text":other.as_str().unwrap_or_default()})],
     }
-}
-
-fn parts_text(parts: &[Value]) -> String {
-    parts
-        .iter()
-        .filter_map(|part| part["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn split_exit_code(text: &str) -> (Option<i64>, &str) {

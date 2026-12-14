@@ -48,7 +48,7 @@ pub(crate) fn validate_background_task(action: &str, payload: &Value) -> Result<
     let stop = action == "stopBackgroundTask";
     let valid = |v: &Value| {
         v.as_str()
-            .is_some_and(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+            .is_some_and(|s| elves_core::is_single_line_text(s, Some(512), false))
     };
     if notification_thread_id(&payload["threadId"]).is_none()
         || detail && !valid(&payload["taskId"])
@@ -89,9 +89,9 @@ pub(crate) fn validate_related_threads_payload(
     // 模型名限制为 256 个 UTF-8 字节，避免误把大段文本当作模型 ID；与 app.js 的创建请求字段同步核对。
     if create
         && (object.get("model").is_some_and(|model| {
-            model.as_str().is_none_or(|value| {
-                value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control)
-            })
+            model
+                .as_str()
+                .is_none_or(|value| !elves_core::is_single_line_text(value, Some(256), true))
         }) || object.get("reasoningEffort").is_some_and(|effort| {
             !effort.is_null()
                 && !matches!(
@@ -740,7 +740,7 @@ pub(crate) fn validate_queue_insert_anchor_payload(
     if ids.iter().any(|entry| {
         entry
             .as_str()
-            .is_none_or(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
+            .is_none_or(|id| !elves_core::is_single_line_text(id, Some(128), false))
     }) {
         return Err(ApiError::new(400, "队列位置锚点包含无效消息标识"));
     }

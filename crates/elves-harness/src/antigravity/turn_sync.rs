@@ -683,13 +683,8 @@ pub(super) fn latest_external_turns_ms(turns: &[Value]) -> u64 {
 pub(super) fn user_message_text(item: &Value) -> String {
     item["content"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
+        .map(|parts| elves_core::join_json_text_parts(parts).trim().to_owned())
+        .unwrap_or_default()
 }
 
 pub(super) fn parsed_turn_user_text(turn: &Value) -> Option<String> {
@@ -894,15 +889,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
             if at == 0 {
                 continue;
             }
-            let text = item["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .to_owned();
+            let text = user_message_text(item);
             // 原生 created_at 精度为秒；同秒相同文本若对应多个轮次则保持未知，不串用。
             inputs
                 .entry(elves_core::sha256_hex(&text))
@@ -949,13 +936,7 @@ pub(super) fn match_usage_turns<T: std::borrow::Borrow<Value>>(
                     .flatten()
                     .find(|i| i["type"] == "userMessage")
                     .and_then(|i| i["content"].as_array())
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|p| p["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
+                    .map(|parts| elves_core::join_json_text_parts(parts))
                     .unwrap_or_default();
                 elves_core::sha256_hex(text.trim())
             });
@@ -1119,8 +1100,7 @@ pub(super) fn sync_turn_fork_message_ids_from_transcript<
     let valid_fork_id = |turn: &Value| -> Option<String> {
         TurnRef::new(turn)
             .agy_fork_message_id()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .and_then(projection::normalize_message_id)
             .map(str::to_owned)
     };
     let matched = match_usage_turns(saved_turns, parsed_turns, true);
@@ -1304,15 +1284,7 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
             .flatten()
             .find(|i| i["type"] == "userMessage")
             .and_then(|i| i["content"].as_array())
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_owned()
-            })
+            .map(|parts| elves_core::join_json_text_parts(parts).trim().to_owned())
             .unwrap_or_default()
     };
     let mut parsed_cursor = 0usize;

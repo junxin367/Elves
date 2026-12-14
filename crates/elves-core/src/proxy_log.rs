@@ -428,11 +428,8 @@ fn request_uses_compaction(request: &Value) -> bool {
     let text = content.as_str().map(str::to_owned).unwrap_or_else(|| {
         content
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .map(|parts| crate::join_json_text_parts(parts))
+            .unwrap_or_default()
     });
     let text = text.trim_start();
     text.starts_with(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
@@ -752,9 +749,7 @@ impl UpstreamResponseModelObserver {
             let bounded = |key: &str| {
                 response[key]
                     .as_str()
-                    .filter(|s| {
-                        !s.trim().is_empty() && s.len() <= 200 && !s.chars().any(char::is_control)
-                    })
+                    .filter(|s| crate::is_single_line_text(s, Some(200), true))
                     .map(str::to_owned)
             };
             self.confirmed_response_model = bounded("id").zip(bounded("model"));

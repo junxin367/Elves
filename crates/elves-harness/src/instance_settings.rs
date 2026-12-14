@@ -47,7 +47,7 @@ pub(super) use compaction_and_context::{
 
 pub(super) use native_config::{invalidate_claude_capability_caches, native_document};
 // 供 `api_config` 与 `options` 子模块通过 `super::` 复用原生配置编辑工具。
-use native_config::{json_output, set_toml, toml_output};
+use native_config::{set_toml, toml_output};
 
 // 保持 `instance_settings/tests.rs` 的 `use super::*;` 全量兼容，不改变任何既有测试入口。
 #[cfg(test)]

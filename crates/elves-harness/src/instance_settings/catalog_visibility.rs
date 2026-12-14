@@ -90,7 +90,7 @@ pub(super) fn hidden_model_ids(value: &Value) -> Result<Vec<String>, ApiError> {
         .map(|row| {
             let id = row
                 .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control))
+                .filter(|id| elves_core::is_single_line_text(id, Some(200), false))
                 .ok_or_else(invalid)?;
             if !seen.insert(id) {
                 return Err(invalid());

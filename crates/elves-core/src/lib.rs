@@ -291,6 +291,48 @@ pub fn is_ascii_token(value: &str, max_len: usize, lowercase_only: bool, extra: 
         })
 }
 
+/// 判断字符串是否为单行、不含控制字符的有效文本：
+/// - `reject_blank` 为 `true` 时拒绝空串与纯空白串（`!value.trim().is_empty()`）；
+/// - `reject_blank` 为 `false` 时仅拒绝空串（`!value.is_empty()`）；
+/// - `max_bytes` 为 `Some(limit)` 时要求 UTF-8 字节长度不超过 `limit`；
+/// - 拒绝包含任意 Unicode 控制字符（`char::is_control`）。
+pub fn is_single_line_text(value: &str, max_bytes: Option<usize>, reject_blank: bool) -> bool {
+    let non_empty = if reject_blank {
+        !value.trim().is_empty()
+    } else {
+        !value.is_empty()
+    };
+    non_empty
+        && max_bytes.is_none_or(|limit| value.len() <= limit)
+        && !value.chars().any(char::is_control)
+}
+
+/// 将 JSON 值美化序列化为字符串，同时保留原文的换行风格（`\r\n` / `\n`）、UTF-8 BOM 及末尾换行符。
+pub fn format_json_preserving_style(original: &str, value: &serde_json::Value) -> String {
+    let ending = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = serde_json::to_string_pretty(value)
+        .expect("JSON 序列化不应失败")
+        .replace('\n', ending);
+    if original.starts_with('\u{feff}') {
+        output.insert(0, '\u{feff}');
+    }
+    output.push_str(ending);
+    output
+}
+
+/// 提取 JSON 分片数组中各元素的字符串字段 `"text"` 并以 `"\n"` 拼接（不做 `trim()`，忽略缺失或非字符串的 `"text"`）。
+pub fn join_json_text_parts(parts: &[serde_json::Value]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -315,7 +357,8 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
-        is_ascii_token, is_canonical_uuid, is_file_locked_error, is_hex_len, is_link_metadata,
+        format_json_preserving_style, is_ascii_token, is_canonical_uuid, is_file_locked_error,
+        is_hex_len, is_link_metadata, is_single_line_text, join_json_text_parts,
         metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64,
         read_non_link_metadata, rfc3339_field_ms, sha256_hex, strip_verbatim_prefix,
         truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
@@ -1206,5 +1249,171 @@ mod common_util_tests {
                 "expected {invalid:?} to be rejected (lowercase_only=true)"
             );
         }
+    }
+
+    #[test]
+    fn is_single_line_text_validates_blank_byte_limit_and_control_chars() {
+        // 空串在两种 reject_blank 模式下均拒绝（含无上限与上限为 0）
+        for reject_blank in [false, true] {
+            for limit in [None, Some(0), Some(64)] {
+                assert!(!is_single_line_text("", limit, reject_blank));
+            }
+        }
+
+        // 纯空白串：reject_blank=true 拒绝，reject_blank=false 允许（前提不含控制字符且满足字节上限）
+        assert!(is_single_line_text(" ", Some(8), false));
+        assert!(is_single_line_text("   ", None, false));
+        assert!(is_single_line_text("\u{3000}", Some(8), false));
+        assert!(!is_single_line_text(" ", Some(8), true));
+        assert!(!is_single_line_text("   ", None, true));
+        assert!(!is_single_line_text("\u{3000}", Some(8), true));
+
+        // 含前后空格的非空白串在两种模式下均通过，字节长度按原文计算
+        assert!(is_single_line_text(" model-1 ", Some(9), true));
+        assert!(is_single_line_text(" model-1 ", Some(9), false));
+        assert!(!is_single_line_text(" model-1 ", Some(8), true));
+        assert!(!is_single_line_text(" model-1 ", Some(8), false));
+
+        // max_bytes 边界：None 允许超长，Some(0) 拒绝任意非空，Some(n) 按 UTF-8 字节数精确卡控
+        let long_text = "x".repeat(40_000);
+        assert!(is_single_line_text(&long_text, None, true));
+        assert!(is_single_line_text(&long_text, None, false));
+        assert!(!is_single_line_text("a", Some(0), false));
+        assert!(!is_single_line_text("a", Some(0), true));
+        for limit in [64usize, 80, 128, 200, 256, 512] {
+            let exact = "a".repeat(limit);
+            let over = "a".repeat(limit + 1);
+            assert!(is_single_line_text(&exact, Some(limit), false));
+            assert!(is_single_line_text(&exact, Some(limit), true));
+            assert!(!is_single_line_text(&over, Some(limit), false));
+            assert!(!is_single_line_text(&over, Some(limit), true));
+        }
+
+        // 多字节 UTF-8 按字节长度而非字符数计数（"你好" 占 6 字节，"😀" 占 4 字节）
+        assert!(is_single_line_text("你好", Some(6), true));
+        assert!(!is_single_line_text("你好", Some(5), true));
+        assert!(is_single_line_text("😀", Some(4), false));
+        assert!(!is_single_line_text("😀", Some(3), false));
+
+        // 任意 Unicode 控制字符（含 \n、\r、\t、\0、\x1f、\x7f、C1 控制字符）均拒绝
+        for bad in [
+            "line1\nline2",
+            "line1\rline2",
+            "line1\r\nline2",
+            "col1\tcol2",
+            "null\0byte",
+            "esc\x1b[0m",
+            "ctrl\x1fchar",
+            "del\x7fchar",
+            "c1\u{0085}nel",
+            "c1\u{009f}end",
+            "\t",
+            "\n",
+        ] {
+            assert!(
+                !is_single_line_text(bad, None, false),
+                "expected {bad:?} to be rejected (reject_blank=false)"
+            );
+            assert!(
+                !is_single_line_text(bad, None, true),
+                "expected {bad:?} to be rejected (reject_blank=true)"
+            );
+        }
+    }
+
+    #[test]
+    fn format_json_preserving_style_preserves_line_endings_and_bom() {
+        let doc = serde_json::json!({
+            "enabled": true,
+            "nested": { "items": [1, 2] }
+        });
+        let pretty_lf = serde_json::to_string_pretty(&doc).unwrap();
+        let pretty_crlf = pretty_lf.replace('\n', "\r\n");
+
+        // LF 与空原串统一输出 LF 且末尾带单个 \n
+        assert_eq!(
+            format_json_preserving_style("{\n  \"enabled\": false\n}\n", &doc),
+            format!("{pretty_lf}\n")
+        );
+        assert_eq!(
+            format_json_preserving_style("", &doc),
+            format!("{pretty_lf}\n")
+        );
+
+        // 原文包含 CRLF（含混合换行）统一输出 CRLF 且末尾带 \r\n
+        assert_eq!(
+            format_json_preserving_style("{\r\n  \"enabled\": false\r\n}\r\n", &doc),
+            format!("{pretty_crlf}\r\n")
+        );
+        assert_eq!(
+            format_json_preserving_style("{\r\n  \"enabled\": false\n}", &doc),
+            format!("{pretty_crlf}\r\n")
+        );
+
+        // UTF-8 BOM 分别与 LF / CRLF 组合时均保留在首字节且不重复添加
+        let lf_with_bom = format_json_preserving_style("\u{feff}{\n}\n", &doc);
+        assert_eq!(lf_with_bom, format!("\u{feff}{pretty_lf}\n"));
+        assert_eq!(lf_with_bom.matches('\u{feff}').count(), 1);
+
+        let crlf_with_bom = format_json_preserving_style("\u{feff}{\r\n}\r\n", &doc);
+        assert_eq!(crlf_with_bom, format!("\u{feff}{pretty_crlf}\r\n"));
+        assert_eq!(crlf_with_bom.matches('\u{feff}').count(), 1);
+
+        // 空对象与标量同样带结尾换行
+        assert_eq!(
+            format_json_preserving_style("{}", &serde_json::json!({})),
+            "{}\n"
+        );
+        assert_eq!(
+            format_json_preserving_style("\r\n", &serde_json::json!({})),
+            "{}\r\n"
+        );
+    }
+
+    #[test]
+    fn join_json_text_parts_joins_string_text_fields_without_trimming() {
+        // 空切片返回空串
+        assert_eq!(join_json_text_parts(&[]), "");
+
+        // 单个与多个文本块按 "\n" 拼接，保留前后空白与空字符串项（不做 trim）
+        assert_eq!(
+            join_json_text_parts(&[serde_json::json!({ "text": "  hello  " })]),
+            "  hello  "
+        );
+        assert_eq!(
+            join_json_text_parts(&[
+                serde_json::json!({ "type": "text", "text": "  first " }),
+                serde_json::json!({ "text": "" }),
+                serde_json::json!({ "type": "input_text", "text": " second\t" }),
+            ]),
+            "  first \n\n second\t"
+        );
+
+        // 忽略缺失 text、text 非字符串及非对象分片，且不校验 type 字段
+        assert_eq!(
+            join_json_text_parts(&[
+                serde_json::json!({ "type": "image", "url": "https://example.com/a.png" }),
+                serde_json::json!({ "text": null }),
+                serde_json::json!({ "text": 42 }),
+                serde_json::json!({ "text": true }),
+                serde_json::json!({ "text": ["nested"] }),
+                serde_json::json!({ "text": { "inner": "nope" } }),
+                serde_json::json!("raw-string"),
+                serde_json::json!(123),
+                serde_json::json!(null),
+                serde_json::json!({ "custom": 1, "text": "kept-a" }),
+                serde_json::json!({ "text": "kept-b" }),
+            ]),
+            "kept-a\nkept-b"
+        );
+
+        // 全部不含字符串 text 时返回空串
+        assert_eq!(
+            join_json_text_parts(&[
+                serde_json::json!({ "type": "image" }),
+                serde_json::json!({ "text": 1 }),
+            ]),
+            ""
+        );
     }
 }

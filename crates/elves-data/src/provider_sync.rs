@@ -718,7 +718,7 @@ pub fn load_provider_sync_targets(codex_home: Option<&Path>) -> ProviderSyncTarg
         source: ProviderSyncTargetSource,
     ) {
         for id in ids {
-            if !is_valid_provider_id_for_discovery(&id) {
+            if !elves_core::is_single_line_text(&id, None, true) {
                 continue;
             }
             sources.entry(id).or_default().insert(source);
@@ -819,7 +819,7 @@ fn list_configured_provider_ids(path: &Path) -> Vec<String> {
             continue;
         };
         let id = section.trim();
-        if is_valid_provider_id_for_discovery(id) {
+        if elves_core::is_single_line_text(id, None, true) {
             ids.insert(id.to_string());
         }
     }
@@ -833,10 +833,6 @@ fn sorted_provider_ids(ids: HashSet<String>) -> Vec<String> {
         .collect::<Vec<_>>();
     ids.sort();
     ids
-}
-
-fn is_valid_provider_id_for_discovery(value: &str) -> bool {
-    !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 fn root_toml_string_value(text: &str, key: &str) -> Option<String> {
@@ -2466,7 +2462,7 @@ fn sqlite_provider_ids(path: &Path) -> anyhow::Result<Vec<String>> {
     let mut ids = HashSet::new();
     for item in stmt.query_map([], |row| row.get::<_, String>(0))? {
         let id = item?;
-        if is_valid_provider_id_for_discovery(&id) {
+        if elves_core::is_single_line_text(&id, None, true) {
             ids.insert(id);
         }
     }

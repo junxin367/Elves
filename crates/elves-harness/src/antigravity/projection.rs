@@ -991,6 +991,12 @@ pub(crate) struct UpdateEffect {
     pub related_threads_changed: bool,
 }
 
+/// 裁剪并校验 `agy acp 1.5.28+` 轮次分叉 `messageId`（非空、≤ 64 字节、不含控制字符）。
+pub(super) fn normalize_message_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    elves_core::is_single_line_text(trimmed, Some(64), false).then_some(trimmed)
+}
+
 /// 将单条 ACP `session/update` 通知投影到当前 Elves `turn` 中。
 pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64) -> UpdateEffect {
     let mut effect = UpdateEffect::default();
@@ -1000,10 +1006,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
     if matches!(
         kind,
         "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought"
-    ) && let Some(mid) = update["messageId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+    ) && let Some(mid) = update["messageId"].as_str().and_then(normalize_message_id)
     {
         TurnMut::new(turn).set_agy_fork_message_id(mid);
     }
@@ -1309,10 +1312,7 @@ pub(crate) fn apply_session_update_in_cooldown(
     if matches!(
         kind,
         "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought"
-    ) && let Some(mid) = update["messageId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+    ) && let Some(mid) = update["messageId"].as_str().and_then(normalize_message_id)
     {
         TurnMut::new(turn).set_agy_fork_message_id(mid);
     }

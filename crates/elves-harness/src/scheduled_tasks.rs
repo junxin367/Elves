@@ -1230,7 +1230,7 @@ fn parse_schedule(
         .map(str::to_owned);
     if timezone
         .as_deref()
-        .is_some_and(|value| value.len() > 80 || value.chars().any(char::is_control))
+        .is_some_and(|value| !elves_core::is_single_line_text(value, Some(80), false))
     {
         return Err(ApiError::new(400, "时区标识无效"));
     }

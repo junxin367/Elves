@@ -99,10 +99,7 @@ pub struct PreviewWindowTarget {
 }
 
 pub fn preview_window_url(source: &Url, target: &PreviewWindowTarget) -> anyhow::Result<Url> {
-    let valid_text = |value: &str, max| {
-        !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
-    };
-    if !valid_text(&target.path, 32768)
+    if !elves_core::is_single_line_text(&target.path, Some(32768), false)
         || !matches!(target.kind.as_str(), "file" | "change")
         || target.line == Some(0)
     {
@@ -117,7 +114,7 @@ pub fn preview_window_url(source: &Url, target: &PreviewWindowTarget) -> anyhow:
             ensure_session_id(id)?;
             fragment.append_pair("threadId", id);
         }
-        (None, Some(id)) if valid_text(id, 4096) => {
+        (None, Some(id)) if elves_core::is_single_line_text(id, Some(4096), false) => {
             fragment.append_pair("projectId", id);
         }
         _ => bail!("预览必须指定唯一的会话或项目。"),

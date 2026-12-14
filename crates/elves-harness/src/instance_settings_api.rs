@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 
 use super::permissions::{self, ConfigFile};
 use super::{
-    ApiError, HarnessAuthorization, WebState, json_output, native_document, preferences, set_toml,
-    toml_output,
+    ApiError, HarnessAuthorization, WebState, native_document, preferences, set_toml, toml_output,
 };
 use elves_core::relay_config::{
     INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, default_api_model_choices,
@@ -1405,7 +1404,7 @@ pub(super) fn update_claude_api_config_text(
         }),
     );
     root.insert("availableModels".to_owned(), json!(available));
-    Ok(json_output(text, &document))
+    Ok(elves_core::format_json_preserving_style(text, &document))
 }
 
 async fn api_settings_inner(
