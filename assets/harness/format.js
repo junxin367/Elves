@@ -114,6 +114,18 @@ export function nativePngIconData(value) {
   return typeof value === "string" && value.length <= 200000 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
 }
 
+// 用户指定登录账号邮箱默认脱敏规则：@ 前仅保留前 3 个 Unicode 字符并固定追加 3 个 *，域名保持完整；
+// 供额度弹窗与实例设置页共用，缺失 @ 时返回去首尾空白后的原串，非字符串返回空串。
+/**
+ * @param {unknown} account
+ * @returns {string}
+ */
+export function maskAccountEmail(account) {
+  const email = typeof account === "string" ? account.trim() : "";
+  const at = email.lastIndexOf("@");
+  return at < 0 ? email : `${[...email.slice(0, at)].slice(0, 3).join("")}***${email.slice(at)}`;
+}
+
 /**
  * 统计目标字符在字符串中出现的次数。
  *

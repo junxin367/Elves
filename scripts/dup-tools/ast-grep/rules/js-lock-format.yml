@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(bytesToBase64|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|formatMediaTime|formatTime|isPlainObject|isValidNonNegativeNumber|nativeIconData|nativePngIconData|nonempty|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs|scheduleInputValueMs|scheduledFromLocalInput|videoTime)$
+        regex: ^(bytesToBase64|claudeUsageMaskAccount|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|formatMediaTime|formatTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativeIconData|nativePngIconData|nonempty|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs|scheduleInputValueMs|scheduledFromLocalInput|videoTime)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(bytesToBase64|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|formatMediaTime|formatTime|isPlainObject|isValidNonNegativeNumber|nativeIconData|nativePngIconData|nonempty|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs|scheduleInputValueMs|scheduledFromLocalInput|videoTime)$
+        regex: ^(bytesToBase64|claudeUsageMaskAccount|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|formatMediaTime|formatTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativeIconData|nativePngIconData|nonempty|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs|scheduleInputValueMs|scheduledFromLocalInput|videoTime)$

@@ -4,7 +4,7 @@
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
-import { button, createSkeletonBox, element } from "../../ui/dom.js";
+import { button, createSkeletonBox, createSkeletonLine, element } from "../../ui/dom.js";
 import { confirmAction, createModalDialog, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { applyTextInput, createSearchInput, createUnitInput } from "../../ui/input.js";
@@ -13,6 +13,7 @@ import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
+import { maskAccountEmail } from "../../format.js";
 import { getAllRegisteredConversationPanes, readMainComposerState } from "../../core/pane-registry.js";
 import { getConnected, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
@@ -137,12 +138,6 @@ function brand(backend) {
   node.classList.add("instance-settings-brand");
   node.dataset.backend = backend;
   return node;
-}
-function maskAccountEmail(account) {
-  const email = typeof account === "string" ? account.trim() : "";
-  const at = email.lastIndexOf("@");
-  // 与额度弹窗保持同一脱敏规则：@ 前保留前 3 个字符并固定追加 ***，域名完整保留。
-  return at < 0 ? email : `${[...email.slice(0, at)].slice(0, 3).join("")}***${email.slice(at)}`;
 }
 // 用户要求（2026-12-06）：程序路径在桌面端采用保尾截断，前置目录过长省略、尾部文件名始终可见，划词复制保留完整原始路径。
 function splitExecutablePath(raw) {
@@ -431,12 +426,6 @@ export function mountInstanceSettingsPage({
     loading = false;
     manualReloading = false;
     return generation;
-  }
-  function skelLine(kind, width) {
-    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
-    if (node.style) node.style.width = width;
-    node.setAttribute("aria-hidden", "true");
-    return node;
   }
 
   // 主视图容器与本机独立 API 设置页容器互斥显示，避免破坏外层设置页滚动与页签结构。
@@ -796,7 +785,7 @@ export function mountInstanceSettingsPage({
       identityRow.classList?.remove?.("is-unconfigured");
       if (!record && (loading || detecting) && !message) {
         identityRow.hidden = false;
-        identityLabel.replaceChildren(skelLine("title", "60px"));
+        identityLabel.replaceChildren(createSkeletonLine("60px", "title"));
         identityValue.replaceChildren(createSkeletonBox("138px", "14px"), createSkeletonBox("42px", "20px", "ui-skel--pill"));
         return;
       }
@@ -2179,15 +2168,15 @@ export function mountInstanceSettingsPage({
       group.setAttribute("aria-hidden", "true");
       if (titleWidth) {
         const heading = element("h4");
-        heading.append(skelLine("sm", titleWidth));
+        heading.append(createSkeletonLine(titleWidth, "sm"));
         group.append(heading);
       }
       const card = element("div", "appearance-card");
       for (const spec of rows) {
         const row = element("div", spec.rowClass ? `appearance-field ${spec.rowClass}` : "appearance-field");
         const copy = element("span", "appearance-field-copy");
-        copy.append(skelLine("title", spec.title));
-        if (spec.sub) copy.append(skelLine("sub", spec.sub));
+        copy.append(createSkeletonLine(spec.title, "title"));
+        if (spec.sub) copy.append(createSkeletonLine(spec.sub, "sub"));
         const right =
           spec.kind === "switch"
             ? createSkeletonBox("34px", "20px", "ui-skel--switch")

@@ -2328,6 +2328,13 @@ const modules = {
           if (typeof node?.setAttribute === "function") node.setAttribute("aria-hidden", "true");
           return node;
         },
+        createSkeletonLine(width = "", kind = "sm", extraClass = "") {
+          const baseClass = `ui-skel-line ui-skel-line--${kind}`;
+          const node = api.element("span", extraClass ? `${baseClass} ${extraClass}` : baseClass);
+          if (node?.style && width) node.style.width = width;
+          if (typeof node?.setAttribute === "function") node.setAttribute("aria-hidden", "true");
+          return node;
+        },
         renderFileMentionNameElement(nameEl, display) {
           if (!nameEl) return;
           const prefix = display?.prefix || "";

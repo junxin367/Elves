@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(createNode|createSkeletonBox|element|makeSkelBox|makeSkelCtrl|makeSkeletonBox|makeTaskSkelBox|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|reconcileDomChildren|reconcileListChildren|renderFileMentionNameElement|setAttr|skelBox)$
+        regex: ^(createNode|createSkeletonBox|createSkeletonLine|element|makeSkelBox|makeSkelCtrl|makeSkelLine|makeSkeletonBox|makeTaskSkelBox|makeTaskSkelLine|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|reconcileDomChildren|reconcileListChildren|renderFileMentionNameElement|setAttr|skelBox|skelLine)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(createNode|createSkeletonBox|element|makeSkelBox|makeSkelCtrl|makeSkeletonBox|makeTaskSkelBox|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|reconcileDomChildren|reconcileListChildren|renderFileMentionNameElement|setAttr|skelBox)$
+        regex: ^(createNode|createSkeletonBox|createSkeletonLine|element|makeSkelBox|makeSkelCtrl|makeSkelLine|makeSkeletonBox|makeTaskSkelBox|makeTaskSkelLine|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|reconcileDomChildren|reconcileListChildren|renderFileMentionNameElement|setAttr|skelBox|skelLine)$

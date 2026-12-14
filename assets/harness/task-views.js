@@ -1,7 +1,7 @@
 // 后台任务详情和新标签页。只接受所属标签的会话身份；页面关闭或隐藏只取消读取，不停止任务。
 import { createButton, setButtonLabel, setButtonLoading } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
-import { element, button, createSkeletonBox } from "./ui/dom.js";
+import { element, button, createSkeletonBox, createSkeletonLine } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
 import {
   acquireWorkspaceInertLock,
@@ -71,12 +71,6 @@ function facts(row, status, started) {
   return line;
 }
 
-function makeTaskSkelLine(kind, width) {
-  const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
-  if (node.style) node.style.width = width;
-  node.setAttribute("aria-hidden", "true");
-  return node;
-}
 function createTaskDetailSkeleton() {
   // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取任务详情使用整行整块纯骨架，不显示重复的“正在读取…”文字；
   // 骨架节点全部使用独立 task-detail-skeleton-* 类名，不复用正式详情语义类名以免影响查询与状态判定。
@@ -85,7 +79,7 @@ function createTaskDetailSkeleton() {
   root.hidden = true;
   const sum = element("div", "task-detail-skeleton-summary");
   const name = element("div", "task-detail-skeleton-name");
-  name.append(makeTaskSkelLine("h2", "76%"));
+  name.append(createSkeletonLine("76%", "h2"));
   const meta = element("div", "task-detail-skeleton-meta");
   const factsWrap = element("div", "task-detail-skeleton-facts");
   factsWrap.append(createSkeletonBox("52px", "13px"), createSkeletonBox("36px", "13px"), createSkeletonBox("104px", "13px"));

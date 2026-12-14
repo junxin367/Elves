@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^stepCalendarMonth$
+        regex: ^(createDateTimeArrowOpenKeyHandler|stepCalendarMonth)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^stepCalendarMonth$
+        regex: ^(createDateTimeArrowOpenKeyHandler|stepCalendarMonth)$

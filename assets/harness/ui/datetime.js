@@ -189,6 +189,16 @@ function dispatchValueChange(trigger, state) {
   }
 }
 
+function createDateTimeArrowOpenKeyHandler(trigger) {
+  return event => {
+    if (trigger.disabled || event.isComposing) return;
+    if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      if (activeDateTimePicker?.trigger !== trigger) openDateTimePicker(trigger);
+    }
+  };
+}
+
 function syncExpandedState(trigger, state, expanded, controlsId = "") {
   const flag = expanded ? "true" : "false";
   setAttr(trigger, "aria-expanded", flag);
@@ -886,13 +896,7 @@ export function createDateTimePicker({
       iconButton.onfocus = onIconFocus;
     }
 
-    iconButton.onkeydown = event => {
-      if (state.disabled || event.isComposing) return;
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault();
-        if (activeDateTimePicker?.trigger !== trigger) openDateTimePicker(trigger);
-      }
-    };
+    iconButton.onkeydown = createDateTimeArrowOpenKeyHandler(trigger);
 
     trigger.append(inputNode, iconButton);
     trigger.focus = options => inputNode.focus?.(options);
@@ -907,13 +911,7 @@ export function createDateTimePicker({
     const glyph = icon("calendar");
     glyph.className = mergeClassList(glyph.className || "ui-icon", ["ui-datetime-icon"]);
     trigger.append(valueNode, glyph);
-    trigger.onkeydown = event => {
-      if (trigger.disabled || event.isComposing) return;
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault();
-        if (activeDateTimePicker?.trigger !== trigger) openDateTimePicker(trigger);
-      }
-    };
+    trigger.onkeydown = createDateTimeArrowOpenKeyHandler(trigger);
     state.valueNode = valueNode;
   }
 

@@ -7,7 +7,7 @@ import { createBadge, setBadgeVariant } from "../ui/badge.js";
 import { createButton, setButtonLoading } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeInvalid, setDateTimePresets, setDateTimeValue } from "../ui/datetime.js";
 import { confirmAction } from "../ui/dialog.js";
-import { button, createSkeletonBox, element, reconcileDomChildren } from "../ui/dom.js";
+import { button, createSkeletonBox, createSkeletonLine, element, reconcileDomChildren } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createSearchInput, createTextarea, createTextInput } from "../ui/input.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
@@ -2078,19 +2078,13 @@ export function mountScheduledTasksPage(root) {
 
   function renderTaskSkeletons() {
     // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次无任务读取时渲染 3 张等高整卡纯骨架，不再渲染虚线文字占位块。
-    const makeSkelLine = (kind, width) => {
-      const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
-      if (node.style) node.style.width = width;
-      node.setAttribute("aria-hidden", "true");
-      return node;
-    };
     taskNodes.clear();
     const rows = ["42%", "36%", "46%"].map(titleWidth => {
       const row = element("article", "scheduled-row scheduled-row-skeleton");
       row.setAttribute("aria-hidden", "true");
       const head = element("div", "scheduled-row-head");
       const rowTitle = element("div", "scheduled-row-title");
-      rowTitle.append(createSkeletonBox("24px", "24px"), makeSkelLine("title", titleWidth), createSkeletonBox("56px", "22px", "ui-skel--pill"));
+      rowTitle.append(createSkeletonBox("24px", "24px"), createSkeletonLine(titleWidth, "title"), createSkeletonBox("56px", "22px", "ui-skel--pill"));
       const controls = element("div", "scheduled-row-actions");
       controls.append(
         createSkeletonBox("60px", "32px"),
@@ -2101,10 +2095,10 @@ export function mountScheduledTasksPage(root) {
       head.append(rowTitle, controls);
       const body = element("div", "scheduled-row-body");
       const prompt = element("p", "scheduled-row-prompt");
-      prompt.append(makeSkelLine("sm", "82%"));
+      prompt.append(createSkeletonLine("82%", "sm"));
       body.append(prompt);
       const meta = element("div", "scheduled-row-meta");
-      meta.append(makeSkelLine("sm", "180px"), makeSkelLine("sm", "160px"));
+      meta.append(createSkeletonLine("180px", "sm"), createSkeletonLine("160px", "sm"));
       row.append(head, body, meta);
       return row;
     });

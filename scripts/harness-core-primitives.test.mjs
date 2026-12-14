@@ -21,6 +21,7 @@ import { createReaderTransitionFilter } from "../assets/harness/session-tools/re
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
 import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
 import { stepCalendarMonth } from "../assets/harness/ui/datetime.js";
+import { maskAccountEmail } from "../assets/harness/format.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -5205,5 +5206,24 @@ test("action-guards：发送、排队与运行中引导共用忙碌/设置保存
   ];
   for (const { fn, patch, expectedCode } of cases) {
     assert.equal(fn({ ...base, ...patch }).code, expectedCode);
+  }
+});
+
+test("[ARCH-R45] format.js::maskAccountEmail 表驱动边界校验", () => {
+  const cases = [
+    ["alice@example.com", "ali***@example.com"],
+    ["  bob@corp.io  ", "bob***@corp.io"],
+    ["ab@x.cn", "ab***@x.cn"],
+    ["@domain.test", "***@domain.test"],
+    ["a@b@domain.test", "a@b***@domain.test"],
+    ["😀😁😂😃@emoji.dev", "😀😁😂***@emoji.dev"],
+    ["plain-account", "plain-account"],
+    ["  ", ""],
+    [null, ""],
+    [undefined, ""],
+    [12345, ""],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(maskAccountEmail(input), expected);
   }
 });

@@ -3,6 +3,7 @@
 import { element } from "../../ui/dom.js";
 import { stripGoalSentinelForDisplay } from "../../markdown.js";
 import { icon } from "../../ui/icons.js";
+import { nowMs, prefersReducedMotion } from "../../ui/motion.js";
 import { markTrackedScrollersHiddenIn, restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { scheduleMessages } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
@@ -20,12 +21,6 @@ const COMMAND_GROUP_TITLE_CLEANUP_MS = 200;
 const COMMAND_GROUP_ICON_CLEANUP_MS = 160;
 const COMMAND_GROUP_DWELL_EPSILON_MS = 12;
 
-function transitionNowMs() {
-  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
-}
-function commandGroupReducedMotion() {
-  return typeof globalThis.matchMedia === "function" && globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches === true;
-}
 function commandGroupPageHidden() {
   return typeof document !== "undefined" && document.hidden === true;
 }
@@ -105,7 +100,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
       applyPresentation(presentation, { animate = false, inlineStream = false } = {}) {
         const prev = state.committed;
         const active = presentation.active === true;
-        const reduced = commandGroupReducedMotion() || commandGroupPageHidden() || typeof setTimeout !== "function";
+        const reduced = prefersReducedMotion() || commandGroupPageHidden() || typeof setTimeout !== "function";
         const useFade = animate && !inlineStream && !reduced && !!prev && group.isConnected !== false;
         const groupClass = `command-group${active ? " running" : ""}${presentation.thinking ? " thinking-group" : ""}`;
         if (group.className !== groupClass) group.className = groupClass;
@@ -190,11 +185,11 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
         state.idleGapKey = "";
         state.idleGapSince = 0;
         // 同条思考流式追加沿用该思考项的起始停留时间，避免结束思考后切到下一工具被多余拖延。
-        if (!inlineStream || !state.committedAt) state.committedAt = transitionNowMs();
+        if (!inlineStream || !state.committedAt) state.committedAt = nowMs();
       },
       schedulePresentation(target, gapKey = "") {
         const prev = state.committed;
-        const bypass = commandGroupReducedMotion() || commandGroupPageHidden() || typeof setTimeout !== "function";
+        const bypass = prefersReducedMotion() || commandGroupPageHidden() || typeof setTimeout !== "function";
         // 首帧、终态收敛（active=false）或降级模式直接落定，不引入延迟。
         if (bypass || !prev || !target.active) {
           state.clearPendingTimer();
@@ -226,7 +221,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           state.applyPresentation(target, { animate: false, inlineStream: true });
           return;
         }
-        const now = transitionNowMs();
+        const now = nowMs();
         const elapsed = Math.max(0, now - state.committedAt);
         let waitMs = Math.max(0, WORK_SUMMARY_MIN_DWELL_MS - elapsed);
         if (target.kind === "idle-gap-thinking") {
@@ -262,7 +257,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
             const next = state.pendingPresentation;
             state.pendingPresentation = null;
             if (!next || !group.isConnected) return;
-            state.applyPresentation(next, { animate: !commandGroupPageHidden() && !commandGroupReducedMotion() });
+            state.applyPresentation(next, { animate: !commandGroupPageHidden() && !prefersReducedMotion() });
           }, waitMs);
         }
       },

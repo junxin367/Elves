@@ -6,7 +6,7 @@
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { createCheckbox } from "../../ui/checkbox.js";
-import { button, createSkeletonBox, element } from "../../ui/dom.js";
+import { button, createSkeletonBox, createSkeletonLine, element } from "../../ui/dom.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { createActionInput, createTextInput } from "../../ui/input.js";
@@ -388,17 +388,11 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
 
   // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取渲染与表单 1:1 等高的整块纯骨架（含标签与表头，不半实半虚），
   // 并在骨架态与锁宽保存态均不在底栏重复显示“正在读取…/正在保存…”文案。
-  const makeSkelLine = (width, kind = "sm") => {
-    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
-    if (node.style) node.style.width = width;
-    node.setAttribute("aria-hidden", "true");
-    return node;
-  };
   const skeletonForm = element("div", "instance-api-skeleton-form");
   skeletonForm.setAttribute("aria-hidden", "true");
   const skelName = element("div", "instance-api-field");
   const skelNameLabel = element("div", "instance-api-field-label");
-  skelNameLabel.append(makeSkelLine("40px"));
+  skelNameLabel.append(createSkeletonLine("40px"));
   const skelNameErr = element("p", "instance-api-field-error is-reserved");
   skelNameErr.hidden = true;
   skelName.append(skelNameLabel, createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }), skelNameErr);
@@ -406,7 +400,7 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
   for (const w of ["82px", "56px"]) {
     const col = element("div", "instance-api-field");
     const rowLabel = element("div", "instance-api-field-label-row");
-    rowLabel.append(makeSkelLine(w));
+    rowLabel.append(createSkeletonLine(w));
     const colErr = element("p", "instance-api-field-error is-reserved");
     colErr.hidden = true;
     col.append(rowLabel, createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }), colErr);
@@ -414,10 +408,10 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
   }
   const skelModelSection = element("section", "instance-api-model-section");
   const skelModelHead = element("div", "instance-api-heading-skeleton");
-  skelModelHead.append(makeSkelLine("64px"), createSkeletonBox("76px", "36px", "ui-skel--ctrl", { display: "block" }));
+  skelModelHead.append(createSkeletonLine("64px"), createSkeletonBox("76px", "36px", "ui-skel--ctrl", { display: "block" }));
   const skelTable = element("div", "instance-api-skeleton-table");
   const skelHeaderRow = element("div", "instance-api-skeleton-row");
-  for (const w of ["66px", "76px", "62px"]) skelHeaderRow.append(makeSkelLine(w));
+  for (const w of ["66px", "76px", "62px"]) skelHeaderRow.append(createSkeletonLine(w));
   skelTable.append(skelHeaderRow);
   const skeletonRowCount = isClaude ? 4 : 3;
   for (let i = 0; i < skeletonRowCount; i++) {

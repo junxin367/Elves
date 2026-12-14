@@ -15,3 +15,7 @@ invalid:
   - 'export { nowMs };'
   - 'export { getNow as nowMs };'
   - 'export { getNow as canAnimateMotion } from "./ui/motion.js";'
+  - 'function commandGroupReducedMotion() { return false; }'
+  - 'function transitionNowMs() { return Date.now(); }'
+  - 'export { commandGroupReducedMotion };'
+  - 'export { transitionNowMs };'

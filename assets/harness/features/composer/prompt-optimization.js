@@ -6,7 +6,7 @@ import { isAndroidContainer } from "../../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../../display-labels.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { confirmAction, createModalDialog } from "../../ui/dialog.js";
-import { createSkeletonBox, element } from "../../ui/dom.js";
+import { createSkeletonBox, createSkeletonLine, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
@@ -182,28 +182,22 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
   // 遵循 DESIGN.md 第 26/28/31.1/49 条与用户确认效果稿：
   // 1) 首读即展示与最终表单 1:1 等高的纯骨架（2×2 四个 240px Select 骨架 + 跨整行上下文开关骨架 + 提示词区骨架）；
   // 2) 状态提示归入底栏左侧顶对齐、保存按钮锁宽 Loading，不重复写“正在读取/正在保存…”。
-  const skelLine = (width, kind = "sm") => {
-    const node = element("span", `ui-skel-line ui-skel-line--${kind}`);
-    if (node.style) node.style.width = width;
-    node.setAttribute("aria-hidden", "true");
-    return node;
-  };
   const skeleton = element("div", "prompt-optimization-settings-skeleton");
   skeleton.setAttribute("aria-hidden", "true");
   const skelGrid = element("div", "prompt-optimization-settings-grid");
   for (const w of ["52px", "34px", "52px", "52px"]) {
     const cell = element("div", "prompt-optimization-settings-field");
     // 与 style.css 中提示词优化弹窗 4 个 Select 的 240px（--settings-model-width）特殊宽度共用规则，不写行内 100%。
-    cell.append(skelLine(w), createSkeletonBox("", "", "ui-skel--ctrl"));
+    cell.append(createSkeletonLine(w), createSkeletonBox("", "", "ui-skel--ctrl"));
     skelGrid.append(cell);
   }
   const skelContextRow = element("div", "prompt-optimization-context-row");
-  skelContextRow.append(skelLine("156px"), createSkeletonBox("34px", "20px", "ui-skel--switch"));
+  skelContextRow.append(createSkeletonLine("156px"), createSkeletonBox("34px", "20px", "ui-skel--switch"));
   skelGrid.append(skelContextRow);
   const skelPrompt = element("div", "prompt-optimization-settings-prompt");
   const skelPromptHead = element("div", "prompt-optimization-prompt-heading");
   // 右侧与真实 size="sm"（32px）的「恢复默认」按钮等高，防止骨架替换为正文时下方文本域跳动。
-  skelPromptHead.append(skelLine("96px"), createSkeletonBox("64px", "32px"));
+  skelPromptHead.append(createSkeletonLine("96px"), createSkeletonBox("64px", "32px"));
   const skelArea = element("div", "prompt-optimization-settings-skeleton-textarea");
   for (const w of ["88%", "76%", "62%", "70%"]) skelArea.append(createSkeletonBox(w, "12px"));
   skelPrompt.append(skelPromptHead, skelArea);

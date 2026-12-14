@@ -18,6 +18,7 @@ import {
   formatQuotaResetDetailed,
   formatTokenCount,
   isValidNonNegativeNumber,
+  maskAccountEmail,
 } from "../../format.js";
 import { api } from "../api.js";
 import { composerMetricNumber, fitComposerMetrics } from "./metrics.js";
@@ -241,11 +242,6 @@ function claudeUsageAccount(value) {
   const email = typeof value?.accountEmail === "string" ? value.accountEmail.trim() : "";
   // 用户要求弹窗顶部显示对应 Claude 实例已登录的邮箱；缓存或旧客户端返回异常值时不直接展示。
   return email && email.length <= 320 && email.includes("@") && !/[\s\u0000-\u001f\u007f]/u.test(email) ? email : "";
-}
-function claudeUsageMaskAccount(account) {
-  const at = account.lastIndexOf("@");
-  // 用户指定默认脱敏：@ 前仅保留前 3 个字符并固定追加 3 个 *，域名保持完整。
-  return at < 0 ? account : `${[...account.slice(0, at)].slice(0, 3).join("")}***${account.slice(at)}`;
 }
 function claudeUsageWindowFullCompact(window) {
   return window?.short || (window?.key === "sevenDay" ? "7d" : window?.key === "fiveHour" ? "5h" : "");
@@ -824,7 +820,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
     reveal.setAttribute("aria-controls", titleText.id);
     const updateAccount = () => {
       const visible = tip.accountVisible === true;
-      const displayed = visible ? account : claudeUsageMaskAccount(account);
+      const displayed = visible ? account : maskAccountEmail(account);
       const action = visible ? "隐藏完整邮箱" : "显示完整邮箱";
       titleText.textContent = displayed;
       titleText.title = displayed;
@@ -975,7 +971,7 @@ function renderClaudeUsage() {
     // 用户要求默认脱敏同时覆盖底部按钮的读屏文本，不能只在弹层视觉上隐藏完整邮箱。
     trigger.setAttribute(
       "aria-label",
-      `${brandName} ${account ? `登录账号 ${claudeUsageMaskAccount(account)}，` : "账号信息，"}${groupText}${historical ? "上次记录，" : ""}${windows.map(window => `${window.short} ${window.remaining}%`).join("，")}，查看重置时间`,
+      `${brandName} ${account ? `登录账号 ${maskAccountEmail(account)}，` : "账号信息，"}${groupText}${historical ? "上次记录，" : ""}${windows.map(window => `${window.short} ${window.remaining}%`).join("，")}，查看重置时间`,
     );
   }
   renderClaudeUsageTip(windows);

@@ -51,6 +51,13 @@ export function createSkeletonBox(width = "", height = "", extraClass = "", { di
   node.setAttribute("aria-hidden", "true");
   return node;
 }
+export function createSkeletonLine(width = "", kind = "sm", extraClass = "") {
+  const baseClass = `ui-skel-line ui-skel-line--${kind}`;
+  const node = element("span", extraClass ? `${baseClass} ${extraClass}` : baseClass);
+  if (node.style && width) node.style.width = width;
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}
 // 原位对账容器子节点：删除不在 desired 中的旧节点，仅对位置不一致的节点调用 insertBefore，
 // 保留既有 DOM 节点引用以避免无差别 replaceChildren() 破坏悬停态与按钮 150ms 过渡；
 // 未实现 insertBefore/removeChild 的降级容器退回 replaceChildren。

@@ -49,3 +49,7 @@ invalid:
   - 'export { formatMediaTime } from "./format.js";'
   - 'export { videoTime };'
   - 'export { foo as formatTime } from "./format.js";'
+  - 'function maskAccountEmail(account) { return account; }'
+  - 'function claudeUsageMaskAccount(account) { return account; }'
+  - 'export { maskAccountEmail } from "./format.js";'
+  - 'export { claudeUsageMaskAccount };'

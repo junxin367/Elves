@@ -11,3 +11,5 @@ invalid:
   - 'export { stepCalendarMonth } from "./datetime.js";'
   - 'export { shiftMonth as stepCalendarMonth };'
   - 'export { shiftMonth as stepCalendarMonth } from "./datetime.js";'
+  - 'function createDateTimeArrowOpenKeyHandler(trigger) { return () => trigger; }'
+  - 'export { createDateTimeArrowOpenKeyHandler };'
