@@ -48,7 +48,7 @@ pub(crate) fn local_claude_home_dir() -> anyhow::Result<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn local_process_identity_created(pid: u32) -> Option<u64> {
-    sdk::local_host::process_identity(pid).map(|(created, _)| created)
+    elves_core::process::process_identity(pid).map(|(created, _)| created)
 }
 
 // 本机 Windows Claude 原生文件系统、历史读取、占用检测与目录信任实现，零 Python / WSL 依赖。

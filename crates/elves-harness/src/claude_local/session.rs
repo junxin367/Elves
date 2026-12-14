@@ -9,12 +9,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
+use elves_core::process::process_identity;
 use elves_protocol_types::{FrameMapMut, LocalIntentRef};
 use fs2::FileExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::super::sdk::local_host::{process_identity, terminate_process_tree};
+use super::super::sdk::local_host::terminate_process_tree;
 use super::history::{
     NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
     REMOTE_IMAGES_TOTAL_LIMIT, ROW_LINK_LIMIT, after_delivery_intent, is_valid_agent_id,

@@ -1,0 +1,12 @@
+id: rust-lock-open-in-windows
+valid:
+  - 'use crate::open_in::windows::{build_wsl_terminal_script_args, cleanup_stale_signal_files, push_wsl_exit_signal_trap_lines};'
+  - 'fn run(dir: &Path) { crate::open_in::windows::cleanup_stale_signal_files(dir); }'
+  - 'fn cleanup_stale_signal_files_for_test() {}'
+invalid:
+  - 'fn cleanup_stale_signal_files(dir: &Path) {}'
+  - 'pub(crate) fn cleanup_stale_signal_files(dir: &Path) {}'
+  - 'fn cleanup_stale_login_signals(dir: &Path) {}'
+  - 'fn cleanup_stale_onboarding_signals(dir: &Path) {}'
+  - 'fn push_wsl_exit_signal_trap_lines() {}'
+  - 'pub(crate) fn build_wsl_terminal_script_args() {}'

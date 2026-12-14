@@ -51,7 +51,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 终端打开命令构造、释放校验与图标辅助 | `rust-lock-open-in` | `crates/elves-harness/src/open_in.rs`：`build_local_or_wsl_cli_launch`、`ensure_terminal_release_allowed`、`explorer_icon`、`format_cli_window_title`、`open_agy_onboarding`、`wsl_icon` |
 | 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL） | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path` |
 | 缓存冷却剩余重试毫秒计算 | `rust-lock-cache` | `crates/elves-harness/src/cache.rs`：`retry_after_ms`（同时锁定已删除旧名 `claude_retry_after_ms`、`quota_retry_after_ms` 防复活） |
-| CLI / ACP 严格三段 SemVer 版本号提取 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`（同时锁定已删除旧名 `parse_cli_semver` 防复活） |
+| CLI / ACP 严格三段 SemVer 版本号提取与非交互子进程限长读取及超时输出收集 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`、`read_limited_async`、`collect_child_output_with_timeout`（附 `ChildOutputOutcome`、`ChildOutputError`；同时锁定已删除旧名 `parse_cli_semver` 防复活；旧名 `read_limited` 因表外 `apps/elves/src-tauri/src/resource_cache.rs` 仍有不同语义的同步文件读取函数暂未纳入正则） |
 | HTTP 4xx/5xx 状态码 JSON 值解析、等待态 `activeFlags` 判定、内存轮次切片单轮项定位与只读子代理模型列表响应构造 | `rust-lock-service-history` | `crates/elves-harness/src/service_history.rs`：`parse_http_status_value`、`status_has_waiting_active_flags`、`resolve_turn_items_from_slice`、`build_subagent_models_response`（附 `TurnItemsMessages`；同时锁定已删除旧名 `waiting_on_user` 防复活） |
 | 按键分片异步互斥锁获取（`Mutex<HashMap<String, Arc<Mutex<()>>>>` 按键复用） | `rust-lock-keyed-locks` | `crates/elves-harness/src/keyed_locks.rs`：`keyed_lock`（同时锁定已删除旧名 `thread_lock`、`rename_lock` 防复活；`lock` 名称过短且 `antigravity/mod.rs` 等处存在表外同名方法，暂不纳入正则） |
 | UTF-16LE 字节流解码（去可选 BOM、忽略奇数尾字节、保留末尾 `\0`） | `rust-lock-wsl-python` | `crates/elves-harness/src/wsl_python.rs`：`decode_utf16le_bytes` |
@@ -177,6 +177,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 主工作区与独立文件预览窗共用图片灯箱预览器（加载态、15 秒超时守卫、错误缺省态、缩放与关闭清理） | `js-lock-workspace-preview` | `assets/harness/workspace-preview.js`：`openImagePreviewDialog`（同时锁定已删除旧名 `previewImage` 防复活） |
 | Claude 会话模型、思考深度与权限模式回写 | `rust-lock-claude-commands` | `crates/elves-harness/src/claude/commands.rs`：`persist_conversation_model_settings` |
 | Antigravity 跳过全量重读路径的尾读与回退水位清理 | `rust-lock-antigravity-occupancy-sync` | `crates/elves-harness/src/antigravity/occupancy_sync.rs`：`refresh_tail_and_clear_rewind_without_full_read` |
+| Windows 存活进程身份（创建时间与完整镜像路径）防 PID 复用校验与 ToolHelp 子孙进程树枚举 | `rust-lock-elves-core-process` | `crates/elves-core/src/process.rs`：`process_identity`、`descendant_process_ids` |
+| Windows 终端登录/引导信号目录 6 小时过期清理、WSL 退出信号原子写入 trap 块生成与 WSL 终端脚本参数校验构造 | `rust-lock-open-in-windows` | `crates/elves-harness/src/open_in/windows.rs`：`cleanup_stale_signal_files`、`push_wsl_exit_signal_trap_lines`、`build_wsl_terminal_script_args`（同时锁定已删除旧名 `cleanup_stale_login_signals`、`cleanup_stale_onboarding_signals` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

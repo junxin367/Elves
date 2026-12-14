@@ -150,7 +150,7 @@ pub(crate) fn running_for_settings() -> Option<PrivateServer> {
 fn running_from(manifest: &Path, codex_home: &Path) -> Option<PrivateServer> {
     let bytes = std::fs::read(manifest).ok()?;
     let server: PrivateServer = serde_json::from_slice(&bytes).ok()?;
-    let (created, image) = process_identity(server.process_id)?;
+    let (created, image) = elves_core::process::process_identity(server.process_id)?;
     (created == server.process_created
         && same_file(&image, &server.cli_path)
         && same_file(&server.codex_home, codex_home))
@@ -310,7 +310,8 @@ async fn start_once(
         };
     };
     let identity = ready.and_then(|()| {
-        process_identity(process_id).context("无法核对 Elves 私有 Codex 服务进程身份")
+        elves_core::process::process_identity(process_id)
+            .context("无法核对 Elves 私有 Codex 服务进程身份")
     });
     let (process_created, _) = match identity {
         Ok(identity) => identity,
@@ -351,8 +352,8 @@ async fn start_once(
 pub(crate) fn stop(server: &PrivateServer) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
-        let descendants = descendant_process_ids(server.process_id);
-        if process_identity(server.process_id)
+        let descendants = elves_core::process::descendant_process_ids(server.process_id);
+        if elves_core::process::process_identity(server.process_id)
             .is_some_and(|(created, _)| created == server.process_created)
         {
             anyhow::ensure!(
@@ -382,7 +383,7 @@ pub(crate) fn stop(server: &PrivateServer) -> anyhow::Result<()> {
 
 /// 记录的私有服务进程是否仍在运行（PID + 创建时间一致）。
 pub(crate) fn alive(server: &PrivateServer) -> bool {
-    process_identity(server.process_id)
+    elves_core::process::process_identity(server.process_id)
         .is_some_and(|(created, _)| created == server.process_created)
 }
 
@@ -736,49 +737,6 @@ fn stderr_tail(codex_home: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn process_identity(process_id: u32) -> Option<(u64, PathBuf)> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
-    use windows::core::PWSTR;
-    const STILL_ACTIVE: u32 = 259;
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
-        let mut created = FILETIME::default();
-        let mut exited = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        let mut code = 0u32;
-        let mut buffer = vec![0u16; 32768];
-        let mut size = buffer.len() as u32;
-        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok()
-            && GetExitCodeProcess(handle, &mut code).is_ok()
-            && code == STILL_ACTIVE
-            && QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &mut size,
-            )
-            .is_ok();
-        let _ = CloseHandle(handle);
-        ok.then(|| {
-            (
-                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
-                PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])),
-            )
-        })
-    }
-}
-
-#[cfg(not(windows))]
-fn process_identity(_process_id: u32) -> Option<(u64, PathBuf)> {
-    None
-}
-
-#[cfg(windows)]
 fn terminate_same_process(process_id: u32, created: u64) -> bool {
     use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
@@ -794,7 +752,8 @@ fn terminate_same_process(process_id: u32, created: u64) -> bool {
             process_id,
         ) else {
             // 进程已在 OpenProcess 前退出或 PID 被复用为其他进程时视为已停止。
-            return !process_identity(process_id).is_some_and(|(c, _)| c == created);
+            return !elves_core::process::process_identity(process_id)
+                .is_some_and(|(c, _)| c == created);
         };
         let mut start = FILETIME::default();
         let mut end = FILETIME::default();
@@ -877,27 +836,6 @@ pub(crate) fn non_conhost_descendant_count(root: u32) -> usize {
         let _ = root;
         0
     }
-}
-
-#[cfg(windows)]
-fn descendant_process_ids(root: u32) -> Vec<u32> {
-    let processes = elves_core::windows_integration::enumerate_processes();
-    let mut found = Vec::new();
-    let mut parents = std::collections::HashSet::from([root]);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for process in &processes {
-            if parents.contains(&process.parent_process_id)
-                && process.process_id != root
-                && parents.insert(process.process_id)
-            {
-                found.push(process.process_id);
-                changed = true;
-            }
-        }
-    }
-    found
 }
 
 #[cfg(test)]

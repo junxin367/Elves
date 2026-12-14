@@ -39,7 +39,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::acp::EnvConfig;
 pub(crate) use super::quota_tui::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
@@ -514,22 +513,6 @@ fn update_command(config: &EnvConfig) -> anyhow::Result<tokio::process::Command>
     }
 }
 
-async fn read_limited(mut reader: impl AsyncRead + Unpin) -> String {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            // 超出上限后继续读空管道，避免子进程因管道写满而卡住。
-            Ok(n) => {
-                let room = OUTPUT_LIMIT.saturating_sub(out.len());
-                out.extend_from_slice(&chunk[..n.min(room)]);
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// 把 `agy update` 的输出归类。只认官方文案；其他情况一律按失败处理并带上最后一行输出。
 pub(super) fn classify_update_output(output: &str, exited_ok: bool) -> UpdateOutcome {
     let lower = output.to_lowercase();
@@ -667,41 +650,24 @@ async fn run_update_inner(
             .context("无法启动 agy update")
             .map_err(UpdateInnerError::Failed)?
     };
-    let stdout = child
-        .stdout
-        .take()
-        .context("agy update stdout 不可用")
-        .map_err(UpdateInnerError::Failed)?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("agy update stderr 不可用")
-        .map_err(UpdateInnerError::Failed)?;
-    let finished = tokio::time::timeout(UPDATE_TIMEOUT, async {
-        let (out, err) = tokio::join!(read_limited(stdout), read_limited(stderr));
-        let status = child.wait().await?;
-        let combined = [out.trim(), err.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow::Ok((combined, status.success()))
-    })
-    .await;
-    match finished {
-        Ok(result) => {
-            let (output, exited_ok) = result.map_err(UpdateInnerError::Failed)?;
-            let outcome = classify_update_output(&output, exited_ok);
+    use crate::instance_settings::runtime::{
+        ChildOutputError, ChildOutputOutcome, collect_child_output_with_timeout,
+    };
+
+    match collect_child_output_with_timeout(&mut child, "agy update", UPDATE_TIMEOUT, OUTPUT_LIMIT)
+        .await
+    {
+        Ok(ChildOutputOutcome::Completed { success, output }) => {
+            let outcome = classify_update_output(&output, success);
             Ok((outcome, output))
         }
-        Err(_) => {
-            let _ = child.start_kill();
-            let msg = format!(
-                "agy update 超过 {} 分钟仍未完成，已取消",
-                UPDATE_TIMEOUT.as_secs() / 60
-            );
-            Ok((UpdateOutcome::Failed(msg.clone()), msg))
+        Ok(ChildOutputOutcome::TimedOut { message }) => {
+            Ok((UpdateOutcome::Failed(message.clone()), message))
         }
+        Err(ChildOutputError::MissingPipe(pipe)) => Err(UpdateInnerError::Failed(anyhow::anyhow!(
+            "agy update {pipe} 不可用"
+        ))),
+        Err(ChildOutputError::WaitFailed(err)) => Err(UpdateInnerError::Failed(err.into())),
     }
 }
 

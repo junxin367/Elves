@@ -932,7 +932,9 @@ fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
     Some(format!("/mnt/{drive}/{rest}"))
 }
 
-fn cleanup_stale_onboarding_signals(dir: &Path) {
+/// 使用 6 小时阈值清理 Windows 终端登录/引导退出信号目录下的过期临时脚本与信号文件，
+/// 避免长时间停留的终端（尤其是逐行重读 `.cmd` 的窗口）被后续操作误删。
+pub(crate) fn cleanup_stale_signal_files(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -953,6 +955,87 @@ fn cleanup_stale_onboarding_signals(dir: &Path) {
         {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// 向 WSL 登录/引导 `.sh` 脚本追加退出信号原子写入 `on_exit` trap 块：
+/// - `cleanup_suffix` 非空（如 `Some(".email")`）时，先清理对应临时辅助文件；
+/// - 仅在尚未显式发信号（`signaled=0`）时，经 `.tmp` 原子替换将 `signal_payload` 写入 `signal_mnt`；
+/// - 按 `trap_signals` 注册陷阱（如 `"EXIT HUP INT TERM"` 同时覆盖直接关窗/Ctrl+C，避免租约或等待轮询悬空；或 `"EXIT"`）。
+pub(crate) fn push_wsl_exit_signal_trap_lines(
+    lines: &mut Vec<String>,
+    signal_mnt: &str,
+    signal_payload: &str,
+    trap_signals: &str,
+    cleanup_suffix: Option<&str>,
+) {
+    lines.push("signaled=0".to_owned());
+    lines.push("on_exit() {".to_owned());
+    if let Some(suffix) = cleanup_suffix {
+        lines.push(format!(
+            "  rm -f '{signal_mnt}{suffix}' 2>/dev/null || true"
+        ));
+    }
+    lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
+    lines.push("    signaled=1".to_owned());
+    lines.push(format!(
+        "    (printf '{signal_payload}\\n' > '{signal_mnt}.tmp' && mv -f '{signal_mnt}.tmp' '{signal_mnt}') 2>/dev/null || true"
+    ));
+    lines.push("  fi".to_owned());
+    lines.push("}".to_owned());
+    lines.push(format!("trap on_exit {trap_signals}"));
+}
+
+/// 校验 WSL 发行版、用户名与可执行文件路径，并构造经 `wsl.exe` + `/bin/bash -l` 启动的参数列表：
+/// - 优先经临时 `.sh` 脚本文件执行（零内联双引号/分号，免疫 `wt.exe` 二次重拼引号破坏）；
+/// - 临时脚本不可用或路径无法映射 `/mnt/<drive>/...` 时，调用 `build_inline` 回落到 `-lc` 内联脚本。
+pub(crate) fn build_wsl_terminal_script_args<S: AsRef<str>>(
+    distribution: &str,
+    user: &str,
+    executable: &str,
+    extra_args: &[S],
+    script_path: Option<&Path>,
+    build_inline: impl FnOnce() -> String,
+) -> Result<Vec<OsString>, ApiError> {
+    use crate::terminal_launch::{WslBashInvocation, build_wsl_login_exec_args};
+
+    let dist = distribution.trim();
+    let wsl_user = user.trim();
+    if dist.is_empty()
+        || dist
+            .chars()
+            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+    {
+        return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
+    }
+    if wsl_user
+        .chars()
+        .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
+    {
+        return Err(ApiError::new(400, "WSL 用户名包含不支持的字符"));
+    }
+    if executable.chars().any(|ch| ch == '"' || ch.is_control()) {
+        return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+    }
+    if let Some(script_mnt) = script_path.and_then(windows_path_to_wsl_mnt) {
+        Ok(build_wsl_login_exec_args(
+            dist,
+            wsl_user,
+            "~",
+            WslBashInvocation::ScriptFile(&script_mnt),
+            executable,
+            extra_args,
+        ))
+    } else {
+        let inline = build_inline();
+        Ok(build_wsl_login_exec_args(
+            dist,
+            wsl_user,
+            "~",
+            WslBashInvocation::InlineCommand(&inline),
+            executable,
+            extra_args,
+        ))
     }
 }
 
@@ -1003,17 +1086,8 @@ fn render_wsl_agy_onboarding_shell(signal_file: Option<&Path>) -> String {
         crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
     )];
     if let Some(ref mnt) = signal_mnt {
-        lines.push("signaled=0".to_owned());
-        lines.push("on_exit() {".to_owned());
-        lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
-        lines.push("    signaled=1".to_owned());
-        lines.push(format!(
-            "    (printf 'done\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
-        ));
-        lines.push("  fi".to_owned());
-        lines.push("}".to_owned());
         // 同时捕获 EXIT / HUP / INT / TERM，避免用户直接关闭终端窗口或 Ctrl+C 中断时漏写 .done 导致 helper 租约悬空满 5 分钟。
-        lines.push("trap on_exit EXIT HUP INT TERM".to_owned());
+        push_wsl_exit_signal_trap_lines(&mut lines, mnt, "done", "EXIT HUP INT TERM", None);
     }
     lines.push("echo \"正在启动 Antigravity CLI，请按界面提示完成首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，再回到 Elves 点击发送重试。\"".to_owned());
     lines.push("echo \"\"".to_owned());
@@ -1044,9 +1118,8 @@ pub(super) async fn launch_agy_onboarding(
         AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
     };
     use crate::terminal_launch::{
-        BASH_RUN_ARGS_ZERO_DQ, WslBashInvocation, build_wsl_login_exec_args, find_windows_terminal,
-        terminal_foreground_policy, terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe,
-        wt_new_tab_prefix,
+        BASH_RUN_ARGS_ZERO_DQ, find_windows_terminal, terminal_foreground_policy,
+        terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe, wt_new_tab_prefix,
     };
 
     let is_local = config.is_local();
@@ -1096,7 +1169,7 @@ pub(super) async fn launch_agy_onboarding(
     let signal_dir = pick_signal_dir(state_dir.join("onboarding-signals"))
         .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-onboarding-signals")));
     if let Some(ref dir) = signal_dir {
-        cleanup_stale_onboarding_signals(dir);
+        cleanup_stale_signal_files(dir);
     }
     let signal_path = signal_dir
         .as_ref()
@@ -1135,50 +1208,24 @@ pub(super) async fn launch_agy_onboarding(
             (batch.clone(), local_home.clone())
         }
     } else {
-        let dist = config.distribution.trim();
-        let wsl_user = config.user.trim();
-        if dist.is_empty()
-            || dist
-                .chars()
-                .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
-        {
-            if let Some(ref script) = script_path {
-                let _ = std::fs::remove_file(script);
-            }
-            return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
-        }
-        if wsl_user
-            .chars()
-            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
-        {
-            if let Some(ref script) = script_path {
-                let _ = std::fs::remove_file(script);
-            }
-            return Err(ApiError::new(400, "WSL 用户名包含不支持的字符"));
-        }
         let empty_extra: &[&str] = &[];
-        args = if let Some(script_mnt) = script_path.as_deref().and_then(windows_path_to_wsl_mnt) {
-            build_wsl_login_exec_args(
-                dist,
-                wsl_user,
-                "~",
-                WslBashInvocation::ScriptFile(&script_mnt),
-                exe,
-                empty_extra,
-            )
-        } else {
-            let inline = format!(
-                "export {AGY_DISABLE_AUTO_UPDATE_ENV}={AGY_DISABLE_AUTO_UPDATE_VALUE}; {BASH_RUN_ARGS_ZERO_DQ}; echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口并回到 Elves 重试。'; read -r _"
-            );
-            build_wsl_login_exec_args(
-                dist,
-                wsl_user,
-                "~",
-                WslBashInvocation::InlineCommand(&inline),
-                exe,
-                empty_extra,
-            )
-        };
+        args = build_wsl_terminal_script_args(
+            &config.distribution,
+            &config.user,
+            exe,
+            empty_extra,
+            script_path.as_deref(),
+            || {
+                format!(
+                    "export {AGY_DISABLE_AUTO_UPDATE_ENV}={AGY_DISABLE_AUTO_UPDATE_VALUE}; {BASH_RUN_ARGS_ZERO_DQ}; echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口并回到 Elves 重试。'; read -r _"
+                )
+            },
+        )
+        .inspect_err(|_| {
+            if let Some(ref script) = script_path {
+                let _ = std::fs::remove_file(script);
+            }
+        })?;
         (windows_wsl_exe(), local_home.clone())
     };
 
@@ -1222,7 +1269,7 @@ pub(super) async fn launch_agy_onboarding(
     // 后台等待引导终端退出写入信号文件（最长 5 分钟）后释放 helper 租约并仅清理信号文件：
     // 严禁在此处删除 `.cmd`/`.sh` 临时脚本，因为 Windows `cmd.exe` 按偏移逐行重读批处理，
     // 收到 `.done` 时终端仍停在 `pause`（或 5 分钟超时时 `agy` 仍在运行），提前删脚本会导致批处理报“找不到批处理文件”；
-    // 临时脚本统一由 `cleanup_stale_onboarding_signals` 的 6 小时过期策略回收（与登录终端一致）。
+    // 临时脚本统一由 `cleanup_stale_signal_files` 的 6 小时过期策略回收（与登录终端一致）。
     tokio::spawn(async move {
         let _lease = lease;
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -1709,5 +1756,111 @@ mod tests {
         .wait_foreground();
         eprintln!("前台确认: {}", outcome.foreground);
         assert!(outcome.foreground, "启动成功但前台验收尚未通过");
+    }
+
+    #[test]
+    fn push_wsl_exit_signal_trap_lines_preserves_signal_and_cleanup_variants() {
+        let mnt = "/mnt/c/Users/dev/.elves/signals/agy.done";
+        for (payload, trap_signals, cleanup_suffix, expect_cleanup) in [
+            ("done", "EXIT HUP INT TERM", None, false),
+            ("ok", "EXIT HUP INT TERM", None, false),
+            ("fail", "EXIT", None, false),
+            ("fail", "EXIT", Some(".email"), true),
+        ] {
+            let mut lines = Vec::new();
+            push_wsl_exit_signal_trap_lines(&mut lines, mnt, payload, trap_signals, cleanup_suffix);
+            let mut expected = vec!["signaled=0".to_owned(), "on_exit() {".to_owned()];
+            if expect_cleanup {
+                expected.push(format!("  rm -f '{mnt}.email' 2>/dev/null || true"));
+            }
+            expected.extend([
+                "  if [ \"$signaled\" -eq 0 ]; then".to_owned(),
+                "    signaled=1".to_owned(),
+                format!(
+                    "    (printf '{payload}\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
+                ),
+                "  fi".to_owned(),
+                "}".to_owned(),
+                format!("trap on_exit {trap_signals}"),
+            ]);
+            assert_eq!(lines, expected, "payload={payload} trap={trap_signals}");
+        }
+    }
+
+    #[test]
+    fn build_wsl_terminal_script_args_validates_inputs_and_selects_invocation() {
+        let mut inline_called = false;
+        let script_args = build_wsl_terminal_script_args(
+            " wsl-elves-us ",
+            " elves-test ",
+            "/home/elves-test/.local/bin/agy",
+            &["acp", "--login"],
+            Some(Path::new(r"C:\Users\dev\.elves\login.sh")),
+            || {
+                inline_called = true;
+                "inline-fallback".to_owned()
+            },
+        )
+        .unwrap();
+        assert!(!inline_called);
+        let script_strs: Vec<String> = script_args
+            .iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert!(script_strs.contains(&"/mnt/c/Users/dev/.elves/login.sh".to_owned()));
+        assert!(script_strs.contains(&"acp".to_owned()));
+        assert!(script_strs.contains(&"--login".to_owned()));
+
+        let inline_args = build_wsl_terminal_script_args(
+            "wsl-elves-us",
+            "",
+            "/usr/bin/agy",
+            &[] as &[&str],
+            None,
+            || "echo inline-ok".to_owned(),
+        )
+        .unwrap();
+        let inline_strs: Vec<String> = inline_args
+            .iter()
+            .map(|item| item.to_string_lossy().into_owned())
+            .collect();
+        assert!(inline_strs.contains(&"-lc".to_owned()));
+        assert!(inline_strs.contains(&"echo inline-ok".to_owned()));
+
+        for (dist, user, exe, expected_msg) in [
+            ("", "u", "/bin/agy", "WSL 发行版名称包含不支持的字符"),
+            (
+                "bad;dist",
+                "u",
+                "/bin/agy",
+                "WSL 发行版名称包含不支持的字符",
+            ),
+            (
+                "bad\"dist",
+                "u",
+                "/bin/agy",
+                "WSL 发行版名称包含不支持的字符",
+            ),
+            ("wsl", "bad;user", "/bin/agy", "WSL 用户名包含不支持的字符"),
+            ("wsl", "bad\nuser", "/bin/agy", "WSL 用户名包含不支持的字符"),
+            (
+                "wsl",
+                "u",
+                "/bin/a\"gy",
+                "实例可执行文件路径包含不支持的字符",
+            ),
+            (
+                "wsl",
+                "u",
+                "/bin/a\ngy",
+                "实例可执行文件路径包含不支持的字符",
+            ),
+        ] {
+            let err = build_wsl_terminal_script_args(dist, user, exe, &[] as &[&str], None, || {
+                String::new()
+            })
+            .unwrap_err();
+            assert_eq!(err.message, expected_msg);
+        }
     }
 }

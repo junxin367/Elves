@@ -2013,32 +2013,6 @@ fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn cleanup_stale_login_signals(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    // 使用 6 小时阈值清理旧临时脚本与信号文件，避免长时间停留的登录终端（尤其是逐行读取 .cmd 的窗口）被二次登录误删。
-    let max_age = std::time::Duration::from_secs(6 * 60 * 60);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= max_age);
-        if stale {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn ps_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -2325,16 +2299,13 @@ fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>
     }
     if spec.interactive_agy_onboarding {
         if let Some(ref mnt) = signal_mnt {
-            lines.push("signaled=0".to_owned());
-            lines.push("on_exit() {".to_owned());
-            lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
-            lines.push("    signaled=1".to_owned());
-            lines.push(format!(
-                "    (printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
-            ));
-            lines.push("  fi".to_owned());
-            lines.push("}".to_owned());
-            lines.push("trap on_exit EXIT HUP INT TERM".to_owned());
+            crate::open_in::windows::push_wsl_exit_signal_trap_lines(
+                &mut lines,
+                mnt,
+                "ok",
+                "EXIT HUP INT TERM",
+                None,
+            );
         }
         lines.push(
             "echo \"正在启动 Antigravity CLI，请按界面提示依次完成登录与首次引导；完成后输入 /exit 或按 Ctrl+C 退出并关闭窗口，回到 Elves 将自动刷新状态。\""
@@ -2355,19 +2326,13 @@ fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>
         return lines.join("\n") + "\n";
     }
     if let Some(ref mnt) = signal_mnt {
-        lines.push("signaled=0".to_owned());
-        lines.push("on_exit() {".to_owned());
-        if capture_agy_email {
-            lines.push(format!("  rm -f '{mnt}.email' 2>/dev/null || true"));
-        }
-        lines.push("  if [ \"$signaled\" -eq 0 ]; then".to_owned());
-        lines.push("    signaled=1".to_owned());
-        lines.push(format!(
-            "    (printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
-        ));
-        lines.push("  fi".to_owned());
-        lines.push("}".to_owned());
-        lines.push("trap on_exit EXIT".to_owned());
+        crate::open_in::windows::push_wsl_exit_signal_trap_lines(
+            &mut lines,
+            mnt,
+            "fail",
+            "EXIT",
+            capture_agy_email.then_some(".email"),
+        );
     }
     if capture_agy_email {
         let mnt = signal_mnt.as_deref().unwrap();
@@ -2527,86 +2492,55 @@ fn build_windows_login_launch_request(
     };
     use crate::desktop_launch::{LaunchAction, LaunchRequest};
     use crate::terminal_launch::{
-        BASH_RUN_ARGS_ZERO_DQ, WslBashInvocation, build_wsl_login_exec_args,
-        terminal_foreground_policy, terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe,
-        wt_new_tab_prefix,
+        BASH_RUN_ARGS_ZERO_DQ, terminal_foreground_policy, terminal_owner_exe_names,
+        windows_cmd_exe, windows_wsl_exe, wt_new_tab_prefix,
     };
     use std::ffi::OsString;
 
     let mut args: Vec<OsString> = Vec::new();
     let (direct_program, current_dir) = if !distribution.trim().is_empty() {
-        let dist = distribution.trim();
-        let wsl_user = user.trim();
-        if dist
-            .chars()
-            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
-        {
-            return Err(ApiError::new(400, "WSL 发行版名称包含不支持的字符"));
-        }
-        if wsl_user
-            .chars()
-            .any(|ch| matches!(ch, '"' | ';') || ch.is_control())
-        {
-            return Err(ApiError::new(400, "WSL 用户名包含不支持的字符"));
-        }
-        if spec
-            .executable
-            .chars()
-            .any(|ch| ch == '"' || ch.is_control())
-        {
-            return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
-        }
-        let wsl_exe = windows_wsl_exe();
         // WSL 启动严格经 /bin/bash -l 继承目标发行版登录环境与有效时区，固定在 ~ 目录；
         // 优先经临时 `.sh` 脚本文件执行（零内联双引号/分号，免疫 wt.exe 二次重拼引号破坏）；
         // 若临时目录不可用回落到 `-lc`，使用共享 `BASH_RUN_ARGS_ZERO_DQ` 保持零双引号且不污染 `IFS` / `set -f`。
-        args = if let Some(script_mnt) = login_script.and_then(windows_path_to_wsl_mnt) {
-            build_wsl_login_exec_args(
-                dist,
-                wsl_user,
-                "~",
-                WslBashInvocation::ScriptFile(&script_mnt),
-                &spec.executable,
-                &spec.args,
-            )
-        } else {
-            let (ok_signal_stmt, fail_signal_stmt) = signal_file
-                .and_then(windows_path_to_wsl_mnt)
-                .map(|mnt| {
-                    (
-                        format!(
-                            "(printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
-                        ),
-                        format!(
-                            "(printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
-                        ),
+        args = crate::open_in::windows::build_wsl_terminal_script_args(
+            distribution,
+            user,
+            &spec.executable,
+            &spec.args,
+            login_script,
+            || {
+                let (ok_signal_stmt, fail_signal_stmt) = signal_file
+                    .and_then(windows_path_to_wsl_mnt)
+                    .map(|mnt| {
+                        (
+                            format!(
+                                "(printf 'ok\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
+                            ),
+                            format!(
+                                "(printf 'fail\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true; "
+                            ),
+                        )
+                    })
+                    .unwrap_or_default();
+                let prefix = if spec.disable_agy_auto_update {
+                    format!(
+                        "export {AGY_DISABLE_AUTO_UPDATE_ENV}={AGY_DISABLE_AUTO_UPDATE_VALUE}; "
                     )
-                })
-                .unwrap_or_default();
-            let prefix = if spec.disable_agy_auto_update {
-                format!("export {AGY_DISABLE_AUTO_UPDATE_ENV}={AGY_DISABLE_AUTO_UPDATE_VALUE}; ")
-            } else {
-                String::new()
-            };
-            let script = if spec.interactive_agy_onboarding {
-                format!(
-                    "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; {ok_signal_stmt}echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口。'; read -r _"
-                )
-            } else {
-                format!(
-                    "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录流程已结束，可按回车键关闭窗口。'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; fi; read -r _"
-                )
-            };
-            build_wsl_login_exec_args(
-                dist,
-                wsl_user,
-                "~",
-                WslBashInvocation::InlineCommand(&script),
-                &spec.executable,
-                &spec.args,
-            )
-        };
-        (wsl_exe, local_home.to_path_buf())
+                } else {
+                    String::new()
+                };
+                if spec.interactive_agy_onboarding {
+                    format!(
+                        "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; {ok_signal_stmt}echo ''; echo 'Antigravity CLI 已退出，可按回车键关闭窗口。'; read -r _"
+                    )
+                } else {
+                    format!(
+                        "{prefix}{BASH_RUN_ARGS_ZERO_DQ}; code=$?; echo ''; if [ $code -eq 0 ]; then {ok_signal_stmt}echo '登录流程已结束，可按回车键关闭窗口。'; else {fail_signal_stmt}echo '登录未完成（退出码 '$code'），请查看上方输出后按回车键关闭窗口。'; fi; read -r _"
+                    )
+                }
+            },
+        )?;
+        (windows_wsl_exe(), local_home.to_path_buf())
     } else {
         let cmd_exe = windows_cmd_exe();
         if let Some(batch) = login_script {
@@ -2826,7 +2760,7 @@ pub(super) async fn launch_instance_login(
         let signal_dir = pick_signal_dir(state.controller.state_dir.join("login-signals"))
             .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-login-signals")));
         if let Some(ref dir) = signal_dir {
-            cleanup_stale_login_signals(dir);
+            crate::open_in::windows::cleanup_stale_signal_files(dir);
         }
         let agy_cfg = (target.backend == "antigravity")
             .then(|| target.antigravity_config.clone())

@@ -6,6 +6,7 @@
 //! （由根目录 `clippy.toml` 与 `crates/elves-core/tests/command_policy.rs` 双重门禁校验）。
 
 use std::ffi::OsStr;
+use std::path::PathBuf;
 
 /// 默认后台同步命令构造器：Windows 下在进程创建时配置 `CREATE_NO_WINDOW`，
 /// 确保非交互探测、后台服务、包装进程及普通子进程不弹出或闪现控制台窗口。
@@ -111,5 +112,81 @@ pub fn find_codex_processes() -> Vec<u32> {
 
 #[cfg(not(windows))]
 pub fn find_codex_processes() -> Vec<u32> {
+    Vec::new()
+}
+
+/// 查询存活进程的身份标识（创建时间 FILETIME 64 位值与 Win32 完整可执行文件路径），
+/// 用于防 PID 复用核验；进程已退出、无权限访问或非 Windows 平台返回 `None`。
+#[cfg(windows)]
+pub fn process_identity(process_id: u32) -> Option<(u64, PathBuf)> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    const STILL_ACTIVE: u32 = 259;
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let mut code = 0u32;
+        let mut buffer = vec![0u16; 32768];
+        let mut size = buffer.len() as u32;
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok()
+            && GetExitCodeProcess(handle, &mut code).is_ok()
+            && code == STILL_ACTIVE
+            && QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| {
+            (
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+                PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])),
+            )
+        })
+    }
+}
+
+/// 查询存活进程的身份标识；非 Windows 平台返回 `None`。
+#[cfg(not(windows))]
+pub fn process_identity(_process_id: u32) -> Option<(u64, PathBuf)> {
+    None
+}
+
+/// 通过 ToolHelp 进程快照递归枚举指定根 PID 的全部后代进程 PID（不含 `root` 自身），
+/// 用于清理子进程树；非 Windows 平台返回空列表。
+#[cfg(windows)]
+pub fn descendant_process_ids(root: u32) -> Vec<u32> {
+    let processes = crate::windows_integration::enumerate_processes();
+    let mut found = Vec::new();
+    let mut parents = std::collections::HashSet::from([root]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for process in &processes {
+            if parents.contains(&process.parent_process_id)
+                && process.process_id != root
+                && parents.insert(process.process_id)
+            {
+                found.push(process.process_id);
+                changed = true;
+            }
+        }
+    }
+    found
+}
+
+/// 枚举指定根 PID 的全部后代进程 PID；非 Windows 平台返回空列表。
+#[cfg(not(windows))]
+pub fn descendant_process_ids(_root: u32) -> Vec<u32> {
     Vec::new()
 }

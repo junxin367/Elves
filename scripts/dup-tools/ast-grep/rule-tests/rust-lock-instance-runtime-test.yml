@@ -9,3 +9,5 @@ invalid:
   - 'fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None }'
   - 'pub(crate) fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None }'
   - 'fn outer() { fn parse_cli_semver(raw: &str) -> Option<(u64, u64, u64)> { None } }'
+  - 'async fn read_limited_async(mut reader: impl AsyncRead + Unpin, limit: usize) -> String { String::new() }'
+  - 'pub(crate) async fn collect_child_output_with_timeout() {}'

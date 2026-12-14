@@ -1,0 +1,11 @@
+id: rust-lock-elves-core-process
+valid:
+  - 'use elves_core::process::{descendant_process_ids, process_identity};'
+  - 'fn check(pid: u32) -> Option<u64> { elves_core::process::process_identity(pid).map(|(c, _)| c) }'
+  - 'fn process_identity_for_test() {}'
+invalid:
+  - 'fn process_identity(process_id: u32) -> Option<(u64, PathBuf)> { None }'
+  - 'pub(crate) fn process_identity(process_id: u32) -> Option<(u64, PathBuf)> { None }'
+  - 'fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() }'
+  - 'pub(crate) fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() }'
+  - 'fn outer() { fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() } }'

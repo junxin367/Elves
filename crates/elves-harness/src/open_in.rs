@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{ApiError, WebState};
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 const DESKTOP_ONLY: &str = "仅 Elves 本机客户端支持打开工作区应用";
 const DEFAULT_FILE_APP: &str = "defaultApp";

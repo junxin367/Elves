@@ -13,11 +13,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use elves_core::process::{descendant_process_ids, process_identity};
 use serde_json::{Value, json};
 
-use super::super::sdk::local_host::{
-    CLAUDE_HOST_ARG, descendant_process_ids, process_identity, terminate_process_tree,
-};
+use super::super::sdk::local_host::{CLAUDE_HOST_ARG, terminate_process_tree};
 use super::is_reparse_or_symlink;
 
 pub(super) const HOLDER_RELEASE_WAIT: Duration = Duration::from_secs(5);

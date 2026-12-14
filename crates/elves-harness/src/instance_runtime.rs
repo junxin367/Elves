@@ -857,19 +857,79 @@ async fn prepare_codex_upgrade(
     Ok(())
 }
 
-async fn read_limited(mut reader: impl AsyncRead + Unpin) -> String {
+#[derive(Debug)]
+pub(crate) enum ChildOutputOutcome {
+    Completed { success: bool, output: String },
+    TimedOut { message: String },
+}
+
+#[derive(Debug)]
+pub(crate) enum ChildOutputError {
+    MissingPipe(&'static str),
+    WaitFailed(std::io::Error),
+}
+
+/// 异步限长读取子进程输出流：最多保留 `limit` 字节，超出上限后继续读空管道，
+/// 避免子进程因管道写满阻塞，返回 UTF-8 有损解码结果。
+pub(crate) async fn read_limited_async(mut reader: impl AsyncRead + Unpin, limit: usize) -> String {
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
+            // 超出上限后继续读空管道，避免子进程因管道写满而卡住。
             Ok(n) => {
-                let room = OUTPUT_LIMIT.saturating_sub(out.len());
+                let room = limit.saturating_sub(out.len());
                 out.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 在指定超时内并发限长读取子进程 stdout/stderr 并等待退出；
+/// 超时后立即发起 `start_kill` 并返回统一超时文案，由各调用方保留各自的错误映射。
+pub(crate) async fn collect_child_output_with_timeout(
+    child: &mut tokio::process::Child,
+    label: &str,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<ChildOutputOutcome, ChildOutputError> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(ChildOutputError::MissingPipe("stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or(ChildOutputError::MissingPipe("stderr"))?;
+    let finished = tokio::time::timeout(timeout, async {
+        let (out, err) = tokio::join!(
+            read_limited_async(stdout, output_limit),
+            read_limited_async(stderr, output_limit)
+        );
+        let status = child.wait().await?;
+        let combined = [out.trim(), err.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok::<_, std::io::Error>((status.success(), combined))
+    })
+    .await;
+    match finished {
+        Ok(Ok((success, output))) => Ok(ChildOutputOutcome::Completed { success, output }),
+        Ok(Err(err)) => Err(ChildOutputError::WaitFailed(err)),
+        Err(_) => {
+            let _ = child.start_kill();
+            Ok(ChildOutputOutcome::TimedOut {
+                message: format!(
+                    "{label} 超过 {} 分钟仍未完成，已取消",
+                    timeout.as_secs() / 60
+                ),
+            })
+        }
+    }
 }
 
 async fn run_command_with_output(
@@ -896,37 +956,15 @@ async fn run_command_with_output(
     let mut child = spawn_result
         .expect("permit.commit ran closure")
         .map_err(|err| ApiError::new(500, format!("启动{label}失败：{err:#}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ApiError::new(500, format!("{label} stdout 不可用")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| ApiError::new(500, format!("{label} stderr 不可用")))?;
-    let finished = tokio::time::timeout(UPGRADE_TIMEOUT, async {
-        let (out, err) = tokio::join!(read_limited(stdout), read_limited(stderr));
-        let status = child.wait().await?;
-        let combined = [out.trim(), err.trim()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow::Ok((status.success(), combined))
-    })
-    .await;
-    match finished {
-        Ok(Ok(res)) => Ok(res),
-        Ok(Err(err)) => Err(ApiError::new(500, format!("等待{label}结果失败：{err:#}"))),
-        Err(_) => {
-            let _ = child.start_kill();
-            Ok((
-                false,
-                format!(
-                    "{label} 超过 {} 分钟仍未完成，已取消",
-                    UPGRADE_TIMEOUT.as_secs() / 60
-                ),
-            ))
+    match collect_child_output_with_timeout(&mut child, label, UPGRADE_TIMEOUT, OUTPUT_LIMIT).await
+    {
+        Ok(ChildOutputOutcome::Completed { success, output }) => Ok((success, output)),
+        Ok(ChildOutputOutcome::TimedOut { message }) => Ok((false, message)),
+        Err(ChildOutputError::MissingPipe(pipe)) => {
+            Err(ApiError::new(500, format!("{label} {pipe} 不可用")))
+        }
+        Err(ChildOutputError::WaitFailed(err)) => {
+            Err(ApiError::new(500, format!("等待{label}结果失败：{err:#}")))
         }
     }
 }
@@ -1734,5 +1772,30 @@ mod tests {
             classify_codex_version_transition(Some("0.172.0"), Some("0.171.0")),
             CodexVersionTransition::Downgraded
         );
+    }
+
+    #[tokio::test]
+    async fn read_limited_async_truncates_and_drains_reader() {
+        use tokio::io::AsyncWriteExt;
+
+        let large_input = vec![b'x'; 5000];
+        let invalid_utf8: &[u8] = &[b'a', 0xff, b'b', b'c'];
+        for (input, limit, expected) in [
+            (&b""[..], 16usize, "".to_owned()),
+            (&b"hello"[..], 16, "hello".to_owned()),
+            (&b"abcdef"[..], 6, "abcdef".to_owned()),
+            (large_input.as_slice(), 10, "x".repeat(10)),
+            (invalid_utf8, 3, "a\u{fffd}b".to_owned()),
+        ] {
+            let (mut writer, reader) = tokio::io::duplex(256);
+            let data = input.to_vec();
+            let write_task = tokio::spawn(async move {
+                writer.write_all(&data).await.unwrap();
+                writer.shutdown().await.unwrap();
+            });
+            let text = read_limited_async(reader, limit).await;
+            write_task.await.unwrap();
+            assert_eq!(text, expected, "limit={limit}");
+        }
     }
 }
