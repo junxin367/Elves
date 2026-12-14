@@ -297,6 +297,25 @@ impl AccountProfileRecord {
                 || self.rpc_verified_at > now + 30_000
                 || now.saturating_sub(self.rpc_verified_at) >= PROFILE_REVALIDATE_MS)
     }
+
+    fn needs_active_profile_write(
+        &self,
+        next: &Self,
+        now: u64,
+        exact_rpc_verified_at: bool,
+    ) -> bool {
+        let rpc_verified_stale = if exact_rpc_verified_at {
+            self.rpc_verified_at != next.rpc_verified_at
+        } else {
+            self.rpc_verified_at == 0
+        };
+        !self.is_active()
+            || self.email != next.email
+            || self.plan != next.plan
+            || self.metadata != next.metadata
+            || rpc_verified_stale
+            || self.needs_revalidate(now)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -313,6 +332,25 @@ pub(crate) struct ApiProfileRecord {
     pub extra: Value,
     pub updated_at: u64,
     pub last_used_at: u64,
+}
+
+pub(crate) struct ApiModeSyncInput {
+    pub backend: &'static str,
+    pub name: String,
+    pub base_url: String,
+    pub auth_mode: String,
+    pub models: Value,
+    pub extra: Value,
+}
+
+impl ApiProfileRecord {
+    pub(crate) fn matches_snapshot(&self, input: &ApiModeSyncInput) -> bool {
+        self.name == input.name
+            && self.base_url == input.base_url
+            && self.auth_mode == input.auth_mode
+            && self.models == input.models
+            && self.extra == input.extra
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +537,27 @@ pub(crate) fn upsert_active_account(
     db.apply_records(updates)
 }
 
+fn deactivate_active_accounts(
+    accounts: Vec<AccountProfileRecord>,
+    last_account: &mut Option<String>,
+    updates: &mut Vec<(Domain, String, Option<Value>)>,
+) -> anyhow::Result<bool> {
+    let mut changed = false;
+    for mut account in accounts {
+        if account.is_active() {
+            *last_account = Some(account.profile_id.clone());
+            account.status = "inactive".to_owned();
+            updates.push((
+                Domain::AccountProfiles,
+                account.profile_id.clone(),
+                Some(serde_json::to_value(&account)?),
+            ));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// 切换至 API 模式时停用当前活跃账号（改为 `inactive` 并完整保留该账号档案与历史额度，绝不物理删除）。
 pub(crate) fn deactivate_account_for_api(
     directory: &Path,
@@ -518,20 +577,7 @@ pub(crate) fn deactivate_account_for_api(
         .as_ref()
         .and_then(|c| c.last_account_profile_id.clone());
     let mut updates = Vec::new();
-    let mut changed = false;
-
-    for mut account in existing_accounts {
-        if account.is_active() {
-            last_account = Some(account.profile_id.clone());
-            account.status = "inactive".to_owned();
-            updates.push((
-                Domain::AccountProfiles,
-                account.profile_id.clone(),
-                Some(serde_json::to_value(&account)?),
-            ));
-            changed = true;
-        }
-    }
+    let changed = deactivate_active_accounts(existing_accounts, &mut last_account, &mut updates)?;
 
     let already_api = existing_conn.as_ref().is_some_and(|c| {
         c.active_mode == "api" && c.active_profile_id.as_deref() == Some(API_PROFILE_SLOT_ID)
@@ -716,7 +762,7 @@ pub(crate) fn save_api_profile(
     );
     ensure_no_secret_keys(&encoded, "API 方案")?;
 
-    // 串行化读-改-写连接与账号状态切换，防止并发只读 settings 进入 sync_*_api_mode 时交错覆写 last_account_profile_id。
+    // 串行化读-改-写连接与账号状态切换，防止并发只读 settings 进入 sync_api_mode 时交错覆写 last_account_profile_id。
     static API_PROFILE_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
         std::sync::OnceLock::new();
     let _write_guard = API_PROFILE_WRITE_LOCK
@@ -734,17 +780,11 @@ pub(crate) fn save_api_profile(
         let mut last_account = existing_conn
             .as_ref()
             .and_then(|c| c.last_account_profile_id.clone());
-        for mut account in list_account_profiles(directory, &record.instance_id)? {
-            if account.is_active() {
-                last_account = Some(account.profile_id.clone());
-                account.status = "inactive".to_owned();
-                updates.push((
-                    Domain::AccountProfiles,
-                    account.profile_id.clone(),
-                    Some(serde_json::to_value(&account)?),
-                ));
-            }
-        }
+        deactivate_active_accounts(
+            list_account_profiles(directory, &record.instance_id)?,
+            &mut last_account,
+            &mut updates,
+        )?;
         let conn = InstanceConnection {
             instance_id: record.instance_id.clone(),
             backend: record.backend.clone(),
@@ -994,16 +1034,25 @@ fn codex_account_scope(codex_home: &str, email: Option<&str>) -> String {
     }
 }
 
-/// Codex 切换或处于 API 模式时同步保存非敏感 API 方案并将原活跃账号降为 `inactive` 保留。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_codex_api_mode(
+fn matches_reusable_codex_home(record: &AccountProfileRecord, codex_home: &str) -> bool {
+    !record.is_signed_out() && record.metadata["codexHome"].as_str() == Some(codex_home)
+}
+
+fn connection_needs_account_activation(
+    conn: Option<&InstanceConnection>,
+    profile_id: &str,
+) -> bool {
+    conn.is_none_or(|c| {
+        c.active_mode != "account" || c.active_profile_id.as_deref() != Some(profile_id)
+    })
+}
+
+/// Codex / Claude 切换或处于 API 模式时同步保存非敏感 API 方案并将原活跃账号降为 `inactive` 保留；
+/// 仅当传入 `controller` 且此前未处于 `"api"` 模式时广播 `instance_settings_changed`。
+pub(crate) async fn sync_api_mode(
     directory: &Path,
     instance_id: &str,
-    name: String,
-    base_url: String,
-    models: Value,
-    prefer_websockets: bool,
-    remote_compaction_v2: bool,
+    input: ApiModeSyncInput,
     controller: Option<&HarnessController>,
 ) {
     let dir = directory.to_path_buf();
@@ -1012,27 +1061,23 @@ pub(crate) async fn sync_codex_api_mode(
     let changed = tokio::task::spawn_blocking(move || {
         let prev_conn = read_connection(&dir, &inst).ok().flatten();
         let prev_api = read_api_profile(&dir, &inst).ok().flatten();
-        let extra = json!({
-            "preferWebsockets": prefer_websockets,
-            "remoteCompactionV2": remote_compaction_v2,
-        });
         let unchanged = prev_conn
             .as_ref()
             .is_some_and(|c| c.active_mode == "api" && c.has_api_profile)
-            && prev_api.as_ref().is_some_and(|p| {
-                p.name == name && p.base_url == base_url && p.models == models && p.extra == extra
-            });
+            && prev_api
+                .as_ref()
+                .is_some_and(|p| p.matches_snapshot(&input));
         if unchanged {
             return false;
         }
         let next = ApiProfileRecord {
-            instance_id: inst.clone(),
-            backend: "codex".to_owned(),
-            name,
-            base_url,
-            auth_mode: "openai_api_key".to_owned(),
-            models,
-            extra,
+            instance_id: inst,
+            backend: input.backend.to_owned(),
+            name: input.name,
+            base_url: input.base_url,
+            auth_mode: input.auth_mode,
+            models: input.models,
+            extra: input.extra,
             updated_at: now,
             last_used_at: now,
         };
@@ -1048,52 +1093,6 @@ pub(crate) async fn sync_codex_api_mode(
             .shared_settings()
             .instance_settings_changed(controller, instance_id, &json!({}));
     }
-}
-
-/// Claude 切换或处于 API 模式时同步保存非敏感 API 方案并将原活跃账号降为 `inactive` 保留。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_claude_api_mode(
-    directory: &Path,
-    instance_id: &str,
-    name: String,
-    base_url: String,
-    auth_mode: String,
-    models: Value,
-    extra: Value,
-) {
-    let dir = directory.to_path_buf();
-    let inst = instance_id.to_owned();
-    let now = elves_core::now_ms();
-    let _ = tokio::task::spawn_blocking(move || {
-        let prev_conn = read_connection(&dir, &inst).ok().flatten();
-        let prev_api = read_api_profile(&dir, &inst).ok().flatten();
-        let unchanged = prev_conn
-            .as_ref()
-            .is_some_and(|c| c.active_mode == "api" && c.has_api_profile)
-            && prev_api.as_ref().is_some_and(|p| {
-                p.name == name
-                    && p.base_url == base_url
-                    && p.auth_mode == auth_mode
-                    && p.models == models
-                    && p.extra == extra
-            });
-        if unchanged {
-            return;
-        }
-        let next = ApiProfileRecord {
-            instance_id: inst,
-            backend: "claude".to_owned(),
-            name,
-            base_url,
-            auth_mode,
-            models,
-            extra,
-            updated_at: now,
-            last_used_at: now,
-        };
-        let _ = save_api_profile(&dir, next, true);
-    })
-    .await;
 }
 
 /// Codex 设置页与账号模式统一入口：
@@ -1124,8 +1123,7 @@ pub(crate) async fn codex_profile_for_settings(
                     .flatten()
                     .or_else(|| {
                         prev_active.clone().filter(|prev| {
-                            !prev.is_signed_out()
-                                && prev.metadata["codexHome"].as_str() == Some(home_str.as_str())
+                            matches_reusable_codex_home(prev, &home_str)
                                 && (auth_email.is_none()
                                     || prev.email.is_none()
                                     || prev.email == auth_email)
@@ -1174,17 +1172,11 @@ pub(crate) async fn codex_profile_for_settings(
                     metadata,
                 };
                 let prev_conn = read_connection(&dir, &inst).ok().flatten();
-                let needs_write = prev_conn.as_ref().is_none_or(|c| {
-                    c.active_mode != "account"
-                        || c.active_profile_id.as_deref() != Some(&profile_id)
-                }) || existing_target.as_ref().is_none_or(|prev| {
-                    !prev.is_active()
-                        || prev.email != next.email
-                        || prev.plan != next.plan
-                        || prev.metadata != next.metadata
-                        || prev.rpc_verified_at != next.rpc_verified_at
-                        || prev.needs_revalidate(now)
-                });
+                let needs_write =
+                    connection_needs_account_activation(prev_conn.as_ref(), &profile_id)
+                        || existing_target
+                            .as_ref()
+                            .is_none_or(|prev| prev.needs_active_profile_write(&next, now, true));
                 if needs_write {
                     let _ = upsert_active_account(&dir, next.clone());
                 }
@@ -1210,10 +1202,7 @@ pub(crate) async fn codex_profile_for_settings(
             CodexAuthRead::TransientError => {
                 // 原生 auth.json 临时不可读时复用 SQLite 已持久化记录，不因抖动清空展示。
                 let reused = prev_active
-                    .filter(|prev| {
-                        !prev.is_signed_out()
-                            && prev.metadata["codexHome"].as_str() == Some(home_str.as_str())
-                    })
+                    .filter(|prev| matches_reusable_codex_home(prev, &home_str))
                     .map(|prev| (prev.email, prev.plan));
                 (reused, false, false, false)
             }
@@ -1280,10 +1269,7 @@ pub(crate) async fn observe_codex_account_read(
             let email = rpc_email.or(auth_email).or_else(|| {
                 prev_active
                     .as_ref()
-                    .filter(|p| {
-                        !p.is_signed_out()
-                            && p.metadata["codexHome"].as_str() == Some(home_str.as_str())
-                    })
+                    .filter(|p| matches_reusable_codex_home(p, &home_str))
                     .and_then(|p| p.email.clone())
             });
             let scope = codex_account_scope(&home_str, email.as_deref());
@@ -1319,16 +1305,10 @@ pub(crate) async fn observe_codex_account_read(
                 metadata,
             };
             let prev_conn = read_connection(&dir, &inst).ok().flatten();
-            let needs_write = prev_conn.as_ref().is_none_or(|c| {
-                c.active_mode != "account" || c.active_profile_id.as_deref() != Some(&profile_id)
-            }) || existing.as_ref().is_none_or(|prev| {
-                !prev.is_active()
-                    || prev.email != next.email
-                    || prev.plan != next.plan
-                    || prev.metadata != next.metadata
-                    || prev.rpc_verified_at == 0
-                    || prev.needs_revalidate(now)
-            });
+            let needs_write = connection_needs_account_activation(prev_conn.as_ref(), &profile_id)
+                || existing
+                    .as_ref()
+                    .is_none_or(|prev| prev.needs_active_profile_write(&next, now, false));
             if needs_write {
                 let _ = upsert_active_account(&dir, next.clone());
             }
@@ -1585,14 +1565,20 @@ mod tests {
         assert_eq!(accounts[1].status, "inactive");
 
         // 3. 切到唯一 API 方案：保存完整 API 配置（不含 Key），账号 B 降为 inactive，账号 A/B 与偏好均零丢失。
-        sync_codex_api_mode(
+        sync_api_mode(
             state_dir.path(),
             "codex:local",
-            "本地聚合代理".to_owned(),
-            "http://127.0.0.1:45221/v1".to_owned(),
-            json!([{"requestModel": "gpt-5.4", "alias": "GPT-5.4", "contextWindow": 1000000}]),
-            true,
-            true,
+            ApiModeSyncInput {
+                backend: "codex",
+                name: "本地聚合代理".to_owned(),
+                base_url: "http://127.0.0.1:45221/v1".to_owned(),
+                auth_mode: "openai_api_key".to_owned(),
+                models: json!([{"requestModel": "gpt-5.4", "alias": "GPT-5.4", "contextWindow": 1000000}]),
+                extra: json!({
+                    "preferWebsockets": true,
+                    "remoteCompactionV2": true,
+                }),
+            },
             None,
         )
         .await;
@@ -1757,6 +1743,73 @@ mod tests {
                 time_zone_from_probe(output).as_deref(),
                 expected,
                 "time_zone_from_probe 解析不符合预期：{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn needs_active_profile_write_respects_rpc_verified_mode() {
+        let now = 1_000_000u64;
+        let base = |status: &str, email: Option<&str>, plan: Option<&str>, rpc_at: u64| {
+            AccountProfileRecord {
+                profile_id: "acc:codex:local::1".to_owned(),
+                backend: "codex".to_owned(),
+                instance_id: "codex:local".to_owned(),
+                account_scope: "codex:/home:a@example.test".to_owned(),
+                email: email.map(str::to_owned),
+                plan: plan.map(str::to_owned),
+                subscription_type: plan.map(str::to_owned),
+                status: status.to_owned(),
+                observed_at: now - 1_000,
+                rpc_verified_at: rpc_at,
+                last_used_at: now - 1_000,
+                metadata: json!({"codexHome": "/home", "authMtimeMs": 123}),
+            }
+        };
+        let next = base("active", Some("a@example.test"), Some("Pro"), 200);
+        let cases = [
+            (
+                "exact_same_rpc",
+                base("active", Some("a@example.test"), Some("Pro"), 200),
+                true,
+                false,
+            ),
+            (
+                "exact_diff_rpc",
+                base("active", Some("a@example.test"), Some("Pro"), 100),
+                true,
+                true,
+            ),
+            (
+                "nonzero_diff_rpc",
+                base("active", Some("a@example.test"), Some("Pro"), 100),
+                false,
+                false,
+            ),
+            (
+                "nonzero_zero_rpc",
+                base("active", Some("a@example.test"), Some("Pro"), 0),
+                false,
+                true,
+            ),
+            (
+                "inactive_status",
+                base("inactive", Some("a@example.test"), Some("Pro"), 200),
+                true,
+                true,
+            ),
+            (
+                "changed_plan",
+                base("active", Some("a@example.test"), Some("Plus"), 200),
+                false,
+                true,
+            ),
+        ];
+        for (name, prev, exact_rpc, expected) in cases {
+            assert_eq!(
+                prev.needs_active_profile_write(&next, now, exact_rpc),
+                expected,
+                "case {name} failed"
             );
         }
     }

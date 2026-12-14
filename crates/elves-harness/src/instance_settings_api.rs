@@ -171,14 +171,20 @@ pub(super) async fn connection_view(
                         .unwrap_or(false);
                     let (_, rc_val) = codex_remote_compaction_v2_row(document, adapter_read_only);
                     let rc_enabled = rc_val.as_bool().unwrap_or(false);
-                    crate::account_profile::sync_codex_api_mode(
+                    crate::account_profile::sync_api_mode(
                         &state.controller.state_dir,
                         instance,
-                        api_name.clone(),
-                        url.clone(),
-                        models,
-                        ws_enabled,
-                        rc_enabled,
+                        crate::account_profile::ApiModeSyncInput {
+                            backend: "codex",
+                            name: api_name.clone(),
+                            base_url: url.clone(),
+                            auth_mode: "openai_api_key".to_owned(),
+                            models,
+                            extra: json!({
+                                "preferWebsockets": ws_enabled,
+                                "remoteCompactionV2": rc_enabled,
+                            }),
+                        },
                         Some(&state.controller),
                     )
                     .await;
@@ -228,14 +234,20 @@ pub(super) async fn connection_view(
                 let api_name = pref_api_display_name(pref_entry);
                 if !state.settings.read_only {
                     let models = api_models_to_json(&stored_api_models(pref_entry));
-                    crate::account_profile::sync_codex_api_mode(
+                    crate::account_profile::sync_api_mode(
                         &state.controller.state_dir,
                         instance,
-                        api_name.clone(),
-                        DEFAULT_OPENAI_API_URL.to_owned(),
-                        models,
-                        true,
-                        true,
+                        crate::account_profile::ApiModeSyncInput {
+                            backend: "codex",
+                            name: api_name.clone(),
+                            base_url: DEFAULT_OPENAI_API_URL.to_owned(),
+                            auth_mode: "openai_api_key".to_owned(),
+                            models,
+                            extra: json!({
+                                "preferWebsockets": true,
+                                "remoteCompactionV2": true,
+                            }),
+                        },
                         Some(&state.controller),
                     )
                     .await;
@@ -279,17 +291,21 @@ pub(super) async fn connection_view(
                         .await;
                     let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
                     let models = api_models_to_json(&stored_api_models(pref_entry));
-                    crate::account_profile::sync_claude_api_mode(
+                    crate::account_profile::sync_api_mode(
                         &state.controller.state_dir,
                         instance,
-                        api_name.clone(),
-                        url.to_owned(),
-                        auth_mode,
-                        models,
-                        json!({
-                            "mappings": claude_mappings_to_json(&mappings),
-                            "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
-                        }),
+                        crate::account_profile::ApiModeSyncInput {
+                            backend: "claude",
+                            name: api_name.clone(),
+                            base_url: url.to_owned(),
+                            auth_mode,
+                            models,
+                            extra: json!({
+                                "mappings": claude_mappings_to_json(&mappings),
+                                "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
+                            }),
+                        },
+                        None,
                     )
                     .await;
                 }
@@ -315,17 +331,21 @@ pub(super) async fn connection_view(
                         .await;
                     let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
                     let models = api_models_to_json(&stored_api_models(pref_entry));
-                    crate::account_profile::sync_claude_api_mode(
+                    crate::account_profile::sync_api_mode(
                         &state.controller.state_dir,
                         instance,
-                        api_name.clone(),
-                        DEFAULT_ANTHROPIC_API_URL.to_owned(),
-                        auth_mode,
-                        models,
-                        json!({
-                            "mappings": claude_mappings_to_json(&mappings),
-                            "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
-                        }),
+                        crate::account_profile::ApiModeSyncInput {
+                            backend: "claude",
+                            name: api_name.clone(),
+                            base_url: DEFAULT_ANTHROPIC_API_URL.to_owned(),
+                            auth_mode,
+                            models,
+                            extra: json!({
+                                "mappings": claude_mappings_to_json(&mappings),
+                                "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
+                            }),
+                        },
+                        None,
                     )
                     .await;
                 }
@@ -1510,14 +1530,20 @@ async fn api_settings_inner(
                 .await;
             let updated_doc = native_document("codex", &updated_config).unwrap_or(Value::Null);
             let (_, rc_val) = codex_remote_compaction_v2_row(&updated_doc, false);
-            crate::account_profile::sync_codex_api_mode(
+            crate::account_profile::sync_api_mode(
                 directory,
                 instance,
-                name.clone(),
-                url.clone(),
-                api_models_value.clone(),
-                prefer_websockets,
-                rc_val.as_bool().unwrap_or(false),
+                crate::account_profile::ApiModeSyncInput {
+                    backend: "codex",
+                    name: name.clone(),
+                    base_url: url.clone(),
+                    auth_mode: "openai_api_key".to_owned(),
+                    models: api_models_value.clone(),
+                    extra: json!({
+                        "preferWebsockets": prefer_websockets,
+                        "remoteCompactionV2": rc_val.as_bool().unwrap_or(false),
+                    }),
+                },
                 None,
             )
             .await;
@@ -1575,17 +1601,21 @@ async fn api_settings_inner(
                 &updated_claude_doc,
                 &json!({"apiModels": api_models_value, "claudeMappingMeta": mapping_meta}),
             );
-            crate::account_profile::sync_claude_api_mode(
+            crate::account_profile::sync_api_mode(
                 directory,
                 instance,
-                name.clone(),
-                claude_cfg.url.clone(),
-                synced_auth_mode,
-                api_models_value.clone(),
-                json!({
-                    "mappings": claude_mappings_to_json(&synced_mappings),
-                    "claudeMappingMeta": mapping_meta.clone(),
-                }),
+                crate::account_profile::ApiModeSyncInput {
+                    backend: "claude",
+                    name: name.clone(),
+                    base_url: claude_cfg.url.clone(),
+                    auth_mode: synced_auth_mode,
+                    models: api_models_value.clone(),
+                    extra: json!({
+                        "mappings": claude_mappings_to_json(&synced_mappings),
+                        "claudeMappingMeta": mapping_meta.clone(),
+                    }),
+                },
+                None,
             )
             .await;
             save_instance_preferences_patch(

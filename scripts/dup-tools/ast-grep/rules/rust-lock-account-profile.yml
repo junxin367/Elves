@@ -1,4 +1,4 @@
-# ARCH-R41 / ARCH-R46：账号邮箱归一化、订阅类型安全校验、IANA 时区与探测输出解析及观测账号档案构造唯一实现位于 crates/elves-harness/src/account_profile.rs。
+# ARCH-R41 / ARCH-R46 / ARCH-R47：账号档案与 API 模式同步唯一实现位于 crates/elves-harness/src/account_profile.rs。
 id: rust-lock-account-profile
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(normalize_email|normalize_codex_email|sanitize_subscription_type|valid_time_zone|time_zone_from_probe|build_observed)$
+    regex: ^(normalize_email|normalize_codex_email|sanitize_subscription_type|valid_time_zone|time_zone_from_probe|build_observed|deactivate_active_accounts|matches_reusable_codex_home|connection_needs_account_activation|needs_active_profile_write|matches_snapshot|sync_api_mode|sync_codex_api_mode|sync_claude_api_mode)$

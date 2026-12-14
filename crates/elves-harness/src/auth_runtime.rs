@@ -29,7 +29,7 @@ use crate::settings::RemoteAccessSettings;
 use crate::{
     AccessKey, AccessKeyStamp, AccessKeyStore, AccessPolicy, ApiError, AuthState, Device,
     MAX_DEVICES, MAX_RECEIPTS, Receipt, access_key_stamp, constant_time_eq, desktop, load_devices,
-    lock_access_key_store, read_json_or_default, receipt_value, receipts,
+    read_json_or_default, receipt_value, receipts,
 };
 use elves_core::now_ms;
 
@@ -88,19 +88,16 @@ impl AuthRuntime {
     /// 启动时从 `state_dir` 恢复远程设备、访问密钥、登录锁定状态、未完成回执与本机桌面身份。
     pub(crate) fn load(state_dir: &FsPath) -> anyhow::Result<Self> {
         let devices = load_devices(&state_dir.join("remote-access-devices.json"));
-        let (access_key, login_locked) = (|| -> anyhow::Result<_> {
-            let mut store = lock_access_key_store(state_dir)?;
-            let key = store.load()?;
-            let locked = store.login_locked(key.as_ref())?;
-            Ok((key, locked))
-        })()
-        .unwrap_or_else(|error| {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "harness.remote_credentials_unavailable",
-                json!({"message": format!("{error:#}")}),
-            );
-            (None, true)
-        });
+        let (access_key, login_locked) =
+            crate::credentials::load_access_key_snapshot_sync(state_dir)
+                .map(|(_, key, locked)| (key, locked))
+                .unwrap_or_else(|error| {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "harness.remote_credentials_unavailable",
+                        json!({"message": format!("{error:#}")}),
+                    );
+                    (None, true)
+                });
         let (mut receipts, journal_dirty) = receipts::load(state_dir)?;
         let mut recovered_keys = Vec::new();
         for (key, receipt) in receipts
@@ -295,10 +292,7 @@ impl AuthRuntime {
     ) -> anyhow::Result<(AccessKeyStore, Option<AccessKey>, bool)> {
         let state_dir = state_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let mut store = lock_access_key_store(&state_dir)?;
-            let key = store.load()?;
-            let locked = store.login_locked(key.as_ref())?;
-            Ok((store, key, locked))
+            crate::credentials::load_access_key_snapshot_sync(&state_dir)
         })
         .await?
     }
@@ -355,30 +349,21 @@ impl AuthRuntime {
         Ok(changed)
     }
 
-    pub(crate) async fn is_remote_device_active(&self, id: &str) -> bool {
+    /// 内存校验远程设备有效性：核对设备 ID、未过期及当前访问密钥匹配；
+    /// 传入 `expected_token = Some((key_id, token_hash))` 时额外校验密钥 ID 与令牌哈希（供媒体流热路径使用）。
+    pub(crate) async fn is_remote_device_valid(
+        &self,
+        id: &str,
+        expected_token: Option<(&str, &str)>,
+    ) -> bool {
         let auth = self.state.lock().await;
         auth.devices.iter().any(|device| {
             device.id == id
-                && device.expires_at_ms > now_ms()
-                && auth
-                    .access_key
-                    .as_ref()
-                    .is_some_and(|key| device.key_id == key.id)
+                && expected_token.is_none_or(|(key_id, token_hash)| {
+                    device.key_id == key_id && device.token_hash == token_hash
+                })
+                && auth.is_active_remote_device(device)
         })
-    }
-
-    /// 媒体流热路径内存校验：确认设备令牌哈希、密钥 ID 与有效期在内存中仍然有效。
-    pub(crate) async fn is_remote_device_token_valid(&self, device: &Device) -> bool {
-        let auth = self.state.lock().await;
-        auth.devices.iter().any(|d| {
-            d.id == device.id
-                && d.key_id == device.key_id
-                && d.token_hash == device.token_hash
-                && d.expires_at_ms > now_ms()
-        }) && auth
-            .access_key
-            .as_ref()
-            .is_some_and(|key| key.id == device.key_id)
     }
 
     pub(crate) async fn find_remote_device(&self, id: &str) -> Option<Device> {
@@ -544,13 +529,7 @@ impl AuthRuntime {
         let auth = self.state.lock().await;
         auth.devices
             .iter()
-            .filter(|device| {
-                device.expires_at_ms > now_ms()
-                    && auth
-                        .access_key
-                        .as_ref()
-                        .is_some_and(|key| key.id == device.key_id)
-            })
+            .filter(|device| auth.is_active_remote_device(device))
             .take(MAX_DEVICES)
             .map(|device| (device.id.clone(), device.name.clone()))
             .collect()

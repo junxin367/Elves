@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, RequestTrustContext, WebState, access_credentials_status, authorization_error,
-    authorized, configure_access_key, desktop, frp_tunnel, ngrok_tunnel, random_token,
+    authorized, configure_access_key, desktop, random_token,
 };
 use crate::settings::{RemoteAccessSettings, SettingsStore};
 
@@ -60,15 +60,7 @@ async fn open_frp_directory(state_dir: PathBuf) -> anyhow::Result<Value> {
 
 async fn read_credentials(state_dir: PathBuf) -> anyhow::Result<Value> {
     tokio::task::spawn_blocking(move || {
-        let mut credentials = access_credentials_status(&state_dir)?;
-        let (configured, token) = ngrok_tunnel::local_credentials(&state_dir);
-        credentials["ngrokTokenConfigured"] = json!(configured);
-        if let Some(token) = token {
-            credentials["ngrokToken"] = json!(token);
-        }
-        let frp = frp_tunnel::Saved::load(&state_dir, false).unwrap_or_default();
-        credentials["frpToken"] = json!(frp.token);
-        Ok(credentials)
+        crate::credentials::remote_access_credentials_status(&state_dir)
     })
     .await
     .context("无法读取本机远程访问凭据")?

@@ -2189,3 +2189,123 @@ fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigr
         img_str
     );
 }
+
+#[test]
+fn auth_state_is_active_remote_device_table() {
+    let temp = tempfile::tempdir().unwrap();
+    configure_access_key(temp.path(), LOGIN_TEST_KEY).unwrap();
+    let (_, key, _) = credentials::load_access_key_snapshot_sync(temp.path()).unwrap();
+    let key = key.unwrap();
+    let key_id = key.id.clone();
+    let now = now_ms();
+    let mk_device = |k: &str, expires_at_ms: u64| Device {
+        id: "dev-1".into(),
+        name: "Phone".into(),
+        token_hash: sha256_hex("tok-1"),
+        client_id_hash: String::new(),
+        key_id: k.into(),
+        created_at_ms: now,
+        last_seen_at_ms: now,
+        expires_at_ms,
+        public_origin: None,
+    };
+
+    let cases = [
+        (
+            "active_matching",
+            Some(key.clone()),
+            mk_device(&key_id, now + 60_000),
+            true,
+        ),
+        (
+            "expired",
+            Some(key.clone()),
+            mk_device(&key_id, now.saturating_sub(1)),
+            false,
+        ),
+        (
+            "wrong_key_id",
+            Some(key),
+            mk_device("other-key", now + 60_000),
+            false,
+        ),
+        (
+            "no_access_key",
+            None,
+            mk_device(&key_id, now + 60_000),
+            false,
+        ),
+    ];
+    for (name, access_key, device, expected) in cases {
+        let state = AuthState {
+            access_key,
+            ..AuthState::default()
+        };
+        assert_eq!(
+            state.is_active_remote_device(&device),
+            expected,
+            "case {name} failed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_runtime_is_remote_device_valid_table() {
+    let temp = tempfile::tempdir().unwrap();
+    configure_access_key(temp.path(), LOGIN_TEST_KEY).unwrap();
+    let controller = HarnessController::with_test_backend(
+        Arc::new(OfflineTestBackend),
+        temp.path().to_path_buf(),
+    )
+    .unwrap();
+    let active =
+        register_test_device(&controller, "dev-active", "Active", "tok-active", 60_000).await;
+    let expired =
+        register_test_device(&controller, "dev-expired", "Expired", "tok-expired", 0).await;
+    {
+        let mut auth = controller.auth.lock_state().await;
+        if let Some(d) = auth.devices.iter_mut().find(|d| d.id == expired.id) {
+            d.expires_at_ms = now_ms().saturating_sub(1_000);
+        }
+    }
+
+    let cases = [
+        ("active_id_only", active.id.as_str(), None, true),
+        (
+            "active_with_matching_token",
+            active.id.as_str(),
+            Some((active.key_id.as_str(), active.token_hash.as_str())),
+            true,
+        ),
+        (
+            "active_with_wrong_key_id",
+            active.id.as_str(),
+            Some(("wrong-key", active.token_hash.as_str())),
+            false,
+        ),
+        (
+            "active_with_wrong_token",
+            active.id.as_str(),
+            Some((active.key_id.as_str(), "wrong-hash")),
+            false,
+        ),
+        ("expired_id_only", expired.id.as_str(), None, false),
+        (
+            "expired_with_matching_token",
+            expired.id.as_str(),
+            Some((expired.key_id.as_str(), expired.token_hash.as_str())),
+            false,
+        ),
+        ("missing_id", "dev-missing", None, false),
+    ];
+    for (name, id, expected_token, expected) in cases {
+        assert_eq!(
+            controller
+                .auth
+                .is_remote_device_valid(id, expected_token)
+                .await,
+            expected,
+            "case {name} failed"
+        );
+    }
+}

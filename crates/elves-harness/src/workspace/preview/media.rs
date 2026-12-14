@@ -638,7 +638,11 @@ async fn stream_authorized(a: &HarnessAuthorization, last: &mut Instant) -> bool
     if !c.tunnel.is_running() || !c.auth.access_policy().enabled {
         return false;
     }
-    if !c.auth.is_remote_device_token_valid(&a.device).await {
+    if !c
+        .auth
+        .is_remote_device_valid(&a.device.id, Some((&a.device.key_id, &a.device.token_hash)))
+        .await
+    {
         return false;
     }
     // 热路径每块查内存中的设备/服务状态，外部密钥存储最多每秒复核一次，避免整部视频反复占用配置磁盘和授权锁。

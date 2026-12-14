@@ -261,6 +261,15 @@ pub fn configure_access_key(state_dir: &Path, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+pub(crate) fn load_access_key_snapshot_sync(
+    state_dir: &Path,
+) -> anyhow::Result<(AccessKeyStore, Option<AccessKey>, bool)> {
+    let mut store = lock_access_key_store(state_dir)?;
+    let key = store.load()?;
+    let locked = store.login_locked(key.as_ref())?;
+    Ok((store, key, locked))
+}
+
 pub fn access_credentials_status(state_dir: &Path) -> anyhow::Result<Value> {
     let mut store = lock_access_key_store(state_dir)?;
     let key = store.load()?;
@@ -278,6 +287,18 @@ pub fn access_credentials_status(state_dir: &Path) -> anyhow::Result<Value> {
         status["key"] = json!(value);
     }
     Ok(status)
+}
+
+pub(crate) fn remote_access_credentials_status(state_dir: &Path) -> anyhow::Result<Value> {
+    let mut credentials = access_credentials_status(state_dir)?;
+    let (configured, token) = crate::ngrok_tunnel::local_credentials(state_dir);
+    credentials["ngrokTokenConfigured"] = json!(configured);
+    if let Some(token) = token {
+        credentials["ngrokToken"] = json!(token);
+    }
+    let frp = crate::frp_tunnel::Saved::load(state_dir, false).unwrap_or_default();
+    credentials["frpToken"] = json!(frp.token);
+    Ok(credentials)
 }
 
 #[cfg(test)]

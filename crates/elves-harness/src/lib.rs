@@ -260,6 +260,14 @@ pub(crate) struct AuthState {
 }
 
 impl AuthState {
+    pub(crate) fn is_active_remote_device(&self, device: &Device) -> bool {
+        device.expires_at_ms > elves_core::now_ms()
+            && self
+                .access_key
+                .as_ref()
+                .is_some_and(|key| device.key_id == key.id)
+    }
+
     fn resolve_device<'a>(
         &'a self,
         desktop: Option<&'a Device>,
@@ -274,14 +282,9 @@ impl AuthState {
             .filter(|device| device.key_id == desktop::DEVICE_KEY_ID)
             .filter(matches)
             .or_else(|| {
-                self.devices.iter().find(|device| {
-                    matches(device)
-                        && device.expires_at_ms > elves_core::now_ms()
-                        && self
-                            .access_key
-                            .as_ref()
-                            .is_some_and(|key| device.key_id == key.id)
-                })
+                self.devices
+                    .iter()
+                    .find(|device| matches(device) && self.is_active_remote_device(device))
             })
     }
 }
@@ -892,7 +895,7 @@ impl HarnessController {
             }
             Err(()) => return false,
         }
-        self.auth.is_remote_device_active(id).await
+        self.auth.is_remote_device_valid(id, None).await
     }
 
     async fn prune_stale_public_devices(&self) {
@@ -1583,17 +1586,7 @@ pub async fn local_settings_command(action: &str, payload: Value) -> anyhow::Res
     tokio::task::spawn_blocking(move || {
         let directory = crate::paths::default_app_state_dir();
         match action.as_str() {
-            "credentials" => {
-                let mut credentials = access_credentials_status(&directory)?;
-                let (configured, token) = ngrok_tunnel::local_credentials(&directory);
-                credentials["ngrokTokenConfigured"] = json!(configured);
-                if let Some(token) = token {
-                    credentials["ngrokToken"] = json!(token);
-                }
-                let frp = frp_tunnel::Saved::load(&directory, false).unwrap_or_default();
-                credentials["frpToken"] = json!(frp.token);
-                Ok(credentials)
-            }
+            "credentials" => credentials::remote_access_credentials_status(&directory),
             "setKey" => {
                 configure_access_key(&directory, payload["key"].as_str().context("缺少访问密钥")?)?;
                 access_credentials_status(&directory)
