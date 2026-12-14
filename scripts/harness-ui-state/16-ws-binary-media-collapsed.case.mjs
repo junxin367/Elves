@@ -3465,8 +3465,8 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
 
 test("[ARCH-R45 r45-23-3] workspace-preview.js::openImagePreviewDialog 表驱动校验独立窗与主页面参数及超时清理", async () => {
   const dom = createMiniDom();
-  const timers = new Map();
-  let nextTimer = 1;
+  const activeTimerIds = new Set();
+  let timerSeq = 1;
   const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
   await withHarnessMocks(
     createWorkspacePreviewMocks16(dom, { safeInlineImageSource: s => s, onOpenImagePreview: noop }),
@@ -3477,7 +3477,7 @@ test("[ARCH-R45 r45-23-3] workspace-preview.js::openImagePreviewDialog 表驱动
         { name: "主页面模式启用 150ms loading 与跨源钩子", loadingDelayMs: 150, crossOrigin: "anonymous", expectLoading: true, expectTimers: 2 },
       ];
       for (const entry of cases) {
-        timers.clear();
+        activeTimerIds.clear();
         const hooks = [];
         const handle = openImagePreviewDialog({
           image: { alt: "示例图" },
@@ -3493,9 +3493,9 @@ test("[ARCH-R45 r45-23-3] workspace-preview.js::openImagePreviewDialog 表驱动
         assert.equal(dialog.classList.contains("media-preview-loading"), entry.expectLoading, entry.name);
         assert.equal(Boolean(dialog.querySelector(".media-preview-loading-indicator")), entry.expectLoading, entry.name);
         assert.equal(dialog.querySelector("img").crossOrigin || "", entry.crossOrigin, entry.name);
-        assert.equal(timers.size, entry.expectTimers, entry.name);
+        assert.equal(activeTimerIds.size, entry.expectTimers, entry.name);
         handle.close();
-        assert.equal(timers.size, 0, `${entry.name} 关闭应清理全部定时器`);
+        assert.equal(activeTimerIds.size, 0, `${entry.name} 关闭应清理全部定时器`);
         assert.deepEqual(hooks, ["before", "created", "open", "close"], entry.name);
       }
     },
@@ -3505,12 +3505,12 @@ test("[ARCH-R45 r45-23-3] workspace-preview.js::openImagePreviewDialog 表驱动
         window: dom.window,
         location: { origin: "http://127.0.0.1:45223", pathname: "/" },
         getComputedStyle: dom.window.getComputedStyle,
-        setTimeout: (fn, ms) => {
-          const id = nextTimer++;
-          timers.set(id, { fn, ms });
-          return id;
+        setTimeout: () => {
+          const timerId = timerSeq++;
+          activeTimerIds.add(timerId);
+          return timerId;
         },
-        clearTimeout: id => timers.delete(id),
+        clearTimeout: timerId => activeTimerIds.delete(timerId),
       },
     },
   );
