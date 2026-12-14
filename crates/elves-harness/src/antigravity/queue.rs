@@ -252,19 +252,6 @@ impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
 }
 
 impl AntigravityQueue {
-    pub(crate) fn recover(&mut self) {
-        // R33-Q26 方案 A：direct + sending 保留 direct=true、标 unknown 并暂停整队；
-        // 仅清理未转成 unknown 的僵尸 direct 保护项，避免进程在 enqueue_direct 落盘后、mark_sending 前崩溃遗留不可见阻塞项。
-        crate::queue_input::recover_queue_after_restart(
-            &mut self.messages,
-            self.edits.values_mut(),
-            &mut self.paused,
-            &mut self.revision,
-            "服务曾重启，消息送达结果待核对，未自动重发",
-            true,
-        );
-    }
-
     /// 冻结队列中待发送非直发消息与进行中编辑原件为系统暂停（支持可选排除 ID 与消息原因覆写策略）。
     pub(crate) fn freeze_pending_items(
         &mut self,
@@ -941,10 +928,10 @@ mod tests {
         let unconfirmed_err =
             crate::queue_edit::dismiss_edit(&mut dq, "", "ed", false).unwrap_err();
         assert_eq!(unconfirmed_err.status_code(), 409);
-        assert_eq!(unconfirmed_err.message, "编辑尚未结束，不能清除取回草稿");
+        assert_eq!(unconfirmed_err.message, "编辑尚未结束");
         let active_err = crate::queue_edit::dismiss_edit(&mut dq, "", "ed", true).unwrap_err();
         assert_eq!(active_err.status_code(), 409);
-        assert_eq!(active_err.message, "编辑尚未结束，不能清除取回草稿");
+        assert_eq!(active_err.message, "编辑尚未结束");
         assert_eq!(
             crate::queue_edit::dismiss_edit(&mut dq, "", "missing-id", true)
                 .unwrap()
@@ -1195,7 +1182,14 @@ mod tests {
             .unwrap();
         assert!(direct_queued_crash.direct);
         assert_eq!(direct_queued_crash.state, "queued");
-        queue.recover();
+        crate::queue_input::recover_queue_after_restart(
+            &mut queue.messages,
+            queue.edits.values_mut(),
+            &mut queue.paused,
+            &mut queue.revision,
+            "服务曾重启，消息送达结果待核对，未自动重发",
+            true,
+        );
         assert!(
             queue
                 .messages
@@ -1215,7 +1209,14 @@ mod tests {
             )
             .unwrap();
         queue.mark_sending(&direct_restart.id).unwrap();
-        queue.recover();
+        crate::queue_input::recover_queue_after_restart(
+            &mut queue.messages,
+            queue.edits.values_mut(),
+            &mut queue.paused,
+            &mut queue.revision,
+            "服务曾重启，消息送达结果待核对，未自动重发",
+            true,
+        );
         assert!(
             queue.paused,
             "R33-Q26 方案 A：direct + sending 重启恢复必须暂停整队"
@@ -1276,7 +1277,14 @@ mod tests {
         )
         .unwrap();
         let rev_before = queue.revision;
-        queue.recover();
+        crate::queue_input::recover_queue_after_restart(
+            &mut queue.messages,
+            queue.edits.values_mut(),
+            &mut queue.paused,
+            &mut queue.revision,
+            "服务曾重启，消息送达结果待核对，未自动重发",
+            true,
+        );
         assert!(
             queue.revision > rev_before,
             "恢复旧 editing 项必须推进 revision"

@@ -1,6 +1,7 @@
 //! Antigravity ACP 模型/权限选项同步与手动压缩流程。
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 impl Antigravity {
     pub(super) async fn apply_acp_options(
@@ -779,6 +780,6 @@ impl Antigravity {
             }));
         }
         self.spawn_capture_idle_transcript_tail(thread_id);
-        self.queue_changed(thread_id).await;
+        publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
     }
 }

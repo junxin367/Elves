@@ -1,5 +1,6 @@
 //! 网页待发送队列与 Claude 已受理内容分开保存；只在实际投递时进入同一个原生会话。
 use super::*;
+use crate::queue_input::publish_queue_changed;
 use std::collections::HashSet;
 
 /// 只在一次主会话历史投影内使用。工具收到原生结果才算返回，任务转入后台不必等后台任务退出。
@@ -83,11 +84,11 @@ impl<'a> ReplyEvidence<'a> {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct RemoteQueue {
     pub(super) messages: Vec<Message>,
-    edits: BTreeMap<String, Edit>,
+    pub(super) edits: BTreeMap<String, Edit>,
     accepted: BTreeMap<String, String>,
     // 旧版按等待时长结束的记录不具有“未送达”证据，保留落盘字段但不再用于失败判定或自动重发。
     abandoned: BTreeMap<String, u64>,
-    revision: u64,
+    pub(super) revision: u64,
     pub(super) paused: bool,
     // 记录最近一次已触发自动暂停的失败轮次 ID：避免同一失败轮次在用户人工解除后反复重新暂停，
     // 同时确保任何新的失败轮次（即使非本队列启动）都立即暂停后续排队消息。
@@ -138,7 +139,7 @@ pub(super) struct Message {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Edit {
+pub(super) struct Edit {
     original: Message,
     state: String,
     fingerprint: Option<String>,
@@ -716,16 +717,6 @@ impl RemoteQueue {
             message.native_intent = Some(intent.clone());
         }
     }
-    pub(super) fn recover(&mut self) {
-        crate::queue_input::recover_queue_after_restart(
-            &mut self.messages,
-            self.edits.values_mut(),
-            &mut self.paused,
-            &mut self.revision,
-            "消息送达结果待核对，未自动重发",
-            false,
-        );
-    }
 
     pub(super) fn pause_for_version_recovery(&mut self, reason: &str) {
         let Some(reason) = (match reason {
@@ -1011,7 +1002,7 @@ impl Claude {
             Ok(())
         })
         .await?;
-        self.remote_queue_changed(&c.id).await;
+        publish_queue_changed(self.queue(&c.id), |event| self.publish(event)).await;
         let mut response = self.conversation(&c.id).await?.queue_snapshot(&self.epoch);
         response["messageId"] = json!(id);
         response["confirmed"] = json!(true);
@@ -1046,12 +1037,6 @@ impl Claude {
         });
         result["messageId"] = json!(message.map(|m| m.id.as_str()).unwrap_or(client));
         Ok(result)
-    }
-
-    pub(super) async fn remote_queue_changed(&self, id: &str) {
-        if let Ok(snapshot) = self.queue(id).await {
-            self.publish(crate::queue_input::queue_changed_event(snapshot));
-        }
     }
 
     pub(crate) async fn queue_edit_state(&self, payload: &Value) -> anyhow::Result<Value> {
@@ -1275,7 +1260,7 @@ impl Claude {
             return Ok(result);
         }
         crate::send_timing::set_delivery_state("queued");
-        self.remote_queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         let c = self.conversation(id).await?;
         let mut result = c.queue_snapshot(&self.epoch);
         result["confirmed"] = json!(true);
@@ -1414,7 +1399,7 @@ impl Claude {
         };
         // 用户要求即时发送未成功时不能留下队列项；首次投递先记录送达意图，确认排队后再通知页面。
         if !remove_if_unsent {
-            self.remote_queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         let mut edit_settings = None;
         let mut result = async {
@@ -1668,7 +1653,7 @@ impl Claude {
         .map_err(|e| {
             dispatched_unknown(ApiError::new(503, format!("消息投递状态保存失败：{e}")))
         })?;
-        self.remote_queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         crate::send_timing::record_stage("claudeFinalizeQueueMs", finalize_started.elapsed());
         if deferred {
             crate::send_timing::set_delivery_state("queued");
@@ -1881,7 +1866,7 @@ impl Claude {
             response[key] = value.clone();
         }
         if mutated {
-            self.remote_queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         // 空闲态实际恢复队列项后，若目标共享会话无存活进程（如冷会话或空闲退出），
         // 经每会话去重 + lifecycle_gate 停机栅栏 + 持锁重读最新会话，安全拉起并同步快照。

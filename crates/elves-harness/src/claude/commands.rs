@@ -1,4 +1,5 @@
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 impl Claude {
     pub async fn create(
@@ -549,7 +550,7 @@ impl Claude {
                     Ok(())
                 })
                 .await?;
-                self.remote_queue_changed(id).await;
+                publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
                 // 远程队列空闲时只暂停待发内容；不能把已完成回复改成“已停止”，也不向空闲 CLI 发送按键。
                 if c.shared
                     && !c.active()

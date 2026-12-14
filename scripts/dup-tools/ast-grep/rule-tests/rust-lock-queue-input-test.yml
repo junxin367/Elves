@@ -22,3 +22,5 @@ invalid:
   - 'fn image_source() {}'
   - 'fn inline_image_source() {}'
   - 'fn queue_changed_event() {}'
+  - 'async fn publish_queue_changed() {}'
+  - 'pub(super) async fn remote_queue_changed(&self, _id: &str) {}'

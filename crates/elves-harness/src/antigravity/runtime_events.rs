@@ -3,6 +3,7 @@
 use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 struct SubagentCardMutation<R> {
     changed: bool,
@@ -1217,7 +1218,7 @@ impl Antigravity {
                 }
             }
             self.refresh_waits_after_yield(thread_id);
-            self.queue_changed(thread_id).await;
+            publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
         }
     }
 
@@ -2077,12 +2078,6 @@ impl Antigravity {
                 "requestsRevision": rev,
             }
         }));
-    }
-
-    pub(super) async fn queue_changed(&self, thread_id: &str) {
-        if let Ok(snapshot) = self.queue(thread_id).await {
-            self.publish(crate::queue_input::queue_changed_event(snapshot));
-        }
     }
 }
 

@@ -3,6 +3,7 @@
 use elves_protocol_types::{ItemMut, ItemRef, PayloadRef, TurnMut, TurnRef};
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 impl Antigravity {
     /// 创建新 Antigravity 会话并发送首条消息（或首条目标）。
@@ -1039,7 +1040,7 @@ impl Antigravity {
         if let Some((sender, _)) = self.prompt_confirmations.lock().await.remove(turn_id) {
             let _ = sender.send(Ok(confirm_by));
         }
-        self.queue_changed(thread_id).await;
+        publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
     }
 
     pub(super) async fn finish_turn(
@@ -1120,7 +1121,7 @@ impl Antigravity {
         }
         self.refresh_waits_after_yield(thread_id);
         self.spawn_capture_idle_transcript_tail(thread_id);
-        self.queue_changed(thread_id).await;
+        publish_queue_changed(self.queue(thread_id), |event| self.publish(event)).await;
         turn_missing_session
     }
 
@@ -1483,7 +1484,7 @@ impl Antigravity {
                 .get(id)
                 .is_some_and(|c| c.can_accept_runtime_write())
         {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         result
     }
@@ -1561,7 +1562,7 @@ impl Antigravity {
             )
             .await?;
         if !msg.direct {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         if let Some(active_commit) = active {
             let prep_ctx = steering_prep
@@ -1640,7 +1641,7 @@ impl Antigravity {
             conv.remote_queue.mark_sending(&msg.id)?;
             self.persist_locked(&mut saved, None).await?;
         }
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         let mut response = match self.start_compaction(id, &msg.payload).await {
             Ok(resp) => resp,
             Err(err) => {
@@ -2335,7 +2336,7 @@ impl Antigravity {
                     }
                 };
                 if paused {
-                    self.queue_changed(&id).await;
+                    publish_queue_changed(self.queue(&id), |event| self.publish(event)).await;
                 }
                 continue;
             }
@@ -2380,7 +2381,7 @@ impl Antigravity {
                 }
             };
             if paused_for_error {
-                self.queue_changed(&id).await;
+                publish_queue_changed(self.queue(&id), |event| self.publish(event)).await;
                 continue;
             }
             if let Some(msg) = next {
@@ -2429,7 +2430,7 @@ impl Antigravity {
             msg
         };
         crate::send_timing::set_delivery_state("queued");
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         let mut snap = self.queue(id).await?;
         snap["queued"] = json!(true);
         snap["queuedMessage"] = msg.view(false);
@@ -2449,7 +2450,7 @@ impl Antigravity {
         steering_fallback_reason: &str,
     ) -> anyhow::Result<Value> {
         crate::send_timing::set_delivery_state("queued");
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         let mut snap = self.queue(id).await?;
         snap["queued"] = json!(true);
         snap["queuedMessage"] = msg.view(false);
@@ -2584,7 +2585,7 @@ impl Antigravity {
             self.persist_locked(&mut saved, None).await?;
             msg
         };
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         let mut snap = self.queue(id).await?;
         snap["messageId"] = json!(msg.id);
         snap["confirmed"] = json!(true);

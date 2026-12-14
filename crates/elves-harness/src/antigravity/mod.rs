@@ -1309,7 +1309,16 @@ impl Antigravity {
                 conversation.backend == "antigravity" && Self::owns_id(&conversation.id),
                 "Antigravity 会话类型或身份无效，未改写记录"
             );
-            conversation.remote_queue.recover();
+            // R33-Q26 方案 A：direct + sending 保留 direct=true、标 unknown 并暂停整队；
+            // 仅清理未转成 unknown 的僵尸 direct 保护项，避免进程在 enqueue_direct 落盘后、mark_sending 前崩溃遗留不可见阻塞项。
+            crate::queue_input::recover_queue_after_restart(
+                &mut conversation.remote_queue.messages,
+                conversation.remote_queue.edits.values_mut(),
+                &mut conversation.remote_queue.paused,
+                &mut conversation.remote_queue.revision,
+                "服务曾重启，消息送达结果待核对，未自动重发",
+                true,
+            );
             let eager = conversation.active_turn_id.is_some()
                 || !conversation.remote_queue.messages.is_empty()
                 || recovery_eager_ids.contains(&conversation.id);

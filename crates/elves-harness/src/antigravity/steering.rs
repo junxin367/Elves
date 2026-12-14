@@ -2,6 +2,7 @@
 use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 fn matches_writable_active_runtime(c: &Conversation, native_id: &str, turn_id: &str) -> bool {
     c.can_accept_runtime_write()
@@ -1205,7 +1206,7 @@ impl Antigravity {
                     &json!({"ok":true,"threadId":id,"clientUserMessageId":message.id,"confirmed":true,"deliveryState":"accepted"}));
             }
         }
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
         let mut response = json!({
             "ok": true,
@@ -1261,7 +1262,7 @@ impl Antigravity {
         };
         drop(saved);
         if updated {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
     }
 }

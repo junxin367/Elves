@@ -4,6 +4,7 @@
 //! 严格保持 `lifecycle_gate -> deletions.serial -> thread_lock -> discover:<inst_id> -> saved -> requests/runtimes` 锁序。
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 use elves_protocol_types::action::{CommandAction, HarnessAction, QueueAction};
 
 /// `Antigravity::command` 进入主分发后的单会话执行上下文。
@@ -399,7 +400,7 @@ impl Antigravity {
                             .await;
                     }
                     if restored_queue {
-                        self.queue_changed(id).await;
+                        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
                     }
                 }
                 Err(err)
@@ -501,7 +502,7 @@ impl Antigravity {
                         return Err(err);
                     }
                 };
-                self.queue_changed(id).await;
+                publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
                 let mut view = self.queue(id).await?;
                 view["messageId"] = json!(message_id);
                 if let Some((restaged, _, _)) = prepared_draft {
@@ -538,7 +539,7 @@ impl Antigravity {
                         .reorder_with_expected(expected.as_deref(), &ids)?;
                     self.persist_locked(&mut saved, None).await?;
                 }
-                self.queue_changed(id).await;
+                publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
                 self.queue(id).await
             }
             QueueAction::BeginEdit => {
@@ -633,7 +634,7 @@ impl Antigravity {
             (response, outcome.mutated)
         };
         if mutated {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         Ok(result)
     }
@@ -1038,7 +1039,7 @@ impl Antigravity {
             changed
         };
         if changed {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         let mut view = self.queue(id).await?;
         view["messageId"] = json!(message_id);
@@ -1136,7 +1137,7 @@ impl Antigravity {
             return Err(err);
         }
         if queue_unpaused {
-            self.queue_changed(id).await;
+            publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         }
         self.subagent_discovery_cache.lock().await.remove(id);
         Ok(())
@@ -1465,7 +1466,7 @@ impl Antigravity {
                 None
             }
         };
-        self.queue_changed(id).await;
+        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
         if cleared_idle_goal && storage_error.is_none() {
             self.publish(json!({
                 "method": "thread/goal/cleared",

@@ -185,6 +185,16 @@ pub(crate) fn queue_changed_event(snapshot: Value) -> Value {
     })
 }
 
+/// 异步读取最新队列快照并推送三后端统一的 `thread/queue/changed` 变更事件（读取失败时静默跳过）。
+pub(crate) async fn publish_queue_changed<F, E>(queue_fut: F, publish: impl FnOnce(Value))
+where
+    F: std::future::Future<Output = Result<Value, E>>,
+{
+    if let Ok(snapshot) = queue_fut.await {
+        publish(queue_changed_event(snapshot));
+    }
+}
+
 pub(crate) fn insert_index_for_anchors<T>(
     items: &[T],
     payload: &Value,

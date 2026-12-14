@@ -31,7 +31,7 @@ const ERR_EDIT_EXPIRED: &str = "队列编辑已失效";
 const ERR_EDIT_CONFLICT: &str = "此次编辑已按其他内容完成";
 const ERR_EDITING_MESSAGE_CHANGED: &str = "编辑中的消息已变化";
 const ERR_RETAINED_IMAGES_CHANGED: &str = "保留图片的来源已变化";
-const ERR_DISMISS_UNFINISHED: &str = "编辑尚未结束，不能清除取回草稿";
+const ERR_DISMISS_UNFINISHED: &str = "编辑尚未结束";
 
 /// 排队消息视图适配器：屏蔽三端各自持久化结构体字段差异，不改动既有落盘格式。
 pub(crate) trait QueuedEditMessage: Clone {
@@ -378,7 +378,7 @@ pub(crate) fn cancel_edit<S: QueuedEditStore>(
 }
 
 /// 确认清除已结束的取回编辑草稿记录：
-/// - `!confirmed` 或记录仍处于 `"editing"` 均返回 409 `"编辑尚未结束，不能清除取回草稿"`；
+/// - `!confirmed` 或记录仍处于 `"editing"` 均返回 409 `"编辑尚未结束"`；
 /// - 跨会话返回 409 `"编辑标识不属于此会话"`；
 /// - 已清除与本就缺失均统一返回 `editState: "missing"`（与 `/api/read/queueEdit` 对齐）。
 pub(crate) fn dismiss_edit<S: QueuedEditStore>(

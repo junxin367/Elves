@@ -1997,7 +1997,14 @@ fn unconfirmed_intent_is_not_native_acceptance_and_dispatching_restarts_as_unkno
         messages: vec![message],
         ..Default::default()
     };
-    queue.recover();
+    crate::queue_input::recover_queue_after_restart(
+        &mut queue.messages,
+        queue.edits.values_mut(),
+        &mut queue.paused,
+        &mut queue.revision,
+        "消息送达结果待核对，未自动重发",
+        false,
+    );
     queue.reconcile(
         &BTreeMap::new(),
         &[json!({"clientUserMessageId":"C","deliveryConfirmed":false})],
@@ -2050,7 +2057,14 @@ fn receipt_recovery_preserves_unknown_messages_regardless_of_age() {
         awaiting_started: true,
         ..Default::default()
     };
-    queue.recover();
+    crate::queue_input::recover_queue_after_restart(
+        &mut queue.messages,
+        queue.edits.values_mut(),
+        &mut queue.paused,
+        &mut queue.revision,
+        "消息送达结果待核对，未自动重发",
+        false,
+    );
     let restored: RemoteQueue =
         serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
     assert_eq!(restored.messages.len(), 4);
@@ -2317,7 +2331,14 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         messages: vec![make("r1", "重启前整队暂停项", 30, false, false)],
         ..Default::default()
     };
-    rq.recover();
+    crate::queue_input::recover_queue_after_restart(
+        &mut rq.messages,
+        rq.edits.values_mut(),
+        &mut rq.paused,
+        &mut rq.revision,
+        "消息送达结果待核对，未自动重发",
+        false,
+    );
     assert_eq!(rq.messages[0].state, "paused");
     assert!(!rq.messages[0].manual_paused);
     assert_eq!(

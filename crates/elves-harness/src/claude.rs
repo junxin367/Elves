@@ -1311,7 +1311,14 @@ impl Claude {
             {
                 history_baseline_pending.insert(conversation.id.clone());
             }
-            conversation.remote_queue.recover();
+            crate::queue_input::recover_queue_after_restart(
+                &mut conversation.remote_queue.messages,
+                conversation.remote_queue.edits.values_mut(),
+                &mut conversation.remote_queue.paused,
+                &mut conversation.remote_queue.revision,
+                "消息送达结果待核对，未自动重发",
+                false,
+            );
             conversation.remote_queue.pause_for_version_recovery(
                 conversation.native_control["versionRecovery"]["reason"]
                     .as_str()

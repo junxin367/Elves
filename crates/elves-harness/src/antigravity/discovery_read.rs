@@ -1,6 +1,7 @@
 //! Antigravity 会话发现、侧栏聚合、目录/模型/Skill 探测及只读统计查询。
 
 use super::*;
+use crate::queue_input::publish_queue_changed;
 
 impl Antigravity {
     /// 记录实例配置解析或只读发现失败并写入 60s 退避冷却，避免侧栏热路径在实例不可用时反复触发环境探测。
@@ -2321,7 +2322,7 @@ impl Antigravity {
                     if conv.remote_queue.messages.len() != before {
                         let _ = self.persist_locked(&mut write_saved, None).await;
                         drop(write_saved);
-                        self.queue_changed(id).await;
+                        publish_queue_changed(self.queue(id), |event| self.publish(event)).await;
                     }
                 }
             }
