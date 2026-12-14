@@ -2,3 +2,164 @@
 # 哈希由簇内各单元的代码正文与相对仓库根的路径算出：代码或路径变了，簇会重新出现。
 # 只登记明显不是重复实现的簇；拿不准的不要登记。登记规则见 docs/agent-rules/duplicate-code.md。
 
+03e9fe1c6c42 # I1 前者校验用量时间戳落在轮次开始后 120 秒内且未越过下一轮（正向窗口），后者校验时间戳早于轮次开始但在 10 秒回拨容差内且不越过前后轮边界（逆向容差）。
+05261159a16d # I1 （原哈希 `f1d1dcd5ae0d`，随 `0b7b05168` 正文微调）前者处理轮次结束事件，记录 `lastTurnOutcome`、计算未读与失败态并将 `priority.active` 置 `false`；后者处理轮次开始事件，防同轮终态回退、清空 `lastTurnOutcome` 并置 `active: true`；均由 `assets/harness/features/conversation/events.js::receive` 调用。
+07fd8fc9299a # I1 前者（由 `native_windows_sink_command_for_with_short` 与 `onboarding_display_command` 调用）校验 Windows `cmd.exe` 未加引号 token 安全（拒空、拒空白与 `(),=` 等）；后者（由 `onboarding_display_command` 调用）扫描宿主机可粘贴命令中的 shell 注入元字符（拦 `$` 但允许空白与 `(),=` 且布尔语义相反），两者目标解释器与安全边界不同
+1656f965fbb3 # I1 前者为三层引导晋升匹配第 2 层的 `find` 目标谓词（仅匹配非斜杠文本 `Fallback`），后者为第 3 层的 `find` 兜底谓词（匹配纯媒体或斜杠 `Fallback` 及 `/` 开头 `Exact`）；均位于 `inspect_steering_promotion`，由 `antigravity/steering.rs::run_steering_promotion_step` 调用。
+17ad31f5d3e6 # I1 前者判断未删除会话是否为任意侧边会话，后者仅判断是否为临时（ephemeral）侧边会话，属不同粒度的会话属性查询接口。
+1804e20e7c60 # I1 前者在宿主锁内执行排空迁移（`Active -> Draining` 并记录空闲起始时间），后者在宿主锁内校验空载与最短空闲窗口后执行关闭迁移（`-> Closing`），属不同状态机转换。
+1af4b1bd4149 # I1 前者判断会话是否受限禁止引导消息（仅在 `Tempo::Blocked`、压缩中或有挂起请求时为真），后者判断会话是否处于忙碌态（任意非 `Tempo::Idle`、压缩中或有挂起请求均为真）。
+1cb4776d3d58 # I1 前者在手动升级前筛选指定实例下无活跃、无审批且无未落定等待的可安全回收运行时，后者在定时回收中筛选存在未落定原生等待、必须钉住保护的会话，筛选目标相反。
+1f21d08cbe25 # I1 前者从用量 JSON 提取缓存读取 token 数（兼容 `cached_input_tokens` 与 `cache_read_input_tokens`），后者提取缓存写入 token 数（兼容 `cache_write_input_tokens` 与 `cache_creation_input_tokens`）。
+22b6677ebdd3 # I1 前者在上下文分层压缩中判断保留详情 JSON 是否为空结构（保留 `false` 与纯空白串），后者在服务历史中判断错误字段是否表达有效错误（将 `false` 与纯空白串视为无错误）。
+2320a1ec7c93 # I1 前者在中断归因时检查助手消息内容块是否包含指定 `id` 的 `tool_use` 块，后者在历史收集时检查消息是否包含指定 `tool_use_id` 的 `tool_result` 块。
+278d08a7745c # I1 三者分别为同一端口持有句柄的三种独立命名构造函数：仅持 TCP 监听、同时持文件锁与 TCP 监听、以及回退仅持文件锁，字段组合与语义不同。
+2a56880b4b8b # I1 前者（由 `ResourceCache::new` 调用）构造内嵌静态资源缓存下载专用的禁压缩、禁重定向、固定 4s/30s 超时客户端；后者（由 `shared_proxied_client` 调用）构造协议代理通用的可配置显式代理与可选超时的上游 HTTP 客户端，仅同用 `reqwest::Client::builder` 链式写法
+34877d8cfe63 # I1 三处分别为 SQLite WAL 测试查询 3 列解包、Claude 用量统计缓存 8 列解包及 Codex 请求计时表嵌套 3 列解包，表结构与元组形状各不相同。
+350e4cb764c2 # I1 前者仅用 `OpenProcess` 无副作用地探测是否有权终止目标进程（由 `service.rs::stop_clients_for_installer` 调用），后者打开句柄后实际调用 `TerminateProcess` 强制结束进程（由 `service.rs::stop_clients_for_installer` 与 `windows_integration.rs` 内部终止流程调用）。
+39ad0bf37dc6 # I1 前者更新轮次缓存的脏标记 `dirty` 并结合 `active` 同步 pin 状态，后者更新活跃标记 `active` 并结合 `dirty` 同步 pin 状态，各自维护不同原子状态位。
+3a618f6ab0f0 # I1 同一三层优先级匹配链中，前者为第 2 层（仅匹配非斜杠文本 `Fallback` 目标），后者为第 3 层（兜底匹配纯媒体或斜杠 `Fallback` 与 `/` 开头展开的 `Exact` 命令）；均在 `inspect_steering_promotion` 内，由 `antigravity/steering.rs::run_steering_promotion_step` 调用。
+4466e27a5bd9 # I1 前者在 `TurnList` 中正向查找首个匹配谓词的轮次可变引用（`position`），后者反向查找末个匹配谓词的轮次可变引用（`rposition`），属对称但方向不同的容器 API。
+4593674b2632 # I1 前者在面板注册表中按可选 `threadId` 与 `includeMain` 枚举已订阅会话面板，后者在队列更新时优先定向到传入的有效单面板、否则回退至该会话全部面板。
+4820e6b34f63 # I1 前者按 Anthropic 协议将 `ImageSource` 编码为 `base64`/`url` 结构，后者按 Gemini 协议编码为 `inlineData`/`fileData` 结构（URL 附带 `mimeType: "image/jpeg"`），属不同协议 schema。
+4937f012a184 # I1 三者同操作 `completed_enqueue_fence` 条件变量栅栏，但分别负责递减待入队计数并唤醒、清除刷盘中标记并唤醒、以及阻塞等待栅栏空闲后置位刷盘标记。
+4a8b57ec0e27 # I1 分别解码 Responses 流式协议的三个不同事件：`output_item.added` 负责注册新工具调用并发送非终态增量，`output_item.done` 负责复用或补注册工具调用并收尾关闭，`function_call_arguments.done` 仅查已有工具并发送终态参数与关闭事件，三者事件职责各异
+4d4f0a308d71 # I1 前者按 Chat Completions 协议编码嵌套的 `allowed_tools` 工具选择对象，后者按 Responses API 协议编码扁平的 `allowed_tools` 工具选择对象，属不同协议 schema 序列化。
+51c27892b593 # I1 三者同在 `bind_managed_turn_subagents` 内，但分别为由严到宽的三级子智能体绑定匹配规则：一级要求提示词、轮次文本与时间窗全中，二级放宽为无时间冲突且文本或时间中其一，三级按 `PromptMatch` 分支支持 `Missing` 兜底。
+52b35fc355e7 # I1 前者为协议清洗器映射对象子节点（单数键如 `thread`/`turn`/`item`/`params`）的目标作用域，后者映射数组元素节点（复数键如 `threads`/`turns`/`items`/`content`）的目标作用域；均由 `public_sanitize.rs::sanitize_in_scope` 与 `assert_no_leaked_internal_keys_in_scope` 调用。
+5373cacea87d # I1 前者仅在缓存新鲜时克隆返回 `Option<T>`（过期不克隆），后者同时返回缓存值与新鲜标记 `Option<(T, bool)>` 供过期降级读取，返回类型与克隆时机均不同。
+550e67c64747 # I1 前者在更新定时消息时校验 5 键白名单（由 `http_api.rs::action` 与 `scheduled_messages.rs` 更新入口调用），后者在创建定时消息时校验 15 键白名单（由 `http_api.rs::action` 调用），两接口字段集合不同。
+560fe6709ddb # I1 前者按 MP4 `mvhd` v0 规范读取 12..20 偏移的 32 位 `timescale`/`duration` 并排除 `u32::MAX` 哨兵，后者按 v1 规范读取 20..32 偏移的 32 位 `timescale` 与 64 位 `duration` 并排除 `u64::MAX` 哨兵。
+56ef68bad3ad # I1 三者分别为识别 Kimi/Moonshot、Grok/xAI、Qwen/千问三个不同厂商模型族的独立公开谓词，关键字集合互不相交。
+584d5246e12d # I1 五者分别为 Anthropic、OpenAI Chat、Gemini 三种协议的停止原因与 `IrStopReason` 之间的双向映射表，各协议线格式字符串集合与编解码方向均不相同。
+599bdcc7b604 # I1 前者在 `native_turn_finished` 中检查助手消息是否含任意 `tool_use` 块以判断轮次未结束，后者在历史 `collect` 中检查消息是否含匹配特定 `tool_use_id` 的 `tool_result` 块。
+5da502dffcce # I1 前者在供应商同步中校验显式 provider ID 字符集（仅字母数字及 `_-.`），后者在 Antigravity 投影中校验工具标识符字符集（额外允许 `:`），属不同业务域标识符规则。
+64a1ff3b6392 # I1 前者计算单实例 Skills 目录快照版本号（哈希 `id`、`enabled`、`is_link`、`has_local_copy`、`content_hash`），后者计算全局唯一源注册表版本号（哈希 `id`、`content_hash`、`is_external_link`），输入类型与哈希布局均不同。
+64ca7f24221a # I1 前者仅在 `force_fresh: true` 时返回需排除脏状态的原生会话 ID，后者对任意非空 `ResumeSession` 返回需避开已附着宿主的原生会话 ID，约束条件与用途不同。
+6551aba24b20 # I1 前者向会话指标写入原始 `session_billing_parts` 并清除 `session_fee_book`，后者向会话指标写入汇总 `FeeBook`（仅当 `complete && !self.invalid`）并清除旧 `session_billing_parts`。
+68e94141859e # I1 分别为两条 1 行功能守卫：前者依据 `!lastQuotesDisabled` 判定当前是否允许添加引用，后者依据 `!prompt.disabled` 判定当前是否允许插入文件提及，门控维度不同
+6f39e209e165 # I1 前者（由 `audit_provider_sync` 与 `run_provider_sync_with_target` 预检阶段调用）以只读连接执行 `SELECT COUNT(*)` 统计待更新与待插入行数；后者（由 `run_provider_sync_with_target` 执行阶段调用）以读写事务执行 `UPDATE` 与 `insert_thread_index` 落库提交，读写职责明显不同，仅针对同一张 `threads` 表各列条件结构对称
+79824be4d8d9 # I1 前者判断模型是否属于 OpenAI Responses API 家族（覆盖全部 `gpt`/`chatgpt`/`codex`/`oN`），后者判断模型是否具备推理能力（限定 `gpt-5`/`gpt-6`/`codex-`/`oN`），为两个独立公开能力谓词。
+79b9f1360458 # I1 前者判断会话可用性是否进入硬终止态（`expired`/`idle_released`/`closed`），后者判断会话当前是否允许读取历史（`unknown`/`active`/`expired`/`idle_released`），业务谓词不同。
+80778fd30a55 # I1 前者在无搜索词时按分组、深度、目录优先及小写路径升序排列提及项，后者在有搜索词时按匹配得分降序及次级权重、小写路径升序排列，元组类型与主排序方向均不同。
+86829a166ef3 # I1 前者判断路径为非符号链接与非重解析点的真实目录，后者判断为非符号链接与非重解析点的真实文件，目标文件系统对象类型不同。
+97b0b8d1de47 # I1 前者取消会话流式输出节拍器的 `requestAnimationFrame` 循环并清零 `lastFrameAt`，后者取消面板推拉动效合并器的待执行帧并清空 `pending` 与 `pendingArgs`。
+9f7b55ba20bb # I1 前者响应 `visibilitychange` 在页面隐藏时暂停登录状态查询、恢复可见且未处 `pagehide` 时补查，后者响应 `pageshow` 重置 `pageHidden` 标记并在文档未隐藏时补查登录状态。
+ad46cbeb3a9b # I1 前者在手动升级前收集指定实例下可安全回收的空闲 `(id, Arc<ActiveRuntime>)` 候选列表，后者在定时回收中收集存在未落定原生等待、需保护的会话 ID 列表，目的与产出类型均相反。
+af3243749dab # I1 前者判断 Claude 模型是否支持自适应思考（4.6 及以上），后者判断 Claude 模型是否禁止传递采样参数（4.7 及以上），属两种独立模型能力判定且均为独立公开接口。
+b3c2042bea46 # I1 前者在 `pruneAbandonedCandidates` 中跳过已完成版本，仅清理未完成的废弃候选缓存并保留最近一个；后者在 Service Worker `activate` 阶段仅清理早于上一版本的已完成正式缓存。
+bd0233fea95d # I1 前者负责将普通诊断日志非阻塞入队并在通道断开时同步落盘与返回 `io::Result`（由 `diagnostic_log.rs::append_diagnostic_log_with_mode` 调用），后者由前者成功入队后调用，负责原子取出并冲刷丢弃计数摘要、满队时回加 `dropped + 1` 且不返回错误。
+bd07ea11fb3e # I1 前者在轮次结束判定中检测内容块是否为 `tool_use` 块，后者在工具结果提取中过滤出 `tool_result` 块，仅写法同为检查 JSON `type` 字段。
+c3d8ef8162b9 # I1 前者校验工作区身份查询接口请求体的允许键集合（含 `ifRevision`/`query`/`allRepositories`/`live`/`fresh`），后者校验文件能力探测接口请求体的允许键集合（含 `kind`/`pathBase`）。
+c960aeb8189e # I1 前者判断路径存在性检查是否已有明确结果（存在与不存在均返回 `true`），后者判断路径检查结果是否为明确存在的正向结果，业务谓词不同。
+cad75cd3b301 # I1 四者分别承担本地编辑回退状态机的四个不同阶段：发起编辑重置记录（`submitMessageEdit` 调用）、标记已见回退事件（`receiveClaudeHistory` 与 `prepareMainHistoryEditHandoff` 调用）、应用编辑后按是否见过回退执行删除或记完成时间戳（`receiveClaudeHistory`、`prepareHistoryPageEditHandoff`、`applyAcceptedMessageEdit` 调用）、消费回退回声并按 TTL 与 `inFlight` 返回匹配结果（`events.js::receive` 调用），仅共用同一 Map 查找与修剪写法
+d59c593d2062 # I1 前者在虚拟滚动转录中二分查找底部超过视口上沿的首个可见轮次（向左收缩），后者二分查找顶部未超过视口下沿的末个可见轮次（向右收缩），比较条件、偏移索引与收缩方向相反。
+d6c1de69a5a8 # I1 前者向原生删除器发送 `action: "delete"` 请求（附带 `deferTrashCleanup` 标志执行实际删除），后者发送 `action: "verify"` 请求校验删除结果，均已复用 `native_delete_call`。
+e029a362abfe # I1 三者同在命名信号模块内，但分别判定三种不同状态集合：异常/失败终态（含 `declined`）、轮次已结束终态（含 `completed`）及含进行中/未知态的非成功态。
+e8ed48da8a1f # I1 前者从 Codex 请求计时表解码 `(turn, response, output, micros)` 四列（末列为 `i64`），后者从 Harness 存储表解码文档记录四列（末列为 `String`），属不同表结构映射。
+fc3e6f5606dc # I1 前者构造 `status: "ok"` 的管理器成功命令返回包，后者构造 `status: "failed"` 的失败命令返回包，为语义相反的两个响应构造器。
+17d386eadb02 # I2 正文仅 1 行，纯 DOM `event.touches` 单指坐标读取，不含业务常量、业务判断或错误文案
+209416cadedd # I2 4 行以内纯标准库 SystemTime 转 UNIX_EPOCH 毫秒调用链，不含业务常量、业务判断或错误文案
+2459f66a0c68 # I2 单条 URL_SAFE base64 解码转 Option 的标准调用链，不含业务常量或业务判断
+2634131d1049 # I2 单行标准库与 serde_json 调用链（v.as_str().and_then(parse::<u32>)），无业务常量、判断或错误文案（外层 PID 解析见簇 b82bfd8766f5）
+2a8794d0d551 # I2 单行XML节点属性读取与Option包装调用链，不含业务判断或错误文案
+2e7865c912da # I2 单行serde与标准库迭代器展开链，不含业务判断或错误文案
+3203b5a163bd # I2 正文仅 1 行，标准的 `std::cmp::Reverse` 与 serde_json 字段降序提取调用链，不含业务常量、判断或错误文案
+35081dc564de # I2 正文仅 1 行 Option 解包并克隆字段组成元组的标准库惯用片段
+369ff802a8aa # I2 单条 serde Value::as_str 与迭代器 collect 的惯用小片段，不含业务常量或业务判断
+4343f270ddf1 # I2 3 行标准库 ASCII 忽略大小写排序并以原串打破平局的惯用比较链，无业务常量或判断
+494e0d49390c # I2 单行 serde `get("uuid").and_then(Value::as_str)` 与变量判等的惯用片段，无业务常量或错误文案
+4ae0061a01f5 # I2 正文 1 行，纯标准库 slice::windows 子字节串查找调用链，不含业务常量或业务判断
+4c16ed0fd23f # I2 单行 serde `as_u64` 转 `u32::try_from` 的惯用提取链，无业务常量或判断
+50b172ccc4f3 # I2 4 行内标准库 `Path::file_name().and_then(OsStr::to_str).unwrap_or("")` 惯用调用链，无业务判断
+6d0e81087896 # I2 仅 4 行标准 serde_json Value 取非空字符串链式调用，不含业务常量与判断
+742275470493 # I2 单行标准库迭代器按 `turn_id` 查找 JSON 元素的惯用调用链，无业务常量或错误文案
+759fb662d525 # I2 惯用标准库与 serde_json 迭代器链（filter_map(Value::as_str).map(to_owned).collect()），无业务常量、判断或错误文案
+829982ba5c19 # I2 3行标准库调用链，按distribution字段ASCII小写字典序比较，不含业务常量或业务判断
+86511d60c6ec # I2 正文不超过 4 行的标准库 `cmp` 与 `then_with` 排序调用链，且两处排序字段及次键升降序不同
+90af0f419099 # I2 仅 1 行 rusqlite::Error::FromSqlConversionFailure 错误类型包装，分别对应第 3 与第 4 列
+9695069902c9 # I2 仅 1 条 Option::map 转发调用 TranscriptTailCursor::from_canonical_watermark，不含业务常量或判断
+97929562e6b8 # I2 单行迭代器与 `json!` 成员存在性检查，不含业务常量、判断或错误文案
+9b22a2c8c575 # I2 仅 1 行 serde 数组取值与迭代器展平调用链，不含业务判断或错误文案
+9b46dc72004a # I2 正文不超过 4 行的标准库元组 `cmp` 与 `then_with` 排序调用链，不含业务常量或业务判断
+9c3a825fdc40 # I2 单行标准库与 serde_json 调用链（value.as_str()?.trim().parse::<u16>().ok()），无业务常量、判断或错误文案（外层状态码校验见簇 b51cef12d4c4）
+c44aaef175ee # I2 单条标准库 DirEntry 提取文件名与路径二元组的惯用映射链，无业务常量或判断
+cb6d4f1f832b # I2 单行 SQLite 行提取前三列为三元组的惯用回调，不含业务常量、判断或错误文案
+d1de07189e48 # I2 正文 3 行，仅标准库 SystemTime 取 Unix 毫秒并分别饱和转为 u64 与 i64，不含业务常量或判断
+d327fd3647ef # I2 正文仅 3 行（单条 `server.serve(...).await` 链），分别处于 TLS 与明文两个不同具体泛型 `axum_server::Server<A>` 分支，不含业务常量、判断或错误文案
+d35a25ce5182 # I2 单行标准库 Map 取值并构造克隆键值对的惯用调用链，无业务常量或判断
+e016aaa970dd # I2 单行 `serde_json::Value` 取非空字符串字段的 `as_str().filter()` 惯用链，不含业务判断或错误文案
+eefb08eaa3fe # I2 正文 3 行，仅标准库 bool::then_some 与 Option::flatten 调用链，不含业务常量或错误文案
+f70b1b9f1076 # I2 纯标准库与 serde_json 取非空去空白字符串的惯用调用链，无业务常量、判断或错误文案，且入参类型与返回所有权不同
+ff4124b3306a # I2 单行 serde `Value::get("uuid").and_then(Value::as_str)` 等值比对调用链，无业务判断或错误文案
+03a78697aa0e # I3 两个不同后端顶层服务结构体的字段初始化样板，各自守护不同后端的锁、缓存与状态对象，无法合并
+04905a6ce5de # I3 分别为工作区变更列表与单文件变更详情两个 HTTP 路由的 Axum 薄处理函数样板，仅鉴权后转发到各自业务逻辑函数并附加 `no_store`。
+074fa943bb96 # I3 四个独立 HTTP 路由的 2 行鉴权与参数转发薄包装，公共逻辑已统一收口至 response()
+0a3de306f685 # I3 分别递增命中、加载、失败三个不同统计槽位的 1 行薄包装入口，合并会破坏调用语义
+20fafcc76fb8 # I3 Rust 借用视图与零拷贝消费所有权的成对访问器，合并会引入额外内存克隆或破坏签名
+3675b116bc7f # I3 对外按用途（普通、流式、超时、非回环）各提供 1 行薄包装，公共实现已集中于 shared_proxied_client
+381056ed3a40 # I3 各自为不同接口端点的 Axum 异步路由处理器样板（参数签名与调用的业务函数各异），强行合并只能靠宏改写
+3c511972ab04 # I3 5 个 OnceLock 全局 HashMap 缓存访问器各自缓存不同业务对象与键值类型，合并会破坏缓存隔离或只能靠宏改写
+5782a3718d37 # I3 两处各自以 OnceLock 缓存独立配置的 reqwest::Client 单例（本机授权客户端禁重定向且 10s 超时，服务管理客户端仅禁代理且跨 crate），合并会改变配置与单例隔离
+5a2ba538ea59 # I3 按租约类型分别提供会话进程（LeaseKind::Session）与辅助查询进程（LeaseKind::Helper）的薄入口封装，公共启动逻辑已统一收口到 spawn_with_kind
+64a37bd165c7 # I3 `SessionStoreBridge` 上通过 `with_reader` 分别异步包装底层 `query_turns_around`（按序号返回 `TurnWindow`）与 `query_turns_around_id`（按 ID 返回 `Option<TurnWindow>`）的薄桥接样板。
+75683c4a15ac # I3 分别为工作区目录列表与单文件读取两个 HTTP 路由的 Axum 薄处理函数样板，均已复用 `browse_workspace_value` 并以 `false`/`true` 区分语义，无法合并消除独立路由入口。
+86ef9d0f0959 # I3 仅 3 行闭包，分别升级 `Weak<ClaudeService>` 刷新 `ClaudeSavedSlot` 与升级 `Weak<AntigravityService>` 刷新 `AntigravitySavedSlot`，分属不同具体服务类型字段访问样板
+88faf1191f29 # I3 `ItemRef` 上分别读取 `KEY_AGY_EXTERNAL_MEDIA` 与 `KEY_AGY_EXTERNAL_MEDIA_BLOCKS` 两个不同协议字段的强类型数组访问器样板，各自对外暴露独立接口。
+8dd038827361 # I3 Claude 与 Codex 两个独立后端各自的命令入口薄转发样板，分别调用签名不同的 `command_inner`（`&Arc<Self>` 配 `&Value` 对 `&self` 配原始 `action` 与 `Value`），无法直接函数合并。
+90ef5242d47a # I3 四个独立公开函数分别在 `#[cfg(windows)]` 下获取全局 `owned_service_job_slot` 锁并转发到四个不同生命周期操作，非 Windows 提供无操作或返回 `true` 的平台空实现样板。
+93528a6d824c # I3 Claude 与 Antigravity 两个后端各自对接已抽离的 `append_known_backend_instances` 的适配样板，涉及不同快照与会话结构以及默认实例来源，无法直接合并去重。
+9e54d02ba622 # I3 分别为只读 `&Value` 视图 `FrameRef` 与可变 `&mut Map<String, Value>` 视图 `FrameMapMut` 暴露的 1 行字段访问器样板，封装的底层类型不同
+bf21773e1ee0 # I3 4 个 OnceLock 全局互斥锁访问器各自守护不同资源，合并为同一把锁会改变并发行为
+cf0bbaf08c7e # I3 已复用 `session_store_bridge::collect_existing_instance_configs`，两处仅为各自结构体和不同配置类型（`EnvConfig` 与 `WslConfig`）的薄适配方法
+e07575777762 # I3 `ItemRef` 上分别读取 `KEY_BILLING_PARTS`（单轮计费片段）与 `KEY_SESSION_BILLING_PARTS`（会话计费片段）两个不同协议字段的强类型数组访问器样板。
+ed8c5fca1c60 # I3 两个 `OnceLock<Mutex<...>>` 单例缓存访问器分别守护不同类型与粒度的全局缓存，合并会改变并发行为且只能靠宏改写
+01d914856e52 # I4 全部 3 处 `in_cfg_test=True`，均为同一 `#[cfg(test)]` 存储上限单测中向存储追加测试定时消息的闭包
+07c4acec0f6c # I4 全部单元为 Claude SDK 会话状态流转断言单元测试函数
+0e961d15b0a7 # I4 全部单元为带 temp_state_dir 与断言的访问密钥单元测试函数
+1493f892ea16 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 并发回归测试中用 channel 控制滞后写盘线程的闭包
+1622c0fc6398 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 内的 Codex CLI 版本解析与排序单元测试
+293667c55af8 # I4 全部单元为包含 assert! 断言的单元测试函数
+29ccfb568d65 # I4 全部单元位于 #[cfg(test)] mod timing_tests 单元测试内，均为轮询假 app-server 进入空闲态的测试等待循环
+2bf28866cb49 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 中封装 `commit_incremental_sync` 调用的测试辅助函数
+30761fcd4e75 # I4 全部 5 处均位于相邻测试辅助函数内，明确含“测试 Claude 会话不存在”与 test_mutate_turn_and_save 标识
+359cc82c49a3 # I4 全部 3 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 单测中用 `node -e` 模拟 Claude CLI 的命令构造闭包
+35d85c4def27 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 目录分页测试中等待 `reads.jsonl` 达到 2 行的轮询闭包
+3747f7879cec # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 内读取存储域 JSON 字节的测试辅助函数
+3bc17e274371 # I4 均为无参且仅包含 assert!/assert_eq! 的状态机单元测试函数
+3d6b129c39f0 # I4 全部单元为 candidate_rank 断言单元测试函数
+42de23e43a95 # I4 全部 4 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 中验证 `shared_proxied_client` 缓存键复用与隔离的单元测试函数
+433cb9e8cae9 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 隔离推理抓包单测中构造隔离 `claude` 命令的闭包
+48763d4e03a4 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 模块内构造最小合法 MP4 字节流的测试辅助函数
+4b3300c552c7 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 定时消息测试中向 `controller.auth` 注册测试设备的夹具块
+4f2c2d328e31 # I4 经源码核验两函数均直接带 `#[cfg(test)]` 修饰且均为注入 `TestWriter` 的测试专用构造器（CFG_TEST_FACTS 漏标首项），不含生产代码
+4fd02385937a # I4 均为使用 tempfile::tempdir 与 assert_eq! 的 Rust 单元测试函数
+5543eff64308 # I4 全部为 `restore_geometry` 的无参 `assert_eq!` 单元测试用例函数，属测试代码
+57739db4a6fb # I4 全部单元为注入模拟磁盘失败并记录 writes_hook 的测试回调闭包
+619c6ccd9eb7 # I4 全部 6 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 单元测试中构造 `Queued` 夹具的局部闭包
+686e988a7251 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 中修改 Antigravity 会话轮次并持久化落盘的测试辅助函数
+6961262a3b36 # I4 全部单元均为传给测试辅助函数 test_mutate_turn_and_save 的测试夹具修改闭包
+6969f0765fc3 # I4 全部单元为投影状态机断言单元测试函数
+6cb3208f1bf8 # I4 全部单元 `in_cfg_test=True`（位于 `#[cfg(test)] mod timing_tests`），均为集成单测中创建分支线程并发送初始消息的准备块
+6e89a2b77ca4 # I4 经源码核验位于 `#[cfg(all(test, windows))] mod tests` 的 `#[test]` 函数内，读取测试结构 `FakeEntry`（CFG_TEST_FACTS 未识别 `cfg(all(test, windows))`），纯测试代码
+718970796b71 # I4 全部为 list_codex_providers_from_db 的单元测试函数
+8290dfd9e094 # I4 全部为 SqliteStoreEnv prepare/commit 的单元测试函数
+854a28062a3f # I4 全部单元为带 tempfile 与断言的单元测试函数
+9697ed723c51 # I4 全部 3 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 端口守卫单测中模拟 `AddrInUse` 绑定失败的闭包
+9f1908a6d62f # I4 全部为 is_startup_page 权限校验的单元测试函数
+a41d31777bea # I4 全部为 BackgroundTasks 的单元测试函数
+a5b5c3db28bd # I4 均为无参且仅包含 assert_eq! 的 Rust 单元测试函数
+b3764ce6ff0e # I4 全部单元为使用 tempfile 与 assert_eq!/assert! 的单元测试函数
+b4d6032be21c # I4 5 处均为 diagnostics 字段有效值与非法值边界的 assert_eq!/assert! 单元测试断言循环
+b879c04ac2f4 # I4 均为使用 tempfile::tempdir 与 assert_eq! 的 Rust 单元测试函数
+ba06a117890e # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 门禁单测辅助函数内跳过 Rust 嵌套块注释的代码块
+bc81b73adcf1 # I4 全部 3 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 端到端测试夹具中向 `controller.auth` 注入模拟 `Device` 的代码块
+bcaf1c51f434 # I4 全部 3 处 `in_cfg_test=True`，均为 `#[cfg(test)]` 集成测试中 `tokio::spawn` 启动本地 axum 测试服务器的闭包
+ca332edc3f7d # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 引导回执单测中向临时转录文件追加 `USER_INPUT` 记录的代码块
+d0df100a65b6 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 管道阻塞回收测试中持续读取匿名管道的测试线程闭包
+d720535894a6 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 价格缓存单测中记录拉取次数的 mock 异步闭包
+daa109d1a277 # I4 全部单元 `in_cfg_test=True`，均为 `#[cfg(test)]` 队列恢复测试中写入临时 rollout JSONL 文件的局部闭包
+e376f0809c2b # I4 全部单元为事件名明确标为 test.concurrent_a/b 且直接 unwrap 的并发测试线程闭包
+05f86dea712a # I5 全部单元位于 build.rs（SHA-256 消息扩展循环），按 ARCH-R26 构建脚本各留一份
+75a76a953ca8 # I5 全部单元位于 build.rs（SHA-256 块压缩函数），按 ARCH-R26 构建脚本各留一份
+75ddcbbb5f2c # I5 全部单元位于 build.rs（SHA-256 64 轮压缩循环），按 ARCH-R26 构建脚本各留一份
