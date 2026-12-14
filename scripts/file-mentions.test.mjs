@@ -2094,3 +2094,91 @@ test("[ARCH-R45 单元测试] local-files.js::buildWorkspaceFileMenuOptions 按�
     { globals: { location: new URL("http://127.0.0.1:45223/") } },
   );
 });
+
+test("[ARCH-R45 单元测试] file-reference.js::resolveActionableFileReference 表驱动优先级与安全边界", async () => {
+  const { resolveActionableFileReference } = await import(pathToFileURL(path.join(assetRoot, "file-reference.js")).href);
+  const cases = [
+    {
+      name: "默认顺序保留 ./ 前缀（localFileReference 优先）",
+      rawPath: "./src/app.js",
+      options: undefined,
+      expected: { path: "./src/app.js", name: "app.js", line: null },
+    },
+    {
+      name: "preferWorkspaceRelative 优先归一工作区相对路径并去掉 ./ 前缀",
+      rawPath: "./src/app.js",
+      options: { preferWorkspaceRelative: true },
+      expected: { path: "src/app.js", name: "app.js", line: null },
+    },
+    {
+      name: "默认顺序保留带行号的本地引用",
+      rawPath: "src/app.js:42",
+      options: { preferWorkspaceRelative: false },
+      expected: { path: "src/app.js", name: "app.js", line: 42 },
+    },
+    {
+      name: "preferWorkspaceRelative 遇到含冒号行号时回退到 localFileReference",
+      rawPath: "src/app.js:42",
+      options: { preferWorkspaceRelative: true },
+      expected: { path: "src/app.js", name: "app.js", line: 42 },
+    },
+    {
+      name: "默认顺序兜底放行工作区根目录单文件名",
+      rawPath: "README.md",
+      options: { preferWorkspaceRelative: false },
+      expected: { path: "README.md", name: "README.md", line: null },
+    },
+    {
+      name: "preferWorkspaceRelative 放行工作区根目录单文件名",
+      rawPath: "README.md",
+      options: { preferWorkspaceRelative: true },
+      expected: { path: "README.md", name: "README.md", line: null },
+    },
+    {
+      name: "默认顺序不二次解码含字面 %20 的路径",
+      rawPath: "src/a%20b.js",
+      options: { preferWorkspaceRelative: false },
+      expected: { path: "src/a%20b.js", name: "a%20b.js", line: null },
+    },
+    {
+      name: "受限 WSL UNC 路径在两种优先级下均归一放行",
+      rawPath: "\\\\wsl.localhost\\Ubuntu\\home\\a.txt",
+      options: { preferWorkspaceRelative: false },
+      expected: { path: "//wsl.localhost/Ubuntu/home/a.txt", name: "a.txt", line: null },
+    },
+    {
+      name: "preferWorkspaceRelative 放行受限 WSL UNC 路径",
+      rawPath: "\\\\wsl.localhost\\Ubuntu\\home\\a.txt",
+      options: { preferWorkspaceRelative: true },
+      expected: { path: "//wsl.localhost/Ubuntu/home/a.txt", name: "a.txt", line: null },
+    },
+    {
+      name: "Windows 绝对路径在 preferWorkspaceRelative 下盘符大写归一",
+      rawPath: "c:\\repo\\src\\a.js",
+      options: { preferWorkspaceRelative: true },
+      expected: { path: "C:/repo/src/a.js", name: "a.js", line: null },
+    },
+    {
+      name: "默认顺序保留 localFileReference 的盘符原大小写",
+      rawPath: "c:\\repo\\src\\a.js",
+      options: { preferWorkspaceRelative: false },
+      expected: { path: "c:/repo/src/a.js", name: "a.js", line: null },
+    },
+    {
+      name: "两种优先级均拦截普通协议相对公网 URL",
+      rawPath: "//example.com/a.js",
+      options: { preferWorkspaceRelative: false },
+      expected: null,
+    },
+    {
+      name: "preferWorkspaceRelative 同样拦截普通协议相对公网 URL 与 https URL",
+      rawPath: "https://example.com/a.js",
+      options: { preferWorkspaceRelative: true },
+      expected: null,
+    },
+  ];
+  for (const row of cases) {
+    const actual = row.options === undefined ? resolveActionableFileReference(row.rawPath) : resolveActionableFileReference(row.rawPath, row.options);
+    assert.deepEqual(actual, row.expected, row.name);
+  }
+});

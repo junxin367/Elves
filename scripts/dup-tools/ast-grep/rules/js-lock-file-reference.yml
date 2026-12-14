@@ -1,4 +1,4 @@
-# ARCH-R45：工作区相对路径单源规范化，唯一实现位于 assets/harness/file-reference.js。
+# ARCH-R45：工作区相对路径单源规范化、可执行文件引用解析与双引号行内提及扫描，唯一实现位于 assets/harness/file-reference.js。
 id: js-lock-file-reference
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(normalizeWorkspaceRelativePath|normalizeWorkspaceMentionRelativePath|scanQuotedStringEnd)$
+        regex: ^(normalizeWorkspaceRelativePath|normalizeWorkspaceMentionRelativePath|resolveActionableFileReference|scanQuotedStringEnd)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(normalizeWorkspaceRelativePath|normalizeWorkspaceMentionRelativePath|scanQuotedStringEnd)$
+        regex: ^(normalizeWorkspaceRelativePath|normalizeWorkspaceMentionRelativePath|resolveActionableFileReference|scanQuotedStringEnd)$

@@ -1,7 +1,7 @@
 // 在系统默认浏览器中打开会话工作区内的本机文件。
 
 import { desktopWindowBridge, isAndroidContainer, openAndroidBrowser } from "../platform.js";
-import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../file-reference.js";
+import { normalizeWorkspaceRelativePath, resolveActionableFileReference } from "../file-reference.js";
 import { isOpenableSkillPath, normalizeSkillFilePath } from "../skill-path.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
@@ -857,17 +857,6 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     return !readMainSessionState().creating && readMainSessionState().selectedId === sourceId ? localFileMenuOwner() : null;
   };
   const owns = owner => !!owner && currentOwner()?.key === owner.key;
-  // 统一解析可执行文件引用：复用 file-reference.js 单源校验（标准本地路径、跨项目绝对路径/受限 WSL UNC 与工作区相对路径），
-  // 保持普通公网协议相对 URL（//example.com/...）与非法路径的严格拦截。
-  const resolveActionableFileReference = path => {
-    const standard = localFileReference(path, true, false, { decode: false });
-    if (standard) return standard;
-    const abs = normalizeAbsoluteMentionPath(path);
-    if (abs) return { path: abs, name: abs.split("/").at(-1) || abs, line: null };
-    const normalized = normalizeWorkspaceRelativePath(path);
-    if (normalized) return { path: normalized, name: normalized.split("/").at(-1) || normalized, line: null };
-    return null;
-  };
   const resolvePreviewTarget = (path, line, owner) => {
     if (!owns(owner)) return null;
     const reference = resolveActionableFileReference(path);

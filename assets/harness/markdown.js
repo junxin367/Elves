@@ -1,4 +1,4 @@
-import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "./file-reference.js";
+import { localFileReference, normalizeWorkspaceRelativePath, resolveActionableFileReference } from "./file-reference.js";
 import { escapeHtml } from "./format.js";
 import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
@@ -1177,11 +1177,7 @@ function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
   // 已发送气泡行内 `@path` 芯片（.message-file-mention）复用 file-reference.js 单源校验，
   // 支持工作区根单文件名与跨项目绝对路径（含受限 WSL UNC）；普通正文文件链接维持原 allowFilename 边界。
   if (link?.classList?.contains?.("message-file-mention")) {
-    const norm = normalizeWorkspaceRelativePath(rawPath);
-    if (norm) return { path: norm, name: norm.split("/").at(-1) || norm, line: null };
-    const abs = normalizeAbsoluteMentionPath(rawPath);
-    if (abs) return { path: abs, name: abs.split("/").at(-1) || abs, line: null };
-    return localFileReference(rawPath, true, false, { decode: false });
+    return resolveActionableFileReference(rawPath, { preferWorkspaceRelative: true });
   }
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }

@@ -243,6 +243,18 @@ export function normalizeAbsoluteMentionPath(raw) {
   return "";
 }
 
+// 统一解析可执行文件引用（标准本地路径、跨项目绝对路径/受限 WSL UNC 与工作区相对路径），
+// 保持普通公网协议相对 URL（//example.com/...）与非法路径的严格拦截：
+// - 默认（preferWorkspaceRelative=false，供 local-files.js 使用）：localFileReference -> normalizeAbsoluteMentionPath -> normalizeWorkspaceRelativePath；
+// - preferWorkspaceRelative=true（供 markdown.js 已发送气泡 .message-file-mention 使用）：normalizeWorkspaceRelativePath -> normalizeAbsoluteMentionPath -> localFileReference。
+export function resolveActionableFileReference(rawPath, { preferWorkspaceRelative = false } = {}) {
+  const fromPath = path => (path ? { path, name: path.split("/").at(-1) || path, line: null } : null);
+  const standard = () => localFileReference(rawPath, true, false, { decode: false });
+  const relative = () => fromPath(normalizeWorkspaceRelativePath(rawPath));
+  const absolute = () => fromPath(normalizeAbsoluteMentionPath(rawPath));
+  return preferWorkspaceRelative ? relative() || absolute() || standard() : standard() || absolute() || relative();
+}
+
 // 扫描双引号行内文件提及内容（从开引号后首字符 `startIndex` 起至同行闭合 `"`，支持 `\"` 与 `\\` 转义，遇 `\n`/`\r`/EOF 视为未闭合），
 // 供根目录 markdown-renderer.js 与 features/composer/file-mentions.js 共用，确保正文渲染与输入扫描 100% 同构。
 export function scanQuotedStringEnd(source, startIndex) {

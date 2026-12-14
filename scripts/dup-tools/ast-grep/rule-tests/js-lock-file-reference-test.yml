@@ -1,6 +1,7 @@
 id: js-lock-file-reference
 valid:
-  - 'import { normalizeWorkspaceRelativePath } from "./file-reference.js";'
+  - 'import { normalizeWorkspaceRelativePath, resolveActionableFileReference } from "./file-reference.js";'
+  - 'const ref = resolveActionableFileReference("src/app.js", { preferWorkspaceRelative: true });'
   - 'const normalized = normalizeWorkspaceRelativePath("src/app.js");'
   - 'function normalizeWorkspaceRelativePathLike(raw) { return String(raw ?? ""); }'
   - 'export { normalizeWorkspaceRelativePathLike } from "./other.js";'
@@ -16,3 +17,7 @@ invalid:
   - 'export const scanQuotedStringEnd = (source, i) => ({ closed: false, value: "", nextIndex: i });'
   - 'export { scanQuotedStringEnd } from "./file-reference.js";'
   - 'export { scan as scanQuotedStringEnd };'
+  - 'function resolveActionableFileReference(rawPath) { return null; }'
+  - 'const resolveActionableFileReference = path => null;'
+  - 'export { resolveActionableFileReference } from "../file-reference.js";'
+  - 'export { resolveRef as resolveActionableFileReference };'
