@@ -191,32 +191,16 @@ export function scanQuotedFileMention(source, atIndex) {
 }
 
 /**
- * 从正文中提取行内工作区文件/目录提及（与后端 `quote_refs::extract_inline_workspace_mentions` 100% 同构）：
- * - 跳过 Markdown 围栏代码块（```...```）与闭合的行内反引号（`...`）；
+ * 扫描正文中的全部行内 `@path` / `@"path"` 文件提及候选（词法边界与后端 `quote_refs::extract_inline_workspace_mentions` 100% 同构）：
+ * - 统一将 `\r\n` 与孤立 `\r` 归一化为 `\n`；
+ * - 跳过 Markdown 围栏代码块（```...```）与闭合的行内反引号（`...`），并在闭合行内代码后维护 `atLineStart`；
  * - 仅识别位于文本开头、空白或允许分隔符（`([{\uFF08\u3010，。、；：！？,;:!?`）之后的 `@`，自然排除邮箱；
- * - 支持 `@"path with spaces"` 与 `@relative/path`（剥离末尾句末标点与不配对闭合括号，识别目录尾 `/`）；
- * - 返回按首次出现顺序去重的规范化列表 `[{ path, isDirHint }]`（上限 32）。
+ * - 逐项调用 `onMention(rawCandidate, explicitDirHint)`，由调用方自行决定路径归一化、去重与上限。
  */
-export function extractInlineFileMentionPaths(text) {
+export function scanInlineFileMentions(text, onMention) {
+  if (typeof onMention !== "function") return;
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
-  if (!source || !source.includes("@")) return [];
-
-  const results = [];
-  const seenIndex = new Map();
-  const record = (rawCandidate, explicitDirHint = false) => {
-    const parsed = parseFileMentionPath(rawCandidate);
-    if (!parsed.path) return;
-    const isDirHint = Boolean(explicitDirHint || parsed.isDirHint);
-    if (seenIndex.has(parsed.path)) {
-      if (isDirHint) {
-        results[seenIndex.get(parsed.path)].isDirHint = true;
-      }
-      return;
-    }
-    if (results.length >= MAX_FILE_MENTIONS) return;
-    seenIndex.set(parsed.path, results.length);
-    results.push({ path: parsed.path, isDirHint });
-  };
+  if (!source || !source.includes("@")) return;
 
   let i = 0;
   let atLineStart = true;
@@ -277,7 +261,7 @@ export function extractInlineFileMentionPaths(text) {
 
       if (i + 1 < source.length && source[i + 1] === '"') {
         const quoted = scanQuotedFileMention(source, i);
-        if (quoted.closed) record(quoted.value);
+        if (quoted.closed) onMention(quoted.value, false);
         i = quoted.nextIndex;
         continue;
       }
@@ -288,14 +272,36 @@ export function extractInlineFileMentionPaths(text) {
       }
       const rawToken = source.slice(i + 1, j);
       const { cleaned, isDirHint } = stripTrailingMentionPunctuation(rawToken);
-      if (cleaned) record(cleaned, isDirHint);
+      if (cleaned) onMention(cleaned, isDirHint);
       i = j;
       continue;
     }
 
     i++;
   }
+}
 
+/**
+ * 从正文中提取行内工作区文件/目录提及（支持 `@"path with spaces"` 与 `@relative/path`），
+ * 返回按首次出现顺序去重的规范化列表 `[{ path, isDirHint }]`（上限 32）。
+ */
+export function extractInlineFileMentionPaths(text) {
+  const results = [];
+  const seenIndex = new Map();
+  scanInlineFileMentions(text, (rawCandidate, explicitDirHint) => {
+    const parsed = parseFileMentionPath(rawCandidate);
+    if (!parsed.path) return;
+    const isDirHint = Boolean(explicitDirHint || parsed.isDirHint);
+    if (seenIndex.has(parsed.path)) {
+      if (isDirHint) {
+        results[seenIndex.get(parsed.path)].isDirHint = true;
+      }
+      return;
+    }
+    if (results.length >= MAX_FILE_MENTIONS) return;
+    seenIndex.set(parsed.path, results.length);
+    results.push({ path: parsed.path, isDirHint });
+  });
   return results;
 }
 
@@ -496,84 +502,14 @@ export function sameFileMentionsList(left, right) {
 }
 
 function extractInlineAbsoluteFileMentionPaths(text) {
-  const source = String(text ?? "");
-  if (!source || !source.includes("@")) return [];
   const results = [];
   const seen = new Set();
-  const record = raw => {
+  scanInlineFileMentions(text, raw => {
     const abs = normalizeAbsoluteFileMentionPath(raw);
     if (!abs || seen.has(abs)) return;
     seen.add(abs);
     results.push(abs);
-  };
-  let i = 0;
-  let inFence = false;
-  let fenceLen = 0;
-  let atLineStart = true;
-  while (i < source.length) {
-    if (atLineStart) {
-      if (!inFence) {
-        const opened = parseFenceOpen(source, i);
-        if (opened >= 3) {
-          inFence = true;
-          fenceLen = opened;
-          const nl = source.indexOf("\n", i);
-          if (nl < 0) break;
-          i = nl + 1;
-          atLineStart = true;
-          continue;
-        }
-      } else if (isFenceClose(source, i, fenceLen)) {
-        inFence = false;
-        fenceLen = 0;
-        const nl = source.indexOf("\n", i);
-        if (nl < 0) break;
-        i = nl + 1;
-        atLineStart = true;
-        continue;
-      }
-      if (inFence) {
-        const nl = source.indexOf("\n", i);
-        if (nl < 0) break;
-        i = nl + 1;
-        atLineStart = true;
-        continue;
-      }
-    }
-    const ch = source[i];
-    if (ch === "\n") {
-      atLineStart = true;
-      i++;
-      continue;
-    }
-    atLineStart = false;
-    if (ch === "`") {
-      let ticks = 0;
-      while (i + ticks < source.length && source[i + ticks] === "`") ticks++;
-      const closeEnd = findInlineCodeClose(source, i + ticks, ticks);
-      if (closeEnd > 0) {
-        i = closeEnd;
-        continue;
-      }
-      i += ticks;
-      continue;
-    }
-    if (ch === "@" && (i === 0 || /\s/.test(source[i - 1]) || ALLOWED_AT_DELIMITERS.has(source[i - 1]))) {
-      if (i + 1 < source.length && source[i + 1] === '"') {
-        const quoted = scanQuotedFileMention(source, i);
-        if (quoted.closed) record(quoted.value);
-        i = quoted.nextIndex;
-        continue;
-      }
-      let j = i + 1;
-      while (j < source.length && !UNQUOTED_TOKEN_STOP_RE.test(source[j])) j++;
-      const { cleaned } = stripTrailingMentionPunctuation(source.slice(i + 1, j));
-      if (cleaned) record(cleaned);
-      i = j;
-      continue;
-    }
-    i++;
-  }
+  });
   return results;
 }
 

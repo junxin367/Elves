@@ -1,4 +1,4 @@
-# ARCH-R45：文件提及选择数组校验与双引号提及路径扫描，唯一实现位于 assets/harness/features/composer/file-mentions.js。
+# ARCH-R45：文件提及选择数组校验、双引号提及路径扫描与行内文件提及主扫描，唯一实现位于 assets/harness/features/composer/file-mentions.js。
 id: js-lock-file-mentions
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(validFileMentionSelection|validOptionalFileMentions|scanQuotedFileMention)$
+        regex: ^(validFileMentionSelection|validOptionalFileMentions|scanQuotedFileMention|scanInlineFileMentions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(validFileMentionSelection|validOptionalFileMentions|scanQuotedFileMention)$
+        regex: ^(validFileMentionSelection|validOptionalFileMentions|scanQuotedFileMention|scanInlineFileMentions)$

@@ -1,7 +1,10 @@
 // 主/侧对等矩阵真实浏览器回归测试：5 类回执主侧逐类比对（M4-10C）。
 import assert from "node:assert/strict";
+import test from "node:test";
 import "./harness-test-safety.mjs";
 import { CLAUDE_PARITY_ID, CLAUDE_SUBAGENT_ID, CODEX_PARITY_ID, MATRIX_TARGETS, runParitySuite } from "./conversation-pane-parity-helpers.mjs";
+import { withHarnessMocks } from "./harness-esm-loader.mjs";
+import { flushMicrotasks, localPage } from "./harness-ui-state/fixtures.mjs";
 
 runParitySuite(
   "主/侧对等矩阵（5 类回执主侧比对）：M4-10C（PC/手机双宽度）",
@@ -589,3 +592,156 @@ runParitySuite(
       });
   },
 );
+
+test("[ARCH-R45 单元测试] conversation-pane.js::applyQueueReceiptSettlement 表驱动覆盖回执收口参数分支", async () => {
+  const browser = localPage({ innerWidth: 1280, innerHeight: 800, dispatchEvent: () => true });
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { applyQueueReceiptSettlement } = await loader.importModule("features/conversation/conversation-pane.js");
+      const cases = [
+        {
+          name: "queue_completed(removeQueued) 无快照时按 fallbackMessageId 本地过滤并总是 reloadQueue",
+          sameBinding: true,
+          queueUnchanged: true,
+          receiptEvent: { kind: "queue_completed", action: "removeQueued", result: {}, payload: { messageId: "m1" } },
+          options: { fallbackMessageId: "m1", reloadOnCannotApply: false, reloadThread: false },
+          applyOutcome: { needsReload: false },
+          expectAppliedIds: ["m2"],
+          expectReloadQueue: true,
+          expectReloadThread: false,
+          expectAfterQueueReload: false,
+        },
+        {
+          name: "queue_completed(resumeQueued) 触发 onAfterQueueReload 并上报 refresh 错误",
+          sameBinding: true,
+          queueUnchanged: true,
+          receiptEvent: { kind: "queue_completed", action: "resumeQueued", result: { queuedMessages: [{ id: "m2" }] } },
+          options: { fallbackMessageId: null, reloadOnCannotApply: false, reloadThread: false, withRefreshError: true, withAfterQueueReload: true },
+          applyOutcome: { needsReload: false },
+          rejectReloadQueue: new Error("queue-refresh-failed"),
+          expectAppliedIds: ["m2"],
+          expectReloadQueue: true,
+          expectReloadThread: false,
+          expectAfterQueueReload: true,
+          expectRefreshErrors: ["queue-refresh-failed"],
+        },
+        {
+          name: "queue_completed(steerQueued) !canApply 时 reloadOnCannotApply=false 仅 reloadThread",
+          sameBinding: false,
+          queueUnchanged: true,
+          receiptEvent: { kind: "queue_completed", action: "steerQueued", result: {} },
+          options: { fallbackMessageId: "m1", reloadOnCannotApply: false, reloadThread: true },
+          applyOutcome: { needsReload: false },
+          expectAppliedIds: null,
+          expectReloadQueue: false,
+          expectReloadThread: true,
+          expectAfterQueueReload: false,
+        },
+        {
+          name: "steer_404_confirmed !canApply 时 reloadOnCannotApply=true 同时 reloadQueue 与 reloadThread 且静默忽略错误",
+          sameBinding: false,
+          queueUnchanged: true,
+          receiptEvent: { kind: "steer_404_confirmed", result: {}, payload: { messageId: "m1" } },
+          options: { fallbackMessageId: "m1", reloadOnCannotApply: true, reloadThread: true },
+          applyOutcome: { needsReload: false },
+          rejectReloadQueue: new Error("ignored-queue-err"),
+          rejectReloadThread: new Error("ignored-thread-err"),
+          expectAppliedIds: null,
+          expectReloadQueue: true,
+          expectReloadThread: true,
+          expectAfterQueueReload: false,
+          expectRefreshErrors: [],
+        },
+        {
+          name: "steer_404_confirmed canApply 且 applyQueueSnapshot 返回 needsReload=true 时同时重载队列与会话",
+          sameBinding: true,
+          queueUnchanged: true,
+          receiptEvent: { kind: "steer_404_confirmed", result: {}, payload: { messageId: "m1" } },
+          options: { fallbackMessageId: "m1", reloadOnCannotApply: true, reloadThread: true },
+          applyOutcome: { needsReload: true },
+          expectAppliedIds: ["m2"],
+          expectReloadQueue: true,
+          expectReloadThread: true,
+          expectAfterQueueReload: false,
+        },
+      ];
+
+      for (const item of cases) {
+        const order = [];
+        let appliedMessages = null;
+        let reloadQueueCalls = 0;
+        let reloadThreadCalls = 0;
+        let afterQueueReloadCalls = 0;
+        const refreshErrors = [];
+        const pane = { id: "pane-1" };
+        const state = { thread: { id: "t-1", queuedMessages: [{ id: "m1" }, { id: "m2" }] } };
+        const dataController = {
+          applyQueueSnapshot(messages) {
+            order.push("applyQueueSnapshot");
+            appliedMessages = messages;
+            return item.applyOutcome;
+          },
+          reloadQueue() {
+            reloadQueueCalls += 1;
+            order.push("reloadQueue");
+            return item.rejectReloadQueue ? Promise.reject(item.rejectReloadQueue) : Promise.resolve();
+          },
+          reloadThread() {
+            reloadThreadCalls += 1;
+            order.push("reloadThread");
+            return item.rejectReloadThread ? Promise.reject(item.rejectReloadThread) : Promise.resolve();
+          },
+        };
+        applyQueueReceiptSettlement(
+          {
+            pane,
+            state,
+            id: "t-1",
+            sameBinding: item.sameBinding,
+            queueUnchanged: item.queueUnchanged,
+            receiptEvent: item.receiptEvent,
+            dataController,
+            callbacks: { onReceiptSettled: () => order.push("onReceiptSettled") },
+            composerController: {
+              renderQueueArea: () => order.push("renderQueueArea"),
+              updateComposer: () => order.push("updateComposer"),
+            },
+            schedulePaneMessages: () => order.push("schedulePaneMessages"),
+          },
+          {
+            fallbackMessageId: item.options.fallbackMessageId,
+            reloadOnCannotApply: item.options.reloadOnCannotApply,
+            reloadThread: item.options.reloadThread,
+            onRefreshError: item.options.withRefreshError ? error => refreshErrors.push(error.message) : null,
+            onAfterQueueReload: item.options.withAfterQueueReload ? () => (afterQueueReloadCalls += 1) : null,
+          },
+        );
+        await flushMicrotasks();
+
+        assert.deepEqual(appliedMessages ? appliedMessages.map(msg => msg.id) : null, item.expectAppliedIds, item.name);
+        assert.equal(reloadQueueCalls > 0, item.expectReloadQueue, item.name);
+        assert.equal(reloadThreadCalls > 0, item.expectReloadThread, item.name);
+        assert.equal(afterQueueReloadCalls > 0, item.expectAfterQueueReload, item.name);
+        if (item.expectRefreshErrors) {
+          assert.deepEqual(refreshErrors, item.expectRefreshErrors, item.name);
+        }
+        const coreSeq = order.filter(step => ["onReceiptSettled", "renderQueueArea", "updateComposer", "schedulePaneMessages"].includes(step));
+        assert.deepEqual(coreSeq, ["onReceiptSettled", "renderQueueArea", "updateComposer", "schedulePaneMessages"], item.name);
+      }
+    },
+    {
+      globals: {
+        window: browser.window,
+        document: {
+          ...browser.document,
+          hidden: false,
+          createElement: () => ({ style: {}, setAttribute() {}, append() {}, remove() {} }),
+          dispatchEvent: () => true,
+        },
+        location: browser.window.location,
+        matchMedia: browser.window.matchMedia,
+      },
+    },
+  );
+});

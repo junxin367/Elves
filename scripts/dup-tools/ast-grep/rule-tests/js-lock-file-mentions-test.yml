@@ -17,3 +17,7 @@ invalid:
   - 'const scanQuotedFileMention = (source, i) => ({ closed: false, value: "", nextIndex: i + 1 });'
   - 'export { scanQuotedFileMention } from "./file-mentions.js";'
   - 'export { scan as scanQuotedFileMention };'
+  - 'function scanInlineFileMentions(text, onMention) { return onMention; }'
+  - 'const scanInlineFileMentions = (text, onMention) => onMention;'
+  - 'export { scanInlineFileMentions } from "./file-mentions.js";'
+  - 'export { scan as scanInlineFileMentions };'

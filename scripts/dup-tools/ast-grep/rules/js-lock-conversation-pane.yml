@@ -1,4 +1,4 @@
-# ARCH-R45：会话面板回底实时流委托与不支持降级返回，唯一实现位于 assets/harness/features/conversation/conversation-pane.js。
+# ARCH-R45：会话面板回底实时流委托与队列回执收口，唯一实现位于 assets/harness/features/conversation/conversation-pane.js。
 id: js-lock-conversation-pane
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^returnPaneToLiveTail$
+        regex: ^(returnPaneToLiveTail|applyQueueReceiptSettlement)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^returnPaneToLiveTail$
+        regex: ^(returnPaneToLiveTail|applyQueueReceiptSettlement)$

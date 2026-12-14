@@ -396,6 +396,47 @@ export function returnPaneToLiveTail(dataController, options) {
     : Promise.resolve({ ok: false, reason: "unsupported" });
 }
 
+export function applyQueueReceiptSettlement(
+  { pane, state, id, sameBinding, queueUnchanged, receiptEvent, dataController, callbacks, composerController, schedulePaneMessages },
+  { fallbackMessageId = null, reloadOnCannotApply = false, reloadThread = false, onRefreshError = null, onAfterQueueReload = null } = {},
+) {
+  const res = receiptEvent.result;
+  let needsQueueReload = false;
+  if (state.thread?.id === id) {
+    const canApply = (sameBinding && queueUnchanged) || isVersionedQueueSnapshot(res);
+    if (canApply) {
+      const nextMessages = Array.isArray(res?.queuedMessages)
+        ? res.queuedMessages
+        : fallbackMessageId
+          ? (state.thread.queuedMessages || []).filter(msg => msg?.id !== fallbackMessageId)
+          : null;
+      if (nextMessages) {
+        const outcome = dataController.applyQueueSnapshot(nextMessages, res?.queuedEdits, res, {
+          authoritative: false,
+          threadId: id,
+          render: false,
+          broadcast: false,
+        });
+        if (outcome?.needsReload) needsQueueReload = true;
+      }
+    } else if (reloadOnCannotApply) {
+      needsQueueReload = true;
+    }
+  }
+  callbacks.onReceiptSettled?.(receiptEvent, pane);
+  composerController?.renderQueueArea?.();
+  composerController?.updateComposer?.();
+  schedulePaneMessages();
+  const handleRefreshError = error => onRefreshError?.(error);
+  if (reloadThread) {
+    if (needsQueueReload) void dataController.reloadQueue().catch(handleRefreshError);
+    void dataController.reloadThread().catch(handleRefreshError);
+  } else {
+    void dataController.reloadQueue().catch(handleRefreshError);
+    onAfterQueueReload?.();
+  }
+}
+
 export function createSessionPanel({
   container = null,
   mode = "subagent",
@@ -2730,46 +2771,24 @@ export function createSessionPanel({
       const sameSubmitBinding = !submitToken || submitToken === state.bindingToken;
       const sameBinding = sameSubmitBinding && (!readMeta || readMeta.token === state.bindingToken);
       const queueUnchanged = !readMeta || readMeta.version === state.queueVersion;
+      const receiptCtx = { pane, state, id, sameBinding, queueUnchanged, receiptEvent, dataController, callbacks, composerController, schedulePaneMessages };
       switch (receiptEvent.kind) {
-        case "queue_completed": {
-          const res = receiptEvent.result;
-          let queueOutcome = { decision: "ignore", needsReload: false };
-          if (state.thread?.id === id) {
-            const canApply = (sameBinding && queueUnchanged) || isVersionedQueueSnapshot(res);
-            if (canApply) {
-              const nextMessages = Array.isArray(res?.queuedMessages)
-                ? res.queuedMessages
-                : ["steerQueued", "removeQueued"].includes(receiptEvent.action) && receiptEvent.payload?.messageId
-                  ? (state.thread.queuedMessages || []).filter(msg => msg?.id !== receiptEvent.payload.messageId)
-                  : null;
-              if (nextMessages) {
-                queueOutcome = dataController.applyQueueSnapshot(nextMessages, res?.queuedEdits, res, {
-                  authoritative: false,
-                  threadId: id,
-                  render: false,
-                  broadcast: false,
-                });
-              }
-            }
-          }
-          callbacks.onReceiptSettled?.(receiptEvent, pane);
-          composerController?.renderQueueArea?.();
-          composerController?.updateComposer?.();
-          schedulePaneMessages();
-          if (receiptEvent.action === "steerQueued") {
-            if (queueOutcome.needsReload) {
-              void dataController.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
-            }
-            void dataController.reloadThread().catch(error => receiptEvent.onRefreshError?.(error));
-          } else {
-            void dataController.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
-            if (receiptEvent.action === "resumeQueued" && !isPaneActiveThread()) {
-              if (typeof callbacks.onQueueRemovedReload === "function") callbacks.onQueueRemovedReload(pane);
-              else dataController.scheduleReload();
-            }
-          }
+        case "queue_completed":
+          applyQueueReceiptSettlement(receiptCtx, {
+            fallbackMessageId: ["steerQueued", "removeQueued"].includes(receiptEvent.action) ? receiptEvent.payload?.messageId || null : null,
+            reloadOnCannotApply: false,
+            reloadThread: receiptEvent.action === "steerQueued",
+            onRefreshError: error => receiptEvent.onRefreshError?.(error),
+            onAfterQueueReload:
+              receiptEvent.action === "resumeQueued"
+                ? () => {
+                    if (isPaneActiveThread()) return;
+                    if (typeof callbacks.onQueueRemovedReload === "function") callbacks.onQueueRemovedReload(pane);
+                    else dataController.scheduleReload();
+                  }
+                : null,
+          });
           break;
-        }
         case "queue_failed":
           callbacks.onReceiptSettled?.(receiptEvent, pane);
           composerController?.renderQueueArea?.();
@@ -2849,40 +2868,13 @@ export function createSessionPanel({
           }
           break;
         }
-        case "steer_404_confirmed": {
-          const res = receiptEvent.result;
-          let needsQueueReload = false;
-          if (state.thread?.id === id) {
-            const canApply = (sameBinding && queueUnchanged) || isVersionedQueueSnapshot(res);
-            if (!canApply) {
-              needsQueueReload = true;
-            } else if (Array.isArray(res?.queuedMessages)) {
-              const outcome = dataController.applyQueueSnapshot(res.queuedMessages, res.queuedEdits, res, {
-                authoritative: false,
-                threadId: id,
-                render: false,
-                broadcast: false,
-              });
-              if (outcome.needsReload) needsQueueReload = true;
-            } else if (receiptEvent.payload?.messageId) {
-              const filtered = (state.thread.queuedMessages || []).filter(msg => msg?.id !== receiptEvent.payload.messageId);
-              const outcome = dataController.applyQueueSnapshot(filtered, res?.queuedEdits, res, {
-                authoritative: false,
-                threadId: id,
-                render: false,
-                broadcast: false,
-              });
-              if (outcome.needsReload) needsQueueReload = true;
-            }
-          }
-          callbacks.onReceiptSettled?.(receiptEvent, pane);
-          composerController?.renderQueueArea?.();
-          composerController?.updateComposer?.();
-          schedulePaneMessages();
-          if (needsQueueReload) void dataController.reloadQueue().catch(() => {});
-          void dataController.reloadThread().catch(() => {});
+        case "steer_404_confirmed":
+          applyQueueReceiptSettlement(receiptCtx, {
+            fallbackMessageId: receiptEvent.payload?.messageId || null,
+            reloadOnCannotApply: true,
+            reloadThread: true,
+          });
           break;
-        }
         case "send_404_confirmed":
           if (receiptEvent.deliveryState !== "queued" && typeof receiptEvent.confirmSendDisplay === "function") {
             receiptEvent.confirmSendDisplay(receiptEvent.payload, receiptEvent.confirmed, { paneTurns: state.turns });

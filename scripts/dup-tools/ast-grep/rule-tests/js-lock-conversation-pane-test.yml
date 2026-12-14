@@ -10,3 +10,7 @@ invalid:
   - 'export { returnPaneToLiveTail } from "./conversation-pane.js";'
   - 'export { helper as returnPaneToLiveTail };'
   - 'export { helper as returnPaneToLiveTail } from "./conversation-pane.js";'
+  - 'function applyQueueReceiptSettlement(ctx, opts) { return [ctx, opts]; }'
+  - 'export const applyQueueReceiptSettlement = (ctx, opts) => [ctx, opts];'
+  - 'export { applyQueueReceiptSettlement } from "./conversation-pane.js";'
+  - 'export { settle as applyQueueReceiptSettlement };'

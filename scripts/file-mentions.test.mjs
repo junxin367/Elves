@@ -21,6 +21,7 @@ import {
   normalizeFileMentionPath,
   parseFileMentionPath,
   sameFileMentionsList,
+  scanInlineFileMentions,
   serializeFileMentionDraftEntry,
   validFileMentionSelection,
 } from "../assets/harness/features/composer/file-mentions.js";
@@ -1885,4 +1886,65 @@ test("[ARCH-R45 单元测试] scheduled-tasks.js::renderScheduledTasksLoadError 
     },
     { globals },
   );
+});
+
+test("[ARCH-R45 单元测试] file-mentions.js::scanInlineFileMentions 表驱动覆盖换行归一化、代码块/行内代码跳过与双调用方差异", () => {
+  const cases = [
+    {
+      name: "CRLF 与孤立 CR 换行归一化及围栏闭合识别",
+      text: "```sh\r@ignored/in-fence.js\r```\r\n@src/app.js\r@E:/repo/abs.ts",
+      expectedRaw: [
+        { path: "src/app.js", isDirHint: false },
+        { path: "E:/repo/abs.ts", isDirHint: false },
+      ],
+      expectedRel: [{ path: "src/app.js", isDirHint: false }],
+      ownedAbs: "E:/repo/abs.ts",
+    },
+    {
+      name: "闭合行内反引号与未闭合反引号及目录尾斜杠",
+      text: '跳过 `@inside/code.js` 并识别 @src/dir/、@"docs/my note.md"、邮箱 foo@bar.com、孤立 ` 与 @src/tail.js。',
+      expectedRaw: [
+        { path: "src/dir", isDirHint: true },
+        { path: "docs/my note.md", isDirHint: false },
+        { path: "src/tail.js", isDirHint: false },
+      ],
+      expectedRel: [
+        { path: "src/dir", isDirHint: true },
+        { path: "docs/my note.md", isDirHint: false },
+        { path: "src/tail.js", isDirHint: false },
+      ],
+      ownedAbs: null,
+    },
+    {
+      name: "绝对路径提及数量不受 MAX_FILE_MENTIONS 截断而相对路径保留上限",
+      text: [
+        ...Array.from({ length: MAX_FILE_MENTIONS + 3 }, (_, idx) => `@src/f${idx}.js`),
+        ...Array.from({ length: MAX_FILE_MENTIONS + 2 }, (_, idx) => `@E:/abs/a${idx}.js`),
+      ].join(" "),
+      expectedRawCount: MAX_FILE_MENTIONS * 2 + 5,
+      expectedRelCount: MAX_FILE_MENTIONS,
+      ownedAbs: `E:/abs/a${MAX_FILE_MENTIONS + 1}.js`,
+    },
+  ];
+
+  for (const item of cases) {
+    const collected = [];
+    scanInlineFileMentions(item.text, (raw, isDirHint) => collected.push({ path: raw, isDirHint }));
+    if (item.expectedRaw) {
+      assert.deepEqual(collected, item.expectedRaw, item.name);
+    }
+    if (item.expectedRawCount != null) {
+      assert.equal(collected.length, item.expectedRawCount, item.name);
+    }
+    const rel = extractInlineFileMentionPaths(item.text);
+    if (item.expectedRel) {
+      assert.deepEqual(rel, item.expectedRel, item.name);
+    }
+    if (item.expectedRelCount != null) {
+      assert.equal(rel.length, item.expectedRelCount, item.name);
+    }
+    if (item.ownedAbs) {
+      assert.equal(isMentionOwnedByInlineFileMentions(item.ownedAbs, item.text, "E:/other"), true, item.name);
+    }
+  }
 });
