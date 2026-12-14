@@ -3709,11 +3709,7 @@ fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Dura
 
 fn quota_retry_after_ms(cached: &CachedQuotaUsage) -> Option<u64> {
     let checked = cached.checked?;
-    let cooldown = quota_cache_cooldown(cached, false);
-    cooldown
-        .checked_sub(checked.elapsed())
-        .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
-        .filter(|&ms| ms > 0)
+    crate::cache::retry_after_ms(checked, quota_cache_cooldown(cached, false))
 }
 
 fn cached_quota_usage(

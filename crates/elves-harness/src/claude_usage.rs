@@ -765,7 +765,9 @@ impl Claude {
                 .await
                 .get(&config.instance_id())
                 .filter(|entry| entry.config == config)
-                .and_then(claude_retry_after_ms)
+                .and_then(|entry| {
+                    crate::cache::retry_after_ms(entry.checked, claude_cache_cooldown(entry, false))
+                })
         };
         response["cacheStatus"] = crate::cache::usage_status_with_retry(
             &response["usage"],
@@ -1264,13 +1266,6 @@ fn claude_cache_cooldown(cached: &CachedUsage, manual_refresh: bool) -> Duration
     } else {
         FAILURE_RETRY
     }
-}
-
-fn claude_retry_after_ms(cached: &CachedUsage) -> Option<u64> {
-    claude_cache_cooldown(cached, false)
-        .checked_sub(cached.checked.elapsed())
-        .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
-        .filter(|&ms| ms > 0)
 }
 
 /// 用缓存回答额度读取，返回（响应，是否需要后台刷新）；响应为 None 表示没有可显示结果，须等待本次 CLI 读取。

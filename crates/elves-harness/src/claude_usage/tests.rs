@@ -382,7 +382,13 @@ fn usage_cache_refreshes_after_a_minute_and_keeps_retained_result_for_display() 
         true,
         "瞬时失败超过 5 秒后手动展开应允许立即重试"
     );
-    assert!(claude_retry_after_ms(&failed_manual_ready).is_some_and(|ms| ms > 0 && ms <= 10_000));
+    assert!(
+        crate::cache::retry_after_ms(
+            failed_manual_ready.checked,
+            claude_cache_cooldown(&failed_manual_ready, false),
+        )
+        .is_some_and(|ms| ms > 0 && ms <= 10_000)
+    );
     let failed_ready = entry(
         FAILURE_RETRY + Duration::from_secs(1),
         Some(transient_failed),

@@ -1,0 +1,10 @@
+id: rust-lock-cache
+valid:
+  - 'use crate::cache::retry_after_ms;'
+  - 'fn quota_retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { crate::cache::retry_after_ms(checked, cooldown) }'
+  - 'fn retry_after_ms_for_test() -> Option<u64> { None }'
+invalid:
+  - 'fn retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { None }'
+  - 'pub(crate) fn retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { None }'
+  - 'fn claude_retry_after_ms() -> Option<u64> { None }'
+  - 'fn outer() { fn retry_after_ms() -> Option<u64> { None } }'

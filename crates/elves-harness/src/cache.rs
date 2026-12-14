@@ -91,6 +91,13 @@ pub(crate) fn failure(kind: &str, message: impl Into<String>) -> Value {
     serde_json::json!({"kind":kind,"message":message.into()})
 }
 
+pub(crate) fn retry_after_ms(checked: Instant, cooldown: Duration) -> Option<u64> {
+    cooldown
+        .checked_sub(checked.elapsed())
+        .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
+        .filter(|&ms| ms > 0)
+}
+
 pub(crate) fn usage_status_with_retry(
     usage: &Value,
     failure: &Value,
@@ -290,6 +297,26 @@ mod tests {
         assert!(cache.entries.lock().await.len() <= MAX_ENTRIES);
         cache.clear().await;
         assert!(cache.entries.lock().await.is_empty());
+    }
+
+    #[test]
+    fn retry_after_ms_respects_cooldown_boundaries() {
+        let active = retry_after_ms(Instant::now(), Duration::from_secs(10));
+        assert!(active.is_some_and(|ms| ms > 0 && ms <= 10_000));
+        assert_eq!(retry_after_ms(Instant::now(), Duration::ZERO), None);
+        assert_eq!(
+            retry_after_ms(Instant::now(), Duration::from_micros(500)),
+            None
+        );
+
+        let expired = Instant::now();
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(retry_after_ms(expired, Duration::from_millis(5)), None);
+
+        assert_eq!(
+            retry_after_ms(Instant::now(), Duration::MAX),
+            Some(u64::MAX)
+        );
     }
 }
 
