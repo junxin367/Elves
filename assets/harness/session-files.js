@@ -2,7 +2,7 @@ import { isNetworkFailure, measurementsExcludingOrigin, readJsonOverWsOrFallback
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
-import { reconcileDomChildren } from "./ui/dom.js";
+import { bindLongPressPointerGesture, reconcileDomChildren } from "./ui/dom.js";
 import { createSearchInput } from "./ui/input.js";
 import { icon } from "./ui/icons.js";
 import { applyWorkspaceFileIcon, workspaceFileIconKind } from "./ui/file-icons.js";
@@ -104,18 +104,6 @@ export function isValidWorkspaceFileList(files) {
 // 绑定工作区列表行（文件树、变更列表）右键、60ms 鼠标悬停防抖预热、500ms 触屏/笔长按、
 // 10px 移动与滚动/隐藏/失活取消、1200ms 防误触点击抑制及 ContextMenu/Shift+F10 键盘菜单手势。
 export function bindWorkspaceContextMenuGesture({ button, onFileContextMenu, getContext, buildPayload, activePressCleanups = null }) {
-  let press = null;
-  let lastLongPressOpenedAt = 0;
-  const cancelActivePress = (suppressClick = false) => {
-    if (!press) return;
-    clearTimeout(press.timer);
-    press.controller?.abort();
-    activePressCleanups?.delete(press.cleanup);
-    if ((suppressClick || press.opened) && button.dataset) {
-      button.dataset.workspaceFileClickSuppressedUntil = String(Date.now() + 1200);
-    }
-    press = null;
-  };
   let hoverPrefetchTimer = null;
   const clearHoverPrefetch = () => {
     if (hoverPrefetchTimer !== null) {
@@ -144,69 +132,31 @@ export function bindWorkspaceContextMenuGesture({ button, onFileContextMenu, get
     }, 60);
   });
   button.addEventListener("pointerleave", clearHoverPrefetch);
-  button.addEventListener("pointerdown", event => {
-    if (event.button === 2) {
+  const longPress = bindLongPressPointerGesture(button, {
+    suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+    onSecondaryPointerDown() {
       clearHoverPrefetch();
       prefetchMenu();
-      return;
-    }
-    if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
-    cancelActivePress(false);
-    if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
-    prefetchMenu();
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const cleanup = () => cancelActivePress(false);
-    const current = (press = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      opened: false,
-      controller,
-      cleanup,
-      timer: setTimeout(() => {
-        if (press !== current) return;
-        if (!button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) {
-          cancelActivePress(false);
-          return;
-        }
-        current.opened = true;
-        lastLongPressOpenedAt = Date.now();
-        if (button.dataset) button.dataset.workspaceFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
-        openMenu({
-          currentTarget: button,
-          clientX: current.x,
-          clientY: current.y,
-          preventDefault() {},
-          stopPropagation() {},
-        });
-      }, 500),
-    });
-    activePressCleanups?.add(cleanup);
-    if (controller && typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener(
-        "scroll",
-        () => {
-          if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelActivePress(false);
-        },
-        { capture: true, signal: controller.signal },
-      );
-    }
+    },
+    canTrigger: event => event.isPrimary !== false && event.button === 0 && ["touch", "pen"].includes(event.pointerType),
+    onPressStart: prefetchMenu,
+    canOpen: () => Boolean(button.isConnected && !button.closest?.("[hidden]") && !button.closest?.("[inert]")),
+    activePressCleanups,
+    cancelOnScroll: true,
+    suppressClickOnCancel: false,
+    onLongPress({ x, y }) {
+      openMenu({
+        currentTarget: button,
+        clientX: x,
+        clientY: y,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    },
   });
-  button.addEventListener("pointermove", event => {
-    if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelActivePress(false);
-  });
-  button.addEventListener("pointerup", event => {
-    if (!press || event.pointerId !== press.pointerId) return;
-    if (press.opened) {
-      event.preventDefault();
-      event.stopImmediatePropagation?.();
-    }
-    cancelActivePress(press.opened);
-  });
-  button.addEventListener("pointercancel", () => cancelActivePress(false));
   button.addEventListener("contextmenu", event => {
-    const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
-    cancelActivePress(alreadyOpened);
+    const alreadyOpened = longPress.wasRecentlyOpened();
+    longPress.cancel(alreadyOpened);
     if (alreadyOpened) {
       event.preventDefault();
       event.stopPropagation();
@@ -216,7 +166,7 @@ export function bindWorkspaceContextMenuGesture({ button, onFileContextMenu, get
   });
   button.addEventListener("keydown", event => {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-      cancelActivePress(false);
+      longPress.cancel(false);
       openMenu(event);
     }
   });

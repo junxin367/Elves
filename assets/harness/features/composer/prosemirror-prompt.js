@@ -37,6 +37,7 @@ import {
   isCommandSkillPath,
   isOpenableSkillPath,
   normalizeSkillFilePath,
+  skillIdentity,
   skillPathAllowedForBackend,
   skillVisibleName,
 } from "../../skill-path.js";
@@ -70,14 +71,8 @@ const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "inlineQuote", "
 const META_SYNC_SOURCE = "elvesSyncSource";
 const META_IS_UNDO_REDO = "history$";
 
-export function pmSkillIdentity(skill) {
-  const name = String(skill?.name || "").trim();
-  const path = String(skill?.path || "");
-  return `${name}\0${canonicalSkillPathKey(path)}`;
-}
-
 export function pmSkillNodeKey(skill) {
-  return encodeURIComponent(pmSkillIdentity(skill));
+  return encodeURIComponent(skillIdentity(skill));
 }
 
 export function pmFileMentionNodeKey(fileMention) {
@@ -731,7 +726,7 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
   let skillCount = 0;
   for (const item of Array.isArray(skills) ? skills : []) {
     if (!item?.name) continue;
-    const id = pmSkillIdentity(item);
+    const id = skillIdentity(item);
     if (seenSkillIds.has(id)) continue;
     seenSkillIds.add(id);
     if (skillCount >= MAX_CODEX_SKILLS) break;
@@ -1045,7 +1040,7 @@ function createInvariantsPlugin(options = {}) {
             needsFix = true;
             return;
           }
-          const id = pmSkillIdentity(node.attrs);
+          const id = skillIdentity(node.attrs);
           if (seenSkills.has(id) || skillCount >= MAX_CODEX_SKILLS) needsFix = true;
           seenSkills.add(id);
           skillCount++;
@@ -1083,7 +1078,7 @@ function createInvariantsPlugin(options = {}) {
             edits.push({ from: pos, to: pos + node.nodeSize, text: degradedSkillText(node.attrs) });
             return;
           }
-          const id = pmSkillIdentity(node.attrs);
+          const id = skillIdentity(node.attrs);
           if (keptSkills.has(id) || keptCount >= MAX_CODEX_SKILLS) {
             edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
           } else {
@@ -2059,7 +2054,7 @@ function preparePmPasteTarget(prompt, rangeOverride) {
 }
 
 function resolvePastedSkillCatalogEntry(item, knownById) {
-  const id = pmSkillIdentity(item);
+  const id = skillIdentity(item);
   const catalog = knownById?.get?.(id);
   const source = catalog || item;
   const resolved = {
@@ -2157,7 +2152,7 @@ export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOv
     const insideReplaced = pos >= from && pos + node.nodeSize <= to;
     if (insideReplaced) return;
     if (node.type.name === "skillMention") {
-      remainingSkillIds.add(pmSkillIdentity(node.attrs));
+      remainingSkillIds.add(skillIdentity(node.attrs));
       remainingSkillCount++;
     } else if (node.type.name === "fileMention") {
       remainingFileCount++;
@@ -2307,7 +2302,7 @@ export function pastePmCodexSkills(prompt, parsedSkills, knownById, { rangeOverr
     if (node.type.name === "skillMention") {
       const insideReplaced = pos >= from && pos + node.nodeSize <= to;
       if (!insideReplaced) {
-        remainingIds.add(pmSkillIdentity(node.attrs));
+        remainingIds.add(skillIdentity(node.attrs));
         remainingCount++;
       }
     }

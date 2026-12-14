@@ -13,7 +13,7 @@ import { createSearchInput, createTextarea, createTextInput } from "../ui/input.
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
 import { notice } from "../ui/notice.js";
 import { createSegmented } from "../ui/segmented.js";
-import { selectControl, setSelectOptions, setSelectValue } from "../ui/select.js";
+import { renderSelectIconLabel, selectControl, setSelectOptions, setSelectValue } from "../ui/select.js";
 import { createStateBlock, syncStateStage } from "../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
@@ -679,11 +679,9 @@ export function mountScheduledTasksPage(root) {
   // 用户要求定时任务项目菜单与新建会话项目菜单一致：
   // 1) 未绑定项目时触发器显示“不在项目中工作”（不带关闭图标），已选项目显示文件夹图标与项目名；
   // 2) 弹层复用 project-picker-popup（400px 宽/高、自动搜索聚焦与顶部固定“不在项目中工作”、菜单项单行省略不换行）。
-  const projectSelect = selectControl("scheduled-project", "选择工作区项目", [], "", "scheduled-select select-trigger--md", selected => [
-    ...(selected?.value ? [icon("folder")] : []),
-    element("span", "select-label", selected?.label || "不在项目中工作"),
-    icon("chevron"),
-  ]);
+  const projectSelect = selectControl("scheduled-project", "选择工作区项目", [], "", "scheduled-select select-trigger--md", selected =>
+    renderSelectIconLabel(selected, { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true }),
+  );
   projectSelect.searchMode = "auto";
   projectSelect.selectFocusSearch = () =>
     !isAndroidContainer() && (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));

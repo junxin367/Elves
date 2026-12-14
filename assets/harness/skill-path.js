@@ -199,3 +199,28 @@ export function skillVisibleName(skill) {
     )
     .join(": ");
 }
+
+/**
+ * 统一构造 Skill 唯一比较身份键（去首尾空白的 name + 规范化路径键），
+ * 供编辑区、ProseMirror 标签同步、斜杠菜单去重与发送草稿比对共用。
+ *
+ * @param {{ name?: unknown, path?: unknown } | null | undefined} skill
+ * @returns {string}
+ */
+export function skillIdentity(skill) {
+  return `${String(skill?.name || "").trim()}\0${canonicalSkillPathKey(String(skill?.path || ""))}`;
+}
+
+/**
+ * 判断 Skill 是否应写入 Codex 发送载荷的 `skills` 字段：
+ * 过滤 path 为空/空白的失效 Skill 以及 Claude/Antigravity 命令型或非 Codex 后端 Skill，
+ * 避免后端报缺 path 或向非 Codex 实例构造 Codex `skills` 字段。
+ *
+ * @param {{ path?: unknown, backend?: unknown } | null | undefined} skill
+ * @returns {boolean}
+ */
+export function isCodexPayloadSkill(skill) {
+  const path = String(skill?.path || "").trim();
+  if (!path) return false;
+  return !isCommandSkillPath(path) && skill?.backend !== "claude" && skill?.backend !== "antigravity";
+}

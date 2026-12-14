@@ -1,5 +1,6 @@
 import { localFileReference, normalizeWorkspaceRelativePath, resolveActionableFileReference } from "./file-reference.js";
 import { escapeHtml } from "./format.js";
+import { bindLongPressPointerGesture } from "./ui/dom.js";
 import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 
@@ -1189,8 +1190,6 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
   link.dataset.localFileMenuBound = "true";
   // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。
   if (link.classList.contains("message-file-reference")) link.prepend(icon("document"));
-  let press = null;
-  let lastLongPressOpenedAt = 0;
   let hoverPrefetchTimer = null;
   const clearHoverPrefetch = () => {
     if (hoverPrefetchTimer !== null) {
@@ -1206,12 +1205,6 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
     if (reference) void prefetchContextMenu(reference.path);
   };
-  const cancel = suppress => {
-    if (!press) return;
-    clearTimeout(press.timer);
-    if (suppress || press.opened) link.dataset.localFileClickSuppressedUntil = String(Date.now() + 1200);
-    press = null;
-  };
   link.addEventListener("pointerenter", event => {
     if (event.pointerType !== "mouse" || typeof prefetchContextMenu !== "function") return;
     clearHoverPrefetch();
@@ -1221,47 +1214,23 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     }, 60);
   });
   link.addEventListener("pointerleave", clearHoverPrefetch);
-  link.addEventListener("pointerdown", event => {
-    if (event.button === 2) {
+  const longPress = bindLongPressPointerGesture(link, {
+    suppressedUntilKey: "localFileClickSuppressedUntil",
+    onSecondaryPointerDown() {
       clearHoverPrefetch();
       triggerPrefetch();
-      return;
-    }
-    if (event.isPrimary === false || event.button !== 0) return;
-    cancel(false);
-    // 新的主动点击可以立即打开文件；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
-    delete link.dataset.localFileClickSuppressedUntil;
-    if (event.pointerType === "touch" || event.pointerType === "pen") {
-      triggerPrefetch();
-    }
-    const current = (press = {
-      pointerId: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      opened: false,
-      timer: setTimeout(() => {
-        if (press !== current || !link.isConnected) return;
-        current.opened = true;
-        lastLongPressOpenedAt = Date.now();
-        link.dataset.localFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
-        event.preventDefault();
-        showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
-      }, 500),
-    });
-  });
-  link.addEventListener("pointermove", event => {
-    if (!press || event.pointerId !== press.pointerId) return;
-    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancel(true);
-  });
-  link.addEventListener("pointerup", event => {
-    if (!press || event.pointerId !== press.pointerId) return;
-    if (press.opened) {
+    },
+    onPressStart(event) {
+      if (event.pointerType === "touch" || event.pointerType === "pen") {
+        triggerPrefetch();
+      }
+    },
+    suppressClickOnCancel: true,
+    onLongPress({ x, y, event }) {
       event.preventDefault();
-      event.stopImmediatePropagation();
-    }
-    cancel(press.opened);
+      showLocalFileMenu(link, { x, y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
+    },
   });
-  link.addEventListener("pointercancel", () => cancel(true));
   link.addEventListener("contextmenu", event => {
     // OPT-011：用户拖选了跨出文件链接的非折叠选区时，放行给全局选区右键菜单（引用到输入框 / 复制），避免吃掉划词右键；
     // 单点文件链接或仅选中链接自身时继续走 UI-005 文件右键菜单。
@@ -1278,8 +1247,8 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     }
     event.preventDefault();
     event.stopPropagation();
-    const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
-    cancel(true);
+    const alreadyOpened = longPress.wasRecentlyOpened();
+    longPress.cancel(true);
     if (alreadyOpened) return;
     const hasPoint =
       Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
@@ -1292,7 +1261,7 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
     event.preventDefault();
     event.stopPropagation();
-    cancel(true);
+    longPress.cancel(true);
     // 键盘触发文件菜单传 position=null，让弹层按链接锚点自动定位并在 Esc/执行后保留键盘回焦。
     showLocalFileMenu(link, null, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
   });

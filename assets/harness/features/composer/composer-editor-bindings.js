@@ -6,6 +6,7 @@
 
 import { LONG_PASTE_TEXT_THRESHOLD } from "../../attachments.js";
 import { isAndroidContainer } from "../../platform.js";
+import { skillIdentity } from "../../skill-path.js";
 import { getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { copyRichContent, copyText } from "../../ui/clipboard.js";
@@ -38,7 +39,6 @@ import {
   removePmInlineQuoteById,
   resolvePromptSelectionRange,
   serializePromptSelectionForClipboard,
-  skillIdentity,
   syncSelectedSkillsFromPrompt,
 } from "./prompt-editor.js";
 import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";

@@ -21,8 +21,10 @@ import {
   visibleQueueMessageKey,
 } from "../../assets/harness/features/conversation/session-model.js";
 import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
-import { mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, setAttr } from "../../assets/harness/ui/dom.js";
+import { isCodexPayloadSkill, skillIdentity } from "../../assets/harness/skill-path.js";
+import { bindLongPressPointerGesture, mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, setAttr } from "../../assets/harness/ui/dom.js";
 import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
+import { renderSelectIconLabel } from "../../assets/harness/ui/select.js";
 import {
   blockF5Shortcut,
   installInputModalityAndF5Guards,
@@ -691,7 +693,6 @@ const modules = {
       serializePromptSelectionForClipboard: () => null,
       requestPromptEndFocus: noop,
       setPromptSelection: noop,
-      skillIdentity: s => `${s?.name || ""}\0${s?.path || ""}`,
       invalidateEditorHeightCache: noop,
       blurPromptForApproval: noop,
       resolvePromptSelectionRange: () => ({ start: 0, end: 0 }),
@@ -2274,7 +2275,10 @@ const modules = {
   ],
   sessionTools: ["session-tools.js"],
   sha256: ["sha256.js"],
-  skillPath: ["skill-path.js", () => ({ isCommandSkillPath: () => false, skillVisibleName: s => s?.displayName || s?.name || "" })],
+  skillPath: [
+    "skill-path.js",
+    () => ({ isCommandSkillPath: () => false, isCodexPayloadSkill, skillIdentity, skillVisibleName: s => s?.displayName || s?.name || "" }),
+  ],
   subagentViews: ["subagent-views.js"],
   taskViews: ["task-views.js"],
   transferInputs: ["transfer-inputs.js"],
@@ -2336,6 +2340,7 @@ const modules = {
         normalizeSize,
         readCssPx,
         reconcileDomChildren,
+        bindLongPressPointerGesture,
         createSkeletonBox(width = "", height = "", extraClass = "", { display = "" } = {}) {
           const node = api.element("span", extraClass ? `ui-skel ${extraClass}` : "ui-skel");
           if (node?.style) {
@@ -2489,7 +2494,7 @@ const modules = {
     }),
   ],
   segmented: ["ui/segmented.js"],
-  select: ["ui/select.js", () => ({ setSelectOptions: noop, setSelectValue: noop, createSelectComponent: () => ({}) })],
+  select: ["ui/select.js", () => ({ setSelectOptions: noop, setSelectValue: noop, createSelectComponent: () => ({}), renderSelectIconLabel })],
   stateBlock: ["ui/state-block.js", () => ({ syncExclusiveEmptyStage: noop })],
   switch: ["ui/switch.js", () => ({ setSwitchState: noop })],
   textContextMenu: [

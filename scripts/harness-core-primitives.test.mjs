@@ -13,7 +13,8 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
-import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
+import { bindLongPressPointerGesture, mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
+import { isCodexPayloadSkill } from "../assets/harness/skill-path.js";
 import { abortError, notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
 import { canonicalImageMime } from "../assets/harness/attachments.js";
 import { normalizeBackgroundTaskKind } from "../assets/harness/background-tasks.js";
@@ -5414,4 +5415,207 @@ test("[ARCH-R45] queue/state.js::isQueuePaneBusy 表驱动覆盖 isSide 布尔�
       assert.equal(receiptCalls, row.expectReceiptCalls, `${row.name}（receiptActivity 调用次数）`);
     }
   });
+});
+
+test("[ARCH-R45 单元测试] ui/dom.js::bindLongPressPointerGesture 表驱动覆盖触发过滤、位移/取消抑制、滚动取消与长按打开", t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const cases = [
+    {
+      name: "session-files 模式：位移 >10px 取消不抑制点击，滚动取消并清理 activePressCleanups",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+      touchOrPenOnly: true,
+      action: "move-cancel",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "markdown 模式：位移 >10px 取消抑制点击 1200ms",
+      suppressClickOnCancel: true,
+      cancelOnScroll: false,
+      suppressedUntilKey: "localFileClickSuppressedUntil",
+      touchOrPenOnly: false,
+      action: "move-cancel",
+      expectSuppressed: true,
+      expectOpened: false,
+    },
+    {
+      name: "session-files 模式：pointercancel 不抑制点击",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+      touchOrPenOnly: true,
+      action: "pointercancel",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "markdown 模式：pointercancel 抑制点击",
+      suppressClickOnCancel: true,
+      cancelOnScroll: false,
+      suppressedUntilKey: "localFileClickSuppressedUntil",
+      touchOrPenOnly: false,
+      action: "pointercancel",
+      expectSuppressed: true,
+      expectOpened: false,
+    },
+    {
+      name: "session-files 模式：mouse 按下被 canTrigger 拦截",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+      touchOrPenOnly: true,
+      pointerType: "mouse",
+      action: "hold",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+    {
+      name: "长按满 500ms 触发 onLongPress、写入抑制时间戳并在 pointerup 阻断合成点击",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+      touchOrPenOnly: true,
+      action: "hold",
+      expectSuppressed: true,
+      expectOpened: true,
+    },
+    {
+      name: "canOpen 返回 false 时到期自动取消且不触发 onLongPress",
+      suppressClickOnCancel: false,
+      cancelOnScroll: true,
+      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
+      touchOrPenOnly: true,
+      canOpen: false,
+      action: "hold",
+      expectSuppressed: false,
+      expectOpened: false,
+    },
+  ];
+
+  for (const row of cases) {
+    const handlers = new Map();
+    const target = {
+      isConnected: true,
+      dataset: {},
+      addEventListener(type, fn) {
+        handlers.set(type, fn);
+      },
+    };
+    const activePressCleanups = new Set();
+    let openedPayload = null;
+    let started = 0;
+    const ctrl = bindLongPressPointerGesture(target, {
+      suppressedUntilKey: row.suppressedUntilKey,
+      suppressClickOnCancel: row.suppressClickOnCancel,
+      cancelOnScroll: row.cancelOnScroll,
+      activePressCleanups,
+      canTrigger: row.touchOrPenOnly ? e => e.isPrimary !== false && e.button === 0 && ["touch", "pen"].includes(e.pointerType) : undefined,
+      canOpen: row.canOpen === false ? () => false : undefined,
+      onPressStart() {
+        started++;
+      },
+      onLongPress(payload) {
+        openedPayload = payload;
+      },
+    });
+    handlers.get("pointerdown")({
+      pointerId: 1,
+      button: 0,
+      isPrimary: true,
+      pointerType: row.pointerType || "touch",
+      clientX: 10,
+      clientY: 20,
+      preventDefault() {},
+    });
+    if (row.action === "move-cancel") {
+      handlers.get("pointermove")({ pointerId: 1, clientX: 25, clientY: 20 });
+      t.mock.timers.tick(600);
+    } else if (row.action === "pointercancel") {
+      handlers.get("pointercancel")({ pointerId: 1 });
+      t.mock.timers.tick(600);
+    } else if (row.action === "hold") {
+      t.mock.timers.tick(500);
+      let prevented = false;
+      let stopped = false;
+      handlers.get("pointerup")({
+        pointerId: 1,
+        preventDefault() {
+          prevented = true;
+        },
+        stopImmediatePropagation() {
+          stopped = true;
+        },
+      });
+      assert.equal(prevented, row.expectOpened, `${row.name}（pointerup preventDefault）`);
+      assert.equal(stopped, row.expectOpened, `${row.name}（pointerup stopImmediatePropagation）`);
+    }
+    assert.equal(Boolean(openedPayload), row.expectOpened, row.name);
+    assert.equal(Boolean(target.dataset[row.suppressedUntilKey]), row.expectSuppressed, `${row.name}（dataset 抑制标记）`);
+    assert.equal(ctrl.wasRecentlyOpened(), row.expectOpened, `${row.name}（wasRecentlyOpened）`);
+    assert.equal(activePressCleanups.size, 0, `${row.name}（清理集合归零）`);
+    if (row.pointerType === "mouse" && row.touchOrPenOnly) {
+      assert.equal(started, 0, `${row.name}（不应触发 onPressStart）`);
+    }
+  }
+});
+
+test("[ARCH-R45 单元测试] skill-path.js::isCodexPayloadSkill 表驱动覆盖空路径、命令型 Skill 与三后端边界", () => {
+  const cases = [
+    { name: "null 拒绝", input: null, expected: false },
+    { name: "undefined path 拒绝", input: { name: "demo" }, expected: false },
+    { name: "null path 拒绝", input: { name: "demo", path: null }, expected: false },
+    { name: "纯空白 path 拒绝", input: { name: "demo", path: "   " }, expected: false },
+    { name: "有效 Codex 路径放行", input: { name: "demo", path: "E:/repo/demo/SKILL.md" }, expected: true },
+    { name: "显式 codex backend 放行", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "codex" }, expected: true },
+    { name: "claude-skill 命令路径拒绝", input: { name: "review", path: "claude-skill:review" }, expected: false },
+    { name: "antigravity-skill 命令路径拒绝", input: { name: "plan", path: "antigravity-skill:plan" }, expected: false },
+    { name: "claude backend 即使带真实路径也拒绝", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "claude" }, expected: false },
+    { name: "antigravity backend 即使带真实路径也拒绝", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "antigravity" }, expected: false },
+  ];
+  for (const row of cases) {
+    assert.equal(isCodexPayloadSkill(row.input), row.expected, row.name);
+  }
+});
+
+test("[ARCH-R45 单元测试] ui/select.js::renderSelectIconLabel 表驱动覆盖选中态、空态与 showChevron 分支", async () => {
+  await withHarnessMocks(
+    mockModules([], {
+      dom: { element: (tag, className, text) => ({ tag, className, text }) },
+      icons: { icon: name => ({ icon: name }) },
+    }),
+    async loader => {
+      const { renderSelectIconLabel } = await loader.importModule("ui/select.js");
+      const cases = [
+        {
+          name: "已选项目 + showChevron=false（composer-dom 口径）",
+          selected: { value: "p-1", label: "Elves" },
+          opts: { iconName: "folder", emptyLabel: "不在项目中工作" },
+          expected: [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }],
+        },
+        {
+          name: "已选项目 + showChevron=true（scheduled-tasks 口径）",
+          selected: { value: "p-1", label: "Elves" },
+          opts: { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
+          expected: [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }, { icon: "chevron" }],
+        },
+        {
+          name: "未选项目 null + showChevron=false",
+          selected: null,
+          opts: { iconName: "folder", emptyLabel: "不在项目中工作" },
+          expected: [{ tag: "span", className: "select-label", text: "不在项目中工作" }],
+        },
+        {
+          name: "未选项目空 value + showChevron=true",
+          selected: { value: "", label: "" },
+          opts: { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
+          expected: [{ tag: "span", className: "select-label", text: "不在项目中工作" }, { icon: "chevron" }],
+        },
+      ];
+      for (const row of cases) {
+        assert.deepEqual(renderSelectIconLabel(row.selected, row.opts), row.expected, row.name);
+      }
+    },
+  );
 });

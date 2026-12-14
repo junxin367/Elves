@@ -10,7 +10,7 @@ import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
-import { selectControl, setSelectValue } from "../../ui/select.js";
+import { renderSelectIconLabel, selectControl, setSelectValue } from "../../ui/select.js";
 import { isElvesClient } from "../main-navigation.js";
 import { listSessionInstanceOptions } from "../session/instances.js";
 import { creationInstanceId } from "./creation-state.js";
@@ -51,10 +51,9 @@ export function createComposerDom({ pane, capabilities = {}, semanticIds = false
     projectSelectSlot = element("div", "new-chat-project");
     if (semanticIds) projectSelectSlot.id = "project-select-slot";
     projectSelectSlot.hidden = true;
-    projectSelect = selectControl(semanticIds ? "project-select" : "", "新会话项目", [], "", "new-chat-project-select", selected => [
-      ...(selected?.value ? [icon("folder")] : []),
-      element("span", "select-label", selected?.label || "不在项目中工作"),
-    ]);
+    projectSelect = selectControl(semanticIds ? "project-select" : "", "新会话项目", [], "", "new-chat-project-select", selected =>
+      renderSelectIconLabel(selected, { iconName: "folder", emptyLabel: "不在项目中工作" }),
+    );
     projectSelect.searchMode = "auto";
     // 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。
     projectSelect.selectFocusSearch = () => !isAndroidContainer() && (isElvesClient() || matchMedia("(hover: hover) and (pointer: fine)").matches);

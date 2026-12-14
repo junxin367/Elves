@@ -1,5 +1,5 @@
 // 普通发送与排队编辑共用内容组装，模型/权限/队列身份由各自提交流程提供。
-import { isCommandSkillPath } from "../../skill-path.js";
+import { isCodexPayloadSkill } from "../../skill-path.js";
 import { getMainPaneAttachments } from "../../core/pane-registry.js";
 import {
   MAX_INLINE_QUOTES,
@@ -11,14 +11,6 @@ import {
 } from "../quotes/model.js";
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, serializeFileMentionDraftEntry } from "./file-mentions.js";
 import { composerPrompt, serializeComposerPromptParts } from "./prompt-editor.js";
-
-function isCodexPayloadSkill(skill) {
-  const path = String(skill?.path || "").trim();
-  if (!path) return false;
-  const cmdSkill = isCommandSkillPath(path);
-  if (cmdSkill || skill?.backend === "claude" || skill?.backend === "antigravity") return false;
-  return true;
-}
 
 export function composerInputContent(draft, { goalMode = false, queueEdit = false, attachments = null } = {}) {
   const controller = attachments || getMainPaneAttachments();

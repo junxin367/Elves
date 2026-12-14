@@ -1,6 +1,7 @@
 id: js-lock-ui-dom
 valid:
-  - 'import { createSkeletonBox, element, mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, renderFileMentionNameElement, setAttr } from "./ui/dom.js";'
+  - 'import { bindLongPressPointerGesture, createSkeletonBox, element, mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, renderFileMentionNameElement, setAttr } from "./ui/dom.js";'
+  - 'bindLongPressPointerGesture(node, { suppressedUntilKey: "clickSuppressedUntil", onLongPress() {} });'
   - 'const node = element("div", "card");'
   - 'const box = createSkeletonBox("60px", "32px", "ui-skel--ctrl");'
   - 'const width = readCssPx(workspace, "--workspace-reader-width", 480);'
@@ -47,3 +48,7 @@ invalid:
   - 'function makeTaskSkelLine(kind, w) { return [kind, w]; }'
   - 'export { createSkeletonLine } from "./ui/dom.js";'
   - 'export { makeLine as skelLine };'
+  - 'function bindLongPressPointerGesture(target, opts) { return { target, opts }; }'
+  - 'const bindLongPressPointerGesture = (target, opts) => ({ target, opts });'
+  - 'export { bindLongPressPointerGesture } from "./ui/dom.js";'
+  - 'export { bindGesture as bindLongPressPointerGesture };'

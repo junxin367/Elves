@@ -69,6 +69,16 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
   return { selectControl, setSelectValue, setSelectOptions, commitSelectValue };
 }
 
+// 统一渲染带可选前置图标与右侧箭头的 Select 触发器内容（供新建会话与定时任务项目选择器共用）：
+// 未选中具体值时隐藏前置图标并展示 emptyLabel，已选中时前置 iconName 图标，按 showChevron 控制是否附带下拉箭头。
+export function renderSelectIconLabel(selected, { iconName, emptyLabel = "", showChevron = false } = {}) {
+  return [
+    ...(selected?.value && iconName ? [icon(iconName)] : []),
+    element("span", "select-label", selected?.label || emptyLabel),
+    ...(showChevron ? [icon("chevron")] : []),
+  ];
+}
+
 // 页面默认实例：弹层由 ui/popup.js 提供，重绘仅作用于当前打开的同一触发器。
 export const { selectControl, setSelectValue, setSelectOptions, commitSelectValue } = createSelectComponent({
   element,

@@ -2,7 +2,7 @@
 // 提供 Skill/目标/定时原子节点管理、纯文本与文档坐标互转、焦点与多面板隔离、高度自适应与剪贴板切片序列化。
 
 import { TextSelection, closeHistory } from "../../vendor/prosemirror.esm.js";
-import { canonicalSkillPathKey, commandSkillBackendFromPath } from "../../skill-path.js";
+import { commandSkillBackendFromPath, skillIdentity } from "../../skill-path.js";
 import { isAndroidContainer } from "../../platform.js";
 import { serializeRichSkillSelection } from "../../ui/clipboard.js";
 import {
@@ -84,7 +84,6 @@ export {
   syncPmSkillMentions,
 };
 
-export const skillIdentity = skill => `${String(skill?.name || "").trim()}\0${canonicalSkillPathKey(String(skill?.path || ""))}`;
 export const sameSkills = (left, right) => JSON.stringify(left.map(skillIdentity)) === JSON.stringify(right.map(skillIdentity));
 export const skillNodeKey = pmSkillNodeKey;
 

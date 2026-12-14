@@ -93,3 +93,99 @@ export function renderFileMentionNameElement(nameEl, display) {
     nameEl.append(document.createTextNode(base));
   }
 }
+// 绑定触摸/笔或主指针的长按手势（500ms 定时触发、10px 欧氏位移取消、pointerup 已打开时阻断默认点击与同级监听、
+// 1200ms 防误触点击抑制），供工作区列表行（session-files.js）与正文文件引用链接（markdown.js）共用。
+export function bindLongPressPointerGesture(
+  target,
+  {
+    suppressedUntilKey,
+    onLongPress,
+    onPressStart = null,
+    onSecondaryPointerDown = null,
+    canTrigger = event => event.isPrimary !== false && event.button === 0,
+    canOpen = () => Boolean(target?.isConnected),
+    activePressCleanups = null,
+    cancelOnScroll = false,
+    suppressClickOnCancel = false,
+    delayMs = 500,
+    moveThresholdPx = 10,
+    suppressClickMs = 1200,
+  } = {},
+) {
+  let press = null;
+  let lastLongPressOpenedAt = 0;
+  const cancel = (suppressClick = false) => {
+    if (!press) return;
+    clearTimeout(press.timer);
+    press.controller?.abort();
+    activePressCleanups?.delete(press.cleanup);
+    if ((suppressClick || press.opened) && suppressedUntilKey && target?.dataset) {
+      target.dataset[suppressedUntilKey] = String(Date.now() + suppressClickMs);
+    }
+    press = null;
+  };
+  target.addEventListener("pointerdown", event => {
+    if (event.button === 2) {
+      onSecondaryPointerDown?.(event);
+      return;
+    }
+    if (!canTrigger(event)) return;
+    cancel(false);
+    // 新的主动点击可以立即打开目标；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
+    if (suppressedUntilKey && target?.dataset) delete target.dataset[suppressedUntilKey];
+    onPressStart?.(event);
+    const controller = cancelOnScroll && typeof AbortController === "function" ? new AbortController() : null;
+    const cleanup = () => cancel(false);
+    const current = (press = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      opened: false,
+      controller,
+      cleanup,
+      timer: setTimeout(() => {
+        if (press !== current) return;
+        if (!canOpen()) {
+          cancel(false);
+          return;
+        }
+        current.opened = true;
+        lastLongPressOpenedAt = Date.now();
+        if (suppressedUntilKey && target?.dataset) {
+          target.dataset[suppressedUntilKey] = String(lastLongPressOpenedAt + suppressClickMs);
+        }
+        onLongPress?.({ x: current.x, y: current.y, event });
+      }, delayMs),
+    });
+    activePressCleanups?.add(cleanup);
+    if (controller && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener(
+        "scroll",
+        () => {
+          if (!current.opened || !canOpen()) cancel(false);
+        },
+        { capture: true, signal: controller.signal },
+      );
+    }
+  });
+  target.addEventListener("pointermove", event => {
+    if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > moveThresholdPx) {
+      cancel(suppressClickOnCancel);
+    }
+  });
+  target.addEventListener("pointerup", event => {
+    if (!press || event.pointerId !== press.pointerId) return;
+    if (press.opened) {
+      event.preventDefault();
+      event.stopImmediatePropagation?.();
+    }
+    cancel(press.opened);
+  });
+  target.addEventListener("pointercancel", () => cancel(suppressClickOnCancel));
+  return {
+    cancel,
+    wasRecentlyOpened(windowMs = 800) {
+      return Boolean(press?.opened) || (lastLongPressOpenedAt > 0 && Date.now() - lastLongPressOpenedAt < windowMs);
+    },
+  };
+}
