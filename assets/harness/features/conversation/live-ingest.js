@@ -210,55 +210,55 @@ function replaceBackgroundAsyncQuestions(existingRequests, nextAsync) {
   return [...blocking, ...nextAsync];
 }
 
-export function ingestBackgroundThreadEvent(
-  scope,
-  event,
-  rawParams,
-  {
+export function ensureActivePaneLiveStore(scope, threadId, seed = null, { requireTurns = false, extraSnapshot = null } = {}) {
+  const existing = getLiveThreadStore(scope, threadId);
+  if (existing || !seed?.ensureForActivePane) return existing;
+  const hasTurns = Boolean(seed.initialTurns && typeof seed.initialTurns.values === "function");
+  if (requireTurns && (!hasTurns || !seed.initialTurns.size)) return null;
+  return putLiveThreadStore(
+    scope,
+    threadId,
+    {
+      thread: seed.initialThread?.id === threadId ? seed.initialThread : { id: threadId },
+      turns: hasTurns ? seed.initialTurns : new Map(),
+      ...(seed.initialTranscriptEvents ? { transcriptEvents: seed.initialTranscriptEvents } : {}),
+      ...(seed.initialPartialItems ? { partialItems: seed.initialPartialItems } : {}),
+      ...(seed.initialSessionPlan !== undefined ? { sessionPlan: seed.initialSessionPlan } : {}),
+      hydrated: false,
+      syncState: "stale",
+      ...(Array.isArray(seed.initialClaudeOrder) ? { claudeOrder: [...seed.initialClaudeOrder] } : {}),
+      ...(typeof seed.initialSideHistoryVersion === "number" ? { sideHistoryVersion: seed.initialSideHistoryVersion } : {}),
+      ...(extraSnapshot || {}),
+    },
+    { protectedThreadId: threadId },
+  );
+}
+
+export function ingestBackgroundThreadEvent(scope, event, rawParams, options = {}) {
+  const {
     nativeError = null,
     selectedId = null,
     allowSelected = false,
     unread = undefined,
     ensureForActivePane = false,
     initialThread = null,
-    initialTurns = null,
-    initialTranscriptEvents = null,
-    initialPartialItems = null,
-    initialSessionPlan = undefined,
     initialClaudeOrder = null,
-    initialSideHistoryVersion = null,
     initialQueueSnapshotVersion = null,
     initialRetiredQueueEpochs = null,
     allowUnloadedCreate = false,
     prunedEditTurnIds = null,
-  } = {},
-) {
+  } = options;
   const params = rawParams || {};
   const threadId = params.threadId ?? params.conversationId ?? params.thread?.id ?? nativeError?.threadId;
   if (!scope || typeof threadId !== "string" || !threadId || (!allowSelected && threadId === selectedId)) return false;
-  let store = getLiveThreadStore(scope, threadId);
-  if (!store && ensureForActivePane) {
-    store = putLiveThreadStore(
-      scope,
-      threadId,
-      {
-        thread: initialThread?.id === threadId ? initialThread : { id: threadId },
-        turns: initialTurns && typeof initialTurns.values === "function" ? initialTurns : new Map(),
-        ...(initialTranscriptEvents ? { transcriptEvents: initialTranscriptEvents } : {}),
-        ...(initialPartialItems ? { partialItems: initialPartialItems } : {}),
-        ...(initialSessionPlan !== undefined ? { sessionPlan: initialSessionPlan } : {}),
-        active: false,
-        hydrated: false,
-        syncState: "stale",
-        ...(Array.isArray(initialClaudeOrder) ? { claudeOrder: [...initialClaudeOrder] } : {}),
-        ...(typeof initialSideHistoryVersion === "number" ? { sideHistoryVersion: initialSideHistoryVersion } : {}),
-        ...(initialQueueSnapshotVersion ? { queueSnapshotVersion: { ...initialQueueSnapshotVersion } } : {}),
-        ...(Array.isArray(initialRetiredQueueEpochs) ? { retiredQueueEpochs: initialRetiredQueueEpochs } : {}),
-        ...(typeof initialThread?.ephemeral === "boolean" ? { ephemeral: initialThread.ephemeral } : {}),
-      },
-      { protectedThreadId: threadId },
-    );
-  }
+  const store = ensureActivePaneLiveStore(scope, threadId, options, {
+    extraSnapshot: {
+      active: false,
+      ...(initialQueueSnapshotVersion ? { queueSnapshotVersion: { ...initialQueueSnapshotVersion } } : {}),
+      ...(Array.isArray(initialRetiredQueueEpochs) ? { retiredQueueEpochs: initialRetiredQueueEpochs } : {}),
+      ...(typeof initialThread?.ephemeral === "boolean" ? { ephemeral: initialThread.ephemeral } : {}),
+    },
+  });
   if (!store || (!store.hydrated && !ensureForActivePane)) return false;
   if (!Array.isArray(store.claudeOrder) && Array.isArray(initialClaudeOrder)) {
     store.claudeOrder = [...initialClaudeOrder];
@@ -751,42 +751,10 @@ export function ingestBackgroundThreadEvent(
 }
 
 // 统一锚定压缩写入（Claude 开始 / AGY 自动完成检查点）：在共享 liveStore 上原位插入，主会话与侧边面板走同一数据路径。
-export function applyAnchoredCompactionsToLiveStore(
-  scope,
-  threadId,
-  entries,
-  {
-    ensureForActivePane = false,
-    initialThread = null,
-    initialTurns = null,
-    initialTranscriptEvents = null,
-    initialPartialItems = null,
-    initialSessionPlan = undefined,
-    initialClaudeOrder = null,
-    initialSideHistoryVersion = null,
-  } = {},
-) {
+export function applyAnchoredCompactionsToLiveStore(scope, threadId, entries, options = {}) {
   if (!scope || typeof threadId !== "string" || !threadId || !Array.isArray(entries) || !entries.length) return false;
-  let store = getLiveThreadStore(scope, threadId);
-  if (!store && ensureForActivePane && initialTurns && typeof initialTurns.values === "function" && initialTurns.size) {
-    store = putLiveThreadStore(
-      scope,
-      threadId,
-      {
-        thread: initialThread?.id === threadId ? initialThread : { id: threadId },
-        turns: initialTurns,
-        ...(initialTranscriptEvents ? { transcriptEvents: initialTranscriptEvents } : {}),
-        ...(initialPartialItems ? { partialItems: initialPartialItems } : {}),
-        ...(initialSessionPlan !== undefined ? { sessionPlan: initialSessionPlan } : {}),
-        ...(Array.isArray(initialClaudeOrder) ? { claudeOrder: [...initialClaudeOrder] } : {}),
-        ...(typeof initialSideHistoryVersion === "number" ? { sideHistoryVersion: initialSideHistoryVersion } : {}),
-        hydrated: false,
-        syncState: "stale",
-      },
-      { protectedThreadId: threadId },
-    );
-  }
-  if (!store || (!store.hydrated && !ensureForActivePane)) return false;
+  const store = ensureActivePaneLiveStore(scope, threadId, options, { requireTurns: true });
+  if (!store || (!store.hydrated && !options.ensureForActivePane)) return false;
   for (const entry of entries) {
     if (!entry || typeof entry.turnId !== "string") return false;
     const { turnId, item, afterItemId } = entry;
@@ -818,27 +786,13 @@ export function applyAnchoredCompactionsToLiveStore(
 // 在共享 liveStore 中裁剪被历史编辑替换的旧分支轮次，确保随后同帧合并与各订阅面板拉取一致。
 export function pruneLiveStoreBranch(scope, threadId, editedTurnId, authoritativeIds = null, seed = null) {
   if (!scope || typeof threadId !== "string" || !threadId || !editedTurnId) return [];
-  let store = getLiveThreadStore(scope, threadId);
-  if (!store && seed?.ensureForActivePane && seed.initialTurns && typeof seed.initialTurns.values === "function" && seed.initialTurns.size) {
-    store = putLiveThreadStore(
-      scope,
-      threadId,
-      {
-        thread: seed.initialThread?.id === threadId ? seed.initialThread : { id: threadId },
-        turns: seed.initialTurns,
-        ...(seed.initialTranscriptEvents ? { transcriptEvents: seed.initialTranscriptEvents } : {}),
-        ...(seed.initialPartialItems ? { partialItems: seed.initialPartialItems } : {}),
-        ...(seed.initialSessionPlan !== undefined ? { sessionPlan: seed.initialSessionPlan } : {}),
-        active: false,
-        hydrated: false,
-        syncState: "stale",
-        ...(Array.isArray(seed.initialClaudeOrder) ? { claudeOrder: [...seed.initialClaudeOrder] } : {}),
-        ...(typeof seed.initialSideHistoryVersion === "number" ? { sideHistoryVersion: seed.initialSideHistoryVersion } : {}),
-        ...(typeof seed.initialThread?.ephemeral === "boolean" ? { ephemeral: seed.initialThread.ephemeral } : {}),
-      },
-      { protectedThreadId: threadId },
-    );
-  }
+  const store = ensureActivePaneLiveStore(scope, threadId, seed, {
+    requireTurns: true,
+    extraSnapshot: {
+      active: false,
+      ...(typeof seed?.initialThread?.ephemeral === "boolean" ? { ephemeral: seed.initialThread.ephemeral } : {}),
+    },
+  });
   if (!store?.turns?.size) return [];
   if (!Array.isArray(store.claudeOrder) && Array.isArray(seed?.initialClaudeOrder)) {
     store.claudeOrder = [...seed.initialClaudeOrder];

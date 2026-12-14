@@ -36,7 +36,13 @@ import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
-import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../../assets/harness/permissions.js";
+import {
+  buildSettingsInstanceOption,
+  mountInstancePermissions,
+  permissionLabel,
+  permissionModeKnown,
+  permissionOptions,
+} from "../../assets/harness/permissions.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH, configureModelMenuWidth } from "../../assets/harness/ui/menu-parts.js";
 import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 
@@ -7419,4 +7425,40 @@ test("目标暂停、开始、删除提交准确目标，保留计数、预算�
     ["pause", "resume", "delete"],
   );
   assert.ok(h.calls.every(call => call.path === "/api/action/updateGoal" && call.payload.threadId === "main" && call.payload.expectedCreatedAt === 100));
+});
+
+test("buildInstanceSelectOption 与 buildSettingsInstanceOption 按参数保留各自字段、图标回退与未安装文案", async () => {
+  const prevDoc = globalThis.document;
+  if (!prevDoc) globalThis.document = { querySelector: () => null };
+  try {
+    const { buildInstanceSelectOption } = await import("../../assets/harness/features/session/instances.js");
+    for (const [inst, opts, expected] of [
+      [
+        { id: "codex:local", backend: "codex", label: "Codex" },
+        { includeBackend: true },
+        { value: "codex:local", backend: "codex", label: "Codex", icon: "codex" },
+      ],
+      [{ id: "claude:wsl:1", backend: "claude", label: "Claude" }, undefined, { value: "claude:wsl:1", label: "Claude", icon: "claude" }],
+      [{ id: "custom:1", backend: "future", label: "Future" }, undefined, { value: "custom:1", label: "Future", icon: "allSessions" }],
+    ]) {
+      assert.deepEqual(buildInstanceSelectOption(inst, opts), expected);
+    }
+  } finally {
+    if (!prevDoc) delete globalThis.document;
+  }
+  for (const [inst, opts, expected] of [
+    [
+      { id: "codex:local", backend: "codex", label: "Codex", installed: true },
+      { disabled: false },
+      { value: "codex:local", label: "Codex", icon: "codex", disabled: false },
+    ],
+    [
+      { id: "claude:local", backend: "claude", label: "Claude", installed: false },
+      { disabled: true },
+      { value: "claude:local", label: "Claude", icon: "claude", description: "未安装", disabled: true },
+    ],
+    [{ id: "agy:local", backend: "antigravity", label: "AGY" }, { disabled: true }, { value: "agy:local", label: "AGY", icon: "antigravity", disabled: true }],
+  ]) {
+    assert.deepEqual(buildSettingsInstanceOption(inst, opts), expected);
+  }
 });

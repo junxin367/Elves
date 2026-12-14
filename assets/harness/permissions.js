@@ -113,6 +113,16 @@ function fallbackPermissionMode(backend, supportedModes) {
   return modes.find(option => ["default", "manual"].includes(option.value))?.value || "";
 }
 
+export function buildSettingsInstanceOption(instance, { disabled = false } = {}) {
+  return {
+    value: instance.id,
+    label: instance.label,
+    icon: instance.backend,
+    ...(instance.installed === false ? { description: "未安装" } : {}),
+    disabled: Boolean(disabled),
+  };
+}
+
 export function mountInstancePermissions({
   page,
   element,
@@ -435,13 +445,7 @@ export function mountInstancePermissions({
     async show(id = null) {
       if (!alive()) return;
       const previous = selected;
-      const choices = getInstances().map(instance => ({
-        value: instance.id,
-        label: instance.label,
-        icon: instance.backend,
-        ...(instance.installed === false ? { description: "未安装" } : {}),
-        disabled: !!instance.error || instance.installed === false,
-      }));
+      const choices = getInstances().map(instance => buildSettingsInstanceOption(instance, { disabled: !!instance.error || instance.installed === false }));
       const previousValid = selected && choices.some(option => option.value === selected && !option.disabled);
       selected = id || (previousValid ? selected : "") || choices.find(option => !option.disabled)?.value || "";
       if (selected && !choices.some(option => option.value === selected)) choices.push({ value: selected, label: selected, disabled: true });

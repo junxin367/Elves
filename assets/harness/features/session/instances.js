@@ -166,16 +166,20 @@ export function reportClaudeRecapDefaults(result, scope) {
   if (warnings.length) notice(warnings.join("\n"), true);
 }
 
+export function buildInstanceSelectOption(instance, { includeBackend = false } = {}) {
+  return {
+    value: instance.id,
+    ...(includeBackend ? { backend: instance.backend } : {}),
+    label: instance.label,
+    icon: ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions",
+  };
+}
+
 export function newChatBackendOptions() {
   // 用户要求类型与环境实例分别控制；未接通的执行适配器只在设置中展示，不能悄悄改投默认实例。
   return availableSessionInstances()
     .filter(instance => instance.ready && sessionInstanceEnabled(instance.id))
-    .map(instance => ({
-      value: instance.id,
-      backend: instance.backend,
-      label: instance.label,
-      icon: ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions",
-    }));
+    .map(instance => buildInstanceSelectOption(instance, { includeBackend: true }));
 }
 export function threadLocation(value) {
   // 用户要求顶部路径前仅显示非本机实例的实际环境名（如发行版名），不拼接类型、“本机”或“WSL”标签。

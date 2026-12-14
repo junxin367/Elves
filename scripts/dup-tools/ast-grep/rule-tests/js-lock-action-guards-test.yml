@@ -11,3 +11,8 @@ invalid:
   - 'export { normalizeBackend } from "./core/action-guards.js";'
   - 'export { norm as normalizeBackend };'
   - 'export { norm as normalizeBackend } from "./core/action-guards.js";'
+  - 'function hasThreadUnfinishedGoal(thread) { return Boolean(thread?.goal); }'
+  - 'function sessionHasUnfinishedGoal(thread) { return Boolean(thread?.goal); }'
+  - 'const sessionHasUnfinishedGoal = thread => Boolean(thread?.goal);'
+  - 'export { hasThreadUnfinishedGoal } from "./core/action-guards.js";'
+  - 'export { check as sessionHasUnfinishedGoal };'

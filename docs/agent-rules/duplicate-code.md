@@ -87,11 +87,11 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
 | UTF-8 字节长度计算与工作区目标复制类右键菜单项构造 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`buildCopyPathMenuItem` |
-| 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
+| 后端标识归一化与会话未完成目标判定 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend`、`hasThreadUnfinishedGoal`（同时锁定已删除旧名 `sessionHasUnfinishedGoal` 防复活） |
 | 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
 | 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
 | 工作区相对路径提及归属匹配 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath` |
-| 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
+| 文件提及选择数组校验与引号文件提及扫描 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`、`scanQuotedFileMention`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 | 排队快照版本号判定、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
 | 排除指定故障源的通道测量快照、统一 AbortError 构造与 1500ms 保护窗防抖联网通知 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`（同时锁定已删除旧名 `makeAbortError` 防复活） |
 | 队列面板输入框刷新与当前线程读取辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`、`resolveQueuePaneThread`（同时锁定已删除旧名 `refreshPane` 防复活） |
@@ -135,6 +135,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 工作区文件列表结构校验 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList` |
 | 审批面板提问提交按钮定位、步进提交与索引激活 | `js-lock-approval-deck-render` | `assets/harness/features/approval-deck-render.js`：`activateApprovalRequestIndex`、`commitApprovalQuestionStep`、`findQuestionSubmitButton`（同时锁定已删除旧名 `getCardSubmitButton` 防复活） |
 | 定时任务加载失败状态渲染 | `js-lock-scheduled-tasks` | `assets/harness/features/scheduled-tasks.js`：`renderScheduledTasksLoadError` |
+| 活跃面板实时流存储初始化确保 | `js-lock-live-ingest` | `assets/harness/features/conversation/live-ingest.js`：`ensureActivePaneLiveStore` |
+| 设置页实例下拉选项构造 | `js-lock-permissions` | `assets/harness/permissions.js`：`buildSettingsInstanceOption` |
+| 会话与侧栏筛选实例下拉选项构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`buildInstanceSelectOption` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

@@ -6,7 +6,7 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, renderPopup } from "../../ui/popup.js";
 import { renderSidebar, saveSharedSettings } from "../../core/actions.js";
 import { appearance } from "../appearance/theme.js";
-import { availableSessionInstances, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { availableSessionInstances, buildInstanceSelectOption, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { projectVisibleThreadCounts, setRecentLimit } from "./list-state.js";
 
 export function sessionFilterValue(preferences = appearance) {
@@ -36,11 +36,7 @@ function sessionFilterOptions() {
     { value: "all", label: "全部会话", icon: "allSessions" },
     ...availableSessionInstances()
       .filter(instance => sessionInstanceEnabled(instance.id))
-      .map(instance => ({
-        value: instance.id,
-        label: instance.label,
-        icon: ["codex", "claude", "antigravity"].includes(instance.backend) ? instance.backend : "allSessions",
-      })),
+      .map(instance => buildInstanceSelectOption(instance)),
   ];
 }
 function toggleSessionFilter(value, preferences = appearance) {

@@ -26,6 +26,7 @@ import { mockModules } from "./harness-ui-state/modules.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import { normalizeWorkspaceRelativePath } from "../assets/harness/file-reference.js";
+import { scanQuotedFileMention } from "../assets/harness/features/composer/file-mentions.js";
 import {
   MAX_INLINE_QUOTES,
   MAX_INLINE_QUOTE_CHARS,
@@ -3283,4 +3284,15 @@ test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspac
   assert.equal(matchesWorkspaceRelativeMentionPath("src/a.js", "", "src/a.js"), true);
   assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/src/a.js", "", "src/a.js"), true);
   assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/my-src/a.js", "", "src/a.js"), false);
+
+  // 3) composer/file-mentions.js::scanQuotedFileMention 双引号路径扫描（含转义及 \n/\r/EOF 未闭合边界）
+  for (const [source, atIndex, expected] of [
+    ['@"a b/c.js" rest', 0, { closed: true, value: "a b/c.js", nextIndex: 11 }],
+    ['@"dir\\\\a\\"b.txt"', 0, { closed: true, value: 'dir\\a"b.txt', nextIndex: 16 }],
+    ['@"unclosed\n@ok.js', 0, { closed: false, value: "", nextIndex: 1 }],
+    ['@"unclosed\r@ok.js', 0, { closed: false, value: "", nextIndex: 1 }],
+    ['x @"eof', 2, { closed: false, value: "", nextIndex: 3 }],
+  ]) {
+    assert.deepEqual(scanQuotedFileMention(source, atIndex), expected);
+  }
 });

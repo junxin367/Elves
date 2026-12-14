@@ -1,0 +1,13 @@
+id: js-lock-permissions
+valid:
+  - 'import { buildSettingsInstanceOption } from "../../permissions.js";'
+  - 'const option = buildSettingsInstanceOption(instance, { disabled: true });'
+  - 'const helper = { buildSettingsInstanceOption(item) { return item; } };'
+  - 'function buildSettingsInstanceOptionList(items) { return items; }'
+  - 'export { buildSettingsInstanceOptionList } from "./other.js";'
+invalid:
+  - 'function buildSettingsInstanceOption(instance) { return { value: instance.id }; }'
+  - 'const buildSettingsInstanceOption = instance => ({ value: instance.id });'
+  - 'export { buildSettingsInstanceOption } from "../../permissions.js";'
+  - 'export { build as buildSettingsInstanceOption };'
+  - 'export { build as buildSettingsInstanceOption } from "../../permissions.js";'

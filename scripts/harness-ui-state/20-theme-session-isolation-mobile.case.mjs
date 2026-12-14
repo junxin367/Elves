@@ -2540,7 +2540,6 @@ async function createSendingIsolationHarness(sessionObj) {
           restricted: false,
           restrictedReason: "",
         }),
-        sessionHasUnfinishedGoal: () => false,
         shouldResetComposerModelChoice: () => false,
       },
       draftState: {

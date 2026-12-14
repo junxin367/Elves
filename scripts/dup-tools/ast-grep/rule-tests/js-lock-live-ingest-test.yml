@@ -1,0 +1,13 @@
+id: js-lock-live-ingest
+valid:
+  - 'import { ensureActivePaneLiveStore } from "./live-ingest.js";'
+  - 'const store = ensureActivePaneLiveStore(scope, threadId, seed, { requireTurns: true });'
+  - 'const helper = { ensureActivePaneLiveStore(s, id) { return null; } };'
+  - 'function ensureActivePaneLiveStoreState(s, id) { return null; }'
+  - 'export { ensureActivePaneLiveStoreState } from "./other.js";'
+invalid:
+  - 'function ensureActivePaneLiveStore(scope, threadId) { return null; }'
+  - 'const ensureActivePaneLiveStore = (scope, threadId) => null;'
+  - 'export { ensureActivePaneLiveStore } from "./live-ingest.js";'
+  - 'export { ensure as ensureActivePaneLiveStore };'
+  - 'export { ensure as ensureActivePaneLiveStore } from "./live-ingest.js";'

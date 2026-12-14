@@ -125,7 +125,7 @@ const { renderTranscriptEvent, renderTranscriptEventLine } = await import("../as
 const { messageCopyText } = await import("../assets/harness/features/messages/user-content.js");
 const { mergeItemProjection, storedTranscriptEventTypes, transcriptEventTypes } = await import("../assets/harness/features/conversation/transcript-events.js");
 const { isFingerprintItemCompleted } = await import("../assets/harness/features/conversation/live-store.js");
-const { sessionHasUnfinishedGoal } = await import("../assets/harness/features/composer/composer-rules.js");
+const { hasThreadUnfinishedGoal } = await import("../assets/harness/core/action-guards.js");
 const {
   clearAllGoalEditState,
   formatGoalDuration,
@@ -287,10 +287,14 @@ test("mergeItemProjection 按 native > observed > calculated 保留更优目标�
   assert.equal(upgraded.iterations, 2);
 });
 
-test("sessionHasUnfinishedGoal 同时识别 Codex complete 与 Claude completed", () => {
-  assert.equal(sessionHasUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "active" } }), true);
-  assert.equal(sessionHasUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "complete" } }), false);
-  assert.equal(sessionHasUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "completed" } }), false);
+test("hasThreadUnfinishedGoal 同时识别 Codex complete 与 Claude completed，并支持 onlyPersistentSide 参数", () => {
+  assert.equal(hasThreadUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "active" } }, { onlyPersistentSide: true }), true);
+  assert.equal(hasThreadUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "complete" } }, { onlyPersistentSide: true }), false);
+  assert.equal(hasThreadUnfinishedGoal({ ephemeral: false, goal: { objective: "A", status: "completed" } }, { onlyPersistentSide: true }), false);
+  assert.equal(hasThreadUnfinishedGoal({ ephemeral: true, goal: { objective: "A", status: "active" } }, { onlyPersistentSide: true }), false);
+  assert.equal(hasThreadUnfinishedGoal({ goal: { objective: "A", status: "active" } }, { onlyPersistentSide: true }), false);
+  assert.equal(hasThreadUnfinishedGoal({ ephemeral: true, goal: { objective: "A", status: "active" } }), true);
+  assert.equal(hasThreadUnfinishedGoal({ goal: { objective: "A", status: "active" } }), true);
 });
 
 test("AGY 运行态目标支持精确动态计时（兼容 startedAtMs 与旧版秒/毫秒字段，不干扰 Claude）", () => {

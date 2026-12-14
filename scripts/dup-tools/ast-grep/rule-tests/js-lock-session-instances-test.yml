@@ -1,0 +1,13 @@
+id: js-lock-session-instances
+valid:
+  - 'import { buildInstanceSelectOption } from "../session/instances.js";'
+  - 'const option = buildInstanceSelectOption(instance, { includeBackend: true });'
+  - 'const helper = { buildInstanceSelectOption(item) { return item; } };'
+  - 'function buildInstanceSelectOptionList(items) { return items; }'
+  - 'export { buildInstanceSelectOptionList } from "./other.js";'
+invalid:
+  - 'function buildInstanceSelectOption(instance) { return { value: instance.id }; }'
+  - 'const buildInstanceSelectOption = instance => ({ value: instance.id });'
+  - 'export { buildInstanceSelectOption } from "../session/instances.js";'
+  - 'export { build as buildInstanceSelectOption };'
+  - 'export { build as buildInstanceSelectOption } from "../session/instances.js";'

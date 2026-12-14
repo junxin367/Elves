@@ -35,13 +35,6 @@ export function supportsSessionGoalComposer(thread, { creating = false, fixedThr
   return true;
 }
 
-export function sessionHasUnfinishedGoal(thread) {
-  const goal = isPersistentSideThread(thread) ? thread?.goal : null;
-  const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
-  const status = typeof goal?.status === "string" ? goal.status : "";
-  return !!objective && !!status && status !== "complete" && status !== "completed";
-}
-
 export function isThreadOwnedElsewhere(thread) {
   // 与 capabilities.js 保持同一服务端字段契约：外部占用以 externalWriter / externalHolders 为准。
   return thread?.externalWriter === true;

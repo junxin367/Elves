@@ -170,6 +170,26 @@ function stripTrailingMentionPunctuation(token) {
   return { cleaned: result, isDirHint: Boolean(result && sawTrailingSlash) };
 }
 
+// 扫描 `@"..."` 双引号提及路径；未闭合引号（遇到 `\n`/`\r` 或文本末尾）不吞掉同行或下一行合法提及，
+// 与后端 quote_refs::extract_inline_workspace_mentions 一致仅跳过当前 `@` 继续扫描。
+export function scanQuotedFileMention(source, atIndex) {
+  let j = atIndex + 2;
+  let value = "";
+  while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+    if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
+      value += source[j + 1];
+      j += 2;
+      continue;
+    }
+    if (source[j] === '"') {
+      return { closed: true, value, nextIndex: j + 1 };
+    }
+    value += source[j];
+    j++;
+  }
+  return { closed: false, value: "", nextIndex: atIndex + 1 };
+}
+
 /**
  * 从正文中提取行内工作区文件/目录提及（与后端 `quote_refs::extract_inline_workspace_mentions` 100% 同构）：
  * - 跳过 Markdown 围栏代码块（```...```）与闭合的行内反引号（`...`）；
@@ -256,30 +276,9 @@ export function extractInlineFileMentionPaths(text) {
       }
 
       if (i + 1 < source.length && source[i + 1] === '"') {
-        let j = i + 2;
-        let buf = "";
-        let closed = false;
-        while (j < source.length && source[j] !== "\n") {
-          if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
-            buf += source[j + 1];
-            j += 2;
-            continue;
-          }
-          if (source[j] === '"') {
-            closed = true;
-            j++;
-            break;
-          }
-          buf += source[j];
-          j++;
-        }
-        if (closed) {
-          record(buf);
-          i = j;
-        } else {
-          // 未闭合引号不吞掉同行或下一行合法提及，与后端 quote_refs::extract_inline_workspace_mentions 一致仅跳过当前 `@` 继续扫描。
-          i += 1;
-        }
+        const quoted = scanQuotedFileMention(source, i);
+        if (quoted.closed) record(quoted.value);
+        i = quoted.nextIndex;
         continue;
       }
 
@@ -561,29 +560,9 @@ function extractInlineAbsoluteFileMentionPaths(text) {
     }
     if (ch === "@" && (i === 0 || /\s/.test(source[i - 1]) || ALLOWED_AT_DELIMITERS.has(source[i - 1]))) {
       if (i + 1 < source.length && source[i + 1] === '"') {
-        let j = i + 2,
-          buf = "",
-          closed = false;
-        while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
-          if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
-            buf += source[j + 1];
-            j += 2;
-            continue;
-          }
-          if (source[j] === '"') {
-            closed = true;
-            j++;
-            break;
-          }
-          buf += source[j];
-          j++;
-        }
-        if (closed) {
-          record(buf);
-          i = j;
-        } else {
-          i += 1;
-        }
+        const quoted = scanQuotedFileMention(source, i);
+        if (quoted.closed) record(quoted.value);
+        i = quoted.nextIndex;
         continue;
       }
       let j = i + 1;

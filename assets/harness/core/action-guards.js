@@ -296,9 +296,11 @@ function hasThreadPendingRequests(thread) {
 
 /**
  * @param {GuardThreadLike | null | undefined} thread
+ * @param {{ onlyPersistentSide?: boolean }} [options]
  * @returns {boolean}
  */
-function hasThreadUnfinishedGoal(thread) {
+export function hasThreadUnfinishedGoal(thread, { onlyPersistentSide = false } = {}) {
+  if (onlyPersistentSide && thread?.ephemeral !== false) return false;
   const goal = thread?.goal;
   if (!goal || typeof goal !== "object") return false;
   const objective = typeof goal.objective === "string" ? goal.objective.trim() : "";

@@ -1,5 +1,6 @@
 // 设置页中的远程会话设置：环境/指令设置与 Claude 回顾设置。
 
+import { buildSettingsInstanceOption } from "../../permissions.js";
 import { applyButton, setButtonLoading } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { $ } from "../../ui/dom.js";
@@ -91,13 +92,7 @@ export function mountRemoteSettings(dialog, { cache = null, loadInstances = load
   };
   const renderInstances = () => {
     const old = instance.value;
-    const options = instances.map(value => ({
-      value: value.id,
-      label: value.label,
-      icon: value.backend,
-      ...(value.installed === false ? { description: "未安装" } : {}),
-      disabled: !instanceAvailable(value.id),
-    }));
+    const options = instances.map(value => buildSettingsInstanceOption(value, { disabled: !instanceAvailable(value.id) }));
     if (old && !instances.some(value => value.id === old)) {
       // 实例暂不可用时保留原目标，不能把旧指令和草稿悄悄配给另一个本机/WSL 文件。
       const previous = instance.selectOptions.find(option => option.value === old);

@@ -2904,3 +2904,51 @@ test("ARCH-R17: conversation-pane 消息导航复用 loadDeferredModule（5 秒�
     realLazyLoader.dispose();
   }
 });
+
+test("ensureActivePaneLiveStore 精确保留 requireTurns 与 extraSnapshot 差异", async () => {
+  const [{ ensureActivePaneLiveStore }, { clearLiveThreadStores, getLiveThreadStore }] = await Promise.all([
+    import("../assets/harness/features/conversation/live-ingest.js"),
+    import("../assets/harness/features/conversation/live-store.js"),
+  ]);
+  const scope = "unit-ensure-live-store";
+  const turns = new Map([["turn-1", { id: "turn-1", items: [] }]]);
+  clearLiveThreadStores(scope);
+  try {
+    assert.equal(ensureActivePaneLiveStore(scope, "t-off", { ensureForActivePane: false }), null);
+    assert.equal(ensureActivePaneLiveStore(scope, "t-empty", { ensureForActivePane: true, initialTurns: new Map() }, { requireTurns: true }), null);
+    for (const [id, seed, opts, expectActive, expectEphemeral, expectEpoch] of [
+      [
+        "t-bg",
+        { ensureForActivePane: true, initialThread: { id: "t-bg", ephemeral: true } },
+        { extraSnapshot: { active: false, queueSnapshotVersion: { queueEpoch: "e1", queueRevision: 2 }, retiredQueueEpochs: ["e0"], ephemeral: true } },
+        false,
+        true,
+        "e1",
+      ],
+      [
+        "t-compact",
+        { ensureForActivePane: true, initialThread: { id: "t-compact", status: "active", ephemeral: false }, initialTurns: turns },
+        { requireTurns: true },
+        true,
+        undefined,
+        undefined,
+      ],
+      [
+        "t-prune",
+        { ensureForActivePane: true, initialThread: { id: "t-prune", status: "active", ephemeral: false }, initialTurns: turns },
+        { requireTurns: true, extraSnapshot: { active: false, ephemeral: false } },
+        false,
+        false,
+        undefined,
+      ],
+    ]) {
+      const store = ensureActivePaneLiveStore(scope, id, seed, opts);
+      assert.equal(store.active, expectActive);
+      assert.equal(store.ephemeral, expectEphemeral);
+      assert.equal(store.queueSnapshotVersion?.queueEpoch, expectEpoch);
+    }
+    assert.equal(ensureActivePaneLiveStore(scope, "t-prune", { ensureForActivePane: false }), getLiveThreadStore(scope, "t-prune"));
+  } finally {
+    clearLiveThreadStores(scope);
+  }
+});
