@@ -284,13 +284,7 @@ impl Store {
     ) -> anyhow::Result<T> {
         let mut next = self.data.clone();
         let value = change(&mut next)?;
-        next.queue_gates.retain(|id, _| {
-            next.queues.get(id).is_some_and(|queue| {
-                queue
-                    .iter()
-                    .any(|message| !message.state.starts_with("direct-"))
-            })
-        });
+        next.prune_stale_queue_gates();
         while next.sent.len() > 4096 {
             next.sent.pop_first();
         }
@@ -432,6 +426,50 @@ impl Data {
             .cloned()
             .collect()
     }
+
+    pub(super) fn has_queue(&self, id: &str) -> bool {
+        self.queues
+            .get(id)
+            .is_some_and(|queue| queue_has_non_direct(queue))
+    }
+
+    pub(super) fn prune_stale_queue_gates(&mut self) {
+        self.queue_gates.retain(|id, _| {
+            self.queues
+                .get(id)
+                .is_some_and(|queue| queue_has_non_direct(queue))
+        });
+    }
+
+    /// 用户要求取回草稿（`editing`）与已终结回执（`committed` / `canceled`）不锁住会话删除或历史编辑；
+    /// 仅拦截仍存在未确认编辑事务的会话。
+    pub(super) fn has_unconfirmed_edit(&self, thread_id: &str) -> bool {
+        self.edits.values().any(|edit| {
+            edit.thread_id == thread_id
+                && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
+        })
+    }
+
+    pub(super) fn record_sent_and_remove_queued(
+        &mut self,
+        thread_id: &str,
+        message: &Queued,
+        response: Value,
+    ) {
+        let key = super::sent_key(thread_id, &message.payload);
+        self.sent.insert(key.clone(), response);
+        self.sent_hashes
+            .insert(key, super::commands::payload_hash(&message.payload));
+        if let Some(queue) = self.queues.get_mut(thread_id) {
+            queue.retain(|q| q.id != message.id);
+        }
+    }
+}
+
+pub(super) fn queue_has_non_direct(queue: &[Queued]) -> bool {
+    queue
+        .iter()
+        .any(|message| !message.state.starts_with("direct-"))
 }
 
 /// OPT-003：检查队列中是否存在尚未确认送达结果的排队项或隐藏直发保护项，
@@ -443,6 +481,16 @@ pub(super) fn has_unconfirmed_message(queue: &[Queued]) -> bool {
             "sending" | "unknown" | "direct-sending" | "direct-unknown"
         )
     })
+}
+
+/// 用户要求取回编辑后等同未发送草稿，不阻塞后续队列；原槽位仅供再次发送时恢复顺序。
+/// 这里只跳过 `editing`，暂停、发送中或结果未知的消息仍保持原有等待边界。
+pub(super) fn has_dispatchable_queued_message(queue: &[Queued]) -> bool {
+    !has_unconfirmed_message(queue)
+        && queue
+            .iter()
+            .find(|message| message.state != "editing")
+            .is_some_and(|message| message.state == "queued")
 }
 
 #[cfg(test)]
@@ -879,6 +927,187 @@ mod tests {
         assert_eq!(
             reopened_only.data.queue_gates["thread-only-paused"].phase, "recovering",
             "仅剩手动暂停项的队列重启后也必须将 waiting 门禁转入 recovering"
+        );
+    }
+
+    fn test_queued(id: &str, state: &str) -> Queued {
+        Queued {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": id, "clientUserMessageId": format!("client-{id}")}),
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused: false,
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn queue_has_non_direct_has_queue_and_prune_stale_queue_gates_ignore_direct_entries() {
+        assert!(!queue_has_non_direct(&[]));
+        assert!(!queue_has_non_direct(&[
+            test_queued("d1", "direct-sending"),
+            test_queued("d2", "direct-unknown"),
+        ]));
+        assert!(queue_has_non_direct(&[
+            test_queued("d1", "direct-sending"),
+            test_queued("q1", "queued"),
+        ]));
+        assert!(queue_has_non_direct(&[test_queued("e1", "editing")]));
+
+        let mut data = Data::default();
+        data.queues.insert("t-empty".into(), Vec::new());
+        data.queues.insert(
+            "t-direct".into(),
+            vec![
+                test_queued("d1", "direct-sending"),
+                test_queued("d2", "direct-unknown"),
+            ],
+        );
+        data.queues
+            .insert("t-queued".into(), vec![test_queued("q1", "queued")]);
+        data.queues
+            .insert("t-paused".into(), vec![test_queued("p1", "paused")]);
+        assert!(!data.has_queue("t-missing"));
+        assert!(!data.has_queue("t-empty"));
+        assert!(!data.has_queue("t-direct"));
+        assert!(data.has_queue("t-queued"));
+        assert!(data.has_queue("t-paused"));
+
+        for id in ["t-missing", "t-empty", "t-direct", "t-queued", "t-paused"] {
+            data.queue_gates.insert(
+                id.into(),
+                QueueGate {
+                    phase: "waiting".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        data.prune_stale_queue_gates();
+        assert!(!data.queue_gates.contains_key("t-missing"));
+        assert!(!data.queue_gates.contains_key("t-empty"));
+        assert!(!data.queue_gates.contains_key("t-direct"));
+        assert!(data.queue_gates.contains_key("t-queued"));
+        assert!(data.queue_gates.contains_key("t-paused"));
+    }
+
+    #[test]
+    fn has_unconfirmed_message_covers_sending_and_unknown_variants_only() {
+        assert!(!has_unconfirmed_message(&[]));
+        assert!(!has_unconfirmed_message(&[
+            test_queued("q1", "queued"),
+            test_queued("p1", "paused"),
+            test_queued("e1", "editing"),
+        ]));
+        for state in ["sending", "unknown", "direct-sending", "direct-unknown"] {
+            assert!(
+                has_unconfirmed_message(&[test_queued("q1", "queued"), test_queued("u1", state),]),
+                "状态 {state} 必须判定为未确认消息"
+            );
+        }
+    }
+
+    #[test]
+    fn has_unconfirmed_edit_allows_editing_and_terminal_states_only() {
+        let mut data = Data::default();
+        assert!(!data.has_unconfirmed_edit("t1"));
+
+        for (edit_id, thread_id, state) in [
+            ("e-editing", "t1", "editing"),
+            ("e-committed", "t1", "committed"),
+            ("e-canceled", "t1", "canceled"),
+            ("e-other-thread", "t2", "unknown"),
+        ] {
+            data.edits.insert(
+                edit_id.into(),
+                Edit {
+                    thread_id: thread_id.into(),
+                    message_id: edit_id.into(),
+                    state: state.into(),
+                    original: test_queued(edit_id, "queued"),
+                    result: Value::Null,
+                    terminal_fingerprint: None,
+                },
+            );
+        }
+        assert!(!data.has_unconfirmed_edit("t1"));
+        assert!(data.has_unconfirmed_edit("t2"));
+
+        data.edits.insert(
+            "e-unknown".into(),
+            Edit {
+                thread_id: "t1".into(),
+                message_id: "m-unknown".into(),
+                state: "unknown".into(),
+                original: test_queued("m-unknown", "queued"),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        assert!(data.has_unconfirmed_edit("t1"));
+    }
+
+    #[test]
+    fn has_dispatchable_queued_message_skips_editing_and_respects_unconfirmed_or_paused() {
+        assert!(!has_dispatchable_queued_message(&[]));
+        assert!(!has_dispatchable_queued_message(&[test_queued(
+            "e1", "editing"
+        )]));
+        assert!(has_dispatchable_queued_message(&[
+            test_queued("e1", "editing"),
+            test_queued("q1", "queued"),
+        ]));
+        assert!(!has_dispatchable_queued_message(&[
+            test_queued("e1", "editing"),
+            test_queued("p1", "paused"),
+            test_queued("q1", "queued"),
+        ]));
+        for state in ["sending", "unknown", "direct-sending", "direct-unknown"] {
+            assert!(
+                !has_dispatchable_queued_message(&[
+                    test_queued("q1", "queued"),
+                    test_queued("u1", state),
+                ]),
+                "存在未确认消息 {state} 时禁止派发后续队列"
+            );
+        }
+    }
+
+    #[test]
+    fn record_sent_and_remove_queued_stores_receipt_hash_and_removes_only_target_item() {
+        let mut data = Data::default();
+        let target = test_queued("m1", "sending");
+        let sibling = test_queued("m2", "queued");
+        let other = test_queued("m3", "queued");
+        data.queues
+            .insert("t1".into(), vec![target.clone(), sibling.clone()]);
+        data.queues.insert("t2".into(), vec![other.clone()]);
+
+        let response = json!({"ok": true, "turnId": "turn-1"});
+        data.record_sent_and_remove_queued("t1", &target, response.clone());
+
+        let expected_key = super::super::sent_key("t1", &target.payload);
+        assert_eq!(data.sent.get(&expected_key), Some(&response));
+        assert_eq!(
+            data.sent_hashes.get(&expected_key),
+            Some(&super::super::commands::payload_hash(&target.payload))
+        );
+        assert_eq!(data.queues["t1"].len(), 1);
+        assert_eq!(data.queues["t1"][0].id, sibling.id);
+        assert_eq!(data.queues["t2"].len(), 1);
+        assert_eq!(data.queues["t2"][0].id, other.id);
+
+        // 目标线程不存在队列时也应正常写入回执和哈希，不 panic
+        let orphan = test_queued("m-orphan", "direct-sending");
+        let orphan_response = json!({"ok": true, "turnId": "turn-2"});
+        data.record_sent_and_remove_queued("t-missing", &orphan, orphan_response.clone());
+        let orphan_key = super::super::sent_key("t-missing", &orphan.payload);
+        assert_eq!(data.sent.get(&orphan_key), Some(&orphan_response));
+        assert_eq!(
+            data.sent_hashes.get(&orphan_key),
+            Some(&super::super::commands::payload_hash(&orphan.payload))
         );
     }
 }

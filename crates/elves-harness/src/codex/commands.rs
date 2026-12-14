@@ -1722,15 +1722,7 @@ impl CodexHarness {
         self.store.lock().await.commit(|data| {
             match &result {
                 Ok(Some(response)) => {
-                    data.sent
-                        .insert(sent_key(id, &message.payload), response.clone());
-                    data.sent_hashes.insert(
-                        sent_key(id, &message.payload),
-                        payload_hash(&message.payload),
-                    );
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        queue.retain(|q| q.id != message.id);
-                    }
+                    data.record_sent_and_remove_queued(id, &message, response.clone());
                 }
                 Ok(None) => {
                     if let Some(queue) = data.queues.get_mut(id) {
@@ -1827,15 +1819,7 @@ impl CodexHarness {
         self.store.lock().await.commit(|data| {
             match &result {
                 Ok(Some(response)) => {
-                    data.sent
-                        .insert(sent_key(id, &message.payload), response.clone());
-                    data.sent_hashes.insert(
-                        sent_key(id, &message.payload),
-                        payload_hash(&message.payload),
-                    );
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        queue.retain(|q| q.id != message.id);
-                    }
+                    data.record_sent_and_remove_queued(id, &message, response.clone());
                 }
                 Ok(None) => {
                     if let Some(queue) = data.queues.get_mut(id) {

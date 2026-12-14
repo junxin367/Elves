@@ -64,10 +64,7 @@ impl CodexHarness {
             .queues
             .get(id)
             .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
-            && !store.0.edits.values().any(|edit| {
-                edit.thread_id == id
-                    && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
-            })
+            && !store.0.has_unconfirmed_edit(id)
     }
 
     pub(super) async fn edit_message(

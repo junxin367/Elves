@@ -1273,21 +1273,17 @@ impl CodexHarness {
                     {
                         let harness = self.clone();
                         let id_owned = id.to_owned();
-                        let key_owned = key.clone();
                         let result_owned = result.clone();
                         let message_owned = message.clone();
                         // Read-Over-WS 的 rpcCancel 可能在 store.commit 移除队列项后中断外层任务；
                         // 将落盘提交、queue_changed 广播与自动命名计数放入独立不可取消任务原子收尾。
                         return tokio::spawn(async move {
                             harness.store.lock().await.commit(|data| {
-                                data.sent.insert(key_owned.clone(), result_owned.clone());
-                                data.sent_hashes.insert(
-                                    key_owned.clone(),
-                                    super::commands::payload_hash(&message_owned.payload),
+                                data.record_sent_and_remove_queued(
+                                    &id_owned,
+                                    &message_owned,
+                                    result_owned.clone(),
                                 );
-                                if let Some(queue) = data.queues.get_mut(&id_owned) {
-                                    queue.retain(|q| q.id != message_owned.id);
-                                }
                                 Ok(())
                             })?;
                             harness.queue_changed(&id_owned).await;

@@ -1842,12 +1842,7 @@ impl CodexHarness {
             .0
             .queues
             .iter()
-            .filter(|(_, q)| {
-                !store::has_unconfirmed_message(q)
-                    && q.iter()
-                        .find(|m| m.state != "editing")
-                        .is_some_and(|m| m.state == "queued")
-            })
+            .filter(|(_, q)| store::has_dispatchable_queued_message(q))
             .map(|(id, _)| id.clone())
             .collect();
         candidates.extend(
@@ -1869,13 +1864,11 @@ impl CodexHarness {
                             .queue_gates
                             .get(*id)
                             .is_some_and(|gate| gate.phase == "ready")
-                        && side.queue.queues.get(*id).is_some_and(|queue| {
-                            !store::has_unconfirmed_message(queue)
-                                && queue
-                                    .iter()
-                                    .find(|message| message.state != "editing")
-                                    .is_some_and(|message| message.state == "queued")
-                        })
+                        && side
+                            .queue
+                            .queues
+                            .get(*id)
+                            .is_some_and(|queue| store::has_dispatchable_queued_message(queue))
                 })
                 .map(|(id, _)| id.clone()),
         );
@@ -2065,15 +2058,7 @@ impl CodexHarness {
         self.store.lock().await.commit(|data| {
             match &result {
                 Ok(response) => {
-                    data.sent
-                        .insert(sent_key(id, &message.payload), response.clone());
-                    data.sent_hashes.insert(
-                        sent_key(id, &message.payload),
-                        commands::payload_hash(&message.payload),
-                    );
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        queue.retain(|q| q.id != message.id);
-                    }
+                    data.record_sent_and_remove_queued(id, &message, response.clone());
                 }
                 Err(error) => {
                     if let Some(queued) = data

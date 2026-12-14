@@ -116,17 +116,13 @@ impl CodexHarness {
         }
         drop(projection);
         let store = self.store.lock().await;
-        if store.data.queues.get(id).is_some_and(|queue| {
-            queue.iter().any(|message| {
-                matches!(
-                    message.state.as_str(),
-                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                )
-            })
-        }) || store.data.edits.values().any(|edit| {
-            edit.thread_id == id
-                && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
-        }) {
+        if store
+            .data
+            .queues
+            .get(id)
+            .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
+            || store.data.has_unconfirmed_edit(id)
+        {
             return Err(error(409, "侧边会话仍有待核对的发送或编辑，无法删除"));
         }
         Ok(())
@@ -344,18 +340,14 @@ impl CodexHarness {
                     "此会话有尚未确认的删除，本次未重复删除，请核对原回执。",
                 ));
             }
-            if store.data.queues.get(id).is_some_and(|queue| {
-                queue.iter().any(|message| {
-                    matches!(
-                        message.state.as_str(),
-                        "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                    )
-                })
-            }) || store.data.edits.values().any(|edit| {
-                // 用户要求取回草稿不锁住会话删除；未知编辑和在途发送仍须核对。
-                edit.thread_id == id
-                    && !matches!(edit.state.as_str(), "editing" | "committed" | "canceled")
-            }) {
+            // 用户要求取回草稿不锁住会话删除；未知编辑和在途发送仍须核对。
+            if store
+                .data
+                .queues
+                .get(id)
+                .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
+                || store.data.has_unconfirmed_edit(id)
+            {
                 return Err(error(
                     409,
                     "会话仍有待核对的发送或编辑，本次未删除。请先核对原操作。",

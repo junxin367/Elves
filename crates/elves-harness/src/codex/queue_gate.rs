@@ -12,14 +12,6 @@ const UNKNOWN_END: &str = "上次任务未确认正常结束，待发送消息�
 const INTERRUPTED_END: &str = "上次任务被中断或失败，待发送消息已暂停；请手动重试。";
 
 impl Data {
-    fn has_queue(&self, id: &str) -> bool {
-        self.queues.get(id).is_some_and(|queue| {
-            queue
-                .iter()
-                .any(|message| !message.state.starts_with("direct-"))
-        })
-    }
-
     pub(super) fn pause_queue(&mut self, id: &str, reason: &str) -> bool {
         let mut paused = false;
         for message in self.queues.get_mut(id).into_iter().flatten() {
