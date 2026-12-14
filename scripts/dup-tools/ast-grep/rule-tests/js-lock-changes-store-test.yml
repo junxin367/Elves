@@ -1,0 +1,13 @@
+id: js-lock-changes-store
+valid:
+  - 'import { clearChangesProjects } from "./changes-store.js";'
+  - 'clearChangesProjects(projects);'
+  - 'const helper = { clearChangesProjects() {} };'
+  - 'function clearChangesProject(project) { return project; }'
+  - 'export { clearChangesProject } from "./other.js";'
+invalid:
+  - 'function clearChangesProjects(projects) {}'
+  - 'export const clearChangesProjects = projects => projects;'
+  - 'export { clearChangesProjects } from "./changes-store.js";'
+  - 'export { resetProjects as clearChangesProjects };'
+  - 'export { resetProjects as clearChangesProjects } from "./changes-store.js";'

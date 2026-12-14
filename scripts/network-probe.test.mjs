@@ -2884,3 +2884,106 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
     },
   );
 });
+
+test("[ARCH-R45] page-lifecycle.js：beginOfflineConnectionGrace 直接单测（4.5s 软宽限、默认 explicit=false 与权威 explicit=true 透传及到期硬离线清理）", async () => {
+  const calls = [];
+  const noteChanges = [];
+  let offlinePending = false;
+  let capturedGraceOptions = null;
+  let currentStream = {
+    noteNetworkChange: payload => noteChanges.push(payload),
+  };
+
+  await withHarnessMocks(
+    mockModules(
+      [
+        "icons",
+        "notice",
+        "coreActions",
+        "paneRegistry",
+        "coreState",
+        "approvalDeck",
+        "approvalRequests",
+        "claudeUsage",
+        "composerComposer",
+        "metrics",
+        "promptEditor",
+        "skills",
+        "transcript",
+        "goalState",
+        "status",
+        "activityState",
+        "notifications",
+        "queue",
+        "capabilities",
+        "login",
+        "relatedState",
+        "related",
+        "threadCache",
+        "shellState",
+        "list",
+      ],
+      {
+        skillCatalog: {
+          stopCatalogRefresh: () => calls.push("stopCatalogRefresh"),
+        },
+        connectionState: {
+          get stream() {
+            return currentStream;
+          },
+          setConnectionOfflinePending: value => {
+            offlinePending = value;
+            calls.push(`offlinePending:${value}`);
+          },
+        },
+        connection: {
+          CONNECTION_OFFLINE_GRACE_MS: 4500,
+          beginConnectionGrace: opts => {
+            capturedGraceOptions = opts;
+            calls.push(`beginGrace:${opts.reason}:${opts.graceMs}`);
+            return true;
+          },
+          setConnection: value => calls.push(`setConnection:${value}`),
+        },
+        lifecycle: {
+          connect: asyncNoop,
+          ensureStream: noop,
+          probeConnectionRecovery: asyncNoop,
+          rememberPageInputs: noop,
+          retireForegroundReads: reason => calls.push(`retire:${reason}`),
+          scheduleFastRecoveryProbe: noop,
+          startConnectionPoll: noop,
+          stopConnectionPoll: noop,
+          suspendPage: noop,
+        },
+      },
+    ),
+    async loader => {
+      const { beginOfflineConnectionGrace } = await loader.importModule("features/session/page-lifecycle.js");
+
+      // 1) 默认入参（explicit=false）：置 offlinePending=true，以 4500ms 启动 offline 宽限，到期按顺序停目录刷新、退役读取、通知流并设连接断开
+      assert.equal(beginOfflineConnectionGrace(), true);
+      assert.equal(offlinePending, true);
+      assert.equal(capturedGraceOptions.reason, "offline");
+      assert.equal(capturedGraceOptions.graceMs, 4500);
+      capturedGraceOptions.onExpire();
+      assert.deepEqual(calls, ["offlinePending:true", "beginGrace:offline:4500", "stopCatalogRefresh", "retire:网络已离线", "setConnection:false"]);
+      assert.deepEqual(noteChanges, [{ reason: "offline", online: false, explicit: false, immediate: true }]);
+
+      // 2) 权威离线（explicit=true）：到期向底层流透传 explicit: true
+      calls.length = 0;
+      noteChanges.length = 0;
+      assert.equal(beginOfflineConnectionGrace({ explicit: true }), true);
+      capturedGraceOptions.onExpire();
+      assert.deepEqual(noteChanges, [{ reason: "offline", online: false, explicit: true, immediate: true }]);
+      assert.deepEqual(calls, ["offlinePending:true", "beginGrace:offline:4500", "stopCatalogRefresh", "retire:网络已离线", "setConnection:false"]);
+
+      // 3) stream 为空时到期回调同样安全执行，不抛错
+      calls.length = 0;
+      currentStream = null;
+      assert.equal(beginOfflineConnectionGrace({ explicit: false }), true);
+      capturedGraceOptions.onExpire();
+      assert.deepEqual(calls, ["offlinePending:true", "beginGrace:offline:4500", "stopCatalogRefresh", "retire:网络已离线", "setConnection:false"]);
+    },
+  );
+});

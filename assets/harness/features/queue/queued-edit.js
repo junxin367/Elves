@@ -46,6 +46,7 @@ import {
   queuedActionBusy,
   queuedEditById,
   queuedEdits,
+  refreshQueuePaneComposer,
   setEditingQueuedMessage,
   setPaneEditingQueuedMessage,
   validQueuedMessageEdit,
@@ -563,11 +564,6 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
   const att = () => (isSide ? pane.composer?.attachments : getMainPaneAttachments());
-  const refreshPane = () => {
-    if (isSide) {
-      if (!pane.disposed) pane.composer?.updateComposer?.();
-    } else updateComposer();
-  };
   const threadQueuedBusy = () => hasQueuedActionBusyForThread(threadId);
   const paneOnline = () => (isSide ? backendConnected(activeThread() || threadId) : getConnected());
   const instanceId = isSide ? conversationInstanceId(activeThread()) || activeInstanceId() : activeInstanceId();
@@ -641,7 +637,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   closePopup();
   if (isSide) pane.composer?.closeMenus?.();
   else closeComposerMenus();
-  refreshPane();
+  refreshQueuePaneComposer(pane);
 
   let fallbackDraft = null;
   try {
@@ -712,7 +708,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   } finally {
     queuedActionBusy.delete(key);
     finishActivity();
-    refreshPane();
+    refreshQueuePaneComposer(pane);
   }
 }
 

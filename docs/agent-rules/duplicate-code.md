@@ -72,6 +72,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 | 排队快照版本号有效性判定 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
 | 排除指定故障源的通道测量快照构造 | `js-lock-channels` | `assets/harness/channels.js`：`measurementsExcludingOrigin` |
+| 队列面板输入框刷新辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`（同时锁定已删除旧名 `refreshPane` 防复活） |
+| 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
+| 只读快照在途写入叠加层按 opId 安全清理 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent` |
+| 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

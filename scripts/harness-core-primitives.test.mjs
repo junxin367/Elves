@@ -3842,3 +3842,148 @@ test("[ARCH-R45] format.js / session-model.js / channels.js 唯一实现直接�
   ]);
   assert.deepEqual(excludedMissing.excludedOrigins, ["https://alt.example.test", "https://missing.example.test"]);
 });
+
+test("[ARCH-R45] queue/state.js / recovery-store.js / changes-store.js 唯一实现直接单测（refreshQueuePaneComposer / clearPendingWriteIfCurrent / clearChangesProjects）", async () => {
+  // 1. refreshQueuePaneComposer：主面板（null / primaryMain: true）直连 updateComposer；侧边面板未销毁调用 pane.composer.updateComposer，已销毁或缺少 composer 不误触发也不抛错
+  let mainUpdateCount = 0;
+  await withHarnessMocks(
+    mockModules(["platform", "paneRegistry", "fileMentions", "promptEditor", "pendingState", "model"], {
+      sha256: { sha256Hex: async () => "" },
+      coreActions: {
+        updateComposer: () => {
+          mainUpdateCount++;
+        },
+      },
+    }),
+    async loader => {
+      const { refreshQueuePaneComposer } = await loader.importModule("features/queue/state.js");
+      let sideUpdateCount = 0;
+      const sidePane = {
+        primaryMain: false,
+        disposed: false,
+        composer: {
+          updateComposer: () => {
+            sideUpdateCount++;
+          },
+        },
+      };
+      const primaryPane = {
+        primaryMain: true,
+        disposed: false,
+        composer: {
+          updateComposer: () => {
+            sideUpdateCount++;
+          },
+        },
+      };
+      const disposedSidePane = {
+        primaryMain: false,
+        disposed: true,
+        composer: {
+          updateComposer: () => {
+            sideUpdateCount++;
+          },
+        },
+      };
+
+      refreshQueuePaneComposer();
+      refreshQueuePaneComposer(null);
+      refreshQueuePaneComposer(primaryPane);
+      assert.equal(mainUpdateCount, 3, "无 pane 或 primaryMain=true 时必须统一调用主面板 updateComposer");
+      assert.equal(sideUpdateCount, 0);
+
+      refreshQueuePaneComposer(sidePane);
+      assert.equal(sideUpdateCount, 1, "未销毁侧边面板必须调用 pane.composer.updateComposer");
+      assert.equal(mainUpdateCount, 3);
+
+      refreshQueuePaneComposer(disposedSidePane);
+      assert.equal(sideUpdateCount, 1, "已销毁侧边面板不得触发 updateComposer");
+      assert.equal(mainUpdateCount, 3);
+
+      refreshQueuePaneComposer({ primaryMain: false, disposed: false, composer: null });
+      assert.equal(sideUpdateCount, 1);
+      assert.equal(mainUpdateCount, 3);
+    },
+  );
+
+  // 2. clearPendingWriteIfCurrent：仅当 opId 匹配当前在途条目时删除；较新写入覆盖、缺失键或空容器均安全保留并返回 false；兼容 .finally(bind)
+  const { clearPendingWriteIfCurrent } = await import("../assets/harness/recovery-store.js");
+  const pendingWrites = new Map([
+    ["k1", { opId: 10, type: "put" }],
+    ["k2", { opId: 20, type: "delete" }],
+  ]);
+  assert.equal(clearPendingWriteIfCurrent(null, "k1", 10), false);
+  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "missing", 10), false);
+  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "k1", 9), false, "过期 opId 不得误删较新的在途写入");
+  assert.equal(pendingWrites.get("k1")?.opId, 10);
+  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "k1", 10), true);
+  assert.equal(pendingWrites.has("k1"), false);
+  assert.equal(pendingWrites.get("k2")?.opId, 20, "清理 k1 不得影响其他键");
+
+  await Promise.resolve("ok").finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, "k2", 20));
+  assert.equal(pendingWrites.has("k2"), false, "bind 形式作为 Promise.finally 回调应正确清理匹配条目");
+
+  pendingWrites.set("k3", { opId: 30, type: "put" });
+  await Promise.reject(new Error("fail"))
+    .finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, "k3", 30))
+    .catch(() => {});
+  assert.equal(pendingWrites.has("k3"), false, "Promise reject 路径经 finally(bind) 同样应清理匹配条目");
+
+  // 3. clearChangesProjects：取消全部 saveTimer、清空 listView / buttons / groups / repos / details，置空每条 detail 的 view 与 stats，并清空 projects Map
+  await withHarnessMocks(mockModules(["channels", "markdown"]), async loader => {
+    const { clearChangesProjects } = await loader.importModule("session-tools/changes-store.js");
+    clearChangesProjects(null);
+    let timerFired = 0;
+    let replaceCountA = 0;
+    let replaceCountB = 0;
+    const detailA = { view: { kind: "node" }, stats: { added: 3 } };
+    const detailB = { view: { kind: "node-b" }, stats: { removed: 1 } };
+    const projectA = {
+      saveTimer: setTimeout(() => {
+        timerFired++;
+      }, 60_000),
+      listView: {
+        replaceChildren: () => {
+          replaceCountA++;
+        },
+      },
+      buttons: new Map([["a.js", {}]]),
+      groups: new Map([["root", {}]]),
+      repos: new Map([["repo1", {}]]),
+      details: new Map([["a.js", detailA]]),
+    };
+    const projectB = {
+      saveTimer: null,
+      listView: {
+        replaceChildren: () => {
+          replaceCountB++;
+        },
+      },
+      buttons: new Map([["b.js", {}]]),
+      groups: new Map([["root", {}]]),
+      repos: undefined,
+      details: new Map([["b.js", detailB]]),
+    };
+    const projects = new Map([
+      ["p-a", projectA],
+      ["p-b", projectB],
+    ]);
+
+    clearChangesProjects(projects);
+    assert.equal(projects.size, 0);
+    assert.equal(replaceCountA, 1);
+    assert.equal(replaceCountB, 1);
+    assert.equal(projectA.buttons.size, 0);
+    assert.equal(projectA.groups.size, 0);
+    assert.equal(projectA.repos.size, 0);
+    assert.equal(projectA.details.size, 0);
+    assert.equal(detailA.view, null);
+    assert.equal(detailA.stats, null);
+    assert.equal(projectB.buttons.size, 0);
+    assert.equal(projectB.groups.size, 0);
+    assert.equal(projectB.details.size, 0);
+    assert.equal(detailB.view, null);
+    assert.equal(detailB.stats, null);
+    assert.equal(timerFired, 0);
+  });
+});

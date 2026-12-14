@@ -472,6 +472,13 @@ const readCacheKinds = new Set([
 ]);
 const readCacheDay = 24 * 60 * 60 * 1000;
 
+export function clearPendingWriteIfCurrent(pendingWrites, key, opId) {
+  const current = pendingWrites?.get(key);
+  if (!current || current.opId !== opId) return false;
+  pendingWrites.delete(key);
+  return true;
+}
+
 // 与输入恢复库独立：这里只保存已授权用户的展示数据，不保存 Cookie，也不据此恢复审批或队列执行权限。
 export function createReadCache({
   indexedDB = globalThis.indexedDB,
@@ -556,9 +563,7 @@ export function createReadCache({
       .then(() => {
         if (owner === scope && generation === revision) accessedAtOverlay.delete(key);
       })
-      .finally(() => {
-        if (pendingWrites.get(key)?.opId === opId) pendingWrites.delete(key);
-      });
+      .finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, key, opId));
   };
   // 仅在记录仍过期、缺失（孤儿索引）或仍不可解析时执行清理，避免并发新 put() 写入后被过期清理误删。
   const removeIfStaleOrCorrupt = (scope, kind, id) => {
@@ -882,9 +887,7 @@ export function createReadCache({
           }
           return ok;
         })
-        .finally(() => {
-          if (pendingWrites.get(key)?.opId === opId) pendingWrites.delete(key);
-        });
+        .finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, key, opId));
     },
     remove: removeRecord,
     invalidate(scope, kind) {

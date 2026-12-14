@@ -1369,6 +1369,7 @@ const modules = {
       queuedEditChain: () => [],
       queuedEditContainsMessage: () => false,
       queuedEditAttachmentKeys: () => [],
+      refreshQueuePaneComposer: noop,
       sameQueueOrder: () => true,
     }),
   ],

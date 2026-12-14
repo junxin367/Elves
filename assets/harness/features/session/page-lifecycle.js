@@ -207,6 +207,21 @@ export function retryConnectionRecovery({ suppressStreamErrors = false, recovery
   ensureStream({ suppressErrors: suppressStreamErrors });
   void withRecoveryErrorSilence(() => refreshConnectedSession()).catch(() => {});
 }
+// 用户要求手机端 Wi-Fi 切换和短暂网络波动不直接锁死交互：
+// 已在线时先进入 4.5s 软重连宽限期，不立即中断输入、弹窗或置灰按钮；持续离线超时后再真正硬离线并退役读取。
+export function beginOfflineConnectionGrace({ explicit = false } = {}) {
+  setConnectionOfflinePending(true);
+  return beginConnectionGrace({
+    reason: "offline",
+    graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
+    onExpire: () => {
+      stopCatalogRefresh();
+      retireForegroundReads("网络已离线");
+      stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit, immediate: true });
+      setConnection(false);
+    },
+  });
+}
 // 移动端 Wi-Fi ↔ 蜂窝切换及 AP 漫游常不触发浏览器 offline/online：
 // 独立于 installPageLifecycle 的基础监听安装，避免落入测试切片并统一兼容无 navigator 环境；
 // 防抖后优先对存活 WS 发 2.5s 轻量 ping 验活，在宽限期内无感完成切链与快探。
@@ -240,17 +255,7 @@ function installNetworkEnvironmentListeners() {
     const effectiveOnline = authoritative && typeof online === "boolean" ? online : isNetworkOnline();
     if (!effectiveOnline) {
       if (getConnected()) {
-        setConnectionOfflinePending(true);
-        beginConnectionGrace({
-          reason: "offline",
-          graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
-          onExpire: () => {
-            stopCatalogRefresh();
-            retireForegroundReads("网络已离线");
-            stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: authoritative, immediate: true });
-            setConnection(false);
-          },
-        });
+        beginOfflineConnectionGrace({ explicit: authoritative });
       } else if (isTransportConnected()) {
         // 主面板已因单后端不可用处于 connected=false，但底层传输仍为在线（例如侧边 AGY/Claude 面板在线）：
         // 确认网络离线时与 window.offline 保持对称，立即退役读取并同步关闭 transportConnected，通知侧边面板。
@@ -407,20 +412,8 @@ export function installPageLifecycle() {
     cancelPendingNetworkProbeTimer({ minPriority: 2 });
     setNetworkAuthority({ online: null, priority: 2, reason: "offline" });
     if (session) {
-      // 用户要求手机端 Wi-Fi 切换和短暂网络波动不直接锁死交互：
-      // 已在线时先进入 4.5s 软重连宽限期，不立即中断输入、弹窗或置灰按钮；持续离线超时后再真正硬离线并退役读取。
       if (getConnected()) {
-        setConnectionOfflinePending(true);
-        beginConnectionGrace({
-          reason: "offline",
-          graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
-          onExpire: () => {
-            stopCatalogRefresh();
-            retireForegroundReads("网络已离线");
-            stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
-            setConnection(false);
-          },
-        });
+        beginOfflineConnectionGrace({ explicit: false });
         return;
       }
       stopCatalogRefresh();
@@ -507,17 +500,7 @@ export function installPageLifecycle() {
       if (wasReconnectingBeforeHide || !getConnected()) {
         setConnection(false);
       } else {
-        setConnectionOfflinePending(true);
-        beginConnectionGrace({
-          reason: "offline",
-          graceMs: typeof CONNECTION_OFFLINE_GRACE_MS === "number" ? CONNECTION_OFFLINE_GRACE_MS : 4500,
-          onExpire: () => {
-            stopCatalogRefresh();
-            retireForegroundReads("网络已离线");
-            stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
-            setConnection(false);
-          },
-        });
+        beginOfflineConnectionGrace({ explicit: false });
       }
       stream?.noteNetworkChange?.({ reason: "offline", online: false, explicit: false, immediate: true });
       return;

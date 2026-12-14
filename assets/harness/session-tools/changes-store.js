@@ -15,6 +15,24 @@ import {
   validStored,
 } from "./changes-protocol.js";
 
+// 清理全部项目缓存视图、防抖定时器与详情记录引用。
+export function clearChangesProjects(projects) {
+  if (!projects) return;
+  for (const p of projects.values()) {
+    clearTimeout(p.saveTimer);
+    p.listView.replaceChildren();
+    p.buttons.clear();
+    p.groups.clear();
+    p.repos?.clear();
+    for (const record of p.details.values()) {
+      record.view = null;
+      record.stats = null;
+    }
+    p.details.clear();
+  }
+  projects.clear();
+}
+
 // 变更存储与实时同步状态机：负责多项目 5-LRU / 16 MiB 内存与 IDB 串行缓存、Read-Over-WS 传输降级，
 // 以及显式 Live 轮询状态机（livePhase: "idle" | "scheduled" | "running" | "suspended" | "offline"）。
 export function createChangesStore({
@@ -869,19 +887,7 @@ export function createChangesStore({
     detailController = null;
     const oldScope = project?.scope;
     if (oldScope !== undefined && oldScope !== value.cacheScope) {
-      for (const p of projects.values()) {
-        clearTimeout(p.saveTimer);
-        p.listView.replaceChildren();
-        p.buttons.clear();
-        p.groups.clear();
-        p.repos?.clear();
-        for (const record of p.details.values()) {
-          record.view = null;
-          record.stats = null;
-        }
-        p.details.clear();
-      }
-      projects.clear();
+      clearChangesProjects(projects);
     }
     contextKey = key;
     authorized = true;
@@ -995,19 +1001,7 @@ export function createChangesStore({
     controllers.clear();
     for (const finish of [...cacheReads]) finish(null);
     cacheReads.clear();
-    for (const p of projects.values()) {
-      clearTimeout(p.saveTimer);
-      p.listView.replaceChildren();
-      p.buttons.clear();
-      p.groups.clear();
-      p.repos?.clear();
-      for (const record of p.details.values()) {
-        record.view = null;
-        record.stats = null;
-      }
-      p.details.clear();
-    }
-    projects.clear();
+    clearChangesProjects(projects);
     files = [];
     project = null;
     displayedProject = null;

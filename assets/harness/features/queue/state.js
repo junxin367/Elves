@@ -2,6 +2,7 @@
 
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
+import { updateComposer } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { validFileMentionSelection } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
@@ -43,6 +44,13 @@ export function setPaneEditingQueuedMessage(pane, value) {
 }
 export function clearPaneEditingQueuedMessages() {
   paneEditingQueuedMessages.clear();
+}
+export function refreshQueuePaneComposer(pane = null) {
+  if (pane && !pane.primaryMain) {
+    if (!pane.disposed) pane.composer?.updateComposer?.();
+    return;
+  }
+  updateComposer();
 }
 export function editingQueuedPanesForEdit(edit) {
   const panes = [];

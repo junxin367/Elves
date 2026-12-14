@@ -7,7 +7,7 @@ import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
-import { closeComposerMenus, mutate, reloadThread, renderMessages, renderSidebar, updateComposer } from "../../core/actions.js";
+import { closeComposerMenus, mutate, reloadThread, renderMessages, renderSidebar } from "../../core/actions.js";
 import { getConversationPanesForThread, getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { getLiveThreadStore } from "../conversation/live-store.js";
@@ -47,6 +47,7 @@ import {
   queuedEditChain,
   queuedEditCheckVersion,
   queuedEdits,
+  refreshQueuePaneComposer,
   sameQueueOrder,
   scrollQueueDrag,
   setPendingSteer,
@@ -85,11 +86,6 @@ function resolveQueuePaneContext(pane = null, explicitThreadId = null) {
   const activeEditingMsg = isSide ? null : typeof editingMessage !== "undefined" ? editingMessage : null;
   const isOnline = () => (isSide ? backendConnected(pane?.state?.thread || threadId) : getConnected());
   const readQueueVersion = () => (isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion);
-  const refreshPane = () => {
-    if (isSide) {
-      if (!pane.disposed) pane.composer?.updateComposer?.();
-    } else updateComposer();
-  };
   const renderPaneQueueArea = () => {
     if (currentThreadId() !== threadId) return;
     if (isSide) pane.composer?.renderQueueArea?.();
@@ -110,7 +106,6 @@ function resolveQueuePaneContext(pane = null, explicitThreadId = null) {
     currentThreadId,
     currentThread,
     readQueueVersion,
-    refreshPane,
     renderPaneQueueArea,
   };
 }
@@ -193,7 +188,7 @@ export function applyQueueReorderResult(id, result, readVersion, pane = null) {
   }
 }
 async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, focusId = null, pane = null) {
-  const { isSide, currentThreadId: activeThreadId, currentThread: activeThread, refreshPane, readQueueVersion } = resolveQueuePaneContext(pane, threadId);
+  const { isSide, currentThreadId: activeThreadId, currentThread: activeThread, readQueueVersion } = resolveQueuePaneContext(pane, threadId);
   if (threadId !== activeThreadId() || !queueReorderAvailable(pane) || sameQueueOrder(expectedMessageIds, messageIds)) return;
   const currentIds = (
     typeof visibleServerQueuedMessages === "function"
@@ -210,7 +205,7 @@ async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, f
   setQueueReorderFor(threadId, preview);
   const owner = captureReceiptOwner(payload),
     finishActivity = beginReceiptActivity(payload);
-  refreshPane();
+  refreshQueuePaneComposer(pane);
   try {
     const result = await mutate("reorderQueued", payload, { reliable: true });
     if (session?.device.id === preview.deviceId) applyQueueReorderResult(threadId, result, readVersion, isSide ? pane : null);
@@ -224,7 +219,7 @@ async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, f
       setQueueReorderFor(threadId, null);
     }
     finishActivity();
-    refreshPane();
+    refreshQueuePaneComposer(pane);
     if (focusId && activeThreadId() === threadId) {
       const scopeRoot = isSide ? pane.composer?.refs?.queuedArea || pane.root || document : document;
       const row = [...scopeRoot.querySelectorAll(".queued-message[data-message-id]")].find(row => row.dataset.messageId === focusId);
@@ -921,7 +916,7 @@ async function runQueuedMessageAction({
   const readVersion = ctx.readQueueVersion();
   try {
     const request = mutate(action, payload, { reliable: true });
-    ctx.refreshPane();
+    refreshQueuePaneComposer(pane);
     const result = await request;
     if (!currentAuthorization() || ctx.currentThreadId() !== threadId || ctx.currentThread()?.id !== threadId) return;
     const fallbackMessages = fallbackOnMissingMessages ? (ctx.currentThread().queuedMessages || []).filter(message => message?.id !== messageId) : null;
@@ -943,7 +938,7 @@ async function runQueuedMessageAction({
     }
   } finally {
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && ctx.currentThreadId() === threadId) ctx.refreshPane();
+    if (currentAuthorization() && ctx.currentThreadId() === threadId) refreshQueuePaneComposer(pane);
   }
 }
 function removeQueuedMessage(threadId, messageId, pane = null) {
@@ -974,7 +969,7 @@ function resumeQueuedMessage(threadId, messageId, pane = null) {
 }
 async function steerQueuedMessage(threadId, messageId, pane = null) {
   const ctx = resolveQueuePaneContext(pane, threadId);
-  const { isSide, currentThreadId, currentThread, refreshPane } = ctx;
+  const { isSide, currentThreadId, currentThread } = ctx;
   if (!threadId || !messageId || threadReadOnly(threadId) || !ctx.paneOnline || ctx.isBusy || ctx.isStopping || ctx.activeReceipt || compactionLocked(threadId))
     return;
   const renderPaneMsgs = () => {
@@ -1048,7 +1043,7 @@ async function steerQueuedMessage(threadId, messageId, pane = null) {
   const startedAt = performance.now();
   try {
     const request = mutate("steerQueued", { threadId, messageId }, { reliable: true, timing });
-    refreshPane();
+    refreshQueuePaneComposer(pane);
     const result = await request;
     timing?.markAccepted();
     timing?.setContext({ outcome: "completed", turnId: result?.turnId || "" });
@@ -1114,6 +1109,6 @@ async function steerQueuedMessage(threadId, messageId, pane = null) {
     timing?.flush();
     if (pendingSteer === preview && (!currentAuthorization() || currentThreadId() !== threadId)) setPendingSteer(null);
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && currentThreadId() === threadId) refreshPane();
+    if (currentAuthorization() && currentThreadId() === threadId) refreshQueuePaneComposer(pane);
   }
 }

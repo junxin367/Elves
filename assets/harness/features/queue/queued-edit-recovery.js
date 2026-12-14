@@ -25,6 +25,7 @@ import {
   queuedEditChecks,
   queuedEditFingerprint,
   queuedEdits,
+  refreshQueuePaneComposer,
   setQueuedEditCheckVersion,
 } from "./state.js";
 import { backendConnected, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
@@ -37,11 +38,6 @@ export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
   const existing = queuedEditChecks.get(editId),
     deviceId = session.device.id;
   if (existing?.deviceId === deviceId && existing.promise) return existing.promise;
-  const refreshPane = () => {
-    if (isSide) {
-      if (!pane.disposed) pane.composer?.updateComposer?.();
-    } else updateComposer();
-  };
   const request = {
     deviceId,
     loading: true,
@@ -52,7 +48,7 @@ export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
   };
   queuedEditChecks.set(editId, request);
   setQueuedEditCheckVersion(queuedEditCheckVersion + 1);
-  refreshPane();
+  refreshQueuePaneComposer(pane);
   request.promise = (async () => {
     try {
       const result = await api("/api/read/queueEdit", { threadId, editId });
@@ -106,7 +102,7 @@ export async function checkQueuedMessageEdit(threadId, editId, pane = null) {
       request.loading = false;
       request.promise = null;
       setQueuedEditCheckVersion(queuedEditCheckVersion + 1);
-      if (session?.device.id === deviceId) refreshPane();
+      if (session?.device.id === deviceId) refreshQueuePaneComposer(pane);
     }
   })();
   return request.promise;
@@ -293,11 +289,6 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
   const isBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || receiptActivityForThread(threadId)?.busy) : getBusy());
   const activeReceipt = () => (isSide ? receiptForPayload({ threadId }) : pending);
-  const refreshPane = () => {
-    if (isSide) {
-      if (!pane.disposed) pane.composer?.updateComposer?.();
-    } else updateComposer();
-  };
   const targetOnline = backendConnected(activeThread() || threadId);
   if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy() || activeThreadId() !== threadId || activeThread()?.id !== threadId)
     return;
@@ -321,7 +312,7 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   if (curAfter) savePending(null, curAfter);
   const owner = captureReceiptOwner({ threadId }),
     finishActivity = beginReceiptActivity(owner.payload);
-  refreshPane();
+  refreshQueuePaneComposer(pane);
   let dismissed = false;
   try {
     const payload = { threadId, editId, confirmed: true };
@@ -335,6 +326,6 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
     receiptNotice(owner, error.message, true);
   } finally {
     finishActivity();
-    refreshPane();
+    refreshQueuePaneComposer(pane);
   }
 }

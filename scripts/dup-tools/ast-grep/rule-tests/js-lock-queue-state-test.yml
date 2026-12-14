@@ -1,0 +1,15 @@
+id: js-lock-queue-state
+valid:
+  - 'import { refreshQueuePaneComposer } from "./state.js";'
+  - 'refreshQueuePaneComposer(pane);'
+  - 'const helper = { refreshQueuePaneComposer() {}, refreshPane() {} };'
+  - 'function refreshQueuePaneComposers(panes) { return panes; }'
+  - 'export { refreshQueuePaneComposers } from "./other.js";'
+invalid:
+  - 'function refreshQueuePaneComposer(pane) {}'
+  - 'export const refreshQueuePaneComposer = pane => pane;'
+  - 'const refreshPane = () => {};'
+  - 'function refreshPane() {}'
+  - 'export { refreshQueuePaneComposer } from "./state.js";'
+  - 'export { update as refreshQueuePaneComposer };'
+  - 'export { refreshQueuePaneComposer as refreshPane } from "./state.js";'
