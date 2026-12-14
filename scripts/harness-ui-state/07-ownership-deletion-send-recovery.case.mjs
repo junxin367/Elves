@@ -4756,7 +4756,7 @@ for (const loading of [false, true])
         mainState.notifiedQuestions = nextAsync;
         if (mainState.thread?.id === "main") {
           const nextThread = { ...mainState.thread };
-          approvalStateMod.replaceAsyncQuestions(nextThread, nextAsync || []);
+          approvalStateMod.replaceApprovalRequests(nextThread, nextAsync || [], "async");
           mainState.thread = nextThread;
         }
         return true;

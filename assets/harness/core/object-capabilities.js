@@ -1037,13 +1037,13 @@ function normalizeMessageRole(message) {
 }
 
 /**
- * 提取消息发送时间戳。
+ * 提取消息发送时间戳（空值安全，优先 `sentAtMs`，回退 `messageMetadata.sentAtMs`）。
  *
- * @param {MessageObjectInput} message
+ * @param {MessageObjectInput | null | undefined} message
  * @returns {number | null}
  */
-function resolveMessageSentAtMs(message) {
-  const value = message.sentAtMs ?? message.messageMetadata?.sentAtMs;
+export function resolveMessageSentAtMs(message) {
+  const value = message?.sentAtMs ?? message?.messageMetadata?.sentAtMs;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 

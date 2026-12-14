@@ -12,7 +12,7 @@ import {
 } from "../../core/pane-registry.js";
 import { getNativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
-import { awaitCatalogReplacement } from "./catalog-resource.js";
+import { awaitCatalogReplacement, filterModelUltraReasoningEfforts } from "./catalog-resource.js";
 import { modelContext, modelContextKey } from "./model-catalog.js";
 import {
   ensureModelCatalogEntry,
@@ -304,12 +304,10 @@ export async function loadModels(
       return slot.getModels();
     }
     // 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
-    const nextModels = result.data.map(model => ({
-      ...model,
-      supportedReasoningEfforts: (model.supportedReasoningEfforts || []).filter(
-        effort => result.ultraReasoningEnabled !== false || effort.reasoningEffort !== "ultra",
-      ),
-    }));
+    const nextModels = filterModelUltraReasoningEfforts(result.data, {
+      allowUltra: result.ultraReasoningEnabled !== false,
+      defaultEmptyArray: true,
+    });
     // 其他客户端关闭 Ultra 后仅清理归属同一实例的未提交选择；历史会话中的原生等级仍按原快照展示。
     if (context.backend !== "claude" && result.ultraReasoningEnabled === false) {
       if (ownsMainMirror() && readMainComposerState().selectedEffort === "ultra") {

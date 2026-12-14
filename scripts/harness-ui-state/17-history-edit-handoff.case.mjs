@@ -418,7 +418,7 @@ async function createEditHandoffHarness({
         receiptResultState: r => r?.state || "completed",
       },
       mainNavigation: { isElvesClient: () => true },
-      approvalState: { replaceAsyncQuestions() {}, replaceBlockingRequests() {} },
+      approvalState: { replaceApprovalRequests() {} },
       approvalRequests: {
         mergeBlockingRequestsRead: (_id, reqs) => reqs || [],
         applyBlockingRequestsSnapshot() {},

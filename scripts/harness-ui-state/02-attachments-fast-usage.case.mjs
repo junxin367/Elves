@@ -3899,8 +3899,8 @@ test("Claude 完整历史同步移除旧摘要轮次，迟到的历史响应不�
             respond = resolvePromise;
           }),
       },
-      approvalRequests: { replaceAsyncQuestions: noop, replaceBlockingRequests: noop },
-      approvalState: { blockingRequestState: () => ({ generation: 0, requests: [] }) },
+      approvalRequests: {},
+      approvalState: { blockingRequestState: () => ({ generation: 0, requests: [] }), replaceApprovalRequests: noop },
       modelCatalog: { reconcileRemoteFastPreference: v => v },
       conversationSelection: { clearMissingThreadSelection: asyncNoop },
       transcriptEvents: { mergeTranscriptEventEntry: () => false },

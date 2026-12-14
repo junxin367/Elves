@@ -42,7 +42,7 @@ import { randomId } from "../../core/util.js";
 import { hydrateToolOutput } from "../api.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
 import { skillScopeKey } from "../composer/skill-catalog.js";
-import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
+import { replaceApprovalRequests } from "../approval-state.js";
 import { localFileReferenceActions } from "../local-files.js";
 import { syncGoalLiveTimer } from "../goal/state.js";
 import { registerActivityMap, unregisterActivityMap } from "../messages/activity-state.js";
@@ -2339,10 +2339,10 @@ export function createSessionPanel({
     const targetId = threadId || currentThreadId();
     if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId || state.threadMissing || state.threadMissingChecking) return false;
     const nextThread = { ...state.thread };
-    replaceBlockingRequests(nextThread, blockingState.requests);
+    replaceApprovalRequests(nextThread, blockingState.requests, "blocking");
     const metaPatch = { requests: nextThread.requests };
     if (blockingState.includesAsyncQuestions) {
-      replaceAsyncQuestions(nextThread, blockingState.requests);
+      replaceApprovalRequests(nextThread, blockingState.requests, "async");
       metaPatch.requests = nextThread.requests;
       // 完整请求快照已确认全部处理后撤销旧 waiting，避免蓝点等待另一条状态事件才消失。
       if (!nextThread.requests.length && nextThread.priority?.attentionState === "waiting") {
@@ -2375,7 +2375,7 @@ export function createSessionPanel({
     state.notifiedQuestions = nextAsync;
     if (state.thread?.id === targetId) {
       const nextThread = { ...state.thread };
-      replaceAsyncQuestions(nextThread, nextAsync || []);
+      replaceApprovalRequests(nextThread, nextAsync || [], "async");
       const metaPatch = { requests: nextThread.requests };
       if (!nextThread.requests.length && nextThread.priority?.attentionState === "waiting") {
         nextThread.priority = {

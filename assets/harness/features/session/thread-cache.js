@@ -4,7 +4,7 @@ import { $ } from "../../ui/dom.js";
 import { notifySidePanesModelsUpdated, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
-import { createTimestampedMemoryCache } from "../composer/catalog-resource.js";
+import { createTimestampedMemoryCache, filterModelUltraReasoningEfforts } from "../composer/catalog-resource.js";
 import {
   bumpModelSettingsVersion,
   clearModelCatalogEntries,
@@ -199,12 +199,7 @@ export function normalizeCachedModelCatalog(saved) {
     saved.version < modelCatalogCacheVersion
   ) {
     // 兼容降级期间保守收紧需核对的能力标志：过滤 Ultra、隐藏未确认 Fast 与 AGY 动态命令能力，待后台强刷回包后恢复精确值。
-    const safeModels = saved.models.map(model => ({
-      ...model,
-      supportedReasoningEfforts: Array.isArray(model.supportedReasoningEfforts)
-        ? model.supportedReasoningEfforts.filter(effort => effort?.reasoningEffort !== "ultra")
-        : model.supportedReasoningEfforts,
-    }));
+    const safeModels = filterModelUltraReasoningEfforts(saved.models);
     const prevCaps = saved.defaults?.nativeCapabilities;
     const safeDefaults = {
       model: saved.defaults?.model || "",

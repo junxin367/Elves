@@ -1,7 +1,8 @@
 id: js-lock-object-capabilities
 valid:
-  - 'import { utf8ByteLength, buildCopyPathMenuItem } from "./core/object-capabilities.js";'
+  - 'import { utf8ByteLength, buildCopyPathMenuItem, resolveMessageSentAtMs } from "./core/object-capabilities.js";'
   - 'const size = utf8ByteLength(text);'
+  - 'const sentAt = resolveMessageSentAtMs(item);'
   - 'const item = buildCopyPathMenuItem({ value: "copyPath", label: "复制路径", pathValue: "/a", canCopy: true });'
   - 'const helper = { utf8ByteLength() { return 0; }, buildCopyPathMenuItem() { return null; } };'
   - 'function utf8ByteLengthLimit(text) { return text.length; }'
@@ -16,3 +17,7 @@ invalid:
   - 'export { byteLen as utf8ByteLength };'
   - 'export { byteLen as utf8ByteLength } from "./core/object-capabilities.js";'
   - 'export { makeCopyItem as buildCopyPathMenuItem } from "./core/object-capabilities.js";'
+  - 'function resolveMessageSentAtMs(message) { return message?.sentAtMs ?? null; }'
+  - 'function nativeMessageSentAtMs(item) { return item?.sentAtMs ?? null; }'
+  - 'export { resolveMessageSentAtMs } from "./core/object-capabilities.js";'
+  - 'export { resolveMessageSentAtMs as nativeMessageSentAtMs } from "./core/object-capabilities.js";'

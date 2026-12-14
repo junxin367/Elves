@@ -3708,7 +3708,7 @@ async function createQuestionReceiptHarness(readReceipt, { seedPendingReceipt = 
     applyAsyncQuestionResolved(requestId, { threadId } = {}) {
       if (mainState.thread?.id !== threadId) return;
       const nextAsync = (mainState.thread.requests || []).filter(r => r?.method === "remote/requestUserInputAsync" && r.id !== requestId);
-      approvalStateModRef.replaceAsyncQuestions(mainState.thread, nextAsync);
+      approvalStateModRef.replaceApprovalRequests(mainState.thread, nextAsync, "async");
     },
   };
 

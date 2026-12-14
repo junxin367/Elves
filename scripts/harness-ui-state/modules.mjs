@@ -1,5 +1,7 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
+import { canonicalImageMime } from "../../assets/harness/attachments.js";
 import { abortError, notifyStreamOnlineIfNotGuarded } from "../../assets/harness/channels.js";
+import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
 import { compareInlineAtoms, sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
@@ -23,6 +25,7 @@ const modules = {
   attachments: [
     "attachments.js",
     () => ({
+      canonicalImageMime,
       safeInlineImageSource: value => value,
       renderQueuedMessageAttachments: () => null,
       attachmentsFromQueuedMessage: async () => [],
@@ -127,6 +130,7 @@ const modules = {
     "core/object-capabilities.js",
     () => ({
       describeMessageObject: () => ({}),
+      resolveMessageSentAtMs,
       utf8ByteLength: value => new TextEncoder().encode(String(value ?? "")).length,
     }),
   ],
@@ -277,8 +281,7 @@ const modules = {
     "features/approval-state.js",
     () => ({
       blockingRequestState: () => ({ generation: 0 }),
-      replaceBlockingRequests: noop,
-      replaceAsyncQuestions: noop,
+      replaceApprovalRequests: noop,
       disconnectApprovalResizeObserver: noop,
       setApprovalSignature: noop,
       approvalDrafts: new Map(),

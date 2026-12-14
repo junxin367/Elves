@@ -1227,8 +1227,7 @@ async function connectionRecoveryHarness({ useRealTransport = false } = {}) {
       approvalState: {
         blockingRequestState: () => ({ generation: 0 }),
         questionDrafts: new Map([["existing-question", "保留未提交回答"]]),
-        replaceAsyncQuestions: noop,
-        replaceBlockingRequests: noop,
+        replaceApprovalRequests: noop,
       },
       theme: { syncAppearanceThemeControls: noop },
       models: {

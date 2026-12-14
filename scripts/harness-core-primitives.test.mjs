@@ -15,6 +15,8 @@ import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
 import { abortError, notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
+import { canonicalImageMime } from "../assets/harness/attachments.js";
+import { filterModelUltraReasoningEfforts } from "../assets/harness/features/composer/catalog-resource.js";
 import { createReaderTransitionFilter } from "../assets/harness/session-tools/reader-layout.js";
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
 import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
@@ -5039,4 +5041,105 @@ test("ARCH-R45 合并包 r45-pack-10：直接 ESM 导入覆盖 r45-10-1/2/3/4/5/
     },
     { globals: { document: minimalDoc, window: minimalWin } },
   );
+});
+
+test("ARCH-R45 r45-pack-14：replaceApprovalRequests 分区替换、canonicalImageMime 别名归一化与 filterModelUltraReasoningEfforts 选项矩阵", async () => {
+  // r45-14-1 (c2e130ad2de4)：replaceApprovalRequests
+  const noop = () => {};
+  const minimalDoc = {
+    documentElement: { dataset: {}, style: { setProperty: noop }, classList: { add: noop, remove: noop, toggle: noop } },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  const minimalWin = {
+    addEventListener: noop,
+    removeEventListener: noop,
+    dispatchEvent: noop,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+  };
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { replaceApprovalRequests } = await loader.importModule("features/approval-state.js");
+      const b1 = { id: "b1", method: "item/commandExecution/requestApproval" };
+      const b2 = { id: "b2", method: "item/fileChange/requestApproval" };
+      const a1 = { id: "a1", method: "remote/requestUserInputAsync" };
+      const a2 = { id: "a2", method: "remote/requestUserInputAsync" };
+      const cases = [
+        { initial: [b1, a1], incoming: [b2, a2], partition: "blocking", expected: [b2, a1] },
+        { initial: [b1, a1], incoming: [b2, a2], partition: "async", expected: [b1, a2] },
+        { initial: undefined, incoming: [b1, a1], partition: "blocking", expected: [b1] },
+        { initial: undefined, incoming: [b1, a1], partition: "async", expected: [a1] },
+        { initial: [b1, a1], incoming: [], partition: "blocking", expected: [a1] },
+        { initial: [b1, a1], incoming: [], partition: "async", expected: [b1] },
+      ];
+      for (const { initial, incoming, partition, expected } of cases) {
+        const target = initial === undefined ? {} : { requests: [...initial] };
+        replaceApprovalRequests(target, incoming, partition);
+        assert.deepEqual(target.requests, expected);
+      }
+    },
+    { globals: { document: minimalDoc, window: minimalWin } },
+  );
+
+  // r45-14-3 (4d318fa7dc81)：canonicalImageMime
+  const mimeCases = [
+    ["image/jpg", "image/jpeg"],
+    ["IMAGE/PJPEG; charset=utf-8", "image/jpeg"],
+    [" image/jfif ", "image/jpeg"],
+    ["image/apng", "image/png"],
+    ["image/x-png", "image/png"],
+    ["image/x-ms-bmp", "image/bmp"],
+    ["image/x-bmp", "image/bmp"],
+    ["image/vnd.microsoft.icon", "image/x-icon"],
+    ["image/webp; quality=80", "image/webp"],
+    ["", ""],
+    [null, ""],
+    [undefined, ""],
+  ];
+  for (const [input, expected] of mimeCases) {
+    assert.equal(canonicalImageMime(input), expected);
+  }
+
+  // r45-14-5 (25357cd14235)：filterModelUltraReasoningEfforts
+  const sampleModels = [
+    {
+      id: "m1",
+      supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null],
+    },
+    {
+      id: "m2",
+      supportedReasoningEfforts: undefined,
+    },
+  ];
+  const ultraCases = [
+    {
+      options: undefined,
+      expectedEfforts: [[{ reasoningEffort: "high" }, null], undefined],
+    },
+    {
+      options: { allowUltra: false, defaultEmptyArray: true },
+      expectedEfforts: [[{ reasoningEffort: "high" }, null], []],
+    },
+    {
+      options: { allowUltra: true, defaultEmptyArray: true },
+      expectedEfforts: [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], []],
+    },
+    {
+      options: { allowUltra: true, defaultEmptyArray: false },
+      expectedEfforts: [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], undefined],
+    },
+  ];
+  for (const { options, expectedEfforts } of ultraCases) {
+    const filtered = filterModelUltraReasoningEfforts(sampleModels, options);
+    assert.deepEqual(
+      filtered.map(model => model.supportedReasoningEfforts),
+      expectedEfforts,
+    );
+  }
+  assert.deepEqual(filterModelUltraReasoningEfforts(null), []);
 });

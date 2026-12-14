@@ -283,15 +283,13 @@ test("[P0-2 & P1-5] 异步问答同版本读取不复活已答问题，快照消
         blockingRequestState: getState,
         questionDrafts,
         questionReplyReceipts,
-        replaceBlockingRequests: (target, requests) => {
-          const asyncItems = (target.requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
-          const blocking = (requests || []).filter(r => r?.method !== "remote/requestUserInputAsync");
-          target.requests = [...blocking, ...asyncItems];
-        },
-        replaceAsyncQuestions: (target, requests) => {
-          const blocking = (target.requests || []).filter(r => r?.method !== "remote/requestUserInputAsync");
-          const asyncItems = (requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
-          target.requests = [...blocking, ...asyncItems];
+        replaceApprovalRequests: (target, requests, partition) => {
+          const blockingSource = partition === "blocking" ? requests || [] : target.requests || [];
+          const asyncSource = partition === "async" ? requests || [] : target.requests || [];
+          target.requests = [
+            ...blockingSource.filter(r => r?.method !== "remote/requestUserInputAsync"),
+            ...asyncSource.filter(r => r?.method === "remote/requestUserInputAsync"),
+          ];
         },
         requestsSnapshotIsVersioned: snap =>
           typeof snap?.requestsEpoch === "string" && snap.requestsEpoch.length > 0 && Number.isInteger(snap?.requestsRevision),

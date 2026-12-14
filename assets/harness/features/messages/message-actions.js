@@ -1,12 +1,7 @@
 import { element } from "../../ui/dom.js";
 import { activePopup, closePopup, togglePopup } from "../../ui/popup.js";
 import { formatMessageTimestamp } from "../../format.js";
-import { describeMessageObject } from "../../core/object-capabilities.js";
-
-export function nativeMessageSentAtMs(item) {
-  const value = item?.sentAtMs ?? item?.messageMetadata?.sentAtMs;
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
+import { describeMessageObject, resolveMessageSentAtMs } from "../../core/object-capabilities.js";
 
 export function messageActionState({
   item,
@@ -70,7 +65,7 @@ export function messageActionState({
     canFork,
     forkDisabled: resolvedForkDisabled,
     forkTurnId: canFork ? effectiveTurnId : explicitTurnId,
-    sentAtMs: descriptor?.sentAtMs ?? nativeMessageSentAtMs(item),
+    sentAtMs: descriptor?.sentAtMs ?? resolveMessageSentAtMs(item),
     messageId: typeof metadata?.messageId === "string" ? metadata.messageId : null,
     turnId: typeof metadata?.turnId === "string" ? metadata.turnId : null,
   };

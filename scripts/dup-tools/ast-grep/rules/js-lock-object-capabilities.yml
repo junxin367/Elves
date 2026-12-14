@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39 / ARCH-R45：UTF-8 字节长度计算与复制路径菜单项构建，唯一实现位于 assets/harness/core/object-capabilities.js。
+# ARCH-R26 / ARCH-R39 / ARCH-R45：UTF-8 字节长度计算、复制路径菜单项构建与消息发送时间戳提取，唯一实现位于 assets/harness/core/object-capabilities.js。
 id: js-lock-object-capabilities
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(utf8ByteLength|buildCopyPathMenuItem)$
+        regex: ^(utf8ByteLength|buildCopyPathMenuItem|resolveMessageSentAtMs|nativeMessageSentAtMs)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(utf8ByteLength|buildCopyPathMenuItem)$
+        regex: ^(utf8ByteLength|buildCopyPathMenuItem|resolveMessageSentAtMs|nativeMessageSentAtMs)$

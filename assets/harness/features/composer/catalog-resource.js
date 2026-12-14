@@ -338,3 +338,20 @@ export function createSingleFlightTracker({
     abortAll,
   };
 }
+
+// 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
+// 兼容旧版缓存降级期间默认保守过滤 Ultra（allowUltra=false），待后台强刷回包后按服务返回的开关恢复精确值。
+export function filterModelUltraReasoningEfforts(models, { allowUltra = false, defaultEmptyArray = false } = {}) {
+  if (!Array.isArray(models)) return [];
+  return models.map(model => {
+    const efforts = Array.isArray(model?.supportedReasoningEfforts)
+      ? model.supportedReasoningEfforts
+      : defaultEmptyArray
+        ? []
+        : model?.supportedReasoningEfforts;
+    return {
+      ...model,
+      supportedReasoningEfforts: Array.isArray(efforts) ? efforts.filter(effort => allowUltra || effort?.reasoningEffort !== "ultra") : efforts,
+    };
+  });
+}

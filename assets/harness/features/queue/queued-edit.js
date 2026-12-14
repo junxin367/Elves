@@ -1,7 +1,7 @@
 // 排队消息取回：用户要求取回排队消息后直接作为当前端的普通草稿，不做编辑态限制也不跨端自动拉回，
 // 后续在对应端发送时按普通发送流程直接发送或继续排队。
 
-import { attachmentsFromQueuedMessage } from "../../attachments.js";
+import { attachmentsFromQueuedMessage, canonicalImageMime } from "../../attachments.js";
 import { encodeBase64Bytes } from "../../format.js";
 import { isLocalInput } from "../../local-inputs.js";
 import { notice } from "../../ui/notice.js";
@@ -63,22 +63,6 @@ const MAX_ORDINARY_SKILLS = 16;
 const MAX_FALLBACK_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 const SUPPORTED_FALLBACK_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const appliedWithdrawnKeys = new Set();
-
-function canonicalFallbackImageMime(value) {
-  const mime = String(value || "")
-    .toLowerCase()
-    .split(";", 1)[0]
-    .trim();
-  return (
-    {
-      "image/jpg": "image/jpeg",
-      "image/pjpeg": "image/jpeg",
-      "image/jfif": "image/jpeg",
-      "image/apng": "image/png",
-      "image/x-png": "image/png",
-    }[mime] || mime
-  );
-}
 
 function rememberAppliedWithdrawnKey(key) {
   appliedWithdrawnKeys.add(key);
@@ -207,7 +191,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
         const comma = entry.url.indexOf(",");
         const semi = entry.url.indexOf(";");
         const headerMime = semi > 5 && semi < comma ? entry.url.slice(5, semi) : "";
-        const mime = canonicalFallbackImageMime(entry.mime || headerMime || "image/png");
+        const mime = canonicalImageMime(entry.mime || headerMime || "image/png");
         if (!SUPPORTED_FALLBACK_IMAGE_MIMES.has(mime)) {
           throw notSubmittedError("原排队图片格式不支持本地内联取回，请更新服务后重试");
         }
@@ -220,7 +204,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
       if (!buffer.byteLength || buffer.byteLength > MAX_FALLBACK_INLINE_IMAGE_BYTES) {
         throw notSubmittedError("原排队图片体积超过内联限制，请更新服务后重试");
       }
-      const mime = canonicalFallbackImageMime(entry.mime || response.headers.get("content-type") || "");
+      const mime = canonicalImageMime(entry.mime || response.headers.get("content-type") || "");
       if (!SUPPORTED_FALLBACK_IMAGE_MIMES.has(mime)) {
         throw notSubmittedError("原排队图片格式不支持本地内联取回，请更新服务后重试");
       }

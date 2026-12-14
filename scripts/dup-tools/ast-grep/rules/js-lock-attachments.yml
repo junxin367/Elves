@@ -1,4 +1,4 @@
-# ARCH-R45：附件缩略图与原图多候选线路回退恢复入口，唯一实现位于 assets/harness/attachments.js。
+# ARCH-R45：附件缩略图与原图多候选线路回退恢复入口及图片 MIME 别名归一化，唯一实现位于 assets/harness/attachments.js。
 id: js-lock-attachments
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^startImageRecovery$
+        regex: ^(startImageRecovery|canonicalImageMime|canonicalFallbackImageMime)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^startImageRecovery$
+        regex: ^(startImageRecovery|canonicalImageMime|canonicalFallbackImageMime)$

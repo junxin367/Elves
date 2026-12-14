@@ -32,7 +32,7 @@ const supportedMimes = new Set(["image/png", "image/jpeg", "image/webp", "image/
 // 用户要求增加图片格式；额外格式在客户端解码并转为 PNG，发送和恢复仍使用原生引擎支持的四种格式。
 const convertibleMimes = new Set(["image/bmp", "image/avif", "image/svg+xml", "image/x-icon"]);
 const imageFileExtensions = /\.(?:png|apng|jpe?g|jpe|jfif|jif|jfi|pjpeg|pjp|gif|webp|bmp|avif|svg|ico|cur)$/iu;
-function canonicalImageMime(value) {
+export function canonicalImageMime(value) {
   const mime = String(value || "")
     .toLowerCase()
     .split(";", 1)[0]

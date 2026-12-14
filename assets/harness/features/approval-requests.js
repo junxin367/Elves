@@ -15,8 +15,7 @@ import {
   questionDrafts,
   questionReceiptChecks,
   questionReplyReceipts,
-  replaceAsyncQuestions,
-  replaceBlockingRequests,
+  replaceApprovalRequests,
   requestsSnapshotIsVersioned,
   setApprovalSignature,
   setQuestionReceipt,
@@ -24,9 +23,9 @@ import {
 import { approvalsAllowed, backendConnected, privateInputScope, threadReadOnly } from "./session/capabilities.js";
 
 function replaceRequestSnapshot(target, state) {
-  replaceBlockingRequests(target, state.requests);
+  replaceApprovalRequests(target, state.requests, "blocking");
   if (!state.includesAsyncQuestions) return;
-  replaceAsyncQuestions(target, state.requests);
+  replaceApprovalRequests(target, state.requests, "async");
   // 完整请求快照已确认全部处理后撤销旧 waiting，避免蓝点等待另一条状态事件才消失。
   if (!target.requests.length && target.priority?.attentionState === "waiting")
     target.priority = {
@@ -138,7 +137,7 @@ export function mergeBlockingRequestsRead(id, latest, readVersion) {
       syncAsyncQuestionsInBlockingState(id, filtered);
     }
     replaceRequestSnapshot(latest, state);
-  } else if (readVersion !== state.generation) replaceBlockingRequests(latest, []);
+  } else if (readVersion !== state.generation) replaceApprovalRequests(latest, [], "blocking");
   else if (state.completed.size > 0 && Array.isArray(latest.requests)) {
     const remaining = latest.requests.filter(request => !state.completed.has(JSON.stringify(request?.id)));
     if (remaining.length !== latest.requests.length) latest.requests = remaining;
@@ -152,7 +151,7 @@ export function syncAsyncQuestionsInBlockingState(id, requests) {
     return;
   }
   const holder = { requests: state.requests };
-  replaceAsyncQuestions(holder, requests);
+  replaceApprovalRequests(holder, requests, "async");
   state.requests = holder.requests;
   ++state.generation;
   pruneResolvedQuestionReceipts(id, state.requests);

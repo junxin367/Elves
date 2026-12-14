@@ -8,7 +8,7 @@ import { getConnected, getPageLeaving, session } from "../../core/state.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE, isSessionStoreSyncingError, sessionStoreSyncingMessage } from "../../core/store.js";
 import * as conversationApi from "../api.js";
 import { mergeBlockingRequestsRead, syncAsyncQuestionsInBlockingState } from "../approval-requests.js";
-import { blockingRequestState, replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
+import { blockingRequestState, replaceApprovalRequests } from "../approval-state.js";
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
 import { confirmedSendDisplayFor, reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { queueSnapshotRemovedMessage } from "../queue/state.js";
@@ -398,9 +398,9 @@ export function createSessionDataController({
       Array.isArray(reqState.requests) &&
       (reqState.authoritative || reqState.generation > 0 || reqState.completed?.size > 0 || reqState.resolvedRequestIds?.size > 0)
     ) {
-      replaceBlockingRequests(targetThread, reqState.requests, reqState.epoch, reqState.revision);
+      replaceApprovalRequests(targetThread, reqState.requests, "blocking");
       if (reqState.includesAsyncQuestions) {
-        replaceAsyncQuestions(targetThread, reqState.requests);
+        replaceApprovalRequests(targetThread, reqState.requests, "async");
         if (!targetThread.requests?.length && targetThread.priority?.attentionState === "waiting") {
           targetThread.priority = {
             ...targetThread.priority,
@@ -421,7 +421,7 @@ export function createSessionDataController({
       }
     }
     if (!reqState?.includesAsyncQuestions && Array.isArray(state.notifiedQuestions)) {
-      replaceAsyncQuestions(targetThread, state.notifiedQuestions);
+      replaceApprovalRequests(targetThread, state.notifiedQuestions, "async");
     }
   }
 
@@ -2077,7 +2077,7 @@ export function createSessionDataController({
         }
         mergeBlockingRequestsRead(threadId, latest, requestsReadVersion);
         if (readSnapshot.questionChanged && Array.isArray(state.notifiedQuestions)) {
-          replaceAsyncQuestions(latest, state.notifiedQuestions);
+          replaceApprovalRequests(latest, state.notifiedQuestions, "async");
           syncAsyncQuestionsInBlockingState(threadId, state.notifiedQuestions);
         }
         state.thread = latest;

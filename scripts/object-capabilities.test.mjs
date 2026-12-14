@@ -18,6 +18,7 @@ import {
   describeWorkspaceTarget,
   inferWorkspaceTargetFallbackCapabilities,
   isDeferredToolOutputStub,
+  resolveMessageSentAtMs,
 } from "../assets/harness/core/object-capabilities.js";
 import { createPendingBackListener } from "../assets/harness/core/lazy-page.js";
 import {
@@ -2514,4 +2515,24 @@ test("ARCH-R45 session-composer: evaluateComposerBusinessReadOnly 覆盖新建�
     },
     { globals: createMinimalBrowserGlobals() },
   );
+});
+
+test("ARCH-R45 r45-14-4：resolveMessageSentAtMs 空值安全与正有限毫秒戳提取", () => {
+  const cases = [
+    [{ sentAtMs: 1_700_000_000_000 }, 1_700_000_000_000],
+    [{ messageMetadata: { sentAtMs: 1_700_000_000_123 } }, 1_700_000_000_123],
+    [{ sentAtMs: 1_700_000_000_001, messageMetadata: { sentAtMs: 1_700_000_000_002 } }, 1_700_000_000_001],
+    [{ sentAtMs: null, messageMetadata: { sentAtMs: 1_700_000_000_003 } }, 1_700_000_000_003],
+    [null, null],
+    [undefined, null],
+    [{}, null],
+    [{ sentAtMs: 0 }, null],
+    [{ sentAtMs: -10 }, null],
+    [{ sentAtMs: Number.NaN }, null],
+    [{ sentAtMs: Number.POSITIVE_INFINITY }, null],
+    [{ sentAtMs: "1700000000000" }, null],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(resolveMessageSentAtMs(input), expected);
+  }
 });

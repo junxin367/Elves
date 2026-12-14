@@ -1,0 +1,12 @@
+id: js-lock-catalog-resource
+valid:
+  - 'import { filterModelUltraReasoningEfforts } from "./catalog-resource.js";'
+  - 'const models = filterModelUltraReasoningEfforts(list, { allowUltra: false, defaultEmptyArray: true });'
+  - 'const helper = { filterModelUltraReasoningEfforts(list) { return list; } };'
+  - 'function filterModelUltraReasoningEffortsLater(list) { return list; }'
+  - 'export { filterModelUltraReasoningEffortsLater } from "./other.js";'
+invalid:
+  - 'function filterModelUltraReasoningEfforts(models, options) { return models; }'
+  - 'export const filterModelUltraReasoningEfforts = models => models;'
+  - 'export { filterModelUltraReasoningEfforts } from "./catalog-resource.js";'
+  - 'export { filterUltra as filterModelUltraReasoningEfforts } from "./catalog-resource.js";'

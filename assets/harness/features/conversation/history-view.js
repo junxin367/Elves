@@ -15,7 +15,7 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { SESSION_STORE_SYNCING_ERROR_CODE } from "../../core/store.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
-import { blockingRequestState, replaceBlockingRequests } from "../approval-state.js";
+import { blockingRequestState, replaceApprovalRequests } from "../approval-state.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { resizeEditorInput } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
@@ -1271,7 +1271,7 @@ export function restoreTranscript(id) {
       const blocking = blockingRequestState(id);
       if (Array.isArray(blocking?.requests)) {
         if (blocking.includesAsyncQuestions) restoredThread.requests = [...blocking.requests];
-        else replaceBlockingRequests(restoredThread, blocking.requests);
+        else replaceApprovalRequests(restoredThread, blocking.requests, "blocking");
       } else if (blocking?.completed?.size && Array.isArray(restoredThread.requests)) {
         restoredThread.requests = restoredThread.requests.filter(req => !blocking.completed.has(JSON.stringify(req?.id)));
       }

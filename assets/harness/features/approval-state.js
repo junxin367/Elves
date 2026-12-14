@@ -62,10 +62,12 @@ export function requestsSnapshotIsVersioned(snapshot) {
     snapshot.requestsRevision >= 0
   );
 }
-export function replaceBlockingRequests(target, requests) {
+export function replaceApprovalRequests(target, requests, partition) {
+  const blockingSource = partition === "blocking" ? requests : target.requests || [];
+  const asyncSource = partition === "async" ? requests : target.requests || [];
   target.requests = [
-    ...requests.filter(request => request.method !== "remote/requestUserInputAsync"),
-    ...(target.requests || []).filter(request => request.method === "remote/requestUserInputAsync"),
+    ...blockingSource.filter(request => request.method !== "remote/requestUserInputAsync"),
+    ...asyncSource.filter(request => request.method === "remote/requestUserInputAsync"),
   ];
 }
 export function approvalReplyKey(id, request, deviceId = session?.device.id) {
@@ -100,12 +102,6 @@ export function blockingApprovalDraft(id, request) {
     approvalDrafts.set(key, record);
   }
   return record.values;
-}
-export function replaceAsyncQuestions(target, requests) {
-  target.requests = [
-    ...(target.requests || []).filter(request => request.method !== "remote/requestUserInputAsync"),
-    ...requests.filter(request => request.method === "remote/requestUserInputAsync"),
-  ];
 }
 export function setQuestionReceipt(key, record) {
   const previous = questionReplyReceipts.get(key);

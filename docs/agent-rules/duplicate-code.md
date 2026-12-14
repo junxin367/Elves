@@ -86,7 +86,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
 | 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
-| UTF-8 字节长度计算与工作区目标复制类右键菜单项构造 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`buildCopyPathMenuItem` |
+| UTF-8 字节长度计算、工作区目标复制类右键菜单项构造与消息发送时间戳提取 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`buildCopyPathMenuItem`、`resolveMessageSentAtMs`（同时锁定已删除旧名 `nativeMessageSentAtMs` 防复活） |
 | 后端标识归一化与会话未完成目标判定 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend`、`hasThreadUnfinishedGoal`（同时锁定已删除旧名 `sessionHasUnfinishedGoal` 防复活） |
 | 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
 | 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
@@ -102,7 +102,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 目标编辑弹窗输入框微任务聚焦与确认解除目标操作锁定 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput`、`confirmUnlockGoalEditPending` |
 | HTTP 辅助并发槽位释放与队列唤醒 | `js-lock-request-scheduler` | `assets/harness/core/request-scheduler.js`：`releaseAuxSlot` |
 | 行内标签指针 6px 位移防误触点击守卫、稳定消息布局执行器与待定文件引用批量定态 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`applySettledPendingFileReferences`、`bindGuardedClick`、`runWithStableMessageLayout` |
-| 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
+| 附件缩略图与原图多候选线路回退恢复启动及图片 MIME 别名归一化 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery`、`canonicalImageMime`（同时锁定已删除旧名 `canonicalFallbackImageMime` 防复活） |
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
 | 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
 | 输入草稿变更判定与行内条目排序键归一化 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`（同时锁定已删除旧名 `orderKey` 防复活） |
@@ -138,6 +138,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 活跃面板实时流存储初始化确保 | `js-lock-live-ingest` | `assets/harness/features/conversation/live-ingest.js`：`ensureActivePaneLiveStore` |
 | 设置页实例下拉选项构造 | `js-lock-permissions` | `assets/harness/permissions.js`：`buildSettingsInstanceOption` |
 | 会话与侧栏筛选实例下拉选项构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`buildInstanceSelectOption` |
+| 审批与异步问答请求数组按半区分区替换 | `js-lock-approval-state` | `assets/harness/features/approval-state.js`：`replaceApprovalRequests`（同时锁定已删除旧名 `replaceBlockingRequests`、`replaceAsyncQuestions` 防复活） |
+| 模型目录 Ultra 思考深度选项过滤 | `js-lock-catalog-resource` | `assets/harness/features/composer/catalog-resource.js`：`filterModelUltraReasoningEfforts` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 
