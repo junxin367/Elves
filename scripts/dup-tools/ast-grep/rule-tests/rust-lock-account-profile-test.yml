@@ -1,0 +1,10 @@
+id: rust-lock-account-profile
+valid:
+  - 'use crate::account_profile::normalize_email;'
+  - 'fn parse(raw: &str) -> Option<String> { crate::account_profile::normalize_email(raw) }'
+  - 'fn normalize_email_for_test() {}'
+invalid:
+  - 'fn normalize_email(raw: &str) -> Option<String> { None }'
+  - 'pub(crate) fn normalize_email(raw: &str) -> Option<String> { None }'
+  - 'fn outer() { fn normalize_codex_email(raw: Option<&str>) -> Option<String> { None } }'
+  - 'fn normalize_codex_email(raw: Option<&str>) -> Option<String> { None }'

@@ -8,17 +8,6 @@ use std::time::SystemTime;
 
 const PROFILE_REVALIDATE_MS: u64 = crate::cache::ACCOUNT_PROFILE_REVALIDATE_MS;
 
-pub(crate) fn email(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    let (local, domain) = s.split_once('@')?;
-    (!local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && s.len() <= 320
-        && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
-    .then(|| s.to_lowercase())
-}
-
 pub(super) fn strip_ansi_sequences(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
@@ -61,7 +50,7 @@ pub(super) fn strip_ansi_sequences(raw: &str) -> String {
 /// 从 `agy acp --login`、`agy login` 或 `agy login --status` 输出中提取账号邮箱
 /// （支持 `Logged in as <email>.`、`Signed in as <email> (Google OAuth).` 及 `OAuth: authenticated successfully as <email>`），
 /// 避免登录后或 `agy >= 1.5.28` 邮箱核验时额外拉起后台 TUI。
-/// 约束：只解析匹配到的邮箱地址并复用 `email()` 严格校验，绝不接受或保存 URL / 授权码等敏感内容。
+/// 约束：只解析匹配到的邮箱地址并复用 `crate::account_profile::normalize_email` 严格校验，绝不接受或保存 URL / 授权码等敏感内容。
 pub(crate) fn extract_terminal_login_email(text: &str) -> Option<String> {
     const STRIP_PUNCT: &[char] = &[
         '.', ',', ';', '!', ':', '\'', '"', '`', '(', ')', '<', '>', '[', ']',
@@ -83,7 +72,7 @@ pub(crate) fn extract_terminal_login_email(text: &str) -> Option<String> {
                 let rest = trimmed[pos + needle.len()..].trim_start();
                 if let Some(token) = rest.split_whitespace().next() {
                     let candidate = token.trim_matches(STRIP_PUNCT);
-                    if let Some(hit) = email(candidate) {
+                    if let Some(hit) = crate::account_profile::normalize_email(candidate) {
                         found = Some(hit);
                     }
                 }
@@ -109,7 +98,7 @@ pub(super) fn authenticated_email(line: &str) -> Option<String> {
     if fields.next().is_some() || loc.parse::<u32>().is_err() {
         return None;
     }
-    email(value)
+    crate::account_profile::normalize_email(value)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Option<T> {
@@ -147,7 +136,7 @@ pub(super) fn app_email(path: &Path) -> Option<String> {
     read_json::<AppLogin>(path, 2 * 1024 * 1024)?
         .name
         .as_deref()
-        .and_then(email)
+        .and_then(crate::account_profile::normalize_email)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

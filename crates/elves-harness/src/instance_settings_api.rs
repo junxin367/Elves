@@ -1945,7 +1945,7 @@ struct LoginSignalOutcome {
 }
 
 /// 解析终端登录结束信号文件（向后兼容纯 `ok` / `fail`，以及成功时附带的 `email=<addr>` 行）。
-/// 仅在状态为 `ok` 时采纳经 `quota_identity::email` 严格校验的邮箱，失败退出码一律丢弃邮箱。
+/// 仅在状态为 `ok` 时采纳经 `account_profile::normalize_email` 严格校验的邮箱，失败退出码一律丢弃邮箱。
 fn parse_login_signal(content: &str) -> LoginSignalOutcome {
     let mut lines = content
         .lines()
@@ -1968,7 +1968,7 @@ fn parse_login_signal(content: &str) -> LoginSignalOutcome {
         if let Some(raw) = line
             .strip_prefix("email=")
             .or_else(|| line.strip_prefix("EMAIL="))
-            && let Some(parsed) = crate::antigravity::quota_identity::email(raw)
+            && let Some(parsed) = crate::account_profile::normalize_email(raw)
                 .or_else(|| crate::antigravity::quota_identity::extract_terminal_login_email(raw))
         {
             email = Some(parsed);

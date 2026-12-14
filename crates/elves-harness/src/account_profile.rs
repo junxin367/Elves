@@ -877,8 +877,10 @@ fn format_codex_plan_label(raw: Option<&str>) -> Option<String> {
     })
 }
 
-fn normalize_codex_email(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
+/// 校验并归一化账号邮箱：去除前后空白，要求恰好包含一个 `@`、local 与 domain 均非空、
+/// 字节长度不超过 320 且不含空白或控制字符，通过后返回小写字符串。
+pub(crate) fn normalize_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
     let (local, domain) = trimmed.split_once('@')?;
     (!local.is_empty()
         && !domain.is_empty()
@@ -1018,9 +1020,7 @@ pub(crate) async fn codex_profile_for_settings(
         let previous_display = prev_active.as_ref().map(AccountProfileRecord::display_pair);
         match inspect_codex_auth(&home) {
             CodexAuthRead::LoggedIn(auth_email, auth_plan, auth_mtime_ms) => {
-                let auth_email = auth_email
-                    .as_deref()
-                    .and_then(|raw| normalize_codex_email(Some(raw)));
+                let auth_email = auth_email.as_deref().and_then(normalize_email);
                 let scope = codex_account_scope(&home_str, auth_email.as_deref());
                 let existing_target = find_account_by_scope(&dir, &inst, &scope)
                     .ok()
@@ -1163,7 +1163,7 @@ pub(crate) async fn observe_codex_account_read(
     let inst = instance_id.to_owned();
     let home = codex_home.to_path_buf();
     let home_str = codex_home.to_string_lossy().into_owned();
-    let rpc_email = normalize_codex_email(account["email"].as_str());
+    let rpc_email = account["email"].as_str().and_then(normalize_email);
     let rpc_plan = format_codex_plan_label(
         account["planType"]
             .as_str()
@@ -1179,7 +1179,7 @@ pub(crate) async fn observe_codex_account_read(
             let auth_pair = elves_core::relay_config::chatgpt_account_identity_from_home(&home);
             let auth_email = auth_pair
                 .as_ref()
-                .and_then(|(e, _)| normalize_codex_email(e.as_deref()));
+                .and_then(|(e, _)| e.as_deref().and_then(normalize_email));
             let email = rpc_email.or(auth_email).or_else(|| {
                 prev_active
                     .as_ref()
@@ -1290,6 +1290,55 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn normalize_email_validates_and_lowercases_boundaries() {
+        assert_eq!(
+            normalize_email("alice@example.test").as_deref(),
+            Some("alice@example.test")
+        );
+        assert_eq!(
+            normalize_email("  \tAlice.Smith@Example.COM\r\n ").as_deref(),
+            Some("alice.smith@example.com")
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "alice.example.com",
+            "a@b@example.com",
+            "a@@example.com",
+            "@example.com",
+            "alice@",
+            "@",
+            "alice bob@example.com",
+            "alice\tbob@example.com",
+            "alice@exa\nmple.com",
+            "alice\0@example.com",
+            "alice\x07@example.com",
+            "alice@example\x1b.com",
+            "alice@example\x7f.com",
+        ] {
+            assert_eq!(
+                normalize_email(invalid),
+                None,
+                "非法邮箱不应通过校验：{invalid:?}"
+            );
+        }
+
+        let max_valid = format!("{}@{}", "A".repeat(64), "b".repeat(255));
+        assert_eq!(max_valid.len(), 320);
+        let expected_max = format!("{}@{}", "a".repeat(64), "b".repeat(255));
+        assert_eq!(normalize_email(&max_valid), Some(expected_max.clone()));
+        assert_eq!(
+            normalize_email(&format!("  {max_valid}\t\n")),
+            Some(expected_max)
+        );
+
+        let too_long = format!("{}@{}", "a".repeat(64), "b".repeat(256));
+        assert_eq!(too_long.len(), 321);
+        assert_eq!(normalize_email(&too_long), None);
     }
 
     #[test]

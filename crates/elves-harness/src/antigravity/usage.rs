@@ -723,7 +723,7 @@ impl Antigravity {
         self.clear_login_probe_cooldown(&instance).await;
         let mut resolved_email = terminal_email
             .as_deref()
-            .and_then(super::quota_identity::email);
+            .and_then(crate::account_profile::normalize_email);
         if resolved_email.is_none()
             && !self.is_cli_login_status_marked_unsupported(config).await
             && self.cached_cli_supports_1_5_28(&instance).await != Some(false)
@@ -1736,7 +1736,9 @@ impl Antigravity {
         if self.quota_identity(config).await.scope != *scope {
             return None;
         }
-        let email = raw["email"].as_str().and_then(super::quota_identity::email);
+        let email = raw["email"]
+            .as_str()
+            .and_then(crate::account_profile::normalize_email);
         let tier = sanitize_subscription_type(raw["plan_tier"].as_str());
         let renewed = self
             .update_quota_identity(config, Some((scope, email.clone(), tier.as_deref(), false)))
