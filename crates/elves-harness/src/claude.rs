@@ -1642,7 +1642,7 @@ impl Claude {
                 if !service.accepting() {
                     break;
                 }
-                let lock = service.lock(&conversation.id).await;
+                let lock = crate::keyed_locks::keyed_lock(&service.locks, &conversation.id).await;
                 let _guard = lock.lock().await;
                 if service
                     .processes
@@ -2028,15 +2028,6 @@ impl Claude {
                 .push(Self::linux_cwd(&config, path.to_str().context("附件路径编码无效")?).await?);
         }
         Ok(result)
-    }
-
-    async fn lock(&self, id: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock()
-            .await
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
     }
 
     /// 持久修改：返回成功即表示本次触碰的会话已写入磁盘；写入失败时内存回到修改前，调用方看到错误。
@@ -3006,7 +2997,7 @@ impl Claude {
     /// 等原生登记清除后才返回，调用方随后再打开 WSL 里的 CLI。执行中、等待审批问答或有后台任务时拒绝，不中断任务。
     pub(super) async fn release_for_terminal(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
         // 与发送、编辑共用会话锁，释放期间不会有新的消息把 CLI 再拉起来。
-        let lock = self.lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = lock.lock().await;
         let c = self.conversation(id).await?;
         self.ensure_not_held_elsewhere(&c).await?;

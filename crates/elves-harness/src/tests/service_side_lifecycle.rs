@@ -1254,10 +1254,7 @@ async fn harness_service_side_boundary_overlapping_deletes_do_not_deadlock() {
         {"id":"a-grandchild","cwd":directory.path(),"ephemeral":false,"attachedToThreadId":"z-child",
             "status":{"type":"idle"},"turns":[]}
     ]})).await.unwrap();
-    let blocked = controller
-        .engines
-        .codex()
-        .thread_lock("a-grandchild")
+    let blocked = crate::keyed_locks::keyed_lock(&controller.engines.codex().locks, "a-grandchild")
         .await
         .lock_owned()
         .await;

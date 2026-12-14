@@ -1564,7 +1564,7 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
         let parent = required(payload, "threadId")?;
-        let gate = self.thread_lock("$service-side-create").await;
+        let gate = crate::keyed_locks::keyed_lock(&self.locks, "$service-side-create").await;
         let _serial = gate.lock().await;
         let connection = self.runtime.connection().await?;
         let identity = self

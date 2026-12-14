@@ -468,7 +468,7 @@ impl Claude {
         if !self.accepting() {
             return;
         }
-        let lock = self.lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let Ok(_guard) = lock.try_lock() else {
             return;
         };

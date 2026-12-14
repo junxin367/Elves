@@ -184,7 +184,7 @@ impl CodexHarness {
         ids.sort();
         for id in ids {
             // 主会话锁只阻止新建侧边；逐个取得侧边锁，避免关闭与发送、出队或手动关闭并发。
-            let lock = self.thread_lock(&id).await;
+            let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
             let _serial = lock.lock().await;
             // 预检后仍可能有新发送；取得侧边锁后必须再次核对，执行中不能由删除流程自动停止。
             if side_executing(&*self.projection.read().await, parent, &id) {
@@ -323,7 +323,12 @@ impl CodexHarness {
         ordered.sort();
         let mut child_locks = Vec::new();
         for (child, _) in &ordered {
-            child_locks.push(self.thread_lock(child).await.lock_owned().await);
+            child_locks.push(
+                crate::keyed_locks::keyed_lock(&self.locks, child)
+                    .await
+                    .lock_owned()
+                    .await,
+            );
         }
         for (child, parent) in &descendants {
             self.preflight_persistent_child(child, parent).await?;
@@ -506,7 +511,7 @@ impl CodexHarness {
                 {
                     let id = id.clone();
                     drop(snapshot);
-                    let lock = self.thread_lock(&id).await;
+                    let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
                     let Ok(_serial) = lock.try_lock() else {
                         return value;
                     };

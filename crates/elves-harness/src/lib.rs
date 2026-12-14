@@ -112,6 +112,7 @@ mod instance_settings;
 mod instances;
 mod isolated_inference;
 mod item_ref;
+mod keyed_locks;
 mod local_proof;
 mod mcp;
 mod memory_report;

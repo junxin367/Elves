@@ -1113,7 +1113,7 @@ impl ConversationNaming {
                 && attempt.generated.as_deref() == Some(current_name)
                 && record.configuration == config
             {
-                let lock = self.rename_lock(id).await;
+                let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
                 let _rename = lock.lock().await;
                 let _configuration = self.configuration.read().await;
                 if self.settings(controller).await? == settings {
@@ -1365,7 +1365,7 @@ impl ConversationNaming {
             }
         };
         let generate_ms = generate_started.elapsed().as_millis() as u64;
-        let lock = self.rename_lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _rename = lock.lock().await;
         let _configuration = self.configuration.read().await;
         let current_settings = self.settings(controller).await?;
@@ -1658,7 +1658,7 @@ impl ConversationNaming {
         self.context(controller, id, false, false).await?;
         let side = controller.engines.codex().any_side(id).await
             || controller.engines.antigravity().is_side(id);
-        let lock = self.rename_lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _rename = lock.lock().await;
         let permit = authorization.prepare_dispatch().await?;
         permit.commit(|| {

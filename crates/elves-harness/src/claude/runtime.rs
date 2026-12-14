@@ -299,7 +299,7 @@ impl Claude {
             }
             CatalogPlan::Probe => {}
         }
-        let gate = self.lock(&format!("sdk-catalog:{key}")).await;
+        let gate = crate::keyed_locks::keyed_lock(&self.locks, &format!("sdk-catalog:{key}")).await;
         let _serial = gate.lock().await;
         // 等锁期间别的调用可能已经探测完成。
         if let Some((at, catalog)) = self.sdk_catalogs.lock().await.get(&key) {
@@ -622,7 +622,8 @@ impl Claude {
     ) -> anyhow::Result<()> {
         config.validate()?;
         let key = config.instance_id();
-        let probe_lock = self.lock(&format!("models:{key}")).await;
+        let probe_lock =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("models:{key}")).await;
         let _probe_guard = probe_lock.lock().await;
         if self.catalog_store.get_fresh(&key).await.is_some() {
             return Ok(());
@@ -695,7 +696,8 @@ impl Claude {
                 return self.model_visibility(&key, data).await;
             }
         }
-        let probe_lock = self.lock(&format!("models:{key}")).await;
+        let probe_lock =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("models:{key}")).await;
         let _probe_guard = probe_lock.lock().await;
         if !force && let Some(data) = self.catalog_store.get_fresh(&key).await {
             return self.model_visibility(&key, data).await;

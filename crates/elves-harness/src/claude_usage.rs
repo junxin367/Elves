@@ -253,9 +253,11 @@ impl Claude {
     /// 切换至 API 模式：停用当前活跃账号（在 SQLite 中降为 `inactive` 完整保留账号档案与历史 5h/7d 额度，不丢失数据），
     /// 并释放当前内存槽位，确保 API 模式下不误回显旧账号或旧额度。
     pub async fn deactivate_for_api_mode(&self, instance_id: &str, config: Option<&WslConfig>) {
-        let gate = self
-            .lock(&format!("claude-account-profile:{instance_id}"))
-            .await;
+        let gate = crate::keyed_locks::keyed_lock(
+            &self.locks,
+            &format!("claude-account-profile:{instance_id}"),
+        )
+        .await;
         let _guard = gate.lock().await;
         let removed_mem = self
             .account_profiles
@@ -342,9 +344,11 @@ impl Claude {
         signed_out: bool,
     ) -> AccountProfile {
         let instance = config.instance_id();
-        let gate = self
-            .lock(&format!("claude-account-profile:{instance}"))
-            .await;
+        let gate = crate::keyed_locks::keyed_lock(
+            &self.locks,
+            &format!("claude-account-profile:{instance}"),
+        )
+        .await;
         let _guard = gate.lock().await;
         let previous = self.load_account_profile(config).await;
         let previous_display = previous.as_ref().map(AccountProfile::display_pair);
@@ -521,7 +525,9 @@ impl Claude {
         if in_cooldown {
             return;
         }
-        let lock = self.lock(&format!("subscription-usage:{instance}")).await;
+        let lock =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("subscription-usage:{instance}"))
+                .await;
         if lock.try_lock().is_err() {
             return;
         }
@@ -601,9 +607,11 @@ impl Claude {
             // 与 deactivate_for_api_mode / save_account_profile 共用同一实例账号锁并二次检查，
             // 防止多只读请求并发恢复或与后台 refresh 交错覆盖新账号快照。
             let instance = config.instance_id();
-            let lock = self
-                .lock(&format!("claude-account-profile:{instance}"))
-                .await;
+            let lock = crate::keyed_locks::keyed_lock(
+                &self.locks,
+                &format!("claude-account-profile:{instance}"),
+            )
+            .await;
             let _guard = lock.lock().await;
             profile = self.load_account_profile(config).await;
             if profile.is_none() {
@@ -827,7 +835,11 @@ impl Claude {
             }
         }
         if refresh {
-            let lock = self.lock(&format!("subscription-usage:{instance}")).await;
+            let lock = crate::keyed_locks::keyed_lock(
+                &self.locks,
+                &format!("subscription-usage:{instance}"),
+            )
+            .await;
             // 已有读取在途时不再排队后台任务；在途读取完成后网页复查即可拿到新结果。
             if lock.try_lock().is_ok() {
                 let claude = Arc::clone(self);
@@ -841,7 +853,11 @@ impl Claude {
         } else if allow_probe && cached.is_some() {
             // 手动短重试触发的后台刷新仍在途时，自动复查即使尚在退避期内也继续返回 refreshing: true，
             // 由调用方据此省略 retryAfterMs，避免 5 秒自动复查提前结束刷新中状态。
-            let lock = self.lock(&format!("subscription-usage:{instance}")).await;
+            let lock = crate::keyed_locks::keyed_lock(
+                &self.locks,
+                &format!("subscription-usage:{instance}"),
+            )
+            .await;
             if lock.try_lock().is_err()
                 && let Some(response) = cached.as_mut()
             {
@@ -871,7 +887,9 @@ impl Claude {
         manual_refresh: bool,
     ) -> anyhow::Result<Value> {
         let instance = config.instance_id();
-        let lock = self.lock(&format!("subscription-usage:{instance}")).await;
+        let lock =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("subscription-usage:{instance}"))
+                .await;
         let _guard = lock.lock().await;
         // 等锁期间其他请求或后台刷新可能刚完成读取：冷却期内（含失败退避/手动重试防抖）直接复用，不重复启动 CLI。
         if let (Some(response), false) = cached_usage(
@@ -1125,7 +1143,9 @@ impl Claude {
         if windows.as_array().is_none_or(Vec::is_empty) {
             return Value::Null;
         }
-        let lock = self.lock(&format!("subscription-local:{instance}")).await;
+        let lock =
+            crate::keyed_locks::keyed_lock(&self.locks, &format!("subscription-local:{instance}"))
+                .await;
         let _guard = lock.lock().await;
         // 60 秒内（含失败退避）不重复扫描日志，直接返回同窗口仍保留的统计；只读设备也只看保留结果。
         let recent = self

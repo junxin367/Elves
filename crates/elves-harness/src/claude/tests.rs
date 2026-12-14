@@ -4315,7 +4315,7 @@ async fn metadata_actions_and_reads_do_not_wait_for_a_long_session_operation() {
     let (_directory, service, a, _) = shared_pair_fixture(true).await;
     let (_auth_directory, auth) = crate::tests::service_dispatch_fixture().await;
     // 模拟一次持续数十秒的发送冷启动：会话锁一直被占着。
-    let lock = service.lock(&a.id).await;
+    let lock = crate::keyed_locks::keyed_lock(&service.locks, &a.id).await;
     let _long_running = lock.lock().await;
     within(service.command("markRead", &json!({"threadId":a.id}), &auth))
         .await

@@ -304,7 +304,7 @@ impl CodexHarness {
         let raw = &fork["thread"];
         let id = raw["id"].as_str().unwrap();
         // 原生 started 会先于创建回执暴露 ID；初始化必须与该侧边的发送、改名和删除使用同一写锁。
-        let lock = self.thread_lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _serial = lock.lock().await;
         self.check_deletion_barrier(id).await?;
         let permissions = super::sides::side_permissions(fork)?;

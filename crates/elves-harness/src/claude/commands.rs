@@ -281,7 +281,7 @@ impl Claude {
                 .change_metadata(cmd.as_str(), id, payload, authorization)
                 .await;
         }
-        let lock = self.lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = {
             let _stage = crate::send_timing::stage("claudeLockWaitMs");
             lock.lock().await
@@ -823,7 +823,7 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         let _lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.accepting(), "远程服务正在关闭，Claude 权限尚未修改");
-        let lock = self.lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = lock.lock().await;
         let mut c = self.conversation(id).await?;
         let queued = !c.remote_queue.messages(&c.queued_messages).is_empty()

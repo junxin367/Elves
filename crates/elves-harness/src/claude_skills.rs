@@ -86,7 +86,7 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         config.validate()?;
         let key = catalog_key(&config, cwd);
-        let lock = self.lock(&format!("skills:{key}")).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, &format!("skills:{key}")).await;
         let _guard = lock.lock().await;
         if !force
             && let Some((at, data)) = self.skill_metadata.lock().await.get(&key)

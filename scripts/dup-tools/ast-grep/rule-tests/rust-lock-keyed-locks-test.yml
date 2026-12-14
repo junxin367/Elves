@@ -1,0 +1,11 @@
+id: rust-lock-keyed-locks
+valid:
+  - 'use crate::keyed_locks::keyed_lock;'
+  - 'async fn acquire(locks: &tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>) { let _ = crate::keyed_locks::keyed_lock(locks, "k").await; }'
+  - 'async fn keyed_lock_for_test() {}'
+invalid:
+  - 'async fn keyed_lock(key: &str) {}'
+  - 'pub(crate) async fn keyed_lock(key: &str) {}'
+  - 'pub(crate) async fn thread_lock(&self, id: &str) {}'
+  - 'pub async fn rename_lock(&self, id: &str) {}'
+  - 'fn outer() { fn keyed_lock() {} }'

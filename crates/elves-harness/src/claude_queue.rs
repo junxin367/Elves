@@ -1661,7 +1661,7 @@ impl Claude {
             .map(|c| c.id.clone())
             .collect();
         for id in candidates {
-            let lock = self.lock(&id).await;
+            let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
             let Ok(_guard) = lock.try_lock() else {
                 continue;
             };
@@ -1875,7 +1875,7 @@ impl Claude {
                         if !service.accepting() {
                             return;
                         }
-                        let lock = service.lock(&thread_id).await;
+                        let lock = crate::keyed_locks::keyed_lock(&service.locks, &thread_id).await;
                         let _guard = lock.lock().await;
                         if !service.accepting() {
                             return;

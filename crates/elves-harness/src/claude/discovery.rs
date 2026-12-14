@@ -98,9 +98,11 @@ impl Claude {
         config: &WslConfig,
         sidebar: &Value,
     ) -> anyhow::Result<bool> {
-        let lock = self
-            .lock(&format!("native-discovery:{}", config.instance_id()))
-            .await;
+        let lock = crate::keyed_locks::keyed_lock(
+            &self.locks,
+            &format!("native-discovery:{}", config.instance_id()),
+        )
+        .await;
         let guard = lock.lock_owned().await;
         let discovery_state = self.discovery_state(config).await?;
         {
@@ -438,7 +440,7 @@ impl Claude {
         if !self.needs_discovery_sync(id).await? {
             return Ok(());
         }
-        let lock = self.lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let guard = lock.lock_owned().await;
         let c = self.conversation(id).await?;
         let pending_control = Self::has_pending_native_control(&c);

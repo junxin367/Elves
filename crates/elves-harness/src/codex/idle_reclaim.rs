@@ -349,7 +349,7 @@ impl CodexHarness {
                 }
                 continue;
             }
-            let lock = self.thread_lock(&id).await;
+            let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
             let Ok(_serial) = lock.try_lock() else {
                 continue;
             };

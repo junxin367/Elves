@@ -127,7 +127,7 @@ pub(super) struct CodexHarness {
     /// 关联子智能体汇总的服务端缓存，见 subagents.rs 的 `RELATED_CACHE_TTL`。
     related_cache: Mutex<subagents::RelatedCache>,
     background_reads: crate::cache::ReadCache,
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     queue_recovery_after: Mutex<HashMap<String, std::time::Instant>>,
     loaded: Mutex<HashMap<String, String>>,
     /// 正在运行的命令（含后台终端），键为 `会话ID:条目ID`；见 store::OpenCommand。
@@ -412,7 +412,9 @@ impl CodexHarness {
                                     service.audit.clone(),
                                     "delete-cleanup",
                                     async move {
-                                        let lock = cleanup.thread_lock(&id).await;
+                                        let lock =
+                                            crate::keyed_locks::keyed_lock(&cleanup.locks, &id)
+                                                .await;
                                         let _serial = lock.lock().await;
                                         cleanup.confirm_thread_deleted(&id).await;
                                     },
@@ -640,7 +642,11 @@ impl CodexHarness {
                                     service.audit.clone(),
                                     "compaction-model-restore",
                                     async move {
-                                        let lock = restore_service.thread_lock(&id).await;
+                                        let lock = crate::keyed_locks::keyed_lock(
+                                            &restore_service.locks,
+                                            &id,
+                                        )
+                                        .await;
                                         let _serial = lock.lock().await;
                                         if let Err(failure) = restore_service
                                             .restore_compaction_model_if_needed(&id, None)
@@ -889,7 +895,7 @@ impl CodexHarness {
     /// 用户确认关闭 Elves 对当前 Codex 会话的占用后，经 `thread/unsubscribe` 卸载私有 app-server 句柄，
     /// 以便本机终端 `codex resume <id>` 接手而不发生双写冲突。
     pub(crate) async fn release_for_terminal(&self, id: &str) -> anyhow::Result<()> {
-        let lock = self.thread_lock(id).await;
+        let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
         let _guard = lock.lock().await;
         let owned_generation = self.loaded.lock().await.get(id).cloned();
         let external = self
@@ -1478,15 +1484,6 @@ impl CodexHarness {
         }
     }
 
-    pub(crate) async fn thread_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock()
-            .await
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
-    }
-
     pub(super) async fn apply_auto_compact(
         &self,
         config: &Value,
@@ -1787,7 +1784,7 @@ impl CodexHarness {
                 // 祖先删除会同时锁住全部后代；先串行化删除再取会话锁，避免两个删除各持一端互相等待。
                 let _deletion_serial = if action == "deleteThread" {
                     Some(
-                        self.thread_lock("$persistent-side-delete")
+                        crate::keyed_locks::keyed_lock(&self.locks, "$persistent-side-delete")
                             .await
                             .lock_owned()
                             .await,
@@ -1796,7 +1793,7 @@ impl CodexHarness {
                     None
                 };
                 let id = payload["threadId"].as_str().unwrap_or("$workspace");
-                let lock = self.thread_lock(id).await;
+                let lock = crate::keyed_locks::keyed_lock(&self.locks, id).await;
                 let _serial = lock.lock().await;
                 authorization.check().await?;
                 self.idle_reclaim.lock().await.reset_server_idle();
@@ -1883,7 +1880,7 @@ impl CodexHarness {
                 .map(|(id, _)| id.clone()),
         );
         for id in candidates {
-            let lock = self.thread_lock(&id).await;
+            let lock = crate::keyed_locks::keyed_lock(&self.locks, &id).await;
             let Ok(_serial) = lock.try_lock() else {
                 continue;
             };

@@ -299,9 +299,7 @@ impl HarnessController {
         let is_antigravity = antigravity::Antigravity::owns_id(id);
         let _codex_serial = if !is_claude && !is_antigravity {
             Some(
-                self.engines
-                    .codex()
-                    .thread_lock(id)
+                crate::keyed_locks::keyed_lock(&self.engines.codex().locks, id)
                     .await
                     .lock_owned()
                     .await,

@@ -936,7 +936,9 @@ async fn auto_recheck_reports_refreshing_and_omits_retry_after_while_background_
             })),
         },
     );
-    let lock = claude.lock(&format!("subscription-usage:{instance}")).await;
+    let lock =
+        crate::keyed_locks::keyed_lock(&claude.locks, &format!("subscription-usage:{instance}"))
+            .await;
     let inflight_guard = lock.lock().await;
 
     let recheck = claude

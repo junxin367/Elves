@@ -44,7 +44,8 @@ impl HarnessController {
         // 手动命名与自动标题写回共用锁；用户开始手动改名即停止该会话的后续自动更新。
         let _naming_serial = if action == "rename" {
             let id = payload["threadId"].as_str().unwrap_or("");
-            let lock = self.engines.conversation_naming().rename_lock(id).await;
+            let lock =
+                crate::keyed_locks::keyed_lock(&self.engines.conversation_naming().locks, id).await;
             let guard = lock.lock_owned().await;
             authorization
                 .prepare_dispatch()

@@ -462,7 +462,7 @@ pub(super) struct ConversationNaming {
     storage: crate::storage::Database,
     runtime: Mutex<Runtime>,
     controller: OnceLock<Weak<HarnessController>>,
-    locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     slots: tokio::sync::Semaphore,
     pub configuration: tokio::sync::RwLock<()>,
     #[cfg(test)]
@@ -512,15 +512,6 @@ impl ConversationNaming {
         let _ = self.controller.set(controller);
         self.sync_settings_flags_from_storage();
         self.start_recovery();
-    }
-
-    pub async fn rename_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
-            .lock()
-            .await
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
     }
 
     fn persist(&self, state: &Runtime) -> anyhow::Result<()> {
