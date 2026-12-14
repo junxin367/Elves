@@ -407,25 +407,6 @@ impl Antigravity {
         }
     }
 
-    async fn build_queued_steering_fallback_response(
-        &self,
-        id: &str,
-        msg: &queue::QueuedMessage,
-        want_steer: bool,
-        steering_fallback_reason: &str,
-    ) -> anyhow::Result<Value> {
-        crate::send_timing::set_delivery_state("queued");
-        self.queue_changed(id).await;
-        let mut snap = self.queue(id).await?;
-        snap["queued"] = json!(true);
-        snap["queuedMessage"] = msg.view(false);
-        if want_steer {
-            snap["steeringFallback"] = json!(true);
-            snap["steeringFallbackReason"] = json!(steering_fallback_reason);
-        }
-        Ok(snap)
-    }
-
     async fn cmd_steer_queued(self: &Arc<Self>, ctx: CommandCtx<'_>) -> anyhow::Result<Value> {
         let id = ctx.id;
         let message_id = ctx.payload["messageId"]

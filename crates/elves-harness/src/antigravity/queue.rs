@@ -217,39 +217,11 @@ impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
     fn on_edit_committed(&mut self, _thread_id: &str, committed_message_id: &str) {
         // 明确提交只恢复本条，原任务失败/停止留下的其他待发消息与其余并发编辑（含原手动暂停项）显式转为系统 paused 防止被顺带续发。
         if self.paused {
-            for other in &mut self.messages {
-                if other.direct {
-                    continue;
-                }
-                if other.id != committed_message_id
-                    && (other.state.is_empty()
-                        || other.state == "queued"
-                        || (other.state == "paused" && other.manual_paused))
-                {
-                    let was_manual = other.manual_paused;
-                    other.state = "paused".into();
-                    other.manual_paused = false;
-                    if was_manual || other.reason.is_empty() {
-                        other.reason = "原队列已暂停，请手动重试".into();
-                    }
-                }
-            }
-            for other_edit in self.edits.values_mut() {
-                if other_edit.state == crate::queue_edit::EDIT_STATE_EDITING
-                    && other_edit.original.id != committed_message_id
-                    && (other_edit.original.state.is_empty()
-                        || other_edit.original.state == "queued"
-                        || (other_edit.original.state == "paused"
-                            && other_edit.original.manual_paused))
-                {
-                    let was_manual = other_edit.original.manual_paused;
-                    other_edit.original.state = "paused".into();
-                    other_edit.original.manual_paused = false;
-                    if was_manual || other_edit.original.reason.is_empty() {
-                        other_edit.original.reason = "原队列已暂停，请手动重试".into();
-                    }
-                }
-            }
+            self.freeze_pending_items(
+                Some(committed_message_id),
+                "原队列已暂停，请手动重试",
+                false,
+            );
             self.paused = false;
         }
     }
@@ -293,15 +265,36 @@ impl AntigravityQueue {
         );
     }
 
+    /// 冻结队列中待发送非直发消息与进行中编辑原件为系统暂停（支持可选排除 ID 与消息原因覆写策略）。
+    pub(crate) fn freeze_pending_items(
+        &mut self,
+        exclude_id: Option<&str>,
+        reason: &str,
+        overwrite_message_reason: bool,
+    ) {
+        for msg in self
+            .messages
+            .iter_mut()
+            .filter(|m| exclude_id != Some(m.id.as_str()))
+        {
+            if crate::queue_input::freeze_pending_message(msg, reason) && overwrite_message_reason {
+                msg.reason = reason.to_owned();
+            }
+        }
+        crate::queue_input::freeze_pending_messages_and_edits(
+            std::iter::empty::<&mut QueuedMessage>(),
+            self.edits
+                .values_mut()
+                .filter(|e| exclude_id != Some(e.original.id.as_str())),
+            reason,
+        );
+    }
+
     pub(crate) fn freeze_pending_if_paused(&mut self) {
         if !self.paused {
             return;
         }
-        crate::queue_input::freeze_pending_messages_and_edits(
-            &mut self.messages,
-            self.edits.values_mut(),
-            "原队列已暂停，请手动重试",
-        );
+        self.freeze_pending_items(None, "原队列已暂停，请手动重试", false);
     }
 
     pub(crate) fn pause(&mut self, reason: &str) {
@@ -311,11 +304,7 @@ impl AntigravityQueue {
         } else {
             reason
         };
-        crate::queue_input::freeze_pending_messages_and_edits(
-            &mut self.messages,
-            self.edits.values_mut(),
-            effective_reason,
-        );
+        self.freeze_pending_items(None, effective_reason, true);
         self.revision += 1;
     }
 
@@ -518,27 +507,32 @@ impl AntigravityQueue {
         )
     }
 
-    pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
-        let msg = self
+    /// 按 ID 查找可操作就绪态（空串 / `queued` / `paused`）消息索引，统一校验存在性与状态白名单。
+    pub(crate) fn find_ready_index(
+        &self,
+        id: &str,
+        include_direct: bool,
+        missing_status: u16,
+    ) -> Result<usize, ApiError> {
+        let idx = self
             .messages
             .iter()
-            .find(|m| !m.direct && m.id == id)
-            .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
-        if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
+            .position(|m| (include_direct || !m.direct) && m.id == id)
+            .ok_or_else(|| ApiError::new(missing_status, "待发送消息已不在队列中"))?;
+        if !matches!(self.messages[idx].state.as_str(), "" | "queued" | "paused") {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
         }
-        Ok(msg.clone())
+        Ok(idx)
+    }
+
+    pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
+        let idx = self.find_ready_index(id, false, 404)?;
+        Ok(self.messages[idx].clone())
     }
 
     pub(crate) fn mark_sending(&mut self, id: &str) -> Result<(), ApiError> {
-        let msg = self
-            .messages
-            .iter_mut()
-            .find(|m| m.id == id)
-            .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
-        if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
-            return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
-        }
+        let idx = self.find_ready_index(id, true, 404)?;
+        let msg = &mut self.messages[idx];
         msg.state = "sending".into();
         msg.reason.clear();
         msg.manual_paused = false;
@@ -587,39 +581,11 @@ impl AntigravityQueue {
             self.paused = true;
             // 同步冻结其余尚未发送的排队消息及进行中的编辑原件（含原单条手动暂停项），
             // 防止后续单条操作解除 paused 或撤销编辑时顺带放行旧项或掩盖系统失败原因。
-            for other in &mut self.messages {
-                if other.direct {
-                    continue;
-                }
-                if other.id != id
-                    && (other.state.is_empty()
-                        || other.state == "queued"
-                        || (other.state == "paused" && other.manual_paused))
-                {
-                    let was_manual = other.manual_paused;
-                    other.state = "paused".into();
-                    other.manual_paused = false;
-                    if was_manual || other.reason.is_empty() {
-                        other.reason = "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
-                    }
-                }
-            }
-            for edit in self.edits.values_mut() {
-                if edit.state == "editing"
-                    && edit.original.id != id
-                    && (edit.original.state.is_empty()
-                        || edit.original.state == "queued"
-                        || (edit.original.state == "paused" && edit.original.manual_paused))
-                {
-                    let was_manual = edit.original.manual_paused;
-                    edit.original.state = "paused".into();
-                    edit.original.manual_paused = false;
-                    if was_manual || edit.original.reason.is_empty() {
-                        edit.original.reason =
-                            "上一条消息投递失败，队列已暂停；请核对后手动重试".into();
-                    }
-                }
-            }
+            self.freeze_pending_items(
+                Some(id),
+                "上一条消息投递失败，队列已暂停；请核对后手动重试",
+                false,
+            );
             self.revision += 1;
         }
     }
@@ -660,12 +626,8 @@ impl AntigravityQueue {
     /// 用户要求仅暂停当前这一条排队消息，队列中其余项保持正常且不设置整队级 `paused`。
     /// 整队已处于系统暂停或目标项已暂停时幂等返回 `Ok(false)`，不降级系统暂停语义并跳过写盘与广播。
     pub(crate) fn pause_item(&mut self, id: &str) -> Result<bool, ApiError> {
-        let Some(msg) = self.messages.iter_mut().find(|m| !m.direct && m.id == id) else {
-            return Err(ApiError::new(409, "待发送消息已不在队列中"));
-        };
-        if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
-            return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
-        }
+        let idx = self.find_ready_index(id, false, 409)?;
+        let msg = &mut self.messages[idx];
         if !self.paused && (msg.state.is_empty() || msg.state == "queued") {
             msg.state = "paused".into();
             msg.manual_paused = true;
@@ -680,12 +642,8 @@ impl AntigravityQueue {
     /// 绝不修改整队 `paused` 或其他条目；系统/重启/出错暂停项统一返回 409 走原有 `steerQueued` 链路。
     /// 返回 `Ok(true)` 表示发生实际状态变更；已是正常 `queued` 状态返回 `Ok(false)` 幂等跳过写盘与广播。
     pub(crate) fn resume_item(&mut self, id: &str) -> Result<bool, ApiError> {
-        let Some(msg) = self.messages.iter_mut().find(|m| !m.direct && m.id == id) else {
-            return Err(ApiError::new(409, "待发送消息已不在队列中"));
-        };
-        if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
-            return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
-        }
+        let idx = self.find_ready_index(id, false, 409)?;
+        let msg = &mut self.messages[idx];
         if msg.state == "paused" && !msg.manual_paused {
             return Err(ApiError::new(
                 409,
@@ -1427,5 +1385,186 @@ mod tests {
         assert_eq!(normal.state, "queued");
         assert!(!queue.paused);
         assert_eq!(queue.revision, rev_before_normal + 1);
+    }
+
+    #[test]
+    fn freeze_pending_items_matrix() {
+        let cases = [
+            (None, false, "queued-old", "paused", "edit-old", "paused"),
+            (None, true, "新系统原因", "paused", "edit-old", "paused"),
+            (
+                Some("m-ex"),
+                false,
+                "queued-old",
+                "queued",
+                "edit-old",
+                "queued",
+            ),
+            (
+                Some("m-ex"),
+                true,
+                "新系统原因",
+                "queued",
+                "edit-old",
+                "queued",
+            ),
+        ];
+        for (
+            exclude_id,
+            overwrite_message_reason,
+            expect_preset_reason,
+            expect_excluded_msg_state,
+            expect_edit_preset_reason,
+            expect_excluded_edit_state,
+        ) in cases
+        {
+            let mut queue = AntigravityQueue::default();
+            let mut m_preset =
+                queue.enqueue(json!({"prompt":"p1","clientUserMessageId":"m-pre"}), 1);
+            m_preset.reason = "queued-old".into();
+            queue.messages[0] = m_preset;
+            let _ = queue.enqueue(json!({"prompt":"p2","clientUserMessageId":"m-ex"}), 2);
+            let m_man = queue.enqueue(json!({"prompt":"p3","clientUserMessageId":"m-man"}), 3);
+            queue.pause_item(&m_man.id).unwrap();
+            let m_sys = queue.enqueue(json!({"prompt":"p4","clientUserMessageId":"m-sys"}), 4);
+            queue
+                .messages
+                .iter_mut()
+                .find(|m| m.id == m_sys.id)
+                .unwrap()
+                .state = "paused".into();
+            queue
+                .messages
+                .iter_mut()
+                .find(|m| m.id == m_sys.id)
+                .unwrap()
+                .reason = "sys-keep".into();
+            let _ = queue
+                .enqueue_direct(json!({"prompt":"d1","clientUserMessageId":"m-dir"}), 5)
+                .unwrap();
+            queue.edits.insert(
+                "e-pre".into(),
+                QueuedEdit {
+                    original: QueuedMessage {
+                        id: "e-pre-msg".into(),
+                        payload: json!({"prompt":"ep"}),
+                        compact: false,
+                        created_at: 6,
+                        state: "queued".into(),
+                        reason: "edit-old".into(),
+                        manual_paused: false,
+                        direct: false,
+                    },
+                    state: "editing".into(),
+                    result: Value::Null,
+                    fingerprint: None,
+                },
+            );
+            queue.edits.insert(
+                "e-ex".into(),
+                QueuedEdit {
+                    original: QueuedMessage {
+                        id: "m-ex".into(),
+                        payload: json!({"prompt":"eex"}),
+                        compact: false,
+                        created_at: 7,
+                        state: "queued".into(),
+                        reason: String::new(),
+                        manual_paused: false,
+                        direct: false,
+                    },
+                    state: "editing".into(),
+                    result: Value::Null,
+                    fingerprint: None,
+                },
+            );
+
+            queue.freeze_pending_items(exclude_id, "新系统原因", overwrite_message_reason);
+
+            let pre = queue.messages.iter().find(|m| m.id == "m-pre").unwrap();
+            assert_eq!(pre.state, "paused");
+            assert!(!pre.manual_paused);
+            assert_eq!(pre.reason, expect_preset_reason);
+
+            let ex = queue.messages.iter().find(|m| m.id == "m-ex").unwrap();
+            assert_eq!(ex.state, expect_excluded_msg_state);
+
+            let man = queue.messages.iter().find(|m| m.id == "m-man").unwrap();
+            assert_eq!(man.state, "paused");
+            assert!(!man.manual_paused);
+            assert_eq!(man.reason, "新系统原因");
+
+            let sys = queue.messages.iter().find(|m| m.id == "m-sys").unwrap();
+            assert_eq!(sys.state, "paused");
+            assert_eq!(sys.reason, "sys-keep");
+
+            let dir = queue.messages.iter().find(|m| m.id == "m-dir").unwrap();
+            assert_eq!(dir.state, "queued");
+
+            let edit_pre = &queue.edits["e-pre"].original;
+            assert_eq!(edit_pre.state, "paused");
+            assert_eq!(edit_pre.reason, expect_edit_preset_reason);
+            assert_eq!(
+                queue.edits["e-ex"].original.state,
+                expect_excluded_edit_state
+            );
+        }
+    }
+
+    #[test]
+    fn find_ready_index_matrix() {
+        let mut queue = AntigravityQueue::default();
+        queue.messages.push(QueuedMessage {
+            id: "empty-state".into(),
+            payload: json!({"prompt":"e"}),
+            compact: false,
+            created_at: 1,
+            state: String::new(),
+            reason: String::new(),
+            manual_paused: false,
+            direct: false,
+        });
+        let _ = queue.enqueue(json!({"prompt":"q","clientUserMessageId":"queued-1"}), 2);
+        let paused = queue.enqueue(json!({"prompt":"p","clientUserMessageId":"paused-1"}), 3);
+        queue.pause_item(&paused.id).unwrap();
+        let sending = queue.enqueue(json!({"prompt":"s","clientUserMessageId":"sending-1"}), 4);
+        queue.mark_sending(&sending.id).unwrap();
+        queue.messages.push(QueuedMessage {
+            id: "direct-1".into(),
+            payload: json!({"prompt":"d"}),
+            compact: false,
+            created_at: 5,
+            state: "queued".into(),
+            reason: String::new(),
+            manual_paused: false,
+            direct: true,
+        });
+
+        let cases: [(&str, bool, u16, Result<usize, (u16, &str)>); 8] = [
+            ("empty-state", false, 404, Ok(0)),
+            ("queued-1", false, 409, Ok(1)),
+            ("paused-1", true, 404, Ok(2)),
+            ("direct-1", true, 404, Ok(4)),
+            ("direct-1", false, 404, Err((404, "待发送消息已不在队列中"))),
+            ("direct-1", false, 409, Err((409, "待发送消息已不在队列中"))),
+            ("missing", true, 404, Err((404, "待发送消息已不在队列中"))),
+            (
+                "sending-1",
+                true,
+                404,
+                Err((409, "消息送达结果待核对，不能重复发送或编辑")),
+            ),
+        ];
+        for (id, include_direct, missing_status, expected) in cases {
+            let actual = queue.find_ready_index(id, include_direct, missing_status);
+            match (actual, expected) {
+                (Ok(idx), Ok(exp_idx)) => assert_eq!(idx, exp_idx),
+                (Err(err), Err((exp_status, exp_msg))) => {
+                    assert_eq!(err.status_code(), exp_status);
+                    assert_eq!(err.message, exp_msg);
+                }
+                (other, exp) => panic!("unexpected result for {id}: {other:?} vs {exp:?}"),
+            }
+        }
     }
 }

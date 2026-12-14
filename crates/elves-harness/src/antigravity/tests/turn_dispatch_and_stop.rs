@@ -1268,3 +1268,50 @@ async fn send_mode_steer_falls_back_silently_on_restricted_states() {
 
     rt.client.close().await;
 }
+
+#[tokio::test]
+async fn build_queued_steering_fallback_response_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let ag = Antigravity::open_for_test(dir.path()).unwrap();
+    let tid = "antigravity-fallback-matrix";
+    let mut conv = Conversation {
+        backend: antigravity_backend(),
+        id: tid.into(),
+        native_id: "native-fb".into(),
+        history_loaded: true,
+        ..Default::default()
+    };
+    let msg = conv.remote_queue.enqueue(
+        json!({"prompt": "引导降级正文", "clientUserMessageId": "fb-msg-1"}),
+        100,
+    );
+    ag.saved.lock().await.conversations.insert(tid.into(), conv);
+
+    for (want_steer, reason) in [
+        (false, "不应透出"),
+        (true, "当前会话已进入执行中，消息已加入排队"),
+    ] {
+        ag.published_events.lock().unwrap().clear();
+        let resp = ag
+            .build_queued_steering_fallback_response(tid, &msg, want_steer, reason)
+            .await
+            .unwrap();
+        assert_eq!(resp["queued"], true);
+        assert_eq!(resp["queuedMessage"], msg.view(false));
+        assert_eq!(resp["threadId"], tid);
+        if want_steer {
+            assert_eq!(resp["steeringFallback"], true);
+            assert_eq!(resp["steeringFallbackReason"], reason);
+        } else {
+            assert!(resp.get("steeringFallback").is_none());
+            assert!(resp.get("steeringFallbackReason").is_none());
+        }
+        let events = ag.published_events.lock().unwrap();
+        assert!(
+            events.iter().any(|ev| {
+                ev["method"] == "thread/queue/changed" && ev["params"]["threadId"] == tid
+            }),
+            "必须广播 thread/queue/changed"
+        );
+    }
+}

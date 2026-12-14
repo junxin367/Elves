@@ -1475,14 +1475,9 @@ impl Antigravity {
         guard_slot.take();
         lifecycle_slot.take();
         if let Some((promoted_msg, reason)) = direct_promoted {
-            crate::send_timing::set_delivery_state("queued");
-            self.queue_changed(id).await;
-            let mut snap = self.queue(id).await?;
-            snap["queued"] = json!(true);
-            snap["queuedMessage"] = promoted_msg.view(false);
-            snap["steeringFallback"] = json!(true);
-            snap["steeringFallbackReason"] = json!(reason);
-            return Ok(snap);
+            return self
+                .build_queued_steering_fallback_response(id, &promoted_msg, true, &reason)
+                .await;
         }
         if (!msg.direct || direct_visible_unknown)
             && self
@@ -2449,6 +2444,26 @@ impl Antigravity {
         Ok(Some(snap))
     }
 
+    /// 统一构造排队或引导降级为排队的响应载荷，并同步设置 `send_timing` 送达状态与广播队列变更。
+    pub(super) async fn build_queued_steering_fallback_response(
+        &self,
+        id: &str,
+        msg: &queue::QueuedMessage,
+        want_steer: bool,
+        steering_fallback_reason: &str,
+    ) -> anyhow::Result<Value> {
+        crate::send_timing::set_delivery_state("queued");
+        self.queue_changed(id).await;
+        let mut snap = self.queue(id).await?;
+        snap["queued"] = json!(true);
+        snap["queuedMessage"] = msg.view(false);
+        if want_steer {
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(steering_fallback_reason);
+        }
+        Ok(snap)
+    }
+
     /// 用户拍板（OPT-003，2026-12-08）：Antigravity 执行中根据 `sendMode` 决定走排队还是直接引导：
     /// - `want_steer == false`：沿用原入队路径；
     /// - `want_steer == true`：若处于压缩、待处理审批/问答、被动唤醒异步续跑或已知 agy < 1.5.0，静默自动降级为入队（前端不弹顶部提示）；
@@ -2519,14 +2534,10 @@ impl Antigravity {
         let direct_msg = match outcome {
             Ok(msg) => msg,
             Err((msg, reason)) => {
-                crate::send_timing::set_delivery_state("queued");
-                self.queue_changed(id).await;
-                let mut snap = self.queue(id).await?;
-                snap["queued"] = json!(true);
-                snap["queuedMessage"] = msg.view(false);
-                snap["steeringFallback"] = json!(true);
-                snap["steeringFallbackReason"] = json!(reason);
-                return Ok(Some(snap));
+                return Ok(Some(
+                    self.build_queued_steering_fallback_response(id, &msg, true, reason)
+                        .await?,
+                ));
             }
         };
         if !direct_msg.direct {

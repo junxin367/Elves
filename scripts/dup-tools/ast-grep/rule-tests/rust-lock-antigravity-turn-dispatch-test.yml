@@ -5,3 +5,5 @@ valid:
 invalid:
   - 'async fn defer_message_while_active() {}'
   - 'pub(super) async fn defer_message_while_active() {}'
+  - 'async fn build_queued_steering_fallback_response() {}'
+  - 'pub(super) async fn build_queued_steering_fallback_response() {}'
