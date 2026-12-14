@@ -1,0 +1,9 @@
+id: rust-lock-paths
+valid:
+  - 'use crate::paths::is_cargo_test_executable;'
+  - 'fn check(path: &std::path::Path) -> bool { crate::paths::is_cargo_test_executable(path) }'
+  - 'fn is_cargo_test_executable_path(path: &std::path::Path) -> bool { false }'
+invalid:
+  - 'fn is_cargo_test_executable(path: &std::path::Path) -> bool { false }'
+  - 'pub(crate) fn is_cargo_test_executable(path: &Path) -> bool { false }'
+  - 'fn outer() { fn is_cargo_test_executable(path: &Path) -> bool { false } }'

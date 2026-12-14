@@ -295,6 +295,43 @@ pub fn state_dir_redirected() -> bool {
     )
 }
 
+/// 判断路径是否是 Cargo 编译出的测试可执行文件，供诊断日志与压缩缓存快照在测试未显式重定向状态目录时跳过写入真实用户目录。
+///
+/// 判定规则：文件名形如 `<名称>-<16 位十六进制哈希>`，并位于以下两种产物布局之一：
+/// - 旧布局 `target/<配置>/deps/<名称>-<哈希>`（本机 Rust 1.95 仍是这种）；
+/// - 新布局 `target/<配置>/build/<包名>/<哈希>/out/<名称>-<哈希>`，哈希目录与文件名中的哈希相同。2026-11-29 main 推送的
+///   测试工作流用最新稳定版 Rust 1.100.1，测试程序就在这里；只认旧布局时守卫失效，测试会重新写用户真实日志。
+///
+/// 只看路径形态，不依赖环境变量（Cargo 运行 `cargo run` 时也会设置同样的变量，无法区分）。
+pub(crate) fn is_cargo_test_executable(path: &Path) -> bool {
+    let Some(hash) = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-'))
+        .map(|(_, hash)| hash)
+        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let mut directories = path.ancestors().skip(1).map(|directory| {
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    });
+    match directories.next() {
+        Some("deps") => true,
+        Some("out") => {
+            directories.next() == Some(hash)
+                && directories
+                    .next()
+                    .is_some_and(|package| !package.is_empty())
+                && directories.next() == Some("build")
+        }
+        _ => false,
+    }
+}
+
 pub fn set_app_state_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     APP_STATE_DIR_FOR_TESTS
         .get_or_init(|| Mutex::new(None))
@@ -469,5 +506,123 @@ mod tests {
             Some(isolated.as_os_str())
         ));
         assert!(is_state_dir_redirected_with(true, None));
+    }
+
+    #[test]
+    fn is_cargo_test_executable_matches_legacy_and_modern_layouts_only() {
+        let build = |directory: &[&str], file: &str| -> PathBuf {
+            directory
+                .iter()
+                .fold(PathBuf::from("target"), |path, part| path.join(part))
+                .join(file)
+        };
+        for (path, expected) in [
+            // 旧 deps/ 布局（16 位小写/大写 hex、带扩展名与无扩展名、名称含多个连字符）
+            (
+                build(&["debug", "deps"], "elves_core-5de0ffce51a6dcf8.exe"),
+                true,
+            ),
+            (
+                build(&["release", "deps"], "protocol_proxy-0123456789ABCDEF"),
+                true,
+            ),
+            (
+                build(&["debug", "deps"], "compaction-cache-0123456789abcdef.exe"),
+                true,
+            ),
+            // 新 build/<pkg>/<hash>/out/ 布局
+            (
+                build(
+                    &["debug", "build", "elves-core", "245b699619d6b9ff", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                true,
+            ),
+            (
+                build(
+                    &[
+                        "release",
+                        "build",
+                        "elves-harness",
+                        "0123456789abcdef",
+                        "out",
+                    ],
+                    "elves_harness-0123456789abcdef",
+                ),
+                true,
+            ),
+            // 15 位 / 17 位 hex、非法字符、无哈希后缀
+            (
+                build(&["debug", "deps"], "elves_core-5de0ffce51a6dcf.exe"),
+                false,
+            ),
+            (
+                build(&["debug", "deps"], "elves_core-5de0ffce51a6dcf89.exe"),
+                false,
+            ),
+            (
+                build(&["debug", "deps"], "elves_core-5de0ffce51a6dcfg.exe"),
+                false,
+            ),
+            (build(&["debug", "deps"], "elves_core.exe"), false),
+            (
+                build(
+                    &["debug", "build", "elves-core", "245b699619d6b9ff", "out"],
+                    "helper-tool.exe",
+                ),
+                false,
+            ),
+            // 哈希目录不匹配或缺少 build 上级目录
+            (
+                build(
+                    &["debug", "build", "elves-core", "0123456789abcdef", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            (
+                build(
+                    &["debug", "elves-core", "245b699619d6b9ff", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            // 空 package 名（缺少包目录或包目录段为根/空路径）
+            (
+                PathBuf::from(
+                    "target/debug/build//245b699619d6b9ff/out/elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            (
+                build(
+                    &["debug", "build", "245b699619d6b9ff", "out"],
+                    "elves_core-245b699619d6b9ff.exe",
+                ),
+                false,
+            ),
+            (
+                PathBuf::from("245b699619d6b9ff/out/elves_core-245b699619d6b9ff.exe"),
+                false,
+            ),
+            (
+                PathBuf::from("/245b699619d6b9ff/out/elves_core-245b699619d6b9ff.exe"),
+                false,
+            ),
+            // 普通二进制路径
+            (build(&["release"], "elves.exe"), false),
+            (build(&["debug"], "elves_core-5de0ffce51a6dcf8.exe"), false),
+            (Path::new("Elves").join("elves-0123456789abcdef.exe"), false),
+        ] {
+            assert_eq!(
+                is_cargo_test_executable(&path),
+                expected,
+                "{}",
+                path.display()
+            );
+        }
+
+        let current = std::env::current_exe().expect("current test executable");
+        assert!(is_cargo_test_executable(&current), "{}", current.display());
     }
 }

@@ -369,39 +369,11 @@ fn snapshot_write_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn is_cargo_test_executable(path: &Path) -> bool {
-    let Some(hash) = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once('-'))
-        .map(|(_, hash)| hash)
-        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    else {
-        return false;
-    };
-    let mut directories = path.ancestors().skip(1).map(|directory| {
-        directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("")
-    });
-    match directories.next() {
-        Some("deps") => true,
-        Some("out") => {
-            directories.next() == Some(hash)
-                && directories
-                    .next()
-                    .is_some_and(|package| !package.is_empty())
-                && directories.next() == Some("build")
-        }
-        _ => false,
-    }
-}
-
 fn skip_default_state_dir_for_unconfigured_test() -> bool {
     static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
-    let test_executable = *TEST_EXECUTABLE
-        .get_or_init(|| std::env::current_exe().is_ok_and(|path| is_cargo_test_executable(&path)));
+    let test_executable = *TEST_EXECUTABLE.get_or_init(|| {
+        std::env::current_exe().is_ok_and(|path| crate::paths::is_cargo_test_executable(&path))
+    });
     test_executable && !crate::paths::state_dir_redirected()
 }
 
