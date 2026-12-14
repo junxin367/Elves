@@ -31,7 +31,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 当前 Unix 毫秒/秒级时间戳、SHA-256 十六进制、文件占用/锁定 IO 错误判定、文件修改时间读取、UTF-8 字节边界安全截断、规范小写连字符 UUID 校验、命令行引号分词、JSON 非负安全整数校验 | `rust-lock-elves-core` | `crates/elves-core/src/lib.rs`：`now_ms`、`now_ms_i64`、`unix_now_seconds`、`sha256_hex`、`is_file_locked_error`、`file_modified_time`、`metadata_mtime_nanos`、`truncate_to_utf8_byte_limit`、`is_canonical_uuid`、`command_line_tokens`、`valid_safe_int`（附 `MAX_SAFE_INTEGER` 常量；同时锁定已删除旧名 `is_locked_io_error`、`modified_ns`、`truncate_for_diagnostic_summary`、`parse_cmdline_tokens`、`valid_json_int` 防复活；两份 `build.rs` 在构建脚本阶段不能依赖 elves-core，保留各自的 `sha256_hex`） |
 | Windows UTF-16 空终止编码 | `rust-lock-windows-integration` | `crates/elves-core/src/windows_integration.rs`：`wide_null` |
 | Elves 原生外观 RGB 线性混色 | `rust-lock-elves-appearance` | `apps/elves/src-tauri/src/appearance.rs`：`blend` |
-| Cargo 测试可执行文件识别 | `rust-lock-paths` | `crates/elves-core/src/paths.rs`：`is_cargo_test_executable` |
+| Cargo 测试可执行文件识别与未配置测试跳过默认状态目录判定 | `rust-lock-paths` | `crates/elves-core/src/paths.rs`：`is_cargo_test_executable`、`skip_default_state_dir_for_unconfigured_test`（同时锁定已删除旧名 `skip_unconfigured_test_write` 防复活） |
 | Codex CLI 版本解析与比较链 | `rust-lock-cli-wrapper` | `crates/elves-core/src/cli_wrapper.rs`：`parse_codex_cli_version`、`compare_codex_versions`、`compare_numeric_components`、`compare_prerelease`、`compare_version_identifiers`（附 `CodexCliVersion`） |
 | Codex 绝对项目根路径规范化去重 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root` |
 | HTTP 实体标识校验 | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |

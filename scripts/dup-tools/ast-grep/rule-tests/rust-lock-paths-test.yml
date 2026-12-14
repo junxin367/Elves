@@ -1,9 +1,17 @@
 id: rust-lock-paths
 valid:
   - 'use crate::paths::is_cargo_test_executable;'
+  - 'use crate::paths::skip_default_state_dir_for_unconfigured_test;'
   - 'fn check(path: &std::path::Path) -> bool { crate::paths::is_cargo_test_executable(path) }'
+  - 'fn should_skip(explicit_path: bool) -> bool { !explicit_path && crate::paths::skip_default_state_dir_for_unconfigured_test() }'
   - 'fn is_cargo_test_executable_path(path: &std::path::Path) -> bool { false }'
+  - 'fn skip_default_state_dir_for_unconfigured_test_guard() -> bool { false }'
+  - 'fn skip_unconfigured_test_write_helper(explicit_path: bool) -> bool { !explicit_path }'
 invalid:
   - 'fn is_cargo_test_executable(path: &std::path::Path) -> bool { false }'
   - 'pub(crate) fn is_cargo_test_executable(path: &Path) -> bool { false }'
   - 'fn outer() { fn is_cargo_test_executable(path: &Path) -> bool { false } }'
+  - 'fn skip_default_state_dir_for_unconfigured_test() -> bool { false }'
+  - 'pub(crate) fn skip_default_state_dir_for_unconfigured_test() -> bool { false }'
+  - 'fn skip_unconfigured_test_write(explicit_path: bool) -> bool { !explicit_path }'
+  - 'pub(crate) fn skip_unconfigured_test_write(explicit_path: bool) -> bool { !explicit_path }'

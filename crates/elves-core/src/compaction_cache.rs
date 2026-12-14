@@ -369,14 +369,6 @@ fn snapshot_write_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn skip_default_state_dir_for_unconfigured_test() -> bool {
-    static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
-    let test_executable = *TEST_EXECUTABLE.get_or_init(|| {
-        std::env::current_exe().is_ok_and(|path| crate::paths::is_cargo_test_executable(&path))
-    });
-    test_executable && !crate::paths::state_dir_redirected()
-}
-
 fn service_lock_is_held(state_dir: &Path) -> bool {
     let lock_path = state_dir.join(PROXY_SERVICE_LOCK_FILE);
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
@@ -502,7 +494,7 @@ fn persist_countdown_snapshot_if_owner(state_dir: &Path, fallback_updated_at_ms:
 }
 
 fn persist_default_countdown_snapshot(updated_at_ms: u64) {
-    if skip_default_state_dir_for_unconfigured_test() {
+    if crate::paths::skip_default_state_dir_for_unconfigured_test() {
         return;
     }
     let state_dir = crate::paths::default_app_state_dir();
@@ -551,7 +543,7 @@ pub(crate) fn session_expiry(session_identity: &str) -> Option<SessionCacheExpir
     if in_process.is_some() {
         return in_process;
     }
-    if skip_default_state_dir_for_unconfigured_test() {
+    if crate::paths::skip_default_state_dir_for_unconfigured_test() {
         return None;
     }
     // 独立 `--proxy-service` 架构下 Harness 与代理位于不同进程，进程内无记录时从状态目录快照兜底读取。

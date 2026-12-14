@@ -332,6 +332,23 @@ pub(crate) fn is_cargo_test_executable(path: &Path) -> bool {
     }
 }
 
+fn skip_default_state_dir_for_unconfigured_test_with(
+    test_executable: bool,
+    state_dir_redirected: bool,
+) -> bool {
+    test_executable && !state_dir_redirected
+}
+
+/// 判断当前进程是否属于未显式重定向默认状态目录的 Cargo 测试可执行文件。
+/// 供诊断日志与压缩缓存快照复用，避免测试在未指定落点（`set_app_state_dir_for_tests` 或 `ELVES_STATE_DIR`）时
+/// 读写用户真实状态目录。
+pub(crate) fn skip_default_state_dir_for_unconfigured_test() -> bool {
+    static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
+    let test_executable = *TEST_EXECUTABLE
+        .get_or_init(|| std::env::current_exe().is_ok_and(|path| is_cargo_test_executable(&path)));
+    skip_default_state_dir_for_unconfigured_test_with(test_executable, state_dir_redirected())
+}
+
 pub fn set_app_state_dir_for_tests(path: Option<PathBuf>) -> Option<PathBuf> {
     APP_STATE_DIR_FOR_TESTS
         .get_or_init(|| Mutex::new(None))
@@ -624,5 +641,34 @@ mod tests {
 
         let current = std::env::current_exe().expect("current test executable");
         assert!(is_cargo_test_executable(&current), "{}", current.display());
+    }
+
+    #[test]
+    fn skip_default_state_dir_for_unconfigured_test_guards_unredirected_tests_only() {
+        let isolated = OsStr::new("/tmp/elves-isolated-state");
+        for (test_executable, test_override, explicit_env, expected) in [
+            (true, false, None, true),
+            (true, false, Some(OsStr::new("")), true),
+            (true, true, None, false),
+            (true, false, Some(isolated), false),
+            (true, true, Some(isolated), false),
+            (false, false, None, false),
+            (false, false, Some(OsStr::new("")), false),
+            (false, true, None, false),
+            (false, false, Some(isolated), false),
+        ] {
+            let redirected = is_state_dir_redirected_with(test_override, explicit_env);
+            assert_eq!(
+                skip_default_state_dir_for_unconfigured_test_with(test_executable, redirected),
+                expected,
+                "test_executable={test_executable}, test_override={test_override}, explicit_env={explicit_env:?}"
+            );
+        }
+
+        // 当前进程是 cargo test 可执行文件，结果必须严格与 !state_dir_redirected() 一致。
+        assert_eq!(
+            skip_default_state_dir_for_unconfigured_test(),
+            !state_dir_redirected()
+        );
     }
 }

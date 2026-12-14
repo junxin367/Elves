@@ -68,18 +68,6 @@ struct DiagnosticRecord {
     detail: Value,
 }
 
-/// 用户要求日志只反映真实运行：单元测试里伪造的发送失败、占用释放、宿主不可用等事件曾大量写进用户真实的
-/// `elves.log`，被当成线上异常（2026-11-25 实测同一份日志里有十余个测试进程的记录）。
-/// 测试可执行文件没有显式指定落点（实例注入 `DiagnosticLogger::with_path`、`set_app_state_dir_for_tests`、
-/// `ELVES_STATE_DIR`）时不写默认状态目录；需要核对日志内容的测试仍指向自己的临时文件。
-fn skip_unconfigured_test_write(explicit_path: bool) -> bool {
-    static TEST_EXECUTABLE: OnceLock<bool> = OnceLock::new();
-    let test_executable = *TEST_EXECUTABLE.get_or_init(|| {
-        std::env::current_exe().is_ok_and(|path| crate::paths::is_cargo_test_executable(&path))
-    });
-    test_executable && !explicit_path && !crate::paths::state_dir_redirected()
-}
-
 pub fn append_diagnostic_log(event: &str, detail: impl Serialize) -> std::io::Result<()> {
     append_diagnostic_log_with_mode(None, event, detail, false)
 }
@@ -96,7 +84,11 @@ fn append_diagnostic_log_with_mode(
     synchronous: bool,
 ) -> std::io::Result<()> {
     let explicit_path = configured_path.is_some();
-    if skip_unconfigured_test_write(explicit_path) {
+    // 用户要求日志只反映真实运行：单元测试里伪造的发送失败、占用释放、宿主不可用等事件曾大量写进用户真实的
+    // `elves.log`，被当成线上异常（2026-11-25 实测同一份日志里有十余个测试进程的记录）。
+    // 测试可执行文件没有显式指定落点（实例注入 `DiagnosticLogger::with_path`、`set_app_state_dir_for_tests`、
+    // `ELVES_STATE_DIR`）时不写默认状态目录；需要核对日志内容的测试仍指向自己的临时文件。
+    if !explicit_path && crate::paths::skip_default_state_dir_for_unconfigured_test() {
         return Ok(());
     }
     let path = configured_path.unwrap_or_else(diagnostic_log_path);
