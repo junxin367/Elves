@@ -37,35 +37,6 @@ fn is_valid_job_id(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn parse_cmdline_tokens(command_line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut has_token = false;
-    for ch in command_line.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                has_token = true;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if has_token {
-                    tokens.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                current.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if has_token {
-        tokens.push(current);
-    }
-    tokens
-}
-
 #[cfg(windows)]
 fn process_table() -> HashMap<u32, (u32, String, u32)> {
     elves_core::windows_integration::enumerate_processes()
@@ -114,7 +85,7 @@ fn owned_by_markers(
         if !text_markers.is_empty()
             && let Some(cmd) = elves_core::windows_integration::query_process_command_line(pid)
         {
-            let tokens = parse_cmdline_tokens(&cmd);
+            let tokens = elves_core::command_line_tokens(&cmd);
             let exe_is_elves = table
                 .get(&pid)
                 .is_some_and(|(_, exe, _)| exe.eq_ignore_ascii_case("elves.exe"));

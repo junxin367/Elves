@@ -21,6 +21,9 @@ valid:
   - 'fn valid_batch(id: &str) -> bool { elves_core::is_canonical_uuid(id) }'
   - 'use elves_core::is_canonical_uuid;'
   - 'fn is_canonical_uuid_label() -> bool { false }'
+  - 'fn split_cmd(cmd: &str) -> Vec<String> { elves_core::command_line_tokens(cmd) }'
+  - 'use elves_core::command_line_tokens;'
+  - 'fn command_line_tokens_label() -> Vec<String> { Vec::new() }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -39,3 +42,6 @@ invalid:
   - 'fn modified_ns(meta: &std::fs::Metadata) -> u128 { 0 }'
   - 'fn is_canonical_uuid(id: &str) -> bool { false }'
   - 'pub fn is_canonical_uuid(id: &str) -> bool { false }'
+  - 'fn command_line_tokens(command_line: &str) -> Vec<String> { Vec::new() }'
+  - 'pub fn command_line_tokens(command_line: &str) -> Vec<String> { Vec::new() }'
+  - 'fn parse_cmdline_tokens(command_line: &str) -> Vec<String> { Vec::new() }'

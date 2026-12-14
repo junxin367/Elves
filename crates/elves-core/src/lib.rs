@@ -111,6 +111,41 @@ pub fn is_canonical_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id)
 }
 
+/// 按空白字符拆分命令行字符串，支持双引号包裹含空白的参数：
+/// - 空串或纯空白返回空 `Vec`；
+/// - 成对空引号 `""` 会产生一个空字符串 token；
+/// - 保留双引号内部的全部空白字符，双引号本身不保留；
+/// - 未闭合双引号持续收集至输入末尾；
+/// - 反斜杠按普通字符处理，不执行转义。
+pub fn command_line_tokens(command_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in command_line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -134,8 +169,9 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        file_modified_time, is_canonical_uuid, is_file_locked_error, metadata_mtime_nanos, now_ms,
-        now_ms_i64, sha256_hex, truncate_to_utf8_byte_limit, unix_now_seconds,
+        command_line_tokens, file_modified_time, is_canonical_uuid, is_file_locked_error,
+        metadata_mtime_nanos, now_ms, now_ms_i64, sha256_hex, truncate_to_utf8_byte_limit,
+        unix_now_seconds,
     };
     use std::io;
 
@@ -268,5 +304,54 @@ mod common_util_tests {
         assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000g"));
         assert!(!is_canonical_uuid(" 550e8400-e29b-41d4-a716-446655440000 "));
         assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000"));
+    }
+
+    #[test]
+    fn command_line_tokens_splits_quotes_whitespace_and_literal_backslashes() {
+        // 空串与纯空白返回空 Vec
+        assert!(command_line_tokens("").is_empty());
+        assert!(command_line_tokens("   \t\r\n  ").is_empty());
+
+        // 带空格的引号路径与普通参数，以及连续多空白分隔
+        assert_eq!(
+            command_line_tokens(
+                "  \"C:\\Program Files\\Elves\\elves.exe\"   --harness-service\t\n--port=45223  "
+            ),
+            vec![
+                r"C:\Program Files\Elves\elves.exe",
+                "--harness-service",
+                "--port=45223",
+            ]
+        );
+
+        // 引号内保留首尾与连续空白
+        assert_eq!(
+            command_line_tokens(r#"cmd "  inner   spaces  " tail"#),
+            vec!["cmd", "  inner   spaces  ", "tail"]
+        );
+
+        // 成对空引号 "" 产生空字符串 token
+        assert_eq!(command_line_tokens(r#""""#), vec![""]);
+        assert_eq!(
+            command_line_tokens(r#"elves.exe "" --flag """#),
+            vec!["elves.exe", "", "--flag", ""]
+        );
+
+        // 未闭合引号收尾至末尾
+        assert_eq!(
+            command_line_tokens(r#"elves.exe "unterminated arg   with spaces"#),
+            vec!["elves.exe", "unterminated arg   with spaces"]
+        );
+        assert_eq!(command_line_tokens(r#"""#), vec![""]);
+
+        // 反斜杠按普通字符处理，不转义引号也不转义自身
+        assert_eq!(
+            command_line_tokens(r#""C:\Program Files\Elves\" --flag a\\b"#),
+            vec![r"C:\Program Files\Elves\", "--flag", r"a\\b"]
+        );
+        assert_eq!(
+            command_line_tokens(r#"prefix\"quoted value" next"#),
+            vec![r"prefix\quoted value", "next"]
+        );
     }
 }

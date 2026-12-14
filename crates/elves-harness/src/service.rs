@@ -360,37 +360,8 @@ const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     "--launch-unelevated",
 ];
 
-fn command_line_tokens(command_line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut has_token = false;
-    for ch in command_line.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                has_token = true;
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if has_token {
-                    tokens.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                current.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if has_token {
-        tokens.push(current);
-    }
-    tokens
-}
-
 fn command_line_has_flag(command_line: &str, flag: &str) -> bool {
-    command_line_tokens(command_line)
+    elves_core::command_line_tokens(command_line)
         .iter()
         .skip(1)
         .any(|token| {
