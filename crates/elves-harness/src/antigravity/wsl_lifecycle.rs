@@ -245,21 +245,6 @@ fn find_utf16le_start(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn decode_utf16le_bytes(body: &[u8]) -> String {
-    let body = if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
-        &body[2..]
-    } else {
-        body
-    };
-    let units: Vec<u16> = body
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    String::from_utf16_lossy(&units)
-        .trim_start_matches('\u{feff}')
-        .to_owned()
-}
-
 /// 解码 `wsl.exe` 的 `stdout`/`stderr` 原始字节：
 /// - 准确识别带 BOM (`0xFF 0xFE`)、无 BOM 及奇偏移/UTF-8 混合前缀后的 UTF-16LE（如 `\0W\0s\0l\0/\0S\0e\0r\0v\0i\0c\0e\0/...`）；
 /// - 其余内容安全回退 UTF-8 lossy；
@@ -269,7 +254,7 @@ pub(crate) fn decode_wsl_output(bytes: &[u8]) -> String {
         return String::new();
     }
     let raw = if let Some(offset) = find_utf16le_start(bytes) {
-        let utf16_part = decode_utf16le_bytes(&bytes[offset..]);
+        let utf16_part = crate::wsl_python::decode_utf16le_bytes(&bytes[offset..]);
         if offset == 0 {
             utf16_part
         } else {

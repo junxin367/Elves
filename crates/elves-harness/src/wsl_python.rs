@@ -325,6 +325,20 @@ fn is_likely_utf16le(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_err() || le_ascii_pairs.saturating_mul(2) >= total_pairs
 }
 
+/// 将 UTF-16LE 字节切片解码为字符串：
+/// 剥离可选前导 UTF-16LE BOM（`0xFF 0xFE`）及解码后的前导 `\u{feff}`，
+/// 按 2 字节小端配对解码（忽略奇数长度末尾孤字节），保留末尾 `\0`。
+pub(crate) fn decode_utf16le_bytes(body: &[u8]) -> String {
+    let body = body.strip_prefix(&[0xFF, 0xFE]).unwrap_or(body);
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_start_matches('\u{feff}')
+        .to_owned()
+}
+
 /// 解码 `wsl.exe` 及其内部 Linux 进程输出：
 /// 自动识别带 BOM 或无 BOM 的 UTF-16LE `wsl.exe` 系统报错（如 `Wsl/Service/WSAENOBUFS`），
 /// 否则按 UTF-8 lossy 解码，避免异常信息乱码或静默丢失。
@@ -333,15 +347,9 @@ pub(crate) fn decode_wsl_text(bytes: &[u8]) -> String {
         return String::new();
     }
     if is_likely_utf16le(bytes) {
-        let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
-        let units: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units)
-            .trim_start_matches('\u{feff}')
+        return decode_utf16le_bytes(bytes)
             .trim_end_matches('\0')
-            .to_owned();
+            .to_string();
     }
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     String::from_utf8_lossy(body)
@@ -1237,6 +1245,59 @@ mod tests {
         );
         assert_eq!(CACHED.encode_payload(req), payload);
         assert_eq!(CACHED.encode_payload(req), payload);
+    }
+
+    #[test]
+    fn decode_utf16le_bytes_handles_bom_nul_and_odd_length() {
+        let encode = |text: &str, with_bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if with_bom {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        };
+
+        // 1) 空切片与单字节奇数边界
+        assert_eq!(decode_utf16le_bytes(b""), "");
+        assert_eq!(decode_utf16le_bytes(&[0x41]), "");
+        assert_eq!(decode_utf16le_bytes(&[0xFF, 0xFE]), "");
+        assert_eq!(decode_utf16le_bytes(&[0xFF, 0xFE, 0x41]), "");
+
+        // 2) 带 BOM 与重复前导 BOM 均被剥离
+        let with_bom = encode("Wsl/Service/WSAENOBUFS 内存不足", true);
+        assert_eq!(
+            decode_utf16le_bytes(&with_bom),
+            "Wsl/Service/WSAENOBUFS 内存不足"
+        );
+        let double_bom = encode("\u{feff}ok", true);
+        assert_eq!(decode_utf16le_bytes(&double_bom), "ok");
+
+        // 3) 无 BOM 解码（含中英混合）
+        let no_bom = encode("错误代码: Wsl/E_ABORT", false);
+        assert_eq!(decode_utf16le_bytes(&no_bom), "错误代码: Wsl/E_ABORT");
+
+        // 4) 保留末尾 \0，而 decode_wsl_text 负责裁剪末尾 \0
+        let trailing_nul_with_bom = encode("Wsl/OK\0\0", true);
+        assert_eq!(decode_utf16le_bytes(&trailing_nul_with_bom), "Wsl/OK\0\0");
+        assert_eq!(decode_wsl_text(&trailing_nul_with_bom), "Wsl/OK");
+
+        let trailing_nul_no_bom = encode("Wsl/OK\0", false);
+        assert_eq!(decode_utf16le_bytes(&trailing_nul_no_bom), "Wsl/OK\0");
+        assert_eq!(decode_wsl_text(&trailing_nul_no_bom), "Wsl/OK");
+
+        // 5) 奇数长度尾部孤字节安全忽略，不 panic
+        let mut odd_with_bom = encode("abc中文", true);
+        odd_with_bom.push(0x7F);
+        assert_eq!(decode_utf16le_bytes(&odd_with_bom), "abc中文");
+        assert_eq!(decode_wsl_text(&odd_with_bom), "abc中文");
+
+        let mut odd_no_bom = encode("Wsl/OK", false);
+        odd_no_bom.push(0x42);
+        assert_eq!(decode_utf16le_bytes(&odd_no_bom), "Wsl/OK");
+        assert_eq!(decode_wsl_text(&odd_no_bom), "Wsl/OK");
     }
 
     #[test]

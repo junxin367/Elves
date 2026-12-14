@@ -1,0 +1,10 @@
+id: rust-lock-wsl-python
+valid:
+  - 'use crate::wsl_python::decode_utf16le_bytes;'
+  - 'fn decode(bytes: &[u8]) -> String { crate::wsl_python::decode_utf16le_bytes(bytes) }'
+  - 'fn decode_utf16le_bytes_for_test(body: &[u8]) -> String { String::new() }'
+invalid:
+  - 'fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() }'
+  - 'pub(crate) fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() }'
+  - 'pub fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() }'
+  - 'fn outer() { fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() } }'
