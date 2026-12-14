@@ -175,3 +175,27 @@ export function resolveMessageSkillPath(value, { decodeUri = false } = {}) {
 export function isLocalSkillReferenceHref(href) {
   return LOCAL_SKILL_REF_SLASH_UNC_RE.test(String(href ?? "").trim());
 }
+
+/**
+ * 统一格式化 Skill 展示名（供编辑区、ProseMirror 标签、斜杠菜单、消息气泡与工具卡片共用）：
+ * 优先取不同于 name 的 displayName，否则将技能名按冒号与连字符分段首字母大写。
+ *
+ * @param {{ name?: unknown, displayName?: unknown } | null | undefined} skill
+ * @returns {string}
+ */
+export function skillVisibleName(skill) {
+  const name = String(skill?.name || "").trim();
+  const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
+  if (displayName && displayName !== name) return displayName;
+  if (!name) return "";
+  return name
+    .split(":")
+    .map(part =>
+      part
+        .split("-")
+        .filter(Boolean)
+        .map(word => word[0].toLocaleUpperCase() + word.slice(1))
+        .join(" "),
+    )
+    .join(": ");
+}

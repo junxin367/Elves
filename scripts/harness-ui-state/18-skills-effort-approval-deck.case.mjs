@@ -8,7 +8,7 @@ import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { validateStaticArchitectureContracts } from "../check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { localFileReference } from "../../assets/harness/file-reference.js";
-import { decodeLocalSkillUri, resolveMessageSkillPath } from "../../assets/harness/skill-path.js";
+import { decodeLocalSkillUri, resolveMessageSkillPath, skillVisibleName } from "../../assets/harness/skill-path.js";
 import { Marked, marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
 
 const noop = () => {};
@@ -536,6 +536,16 @@ async function verifyCodexSkillMarkdownAndIntegration(rules) {
     "decodeLocalSkillUri 必须剥离 file://localhost/ 主机名并归一化 Windows 盘符路径",
   );
   assert.equal(resolveMessageSkillPath("file://evil.example/share/demo/SKILL.md"), null, "必须拒绝非 localhost/wsl 的远程 file:// 共享主机");
+  for (const [input, expected] of [
+    [{ name: "open-item", displayName: "自定义名称" }, "自定义名称"],
+    [{ name: "open-item", displayName: "  自定义名称  " }, "自定义名称"],
+    [{ name: "open-item", displayName: "open-item" }, "Open Item"],
+    [{ name: "plugin:sub-cmd--name" }, "Plugin: Sub Cmd Name"],
+    [{ name: "  " }, ""],
+    [null, ""],
+  ]) {
+    assert.equal(skillVisibleName(input), expected, "skill-path.js::skillVisibleName 须统一格式化展示名与边界输入");
+  }
 
   // local-files.js openSkillFile 行为：绕过 Markdown URL 解码、归一化 \\?\ 并严格校验 SKILL.md 与归属
   await withHarnessMocks(
@@ -574,7 +584,6 @@ async function verifyCodexSkillMarkdownAndIntegration(rules) {
       coreActions: { loadPaneSkillChoices: noop, loadSidebar: noop, loadSkillChoices: noop, mutate: noop },
       paneRegistry: { readMainSessionState: () => ({ selectedId: "t-uc" }) },
       coreState: { session: { device: { id: "d1" } } },
-      promptEditor: { skillVisibleName: s => s?.displayName || s?.name || "" },
       windowedTranscript: {
         WINDOW_MODES: { LIVE_TAIL: "live-tail" },
         textFromParts: parts =>

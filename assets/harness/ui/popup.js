@@ -494,6 +494,23 @@ function syncPopupSearch(popup) {
   }
   return restoreFocus;
 }
+// 主菜单与子菜单原位 DOM 复用防 hover 闪烁共用的 12 项基础展示字段签名。
+export function buildPopupChoiceBaseSignature(option) {
+  return [
+    option.value ?? option.label,
+    option.label || "",
+    option.accessibleLabel ?? null,
+    option.description || "",
+    option.descriptionPlacement || "below",
+    option.icon || "",
+    option.iconKey ?? null,
+    typeof option.renderIcon === "function",
+    option.shortcut || "",
+    option.ariaKeyShortcuts || "",
+    option.disabled === true,
+    option.danger === true,
+  ];
+}
 export function renderPopup({ skipUnchanged = false } = {}) {
   if (!activePopup) return;
   const searchFocusRemoved = syncPopupSearch(activePopup);
@@ -529,19 +546,8 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     hasHeader,
     hasFooter,
     choices.map(option => [
-      option.value ?? option.label,
-      option.label || "",
-      option.accessibleLabel ?? null,
+      ...buildPopupChoiceBaseSignature(option),
       option.title || "",
-      option.description || "",
-      option.descriptionPlacement || "below",
-      option.icon || "",
-      option.iconKey ?? null,
-      typeof option.renderIcon === "function",
-      option.shortcut || "",
-      option.ariaKeyShortcuts || "",
-      option.disabled === true,
-      option.danger === true,
       option.separatorBefore === true,
       option.groupLabel ?? "",
       option.role ?? "",
@@ -1000,23 +1006,7 @@ async function loadPopupSubmenu(popup, submenu, { force = false } = {}) {
 
 function renderPopupSubmenu(popup, submenu, choices, { skipUnchanged = false } = {}) {
   if (activePopup !== popup || popup.submenu !== submenu) return;
-  const subSignature = JSON.stringify(
-    choices.map(option => [
-      option.value ?? option.label,
-      option.label || "",
-      option.accessibleLabel ?? null,
-      option.description || "",
-      option.descriptionPlacement || "below",
-      option.icon || "",
-      option.iconKey ?? null,
-      typeof option.renderIcon === "function",
-      option.shortcut || "",
-      option.ariaKeyShortcuts || "",
-      option.disabled === true,
-      option.danger === true,
-      option.keepOpen === true,
-    ]),
-  );
+  const subSignature = JSON.stringify(choices.map(option => [...buildPopupChoiceBaseSignature(option), option.keepOpen === true]));
   // 父菜单后台同步时，子菜单内容未变则保留按钮节点并更新最新回调，避免悬停子菜单项闪烁。
   if (
     skipUnchanged &&

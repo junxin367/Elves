@@ -9,6 +9,7 @@ import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { appearanceContrastRatio, appearanceSurfaceColors, appearanceThemeColors, mixColor } from "../../assets/harness/features/appearance/theme.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
+import * as realSkillPath from "../../assets/harness/skill-path.js";
 import * as pmVendor from "../../assets/harness/vendor/prosemirror.esm.js";
 
 const openModules = moduleLoader(createHarnessModuleLoader);
@@ -3636,7 +3637,6 @@ async function runStartNewChatFocusCase({ focus, allowFocus, expectedCalls }) {
         focusPromptEnd: (el, opts) => focusCalls.push({ el, opts }),
         skillIdentity: s => String(s?.name || ""),
         skillNodeKey: s => String(s?.name || ""),
-        skillVisibleName: s => String(s?.name || ""),
         serializeComposerPromptParts: () => ({ text: "" }),
         clampInlinePos: (_d, p) => p,
         createFileMentionChipElement: () => ({}),
@@ -4583,12 +4583,12 @@ async function claudeSlashMenuHarness() {
         },
         skillIdentity: s => `${s.name}\0${s.path}`,
         skillToken: noop,
-        skillVisibleName: s => s.displayName || s.name,
         syncPmSkillMentions: () => false,
         writePromptContent: (el, text) => {
           el.value = text;
         },
       },
+      skillPath: { ...realSkillPath, skillVisibleName: s => s.displayName || s.name },
       receiptContext: {
         beginReceiptActivity: noop,
         captureReceiptOwner: () => ({}),

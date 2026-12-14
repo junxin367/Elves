@@ -1,4 +1,4 @@
-# ARCH-R45：工作区相对路径提及归属匹配，唯一实现位于 assets/harness/features/quotes/model.js。
+# ARCH-R45：工作区相对路径提及归属匹配与引用胶囊栏签名元组投影，唯一实现位于 assets/harness/features/quotes/model.js。
 id: js-lock-quotes-model
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^matchesWorkspaceRelativeMentionPath$
+        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^matchesWorkspaceRelativeMentionPath$
+        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple)$

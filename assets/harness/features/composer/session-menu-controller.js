@@ -4,6 +4,7 @@
 
 import { composerLocalInputsSupported } from "../../attachments.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
+import { skillVisibleName } from "../../skill-path.js";
 import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
@@ -60,7 +61,6 @@ import {
   promptSlashSnapshot,
   skillIdentity,
   skillNodeKey,
-  skillVisibleName,
   syncPmSkillMentions,
   syncSelectedSkillsFromPrompt,
   writePromptContent,

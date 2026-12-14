@@ -1,0 +1,15 @@
+id: js-lock-skill-path
+valid:
+  - 'import { skillVisibleName } from "../../skill-path.js";'
+  - 'const label = skillVisibleName(skill);'
+  - 'function skillVisibleNameLike(skill) { return String(skill?.name || ""); }'
+  - 'export { skillVisibleNameLike } from "./other.js";'
+invalid:
+  - 'function skillVisibleName(skill) { return String(skill?.name || ""); }'
+  - 'export function skillVisibleName(skill) { return String(skill?.name || ""); }'
+  - 'const pmSkillVisibleName = skill => String(skill?.name || "");'
+  - 'export function pmSkillVisibleName(skill) { return String(skill?.name || ""); }'
+  - 'export { skillVisibleName } from "../../skill-path.js";'
+  - 'export { skillVisibleName };'
+  - 'export { helper as skillVisibleName };'
+  - 'export { helper as pmSkillVisibleName } from "../../skill-path.js";'

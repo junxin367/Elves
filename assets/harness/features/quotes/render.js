@@ -14,7 +14,7 @@ import { getConversationPanesForThread, getMainConversationPane } from "../../co
 import { getSidebar } from "../../core/state.js";
 import { sessionTools } from "../shell-state.js";
 import { revealActivityItem } from "../messages/activity-state.js";
-import { quoteIconName, quotePreviewText, quoteShortLabel } from "./model.js";
+import { quoteIconName, quotePreviewText, quoteRenderSignatureTuple, quoteShortLabel } from "./model.js";
 
 const MENU_EXIT_MS = 120;
 let activePreview = null; // { node, trigger, container, quoteId, timer, ownerPaneId, onRemove }
@@ -493,20 +493,7 @@ export function renderComposerQuotesBar(
     Boolean(compactSummary),
     typeof onRemove === "function",
     typeof onClearAll === "function",
-    list.map(q => [
-      q?.id || "",
-      q?.kind || "",
-      q?.role || "",
-      q?.label || "",
-      q?.path || "",
-      q?.lineStart || 0,
-      q?.lineEnd || 0,
-      q?.section || "",
-      q?.location || "",
-      q?.fileKind || "",
-      q?.preview || "",
-      q?.text || "",
-    ]),
+    list.map(q => quoteRenderSignatureTuple(q, { includeText: true })),
   ]);
   if (container.dataset.quoteBarSignature === barSignature && container.childElementCount > 0) {
     // 引用列表与禁用/紧凑态未变化时原位复用 DOM，保护编辑框运行态键盘焦点与已打开预览 Popover 的 trigger 绑定。

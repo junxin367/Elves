@@ -1,12 +1,11 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
 import { stripGoalSentinelForDisplay } from "../../markdown.js";
-import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
+import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath, skillVisibleName } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSidebar, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, session } from "../../core/state.js";
 import { resolveSessionSkillList } from "../composer/composer-rules.js";
-import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
   globalSkillChoices,
   messageSkillLoadScope,

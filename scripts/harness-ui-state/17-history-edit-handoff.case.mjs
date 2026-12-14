@@ -1461,12 +1461,12 @@ async function createClaudeSlashMenuHarness({ loadSkillChoices: customLoadSkillC
         ...slashPromptReaders(),
         skillIdentity,
         skillNodeKey: skill => skillIdentity(skill),
-        skillVisibleName,
         writePromptContent(node, text) {
           node.value = text;
         },
       }),
       scheduledState: { scheduledTimeLabel: () => "10:00" },
+      skillPath: { skillVisibleName },
       skills: { ensureAntigravityCommandCatalog() {}, syncPaneSkills() {} },
     },
     { document: doc, window: { innerHeight: 800, innerWidth: 1200, dispatchEvent() {} }, navigator: { onLine: true } },

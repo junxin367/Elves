@@ -12,3 +12,6 @@ invalid:
   - 'export { matchesWorkspaceRelativeMentionPath };'
   - 'export { helper as matchesWorkspaceRelativeMentionPath };'
   - 'export { helper as matchesWorkspaceRelativeMentionPath } from "../quotes/model.js";'
+  - 'function quoteRenderSignatureTuple(quote) { return [quote?.id || ""]; }'
+  - 'export { quoteRenderSignatureTuple } from "../quotes/model.js";'
+  - 'export { helper as quoteRenderSignatureTuple };'

@@ -279,7 +279,6 @@ function getBoundaryMockDefaults(spec) {
         skillIdentity: s => `${s?.name || ""}\0${s?.path || ""}`,
         skillNodeKey: () => "",
         skillToken: () => "",
-        skillVisibleName: s => s?.displayName || s?.name || "",
         syncPromptContent: (el, val) => {
           if (el) el.value = String(val ?? "");
         },

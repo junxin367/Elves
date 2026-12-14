@@ -764,3 +764,25 @@ export function extractEditableQuotesFromItem(item, rawItemText = "") {
   }
   return restored;
 }
+
+/**
+ * 构造引用胶囊栏 DOM 原位复用签名所需的单条引用字段元组：
+ * 消息气泡静态引用条（includeText=false）投影前 11 项，输入框可预览胶囊栏（includeText=true）额外附带第 12 项正文文本。
+ */
+export function quoteRenderSignatureTuple(quote, { includeText = false } = {}) {
+  const tuple = [
+    quote?.id || "",
+    quote?.kind || "",
+    quote?.role || "",
+    quote?.label || "",
+    quote?.path || "",
+    quote?.lineStart || 0,
+    quote?.lineEnd || 0,
+    quote?.section || "",
+    quote?.location || "",
+    quote?.fileKind || "",
+    quote?.preview || "",
+  ];
+  if (includeText) tuple.push(quote?.text || "");
+  return tuple;
+}

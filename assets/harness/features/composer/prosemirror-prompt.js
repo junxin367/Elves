@@ -38,6 +38,7 @@ import {
   isOpenableSkillPath,
   normalizeSkillFilePath,
   skillPathAllowedForBackend,
+  skillVisibleName,
 } from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -97,23 +98,6 @@ function generateInlineQuoteId() {
   return `iq-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-export function pmSkillVisibleName(skill) {
-  const name = String(skill?.name || "").trim();
-  const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
-  if (displayName && displayName !== name) return displayName;
-  if (!name) return "";
-  return name
-    .split(":")
-    .map(part =>
-      part
-        .split("-")
-        .filter(Boolean)
-        .map(word => word[0].toLocaleUpperCase() + word.slice(1))
-        .join(" "),
-    )
-    .join(": ");
-}
-
 function createSkillIconElement() {
   // 用户要求编辑框与消息气泡中的内联 Skill 标签统一使用最新双层技能卡图标（skillCard），与会话技能行和设置页保持一致。
   const node = icon("skillCard");
@@ -123,7 +107,7 @@ function createSkillIconElement() {
 
 export function createSkillChipElement(skill) {
   const node = element("span", "inline-skill");
-  const label = pmSkillVisibleName(skill);
+  const label = skillVisibleName(skill);
   const rawName = String(skill?.name || "").trim();
   const rawPath = typeof skill?.path === "string" ? skill.path.trim() : "";
   const rawBackend = commandSkillBackendFromPath(rawPath) || (skill?.backend === "claude" || skill?.backend === "antigravity" ? skill.backend : "");
@@ -346,7 +330,7 @@ export const promptSchema = new Schema({
       toDOM(node) {
         const rawName = String(node.attrs.name || "").trim();
         const rawPath = String(node.attrs.path || "").trim();
-        const label = pmSkillVisibleName(node.attrs);
+        const label = skillVisibleName(node.attrs);
         const cmdBackend =
           commandSkillBackendFromPath(rawPath) || (node.attrs.backend === "claude" || node.attrs.backend === "antigravity" ? node.attrs.backend : "");
         return [
@@ -1049,7 +1033,7 @@ export function degradedSkillText(attrs) {
   if ((isCommandSkillPath(attrs?.path) || attrs?.backend === "claude" || attrs?.backend === "antigravity") && attrs?.name) {
     return `/${attrs.name}`;
   }
-  return pmSkillVisibleName(attrs);
+  return skillVisibleName(attrs);
 }
 function createInvariantsPlugin(options = {}) {
   const allowSkills = typeof options?.allowSkills === "function" ? options.allowSkills : () => true;
@@ -2113,11 +2097,11 @@ function appendPastedSkillPart({ item, knownById, remainingSkillIds, remainingSk
     return "ignored";
   }
   if (remainingSkillIds.has(id)) {
-    parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+    parts.push({ type: "skipped", label: skillVisibleName(resolved) });
     return "duplicate";
   }
   if (remainingSkillCount + insertedSkillCount >= MAX_CODEX_SKILLS) {
-    parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+    parts.push({ type: "skipped", label: skillVisibleName(resolved) });
     return "overflow";
   }
   remainingSkillIds.add(id);

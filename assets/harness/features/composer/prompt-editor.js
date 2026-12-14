@@ -88,23 +88,6 @@ export const skillIdentity = skill => `${String(skill?.name || "").trim()}\0${ca
 export const sameSkills = (left, right) => JSON.stringify(left.map(skillIdentity)) === JSON.stringify(right.map(skillIdentity));
 export const skillNodeKey = pmSkillNodeKey;
 
-export function skillVisibleName(skill) {
-  const name = String(skill?.name || "").trim();
-  const displayName = typeof skill?.displayName === "string" ? skill.displayName.trim() : "";
-  if (displayName && displayName !== name) return displayName;
-  if (!name) return "";
-  return name
-    .split(":")
-    .map(part =>
-      part
-        .split("-")
-        .filter(Boolean)
-        .map(word => word[0].toLocaleUpperCase() + word.slice(1))
-        .join(" "),
-    )
-    .join(": ");
-}
-
 const goalPromptTokenKey = "composer-goal";
 const scheduledPromptTokenKey = "composer-scheduled";
 

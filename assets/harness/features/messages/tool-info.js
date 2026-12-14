@@ -1,8 +1,8 @@
 // 工具调用识别：命令文本、Skill 读取识别与条目渲染、工具结果分段；活动摘要与工具输出渲染共用。
 
+import { skillVisibleName } from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { skillVisibleName } from "../composer/prompt-editor.js";
 import { readSkillsForScope, skillChoices, skillScope } from "../composer/skill-catalog.js";
 
 export function commandText(item) {

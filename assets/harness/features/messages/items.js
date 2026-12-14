@@ -15,7 +15,7 @@ import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
 import { claudeQuestionReplies, renderClaudeQuestionReply, renderQuestionReplyPairs } from "./question-reply.js";
 import { isMentionOwnedByInlineFileMentions } from "../composer/file-mentions.js";
-import { isMentionOwnedByWorkspaceQuotes, splitQuotesByPlacement } from "../quotes/model.js";
+import { isMentionOwnedByWorkspaceQuotes, quoteRenderSignatureTuple, splitQuotesByPlacement } from "../quotes/model.js";
 import { renderMessageQuotesBar } from "../quotes/render.js";
 import { isSubagentItem, renderSubagentItem } from "./subagents.js";
 import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js";
@@ -129,21 +129,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     let quotesBar = null;
     if (!editing && topQuotedRefs.length) {
       const prevQuotesBar = $(".message-quotes-bar", node);
-      const quoteSig = JSON.stringify(
-        topQuotedRefs.map(q => [
-          q?.id || "",
-          q?.kind || "",
-          q?.role || "",
-          q?.label || "",
-          q?.path || "",
-          q?.lineStart || 0,
-          q?.lineEnd || 0,
-          q?.section || "",
-          q?.location || "",
-          q?.fileKind || "",
-          q?.preview || "",
-        ]),
-      );
+      const quoteSig = JSON.stringify(topQuotedRefs.map(q => quoteRenderSignatureTuple(q)));
       if (prevQuotesBar && prevQuotesBar.dataset?.quoteSignature === quoteSig) {
         quotesBar = prevQuotesBar;
       } else {

@@ -42,6 +42,7 @@ import {
   isLeadingSlashSkillPrompt,
   matchesWorkspaceRelativeMentionPath,
   normalizeQuoteInput,
+  quoteRenderSignatureTuple,
   reconcileInlineQuotesForPlainEdit,
   sameQuotesList,
   serializeQuotesPayload,
@@ -3294,5 +3295,34 @@ test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspac
     ['x @"eof', 2, { closed: false, value: "", nextIndex: 3 }],
   ]) {
     assert.deepEqual(scanQuotedFileMention(source, atIndex), expected);
+  }
+
+  // 4) quotes/model.js::quoteRenderSignatureTuple 表驱动校验（includeText 开关与缺省字段兜底）
+  const fullQuote = {
+    id: "q-1",
+    kind: "file",
+    role: "assistant",
+    label: "app.js:10-20",
+    path: "src/app.js",
+    lineStart: 10,
+    lineEnd: 20,
+    section: "sec",
+    location: "loc",
+    fileKind: "code",
+    preview: "const x = 1;",
+    text: "const x = 1;\nconst y = 2;",
+  };
+  for (const [quote, options, expected] of [
+    [fullQuote, undefined, ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;"]],
+    [fullQuote, { includeText: false }, ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;"]],
+    [
+      fullQuote,
+      { includeText: true },
+      ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;", "const x = 1;\nconst y = 2;"],
+    ],
+    [null, undefined, ["", "", "", "", "", 0, 0, "", "", "", ""]],
+    [{ id: "q-empty" }, { includeText: true }, ["q-empty", "", "", "", "", 0, 0, "", "", "", "", ""]],
+  ]) {
+    assert.deepEqual(quoteRenderSignatureTuple(quote, options), expected);
   }
 });
