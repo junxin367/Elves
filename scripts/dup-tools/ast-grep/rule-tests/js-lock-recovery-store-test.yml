@@ -1,7 +1,8 @@
 id: js-lock-recovery-store
 valid:
-  - 'import { clearPendingWriteIfCurrent, createSerialQueue } from "./recovery-store.js";'
+  - 'import { clearPendingWriteIfCurrent, createSerialQueue, deleteOwnedReadCacheEntries } from "./recovery-store.js";'
   - 'clearPendingWriteIfCurrent(pendingWrites, key, opId);'
+  - 'deleteOwnedReadCacheEntries({ enqueue, owned, scope, revision, matchEntry });'
   - 'const enqueue = createSerialQueue();'
   - 'const helper = { clearPendingWriteIfCurrent() { return false; } };'
   - 'function clearPendingWrites(map) { map.clear(); }'
@@ -16,3 +17,7 @@ invalid:
   - 'const createSerialQueue = () => work => Promise.resolve().then(work);'
   - 'export { createSerialQueue } from "./recovery-store.js";'
   - 'export { makeQueue as createSerialQueue };'
+  - 'function deleteOwnedReadCacheEntries(options) { return Promise.resolve([]); }'
+  - 'export const deleteOwnedReadCacheEntries = options => Promise.resolve([]);'
+  - 'export { deleteOwnedReadCacheEntries } from "./recovery-store.js";'
+  - 'export { dropEntries as deleteOwnedReadCacheEntries };'

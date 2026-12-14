@@ -1,7 +1,9 @@
 id: js-lock-drafts
 valid:
-  - 'import { hasDraftChanged } from "./drafts.js";'
+  - 'import { commitDraftIfChanged, hasDraftChanged, purgeSubmittedDraftPersistence } from "./drafts.js";'
   - 'if (!hasDraftChanged(draft, previous)) return;'
+  - 'commitDraftIfChanged(key, draft);'
+  - 'purgeSubmittedDraftPersistence(key, payload, { scope });'
   - 'const helper = { hasDraftChanged() { return false; }, orderKey() { return null; } };'
   - 'function hasDraftChangedSince(draft, previous) { return false; }'
   - 'export { hasDraftChangedSince } from "./other.js";'
@@ -13,3 +15,9 @@ invalid:
   - 'export { inlineItemOrderKey };'
   - 'export { foo as hasDraftChanged } from "./drafts.js";'
   - 'export { foo as orderKey };'
+  - 'function commitDraftIfChanged(key, draft) { return false; }'
+  - 'const purgeSubmittedDraftPersistence = (key, payload) => ({ draftDeleted: false });'
+  - 'export { commitDraftIfChanged } from "./drafts.js";'
+  - 'export { saveDraft as commitDraftIfChanged };'
+  - 'export { purgeSubmittedDraftPersistence } from "./drafts.js";'
+  - 'export { cleanDraft as purgeSubmittedDraftPersistence } from "./drafts.js";'

@@ -1,4 +1,4 @@
-# ARCH-R45：自动跟底滚动位置恢复，唯一实现位于 assets/harness/ui/scroll-follow.js（保留防复活旧名 applyRestore、applyTrackedRestore）。
+# ARCH-R45：自动跟底滚动位置恢复与可见性恢复同步，唯一实现位于 assets/harness/ui/scroll-follow.js（保留防复活旧名 applyRestore、applyTrackedRestore）。
 id: js-lock-scroll-follow
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(applyRestore|applyScrollFollowRestore|applyTrackedRestore)$
+        regex: ^(applyRestore|applyScrollFollowRestore|applyTrackedRestore|syncVisibleScrollRestore)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(applyRestore|applyScrollFollowRestore|applyTrackedRestore)$
+        regex: ^(applyRestore|applyScrollFollowRestore|applyTrackedRestore|syncVisibleScrollRestore)$

@@ -13,6 +13,7 @@ import { creationBackend, creationInstanceId, creationProject } from "./creation
 import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList, validFileMentionSelection } from "./file-mentions.js";
 import { draftPermissionBackends, draftPermissionChoices } from "./options-state.js";
 import { sameSkills, serializeComposerPromptParts, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
+import { cancelPromptOptimizationForScope, promptOptimizationScopeKey } from "./prompt-optimization-state.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
@@ -404,6 +405,60 @@ export function hasDraftChanged(draft, previous) {
     (draft.permissionMode || null) !== (previous.permissionMode || null)
   );
 }
+export function commitDraftIfChanged(key, draft, { getSelectedGoal = null, setSelectedGoal: assignSelectedGoal = null } = {}) {
+  const previous = storedDraft(key);
+  // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
+  if (!hasDraftChanged(draft, previous)) return false;
+  const currentGoal = typeof getSelectedGoal === "function" ? getSelectedGoal() : null;
+  if (currentGoal && previous.goalMode === currentGoal) {
+    // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
+    const nextGoal = randomId();
+    draft.goalMode = typeof assignSelectedGoal === "function" ? assignSelectedGoal(nextGoal) : nextGoal;
+  }
+  // storeDraft / deleteDraft 内部已自动调度 persistInputDraft，不再重复触发造成单次按键双倍写 IDB。
+  if (typeof inputDraftEmpty === "function" && typeof deleteDraft === "function" && inputDraftEmpty(draft)) {
+    deleteDraft(key);
+  } else {
+    storeDraft(key, draft);
+  }
+  return true;
+}
+export function purgeSubmittedDraftPersistence(key, payload, { scope = privateInputScope(session), deleteStoredDraft = true } = {}) {
+  if (!key || !payload) return { draftDeleted: false, removedRecoveryIds: [], smallChanged: false };
+  let draftDeleted = false;
+  if (deleteStoredDraft && matchingDraft(storedDraft(key), payload)) {
+    deleteDraft(key);
+    cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
+      notifyServer: true,
+      clearOptimized: true,
+    });
+    draftDeleted = true;
+  }
+  let smallChanged = false;
+  const removedRecoveryIds = [];
+  const currentDeviceId = session?.device?.id;
+  for (const [id, failed] of [...failedInputRecoveries.entries()]) {
+    const failedKey =
+      failed?.payload?.threadId || (failed?.payload?.backend ? newDraftKey(failed.payload.projectId, failed.payload.backend, failed.payload.instanceId) : "");
+    if (failedKey !== key || failed.deviceId !== currentDeviceId) continue;
+    if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
+    if (!matchingDraft(failed.draft, payload)) continue;
+    failedInputRecoveries.delete(id);
+    removedRecoveryIds.push(id);
+    if (failed.sessionRecovery) {
+      smallChanged = true;
+    } else {
+      const removeScope = failed.recoveryScope || scope || recoveryScope;
+      if (removeScope) void recoveryStore.remove(removeScope, "failed", id).catch(() => {});
+    }
+  }
+  if (smallChanged) {
+    try {
+      persistSmallInputRecoveries();
+    } catch {}
+  }
+  return { draftDeleted, removedRecoveryIds, smallChanged };
+}
 export function rememberDraft() {
   const mainState = readMainSessionState();
   // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿；
@@ -414,21 +469,10 @@ export function rememberDraft() {
     rememberQueuedMessageEdit();
     return;
   }
-  const key = draftKey(),
-    draft = snapshotDraft(),
-    previous = storedDraft(key);
-  // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
-  if (!hasDraftChanged(draft, previous)) return;
-  const currentGoal = readMainComposerState().selectedGoal;
-  if (currentGoal && previous.goalMode === currentGoal) {
-    // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
-    draft.goalMode = setSelectedGoal(randomId());
-  }
-  if (typeof inputDraftEmpty === "function" && typeof deleteDraft === "function" && inputDraftEmpty(draft)) {
-    deleteDraft(key);
-  } else {
-    storeDraft(key, draft);
-  }
+  commitDraftIfChanged(draftKey(), snapshotDraft(), {
+    getSelectedGoal: () => readMainComposerState().selectedGoal,
+    setSelectedGoal,
+  });
 }
 export function persistQueuedEditDraft(edit, remove = false) {
   if (!recoveryScope || !session || edit?.deviceId !== session.device.id || threadEphemeralState(edit.threadId) === true) return Promise.resolve();

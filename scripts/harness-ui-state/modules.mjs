@@ -411,52 +411,76 @@ const modules = {
   draftState: ["features/composer/draft-state.js", () => ({ recoveryGeneration: 1 })],
   drafts: [
     "features/composer/drafts.js",
-    () => ({
-      recoveryGeneration: 1,
-      persistQueuedEdits: noop,
-      draftKey: () => "$new",
-      storeDraft: noop,
-      persistQueuedEditDraft: noop,
-      snapshotDraft: () => ({}),
-      rememberDraft: noop,
-      normalizeQueueInsertBeforeIds: v => (Array.isArray(v) ? v : []),
-      scheduledMessageDrafts: new Map(),
-      inputDraftEmpty: () => true,
-      threadHasUnsentDraft: () => false,
-      storedDraft: () => null,
-      newDraftKey: () => "$new",
-      deleteDraft: noop,
-      submittedDrafts: new WeakMap(),
-      queueAnchorDrafts: new Map(),
-      isNewDraftKey: () => false,
-      matchingDraft: () => false,
-      failedInputRecoveries: new Map(),
-      persistSmallInputRecoveries: noop,
-      rememberQueuedMessageEdit: noop,
-      hasDraftChanged: (draft, previous) => JSON.stringify(draft ?? null) !== JSON.stringify(previous ?? null),
-      sameQueueInsertBeforeIds: () => true,
-      drafts: new Map(),
-      goalDrafts: new Map(),
-      recoveryScope: null,
-      restoreSmallInputRecoveries: noop,
-      smallInputStorageRecord: value => value,
-      attachmentDrafts: new Map(),
-      quoteDrafts: new Map(),
-      scheduledAtDrafts: new Map(),
-      skillDrafts: new Map(),
-      setRecoveryScope: noop,
-      fileMentionDrafts: new Map(),
-      inlineQuoteDrafts: new Map(),
-      draftWrites: new Map(),
-      setRecoveryGeneration: noop,
-      NEW_DRAFT_KEY: "$new",
-      validInlineQuoteSelection: () => true,
-      persistInputDraft: noop,
-      ordinaryInputRecord: value => value,
-      draftStorageError: "",
-      draftKeyBackend: () => "codex",
-      restoreDraft: noop,
-    }),
+    () => {
+      const api = {
+        recoveryGeneration: 1,
+        persistQueuedEdits: noop,
+        draftKey: () => "$new",
+        storeDraft: noop,
+        persistQueuedEditDraft: noop,
+        snapshotDraft: () => ({}),
+        rememberDraft: noop,
+        normalizeQueueInsertBeforeIds: v => (Array.isArray(v) ? v : []),
+        scheduledMessageDrafts: new Map(),
+        inputDraftEmpty: () => true,
+        threadHasUnsentDraft: () => false,
+        storedDraft: () => null,
+        newDraftKey: () => "$new",
+        deleteDraft: noop,
+        submittedDrafts: new WeakMap(),
+        queueAnchorDrafts: new Map(),
+        isNewDraftKey: () => false,
+        matchingDraft: () => false,
+        failedInputRecoveries: new Map(),
+        persistSmallInputRecoveries: noop,
+        rememberQueuedMessageEdit: noop,
+        hasDraftChanged: (draft, previous) => JSON.stringify(draft ?? null) !== JSON.stringify(previous ?? null),
+        commitDraftIfChanged: (key, draft, { getSelectedGoal = null, setSelectedGoal: assignSelectedGoal = null } = {}) => {
+          const previous = api.storedDraft(key);
+          if (!api.hasDraftChanged(draft, previous)) return false;
+          const currentGoal = typeof getSelectedGoal === "function" ? getSelectedGoal() : null;
+          if (currentGoal && previous?.goalMode === currentGoal) {
+            const nextGoal = "goal-1";
+            draft.goalMode = typeof assignSelectedGoal === "function" ? assignSelectedGoal(nextGoal) : nextGoal;
+          }
+          if (api.inputDraftEmpty(draft)) api.deleteDraft(key);
+          else api.storeDraft(key, draft);
+          return true;
+        },
+        purgeSubmittedDraftPersistence: (key, payload, { deleteStoredDraft = true } = {}) => {
+          if (!key || !payload) return { draftDeleted: false, removedRecoveryIds: [], smallChanged: false };
+          let draftDeleted = false;
+          if (deleteStoredDraft && api.matchingDraft(api.storedDraft(key), payload)) {
+            api.deleteDraft(key);
+            draftDeleted = true;
+          }
+          return { draftDeleted, removedRecoveryIds: [], smallChanged: false };
+        },
+        sameQueueInsertBeforeIds: () => true,
+        drafts: new Map(),
+        goalDrafts: new Map(),
+        recoveryScope: null,
+        restoreSmallInputRecoveries: noop,
+        smallInputStorageRecord: value => value,
+        attachmentDrafts: new Map(),
+        quoteDrafts: new Map(),
+        scheduledAtDrafts: new Map(),
+        skillDrafts: new Map(),
+        setRecoveryScope: noop,
+        fileMentionDrafts: new Map(),
+        inlineQuoteDrafts: new Map(),
+        draftWrites: new Map(),
+        setRecoveryGeneration: noop,
+        NEW_DRAFT_KEY: "$new",
+        validInlineQuoteSelection: () => true,
+        persistInputDraft: noop,
+        ordinaryInputRecord: value => value,
+        draftStorageError: "",
+        draftKeyBackend: () => "codex",
+        restoreDraft: noop,
+      };
+      return api;
+    },
   ],
   fileMentions: [
     "features/composer/file-mentions.js",

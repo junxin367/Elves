@@ -1,7 +1,8 @@
 id: js-lock-scroll-follow
 valid:
-  - 'import { applyScrollFollowRestore } from "./scroll-follow.js";'
+  - 'import { applyScrollFollowRestore, syncVisibleScrollRestore } from "./scroll-follow.js";'
   - 'const result = applyScrollFollowRestore(el, { follow: true, lastTop: 0 });'
+  - 'const next = syncVisibleScrollRestore(el, { follow: true, lastTop: 0, pendingRestore: true, wasHidden: false });'
   - 'const helper = { applyScrollFollowRestore() { return { restored: false, lastTop: 0 }; } };'
   - 'function applyScrollFollowRestoreCustom() {}'
   - 'export { applyScrollFollowRestoreCustom } from "./other.js";'
@@ -13,3 +14,7 @@ invalid:
   - 'export { applyScrollFollowRestore } from "./scroll-follow.js";'
   - 'export { restoreScroll as applyScrollFollowRestore };'
   - 'export { restoreScroll as applyTrackedRestore } from "./scroll-follow.js";'
+  - 'function syncVisibleScrollRestore(el, state) { return state; }'
+  - 'export const syncVisibleScrollRestore = (el, state) => state;'
+  - 'export { syncVisibleScrollRestore } from "./scroll-follow.js";'
+  - 'export { syncRestore as syncVisibleScrollRestore };'

@@ -6394,3 +6394,242 @@ test("Claude 类型跟随已有会话身份，能力与 Codex 分开且新建共
     },
   );
 });
+
+test("[ARCH-R45 r45-16-1] drafts.js::commitDraftIfChanged 表驱动校验变更检测、目标去重 ID 与空删/落盘", async () => {
+  let seq = 0;
+  const sessionStorageStore = createMemoryStorage();
+  const baseDraft = (overrides = {}) => ({
+    text: "",
+    skills: [],
+    fileMentions: [],
+    inlineQuotes: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    ...overrides,
+  });
+  const cases = [
+    {
+      name: "内容未变化时跳过写入",
+      initial: baseDraft({ text: "same" }),
+      next: baseDraft({ text: "same" }),
+      selectedGoal: null,
+      expectCommitted: false,
+      expectStoredText: "same",
+      expectGoal: null,
+      expectGoalAssigned: false,
+    },
+    {
+      name: "同目标 ID 下修改正文时重签去重 ID 并落盘",
+      initial: baseDraft({ text: "old", goalMode: "goal-old" }),
+      next: baseDraft({ text: "new", goalMode: "goal-old" }),
+      selectedGoal: "goal-old",
+      expectCommitted: true,
+      expectStoredText: "new",
+      expectGoal: "rand-1",
+      expectGoalAssigned: true,
+    },
+    {
+      name: "修改为空草稿时执行 deleteDraft 清理",
+      initial: baseDraft({ text: "to-clear" }),
+      next: baseDraft({ text: "" }),
+      selectedGoal: null,
+      expectCommitted: true,
+      expectStoredText: null,
+      expectGoal: null,
+      expectGoalAssigned: false,
+    },
+    {
+      name: "新增非空草稿且无目标回调时直接落盘",
+      initial: null,
+      next: baseDraft({ text: "fresh" }),
+      selectedGoal: null,
+      omitGoalCallbacks: true,
+      expectCommitted: true,
+      expectStoredText: "fresh",
+      expectGoal: null,
+      expectGoalAssigned: false,
+    },
+  ];
+  for (const entry of cases) {
+    seq = 0;
+    let currentGoal = entry.selectedGoal;
+    let assignedGoal = null;
+    await withHarnessMocks(
+      mockModules(
+        [
+          "skillPath",
+          "permissions",
+          "dom",
+          "notice",
+          "paneRegistry",
+          "stores",
+          "creationState",
+          "fileMentions",
+          "optionsState",
+          "promptEditor",
+          "pendingState",
+          "goalState",
+          "queueState",
+          "model",
+          "capabilities",
+          "threadCache",
+          "deletionState",
+        ],
+        {
+          coreState: { session: null },
+          util: { randomId: () => `rand-${++seq}` },
+          promptEditor: { sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []) },
+        },
+      ),
+      async loader => {
+        const draftsMod = await loader.importModule("features/composer/drafts.js");
+        if (entry.initial) draftsMod.storeDraft("t-1", entry.initial);
+        const draft = { ...entry.next };
+        const committed = entry.omitGoalCallbacks
+          ? draftsMod.commitDraftIfChanged("t-1", draft)
+          : draftsMod.commitDraftIfChanged("t-1", draft, {
+              getSelectedGoal: () => currentGoal,
+              setSelectedGoal: nextGoal => {
+                assignedGoal = nextGoal;
+                currentGoal = nextGoal;
+                return nextGoal;
+              },
+            });
+        assert.equal(committed, entry.expectCommitted, entry.name);
+        assert.equal(draftsMod.drafts.has("t-1") ? draftsMod.drafts.get("t-1") : null, entry.expectStoredText, entry.name);
+        assert.equal(draft.goalMode ?? null, entry.expectGoal, entry.name);
+        assert.equal(assignedGoal !== null, entry.expectGoalAssigned, entry.name);
+      },
+      { globals: { sessionStorage: sessionStorageStore } },
+    );
+  }
+});
+
+test("[ARCH-R45 r45-16-2] drafts.js::purgeSubmittedDraftPersistence 表驱动校验草稿删除、优化取消与多设备/作用域恢复清理", async () => {
+  const cases = [
+    {
+      name: "deleteStoredDraft=true 删除匹配草稿、取消提示词优化并仅清理当前设备与作用域记录",
+      deleteStoredDraft: true,
+      records: [
+        { id: "r-match-idb", deviceId: "dev-1", recoveryScope: "scope-1", sessionRecovery: false, payload: { threadId: "t-1" }, draft: { text: "hello" } },
+        { id: "r-match-small", deviceId: "dev-1", recoveryScope: "scope-1", sessionRecovery: true, payload: { threadId: "t-1" }, draft: { text: "hello" } },
+        { id: "r-other-dev", deviceId: "dev-2", recoveryScope: "scope-1", sessionRecovery: false, payload: { threadId: "t-1" }, draft: { text: "hello" } },
+        { id: "r-other-scope", deviceId: "dev-1", recoveryScope: "scope-2", sessionRecovery: false, payload: { threadId: "t-1" }, draft: { text: "hello" } },
+        { id: "r-other-text", deviceId: "dev-1", recoveryScope: "scope-1", sessionRecovery: false, payload: { threadId: "t-1" }, draft: { text: "different" } },
+      ],
+      expectDraftDeleted: true,
+      expectOptimizationCancelled: true,
+      expectRemovedIds: ["r-match-idb", "r-match-small"],
+      expectIdbRemovals: [["scope-1", "failed", "r-match-idb"]],
+      expectSmallChanged: true,
+      expectSessionStorageWritten: true,
+    },
+    {
+      name: "deleteStoredDraft=false（附件加载中边界）保留草稿与优化，仅清匹配非小存储记录且不写 sessionStorage",
+      deleteStoredDraft: false,
+      records: [
+        { id: "r-idb-only", deviceId: "dev-1", recoveryScope: "scope-1", sessionRecovery: false, payload: { threadId: "t-1" }, draft: { text: "hello" } },
+      ],
+      expectDraftDeleted: false,
+      expectOptimizationCancelled: false,
+      expectRemovedIds: ["r-idb-only"],
+      expectIdbRemovals: [["scope-1", "failed", "r-idb-only"]],
+      expectSmallChanged: false,
+      expectSessionStorageWritten: false,
+    },
+  ];
+  for (const entry of cases) {
+    const idbRemovals = [];
+    const sessionStorageStore = createMemoryStorage();
+    let storageWrites = 0;
+    const origSetItem = sessionStorageStore.setItem.bind(sessionStorageStore);
+    sessionStorageStore.setItem = (k, v) => {
+      storageWrites += 1;
+      origSetItem(k, v);
+    };
+    await withHarnessMocks(
+      mockModules(
+        [
+          "skillPath",
+          "permissions",
+          "dom",
+          "notice",
+          "paneRegistry",
+          "util",
+          "creationState",
+          "fileMentions",
+          "optionsState",
+          "pendingState",
+          "goalState",
+          "queueState",
+          "model",
+          "threadCache",
+          "deletionState",
+        ],
+        {
+          coreState: { session: { device: { id: "dev-1" } } },
+          capabilities: { privateInputScope: () => "scope-1" },
+          stores: {
+            recoveryStore: {
+              remove: async (scope, kind, id) => {
+                idbRemovals.push([scope, kind, id]);
+              },
+              put: asyncNoop,
+            },
+          },
+          promptEditor: {
+            sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
+            serializeComposerPromptParts: text => ({ prompt: text, inlineQuotesWithRanges: [] }),
+          },
+          model: {
+            MAX_INLINE_QUOTES: 8,
+            normalizeInlineQuoteEntry: () => null,
+            sameInlineQuotesList: () => true,
+            sameQuotesList: () => true,
+            serializeQuotesPayload: () => [],
+          },
+        },
+      ),
+      async loader => {
+        const draftsMod = await loader.importModule("features/composer/drafts.js");
+        const optMod = await loader.importModule("features/composer/prompt-optimization-state.js");
+        draftsMod.setRecoveryScope("scope-1");
+        draftsMod.storeDraft("t-1", {
+          text: "hello",
+          skills: [],
+          fileMentions: [],
+          inlineQuotes: [],
+          attachments: [],
+          quotes: [],
+          goalMode: null,
+          scheduledAtMs: null,
+        });
+        const scopeKey = optMod.promptOptimizationScopeKey("scope-1", "t-1", null);
+        let cancelCalled = false;
+        optMod.promptOptimizations.set(scopeKey, {
+          state: "pending",
+          cancel: () => {
+            cancelCalled = true;
+            optMod.promptOptimizations.delete(scopeKey);
+          },
+        });
+        for (const record of entry.records) draftsMod.failedInputRecoveries.set(record.id, record);
+        const result = draftsMod.purgeSubmittedDraftPersistence(
+          "t-1",
+          { threadId: "t-1", prompt: "hello", skills: [], quotes: [], images: [], files: [] },
+          { scope: "scope-1", deleteStoredDraft: entry.deleteStoredDraft },
+        );
+        assert.equal(result.draftDeleted, entry.expectDraftDeleted, entry.name);
+        assert.equal(draftsMod.drafts.has("t-1"), !entry.expectDraftDeleted, entry.name);
+        assert.equal(cancelCalled, entry.expectOptimizationCancelled, entry.name);
+        assert.deepEqual(result.removedRecoveryIds, entry.expectRemovedIds, entry.name);
+        assert.deepEqual(idbRemovals, entry.expectIdbRemovals, entry.name);
+        assert.equal(result.smallChanged, entry.expectSmallChanged, entry.name);
+        assert.equal(storageWrites > 0, entry.expectSessionStorageWritten, entry.name);
+      },
+      { globals: { sessionStorage: sessionStorageStore } },
+    );
+  }
+});

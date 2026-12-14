@@ -101,7 +101,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 排除指定故障源的通道测量快照、统一 AbortError 构造与 1500ms 保护窗防抖联网通知 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`（同时锁定已删除旧名 `makeAbortError` 防复活） |
 | 队列面板输入框刷新与当前线程读取辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`、`resolveQueuePaneThread`（同时锁定已删除旧名 `refreshPane` 防复活） |
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
-| 只读快照在途写入叠加层按 opId 安全清理与实例独立串行 Promise 队列工厂 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue` |
+| 只读快照在途写入叠加层按 opId 安全清理、实例独立串行 Promise 队列工厂与所有权事务删除 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue`、`deleteOwnedReadCacheEntries` |
 | 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
 | 输入区目标前缀剥离偏移量条目批量前移 | `js-lock-composer-view-model` | `assets/harness/features/composer/composer-view-model.js`：`shiftOffsetItems` |
 | 目标编辑弹窗输入框微任务聚焦与确认解除目标操作锁定 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput`、`confirmUnlockGoalEditPending` |
@@ -110,7 +110,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 附件缩略图与原图多候选线路回退恢复启动及图片 MIME 别名归一化 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery`、`canonicalImageMime`（同时锁定已删除旧名 `canonicalFallbackImageMime` 防复活） |
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
 | 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
-| 输入草稿变更判定与行内条目排序键归一化 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`（同时锁定已删除旧名 `orderKey` 防复活） |
+| 输入草稿变更判定、行内条目排序键归一化、草稿变更提交与已提交草稿持久化清理 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`、`commitDraftIfChanged`、`purgeSubmittedDraftPersistence`（同时锁定已删除旧名 `orderKey` 防复活） |
 | 输入区展示名控制字符清理截断与内联原子排序比较器 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`、`compareInlineAtoms`（同时锁定已删除旧名 `sanitizePastedDisplayName` 防复活） |
 | 工具参数 80 码点空白折叠截断与路径末段文件名提取 | `js-lock-item-presentation` | `assets/harness/features/messages/item-presentation.js`：`clipToolParamText`、`clipToolFileName` |
 | ProseMirror 技能降级纯文本与光标邻近原子删除命令 | `js-lock-prosemirror-prompt` | `assets/harness/features/composer/prosemirror-prompt.js`：`degradedSkillText`、`deleteAtomicNearCaret`（同时锁定已删除旧名 `deleteAtomicBeforeCaret`、`deleteAtomicAfterCaret` 防复活） |
@@ -127,7 +127,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | PC 右侧标签面板入场/退场过渡结束事件过滤 | `js-lock-reader-layout` | `assets/harness/session-tools/reader-layout.js`：`createReaderTransitionFilter` |
 | PC 工作区标签页右键批量关闭目标选择 | `js-lock-reader-tabs` | `assets/harness/session-tools/reader-tabs.js`：`selectReaderBatchCloseTabs` |
 | 工作区“打开方式”菜单项列表构造 | `js-lock-open-in` | `assets/harness/features/session/open-in.js`：`buildOpenInMenuChoices` |
-| 自动跟底滚动容器与子滚动区位置恢复 | `js-lock-scroll-follow` | `assets/harness/ui/scroll-follow.js`：`applyScrollFollowRestore`（同时锁定已删除旧名 `applyRestore`、`applyTrackedRestore` 防复活） |
+| 自动跟底滚动容器与子滚动区位置恢复及可见性恢复状态同步 | `js-lock-scroll-follow` | `assets/harness/ui/scroll-follow.js`：`applyScrollFollowRestore`、`syncVisibleScrollRestore`（同时锁定已删除旧名 `applyRestore`、`applyTrackedRestore` 防复活） |
 | 暂存视频资源及封面接口路径构造 | `js-lock-local-inputs` | `assets/harness/local-inputs.js`：`stagedVideoUrl`（同时锁定已删除旧名 `stagedVideoPosterUrl` 防复活） |
 | 内置主题加载完成后对账与应用外观 | `js-lock-appearance-apply` | `assets/harness/features/appearance/apply.js`：`applyLoadedBuiltinThemes` |
 | FRP 配置字段更新并按自定义公网来源标志清空 publicOrigin | `js-lock-remote-access` | `assets/harness/features/remote-access.js`：`patchFrpConfigWithAutoOrigin` |
@@ -150,6 +150,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 发送操作失败回执收口与草稿恢复 | `js-lock-pending` | `assets/harness/features/conversation/pending.js`：`settleFailedPendingReceipt` |
 | 人工确认解除压缩锁定 | `js-lock-compaction` | `assets/harness/features/conversation/compaction.js`：`manuallyUnlockCompaction` |
 | 已初始化主会话面板正文重绘门控调度 | `js-lock-pane-registry` | `assets/harness/core/pane-registry.js`：`scheduleInitializedMainPaneMessages`（同时锁定已删除旧名 `scheduleMainPaneAfterPendingClear` 防复活） |
+| 侧栏空搜索框外部目标自动收起判定与忽略区域校验 | `js-lock-sidebar-search-auto-close` | `assets/harness/features/sidebar/search-auto-close.js`：`closeSearchIfExternalTarget` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

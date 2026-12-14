@@ -483,6 +483,37 @@ export function clearPendingWriteIfCurrent(pendingWrites, key, opId) {
   return true;
 }
 
+export function deleteOwnedReadCacheEntries({ enqueue, owned, scope, revision, matchEntry, orphanKeys = [] }) {
+  return enqueue(() =>
+    owned(scope, revision, (tx, index, done) => {
+      const records = tx.objectStore("records");
+      const removedKeys = [];
+      const removedSet = new Set();
+      const nextIndex = [];
+      for (const entry of index) {
+        if (matchEntry(entry)) {
+          records.delete(entry.key);
+          if (!removedSet.has(entry.key)) {
+            removedSet.add(entry.key);
+            removedKeys.push(entry.key);
+          }
+        } else {
+          nextIndex.push(entry);
+        }
+      }
+      for (const orphanKey of orphanKeys) {
+        if (!removedSet.has(orphanKey)) {
+          records.delete(orphanKey);
+          removedSet.add(orphanKey);
+          removedKeys.push(orphanKey);
+        }
+      }
+      tx.objectStore("meta").put(nextIndex, "index");
+      done(removedKeys);
+    }),
+  );
+}
+
 // 与输入恢复库独立：这里只保存已授权用户的展示数据，不保存 Cookie，也不据此恢复审批或队列执行权限。
 export function createReadCache({
   indexedDB = globalThis.indexedDB,
@@ -549,18 +580,18 @@ export function createReadCache({
     if (!scope || owner !== scope) return Promise.reject(new Error("只读快照所属授权已变化"));
     const opId = ++opSeq;
     pendingWrites.set(key, { scope, revision, kind, opId, type: "delete" });
-    return enqueue(() =>
-      owned(scope, revision, (tx, index, done) => {
-        tx.objectStore("records").delete(key);
-        tx.objectStore("meta").put(
-          index.filter(entry => entry.key !== key),
-          "index",
-        );
-        done();
-      }),
-    )
-      .then(() => {
-        if (owner === scope && generation === revision) accessedAtOverlay.delete(key);
+    return deleteOwnedReadCacheEntries({
+      enqueue,
+      owned,
+      scope,
+      revision,
+      matchEntry: entry => entry.key === key,
+      orphanKeys: [key],
+    })
+      .then(removedKeys => {
+        if (owner === scope && generation === revision) {
+          for (const removedKey of removedKeys) accessedAtOverlay.delete(removedKey);
+        }
       })
       .finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, key, opId));
   };
@@ -900,23 +931,14 @@ export function createReadCache({
           pendingWrites.delete(key);
         }
       }
-      const removedKeys = [];
-      return enqueue(() =>
-        owned(scope, revision, (tx, index, done) => {
-          removedKeys.length = 0;
-          for (const entry of index)
-            if (entry.kind === kind) {
-              tx.objectStore("records").delete(entry.key);
-              removedKeys.push(entry.key);
-            }
-          tx.objectStore("meta").put(
-            index.filter(entry => entry.kind !== kind),
-            "index",
-          );
-          done();
-        }),
-      )
-        .then(() => {
+      return deleteOwnedReadCacheEntries({
+        enqueue,
+        owned,
+        scope,
+        revision,
+        matchEntry: entry => entry.kind === kind,
+      })
+        .then(removedKeys => {
           if (owner === scope && generation === revision) {
             for (const removedKey of removedKeys) accessedAtOverlay.delete(removedKey);
           }

@@ -132,6 +132,28 @@ export function applyScrollFollowRestore(el, { follow, lastTop }) {
   return { restored: true, lastTop: clampTopOf(el, el.scrollTop) };
 }
 
+export function syncVisibleScrollRestore(el, { follow, lastTop, pendingRestore, wasHidden }, { force = false, markPendingWhenHidden = false } = {}) {
+  if (!el) return { restored: false, lastTop, pendingRestore, wasHidden };
+  if (!isElementLayoutVisible(el)) {
+    return {
+      restored: false,
+      lastTop,
+      pendingRestore: markPendingWhenHidden ? true : pendingRestore,
+      wasHidden: true,
+    };
+  }
+  if (!force && !pendingRestore && !wasHidden) {
+    return { restored: false, lastTop, pendingRestore, wasHidden };
+  }
+  const result = applyScrollFollowRestore(el, { follow, lastTop });
+  return {
+    restored: result.restored,
+    lastTop: result.restored ? result.lastTop : lastTop,
+    pendingRestore: false,
+    wasHidden: false,
+  };
+}
+
 export function restoreTrackedScrollPosition(el, { initialFollow = true, reengageThresholdPx = 8, force = false } = {}) {
   if (!el) return false;
   const entry = ensureTrackedEntry(el, { initialFollow, reengageThresholdPx });
@@ -506,19 +528,11 @@ export function createAutoFollowScroller(
 
   function restorePosition({ force = false } = {}) {
     if (disposed || !el) return false;
-    if (!isElementLayoutVisible(el)) {
-      pendingRestore = true;
-      wasHidden = true;
-      return false;
-    }
-    if (!force && !pendingRestore && !wasHidden) {
-      return false;
-    }
-    pendingRestore = false;
-    wasHidden = false;
-    const result = applyScrollFollowRestore(el, { follow, lastTop });
-    if (result.restored) lastTop = result.lastTop;
-    return result.restored;
+    const next = syncVisibleScrollRestore(el, { follow, lastTop, pendingRestore, wasHidden }, { force, markPendingWhenHidden: true });
+    pendingRestore = next.pendingRestore;
+    wasHidden = next.wasHidden;
+    lastTop = next.lastTop;
+    return next.restored;
   }
 
   function withUpdate(update, { streaming = false, preserveWhenNotFollowing = true, atBottomThresholdPx = 24 } = {}) {
@@ -796,16 +810,10 @@ export function createAutoFollowScroller(
   if (!disposed && observeVisibility && el && typeof ResizeObserver === "function") {
     observer = new ResizeObserver(() => {
       if (disposed || !isActive()) return;
-      if (!isElementLayoutVisible(el)) {
-        wasHidden = true;
-        return;
-      }
-      if (pendingRestore || wasHidden) {
-        pendingRestore = false;
-        wasHidden = false;
-        const result = applyScrollFollowRestore(el, { follow, lastTop });
-        if (result.restored) lastTop = result.lastTop;
-      }
+      const next = syncVisibleScrollRestore(el, { follow, lastTop, pendingRestore, wasHidden });
+      pendingRestore = next.pendingRestore;
+      wasHidden = next.wasHidden;
+      lastTop = next.lastTop;
     });
     observer.observe(el);
   }

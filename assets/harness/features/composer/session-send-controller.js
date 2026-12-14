@@ -11,7 +11,6 @@ import * as actionGuards from "../../core/action-guards.js";
 import { loadDeferredModule } from "../../core/lazy-page.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
-import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { isAndroidContainer } from "../../platform.js";
 import { confirmAction } from "../../ui/dialog.js";
@@ -72,16 +71,14 @@ import {
 } from "./composer-rules.js";
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
-  deleteDraft,
-  failedInputRecoveries,
-  hasDraftChanged,
+  commitDraftIfChanged,
   inputDraftEmpty,
   isNewDraftKey,
   matchingDraft,
   newDraftKey,
   persistQueuedEditDraft,
   persistQueuedEdits,
-  persistSmallInputRecoveries,
+  purgeSubmittedDraftPersistence,
   queueAnchorDrafts,
   recoveryGeneration,
   rememberQueuedMessageEdit,
@@ -387,21 +384,13 @@ export function createSessionSendController({
     }
     const key = currentKey();
     if (!key) return;
-    const draft = draftSnapshot();
-    const previous = storedDraft(key);
-    // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
-    if (!hasDraftChanged(draft, previous)) return;
-    if (state.selectedGoal && previous.goalMode === state.selectedGoal) {
-      // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
-      state.selectedGoal = randomId();
-      draft.goalMode = state.selectedGoal;
-    }
-    // storeDraft / deleteDraft 内部已自动调度 persistInputDraft，不再重复触发造成单次按键双倍写 IDB。
-    if (inputDraftEmpty(draft)) {
-      deleteDraft(key);
-    } else {
-      storeDraft(key, draft);
-    }
+    commitDraftIfChanged(key, draftSnapshot(), {
+      getSelectedGoal: () => state.selectedGoal,
+      setSelectedGoal: nextGoal => {
+        state.selectedGoal = nextGoal;
+        return nextGoal;
+      },
+    });
   }
 
   function restoreSessionDraft(overrideKey = null) {
@@ -493,30 +482,7 @@ export function createSessionSendController({
     const canClearEditor = !isDisposed() && !attachments.isLoading() && (!key || currentKey() === key);
     const editorDraft = canClearEditor ? currentDraft || draftSnapshot() : null;
     if (persistDelete && key) {
-      if (matchingDraft(storedDraft(key), payload)) {
-        deleteDraft(key);
-        cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
-          notifyServer: true,
-          clearOptimized: true,
-        });
-      }
-      let smallChanged = false;
-      for (const [id, failed] of [...failedInputRecoveries.entries()]) {
-        const failedKey =
-          failed?.payload?.threadId ||
-          (failed?.payload?.backend ? newDraftKey(failed.payload.projectId, failed.payload.backend, failed.payload.instanceId) : "");
-        if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
-        if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
-        if (!matchingDraft(failed.draft, payload)) continue;
-        failedInputRecoveries.delete(id);
-        if (failed.sessionRecovery) smallChanged = true;
-        else void recoveryStore.remove(failed.recoveryScope || scope, "failed", id).catch(() => {});
-      }
-      if (smallChanged) {
-        try {
-          persistSmallInputRecoveries();
-        } catch {}
-      }
+      purgeSubmittedDraftPersistence(key, payload, { scope });
     }
     if (!editorDraft) return;
     if (!matchingDraft(editorDraft, payload)) return;

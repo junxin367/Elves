@@ -1,4 +1,4 @@
-# ARCH-R45：只读快照在途写入叠加层按 opId 安全清理，唯一实现位于 assets/harness/recovery-store.js。
+# ARCH-R45：只读快照在途写入叠加层按 opId 安全清理、串行队列与所有权事务删除，唯一实现位于 assets/harness/recovery-store.js。
 id: js-lock-recovery-store
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(clearPendingWriteIfCurrent|createSerialQueue)$
+        regex: ^(clearPendingWriteIfCurrent|createSerialQueue|deleteOwnedReadCacheEntries)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(clearPendingWriteIfCurrent|createSerialQueue)$
+        regex: ^(clearPendingWriteIfCurrent|createSerialQueue|deleteOwnedReadCacheEntries)$

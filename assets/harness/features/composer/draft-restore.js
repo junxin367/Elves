@@ -19,7 +19,6 @@ import { approvalDrafts, approvalReplies, blockingRequestStates, questionDrafts,
 import {
   NEW_DRAFT_KEY,
   attachmentDrafts,
-  deleteDraft,
   draftKey,
   draftKeyBackend,
   draftWrites,
@@ -36,6 +35,7 @@ import {
   ordinaryInputRecord,
   persistInputDraft,
   persistSmallInputRecoveries,
+  purgeSubmittedDraftPersistence,
   queueAnchorDrafts,
   quoteDrafts,
   recoveryGeneration,
@@ -74,12 +74,7 @@ import {
   setSelectedModel,
 } from "./options-state.js";
 import { resizeComposerInput, resizeEditorInput, writePromptContent } from "./prompt-editor.js";
-import {
-  cancelPromptOptimizationForScope,
-  clearPromptOptimizations,
-  getPromptOptimizationSettingsDialog,
-  promptOptimizationScopeKey,
-} from "./prompt-optimization-state.js";
+import { clearPromptOptimizations, getPromptOptimizationSettingsDialog } from "./prompt-optimization-state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { clearPendingFeedbackTimer } from "./send-state.js";
 import { setSelectedSkills } from "./skill-catalog.js";
@@ -593,27 +588,17 @@ export function clearSubmittedDraft(payload, current = true) {
     if (composerState.selectedEffort === choice.effort) setSelectedEffort("");
   }
   const key = payload.threadId || newDraftKey(payload.projectId, payload.backend, payload.instanceId);
-  for (const [id, record] of failedInputRecoveries) {
-    const recoveryKey = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-    if (recoveryKey !== key || !matchingDraft(record.draft, payload)) continue;
-    failedInputRecoveries.delete(id);
-    if (!record.sessionRecovery && recoveryScope) void recoveryStore.remove(recoveryScope, "failed", id).catch(() => {});
-  }
-  try {
-    persistSmallInputRecoveries();
-  } catch {}
-  if (current && getMainPaneAttachments()?.isLoading?.() === true) return;
+  const scope = privateInputScope(session);
+  const attachmentsLoading = current && getMainPaneAttachments()?.isLoading?.() === true;
   // 新建会话清理前先固定当前编辑器快照；显式权限与撤回定时草稿均属于匹配字段，deleteDraft 会同步删除对应记录。
-  const currentDraft = current ? snapshotDraft() : null;
-  const sidePanes = payload?.threadId ? getConversationPanesForThread(payload.threadId) : [];
+  const currentDraft = !attachmentsLoading && current ? snapshotDraft() : null;
+  const sidePanes = !attachmentsLoading && payload?.threadId ? getConversationPanesForThread(payload.threadId) : [];
   const sideDrafts = new Map(sidePanes.map(pane => [pane, pane?.composer?.draftSnapshot?.() || null]));
-  if (matchingDraft(storedDraft(key), payload)) {
-    deleteDraft(key);
-    cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), key, null), {
-      notifyServer: true,
-      clearOptimized: true,
-    });
-  }
+  purgeSubmittedDraftPersistence(key, payload, {
+    scope,
+    deleteStoredDraft: !attachmentsLoading,
+  });
+  if (attachmentsLoading) return;
   if (currentDraft && matchingDraft(currentDraft, payload)) {
     const composer = getMainPaneComposer();
     if (composer && typeof composer.clearSubmittedInput === "function") {

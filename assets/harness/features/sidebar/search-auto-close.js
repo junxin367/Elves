@@ -8,6 +8,22 @@
 
 export const SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS = 4000;
 
+export function closeSearchIfExternalTarget(
+  target,
+  { isActive, isRelatedTarget, cancel, schedule, clearExternalPointer = null, skipWhenExternalPointerDown = false, clearPointerOnExternal = false },
+) {
+  if (!isActive()) return false;
+  if (isRelatedTarget(target)) {
+    clearExternalPointer?.();
+    cancel();
+    return false;
+  }
+  if (skipWhenExternalPointerDown) return false;
+  if (clearPointerOnExternal) clearExternalPointer?.();
+  schedule();
+  return true;
+}
+
 function nodeContains(root, target) {
   if (!root || !target) return false;
   if (root === target) return true;
@@ -114,16 +130,13 @@ export function createSidebarSearchAutoClose({
     }
   };
 
+  const isControllerActive = () => !disposed && isOpen();
+
   const onPointerFinish = event => {
     if (!externalPrimaryPointerDown) return;
     if (externalPointerId != null && event?.pointerId != null && event.pointerId !== externalPointerId) return;
     clearExternalPointer();
-    if (disposed || !isOpen()) return;
-    if (isRelatedTarget(event?.target)) {
-      cancel();
-      return;
-    }
-    schedule();
+    closeSearchIfExternalTarget(event?.target, { isActive: isControllerActive, isRelatedTarget, cancel, schedule });
   };
 
   const onPointerMove = event => {
@@ -132,9 +145,7 @@ export function createSidebarSearchAutoClose({
     // 鼠标在窗口外松手不会触发 document.pointerup；指针移回窗口且左键已释放时立即兜底结算。
     if (event?.pointerType === "mouse" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
       clearExternalPointer();
-      if (disposed || !isOpen()) return;
-      if (isRelatedTarget(event?.target)) cancel();
-      else schedule();
+      closeSearchIfExternalTarget(event?.target, { isActive: isControllerActive, isRelatedTarget, cancel, schedule });
     }
   };
 
@@ -144,25 +155,25 @@ export function createSidebarSearchAutoClose({
   };
 
   const onContextMenu = event => {
-    if (disposed || !isOpen()) return;
-    if (isRelatedTarget(event?.target)) {
-      clearExternalPointer();
-      cancel();
-      return;
-    }
-    clearExternalPointer();
-    schedule();
+    closeSearchIfExternalTarget(event?.target, {
+      isActive: isControllerActive,
+      isRelatedTarget,
+      cancel,
+      schedule,
+      clearExternalPointer,
+      clearPointerOnExternal: true,
+    });
   };
 
   const onFocusIn = event => {
-    if (disposed || !isOpen()) return;
-    if (isRelatedTarget(event?.target)) {
-      clearExternalPointer();
-      cancel();
-      return;
-    }
-    if (externalPrimaryPointerDown) return;
-    schedule();
+    closeSearchIfExternalTarget(event?.target, {
+      isActive: isControllerActive,
+      isRelatedTarget,
+      cancel,
+      schedule,
+      clearExternalPointer,
+      skipWhenExternalPointerDown: externalPrimaryPointerDown,
+    });
   };
 
   const onCopy = event => {

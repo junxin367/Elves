@@ -1,0 +1,13 @@
+id: js-lock-sidebar-search-auto-close
+valid:
+  - 'import { closeSearchIfExternalTarget } from "./search-auto-close.js";'
+  - 'closeSearchIfExternalTarget(event?.target, { isActive, isRelatedTarget, cancel, schedule });'
+  - 'const helper = { closeSearchIfExternalTarget() { return false; } };'
+  - 'function closeSearchIfExternalTargetLater() { return false; }'
+  - 'export { closeSearchIfExternalTargetLater } from "./other.js";'
+invalid:
+  - 'function closeSearchIfExternalTarget(target, options) { return false; }'
+  - 'export const closeSearchIfExternalTarget = (target, options) => false;'
+  - 'export { closeSearchIfExternalTarget } from "./search-auto-close.js";'
+  - 'export { closeIfExternal as closeSearchIfExternalTarget };'
+  - 'export { closeIfExternal as closeSearchIfExternalTarget } from "./search-auto-close.js";'

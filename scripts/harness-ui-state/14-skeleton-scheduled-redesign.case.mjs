@@ -4369,3 +4369,133 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     globalThis.window = prevWin;
   }
 });
+
+test("[ARCH-R45 r45-16-3] recovery-store.js::deleteOwnedReadCacheEntries 表驱动校验单键孤儿清理与按谓词批量删除", async () => {
+  const { deleteOwnedReadCacheEntries } = await import("../../assets/harness/recovery-store.js");
+  const cases = [
+    {
+      name: "单键命中索引时删除记录并过滤索引（不重复删孤儿键）",
+      index: [
+        { key: "k1", kind: "thread" },
+        { key: "k2", kind: "models" },
+      ],
+      matchEntry: entry => entry.key === "k1",
+      orphanKeys: ["k1"],
+      expectDeleted: ["k1"],
+      expectNextKeys: ["k2"],
+      expectReturned: ["k1"],
+    },
+    {
+      name: "单键孤儿记录不在索引中时仍删除 records 并返回孤儿键",
+      index: [{ key: "k2", kind: "models" }],
+      matchEntry: entry => entry.key === "k-orphan",
+      orphanKeys: ["k-orphan"],
+      expectDeleted: ["k-orphan"],
+      expectNextKeys: ["k2"],
+      expectReturned: ["k-orphan"],
+    },
+    {
+      name: "按 kind 谓词批量删除并返回全部已删键",
+      index: [
+        { key: "m1", kind: "models" },
+        { key: "t1", kind: "thread" },
+        { key: "m2", kind: "models" },
+      ],
+      matchEntry: entry => entry.kind === "models",
+      orphanKeys: [],
+      expectDeleted: ["m1", "m2"],
+      expectNextKeys: ["t1"],
+      expectReturned: ["m1", "m2"],
+    },
+  ];
+  for (const entry of cases) {
+    const deleted = [];
+    let writtenIndex = null;
+    const tx = {
+      objectStore(name) {
+        if (name === "records") {
+          return {
+            delete(key) {
+              deleted.push(key);
+            },
+          };
+        }
+        return {
+          put(value, key) {
+            if (key === "index") writtenIndex = value;
+          },
+        };
+      },
+    };
+    const returned = await deleteOwnedReadCacheEntries({
+      enqueue: work => Promise.resolve().then(work),
+      owned: (_scope, _revision, work) => new Promise(resolve => work(tx, entry.index, resolve)),
+      scope: "scope-1",
+      revision: 1,
+      matchEntry: entry.matchEntry,
+      orphanKeys: entry.orphanKeys,
+    });
+    assert.deepEqual(deleted, entry.expectDeleted, entry.name);
+    assert.deepEqual(
+      writtenIndex.map(item => item.key),
+      entry.expectNextKeys,
+      entry.name,
+    );
+    assert.deepEqual(returned, entry.expectReturned, entry.name);
+  }
+});
+
+test("[ARCH-R45 r45-16-4] ui/scroll-follow.js::syncVisibleScrollRestore 表驱动校验隐藏标记、强制恢复与可见性状态机", async () => {
+  const { syncVisibleScrollRestore } = await import("../../assets/harness/ui/scroll-follow.js");
+  const makeEl = ({ visible = true, scrollHeight = 500, clientHeight = 100, scrollTop = 0 } = {}) => ({
+    isConnected: true,
+    clientHeight: visible ? clientHeight : 0,
+    scrollHeight: visible ? scrollHeight : 0,
+    scrollTop,
+  });
+  const cases = [
+    {
+      name: "容器隐藏且 markPendingWhenHidden=true 时双标记 pendingRestore 与 wasHidden",
+      el: makeEl({ visible: false }),
+      state: { follow: true, lastTop: 40, pendingRestore: false, wasHidden: false },
+      options: { force: false, markPendingWhenHidden: true },
+      expect: { restored: false, lastTop: 40, pendingRestore: true, wasHidden: true, scrollTop: 0 },
+    },
+    {
+      name: "容器隐藏且 markPendingWhenHidden=false（ResizeObserver）仅置 wasHidden",
+      el: makeEl({ visible: false }),
+      state: { follow: true, lastTop: 40, pendingRestore: false, wasHidden: false },
+      options: { force: false, markPendingWhenHidden: false },
+      expect: { restored: false, lastTop: 40, pendingRestore: false, wasHidden: true, scrollTop: 0 },
+    },
+    {
+      name: "可见且无待恢复、force=false 时跳过恢复",
+      el: makeEl({ visible: true, scrollTop: 10 }),
+      state: { follow: true, lastTop: 10, pendingRestore: false, wasHidden: false },
+      options: { force: false, markPendingWhenHidden: true },
+      expect: { restored: false, lastTop: 10, pendingRestore: false, wasHidden: false, scrollTop: 10 },
+    },
+    {
+      name: "可见且 force=true 时强制恢复到底部并更新 lastTop",
+      el: makeEl({ visible: true, scrollHeight: 500, clientHeight: 100, scrollTop: 10 }),
+      state: { follow: true, lastTop: 10, pendingRestore: false, wasHidden: false },
+      options: { force: true, markPendingWhenHidden: true },
+      expect: { restored: true, lastTop: 400, pendingRestore: false, wasHidden: false, scrollTop: 500 },
+    },
+    {
+      name: "可见且 wasHidden=true、follow=false 时恢复原阅读位置并清标志",
+      el: makeEl({ visible: true, scrollHeight: 500, clientHeight: 100, scrollTop: 0 }),
+      state: { follow: false, lastTop: 120, pendingRestore: false, wasHidden: true },
+      options: {},
+      expect: { restored: true, lastTop: 120, pendingRestore: false, wasHidden: false, scrollTop: 120 },
+    },
+  ];
+  for (const entry of cases) {
+    const next = syncVisibleScrollRestore(entry.el, entry.state, entry.options);
+    assert.equal(next.restored, entry.expect.restored, entry.name);
+    assert.equal(next.lastTop, entry.expect.lastTop, entry.name);
+    assert.equal(next.pendingRestore, entry.expect.pendingRestore, entry.name);
+    assert.equal(next.wasHidden, entry.expect.wasHidden, entry.name);
+    assert.equal(entry.el.scrollTop, entry.expect.scrollTop, entry.name);
+  }
+});
