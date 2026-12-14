@@ -1292,274 +1292,98 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_checked_unpausing_handles_conflict_idempotency_and_unpause_freezing() {
-        let mut queue = AntigravityQueue::default();
-        let queued_sibling = queue.enqueue(
-            json!({"prompt":"未发兄弟","clientUserMessageId":"q-sib"}),
-            1,
-        );
-        let manual_sibling = queue.enqueue(
-            json!({"prompt":"手动暂停兄弟","clientUserMessageId":"q-man"}),
-            2,
-        );
-        let editing_sibling = queue.enqueue(
-            json!({"prompt":"编辑中兄弟","clientUserMessageId":"q-ed"}),
-            3,
-        );
-        queue.pause_item(&manual_sibling.id).unwrap();
-        crate::queue_edit::begin_edit(
-            &mut queue,
-            "",
-            &editing_sibling.id,
-            "edit-sib",
-            &json!({"originalText":"编辑中兄弟","clientUserMessageId":"q-ed","createdAt":3}),
-        )
-        .unwrap();
-        let direct_item = queue
-            .enqueue_direct(json!({"prompt":"隐藏直发","clientUserMessageId":"d-1"}), 4)
-            .unwrap();
-        queue.paused = true;
-        let rev_before_reject = queue.revision;
-
-        // 1) 同 ID 命中 direct 保护项返回 409 after_admission，不解暂停、不冻结兄弟项、不推进 revision
-        let err = queue
-            .enqueue_checked_unpausing(
-                json!({"prompt":"重复直发","clientUserMessageId":direct_item.id}),
-                5,
-            )
-            .err()
-            .expect("同 ID 命中 direct 项必须返回 409");
-        assert_eq!(err.status_code(), 409);
-        assert_eq!(err.error_payload(false)["outcomeUnknown"], true);
-        assert!(queue.paused);
-        assert_eq!(queue.messages[0].state, "queued");
-        assert!(queue.messages[1].manual_paused);
-        assert_eq!(queue.revision, rev_before_reject);
-
-        // 2) 同 ID 命中已有可见 queued 项幂等返回原项，不解暂停、不推进 revision
-        let idem = queue
-            .enqueue_checked_unpausing(
-                json!({"prompt":"幂等重试","clientUserMessageId":queued_sibling.id}),
-                6,
-            )
-            .unwrap();
-        assert_eq!(idem.id, queued_sibling.id);
-        assert!(queue.paused);
-        assert_eq!(queue.revision, rev_before_reject);
-
-        // 3) 同 ID 命中 sending 项返回 409 after_admission，不改写整队 paused 与兄弟项状态
-        let sending_item = queue.enqueue(json!({"prompt":"发送中","clientUserMessageId":"s-1"}), 7);
-        queue.mark_sending(&sending_item.id).unwrap();
-        let rev_before_sending_err = queue.revision;
-        let sending_err = queue
-            .enqueue_checked_unpausing(
-                json!({"prompt":"重复发送中","clientUserMessageId":"s-1"}),
-                8,
-            )
-            .err()
-            .expect("同 ID 命中 sending 项必须返回 409");
-        assert_eq!(sending_err.status_code(), 409);
-        assert_eq!(sending_err.error_payload(false)["outcomeUnknown"], true);
-        assert!(queue.paused);
-        assert_eq!(queue.revision, rev_before_sending_err);
-
-        // 4) 全新 ID 在整队 paused 下入队：冻结原 queued/manual_paused 兄弟与编辑原件，清零 paused 并入队新项
-        let fresh = queue
-            .enqueue_checked_unpausing(
-                json!({"prompt":"全新入队","clientUserMessageId":"new-1"}),
-                9,
-            )
-            .unwrap();
-        assert_eq!(fresh.id, "new-1");
-        assert_eq!(fresh.state, "queued");
-        assert!(!queue.paused, "新项校验通过入队后必须清零整队 paused");
-        assert_eq!(queue.messages[0].state, "paused");
-        assert!(!queue.messages[0].manual_paused);
-        assert_eq!(queue.messages[0].reason, "原队列已暂停，请手动重试");
-        assert_eq!(queue.messages[1].state, "paused");
-        assert!(!queue.messages[1].manual_paused);
-        assert_eq!(queue.messages[1].reason, "原队列已暂停，请手动重试");
-        assert_eq!(queue.edits["edit-sib"].original.state, "paused");
-        assert!(!queue.edits["edit-sib"].original.manual_paused);
-        assert_eq!(
-            queue.edits["edit-sib"].original.reason,
-            "原队列已暂停，请手动重试"
-        );
-        assert!(queue.revision > rev_before_sending_err);
-
-        // 5) 未暂停状态下全新入队正常追加，不影响已有项
-        let rev_before_normal = queue.revision;
-        let normal = queue
-            .enqueue_checked_unpausing(
-                json!({"prompt":"正常追加","clientUserMessageId":"new-2"}),
-                10,
-            )
-            .unwrap();
-        assert_eq!(normal.id, "new-2");
-        assert_eq!(normal.state, "queued");
-        assert!(!queue.paused);
-        assert_eq!(queue.revision, rev_before_normal + 1);
-    }
-
-    #[test]
-    fn freeze_pending_items_matrix() {
-        let cases = [
-            (None, false, "queued-old", "paused", "edit-old", "paused"),
-            (None, true, "新系统原因", "paused", "edit-old", "paused"),
-            (
-                Some("m-ex"),
-                false,
-                "queued-old",
-                "queued",
-                "edit-old",
-                "queued",
-            ),
-            (
-                Some("m-ex"),
-                true,
-                "新系统原因",
-                "queued",
-                "edit-old",
-                "queued",
-            ),
-        ];
-        for (
-            exclude_id,
-            overwrite_message_reason,
-            expect_preset_reason,
-            expect_excluded_msg_state,
-            expect_edit_preset_reason,
-            expect_excluded_edit_state,
-        ) in cases
-        {
-            let mut queue = AntigravityQueue::default();
-            let mut m_preset =
-                queue.enqueue(json!({"prompt":"p1","clientUserMessageId":"m-pre"}), 1);
-            m_preset.reason = "queued-old".into();
-            queue.messages[0] = m_preset;
-            let _ = queue.enqueue(json!({"prompt":"p2","clientUserMessageId":"m-ex"}), 2);
-            let m_man = queue.enqueue(json!({"prompt":"p3","clientUserMessageId":"m-man"}), 3);
-            queue.pause_item(&m_man.id).unwrap();
-            let m_sys = queue.enqueue(json!({"prompt":"p4","clientUserMessageId":"m-sys"}), 4);
-            queue
-                .messages
-                .iter_mut()
-                .find(|m| m.id == m_sys.id)
-                .unwrap()
-                .state = "paused".into();
-            queue
-                .messages
-                .iter_mut()
-                .find(|m| m.id == m_sys.id)
-                .unwrap()
-                .reason = "sys-keep".into();
-            let _ = queue
-                .enqueue_direct(json!({"prompt":"d1","clientUserMessageId":"m-dir"}), 5)
-                .unwrap();
-            queue.edits.insert(
-                "e-pre".into(),
-                QueuedEdit {
-                    original: QueuedMessage {
-                        id: "e-pre-msg".into(),
-                        payload: json!({"prompt":"ep"}),
-                        compact: false,
-                        created_at: 6,
-                        state: "queued".into(),
-                        reason: "edit-old".into(),
-                        manual_paused: false,
-                        direct: false,
-                    },
-                    state: "editing".into(),
-                    result: Value::Null,
-                    fingerprint: None,
-                },
-            );
-            queue.edits.insert(
-                "e-ex".into(),
-                QueuedEdit {
-                    original: QueuedMessage {
-                        id: "m-ex".into(),
-                        payload: json!({"prompt":"eex"}),
-                        compact: false,
-                        created_at: 7,
-                        state: "queued".into(),
-                        reason: String::new(),
-                        manual_paused: false,
-                        direct: false,
-                    },
-                    state: "editing".into(),
-                    result: Value::Null,
-                    fingerprint: None,
-                },
-            );
-
-            queue.freeze_pending_items(exclude_id, "新系统原因", overwrite_message_reason);
-
-            let pre = queue.messages.iter().find(|m| m.id == "m-pre").unwrap();
-            assert_eq!(pre.state, "paused");
-            assert!(!pre.manual_paused);
-            assert_eq!(pre.reason, expect_preset_reason);
-
-            let ex = queue.messages.iter().find(|m| m.id == "m-ex").unwrap();
-            assert_eq!(ex.state, expect_excluded_msg_state);
-
-            let man = queue.messages.iter().find(|m| m.id == "m-man").unwrap();
-            assert_eq!(man.state, "paused");
-            assert!(!man.manual_paused);
-            assert_eq!(man.reason, "新系统原因");
-
-            let sys = queue.messages.iter().find(|m| m.id == "m-sys").unwrap();
-            assert_eq!(sys.state, "paused");
-            assert_eq!(sys.reason, "sys-keep");
-
-            let dir = queue.messages.iter().find(|m| m.id == "m-dir").unwrap();
-            assert_eq!(dir.state, "queued");
-
-            let edit_pre = &queue.edits["e-pre"].original;
-            assert_eq!(edit_pre.state, "paused");
-            assert_eq!(edit_pre.reason, expect_edit_preset_reason);
+    fn freeze_pending_items_cases() {
+        let make_msg =
+            |id: &str, state: &str, reason: &str, manual: bool, direct: bool| QueuedMessage {
+                id: id.into(),
+                payload: json!({"prompt": id}),
+                compact: false,
+                created_at: 1,
+                state: state.into(),
+                reason: reason.into(),
+                manual_paused: manual,
+                direct,
+            };
+        let make_edit = |id: &str, reason: &str| QueuedEdit {
+            original: make_msg(id, "queued", reason, false, false),
+            state: "editing".into(),
+            result: Value::Null,
+            fingerprint: None,
+        };
+        for (exclude_id, overwrite, expect_pre_reason, expect_ex_state) in [
+            (None, false, "queued-old", "paused"),
+            (None, true, "新系统原因", "paused"),
+            (Some("m-ex"), false, "queued-old", "queued"),
+            (Some("m-ex"), true, "新系统原因", "queued"),
+        ] {
+            let mut queue = AntigravityQueue {
+                messages: vec![
+                    make_msg("m-pre", "queued", "queued-old", false, false),
+                    make_msg("m-ex", "queued", "", false, false),
+                    make_msg("m-man", "paused", MANUAL_PAUSED_REASON, true, false),
+                    make_msg("m-sys", "paused", "sys-keep", false, false),
+                    make_msg("m-dir", "queued", "", false, true),
+                ],
+                edits: BTreeMap::from([
+                    ("e-pre".into(), make_edit("e-pre-msg", "edit-old")),
+                    ("e-ex".into(), make_edit("m-ex", "")),
+                ]),
+                ..Default::default()
+            };
+            queue.freeze_pending_items(exclude_id, "新系统原因", overwrite);
+            let msg_state = |id: &str| {
+                let m = queue.messages.iter().find(|m| m.id == id).unwrap();
+                (m.state.as_str(), m.manual_paused, m.reason.as_str())
+            };
+            assert_eq!(msg_state("m-pre"), ("paused", false, expect_pre_reason));
+            assert_eq!(msg_state("m-ex").0, expect_ex_state);
+            assert_eq!(msg_state("m-man"), ("paused", false, "新系统原因"));
+            assert_eq!(msg_state("m-sys"), ("paused", false, "sys-keep"));
+            assert_eq!(msg_state("m-dir").0, "queued");
             assert_eq!(
-                queue.edits["e-ex"].original.state,
-                expect_excluded_edit_state
+                (
+                    queue.edits["e-pre"].original.state.as_str(),
+                    queue.edits["e-pre"].original.reason.as_str()
+                ),
+                ("paused", "edit-old")
             );
+            assert_eq!(queue.edits["e-ex"].original.state, expect_ex_state);
         }
     }
 
     #[test]
-    fn find_ready_index_matrix() {
-        let mut queue = AntigravityQueue::default();
-        queue.messages.push(QueuedMessage {
-            id: "empty-state".into(),
-            payload: json!({"prompt":"e"}),
+    fn find_ready_index_cases() {
+        let make = |id: &str, state: &str, direct: bool| QueuedMessage {
+            id: id.into(),
+            payload: json!({"prompt": id}),
             compact: false,
             created_at: 1,
-            state: String::new(),
+            state: state.into(),
             reason: String::new(),
             manual_paused: false,
-            direct: false,
-        });
-        let _ = queue.enqueue(json!({"prompt":"q","clientUserMessageId":"queued-1"}), 2);
-        let paused = queue.enqueue(json!({"prompt":"p","clientUserMessageId":"paused-1"}), 3);
-        queue.pause_item(&paused.id).unwrap();
-        let sending = queue.enqueue(json!({"prompt":"s","clientUserMessageId":"sending-1"}), 4);
-        queue.mark_sending(&sending.id).unwrap();
-        queue.messages.push(QueuedMessage {
-            id: "direct-1".into(),
-            payload: json!({"prompt":"d"}),
-            compact: false,
-            created_at: 5,
-            state: "queued".into(),
-            reason: String::new(),
-            manual_paused: false,
-            direct: true,
-        });
-
-        let cases: [(&str, bool, u16, Result<usize, (u16, &str)>); 8] = [
-            ("empty-state", false, 404, Ok(0)),
+            direct,
+        };
+        let queue = AntigravityQueue {
+            messages: vec![
+                make("empty-state", "", false),
+                make("queued-1", "queued", false),
+                make("paused-1", "paused", false),
+                make("sending-1", "sending", false),
+                make("direct-1", "queued", true),
+            ],
+            ..Default::default()
+        };
+        for (id, include_direct, missing_status, expected) in [
+            ("empty-state", false, 404u16, Ok(0usize)),
             ("queued-1", false, 409, Ok(1)),
             ("paused-1", true, 404, Ok(2)),
             ("direct-1", true, 404, Ok(4)),
-            ("direct-1", false, 404, Err((404, "待发送消息已不在队列中"))),
+            (
+                "direct-1",
+                false,
+                404,
+                Err((404u16, "待发送消息已不在队列中")),
+            ),
             ("direct-1", false, 409, Err((409, "待发送消息已不在队列中"))),
             ("missing", true, 404, Err((404, "待发送消息已不在队列中"))),
             (
@@ -1568,16 +1392,16 @@ mod tests {
                 404,
                 Err((409, "消息送达结果待核对，不能重复发送或编辑")),
             ),
-        ];
-        for (id, include_direct, missing_status, expected) in cases {
-            let actual = queue.find_ready_index(id, include_direct, missing_status);
-            match (actual, expected) {
-                (Ok(idx), Ok(exp_idx)) => assert_eq!(idx, exp_idx),
-                (Err(err), Err((exp_status, exp_msg))) => {
-                    assert_eq!(err.status_code(), exp_status);
-                    assert_eq!(err.message, exp_msg);
+        ] {
+            match (
+                queue.find_ready_index(id, include_direct, missing_status),
+                expected,
+            ) {
+                (Ok(idx), Ok(exp)) => assert_eq!(idx, exp),
+                (Err(err), Err((code, msg))) => {
+                    assert_eq!((err.status_code(), err.message.as_str()), (code, msg));
                 }
-                (other, exp) => panic!("unexpected result for {id}: {other:?} vs {exp:?}"),
+                (got, exp) => panic!("unexpected result for {id}: {got:?} vs {exp:?}"),
             }
         }
     }

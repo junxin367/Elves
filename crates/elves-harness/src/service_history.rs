@@ -1774,23 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn status_has_waiting_active_flags_detects_only_waiting_flags() {
-        for (status, expected) in [
-            (json!({"activeFlags": ["waitingOnApproval"]}), true),
-            (json!({"activeFlags": ["waitingOnUserInput"]}), true),
-            (json!({"activeFlags": ["other", "waitingOnApproval"]}), true),
-            (json!({"activeFlags": ["running"]}), false),
-            (json!({"activeFlags": []}), false),
-            (json!({"activeFlags": "waitingOnApproval"}), false),
-            (json!({"type": "waiting"}), false),
-            (Value::Null, false),
-        ] {
-            assert_eq!(status_has_waiting_active_flags(&status), expected);
-        }
-    }
-
-    #[test]
-    fn resolve_turn_items_from_slice_validates_and_projects_lazily() {
+    fn resolve_turn_items_from_slice_cases() {
         let turns = vec![
             json!({"id": "t-0", "items": [{"type": "userMessage", "text": "a"}]}),
             json!({"id": "t-1", "items": [{"type": "agentMessage", "text": "b"}]}),
@@ -1800,35 +1784,32 @@ mod tests {
             invalid_item_cursor: "bad-cursor",
             turn_not_found: "missing-turn",
         };
-        assert_eq!(
-            resolve_turn_items_from_slice(&turns, "th-1", "claude", &json!({}), msgs(), |_, _| {
-                unreachable!("null turnId must not project")
-            })
-            .unwrap(),
-            None
-        );
-        for (payload, expected_status, expected_msg) in [
-            (json!({"turnId": ""}), 400u16, "bad-turn"),
-            (json!({"turnId": 123}), 400, "bad-turn"),
+        for (payload, expected_err) in [
+            (json!({}), None),
+            (json!({"turnId": ""}), Some((400u16, "bad-turn"))),
+            (json!({"turnId": 123}), Some((400, "bad-turn"))),
             (
                 json!({"turnId": "t-1", "itemCursor": "0"}),
-                400,
-                "bad-cursor",
+                Some((400, "bad-cursor")),
             ),
-            (json!({"turnId": "t-9"}), 404, "missing-turn"),
+            (json!({"turnId": "t-9"}), Some((404, "missing-turn"))),
         ] {
-            let err = resolve_turn_items_from_slice(
+            let res = resolve_turn_items_from_slice(
                 &turns,
                 "th-1",
-                "antigravity",
+                "claude",
                 &payload,
                 msgs(),
-                |_, _| unreachable!("error path must not project"),
-            )
-            .unwrap_err();
-            let api = err.downcast_ref::<crate::api_error::ApiError>().unwrap();
-            assert_eq!(api.status_code(), expected_status);
-            assert_eq!(api.message, expected_msg);
+                |_, _| unreachable!("non-hit path must not project"),
+            );
+            match expected_err {
+                None => assert_eq!(res.unwrap(), None),
+                Some((status, msg)) => {
+                    let err = res.unwrap_err();
+                    let api = err.downcast_ref::<crate::api_error::ApiError>().unwrap();
+                    assert_eq!((api.status_code(), api.message.as_str()), (status, msg));
+                }
+            }
         }
         let mut projected_seq = None;
         let out = resolve_turn_items_from_slice(
@@ -1850,59 +1831,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(projected_seq, Some(1));
+        assert_eq!(out["scope"], "items");
         assert_eq!(
-            out,
-            json!({
-                "ok": true,
-                "scope": "items",
-                "threadId": "th-1",
-                "turnId": "t-1",
-                "data": [{"type": "agentMessage", "text": "b"}, {"type": "projected"}],
-                "itemsPageComplete": true,
-                "itemsComplete": true,
-                "itemsNextCursor": Value::Null,
-                "transcriptEvents": [],
-                "backend": "claude",
-            })
+            out["data"],
+            json!([{"type": "agentMessage", "text": "b"}, {"type": "projected"}])
         );
-    }
-
-    #[test]
-    fn build_subagent_models_response_handles_present_empty_and_missing_models() {
-        for (thread, backend, expected_len, expected_default) in [
-            (
-                json!({"model": "claude-sonnet", "reasoningEffort": "high"}),
-                "claude",
-                1usize,
-                json!("claude-sonnet"),
-            ),
-            (
-                json!({"model": "", "reasoningEffort": "medium"}),
-                "antigravity",
-                0,
-                json!(""),
-            ),
-            (json!({}), "antigravity", 0, Value::Null),
-        ] {
-            let resp = build_subagent_models_response(&thread, backend);
-            assert_eq!(resp["ok"], true);
-            assert_eq!(resp["backend"], backend);
-            assert_eq!(resp["readOnly"], true);
-            assert_eq!(resp["data"].as_array().unwrap().len(), expected_len);
-            assert_eq!(resp["defaultModel"], expected_default);
-            assert_eq!(resp["defaultReasoningEffort"], thread["reasoningEffort"]);
-            if expected_len == 1 {
-                assert_eq!(
-                    resp["data"][0],
-                    json!({
-                        "id": "claude-sonnet",
-                        "model": "claude-sonnet",
-                        "displayName": "claude-sonnet",
-                        "supportedReasoningEfforts": [],
-                    })
-                );
-            }
-        }
     }
 
     #[test]

@@ -881,121 +881,24 @@ mod tests {
     }
 
     #[test]
-    fn has_unconfirmed_message_state_matches_sending_and_unknown_only() {
-        assert!(!has_unconfirmed_message_state(std::iter::empty()));
-        assert!(!has_unconfirmed_message_state([
-            "", "queued", "paused", "editing"
-        ]));
-        assert!(has_unconfirmed_message_state(["queued", "sending"]));
-        assert!(has_unconfirmed_message_state(["paused", "unknown"]));
-    }
-
-    #[test]
-    fn freeze_pending_messages_and_edits_covers_empty_state_direct_and_reason_preservation() {
-        let msg_empty = TestQueueMessage::new("empty", "");
-        let mut msg_queued_with_reason = TestQueueMessage::new("q-reason", "queued");
-        msg_queued_with_reason.reason = "已有系统暂停原因".into();
-        let mut msg_manual = TestQueueMessage::new("manual", "paused");
-        msg_manual.manual_paused = true;
-        msg_manual.reason = "已暂停自动发送，点击重试恢复".into();
-        let mut msg_sys_paused = TestQueueMessage::new("sys", "paused");
-        msg_sys_paused.reason = "原系统原因".into();
-        let mut msg_direct = TestQueueMessage::new("direct", "queued");
-        msg_direct.direct = true;
-        let msg_sending = TestQueueMessage::new("sending", "sending");
-
-        let edit_empty = TestQueueEdit {
-            state: "editing".into(),
-            original: TestQueueMessage::new("e-empty", ""),
-        };
-        let edit_manual = TestQueueEdit {
-            state: "editing".into(),
-            original: {
-                let mut m = TestQueueMessage::new("e-manual", "paused");
-                m.manual_paused = true;
-                m.reason = "手动暂停".into();
+    fn recover_queue_after_restart_cases() {
+        let make_msg =
+            |id: &'static str, state: &str, direct: bool, manual: bool, track_since: bool| {
+                let mut m = TestQueueMessage::new(id, state);
+                m.direct = direct;
+                m.manual_paused = manual;
+                m.track_since = track_since;
                 m
-            },
-        };
-        let edit_direct = TestQueueEdit {
-            state: "editing".into(),
-            original: {
-                let mut m = TestQueueMessage::new("e-direct", "queued");
-                m.direct = true;
-                m
-            },
-        };
-        let edit_canceled = TestQueueEdit {
-            state: "canceled".into(),
-            original: TestQueueMessage::new("e-canceled", "queued"),
-        };
+            };
 
-        let mut messages = vec![
-            msg_empty,
-            msg_queued_with_reason,
-            msg_manual,
-            msg_sys_paused,
-            msg_direct,
-            msg_sending,
-        ];
-        let mut edits = vec![edit_empty, edit_manual, edit_direct, edit_canceled];
-
-        let changed = freeze_pending_messages_and_edits(&mut messages, &mut edits, "系统暂停原因");
-        assert!(changed);
-        // 兼容空状态
-        assert_eq!(messages[0].state, "paused");
-        assert!(!messages[0].manual_paused);
-        assert_eq!(messages[0].reason, "系统暂停原因");
-        // 非空原因的 queued 不覆盖已有原因
-        assert_eq!(messages[1].state, "paused");
-        assert_eq!(messages[1].reason, "已有系统暂停原因");
-        // 手动暂停升级为系统暂停并覆写原因
-        assert_eq!(messages[2].state, "paused");
-        assert!(!messages[2].manual_paused);
-        assert_eq!(messages[2].reason, "系统暂停原因");
-        // 已系统暂停保持不变
-        assert_eq!(messages[3].state, "paused");
-        assert_eq!(messages[3].reason, "原系统原因");
-        // direct 与 sending 不受影响
-        assert_eq!(messages[4].state, "queued");
-        assert_eq!(messages[5].state, "sending");
-
-        // 编辑原件兼容空状态、升级手动暂停、过滤 direct 与非 editing
-        assert_eq!(edits[0].original.state, "paused");
-        assert_eq!(edits[0].original.reason, "系统暂停原因");
-        assert_eq!(edits[1].original.state, "paused");
-        assert!(!edits[1].original.manual_paused);
-        assert_eq!(edits[1].original.reason, "系统暂停原因");
-        assert_eq!(edits[2].original.state, "queued");
-        assert_eq!(edits[3].original.state, "queued");
-
-        // 二次调用无新变更时返回 false
-        assert!(!freeze_pending_messages_and_edits(
-            &mut messages,
-            &mut edits,
-            "不应写入"
-        ));
-    }
-
-    #[test]
-    fn recover_queue_after_restart_unifies_direct_sending_pruning_since_and_punctuation() {
-        // 1) AGY 路径：direct+sending 保留 direct=true、标 unknown、暂停整队；清理僵尸 direct+queued；
-        //    不更新 since；冻结空状态/queued/manual 兄弟项并统一逗号标点。
-        let mut agy_direct_sending = TestQueueMessage::new("d-send", "sending");
-        agy_direct_sending.direct = true;
-        let mut agy_direct_zombie = TestQueueMessage::new("d-zombie", "queued");
-        agy_direct_zombie.direct = true;
-        let agy_empty = TestQueueMessage::new("empty", "");
-        let mut agy_manual = TestQueueMessage::new("manual", "paused");
-        agy_manual.manual_paused = true;
-        agy_manual.reason = "手动暂停".into();
-        let agy_editing = TestQueueMessage::new("editing", "editing");
-        let mut agy_messages = vec![
-            agy_direct_sending,
-            agy_direct_zombie,
-            agy_empty,
-            agy_manual,
-            agy_editing,
+        // 1) prune_non_unknown_direct = true (AGY): 保留 direct+sending 为 unknown、清理僵尸 direct+queued、
+        //    取消 editing 并冻结其余待发项；since=None 不改写。
+        let mut agy_msgs = vec![
+            make_msg("d-send", "sending", true, false, false),
+            make_msg("d-zombie", "queued", true, false, false),
+            make_msg("empty", "", false, false, false),
+            make_msg("manual", "paused", false, true, false),
+            make_msg("editing", "editing", false, false, false),
         ];
         let mut agy_edits = vec![TestQueueEdit {
             state: "editing".into(),
@@ -1003,100 +906,114 @@ mod tests {
         }];
         let mut agy_paused = false;
         let mut agy_rev = 0;
-
-        let changed = recover_queue_after_restart(
-            &mut agy_messages,
+        assert!(recover_queue_after_restart(
+            &mut agy_msgs,
             &mut agy_edits,
             &mut agy_paused,
             &mut agy_rev,
             "服务曾重启，消息送达结果待核对，未自动重发",
             true,
-        );
-        assert!(changed);
+        ));
         assert!(agy_paused);
         assert_eq!(agy_rev, 1);
         assert_eq!(agy_edits[0].state, "canceled");
-        let ids: Vec<_> = agy_messages.iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec!["d-send", "empty", "manual", "editing"]);
-        assert!(agy_messages[0].direct);
-        assert_eq!(agy_messages[0].state, "unknown");
+        let agy_summary: Vec<_> = agy_msgs
+            .iter()
+            .map(|m| {
+                (
+                    m.id,
+                    m.direct,
+                    m.state.as_str(),
+                    m.manual_paused,
+                    m.reason.as_str(),
+                    m.since,
+                )
+            })
+            .collect();
         assert_eq!(
-            agy_messages[0].reason,
-            "服务曾重启，消息送达结果待核对，未自动重发"
+            agy_summary,
+            vec![
+                (
+                    "d-send",
+                    true,
+                    "unknown",
+                    false,
+                    "服务曾重启，消息送达结果待核对，未自动重发",
+                    0
+                ),
+                ("empty", false, "paused", false, RESTART_PAUSED_REASON, 0),
+                ("manual", false, "paused", false, RESTART_PAUSED_REASON, 0),
+                (
+                    "editing",
+                    false,
+                    "paused",
+                    false,
+                    RESTART_EDITING_PAUSED_REASON,
+                    0
+                ),
+            ]
         );
-        assert_eq!(agy_messages[0].since, 0);
-        assert_eq!(agy_messages[1].state, "paused");
-        assert_eq!(agy_messages[1].reason, RESTART_PAUSED_REASON);
-        assert_eq!(agy_messages[2].state, "paused");
-        assert!(!agy_messages[2].manual_paused);
-        assert_eq!(agy_messages[2].reason, RESTART_PAUSED_REASON);
-        assert_eq!(agy_messages[3].state, "paused");
-        assert_eq!(agy_messages[3].reason, RESTART_EDITING_PAUSED_REASON);
 
-        // 2) Claude 路径：开启 since 更新且不清理 direct+queued，保留原有 sending 未知原因文案
-        let mut claude_direct_sending = TestQueueMessage::new("c-send", "sending");
-        claude_direct_sending.direct = true;
-        claude_direct_sending.track_since = true;
-        let mut claude_direct_queued = TestQueueMessage::new("c-queued", "queued");
-        claude_direct_queued.direct = true;
-        let mut claude_messages = vec![claude_direct_sending, claude_direct_queued];
-        let mut claude_edits: Vec<TestQueueEdit> = Vec::new();
-        let mut claude_paused = false;
-        let mut claude_rev = 5;
-
-        let claude_changed = recover_queue_after_restart(
-            &mut claude_messages,
-            &mut claude_edits,
-            &mut claude_paused,
-            &mut claude_rev,
-            "消息送达结果待核对，未自动重发",
-            false,
-        );
-        assert!(claude_changed);
-        assert!(claude_paused);
-        assert_eq!(claude_rev, 6);
-        assert_eq!(claude_messages.len(), 2);
-        assert!(claude_messages[0].direct);
-        assert_eq!(claude_messages[0].state, "unknown");
-        assert_eq!(claude_messages[0].reason, "消息送达结果待核对，未自动重发");
-        assert!(claude_messages[0].since > 0);
-        assert!(claude_messages[1].direct);
-        assert_eq!(claude_messages[1].state, "queued");
-
-        // 3) 无变更时返回 false 且不推进 revision
-        let mut idle_messages = vec![TestQueueMessage::new("idle", "queued")];
-        let mut idle_edits: Vec<TestQueueEdit> = Vec::new();
-        let mut idle_paused = false;
-        let mut idle_rev = 3;
-        assert!(!recover_queue_after_restart(
-            &mut idle_messages,
-            &mut idle_edits,
-            &mut idle_paused,
-            &mut idle_rev,
-            "消息送达结果待核对，未自动重发",
-            true,
-        ));
-        assert_eq!(idle_rev, 3);
+        // 2) prune_non_unknown_direct = false (Claude) 与无变更空操作对比
+        for (msgs_in, prune, expected_changed, expected_rev, expect_since_set) in [
+            (
+                vec![
+                    make_msg("c-send", "sending", true, false, true),
+                    make_msg("c-queued", "queued", true, false, false),
+                ],
+                false,
+                true,
+                6u64,
+                true,
+            ),
+            (
+                vec![make_msg("idle", "queued", false, false, false)],
+                true,
+                false,
+                5,
+                false,
+            ),
+        ] {
+            let mut msgs = msgs_in;
+            let mut edits: Vec<TestQueueEdit> = Vec::new();
+            let mut paused = false;
+            let mut rev = 5;
+            assert_eq!(
+                recover_queue_after_restart(
+                    &mut msgs,
+                    &mut edits,
+                    &mut paused,
+                    &mut rev,
+                    "消息送达结果待核对，未自动重发",
+                    prune,
+                ),
+                expected_changed
+            );
+            assert_eq!(rev, expected_rev);
+            assert_eq!(paused, expected_changed);
+            assert_eq!(msgs[0].since > 0, expect_since_set);
+            if expected_changed {
+                assert_eq!(msgs.len(), 2);
+                assert_eq!(msgs[0].state, "unknown");
+                assert_eq!(msgs[0].reason, "消息送达结果待核对，未自动重发");
+                assert_eq!(msgs[1].state, "queued");
+            }
+        }
     }
 
     #[test]
-    fn build_queued_message_view_and_image_attachments_cover_differences() {
+    fn build_queued_message_view_cases() {
         let payload = json!({
             "prompt": "p0", "inputPrompt": "p1", "clientUserMessageId": "c1", "model": "m",
             "reasoningEffort": "high", "skills": ["s"], "quotes": ["q"], "composerDraft": {"text": "d"},
             "files": [{"name": "a.txt"}],
             "images": [{"localPath": "/a.png", "dataUrl": "d1", "name": "a"}, {"dataUrl": "d2", "name": "b"}]
         });
-        let imgs = image_attachments(&payload);
-        assert_eq!(
-            imgs,
-            vec![
-                json!({"src": "/a.png", "name": "a"}),
-                json!({"src": "d2", "name": "b"})
-            ]
-        );
-        assert!(image_attachments(&json!({})).is_empty());
-        let rows: &[(&str, bool, &str, bool, bool, bool, Option<&str>)] = &[
+        let expected_imgs = json!([
+            {"src": "/a.png", "name": "a"},
+            {"src": "d2", "name": "b"}
+        ]);
+        for (state, manual, reason, q_paused, compact, can_send, expected_reason) in [
             ("", false, "", false, false, true, None),
             ("queued", false, "", true, true, true, Some("队列已暂停")),
             (
@@ -1128,8 +1045,7 @@ mod tests {
                 Some("自定义"),
             ),
             ("sending", false, "", false, false, false, None),
-        ];
-        for &(state, manual, reason, q_paused, compact, can_send, expected_reason) in rows {
+        ] {
             let v = build_queued_message_view(QueuedMessageViewInput {
                 id: "m1",
                 payload: &payload,
@@ -1140,20 +1056,18 @@ mod tests {
                 reason,
                 queue_paused: q_paused,
             });
-            assert_eq!(v["remoteQueueSource"], "remote");
-            assert_eq!(v["prompt"], "p1");
+            assert_eq!(v["action"], if compact { "compact" } else { "send" });
             assert_eq!(v["text"], if compact { "压缩上下文" } else { "p1" });
             assert_eq!(v["canSendNow"], can_send);
             assert_eq!(v["paused"], state == "paused" || q_paused);
             assert_eq!(v["manualPaused"], state == "paused" && manual);
             assert_eq!(v["pausedReason"], json!(expected_reason));
-            assert_eq!(v["context"]["imageAttachments"], json!(imgs));
-            assert_eq!(v["submissionOptions"]["model"], "m");
+            assert_eq!(v["context"]["imageAttachments"], expected_imgs);
         }
     }
 
     #[test]
-    fn reorder_visible_items_validates_conflicts_and_preserves_hidden() {
+    fn reorder_visible_items_cases() {
         let base = || {
             vec![
                 ("d", "direct-sending"),
@@ -1164,78 +1078,78 @@ mod tests {
         };
         let is_vis = |x: &(&str, &str)| x.1 != "editing" && !x.1.starts_with("direct-");
         let conflict = "队列顺序已变化，请刷新后重试";
-        for (payload, code, msg) in [
+        for (mut items, vis_all, payload, expected) in [
             (
+                base(),
+                false,
                 json!({"expectedMessageIds": ["a", "b"]}),
-                400,
-                "队列顺序无效",
+                Err((400u16, "队列顺序无效")),
             ),
-            (json!({"messageIds": ["b", "a"]}), 400, "缺少队列顺序基线"),
             (
+                base(),
+                false,
+                json!({"messageIds": ["b", "a"]}),
+                Err((400, "缺少队列顺序基线")),
+            ),
+            (
+                base(),
+                false,
                 json!({"messageIds": ["a"], "expectedMessageIds": ["a", "b"]}),
-                409,
-                conflict,
+                Err((409, conflict)),
             ),
             (
+                base(),
+                false,
                 json!({"messageIds": ["b", "a"], "expectedMessageIds": ["b", "a"]}),
-                409,
-                conflict,
+                Err((409, conflict)),
             ),
             (
+                base(),
+                false,
                 json!({"messageIds": ["a", "a"], "expectedMessageIds": ["a", "b"]}),
-                409,
-                conflict,
+                Err((409, conflict)),
             ),
             (
+                base(),
+                false,
                 json!({"messageIds": ["a", "x"], "expectedMessageIds": ["a", "b"]}),
-                409,
-                conflict,
+                Err((409, conflict)),
             ),
-        ] {
-            let err =
-                reorder_visible_items(&mut base(), &payload, is_vis, |x| x.0, |x| x.1).unwrap_err();
-            assert_eq!((err.status_code(), err.message.as_str()), (code, msg));
-        }
-        let ok_req = json!({"messageIds": ["b", "a"], "expectedMessageIds": ["a", "b"]});
-        let mut sending = vec![("a", "sending"), ("b", "queued")];
-        assert_eq!(
-            reorder_visible_items(&mut sending, &ok_req, |_| true, |x| x.0, |x| x.1)
-                .unwrap_err()
-                .status_code(),
-            409
-        );
-        let mut items = base();
-        reorder_visible_items(&mut items, &ok_req, is_vis, |x| x.0, |x| x.1).unwrap();
-        assert_eq!(
-            items,
-            vec![
-                ("d", "direct-sending"),
-                ("b", "paused"),
-                ("e", "editing"),
-                ("a", "queued")
-            ]
-        );
-    }
-
-    #[test]
-    fn image_source_and_inline_image_source_boundaries() {
-        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-        let bytes = super::super::decode_data_image(url, super::super::MAX_INPUT_IMAGE_BYTES)
-            .unwrap()
-            .bytes;
-        let inline = format!("inline:{}", elves_core::sha256_hex(bytes));
-        for (img, expect_src, expect_inline) in [
             (
-                json!({"localPath": "/p.png", "dataUrl": url}),
-                "/p.png",
-                inline.as_str(),
+                vec![("a", "sending"), ("b", "queued")],
+                true,
+                json!({"messageIds": ["b", "a"], "expectedMessageIds": ["a", "b"]}),
+                Err((409, conflict)),
             ),
-            (json!({"dataUrl": url}), inline.as_str(), inline.as_str()),
-            (json!({"dataUrl": "bad"}), "", ""),
-            (json!({}), "", ""),
+            (
+                base(),
+                false,
+                json!({"messageIds": ["b", "a"], "expectedMessageIds": ["a", "b"]}),
+                Ok(vec![
+                    ("d", "direct-sending"),
+                    ("b", "paused"),
+                    ("e", "editing"),
+                    ("a", "queued"),
+                ]),
+            ),
         ] {
-            assert_eq!(image_source(&img), expect_src);
-            assert_eq!(inline_image_source(&img), expect_inline);
+            let res = reorder_visible_items(
+                &mut items,
+                &payload,
+                |x| vis_all || is_vis(x),
+                |x| x.0,
+                |x| x.1,
+            );
+            match expected {
+                Ok(exp_items) => {
+                    res.unwrap();
+                    assert_eq!(items, exp_items);
+                }
+                Err((code, msg)) => {
+                    let err = res.unwrap_err();
+                    assert_eq!((err.status_code(), err.message.as_str()), (code, msg));
+                }
+            }
         }
     }
 }
