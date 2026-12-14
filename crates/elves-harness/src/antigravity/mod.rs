@@ -2802,10 +2802,10 @@ impl Antigravity {
         if cwd.is_empty() {
             return Value::Null;
         }
-        let target = normalize_path_key(cwd);
+        let target = elves_core::normalize_path_key(cwd);
         for project in sidebar["projects"].as_array().into_iter().flatten() {
             if let Some(p_cwd) = project["cwd"].as_str()
-                && normalize_path_key(p_cwd) == target
+                && elves_core::normalize_path_key(p_cwd) == target
             {
                 return project["id"].clone();
             }

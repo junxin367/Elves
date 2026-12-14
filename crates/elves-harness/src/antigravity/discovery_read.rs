@@ -875,13 +875,13 @@ impl Antigravity {
 
     pub(super) fn command_catalog_cwd_key(config: &EnvConfig, cwd: &str) -> String {
         if !cwd.trim().is_empty() {
-            return normalize_path_key(cwd);
+            return elves_core::normalize_path_key(cwd);
         }
         if config.is_local() {
             let home = directories::BaseDirs::new()
                 .map(|d| d.home_dir().to_string_lossy().into_owned())
                 .unwrap_or_else(|| ".".into());
-            normalize_path_key(&home)
+            elves_core::normalize_path_key(&home)
         } else {
             "~".into()
         }

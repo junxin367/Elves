@@ -238,19 +238,14 @@ fn same_roots(roots: &[String], other: &Value) -> bool {
     let Some(other) = other.as_array() else {
         return false;
     };
-    let normalize = |path: &str| {
-        let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
-        if cfg!(windows) {
-            path.to_ascii_lowercase()
-        } else {
-            path
-        }
-    };
-    let roots: BTreeSet<_> = roots.iter().map(|root| normalize(root)).collect();
+    let roots: BTreeSet<_> = roots
+        .iter()
+        .map(|root| elves_core::normalize_path_key(root))
+        .collect();
     let other: BTreeSet<_> = other
         .iter()
         .filter_map(Value::as_str)
-        .map(normalize)
+        .map(elves_core::normalize_path_key)
         .collect();
     !roots.is_empty() && roots == other
 }

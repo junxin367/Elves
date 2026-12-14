@@ -76,19 +76,11 @@ struct BaselineMarker {
     warnings: Vec<String>,
 }
 
-fn normalize_path_key(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy().replace('/', "\\");
-    let trimmed = text.trim_start_matches(r"\\?\").trim_end_matches('\\');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn same_directory(left: &Path, right: &Path) -> bool {
-    normalize_path_key(left) == normalize_path_key(right)
+    let left_resolved = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right_resolved = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    crate::normalize_path_key(&left_resolved.to_string_lossy())
+        == crate::normalize_path_key(&right_resolved.to_string_lossy())
 }
 
 fn ensure_not_locked(path: &Path, busy_message: &str) -> anyhow::Result<()> {

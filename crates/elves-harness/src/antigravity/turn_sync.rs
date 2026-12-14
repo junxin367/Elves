@@ -524,16 +524,6 @@ pub(super) fn project_turn_goal_completion(
     projection
 }
 
-pub(super) fn normalize_path_key(path: &str) -> String {
-    let trimmed = path.trim().replace('/', "\\");
-    let trimmed = trimmed.trim_end_matches('\\');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// 统一投影 Antigravity 会话可用权限模式：去除计划模式，保留原生三档并固定附带无限制模式（bypassPermissions），
 /// 确保历史已存档的旧会话也能立即显示新菜单项。
 pub(super) fn exposed_permission_modes(raw: &[String]) -> Vec<String> {

@@ -200,6 +200,18 @@ pub fn normalized_fs_path_key(path: &std::path::Path) -> String {
     }
 }
 
+/// 规范化字符串路径比较键：
+/// 先裁剪首尾空白（空白串返回 `""`），再复用 `normalized_fs_path_key`（经 `strip_verbatim_prefix(path, false)`）
+/// 剥离 `\\?\` / `\\?\UNC\` 扩展前缀、反斜杠统一为 `/`、去除尾部多余 `/`（保留 `"/"` 与 `":/"`）、
+/// Windows 下执行 ASCII 小写化。
+pub fn normalize_path_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    normalized_fs_path_key(std::path::Path::new(trimmed))
+}
+
 /// 判断文件元数据是否表示符号链接或 Windows 重解析点（含 NTFS 目录联接点等 `FILE_ATTRIBUTE_REPARSE_POINT`）。
 pub fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -265,8 +277,9 @@ mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
         is_canonical_uuid, is_file_locked_error, is_link_metadata, metadata_mtime_nanos,
-        normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata, sha256_hex,
-        strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
+        normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata,
+        sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds,
+        valid_safe_int,
     };
     use std::io;
 
@@ -672,6 +685,64 @@ mod common_util_tests {
 
         // 空路径返回空串
         assert_eq!(normalized_fs_path_key(Path::new("")), "");
+    }
+
+    #[test]
+    fn normalize_path_key_trims_strips_verbatim_normalizes_slashes_roots_and_case() {
+        let expected = |s: &str| {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+
+        // 空串与纯空白均返回空串
+        assert_eq!(normalize_path_key(""), "");
+        assert_eq!(normalize_path_key("   \t\r\n  "), "");
+
+        // 裁剪首尾空白、剥离 `\\?\` 与 `\\?\UNC\`、反斜杠转 `/` 并去掉尾斜杠
+        assert_eq!(
+            normalize_path_key(r"  \\?\C:\Foo\Bar\  "),
+            expected("C:/Foo/Bar")
+        );
+        assert_eq!(
+            normalize_path_key("\t\\\\?\\UNC\\srv\\Share\\Sub\\\n"),
+            expected("//srv/Share/Sub")
+        );
+        assert_eq!(
+            normalize_path_key(r"  E:\proj-a\\\  "),
+            expected("E:/proj-a")
+        );
+        assert_eq!(
+            normalize_path_key(r"C:\Foo\Bar///\\"),
+            expected("C:/Foo/Bar")
+        );
+        assert_eq!(
+            normalize_path_key("  /var/Tmp/Sub///  "),
+            expected("/var/Tmp/Sub")
+        );
+
+        // 盘符根保留 `c:/`（Windows）或 `C:/`（非 Windows），多尾斜杠归一为单个 `:/`
+        assert_eq!(normalize_path_key(r"  C:\  "), expected("C:/"));
+        assert_eq!(normalize_path_key(r"\\?\C:\"), expected("C:/"));
+        assert_eq!(normalize_path_key("C:///"), expected("C:/"));
+
+        // POSIX 根 `/` 与多个 `/` 均保留为 `"/"`
+        assert_eq!(normalize_path_key(" / "), "/");
+        assert_eq!(normalize_path_key(" /// "), "/");
+
+        // 大小写规则：Windows 忽略 ASCII 大小写，非 Windows 区分大小写
+        let mixed = normalize_path_key(r"  C:\Foo\Bar\  ");
+        let lower = normalize_path_key("c:/foo/bar");
+        if cfg!(windows) {
+            assert_eq!(mixed, "c:/foo/bar");
+            assert_eq!(mixed, lower);
+        } else {
+            assert_eq!(mixed, "C:/Foo/Bar");
+            assert_eq!(lower, "c:/foo/bar");
+            assert_ne!(mixed, lower);
+        }
     }
 
     #[test]
