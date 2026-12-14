@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::super::recent_priority::RecentPriority;
+use super::projects::push_unique_absolute_root;
 use crate::item_ref::{FrameMut, FrameRef};
 use elves_core::now_ms;
 
@@ -212,18 +213,7 @@ impl Projection {
                 }
             }
             for raw in candidates {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.contains('\0') {
-                    continue;
-                }
-                let path = std::path::PathBuf::from(trimmed);
-                if !path.is_absolute() {
-                    continue;
-                }
-                let key = trimmed.replace('\\', "/").to_ascii_lowercase();
-                if seen.insert(key) {
-                    roots.push(path);
-                }
+                push_unique_absolute_root(&mut roots, &mut seen, raw);
             }
         }
         self.native_project_roots = roots;

@@ -255,6 +255,27 @@ fn same_roots(roots: &[String], other: &Value) -> bool {
     !roots.is_empty() && roots == other
 }
 
+/// 规范化并收集单个绝对项目根路径：裁剪首尾空白，忽略空串、含 NUL 字节或相对路径，
+/// 按统一斜杠与 ASCII 小写键去重，首次命中时保留原始 `PathBuf`。
+pub(super) fn push_unique_absolute_root(
+    roots: &mut Vec<std::path::PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    raw: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return;
+    }
+    let key = trimmed.replace('\\', "/").to_ascii_lowercase();
+    if seen.insert(key) {
+        roots.push(path);
+    }
+}
+
 impl CodexHarness {
     pub(crate) async fn add_local_folder(&self, path: &str) -> anyhow::Result<Value> {
         let selected = std::path::PathBuf::from(path);
@@ -309,29 +330,15 @@ impl CodexHarness {
     pub(crate) async fn registered_local_project_roots(&self) -> Vec<std::path::PathBuf> {
         let mut roots = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let mut push_root = |raw: &str| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') {
-                return;
-            }
-            let path = std::path::PathBuf::from(trimmed);
-            if !path.is_absolute() {
-                return;
-            }
-            let key = trimmed.replace('\\', "/").to_ascii_lowercase();
-            if seen.insert(key) {
-                roots.push(path);
-            }
-        };
         {
             let store = self.store_read();
             for project in store.0.local_projects.values() {
                 if let Some(cwd) = project["cwd"].as_str() {
-                    push_root(cwd);
+                    push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
                 if let Some(list) = project["roots"].as_array() {
                     for entry in list.iter().filter_map(Value::as_str) {
-                        push_root(entry);
+                        push_unique_absolute_root(&mut roots, &mut seen, entry);
                     }
                 }
             }
@@ -339,7 +346,7 @@ impl CodexHarness {
         if let Ok(prefs) = self.project_preferences().await {
             for project in prefs.saved.values() {
                 for entry in &project.roots {
-                    push_root(entry);
+                    push_unique_absolute_root(&mut roots, &mut seen, entry);
                 }
             }
         }
@@ -348,7 +355,7 @@ impl CodexHarness {
             let projection = self.projection.read().await;
             for root in &projection.native_project_roots {
                 if let Some(raw) = root.to_str() {
-                    push_root(raw);
+                    push_unique_absolute_root(&mut roots, &mut seen, raw);
                 }
             }
             for (id, thread) in &projection.threads {
@@ -356,7 +363,7 @@ impl CodexHarness {
                     continue;
                 }
                 if let Some(cwd) = thread["cwd"].as_str() {
-                    push_root(cwd);
+                    push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
             }
             for (id, side) in &projection.sides.threads {
@@ -364,7 +371,7 @@ impl CodexHarness {
                     continue;
                 }
                 if let Some(cwd) = side.metadata["cwd"].as_str() {
-                    push_root(cwd);
+                    push_unique_absolute_root(&mut roots, &mut seen, cwd);
                 }
             }
         }
@@ -587,6 +594,55 @@ fn same_path(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_unique_absolute_root_trims_validates_and_deduplicates_preserving_first_path() {
+        let mut roots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        #[cfg(windows)]
+        let (first_raw, first_expected, dup_case_and_slash, with_nul, second_raw, second_expected) = (
+            "  C:\\Work\\Elves\\Repo  ",
+            "C:\\Work\\Elves\\Repo",
+            "c:/work/elves/repo",
+            "C:\\Work\\Bad\0Repo",
+            "\tD:/Other/Project\n",
+            "D:/Other/Project",
+        );
+
+        #[cfg(not(windows))]
+        let (first_raw, first_expected, dup_case_and_slash, with_nul, second_raw, second_expected) = (
+            "  /Work/Elves/Repo  ",
+            "/Work/Elves/Repo",
+            "/work\\elves/repo",
+            "/Work/Bad\0Repo",
+            "\t/Other/Project\n",
+            "/Other/Project",
+        );
+
+        // 空串、纯空白、含 NUL 字节与相对路径均跳过
+        push_unique_absolute_root(&mut roots, &mut seen, "");
+        push_unique_absolute_root(&mut roots, &mut seen, "   \t\r\n ");
+        push_unique_absolute_root(&mut roots, &mut seen, with_nul);
+        push_unique_absolute_root(&mut roots, &mut seen, "relative/path");
+        push_unique_absolute_root(&mut roots, &mut seen, ".\\local");
+        assert!(roots.is_empty());
+        assert!(seen.is_empty());
+
+        // 首次写入裁剪空白后保留原始 PathBuf；大小写与斜杠等价的重复路径被忽略
+        push_unique_absolute_root(&mut roots, &mut seen, first_raw);
+        push_unique_absolute_root(&mut roots, &mut seen, dup_case_and_slash);
+        push_unique_absolute_root(&mut roots, &mut seen, second_raw);
+
+        assert_eq!(
+            roots,
+            vec![
+                std::path::PathBuf::from(first_expected),
+                std::path::PathBuf::from(second_expected),
+            ]
+        );
+        assert_eq!(seen.len(), 2);
+    }
 
     #[tokio::test]
     async fn menu_folder_projects_persist_deduplicate_and_pin_without_native_engine() {
