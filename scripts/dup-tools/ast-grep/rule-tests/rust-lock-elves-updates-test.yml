@@ -1,0 +1,7 @@
+id: rust-lock-elves-updates
+valid:
+  - 'fn make_client() -> anyhow::Result<reqwest::Client> { build_update_http_client(None, None) }'
+invalid:
+  - 'fn build_update_http_client(total: Option<Duration>, read: Option<Duration>) -> anyhow::Result<reqwest::Client> { todo!() }'
+  - 'fn check_client() -> anyhow::Result<reqwest::Client> { todo!() }'
+  - 'fn download_client() -> anyhow::Result<reqwest::Client> { todo!() }'

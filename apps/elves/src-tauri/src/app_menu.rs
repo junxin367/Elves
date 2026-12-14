@@ -27,8 +27,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app_bar::BarStatusTone;
-use crate::appearance::{TitlebarTheme, blend};
+use crate::appearance::{BarStatusTone, TitlebarTheme, blend, status_palette};
 
 const CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("ElvesAppPopupMenu");
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -115,62 +114,72 @@ struct MenuPalette {
     dark: bool,
 }
 
+struct PaletteSpec {
+    bg_amount: f64,
+    surface_target: Option<[u8; 3]>,
+    surface_amount: f64,
+    muted_amount: f64,
+    disabled_fg_amount: f64,
+    border_target: Option<[u8; 3]>,
+    border_amount: f64,
+    interaction_target: [u8; 3],
+    hover_amount: f64,
+    pressed_amount: f64,
+}
+
+const DARK_PALETTE_SPEC: PaletteSpec = PaletteSpec {
+    bg_amount: 0.035,
+    surface_target: Some([255, 255, 255]),
+    surface_amount: 0.055,
+    muted_amount: 0.56,
+    disabled_fg_amount: 0.38,
+    border_target: Some([255, 255, 255]),
+    border_amount: 0.13,
+    interaction_target: [255, 255, 255],
+    hover_amount: 0.08,
+    pressed_amount: 0.13,
+};
+
+const LIGHT_PALETTE_SPEC: PaletteSpec = PaletteSpec {
+    bg_amount: 0.85,
+    surface_target: None,
+    surface_amount: 0.035,
+    muted_amount: 0.54,
+    disabled_fg_amount: 0.36,
+    border_target: None,
+    border_amount: 0.13,
+    interaction_target: [0, 0, 0],
+    hover_amount: 0.065,
+    pressed_amount: 0.11,
+};
+
 impl MenuPalette {
-    fn from_titlebar(theme: &TitlebarTheme) -> Self {
-        if theme.dark {
-            let bg = blend(theme.background, [255, 255, 255], 0.035);
-            let surface_subtle = blend(bg, [255, 255, 255], 0.055);
-            let fg = theme.foreground;
-            let muted = blend(bg, fg, 0.56);
-            let disabled_fg = blend(bg, fg, 0.38);
-            let border = blend(bg, [255, 255, 255], 0.13);
-            let hover = blend(bg, [255, 255, 255], 0.08);
-            let pressed = blend(bg, [255, 255, 255], 0.13);
-            Self {
-                bg,
-                surface_subtle,
-                fg,
-                muted,
-                disabled_fg,
-                border,
-                hover,
-                pressed,
-                focus_ring: fg,
-                dark: true,
-            }
-        } else {
-            let bg = blend(theme.background, [255, 255, 255], 0.85);
-            let surface_subtle = blend(bg, theme.foreground, 0.035);
-            let fg = theme.foreground;
-            let muted = blend(bg, fg, 0.54);
-            let disabled_fg = blend(bg, fg, 0.36);
-            let border = blend(bg, fg, 0.13);
-            let hover = blend(bg, [0, 0, 0], 0.065);
-            let pressed = blend(bg, [0, 0, 0], 0.11);
-            Self {
-                bg,
-                surface_subtle,
-                fg,
-                muted,
-                disabled_fg,
-                border,
-                hover,
-                pressed,
-                focus_ring: fg,
-                dark: false,
-            }
+    fn build(theme: &TitlebarTheme, spec: &PaletteSpec) -> Self {
+        let bg = blend(theme.background, [255, 255, 255], spec.bg_amount);
+        let fg = theme.foreground;
+        Self {
+            bg,
+            surface_subtle: blend(bg, spec.surface_target.unwrap_or(fg), spec.surface_amount),
+            fg,
+            muted: blend(bg, fg, spec.muted_amount),
+            disabled_fg: blend(bg, fg, spec.disabled_fg_amount),
+            border: blend(bg, spec.border_target.unwrap_or(fg), spec.border_amount),
+            hover: blend(bg, spec.interaction_target, spec.hover_amount),
+            pressed: blend(bg, spec.interaction_target, spec.pressed_amount),
+            focus_ring: fg,
+            dark: theme.dark,
         }
     }
 
-    fn status_colors(&self, tone: BarStatusTone) -> ([u8; 3], [u8; 3]) {
-        match (tone, self.dark) {
-            (BarStatusTone::Warning, false) => ([217, 119, 6], [146, 64, 14]),
-            (BarStatusTone::Error, false) => ([220, 38, 38], [153, 27, 27]),
-            (BarStatusTone::Success, false) => ([22, 163, 74], [22, 101, 52]),
-            (BarStatusTone::Warning, true) => ([251, 191, 36], [253, 230, 138]),
-            (BarStatusTone::Error, true) => ([248, 113, 113], [254, 202, 202]),
-            (BarStatusTone::Success, true) => ([74, 222, 128], [187, 247, 208]),
-        }
+    fn from_titlebar(theme: &TitlebarTheme) -> Self {
+        Self::build(
+            theme,
+            if theme.dark {
+                &DARK_PALETTE_SPEC
+            } else {
+                &LIGHT_PALETTE_SPEC
+            },
+        )
     }
 }
 
@@ -638,15 +647,16 @@ unsafe fn popup_state(hwnd: HWND) -> *mut PopupState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupState }
 }
 
-unsafe fn fill_round_rect(
+unsafe fn draw_round_rect(
     hdc: HDC,
     rect: &LayoutBox,
     radius: i32,
-    fill_rgb: [u8; 3],
+    fill_rgb: Option<[u8; 3]>,
     border_rgb: Option<[u8; 3]>,
 ) {
     unsafe {
-        let brush = CreateSolidBrush(color(fill_rgb));
+        let owned_brush = fill_rgb.map(|rgb| CreateSolidBrush(color(rgb)));
+        let brush = owned_brush.unwrap_or_else(|| GetStockObject(HOLLOW_BRUSH));
         let pen = match border_rgb {
             Some(rgb) => CreatePen(PS_SOLID, 1, color(rgb)),
             None => CreatePen(PS_NULL, 0, 0),
@@ -662,23 +672,10 @@ unsafe fn fill_round_rect(
         if !pen.is_null() {
             DeleteObject(pen);
         }
-        if !brush.is_null() {
+        if let Some(brush) = owned_brush
+            && !brush.is_null()
+        {
             DeleteObject(brush);
-        }
-    }
-}
-
-unsafe fn stroke_round_rect(hdc: HDC, rect: &LayoutBox, radius: i32, border_rgb: [u8; 3]) {
-    unsafe {
-        let pen = CreatePen(PS_SOLID, 1, color(border_rgb));
-        if !pen.is_null() {
-            let old_pen = SelectObject(hdc, pen);
-            let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            let d = (radius * 2).max(2);
-            RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, d, d);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            DeleteObject(pen);
         }
     }
 }
@@ -854,14 +851,14 @@ unsafe fn paint(hwnd: HWND) {
                 (s.spec.status_strip.as_ref(), s.layout.strip_rect.as_ref())
             {
                 let strip_r = px(STRIP_RADIUS, s.scale);
-                fill_round_rect(
+                draw_round_rect(
                     memory,
                     strip_box,
                     strip_r,
-                    s.palette.surface_subtle,
+                    Some(s.palette.surface_subtle),
                     Some(s.palette.border),
                 );
-                let (dot_rgb, fg_rgb) = s.palette.status_colors(strip.tone);
+                let (dot_rgb, fg_rgb) = status_palette(strip.tone, s.palette.dark);
                 let dot_size = px(6.0, s.scale);
                 let dot_left = strip_box.left + px(9.0, s.scale);
                 let dot_top = strip_box.top + (strip_box.bottom - strip_box.top - dot_size) / 2;
@@ -939,9 +936,9 @@ unsafe fn paint(hwnd: HWND) {
                         s.palette.border
                     };
                     let btn_r = px(STRIP_BTN_RADIUS, s.scale);
-                    fill_round_rect(memory, btn_box, btn_r, btn_bg, Some(btn_border));
+                    draw_round_rect(memory, btn_box, btn_r, Some(btn_bg), Some(btn_border));
                     if is_focused {
-                        stroke_round_rect(memory, btn_box, btn_r, s.palette.focus_ring);
+                        draw_round_rect(memory, btn_box, btn_r, None, Some(s.palette.focus_ring));
                     }
                     let old_font = SelectObject(memory, s.font_small);
                     SetTextColor(
@@ -1004,20 +1001,26 @@ unsafe fn paint(hwnd: HWND) {
                         let is_focused = *enabled && s.keyboard_focus == Some(target);
 
                         if is_pressed || is_hot {
-                            fill_round_rect(
+                            draw_round_rect(
                                 memory,
                                 box_rect,
                                 item_r,
-                                if is_pressed {
+                                Some(if is_pressed {
                                     s.palette.pressed
                                 } else {
                                     s.palette.hover
-                                },
+                                }),
                                 None,
                             );
                         }
                         if is_focused {
-                            stroke_round_rect(memory, box_rect, item_r, s.palette.focus_ring);
+                            draw_round_rect(
+                                memory,
+                                box_rect,
+                                item_r,
+                                None,
+                                Some(s.palette.focus_ring),
+                            );
                         }
 
                         let icon_rgb = if !*enabled {
@@ -1538,6 +1541,87 @@ mod tests {
                 tail11 < tail13,
                 "11px 尾部提示文字应明显小于 13px 主菜单文字，实际 tail11={tail11}, tail13={tail13}"
             );
+        }
+    }
+
+    #[test]
+    fn draw_round_rect_renders_filled_bordered_and_hollow_modes() {
+        let base_rgb = [10, 20, 30];
+        let fill_rgb = [40, 120, 200];
+        let border_rgb = [220, 50, 60];
+        let rect = LayoutBox {
+            left: 2,
+            top: 2,
+            right: 14,
+            bottom: 14,
+        };
+        let cases = [
+            ("fill_only", Some(fill_rgb), None, fill_rgb, fill_rgb),
+            (
+                "fill_and_border",
+                Some(fill_rgb),
+                Some(border_rgb),
+                fill_rgb,
+                border_rgb,
+            ),
+            (
+                "hollow_border",
+                None,
+                Some(border_rgb),
+                base_rgb,
+                border_rgb,
+            ),
+        ];
+        unsafe {
+            let screen = GetDC(null_mut());
+            assert!(!screen.is_null());
+            let memory = CreateCompatibleDC(screen);
+            assert!(!memory.is_null());
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = 16;
+            bmi.bmiHeader.biHeight = -16;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(memory, bitmap);
+            let bg_brush = CreateSolidBrush(color(base_rgb));
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            };
+            let pixel = |x: usize, y: usize| -> [u8; 3] {
+                let ptr = (bits as *const u8).add((y * 16 + x) * 4);
+                [*ptr.add(2), *ptr.add(1), *ptr]
+            };
+            for (name, fill, border, expected_center, expected_edge) in cases {
+                FillRect(memory, &full, bg_brush);
+                let before_brush = GetCurrentObject(memory, OBJ_BRUSH as u32);
+                let before_pen = GetCurrentObject(memory, OBJ_PEN as u32);
+                draw_round_rect(memory, &rect, 2, fill, border);
+                assert_eq!(
+                    GetCurrentObject(memory, OBJ_BRUSH as u32),
+                    before_brush,
+                    "{name}"
+                );
+                assert_eq!(
+                    GetCurrentObject(memory, OBJ_PEN as u32),
+                    before_pen,
+                    "{name}"
+                );
+                assert_eq!(pixel(8, 8), expected_center, "{name} center");
+                assert_eq!(pixel(8, 2), expected_edge, "{name} edge");
+            }
+            DeleteObject(bg_brush);
+            SelectObject(memory, old_bmp);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
         }
     }
 }

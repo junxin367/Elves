@@ -944,18 +944,17 @@ fn is_allowed_loopback_host(raw: &str, expected_port: u16) -> bool {
     loopback && (port.is_none() || port == Some(expected_port))
 }
 
+fn header_contains_token(headers: &[(String, String)], name: &str, expected_token: &str) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case(name)
+            && v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case(expected_token))
+    })
+}
+
 fn is_websocket_upgrade(headers: &[(String, String)]) -> bool {
-    let has_upgrade_ws = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("upgrade")
-            && v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
-    });
-    let has_conn_upgrade = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("connection")
-            && v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-    });
-    has_upgrade_ws && has_conn_upgrade
+    header_contains_token(headers, "upgrade", "websocket")
+        && header_contains_token(headers, "connection", "upgrade")
 }
 
 fn is_chunked_encoding(headers: &[(String, String)]) -> bool {
@@ -1884,5 +1883,57 @@ mod tests {
             err.to_string().contains(&busy_port.to_string()),
             "错误信息应包含冲突端口号，实际：{err:#}"
         );
+    }
+
+    #[test]
+    fn header_contains_token_matches_case_insensitive_csv_tokens() {
+        let cases: &[(&str, &[(&str, &str)], &str, &str, bool)] = &[
+            (
+                "exact_case_insensitive",
+                &[("Upgrade", "WebSocket")],
+                "upgrade",
+                "websocket",
+                true,
+            ),
+            (
+                "csv_trimmed_tokens",
+                &[("Connection", "keep-alive, Upgrade , close")],
+                "connection",
+                "upgrade",
+                true,
+            ),
+            (
+                "multiple_same_name_headers",
+                &[("Connection", "keep-alive"), ("connection", "UPGRADE")],
+                "connection",
+                "upgrade",
+                true,
+            ),
+            (
+                "substring_not_matched",
+                &[("Upgrade", "my-websocket2")],
+                "upgrade",
+                "websocket",
+                false,
+            ),
+            (
+                "missing_header",
+                &[("Host", "127.0.0.1")],
+                "upgrade",
+                "websocket",
+                false,
+            ),
+        ];
+        for (name, raw_headers, header_name, token, expected) in cases {
+            let headers: Vec<(String, String)> = raw_headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            assert_eq!(
+                header_contains_token(&headers, header_name, token),
+                *expected,
+                "{name}"
+            );
+        }
     }
 }

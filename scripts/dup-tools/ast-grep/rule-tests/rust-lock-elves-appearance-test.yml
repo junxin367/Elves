@@ -1,8 +1,12 @@
 id: rust-lock-elves-appearance
 valid:
   - 'use crate::appearance::blend;'
+  - 'use crate::appearance::{BarStatusTone, status_palette};'
   - 'fn muted(bg: [u8; 3], fg: [u8; 3]) -> [u8; 3] { crate::appearance::blend(bg, fg, 0.5) }'
+  - 'fn bar_colors(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) { status_palette(tone, dark) }'
   - 'fn blend_with_alpha(bg: [u8; 3], fg: [u8; 3]) -> [u8; 3] { bg }'
 invalid:
   - 'fn blend(bg: [u8; 3], fg: [u8; 3], amount: f64) -> [u8; 3] { bg }'
   - 'impl Palette { fn blend(&self, bg: [u8; 3], fg: [u8; 3], amount: f64) -> [u8; 3] { bg } }'
+  - 'fn status_palette(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) { ([0; 3], [0; 3]) }'
+  - 'impl MenuPalette { fn status_colors(&self, tone: BarStatusTone) -> ([u8; 3], [u8; 3]) { ([0; 3], [0; 3]) } }'

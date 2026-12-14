@@ -12,6 +12,26 @@ pub fn blend(background: [u8; 3], foreground: [u8; 3], amount: f64) -> [u8; 3] {
     })
 }
 
+/// 顶栏右侧拖动空白区的语义状态色调（与用户确认的方案 2「无底框圆点 + 文字」一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarStatusTone {
+    Warning,
+    Error,
+    Success,
+}
+
+pub fn status_palette(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) {
+    match (tone, dark) {
+        // 与审查通过的对比稿（方案 2）及 appearance.rs 浅/深顶栏底色保持一致，满足 WCAG >= 4.5:1 对比度。
+        (BarStatusTone::Warning, false) => ([217, 119, 6], [146, 64, 14]),
+        (BarStatusTone::Error, false) => ([220, 38, 38], [153, 27, 27]),
+        (BarStatusTone::Success, false) => ([22, 163, 74], [22, 101, 52]),
+        (BarStatusTone::Warning, true) => ([251, 191, 36], [253, 230, 138]),
+        (BarStatusTone::Error, true) => ([248, 113, 113], [254, 202, 202]),
+        (BarStatusTone::Success, true) => ([74, 222, 128], [187, 247, 208]),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TitlebarTheme {
@@ -117,5 +137,40 @@ mod tests {
             theme: middle.clone(),
         }));
         assert_eq!(appearance.theme, middle);
+    }
+
+    #[test]
+    fn status_palette_returns_expected_rgb_for_all_tones_and_themes() {
+        let cases = [
+            (
+                BarStatusTone::Warning,
+                false,
+                ([217, 119, 6], [146, 64, 14]),
+            ),
+            (BarStatusTone::Error, false, ([220, 38, 38], [153, 27, 27])),
+            (
+                BarStatusTone::Success,
+                false,
+                ([22, 163, 74], [22, 101, 52]),
+            ),
+            (
+                BarStatusTone::Warning,
+                true,
+                ([251, 191, 36], [253, 230, 138]),
+            ),
+            (
+                BarStatusTone::Error,
+                true,
+                ([248, 113, 113], [254, 202, 202]),
+            ),
+            (
+                BarStatusTone::Success,
+                true,
+                ([74, 222, 128], [187, 247, 208]),
+            ),
+        ];
+        for (tone, dark, expected) in cases {
+            assert_eq!(status_palette(tone, dark), expected, "{tone:?}/{dark}");
+        }
     }
 }

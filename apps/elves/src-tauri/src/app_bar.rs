@@ -17,7 +17,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::appearance::{AppBarAppearance, ThemeSnapshot, TitlebarTheme, blend};
+use crate::appearance::{
+    AppBarAppearance, BarStatusTone, ThemeSnapshot, TitlebarTheme, blend, status_palette,
+};
 
 // 用户要求此处作为放置程序标题及后续程序菜单的原生应用顶栏，固定 36 个逻辑像素。
 // desktop.rs 的网页起点共用此高度；文件、帮助菜单放在同一行，不增设第二条菜单栏。
@@ -49,14 +51,6 @@ pub const FILE_MENU: i32 = 0x4349;
 pub const HELP_MENU: i32 = 0x434a;
 const BUTTONS: [i32; 5] = [MINIMIZE, MAXIMIZE, CLOSE, FILE_MENU, HELP_MENU];
 const CLASS: windows_sys::core::PCWSTR = windows_sys::core::w!("ElvesAppBar");
-
-/// 顶栏右侧拖动空白区的语义状态色调（与用户确认的方案 2「无底框圆点 + 文字」一致）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarStatusTone {
-    Warning,
-    Error,
-    Success,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarStatus {
@@ -648,18 +642,6 @@ pub fn set_status(window: &tauri::Window, status: Option<BarStatus>) -> tauri::R
     window.run_on_main_thread(move || apply(&target))
 }
 
-fn status_palette(tone: BarStatusTone, dark: bool) -> ([u8; 3], [u8; 3]) {
-    match (tone, dark) {
-        // 与审查通过的对比稿（方案 2）及 appearance.rs 浅/深顶栏底色保持一致，满足 WCAG >= 4.5:1 对比度。
-        (BarStatusTone::Warning, false) => ([217, 119, 6], [146, 64, 14]),
-        (BarStatusTone::Error, false) => ([220, 38, 38], [153, 27, 27]),
-        (BarStatusTone::Success, false) => ([22, 163, 74], [22, 101, 52]),
-        (BarStatusTone::Warning, true) => ([251, 191, 36], [253, 230, 138]),
-        (BarStatusTone::Error, true) => ([248, 113, 113], [254, 202, 202]),
-        (BarStatusTone::Success, true) => ([74, 222, 128], [187, 247, 208]),
-    }
-}
-
 unsafe fn fill(hdc: HDC, rect: &RECT, rgb: [u8; 3]) {
     unsafe {
         let brush = CreateSolidBrush(color(rgb));
@@ -1070,6 +1052,21 @@ unsafe fn resize_edge(parent: HWND, scale: f64, location: LPARAM) -> bool {
     }
 }
 
+unsafe fn try_begin_status_press(hwnd: HWND, data: *mut Bar, lparam: LPARAM) -> bool {
+    unsafe {
+        let x = lparam as i16 as i32;
+        let y = (lparam >> 16) as i16 as i32;
+        if !interactive_status_rect(data).is_some_and(|rect| point_in_rect(x, y, &rect)) {
+            return false;
+        }
+        (*data).status_pressed = true;
+        (*data).status_hover = true;
+        SetCapture(hwnd);
+        redraw(hwnd);
+        true
+    }
+}
+
 unsafe extern "system" fn bar_proc(
     hwnd: HWND,
     message: u32,
@@ -1173,14 +1170,7 @@ unsafe extern "system" fn bar_proc(
                     }
                 }
                 WM_LBUTTONDOWN => {
-                    let x = lparam as i16 as i32;
-                    let y = (lparam >> 16) as i16 as i32;
-                    if interactive_status_rect(data).is_some_and(|rect| point_in_rect(x, y, &rect))
-                    {
-                        (*data).status_pressed = true;
-                        (*data).status_hover = true;
-                        SetCapture(hwnd);
-                        redraw(hwnd);
+                    if try_begin_status_press(hwnd, data, lparam) {
                         return 0;
                     }
                     ReleaseCapture();
@@ -1239,15 +1229,8 @@ unsafe extern "system" fn bar_proc(
                     return 0;
                 }
                 WM_LBUTTONDBLCLK => {
-                    let x = lparam as i16 as i32;
-                    let y = (lparam >> 16) as i16 as i32;
-                    if interactive_status_rect(data).is_some_and(|rect| point_in_rect(x, y, &rect))
-                    {
-                        // 连续快速点击状态区复制时按普通点击处理，不误触发最大化/还原。
-                        (*data).status_pressed = true;
-                        (*data).status_hover = true;
-                        SetCapture(hwnd);
-                        redraw(hwnd);
+                    // 连续快速点击状态区复制时按普通点击处理，不误触发最大化/还原。
+                    if try_begin_status_press(hwnd, data, lparam) {
                         return 0;
                     }
                     PostMessageW(

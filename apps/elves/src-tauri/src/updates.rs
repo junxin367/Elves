@@ -303,23 +303,22 @@ pub fn parse_installer_version(file_name: &str) -> Option<Version> {
     parse_installer_version_and_build(file_name).map(|(version, _)| version)
 }
 
-fn check_client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .https_only(true)
-        .user_agent(format!("Elves/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(20))
-        .build()?)
-}
-
-fn download_client() -> anyhow::Result<reqwest::Client> {
+fn build_update_http_client(
+    total_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> anyhow::Result<reqwest::Client> {
     // 弱网下载安装包改用连接超时 15s + 单块空闲读超时 30s，只要字节持续流入就不因固定总时长被误掐断。
-    Ok(reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .https_only(true)
         .user_agent(format!("Elves/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()?)
+        .connect_timeout(Duration::from_secs(15));
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+    if let Some(timeout) = read_timeout {
+        builder = builder.read_timeout(timeout);
+    }
+    Ok(builder.build()?)
 }
 
 async fn fetch_json_with_accept_bounded(
@@ -366,7 +365,7 @@ async fn fetch_json_bounded(
 }
 
 pub async fn check_for(current_version: &str) -> anyhow::Result<Option<Release>> {
-    let client = check_client()?;
+    let client = build_update_http_client(Some(Duration::from_secs(20)), None)?;
     let mut release = if let Some(latest_json) =
         fetch_json_bounded(&client, RELEASE_API, 1024 * 1024).await?
     {
@@ -545,7 +544,13 @@ pub async fn download_with_progress<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    download_with_client(installer, directory, download_client()?, on_progress).await
+    download_with_client(
+        installer,
+        directory,
+        build_update_http_client(None, Some(Duration::from_secs(30)))?,
+        on_progress,
+    )
+    .await
 }
 
 async fn download_with_client<F>(
@@ -967,6 +972,25 @@ mod tests {
                     "{failure}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_update_http_client_supports_timeout_modes_and_enforces_https() {
+        let cases = [
+            ("check", Some(Duration::from_secs(20)), None),
+            ("download", None, Some(Duration::from_secs(30))),
+            ("default", None, None),
+        ];
+        for (name, total_timeout, read_timeout) in cases {
+            let client = build_update_http_client(total_timeout, read_timeout)
+                .unwrap_or_else(|err| panic!("{name} client build failed: {err:#}"));
+            let err = client
+                .get("http://127.0.0.1:1/test")
+                .send()
+                .await
+                .expect_err("https_only 必须拒绝明文 HTTP 请求");
+            assert!(err.is_builder(), "{name} 应在请求构建阶段拒绝 HTTP: {err}");
         }
     }
 }

@@ -13,7 +13,7 @@ use tauri::{Manager, PhysicalPosition, WebviewUrl, WindowEvent};
 use url::Url;
 
 use crate::app_bar;
-use crate::appearance::{ThemeSnapshot, TitlebarTheme};
+use crate::appearance::{BarStatusTone, ThemeSnapshot, TitlebarTheme};
 use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapshot};
 use crate::resource_cache::{CacheInfo, ResourceCache};
 use crate::settings::{self, Settings, WindowState};
@@ -49,22 +49,22 @@ impl DevtoolsDebugState {
         match self {
             Self::Disabled => None,
             Self::Probing { port } => Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Warning,
+                tone: BarStatusTone::Warning,
                 text: format!("AI 调试 · 检测中 127.0.0.1:{port}"),
                 action_id: None,
             }),
             Self::Ready { port, .. } => Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Warning,
+                tone: BarStatusTone::Warning,
                 text: format!("AI 调试 · 127.0.0.1:{port}"),
                 action_id: Some("help_copy_ai_devtools_url".into()),
             }),
             Self::Failed { port: 0, .. } => Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Error,
+                tone: BarStatusTone::Error,
                 text: "AI 调试未就绪".into(),
                 action_id: Some("help_inspect_ai_devtools_error".into()),
             }),
             Self::Failed { port, .. } => Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Error,
+                tone: BarStatusTone::Error,
                 text: format!("AI 调试端口未就绪（127.0.0.1:{port}）"),
                 action_id: Some("help_inspect_ai_devtools_error".into()),
             }),
@@ -1051,7 +1051,7 @@ async fn client_titlebar_theme(
     if window.label() == WINDOW_LABEL
         && let Some(about_window) = webview.app_handle().get_webview_window("elves-about")
     {
-        sync_about_theme(&about_window, snapshot.theme.dark);
+        apply_about_window_state(&about_window, snapshot.theme.dark, false);
     }
     Ok(())
 }
@@ -1814,24 +1814,19 @@ fn window_system_theme_name(window: &tauri::Window) -> &'static str {
     window.theme().map(system_theme_name).unwrap_or("light")
 }
 
-fn sync_about_theme(window: &tauri::WebviewWindow, dark: bool) {
-    apply_native_titlebar_dark_mode(window, dark);
-    let _ = window.set_background_color(Some(about_background_color(dark)));
-    let _ = window.eval(if dark {
-        "window.__elvesApplyAboutTheme?.('dark');"
-    } else {
-        "window.__elvesApplyAboutTheme?.('light');"
-    });
+fn about_window_theme_script(dark: bool, prepare_for_show: bool) -> &'static str {
+    match (prepare_for_show, dark) {
+        (false, true) => "window.__elvesApplyAboutTheme?.('dark');",
+        (false, false) => "window.__elvesApplyAboutTheme?.('light');",
+        (true, true) => "window.__elvesPrepareAbout?.('dark');",
+        (true, false) => "window.__elvesPrepareAbout?.('light');",
+    }
 }
 
-fn prepare_about_for_show(window: &tauri::WebviewWindow, dark: bool) {
+fn apply_about_window_state(window: &tauri::WebviewWindow, dark: bool, prepare_for_show: bool) {
     apply_native_titlebar_dark_mode(window, dark);
     let _ = window.set_background_color(Some(about_background_color(dark)));
-    let _ = window.eval(if dark {
-        "window.__elvesPrepareAbout?.('dark');"
-    } else {
-        "window.__elvesPrepareAbout?.('light');"
-    });
+    let _ = window.eval(about_window_theme_script(dark, prepare_for_show));
 }
 
 /// 强制共享 WebView2 Profile 的 PreferredColorScheme 保持 AUTO（跟随 Windows 系统深浅主题）：
@@ -1991,7 +1986,7 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
     let already_exists = app.get_webview_window("elves-about").is_some();
     let window = ensure_about_window(app, &parent, dark)?;
     if already_exists {
-        prepare_about_for_show(&window, dark);
+        apply_about_window_state(&window, dark, true);
     }
     center_about_window(&window, &parent)?;
     if !window.is_visible().unwrap_or(false) {
@@ -2415,6 +2410,22 @@ fn enable_ai_devtools(app: &tauri::AppHandle, spec: crate::devtools_debug::Remot
     });
 }
 
+fn reset_ai_devtools_runtime(state: &ClientState, wait_timeout: Option<std::time::Duration>) {
+    let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
+    let _ = state
+        .devtools_copy_feedback_seq
+        .fetch_add(1, Ordering::AcqRel);
+    if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
+        match wait_timeout {
+            Some(timeout) => proxy_handle.shutdown_and_wait(timeout),
+            None => proxy_handle.shutdown(),
+        }
+    }
+    let mut debug_state = state.devtools_debug_state.lock().unwrap();
+    *debug_state = DevtoolsDebugState::Disabled;
+    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+}
+
 /// 零重启热关闭本次运行态 AI 远程调试：立即取消在途探活、停听对外回环代理、
 /// 断开所有活跃调试连接、清理归属本进程的 `devtools-endpoint.json` 并还原顶栏与窗口标题。
 fn disable_ai_devtools(app: &tauri::AppHandle) {
@@ -2422,19 +2433,8 @@ fn disable_ai_devtools(app: &tauri::AppHandle) {
     if state.lifecycle.is_exiting() {
         return;
     }
-    let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
-    let _ = state
-        .devtools_copy_feedback_seq
-        .fetch_add(1, Ordering::AcqRel);
-    if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
-        // 用户可立即再次开启；短暂等待本进程释放监听，避免自动复用误判为端口冲突。
-        proxy_handle.shutdown_and_wait(std::time::Duration::from_millis(200));
-    }
-    {
-        let mut debug_state = state.devtools_debug_state.lock().unwrap();
-        *debug_state = DevtoolsDebugState::Disabled;
-        crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
-    }
+    // 用户可立即再次开启；短暂等待本进程释放监听，避免自动复用误判为端口冲突。
+    reset_ai_devtools_runtime(&state, Some(std::time::Duration::from_millis(200)));
     sync_devtools_debug_ui(app);
     let _ = elves_core::diagnostic_log::append_diagnostic_log(
         "elves.devtools_debug_disabled",
@@ -2448,16 +2448,7 @@ fn disable_ai_devtools(app: &tauri::AppHandle) {
 /// 进程退出路径统一回收对外回环代理与调试端点文件。
 fn shutdown_ai_devtools_for_exit(app: &tauri::AppHandle) {
     let state = app.state::<ClientState>();
-    let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
-    let _ = state
-        .devtools_copy_feedback_seq
-        .fetch_add(1, Ordering::AcqRel);
-    if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
-        proxy_handle.shutdown();
-    }
-    let mut debug_state = state.devtools_debug_state.lock().unwrap();
-    *debug_state = DevtoolsDebugState::Disabled;
-    crate::devtools_debug::cleanup_endpoint_for_pid(std::process::id());
+    reset_ai_devtools_runtime(&state, None);
 }
 
 /// 将 AI 远程调试地址写入系统剪贴板，并在 36px 顶栏短暂显示 1.5s 绿色“已复制”反馈后恢复。
@@ -2492,7 +2483,7 @@ fn copy_ai_devtools_url(
             let _ = app_bar::set_status(
                 &window,
                 Some(app_bar::BarStatus {
-                    tone: app_bar::BarStatusTone::Success,
+                    tone: BarStatusTone::Success,
                     text: format!("已复制 127.0.0.1:{port}"),
                     action_id: Some("help_copy_ai_devtools_url".into()),
                 }),
@@ -3785,7 +3776,7 @@ mod tests {
         assert_eq!(
             ready.status_bar_badge(),
             Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Warning,
+                tone: BarStatusTone::Warning,
                 text: "AI 调试 · 127.0.0.1:54321".into(),
                 action_id: Some("help_copy_ai_devtools_url".into()),
             })
@@ -3798,7 +3789,7 @@ mod tests {
         assert_eq!(
             failed.status_bar_badge(),
             Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Error,
+                tone: BarStatusTone::Error,
                 text: "AI 调试端口未就绪（127.0.0.1:54321）".into(),
                 action_id: Some("help_inspect_ai_devtools_error".into()),
             })
@@ -3810,7 +3801,7 @@ mod tests {
         assert_eq!(
             failed_unbound.status_bar_badge(),
             Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Error,
+                tone: BarStatusTone::Error,
                 text: "AI 调试未就绪".into(),
                 action_id: Some("help_inspect_ai_devtools_error".into()),
             })
@@ -3819,7 +3810,7 @@ mod tests {
         assert_eq!(
             probing.status_bar_badge(),
             Some(app_bar::BarStatus {
-                tone: app_bar::BarStatusTone::Warning,
+                tone: BarStatusTone::Warning,
                 text: "AI 调试 · 检测中 127.0.0.1:54321".into(),
                 action_id: None,
             })
@@ -3972,5 +3963,105 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn about_window_theme_script_matches_mode_and_theme() {
+        let cases = [
+            (false, false, "window.__elvesApplyAboutTheme?.('light');"),
+            (true, false, "window.__elvesApplyAboutTheme?.('dark');"),
+            (false, true, "window.__elvesPrepareAbout?.('light');"),
+            (true, true, "window.__elvesPrepareAbout?.('dark');"),
+        ];
+        for (dark, prepare_for_show, expected) in cases {
+            assert_eq!(
+                about_window_theme_script(dark, prepare_for_show),
+                expected,
+                "dark={dark}, prepare_for_show={prepare_for_show}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_ai_devtools_runtime_handles_wait_and_non_blocking_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ResourceCache::new(dir.path().join("web-resources")).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let state = ClientState {
+            directory: dir.path().to_path_buf(),
+            #[cfg(feature = "debug-edition")]
+            _debug_gui_lock: None,
+            settings: Mutex::new(Settings::default()),
+            home: Mutex::new(None),
+            devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),
+            internal_cdp_port: None,
+            last_devtools_port: Mutex::new(None),
+            devtools_proxy: Mutex::new(None),
+            devtools_session_seq: AtomicU64::new(0),
+            devtools_copy_feedback_seq: AtomicU64::new(0),
+            webview_environment: Mutex::new(None),
+            lifecycle: LifecycleState::new(),
+            starting: AtomicBool::new(false),
+            startup_error: Mutex::new(None),
+            navigation_id: AtomicU64::new(0),
+            titlebar_theme: Mutex::new(HashMap::new()),
+            unread_badge: Mutex::new(None),
+            content_webview_visible: Mutex::new(HashMap::new()),
+            session_windows: Mutex::new(HashMap::new()),
+            window_sequence: AtomicU64::new(1),
+            focus_sequence: AtomicU64::new(0),
+            cache,
+            cache_ready: rx,
+            initial_navigation_claimed: Arc::new(AtomicBool::new(false)),
+            adding_folder: AtomicBool::new(false),
+            project_navigation: Mutex::new(None),
+            desktop_identity: tokio::sync::Mutex::new(None),
+            desktop_updates: Arc::new(DesktopUpdateCoordinator::new(dir.path().to_path_buf())),
+        };
+        let cases = [
+            ("wait_200ms", Some(std::time::Duration::from_millis(200))),
+            ("non_blocking", None),
+        ];
+        for (idx, (label, wait_timeout)) in cases.into_iter().enumerate() {
+            let upstream =
+                crate::devtools_debug::pick_ephemeral_loopback_port_excluding(None).unwrap();
+            let (proxy_handle, server_fut) = crate::devtools_debug::bind_devtools_proxy(
+                crate::devtools_debug::RemoteDebuggingPortArg::Auto,
+                None,
+                upstream,
+            )
+            .unwrap();
+            let port = proxy_handle.port();
+            let server_task = tokio::spawn(server_fut);
+            *state.devtools_proxy.lock().unwrap() = Some(proxy_handle);
+            *state.devtools_debug_state.lock().unwrap() = DevtoolsDebugState::Ready {
+                port,
+                browser_url: format!("http://127.0.0.1:{port}"),
+            };
+
+            reset_ai_devtools_runtime(&state, wait_timeout);
+
+            let expected_seq = (idx + 1) as u64;
+            assert_eq!(
+                state.devtools_session_seq.load(Ordering::Acquire),
+                expected_seq,
+                "{label}"
+            );
+            assert_eq!(
+                state.devtools_copy_feedback_seq.load(Ordering::Acquire),
+                expected_seq,
+                "{label}"
+            );
+            assert!(state.devtools_proxy.lock().unwrap().is_none(), "{label}");
+            assert_eq!(
+                *state.devtools_debug_state.lock().unwrap(),
+                DevtoolsDebugState::Disabled,
+                "{label}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }
