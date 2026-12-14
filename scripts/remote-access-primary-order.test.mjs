@@ -266,19 +266,15 @@ test("remote-access.js：patchFrpConfigWithAutoOrigin 在非自定义公网来�
         hidden: false,
         addEventListener: noop,
         removeEventListener: noop,
+        getElementById: () => null,
         querySelector: () => null,
         querySelectorAll: () => [],
-        getElementById: () => null,
       },
       window: {
-        innerWidth: 1200,
-        innerHeight: 800,
         addEventListener: noop,
         removeEventListener: noop,
         dispatchEvent: noop,
-        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-        getComputedStyle: () => ({ getPropertyValue: () => "" }),
-        location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+        location: { origin: "http://127.0.0.1:45223" },
       },
     },
   });
@@ -290,27 +286,13 @@ test("remote-access.js：patchFrpConfigWithAutoOrigin 在非自定义公网来�
       remotePort: 45222,
       publicOrigin: "https://custom.example.com",
     };
-    const autoServer = patchFrpConfigWithAutoOrigin(base, { serverAddr: "new.example.com" }, false);
-    assert.deepEqual(autoServer, {
-      serverAddr: "new.example.com",
-      serverPort: 7000,
-      remotePort: 45222,
-      publicOrigin: "",
-    });
-    const autoPort = patchFrpConfigWithAutoOrigin(base, { remotePort: 46000 }, false);
-    assert.deepEqual(autoPort, {
-      serverAddr: "old.example.com",
-      serverPort: 7000,
-      remotePort: 46000,
-      publicOrigin: "",
-    });
-    const keepCustom = patchFrpConfigWithAutoOrigin(base, { serverAddr: "new.example.com" }, true);
-    assert.deepEqual(keepCustom, {
-      serverAddr: "new.example.com",
-      serverPort: 7000,
-      remotePort: 45222,
-      publicOrigin: "https://custom.example.com",
-    });
+    for (const [patch, isCustom, expected] of [
+      [{ serverAddr: "new.example.com" }, false, { ...base, serverAddr: "new.example.com", publicOrigin: "" }],
+      [{ remotePort: 46000 }, false, { ...base, remotePort: 46000, publicOrigin: "" }],
+      [{ serverAddr: "new.example.com" }, true, { ...base, serverAddr: "new.example.com" }],
+    ]) {
+      assert.deepEqual(patchFrpConfigWithAutoOrigin(base, patch, isCustom), expected);
+    }
     assert.equal(base.serverAddr, "old.example.com", "不得原地修改传入配置对象");
     assert.equal(base.publicOrigin, "https://custom.example.com");
   } finally {

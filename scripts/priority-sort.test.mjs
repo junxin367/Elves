@@ -2516,83 +2516,74 @@ test("ARCH-R45 r45-11-5: confirmUnlockGoalEditPending 覆盖弹窗确认、并�
     {},
     async loader => {
       const { confirmUnlockGoalEditPending } = await loader.importModule("features/goal/status.js");
-
-      // 1) 弹窗参数核对 + 用户取消时不清空不通知不回调
-      const confirmCalls = [];
-      const events = [];
-      const recordA = { id: "rec-1" };
-      const cancelled = await confirmUnlockGoalEditPending("thread-goal-1", {
-        confirm: async (title, message, okLabel, danger) => {
-          confirmCalls.push({ title, message, okLabel, danger });
-          return false;
-        },
-        getPending: () => recordA,
-        setPending: (...args) => events.push(["setPending", ...args]),
-        setDraft: (...args) => events.push(["setDraft", ...args]),
-        notifyChanged: id => events.push(["notifyChanged", id]),
-        onUnlocked: () => events.push(["onUnlocked"]),
-      });
-      assert.equal(cancelled, false);
-      assert.deepEqual(confirmCalls, [
+      const cases = [
         {
-          title: "解除目标操作锁定",
-          message: "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-          okLabel: "已核对，解除锁定",
-          danger: true,
+          threadId: "thread-goal-1",
+          confirmResult: false,
+          mutatePending: false,
+          withCallback: true,
+          expected: false,
+          expectedEvents: [],
+          checkPrompt: true,
         },
-      ]);
-      assert.deepEqual(events, []);
-
-      // 2) 等待确认期间 pending 并发变化时不清空不刷新
-      let livePending = { id: "rec-before" };
-      const stale = await confirmUnlockGoalEditPending("thread-goal-2", {
-        confirm: async () => {
-          livePending = { id: "rec-after" };
-          return true;
+        {
+          threadId: "thread-goal-2",
+          confirmResult: true,
+          mutatePending: true,
+          withCallback: true,
+          expected: false,
+          expectedEvents: [],
         },
-        getPending: () => livePending,
-        setPending: (...args) => events.push(["setPending", ...args]),
-        setDraft: (...args) => events.push(["setDraft", ...args]),
-        notifyChanged: id => events.push(["notifyChanged", id]),
-        onUnlocked: () => events.push(["onUnlocked"]),
-      });
-      assert.equal(stale, false);
-      assert.deepEqual(events, []);
-
-      // 3) 确认通过且未并发变化：无 onUnlocked（编辑弹窗路径）
-      const editorPending = { id: "rec-editor" };
-      const unlockedWithoutCb = await confirmUnlockGoalEditPending("thread-goal-3", {
-        confirm: async () => true,
-        getPending: () => editorPending,
-        setPending: (...args) => events.push(["setPending", ...args]),
-        setDraft: (...args) => events.push(["setDraft", ...args]),
-        notifyChanged: id => events.push(["notifyChanged", id]),
-      });
-      assert.equal(unlockedWithoutCb, true);
-      assert.deepEqual(events, [
-        ["setPending", "thread-goal-3", null],
-        ["setDraft", "thread-goal-3", null],
-        ["notifyChanged", "thread-goal-3"],
-      ]);
-
-      // 4) 确认通过且未并发变化：带 onUnlocked（紧凑回执区路径）
-      events.length = 0;
-      const compactPending = { id: "rec-compact" };
-      const unlockedWithCb = await confirmUnlockGoalEditPending("thread-goal-4", {
-        confirm: async () => true,
-        getPending: () => compactPending,
-        setPending: (...args) => events.push(["setPending", ...args]),
-        setDraft: (...args) => events.push(["setDraft", ...args]),
-        notifyChanged: id => events.push(["notifyChanged", id]),
-        onUnlocked: () => events.push(["onUnlocked"]),
-      });
-      assert.equal(unlockedWithCb, true);
-      assert.deepEqual(events, [
-        ["setPending", "thread-goal-4", null],
-        ["setDraft", "thread-goal-4", null],
-        ["notifyChanged", "thread-goal-4"],
-        ["onUnlocked"],
-      ]);
+        {
+          threadId: "thread-goal-3",
+          confirmResult: true,
+          mutatePending: false,
+          withCallback: false,
+          expected: true,
+          expectedEvents: [
+            ["setPending", "thread-goal-3", null],
+            ["setDraft", "thread-goal-3", null],
+            ["notifyChanged", "thread-goal-3"],
+          ],
+        },
+        {
+          threadId: "thread-goal-4",
+          confirmResult: true,
+          mutatePending: false,
+          withCallback: true,
+          expected: true,
+          expectedEvents: [["setPending", "thread-goal-4", null], ["setDraft", "thread-goal-4", null], ["notifyChanged", "thread-goal-4"], ["onUnlocked"]],
+        },
+      ];
+      for (const tc of cases) {
+        const confirmCalls = [];
+        const events = [];
+        let livePending = { id: `rec-${tc.threadId}` };
+        const result = await confirmUnlockGoalEditPending(tc.threadId, {
+          confirm: async (title, message, okLabel, danger) => {
+            confirmCalls.push({ title, message, okLabel, danger });
+            if (tc.mutatePending) livePending = { id: `mutated-${tc.threadId}` };
+            return tc.confirmResult;
+          },
+          getPending: () => livePending,
+          setPending: (...args) => events.push(["setPending", ...args]),
+          setDraft: (...args) => events.push(["setDraft", ...args]),
+          notifyChanged: id => events.push(["notifyChanged", id]),
+          ...(tc.withCallback ? { onUnlocked: () => events.push(["onUnlocked"]) } : {}),
+        });
+        assert.equal(result, tc.expected);
+        assert.deepEqual(events, tc.expectedEvents);
+        if (tc.checkPrompt) {
+          assert.deepEqual(confirmCalls, [
+            {
+              title: "解除目标操作锁定",
+              message: "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
+              okLabel: "已核对，解除锁定",
+              danger: true,
+            },
+          ]);
+        }
+      }
     },
     { globals },
   );

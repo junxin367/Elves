@@ -811,21 +811,7 @@ export function describeWorkspaceTarget(target, env) {
   });
 }
 
-/**
- * 构建工作区目标复制类右键菜单项描述器（完整路径与相对路径共用）。
- *
- * @param {{
- *   value: string,
- *   label: string,
- *   pathValue: string,
- *   canCopy: boolean,
- *   disabledReason?: string,
- *   invalidKeep?: boolean,
- *   includeDisabled?: boolean,
- *   onCopy?: ((value: string) => unknown) | null,
- * }} options
- * @returns {ObjectMenuDescriptor | null}
- */
+/** @param {{ value: string, label: string, pathValue: string, canCopy: boolean, disabledReason?: string, invalidKeep?: boolean, includeDisabled?: boolean, onCopy?: ((value: string) => unknown) | null }} options @returns {ObjectMenuDescriptor | null} */
 export function buildCopyPathMenuItem({ value, label, pathValue, canCopy, disabledReason = "", invalidKeep = false, includeDisabled = false, onCopy = null }) {
   if (!pathValue || !(canCopy || invalidKeep || includeDisabled)) return null;
   const disabled = !canCopy;
@@ -996,30 +982,14 @@ export function buildWorkspaceTargetMenuDescriptors(target, env, handlers) {
   /** @type {ObjectMenuDescriptor[]} */
   const copyItems = [];
   const onCopyPath = typeof h.onCopyPath === "function" ? h.onCopyPath : typeof h.onCopyFullPath === "function" ? h.onCopyFullPath : null;
-  const copyPathItem = buildCopyPathMenuItem({
-    value: "copyPath",
-    label: "复制路径",
-    pathValue: descriptor.fullPath,
-    canCopy: descriptor.canCopyPath,
-    disabledReason: descriptor.disabledReasons.copyPath,
-    invalidKeep,
-    includeDisabled,
-    onCopy: onCopyPath,
-  });
-  if (copyPathItem) copyItems.push(copyPathItem);
-
-  const onCopyRelativePath = typeof h.onCopyRelativePath === "function" ? h.onCopyRelativePath : null;
-  const copyRelativePathItem = buildCopyPathMenuItem({
-    value: "copyRelativePath",
-    label: "复制相对路径",
-    pathValue: descriptor.relativePath,
-    canCopy: descriptor.canCopyRelativePath,
-    disabledReason: descriptor.disabledReasons.copyRelativePath,
-    invalidKeep,
-    includeDisabled,
-    onCopy: onCopyRelativePath,
-  });
-  if (copyRelativePathItem) copyItems.push(copyRelativePathItem);
+  const onCopyRel = typeof h.onCopyRelativePath === "function" ? h.onCopyRelativePath : null;
+  const { fullPath, relativePath, canCopyPath, canCopyRelativePath, disabledReasons: reasons } = descriptor;
+  const addCopy = (value, label, pathValue, canCopy, disabledReason, onCopy) => {
+    const item = buildCopyPathMenuItem({ value, label, pathValue, canCopy, disabledReason, invalidKeep, includeDisabled, onCopy });
+    if (item) copyItems.push(item);
+  };
+  addCopy("copyPath", "复制路径", fullPath, canCopyPath, reasons.copyPath, onCopyPath);
+  addCopy("copyRelativePath", "复制相对路径", relativePath, canCopyRelativePath, reasons.copyRelativePath, onCopyRel);
 
   if (openItems.length > 0 && copyItems.length > 0) {
     copyItems[0].separatorBefore = true;

@@ -1760,6 +1760,13 @@ const modules = {
       setReadScope: noop,
       setReadGeneration: noop,
       validModelCatalogSnapshot: () => false,
+      isValidModelCatalogEntry: model =>
+        Boolean(
+          model &&
+            typeof model.model === "string" &&
+            (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
+            (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
+        ),
       captureModelCatalogRestoreState: () => ({}),
       restoreCachedModelCatalogEntry: noop,
       applyCachedModelCatalog: noop,
