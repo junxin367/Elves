@@ -31,23 +31,26 @@ import {
 import { isComputerUseActive } from "./session/capabilities.js";
 import { closeMobileSidebar } from "./shell-state.js";
 
+const BASE_OUTSIDE_DISMISS_OVERLAY_KINDS = ["popup", "datetime", "tooltip", "model-menu"];
+
+function syncFocusedPaneAndDismissOutsideOverlays(event, extraKinds = []) {
+  const targetPane = resolvePaneFromEvent(event);
+  setFocusedConversationPane(targetPane);
+  const kinds =
+    Array.isArray(extraKinds) && extraKinds.length ? [...BASE_OUTSIDE_DISMISS_OVERLAY_KINDS, ...extraKinds] : [...BASE_OUTSIDE_DISMISS_OVERLAY_KINDS];
+  dismissOverlaysOutside(event, { kinds });
+  dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
+}
+
 // 点击、焦点切换与键盘输入统一经 overlay-coordinator 按登记浮层与单一 Esc 优先级收起，不再保留主/侧两套并行路径。
 export function installGlobalInputHandlers() {
   // 输入模态仲裁与 F5/Ctrl+F5 拦截复用 ui/text-context-menu.js 单一实现（与 workspace-preview.js 及 desktop.rs 保持一致）。
   installInputModalityAndF5Guards({ win: window, doc: document, listenDocumentPointerdown: true });
   document.addEventListener("pointerdown", event => {
     markPointerModality(document);
-    const targetPane = resolvePaneFromEvent(event);
-    setFocusedConversationPane(targetPane);
-    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu", "file-mention-menu"] });
-    dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
+    syncFocusedPaneAndDismissOutsideOverlays(event, ["skill-menu", "file-mention-menu"]);
   });
-  document.addEventListener("focusin", event => {
-    const targetPane = resolvePaneFromEvent(event);
-    setFocusedConversationPane(targetPane);
-    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu"] });
-    dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
-  });
+  document.addEventListener("focusin", syncFocusedPaneAndDismissOutsideOverlays);
   document.addEventListener("focusout", event => {
     if (event.target?.closest?.(".model-button,.model-settings") && !event.relatedTarget?.closest?.(".model-button,.model-settings")) checkModelMenuFocus();
   });

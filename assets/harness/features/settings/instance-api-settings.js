@@ -32,12 +32,16 @@ function strip1mSuffix(raw) {
   return { base: trimmed, had1m: false };
 }
 
-function normalizeRows(rows) {
-  return (Array.isArray(rows) ? rows : []).map(row => ({
+function normalizeCodexModelRow(row) {
+  return {
     request: String(row?.request ?? "").trim(),
     alias: String(row?.alias ?? "").trim(),
-    context: row?.context == null || row.context === "" ? "" : String(row.context).trim(),
-  }));
+    context: String(row?.context ?? "").trim(),
+  };
+}
+
+function normalizeRows(rows) {
+  return (Array.isArray(rows) ? rows : []).map(normalizeCodexModelRow);
 }
 
 function normalizeClaudeMappings(rows) {
@@ -103,11 +107,7 @@ function serializeDraft(draft, isClaude) {
     name: draft.name.trim(),
     url: draft.url.trim(),
     key: draft.key.trim(),
-    models: draft.models.map(row => ({
-      request: row.request.trim(),
-      alias: row.alias.trim(),
-      context: String(row.context ?? "").trim(),
-    })),
+    models: draft.models.map(normalizeCodexModelRow),
   });
 }
 

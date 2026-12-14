@@ -340,6 +340,13 @@ export function mountSessionTools(options) {
     }
   }
 
+  function dismissHighPriorityMobileOverlays() {
+    ++mobileOpenChangeEpoch;
+    mobileTasks?.dispose();
+    mobileTasks = null;
+    mobile?.hide?.();
+  }
+
   function open(name, { projectId = null } = {}) {
     if (!["files", "changes"].includes(name)) return;
     updateContext();
@@ -424,10 +431,7 @@ export function mountSessionTools(options) {
       }
     }
     // 打开移动端列表整页（z-index:200）前先推进移动端打开代次并收起更高层级的后台任务或文件/变更整页，防止迟到 openChange 反杀与 inert 互锁。
-    ++mobileOpenChangeEpoch;
-    mobileTasks?.dispose();
-    mobileTasks = null;
-    mobile?.hide?.();
+    dismissHighPriorityMobileOverlays();
     beforeOpen?.({ keepMenu: true });
     mobileSubagents = mountMobileSubagentsView(workspace, {
       getContext: () => getContext() || {},
@@ -436,13 +440,8 @@ export function mountSessionTools(options) {
       renderSubagentIcon: options.renderSubagentIcon,
       openSubagent: (agent, parentThreadId) => options.openSubagent?.(agent, parentThreadId),
       canResume: () => !desktop(),
-      beforeResume: () => {
-        // 从只读详情恢复列表整页前同步推进打开代次并冲刷残留的后台任务/文件/变更退出定时器，防止迟到 openChange 或退场兜底误还原 inert。
-        ++mobileOpenChangeEpoch;
-        mobileTasks?.dispose();
-        mobileTasks = null;
-        mobile?.hide?.();
-      },
+      // 从只读详情恢复列表整页前同步推进打开代次并冲刷残留的后台任务/文件/变更退出定时器，防止迟到 openChange 或退场兜底误还原 inert。
+      beforeResume: dismissHighPriorityMobileOverlays,
       onOverlayChange: (active, { notify = true } = {}) => {
         mobileSubagentsOverlayActive = active === true;
         if (notify) options.onMobileOverlayChange?.(hasActiveMobileOverlay());
@@ -697,10 +696,7 @@ export function mountSessionTools(options) {
       !disposed && !desktop() && Boolean(mobileSubagents?.isSuspended?.() && (!parentThreadId || mobileSubagents.parentThreadId === parentThreadId)),
     hideMobileOverlays() {
       if (disposed) return;
-      ++mobileOpenChangeEpoch;
-      mobileTasks?.dispose();
-      mobileTasks = null;
-      mobile?.hide?.();
+      dismissHighPriorityMobileOverlays();
       clearStaleMobileOverride();
     },
     preparePopState(event) {
@@ -782,10 +778,7 @@ export function mountSessionTools(options) {
         mobileSubagentsOverlayActive = false;
       }
       if (affectedCurrent) {
-        ++mobileOpenChangeEpoch;
-        mobileTasks?.dispose();
-        mobileTasks = null;
-        mobile?.hide?.();
+        dismissHighPriorityMobileOverlays();
         clearStaleMobileOverride();
         readerLayout.syncLayout();
       }

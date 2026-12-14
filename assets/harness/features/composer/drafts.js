@@ -296,6 +296,13 @@ export function threadHasUnsentDraft(id) {
     (Number.isSafeInteger(draft?.scheduledAtMs) && draft.scheduledAtMs > 0)
   );
 }
+function reportDraftStorageError(error, generation, { scope = null, requireNoticeNode = false } = {}) {
+  if (generation !== recoveryGeneration) return;
+  if (scope !== null && scope !== recoveryScope) return;
+  if (draftStorageError === error.name) return;
+  draftStorageError = error.name || "Error";
+  if (!requireNoticeNode || $("#notice")) notice(recoveryStorageMessage(error), true);
+}
 export function persistInputDraft(key, remove = false) {
   if (!recoveryScope || !session) return Promise.resolve();
   const scope = recoveryScope,
@@ -318,10 +325,7 @@ export function persistInputDraft(key, remove = false) {
     } while (job.again);
   })()
     .catch(error => {
-      if (generation === recoveryGeneration && draftStorageError !== error.name) {
-        draftStorageError = error.name || "Error";
-        if ($("#notice")) notice(recoveryStorageMessage(error), true);
-      }
+      reportDraftStorageError(error, generation, { requireNoticeNode: true });
       throw error;
     })
     .finally(() => {
@@ -500,10 +504,7 @@ export function persistQueuedEditDraft(edit, remove = false) {
     } while (job.again);
   })()
     .catch(error => {
-      if (generation === recoveryGeneration && scope === recoveryScope && draftStorageError !== error.name) {
-        draftStorageError = error.name || "Error";
-        notice(recoveryStorageMessage(error), true);
-      }
+      reportDraftStorageError(error, generation, { scope });
       throw error;
     })
     .finally(() => {

@@ -125,7 +125,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 附件缩略图与原图多候选线路回退恢复启动及图片 MIME 别名归一化 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery`、`canonicalImageMime`（同时锁定已删除旧名 `canonicalFallbackImageMime` 防复活） |
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
 | 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
-| 输入草稿变更判定、行内条目排序键归一化、草稿变更提交与已提交草稿持久化清理 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`、`commitDraftIfChanged`、`purgeSubmittedDraftPersistence`（同时锁定已删除旧名 `orderKey` 防复活） |
+| 输入草稿变更判定、行内条目排序键归一化、草稿变更提交、已提交草稿持久化清理与草稿持久化失败提示去重 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`、`commitDraftIfChanged`、`purgeSubmittedDraftPersistence`、`reportDraftStorageError`（同时锁定已删除旧名 `orderKey` 防复活） |
 | 输入区展示名控制字符清理截断与内联原子排序比较器 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`、`compareInlineAtoms`（同时锁定已删除旧名 `sanitizePastedDisplayName` 防复活） |
 | 工具参数 80 码点空白折叠截断与路径末段文件名提取 | `js-lock-item-presentation` | `assets/harness/features/messages/item-presentation.js`：`clipToolParamText`、`clipToolFileName` |
 | ProseMirror 技能降级纯文本与光标邻近原子删除命令 | `js-lock-prosemirror-prompt` | `assets/harness/features/composer/prosemirror-prompt.js`：`degradedSkillText`、`deleteAtomicNearCaret`（同时锁定已删除旧名 `deleteAtomicBeforeCaret`、`deleteAtomicAfterCaret` 防复活） |
@@ -149,7 +149,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 日历月份步进与跨年回绕 | `js-lock-ui-datetime` | `assets/harness/ui/datetime.js`：`stepCalendarMonth` |
 | 渲染消息条目与 `turnId:id` 数据键匹配 | `js-lock-media-state` | `assets/harness/features/messages/media-state.js`：`matchesRenderedMessageItem` |
 | 侧栏优先事项悬停失活回调、侧栏下一页加载回调与优先级排序切换动作 | `js-lock-sidebar-list` | `assets/harness/features/sidebar/list.js`：`createPriorityHoverDeactivateHandler`、`loadNextSidebarPage`、`createPrioritySortSwitchAction` |
-| Claude 实例 API 模型映射行 1m 后缀剥离与归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow` |
+| Claude 实例 API 模型映射行 1m 后缀剥离与归一化、Codex 模型配置行字段归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow`、`normalizeCodexModelRow` |
 | 会话面板回底实时流委托、不支持降级返回与队列回执收口 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`、`applyQueueReceiptSettlement`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
 | 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
 | 工作区文件列表结构校验、列表行右键/长按菜单手势绑定与语法高亮块注释扫描 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList`、`bindWorkspaceContextMenuGesture`、`scanBlockCommentSegment`（`cancelPress` 因 `assets/harness/session-menu.js` 仍有不同语义的同名函数暂不纳入全仓禁用正则） |
@@ -186,6 +186,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 协议网关 Responses url_citation 注解解码 | `rust-lock-gateway-responses` | `crates/elves-core/src/gateway/responses.rs`：`decode_url_citation_annotation` |
 | Windows 原生对话库文件句柄独占模式（share_mode(0)）占用探测（宽松/严格） | `rust-lock-antigravity-local-store-occupancy` | `crates/elves-harness/src/antigravity/local_store/occupancy.rs`：`probe_windows_db_handle_unlocked`（同时锁定已删除旧名 `probe_windows_db_handle_once_unlocked`、`probe_windows_db_handle_strict_unlocked` 防复活） |
 | Antigravity 发现读取无命令兜底快照构造与会话单项原生能力更新广播 | `rust-lock-antigravity-discovery-read` | `crates/elves-harness/src/antigravity/discovery_read.rs`：`fallback_cached_commands_for_instance`、`update_conversation_native_capability` |
+| 正在行内编辑的用户消息所在轮次识别谓词 | `js-lock-history-view` | `assets/harness/features/conversation/history-view.js`：`turnContainsEditingUserMessage` |
+| 移动端收起高优先级浮层统一顺序（推进打开代次、销毁后台任务页并隐藏文件/变更整页） | `js-lock-session-tools` | `assets/harness/session-tools.js`：`dismissHighPriorityMobileOverlays` |
+| 全局指针与焦点事件同步焦点面板并按顺序关闭外部浮层 | `js-lock-global-input` | `assets/harness/features/global-input.js`：`syncFocusedPaneAndDismissOutsideOverlays` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

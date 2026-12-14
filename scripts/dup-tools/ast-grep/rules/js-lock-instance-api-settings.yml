@@ -1,4 +1,4 @@
-# ARCH-R45：Claude 实例 API 模型映射行 1m 后缀剥离与归一化，唯一实现位于 assets/harness/features/settings/instance-api-settings.js。
+# ARCH-R45：Claude 实例 API 模型映射行 1m 后缀剥离与归一化、Codex 模型配置行字段归一化，唯一实现位于 assets/harness/features/settings/instance-api-settings.js。
 id: js-lock-instance-api-settings
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^serializeClaudeMappingRow$
+        regex: ^(normalizeCodexModelRow|serializeClaudeMappingRow)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^serializeClaudeMappingRow$
+        regex: ^(normalizeCodexModelRow|serializeClaudeMappingRow)$

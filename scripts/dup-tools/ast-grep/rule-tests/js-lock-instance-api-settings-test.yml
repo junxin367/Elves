@@ -2,6 +2,7 @@ id: js-lock-instance-api-settings
 valid:
   - 'import { serializeClaudeMappingRow } from "./instance-api-settings.js";'
   - 'const rows = draft.mappings.map(serializeClaudeMappingRow);'
+  - 'const models = draft.models.map(normalizeCodexModelRow);'
   - 'function serializeClaudeMappingRowDraft(row) { return row; }'
   - 'export { serializeClaudeMappingRowDraft } from "./other.js";'
 invalid:
@@ -10,3 +11,7 @@ invalid:
   - 'export { serializeClaudeMappingRow } from "./instance-api-settings.js";'
   - 'export { mapRow as serializeClaudeMappingRow };'
   - 'export { mapRow as serializeClaudeMappingRow } from "./instance-api-settings.js";'
+  - 'function normalizeCodexModelRow(row) { return row; }'
+  - 'const normalizeCodexModelRow = row => row;'
+  - 'export { normalizeCodexModelRow } from "./instance-api-settings.js";'
+  - 'export { mapRow as normalizeCodexModelRow };'

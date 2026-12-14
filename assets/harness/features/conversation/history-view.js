@@ -60,6 +60,11 @@ export function scheduleMessages() {
   getMainConversationPane()?.scheduleMessages?.();
 }
 
+function turnContainsEditingUserMessage(turn, messageId, turnId = "") {
+  if (turnId && turn.id !== turnId) return false;
+  return (turn.items || []).some(item => item?.type === "userMessage" && item.id === messageId);
+}
+
 function settleFastPathScroll(
   root,
   { bottom, oldTop, shrinkBaseline, widthAnchor = null, onScrollTop = null, syncScrollControl = null, onlyNotifyMoved = true },
@@ -451,7 +456,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     if (typeof editingMessage.turnId === "string" && editingMessage.turnId) {
       editingPins.push(editingMessage.turnId);
     } else if (typeof editingMessage.messageId === "string" && editingMessage.messageId) {
-      const matchedTurn = renderableTurns.find(turn => (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId));
+      const matchedTurn = renderableTurns.find(turn => turnContainsEditingUserMessage(turn, editingMessage.messageId));
       if (matchedTurn?.id) editingPins.push(matchedTurn.id);
     }
   }
@@ -1011,11 +1016,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     allowEdit &&
       activeThreadId &&
       editingMessage?.threadId === activeThreadId &&
-      renderableTurns.some(
-        turn =>
-          (!editingMessage.turnId || turn.id === editingMessage.turnId) &&
-          (turn.items || []).some(item => item?.type === "userMessage" && item.id === editingMessage.messageId),
-      ),
+      renderableTurns.some(turn => turnContainsEditingUserMessage(turn, editingMessage.messageId, editingMessage.turnId)),
   );
   if (
     allowEdit &&

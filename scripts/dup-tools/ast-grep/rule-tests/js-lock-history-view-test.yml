@@ -1,0 +1,12 @@
+id: js-lock-history-view
+valid:
+  - 'import { turnContainsEditingUserMessage } from "./history-view.js";'
+  - 'const matched = turns.find(turn => turnContainsEditingUserMessage(turn, messageId));'
+  - 'function turnContainsEditingUserMessageId(turn, id) { return false; }'
+  - 'export { turnContainsEditingUserMessageId } from "./other.js";'
+invalid:
+  - 'function turnContainsEditingUserMessage(turn, messageId) { return false; }'
+  - 'const turnContainsEditingUserMessage = (turn, messageId) => false;'
+  - 'export { turnContainsEditingUserMessage } from "./history-view.js";'
+  - 'export { matchTurn as turnContainsEditingUserMessage };'
+  - 'export { matchTurn as turnContainsEditingUserMessage } from "./history-view.js";'
