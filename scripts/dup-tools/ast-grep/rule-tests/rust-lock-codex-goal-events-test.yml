@@ -1,0 +1,6 @@
+id: rust-lock-codex-goal-events
+valid:
+  - 'fn scan(items: &[Value], acc: &mut GoalCompletionAcc) { collect_native_goal_completions_from_items(items, "t1", acc); }'
+  - 'fn collect_native_goal_completions_from_items_for_test() {}'
+invalid:
+  - 'fn collect_native_goal_completions_from_items(items: &[Value], turn_id: &str, acc: &mut GoalCompletionAcc) {}'

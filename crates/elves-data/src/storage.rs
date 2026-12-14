@@ -1199,6 +1199,19 @@ fn thread_usage_graph(
     Ok(nodes)
 }
 
+fn thread_usage_record_from_row(
+    row: &rusqlite::Row<'_>,
+    matched_by: &'static str,
+) -> rusqlite::Result<ThreadUsageRecord> {
+    Ok(ThreadUsageRecord {
+        id: row.get(0)?,
+        title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        rollout_path: row.get(2)?,
+        updated_at_ms: row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+        matched_by,
+    })
+}
+
 fn resolve_thread_usage_record(
     db: &Connection,
     session: &SessionRef,
@@ -1220,13 +1233,7 @@ fn resolve_thread_usage_record(
     let thread_id = normalize_codex_thread_id(&session.session_id);
     let exact = db
         .query_row(&format!("{select} WHERE id = ?1"), [&thread_id], |row| {
-            Ok(ThreadUsageRecord {
-                id: row.get(0)?,
-                title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                rollout_path: row.get(2)?,
-                updated_at_ms: row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
-                matched_by: "id",
-            })
+            thread_usage_record_from_row(row, "id")
         })
         .optional()?;
     if exact.is_some() {
@@ -1254,15 +1261,7 @@ fn resolve_thread_usage_record(
                  LIMIT 1"
             ),
             (title, title_prefix),
-            |row| {
-                Ok(ThreadUsageRecord {
-                    id: row.get(0)?,
-                    title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    rollout_path: row.get(2)?,
-                    updated_at_ms: row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
-                    matched_by: "title",
-                })
-            },
+            |row| thread_usage_record_from_row(row, "title"),
         )
         .optional()?;
     Ok(fallback)
@@ -1691,11 +1690,21 @@ struct CachedRolloutUsage {
 
 type RolloutUsageCacheKey = (PathBuf, String, bool);
 
-#[derive(Default)]
-struct RolloutUsageCache {
-    entries: HashMap<RolloutUsageCacheKey, CachedRolloutUsage>,
+struct RolloutLruCache<K, V> {
+    entries: HashMap<K, V>,
     access_tick: u64,
 }
+
+impl<K, V> Default for RolloutLruCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            access_tick: 0,
+        }
+    }
+}
+
+type RolloutUsageCache = RolloutLruCache<RolloutUsageCacheKey, CachedRolloutUsage>;
 
 // 父会话可能包含数百个 subagent。容量小于单个会话图时，顺序遍历会让 LRU
 // 每轮都淘汰下一轮即将读取的条目，退化成反复全量解析。
@@ -1746,21 +1755,27 @@ fn rollout_tail(rollout_path: &Path, parsed_offset: u64) -> anyhow::Result<Vec<u
     Ok(tail)
 }
 
-fn insert_rollout_usage_cache(cache_key: RolloutUsageCacheKey, entry: CachedRolloutUsage) {
-    let mut cache = rollout_usage_cache()
+fn insert_rollout_lru_cache<K, V>(
+    cache_lock: &Mutex<RolloutLruCache<K, V>>,
+    capacity: usize,
+    cache_key: K,
+    mut entry: V,
+    last_access: impl Fn(&V) -> u64,
+    set_last_access: impl FnOnce(&mut V, u64),
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    let mut cache = cache_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.access_tick = cache.access_tick.saturating_add(1);
     let access_tick = cache.access_tick;
-    let mut entry = entry;
-    entry.last_access = access_tick;
-    if !cache.entries.contains_key(&cache_key)
-        && cache.entries.len() >= ROLLOUT_USAGE_CACHE_CAPACITY
-    {
+    set_last_access(&mut entry, access_tick);
+    if !cache.entries.contains_key(&cache_key) && cache.entries.len() >= capacity {
         if let Some(oldest_key) = cache
             .entries
             .iter()
-            .min_by_key(|(_, entry)| entry.last_access)
+            .min_by_key(|(_, entry)| last_access(entry))
             .map(|(path, _)| path.clone())
         {
             cache.entries.remove(&oldest_key);
@@ -1980,11 +1995,7 @@ struct CachedRolloutTailUsage {
 
 type RolloutTailUsageCacheKey = (PathBuf, String);
 
-#[derive(Default)]
-struct RolloutTailUsageCache {
-    entries: HashMap<RolloutTailUsageCacheKey, CachedRolloutTailUsage>,
-    access_tick: u64,
-}
+type RolloutTailUsageCache = RolloutLruCache<RolloutTailUsageCacheKey, CachedRolloutTailUsage>;
 
 fn rollout_tail_usage_cache() -> &'static Mutex<RolloutTailUsageCache> {
     static CACHE: OnceLock<Mutex<RolloutTailUsageCache>> = OnceLock::new();
@@ -2030,7 +2041,9 @@ fn read_rollout_usage_tail_report(
                 stamp.len,
             )?;
             let report = parser.report();
-            insert_rollout_tail_usage_cache(
+            insert_rollout_lru_cache(
+                rollout_tail_usage_cache(),
+                ROLLOUT_TAIL_USAGE_CACHE_CAPACITY,
                 cache_key,
                 CachedRolloutTailUsage {
                     observed_len: stamp.len,
@@ -2040,6 +2053,8 @@ fn read_rollout_usage_tail_report(
                     parser,
                     last_access: 0,
                 },
+                |entry| entry.last_access,
+                |entry, tick| entry.last_access = tick,
             );
             return Ok(report);
         }
@@ -2047,7 +2062,9 @@ fn read_rollout_usage_tail_report(
 
     let (parser, parsed_offset) = read_rollout_usage_tail_scan(rollout_path, thread_id, &stamp)?;
     let report = parser.report();
-    insert_rollout_tail_usage_cache(
+    insert_rollout_lru_cache(
+        rollout_tail_usage_cache(),
+        ROLLOUT_TAIL_USAGE_CACHE_CAPACITY,
         cache_key,
         CachedRolloutTailUsage {
             observed_len: stamp.len,
@@ -2057,34 +2074,10 @@ fn read_rollout_usage_tail_report(
             parser,
             last_access: 0,
         },
+        |entry| entry.last_access,
+        |entry, tick| entry.last_access = tick,
     );
     Ok(report)
-}
-
-fn insert_rollout_tail_usage_cache(
-    cache_key: RolloutTailUsageCacheKey,
-    entry: CachedRolloutTailUsage,
-) {
-    let mut cache = rollout_tail_usage_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.access_tick = cache.access_tick.saturating_add(1);
-    let access_tick = cache.access_tick;
-    let mut entry = entry;
-    entry.last_access = access_tick;
-    if !cache.entries.contains_key(&cache_key)
-        && cache.entries.len() >= ROLLOUT_TAIL_USAGE_CACHE_CAPACITY
-    {
-        if let Some(oldest_key) = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_access)
-            .map(|(path, _)| path.clone())
-        {
-            cache.entries.remove(&oldest_key);
-        }
-    }
-    cache.entries.insert(cache_key, entry);
 }
 
 fn read_rollout_usage_tail_scan(
@@ -2144,21 +2137,13 @@ fn rollout_first_complete_line_offset(
     Ok(scan_start.saturating_add(bytes_read as u64))
 }
 
-fn consume_rollout_usage_range(
-    rollout_path: &Path,
+fn consume_rollout_usage_lines(
+    reader: &mut impl BufRead,
     thread_id: &str,
     include_history: bool,
     parser: &mut RolloutUsageParser,
     start_offset: u64,
-    end_offset: u64,
 ) -> anyhow::Result<u64> {
-    if start_offset >= end_offset {
-        return Ok(start_offset.min(end_offset));
-    }
-
-    let mut file = File::open(rollout_path)?;
-    file.seek(SeekFrom::Start(start_offset))?;
-    let mut reader = BufReader::new(file.take(end_offset - start_offset));
     let mut parsed_offset = start_offset;
     let mut line = Vec::new();
     loop {
@@ -2176,6 +2161,30 @@ fn consume_rollout_usage_range(
         parsed_offset = parsed_offset.saturating_add(bytes_read as u64);
     }
     Ok(parsed_offset)
+}
+
+fn consume_rollout_usage_range(
+    rollout_path: &Path,
+    thread_id: &str,
+    include_history: bool,
+    parser: &mut RolloutUsageParser,
+    start_offset: u64,
+    end_offset: u64,
+) -> anyhow::Result<u64> {
+    if start_offset >= end_offset {
+        return Ok(start_offset.min(end_offset));
+    }
+
+    let mut file = File::open(rollout_path)?;
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut reader = BufReader::new(file.take(end_offset - start_offset));
+    consume_rollout_usage_lines(
+        &mut reader,
+        thread_id,
+        include_history,
+        parser,
+        start_offset,
+    )
 }
 
 fn read_rollout_usage_history(
@@ -2222,28 +2231,18 @@ fn read_rollout_usage_history(
     let remaining = stamp.len.saturating_sub(start_offset);
     file.seek(SeekFrom::Start(start_offset))?;
     let mut reader = BufReader::new(file.take(remaining));
-    let mut parsed_offset = start_offset;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let bytes_read = reader.read_until(b'\n', &mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-        if line.last().copied() != Some(b'\n') {
-            break;
-        }
-        let line = std::str::from_utf8(&line)?;
-        parser.consume_line(
-            line.trim_end_matches(['\r', '\n']),
-            thread_id,
-            include_history,
-        );
-        parsed_offset = parsed_offset.saturating_add(bytes_read as u64);
-    }
+    let parsed_offset = consume_rollout_usage_lines(
+        &mut reader,
+        thread_id,
+        include_history,
+        &mut parser,
+        start_offset,
+    )?;
 
     let report = parser.report();
-    insert_rollout_usage_cache(
+    insert_rollout_lru_cache(
+        rollout_usage_cache(),
+        ROLLOUT_USAGE_CACHE_CAPACITY,
         cache_key,
         CachedRolloutUsage {
             observed_len: stamp.len,
@@ -2253,6 +2252,8 @@ fn read_rollout_usage_history(
             parser,
             last_access: 0,
         },
+        |entry| entry.last_access,
+        |entry, tick| entry.last_access = tick,
     );
     Ok(report)
 }
@@ -2685,7 +2686,9 @@ mod tests {
             .collect::<Vec<_>>();
 
         for key in &keys {
-            insert_rollout_usage_cache(
+            insert_rollout_lru_cache(
+                rollout_usage_cache(),
+                ROLLOUT_USAGE_CACHE_CAPACITY,
                 key.clone(),
                 CachedRolloutUsage {
                     observed_len: 0,
@@ -2699,6 +2702,8 @@ mod tests {
                     parser: RolloutUsageParser::default(),
                     last_access: 0,
                 },
+                |entry| entry.last_access,
+                |entry, tick| entry.last_access = tick,
             );
         }
 
@@ -2774,5 +2779,62 @@ mod tests {
         conn.execute("INSERT INTO items (id, label) VALUES (1, 'written')", [])
             .unwrap();
         assert_eq!(query_item_label(&conn), "written");
+    }
+
+    #[test]
+    fn consume_rollout_usage_lines_parses_complete_lines_and_stops_before_incomplete_tail() {
+        let complete = concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":2,\"output_tokens\":5,\"reasoning_output_tokens\":1,\"total_tokens\":15}}}}\r\n",
+            "{\"type\":\"partial\""
+        );
+        let mut reader = std::io::Cursor::new(complete.as_bytes());
+        let mut parser = RolloutUsageParser::default();
+        let next_offset =
+            consume_rollout_usage_lines(&mut reader, "t-lines", false, &mut parser, 100).unwrap();
+        let expected_first_len = complete.find('\n').unwrap() as u64 + 1;
+        assert_eq!(next_offset, 100 + expected_first_len);
+        assert_eq!(parser.report().total_usage.total_tokens, 15);
+    }
+
+    #[test]
+    fn thread_usage_record_from_row_maps_matched_by_and_null_defaults() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT, title TEXT, rollout_path TEXT, updated_at_ms INTEGER);
+             INSERT INTO threads VALUES ('t-id', '标题', '/a.jsonl', 42);
+             INSERT INTO threads VALUES ('t-null', NULL, '/b.jsonl', NULL);",
+        )
+        .unwrap();
+        for (id, matched_by, exp_title, exp_updated) in
+            [("t-id", "id", "标题", 42), ("t-null", "title", "", 0)]
+        {
+            let rec = conn
+                .query_row(
+                    "SELECT id, title, rollout_path, updated_at_ms FROM threads WHERE id = ?1",
+                    [id],
+                    |row| thread_usage_record_from_row(row, matched_by),
+                )
+                .unwrap();
+            assert_eq!(rec.id, id);
+            assert_eq!(rec.title, exp_title);
+            assert_eq!(rec.updated_at_ms, exp_updated);
+            assert_eq!(rec.matched_by, matched_by);
+        }
+    }
+
+    #[test]
+    fn insert_rollout_lru_cache_evicts_oldest_and_updates_existing_without_eviction() {
+        let cache: Mutex<RolloutLruCache<&str, u64>> = Mutex::new(RolloutLruCache::default());
+        for key in ["k1", "k2"] {
+            insert_rollout_lru_cache(&cache, 2, key, 0, |v| *v, |v, t| *v = t);
+        }
+        // 更新已有键 k1 不触发淘汰，且刷新 k1 的访问序，使 k2 成为最旧条目
+        insert_rollout_lru_cache(&cache, 2, "k1", 0, |v| *v, |v, t| *v = t);
+        insert_rollout_lru_cache(&cache, 2, "k3", 0, |v| *v, |v, t| *v = t);
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert_eq!(guard.entries.get("k1"), Some(&3));
+        assert_eq!(guard.entries.get("k3"), Some(&4));
+        assert!(!guard.entries.contains_key("k2"));
     }
 }

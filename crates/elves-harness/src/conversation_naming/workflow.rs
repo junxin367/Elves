@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     Attempt, CodexTurnBuffer, ConversationNaming, FIRST_INPUT_CHARS, Record, Settings, SettledTurn,
-    checked_outcome, clip_anchor, compact_refresh_turns, item_confirmed_user_text, ordinary_text,
-    signals,
+    checked_outcome, clip_anchor, compact_refresh_turns, item_confirmed_user_text,
+    latest_anchor_candidate, ordinary_text, signals,
 };
 use crate::{HarnessAuthorization, HarnessController};
 use elves_core::now_ms;
@@ -1253,26 +1253,9 @@ impl ConversationNaming {
                 payload
             } else if record.force {
                 // 用户显式触发“重新生成标题 / 恢复自动命名”时，传入全部近期有效轮次并附带 forceRegenerate 标记。
-                // 候选锚点倒序跳过“提交代码/继续”等纯流程指令与强追问，避免局部微调污染主任务锚点；无匹配时交由 complete() 回退为新标题。
                 new_turns_count = Some(turns.len());
                 let current_title_for_model = if uninitialized_title { "" } else { title };
-                anchor_candidate = turns
-                    .iter()
-                    .rev()
-                    .flat_map(|t| {
-                        t["users"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[])
-                            .iter()
-                            .rev()
-                    })
-                    .filter_map(Value::as_str)
-                    .find(|text| {
-                        !signals::is_workflow_or_transition(text)
-                            && !signals::is_strong_followup(text)
-                    })
-                    .map(clip_anchor);
+                anchor_candidate = latest_anchor_candidate(&turns);
                 json!({
                     "mode": "refresh",
                     "forceRegenerate": true,
@@ -1290,23 +1273,7 @@ impl ConversationNaming {
                 compact_user_chars = Some(u_chars);
                 compact_assistant_chars = Some(a_chars);
                 if anchor_candidate.is_none() {
-                    anchor_candidate = recent_turns
-                        .iter()
-                        .rev()
-                        .flat_map(|t| {
-                            t["users"]
-                                .as_array()
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[])
-                                .iter()
-                                .rev()
-                        })
-                        .filter_map(Value::as_str)
-                        .find(|text| {
-                            !signals::is_workflow_or_transition(text)
-                                && !signals::is_strong_followup(text)
-                        })
-                        .map(clip_anchor);
+                    anchor_candidate = latest_anchor_candidate(&recent_turns);
                 }
                 let active_anchor = record
                     .active_task_anchor

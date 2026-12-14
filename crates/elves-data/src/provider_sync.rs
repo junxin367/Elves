@@ -321,16 +321,7 @@ pub fn audit_provider_sync(
         .filter_map(|change| change.thread_id.clone())
         .collect::<HashSet<_>>();
     let active_db = resolve_active_db(&home, &rollout_thread_ids)?;
-    let legacy_user_event_thread_ids = collected
-        .changes
-        .iter()
-        .filter(|change| {
-            change.kind == SessionKind::User
-                && change.has_user_event
-                && !change.history_mode.eq_ignore_ascii_case("paginated")
-        })
-        .filter_map(|change| change.thread_id.clone())
-        .collect::<HashSet<_>>();
+    let legacy_user_event_thread_ids = collect_legacy_user_event_thread_ids(&collected.changes);
     let cwd_by_thread_id = collected
         .changes
         .iter()
@@ -469,16 +460,7 @@ pub fn run_provider_sync_with_target(
             .iter()
             .filter(|change| change.rewrite_needed)
             .collect::<Vec<_>>();
-        let legacy_user_event_thread_ids = collected
-            .changes
-            .iter()
-            .filter(|change| {
-                change.kind == SessionKind::User
-                    && change.has_user_event
-                    && !change.history_mode.eq_ignore_ascii_case("paginated")
-            })
-            .filter_map(|change| change.thread_id.clone())
-            .collect::<HashSet<_>>();
+        let legacy_user_event_thread_ids = collect_legacy_user_event_thread_ids(&collected.changes);
         let projectless_thread_ids =
             load_projectless_thread_ids(&home.join(".codex-global-state.json"))?;
         let cwd_by_thread_id = collected
@@ -2125,6 +2107,34 @@ fn collect_all_files(root: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()
     Ok(())
 }
 
+fn collect_legacy_user_event_thread_ids(changes: &[SessionChange]) -> HashSet<String> {
+    changes
+        .iter()
+        .filter(|change| {
+            change.kind == SessionKind::User
+                && change.has_user_event
+                && !change.history_mode.eq_ignore_ascii_case("paginated")
+        })
+        .filter_map(|change| change.thread_id.clone())
+        .collect()
+}
+
+fn record_locked_rollout(
+    applied: &mut AppliedSessionChanges,
+    change: &SessionChange,
+    reason: &str,
+) {
+    applied
+        .skipped_locked_rollout_files
+        .push(change.path.clone());
+    applied.issues.push(SessionRepairIssue {
+        path: change.path.clone(),
+        thread_id: change.thread_id.clone(),
+        kind: SessionAnomalyKind::Locked,
+        message: reason.to_string(),
+    });
+}
+
 fn apply_session_changes(
     changes: &[&SessionChange],
     target_provider: &str,
@@ -2134,15 +2144,7 @@ fn apply_session_changes(
         let metadata = match fs::metadata(&change.path) {
             Ok(metadata) => metadata,
             Err(error) if elves_core::is_file_locked_error(&error) => {
-                applied
-                    .skipped_locked_rollout_files
-                    .push(change.path.clone());
-                applied.issues.push(SessionRepairIssue {
-                    path: change.path.clone(),
-                    thread_id: change.thread_id.clone(),
-                    kind: SessionAnomalyKind::Locked,
-                    message: "rollout became locked before write".to_string(),
-                });
+                record_locked_rollout(&mut applied, change, "rollout became locked before write");
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -2170,15 +2172,11 @@ fn apply_session_changes(
                 continue;
             }
             Err(error) if elves_core::is_file_locked_error(&error) => {
-                applied
-                    .skipped_locked_rollout_files
-                    .push(change.path.clone());
-                applied.issues.push(SessionRepairIssue {
-                    path: change.path.clone(),
-                    thread_id: change.thread_id.clone(),
-                    kind: SessionAnomalyKind::Locked,
-                    message: "rollout became locked during atomic replace".to_string(),
-                });
+                record_locked_rollout(
+                    &mut applied,
+                    change,
+                    "rollout became locked during atomic replace",
+                );
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -3134,4 +3132,97 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_change(
+        path: &str,
+        thread_id: Option<&str>,
+        kind: SessionKind,
+        has_user_event: bool,
+        history_mode: &str,
+    ) -> SessionChange {
+        SessionChange {
+            path: PathBuf::from(path),
+            thread_id: thread_id.map(str::to_string),
+            cwd: None,
+            has_user_event,
+            history_mode: history_mode.to_string(),
+            kind,
+            rewrite_needed: true,
+            original_mtime: None,
+            original_len: 0,
+            backup_bytes: 0,
+            index_record: None,
+        }
+    }
+
+    #[test]
+    fn collect_legacy_user_event_thread_ids_filters_user_non_paginated_only() {
+        let changes = [
+            sample_change("a.jsonl", Some("t-keep"), SessionKind::User, true, "legacy"),
+            sample_change(
+                "b.jsonl",
+                Some("t-pag"),
+                SessionKind::User,
+                true,
+                "Paginated",
+            ),
+            sample_change(
+                "c.jsonl",
+                Some("t-no-ev"),
+                SessionKind::User,
+                false,
+                "legacy",
+            ),
+            sample_change(
+                "d.jsonl",
+                Some("t-sub"),
+                SessionKind::Subagent,
+                true,
+                "legacy",
+            ),
+            sample_change("e.jsonl", None, SessionKind::User, true, "legacy"),
+        ];
+        assert_eq!(
+            collect_legacy_user_event_thread_ids(&changes),
+            HashSet::from(["t-keep".to_string()])
+        );
+    }
+
+    #[test]
+    fn record_locked_rollout_appends_skipped_path_and_reason_issue() {
+        let mut applied = AppliedSessionChanges::default();
+        let cases = [
+            ("r1.jsonl", Some("t1"), "rollout became locked before write"),
+            (
+                "r2.jsonl",
+                None,
+                "rollout became locked during atomic replace",
+            ),
+        ];
+        for (path, tid, reason) in cases {
+            let change = sample_change(path, tid, SessionKind::User, true, "legacy");
+            record_locked_rollout(&mut applied, &change, reason);
+        }
+        assert_eq!(
+            applied.skipped_locked_rollout_files,
+            vec![PathBuf::from("r1.jsonl"), PathBuf::from("r2.jsonl")]
+        );
+        assert_eq!(applied.issues.len(), 2);
+        assert_eq!(applied.issues[0].thread_id.as_deref(), Some("t1"));
+        assert_eq!(applied.issues[0].kind, SessionAnomalyKind::Locked);
+        assert_eq!(
+            applied.issues[0].message,
+            "rollout became locked before write"
+        );
+        assert_eq!(applied.issues[1].thread_id, None);
+        assert_eq!(
+            applied.issues[1].message,
+            "rollout became locked during atomic replace"
+        );
+    }
 }

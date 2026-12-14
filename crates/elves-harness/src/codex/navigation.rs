@@ -91,6 +91,29 @@ fn codex_turn_timestamp_ms(turn: &Value) -> i64 {
     0
 }
 
+fn build_codex_stored_turn(thread_id: &str, turn_seq: usize, mut payload: Value) -> StoredTurn {
+    elves_protocol_types::public_sanitize::sanitize_public_turn(
+        &mut payload,
+        elves_protocol_types::public_sanitize::SanitizeProfile::Strict,
+    );
+    let seq = i64::try_from(turn_seq).unwrap_or(i64::MAX);
+    let tid = payload["id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("turn-{seq}"));
+    let updated_at_ms = codex_turn_timestamp_ms(&payload);
+    StoredTurn {
+        session_id: thread_id.to_owned(),
+        turn_seq: seq,
+        turn_id: tid,
+        payload,
+        internal_meta: Value::Null,
+        updated_at_ms,
+        has_deferred_output: false,
+    }
+}
+
 fn empty_window(session_id: &str, total_turns: usize) -> TurnWindow {
     TurnWindow {
         session_id: session_id.to_owned(),
@@ -398,28 +421,7 @@ impl CodexHarness {
         let stored_turns = asc_turns
             .into_iter()
             .enumerate()
-            .map(|(offset, mut payload)| {
-                elves_protocol_types::public_sanitize::sanitize_public_turn(
-                    &mut payload,
-                    elves_protocol_types::public_sanitize::SanitizeProfile::Strict,
-                );
-                let seq = i64::try_from(start + offset).unwrap_or(i64::MAX);
-                let tid = payload["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("turn-{seq}"));
-                let updated_at_ms = codex_turn_timestamp_ms(&payload);
-                StoredTurn {
-                    session_id: thread_id.to_owned(),
-                    turn_seq: seq,
-                    turn_id: tid,
-                    payload,
-                    internal_meta: Value::Null,
-                    updated_at_ms,
-                    has_deferred_output: false,
-                }
-            })
+            .map(|(offset, payload)| build_codex_stored_turn(thread_id, start + offset, payload))
             .collect();
 
         Ok(TurnWindow {
@@ -494,27 +496,11 @@ impl CodexHarness {
             .iter()
             .enumerate()
             .map(|(offset, raw)| {
-                let mut payload = crate::service_history::normalize_history_turn(raw.clone());
-                elves_protocol_types::public_sanitize::sanitize_public_turn(
-                    &mut payload,
-                    elves_protocol_types::public_sanitize::SanitizeProfile::Strict,
-                );
-                let seq = i64::try_from(start + offset).unwrap_or(i64::MAX);
-                let tid = payload["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("turn-{seq}"));
-                let updated_at_ms = codex_turn_timestamp_ms(&payload);
-                StoredTurn {
-                    session_id: thread_id.to_owned(),
-                    turn_seq: seq,
-                    turn_id: tid,
-                    payload,
-                    internal_meta: Value::Null,
-                    updated_at_ms,
-                    has_deferred_output: false,
-                }
+                build_codex_stored_turn(
+                    thread_id,
+                    start + offset,
+                    crate::service_history::normalize_history_turn(raw.clone()),
+                )
             })
             .collect();
         TurnWindow {
@@ -980,5 +966,32 @@ input.on('line', (line) => {
         assert_eq!(win_res["turns"][2]["turnId"], json!("turn-02"));
 
         server.abort();
+    }
+
+    #[test]
+    fn build_codex_stored_turn_assigns_id_fallback_timestamp_and_strict_sanitize() {
+        let cases = [
+            (
+                3usize,
+                json!({ "id": "turn-explicit", "startedAt": 1700, "items": [] }),
+                "turn-explicit",
+                1_700_000,
+            ),
+            (
+                7usize,
+                json!({ "id": "   ", "createdAtMs": 9876, "items": [] }),
+                "turn-7",
+                9876,
+            ),
+        ];
+        for (seq, payload, expected_id, expected_ts) in cases {
+            let stored = build_codex_stored_turn("codex-t1", seq, payload);
+            assert_eq!(stored.session_id, "codex-t1");
+            assert_eq!(stored.turn_seq, seq as i64);
+            assert_eq!(stored.turn_id, expected_id);
+            assert_eq!(stored.updated_at_ms, expected_ts);
+            assert_eq!(stored.internal_meta, Value::Null);
+            assert!(!stored.has_deferred_output);
+        }
     }
 }

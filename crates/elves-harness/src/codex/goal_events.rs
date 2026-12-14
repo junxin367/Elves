@@ -129,6 +129,54 @@ fn native_goal_completion_from_item(item: &Value, turn_id: &str) -> Option<Value
     build_codex_goal_completed_item(&normalized, turn_id, at_ms, false)
 }
 
+#[derive(Default)]
+struct GoalCompletionAcc {
+    events: Vec<Value>,
+    seen_ids: HashSet<String>,
+    seen_identities: HashSet<String>,
+    seen_turns_with_goal: HashSet<String>,
+    native_turns_without_created_at: HashSet<String>,
+    native_objectives_without_created_at: HashSet<String>,
+}
+
+fn collect_native_goal_completions_from_items(
+    items: &[Value],
+    turn_id: &str,
+    acc: &mut GoalCompletionAcc,
+) {
+    for item in items {
+        let Some(native_ev) = native_goal_completion_from_item(item, turn_id) else {
+            continue;
+        };
+        let ident = goal_completion_identity(&native_ev);
+        let eid = native_ev["id"].as_str().unwrap_or_default().to_owned();
+        acc.seen_turns_with_goal.insert(turn_id.to_owned());
+        if native_ev["goalCreatedAt"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .is_none()
+        {
+            acc.native_turns_without_created_at
+                .insert(turn_id.to_owned());
+            if let Some(obj) = native_ev["objective"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                acc.native_objectives_without_created_at
+                    .insert(obj.to_owned());
+            }
+        }
+        if !ident.is_empty() {
+            acc.seen_identities.insert(ident);
+        }
+        if item["type"] != "goalCompleted" && acc.seen_ids.insert(eid) {
+            acc.events
+                .push(json!({"turnId": turn_id, "item": native_ev}));
+        }
+    }
+}
+
 fn turn_timestamp_ms(turn: &Value) -> Option<u64> {
     for key in [
         "turnCompletedAtMs",
@@ -225,27 +273,25 @@ impl CodexHarness {
             return history;
         }
 
-        let mut events = history["transcriptEvents"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut seen_identities: HashSet<String> = HashSet::new();
-        let mut seen_turns_with_goal: HashSet<String> = HashSet::new();
-        let mut native_turns_without_created_at: HashSet<String> = HashSet::new();
-        let mut native_objectives_without_created_at: HashSet<String> = HashSet::new();
+        let mut acc = GoalCompletionAcc {
+            events: history["transcriptEvents"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            ..Default::default()
+        };
 
-        for ev in &events {
+        for ev in &acc.events {
             if ev["item"]["type"] == "goalCompleted" {
                 if let Some(eid) = ev["item"]["id"].as_str() {
-                    seen_ids.insert(eid.to_owned());
+                    acc.seen_ids.insert(eid.to_owned());
                 }
                 let ident = goal_completion_identity(&ev["item"]);
                 if !ident.is_empty() {
-                    seen_identities.insert(ident);
+                    acc.seen_identities.insert(ident);
                 }
                 if let Some(tid) = ev["turnId"].as_str() {
-                    seen_turns_with_goal.insert(tid.to_owned());
+                    acc.seen_turns_with_goal.insert(tid.to_owned());
                 }
             }
         }
@@ -255,65 +301,15 @@ impl CodexHarness {
             if let Some(turn_id) = item_turn.as_deref()
                 && let Some(items) = history["data"].as_array()
             {
-                for item in items {
-                    if let Some(native_ev) = native_goal_completion_from_item(item, turn_id) {
-                        let ident = goal_completion_identity(&native_ev);
-                        let eid = native_ev["id"].as_str().unwrap_or_default().to_owned();
-                        seen_turns_with_goal.insert(turn_id.to_owned());
-                        if native_ev["goalCreatedAt"]
-                            .as_u64()
-                            .filter(|&v| v > 0)
-                            .is_none()
-                        {
-                            native_turns_without_created_at.insert(turn_id.to_owned());
-                            if let Some(obj) = native_ev["objective"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                native_objectives_without_created_at.insert(obj.to_owned());
-                            }
-                        }
-                        if !ident.is_empty() {
-                            seen_identities.insert(ident);
-                        }
-                        if item["type"] != "goalCompleted" && seen_ids.insert(eid) {
-                            events.push(json!({"turnId": turn_id, "item": native_ev}));
-                        }
-                    }
-                }
+                collect_native_goal_completions_from_items(items, turn_id, &mut acc);
             }
         } else if let Some(turns) = history["data"].as_array() {
             for turn in turns {
                 let Some(turn_id) = turn["id"].as_str() else {
                     continue;
                 };
-                for item in turn["items"].as_array().into_iter().flatten() {
-                    if let Some(native_ev) = native_goal_completion_from_item(item, turn_id) {
-                        let ident = goal_completion_identity(&native_ev);
-                        let eid = native_ev["id"].as_str().unwrap_or_default().to_owned();
-                        seen_turns_with_goal.insert(turn_id.to_owned());
-                        if native_ev["goalCreatedAt"]
-                            .as_u64()
-                            .filter(|&v| v > 0)
-                            .is_none()
-                        {
-                            native_turns_without_created_at.insert(turn_id.to_owned());
-                            if let Some(obj) = native_ev["objective"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                native_objectives_without_created_at.insert(obj.to_owned());
-                            }
-                        }
-                        if !ident.is_empty() {
-                            seen_identities.insert(ident);
-                        }
-                        if item["type"] != "goalCompleted" && seen_ids.insert(eid) {
-                            events.push(json!({"turnId": turn_id, "item": native_ev}));
-                        }
-                    }
+                if let Some(items) = turn["items"].as_array() {
+                    collect_native_goal_completions_from_items(items, turn_id, &mut acc);
                 }
             }
         }
@@ -352,20 +348,20 @@ impl CodexHarness {
                 let eid = item["id"].as_str().unwrap_or_default().to_owned();
                 let ident = goal_completion_identity(item);
                 // 若本轮已存在缺少 goalCreatedAt 的原生目标完成记录，不再追加同轮旁路锚点防止重复两条事件行。
-                if native_turns_without_created_at.contains(turn_id)
-                    || (!eid.is_empty() && seen_ids.contains(&eid))
-                    || (!ident.is_empty() && seen_identities.contains(&ident))
+                if acc.native_turns_without_created_at.contains(turn_id)
+                    || (!eid.is_empty() && acc.seen_ids.contains(&eid))
+                    || (!ident.is_empty() && acc.seen_identities.contains(&ident))
                 {
                     continue;
                 }
                 if !eid.is_empty() {
-                    seen_ids.insert(eid);
+                    acc.seen_ids.insert(eid);
                 }
                 if !ident.is_empty() {
-                    seen_identities.insert(ident);
+                    acc.seen_identities.insert(ident);
                 }
-                seen_turns_with_goal.insert(turn_id.to_owned());
-                events.push(json!({"turnId": turn_id, "item": item}));
+                acc.seen_turns_with_goal.insert(turn_id.to_owned());
+                acc.events.push(json!({"turnId": turn_id, "item": item}));
             }
         }
 
@@ -375,7 +371,7 @@ impl CodexHarness {
             if ident.is_empty() {
                 return false;
             }
-            seen_identities.contains(ident)
+            acc.seen_identities.contains(ident)
                 || persisted
                     .iter()
                     .chain(in_memory.iter())
@@ -390,7 +386,7 @@ impl CodexHarness {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let matched_native_without_created_at = snapshot_obj
-                    .is_some_and(|obj| native_objectives_without_created_at.contains(obj));
+                    .is_some_and(|obj| acc.native_objectives_without_created_at.contains(obj));
                 if !matched_native_without_created_at
                     && !has_any_anchor_for_identity(&ident)
                     && let Some(turns) = history["data"].as_array()
@@ -411,15 +407,54 @@ impl CodexHarness {
                         turns.first().and_then(|t| t["id"].as_str())
                     };
                     if let Some(turn_id) = matched_turn_id
-                        && !seen_turns_with_goal.contains(turn_id)
+                        && !acc.seen_turns_with_goal.contains(turn_id)
                     {
-                        events.push(json!({"turnId": turn_id, "item": snapshot_item}));
+                        acc.events
+                            .push(json!({"turnId": turn_id, "item": snapshot_item}));
                     }
                 }
             }
         }
 
-        history["transcriptEvents"] = json!(events);
+        history["transcriptEvents"] = json!(acc.events);
         history
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_native_goal_completions_from_items_dedups_and_tracks_missing_created_at() {
+        let items = vec![
+            json!({ "type": "agentMessage", "text": "ignored" }),
+            json!({ "type": "goalCompleted", "id": "native-1", "objective": " 无时间戳目标 " }),
+            json!({
+                "type": "toolCall",
+                "name": "update_goal",
+                "arguments": { "status": "complete", "objective": "完成迁移", "createdAt": 1234 },
+                "completedAtMs": 5678
+            }),
+            json!({
+                "type": "toolCall",
+                "name": "update_goal",
+                "arguments": { "status": "complete", "objective": "完成迁移", "createdAt": 1234 },
+                "completedAtMs": 5678
+            }),
+        ];
+        let mut acc = GoalCompletionAcc::default();
+        collect_native_goal_completions_from_items(&items, "turn-1", &mut acc);
+
+        assert!(acc.seen_turns_with_goal.contains("turn-1"));
+        assert!(acc.native_turns_without_created_at.contains("turn-1"));
+        assert!(
+            acc.native_objectives_without_created_at
+                .contains("无时间戳目标")
+        );
+        // 原生 goalCompleted 不重复 push；重复 update_goal 按 seen_ids 去重后只追加一条
+        assert_eq!(acc.events.len(), 1);
+        assert_eq!(acc.events[0]["turnId"], json!("turn-1"));
+        assert_eq!(acc.events[0]["item"]["objective"], json!("完成迁移"));
     }
 }

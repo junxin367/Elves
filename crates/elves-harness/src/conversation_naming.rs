@@ -1041,6 +1041,26 @@ pub(super) fn clip_anchor(text: &str) -> String {
     text.trim().chars().take(ANCHOR_CHARS).collect()
 }
 
+// 候选锚点倒序跳过“提交代码/继续”等纯流程指令与强追问，避免局部微调污染主任务锚点；无匹配时交由 complete() 回退为新标题。
+pub(super) fn latest_anchor_candidate(turns: &[Value]) -> Option<String> {
+    turns
+        .iter()
+        .rev()
+        .flat_map(|t| {
+            t["users"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+        })
+        .filter_map(Value::as_str)
+        .find(|text| {
+            !signals::is_workflow_or_transition(text) && !signals::is_strong_followup(text)
+        })
+        .map(clip_anchor)
+}
+
 /// 提取包含首条有效用户文字的该轮终态助手答复摘要（最多 300 字符），
 /// 供首条过短/配图泛指延迟至 `turn/completed` 命名时辅助识别真实主题。
 pub(super) fn first_turn_assistant_summary<T: std::borrow::Borrow<Value>>(
@@ -1247,5 +1267,30 @@ mod compact_title_preview_tests {
             "中文 标题 与A"
         );
         assert_eq!(compact_title_preview("短标题", 15), "短标题");
+    }
+
+    #[test]
+    fn latest_anchor_candidate_skips_workflow_and_followup_in_reverse_order() {
+        use super::latest_anchor_candidate;
+        use serde_json::json;
+
+        let turns = vec![
+            json!({ "users": ["实现协议代理超时重试机制"] }),
+            json!({ "users": ["另外把日志也补一下", "继续"] }),
+        ];
+        assert_eq!(
+            latest_anchor_candidate(&turns).as_deref(),
+            Some("实现协议代理超时重试机制")
+        );
+
+        let all_filtered = vec![json!({ "users": ["提交代码", "但是先等一下"] })];
+        assert_eq!(latest_anchor_candidate(&all_filtered), None);
+
+        let multi_in_turn =
+            vec![json!({ "users": ["旧主题", "排查 Windows 托盘闪窗问题", "继续"] })];
+        assert_eq!(
+            latest_anchor_candidate(&multi_in_turn).as_deref(),
+            Some("排查 Windows 托盘闪窗问题")
+        );
     }
 }

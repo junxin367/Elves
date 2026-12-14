@@ -1,0 +1,11 @@
+id: rust-lock-elves-data-storage
+valid:
+  - 'fn load(reader: &mut impl BufRead, parser: &mut RolloutUsageParser) { let _ = consume_rollout_usage_lines(reader, "t", false, parser, 0); }'
+  - 'fn consume_rollout_usage_lines_for_test() {}'
+  - 'fn insert_rollout_lru_cache_for_test() {}'
+invalid:
+  - 'fn consume_rollout_usage_lines() {}'
+  - 'fn thread_usage_record_from_row() {}'
+  - 'fn insert_rollout_lru_cache() {}'
+  - 'fn insert_rollout_usage_cache() {}'
+  - 'fn insert_rollout_tail_usage_cache() {}'

@@ -3,9 +3,11 @@ valid:
   - 'use crate::conversation_naming::{diff_settled_and_compactions, extract_turn_compaction_id, first_user_message};'
   - 'fn inspect() { let _ = crate::conversation_naming::build_naming_context_value; }'
   - 'fn first_user_message_for_test() {}'
+  - 'fn latest_anchor_candidate_for_test() {}'
 invalid:
   - 'fn extract_turn_compaction_id() {}'
   - 'pub(crate) fn item_confirmed_user_text() {}'
   - 'fn diff_settled_and_compactions() {}'
   - 'fn build_naming_context_value() {}'
   - 'fn first_user_message() {}'
+  - 'pub(super) fn latest_anchor_candidate(turns: &[Value]) -> Option<String> { None }'
