@@ -38,6 +38,9 @@ valid:
   - 'use elves_core::is_link_metadata;'
   - 'fn is_link_metadata_label() -> bool { false }'
   - 'fn is_reparse_or_symlink(path: &std::path::Path) -> bool { std::fs::symlink_metadata(path).is_ok_and(|m| elves_core::is_link_metadata(&m)) }'
+  - 'fn checked_entry(path: &std::path::Path) -> Result<std::fs::Metadata, elves_core::NonLinkMetadataError> { elves_core::read_non_link_metadata(path, true) }'
+  - 'use elves_core::read_non_link_metadata;'
+  - 'fn read_non_link_metadata_label() -> bool { false }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -79,3 +82,7 @@ invalid:
   - 'fn is_reparse_metadata(meta: &std::fs::Metadata) -> bool { false }'
   - 'fn is_link_meta(meta: &std::fs::Metadata) -> bool { false }'
   - 'fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool { false }'
+  - 'fn read_non_link_metadata(path: &std::path::Path, require_file_or_dir: bool) -> Result<std::fs::Metadata, ()> { Err(()) }'
+  - 'pub fn read_non_link_metadata(path: &std::path::Path, require_file_or_dir: bool) -> Result<std::fs::Metadata, ()> { Err(()) }'
+  - 'fn regular_metadata(path: &std::path::Path) -> Result<std::fs::Metadata, String> { Err(String::new()) }'
+  - 'fn plain_metadata(path: &std::path::Path) -> Result<std::fs::Metadata, String> { Err(String::new()) }'

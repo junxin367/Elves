@@ -42,30 +42,22 @@ struct CapturedFile {
     size: u64,
 }
 
-fn regular_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|error| format!("读取附件失败：{error}"))?;
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    if metadata.is_symlink() || reparse || !metadata.is_file() && !metadata.is_dir() {
-        return Err("附件包含符号链接、重解析点或特殊文件，请选择普通文件和文件夹。".into());
-    }
-    Ok(metadata)
-}
-
 pub(crate) fn capture(paths: Vec<PathBuf>) -> Result<Vec<CapturedInput>, String> {
     if paths.len() > MAX_ROOTS {
         return Err(format!("一次最多选择 {MAX_ROOTS} 个文件或文件夹。"));
     }
+    let map_metadata_error = |error| match error {
+        elves_core::NonLinkMetadataError::Io(error) => format!("读取附件失败：{error}"),
+        elves_core::NonLinkMetadataError::SymlinkOrReparse
+        | elves_core::NonLinkMetadataError::UnsupportedEntryType => {
+            "附件包含符号链接、重解析点或特殊文件，请选择普通文件和文件夹。".into()
+        }
+    };
     let mut count = paths.len();
     let mut result = Vec::new();
     for path in paths {
-        let metadata = regular_metadata(&path)?;
+        let metadata =
+            elves_core::read_non_link_metadata(&path, true).map_err(map_metadata_error)?;
         let selected_root = std::fs::canonicalize(&path).map_err(|_| "无法确认附件的实际位置。")?;
         let name = path
             .file_name()
@@ -92,7 +84,8 @@ pub(crate) fn capture(paths: Vec<PathBuf>) -> Result<Vec<CapturedInput>, String>
             if count > MAX_ENTRIES || depth > 32 {
                 return Err("文件夹最多包含 512 个目录项，目录层级不能超过 32 层。".into());
             }
-            let metadata = regular_metadata(&entry)?;
+            let metadata =
+                elves_core::read_non_link_metadata(&entry, true).map_err(map_metadata_error)?;
             if metadata.is_dir() {
                 if !relative.is_empty() {
                     input.directories.push(relative.clone());
@@ -164,7 +157,7 @@ pub(crate) fn capture(paths: Vec<PathBuf>) -> Result<Vec<CapturedInput>, String>
                     return Err("附件的实际位置已超出所选范围。".into());
                 }
                 // 持有已校验的打开句柄，流式发送时不再按路径重开。换成链接不能改变后续读取对象。
-                regular_metadata(&entry)?;
+                elves_core::read_non_link_metadata(&entry, true).map_err(map_metadata_error)?;
                 input.files.push(CapturedFile {
                     path: relative,
                     file,

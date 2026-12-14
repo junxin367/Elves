@@ -213,6 +213,33 @@ pub fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// 读取非链接文件或目录元数据时的错误分类。
+#[derive(Debug)]
+pub enum NonLinkMetadataError {
+    /// 调用 `std::fs::symlink_metadata` 失败时的底层 I/O 错误。
+    Io(std::io::Error),
+    /// 目标是符号链接或 Windows 重解析点（含 NTFS 目录联接点）。
+    SymlinkOrReparse,
+    /// `require_file_or_dir` 为 `true` 时，目标既不是普通文件也不是普通目录。
+    UnsupportedEntryType,
+}
+
+/// 读取路径的 `symlink_metadata`，拒绝符号链接及 Windows 重解析点；
+/// 当 `require_file_or_dir` 为 `true` 时，额外要求目标必须是普通文件或普通目录。
+pub fn read_non_link_metadata(
+    path: &std::path::Path,
+    require_file_or_dir: bool,
+) -> Result<std::fs::Metadata, NonLinkMetadataError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(NonLinkMetadataError::Io)?;
+    if is_link_metadata(&metadata) {
+        return Err(NonLinkMetadataError::SymlinkOrReparse);
+    }
+    if require_file_or_dir && !metadata.is_file() && !metadata.is_dir() {
+        return Err(NonLinkMetadataError::UnsupportedEntryType);
+    }
+    Ok(metadata)
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -236,10 +263,10 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        MAX_SAFE_INTEGER, command_line_tokens, file_modified_time, is_canonical_uuid,
-        is_file_locked_error, is_link_metadata, metadata_mtime_nanos, normalized_fs_path_key,
-        now_ms, now_ms_i64, sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
-        unix_now_seconds, valid_safe_int,
+        MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
+        is_canonical_uuid, is_file_locked_error, is_link_metadata, metadata_mtime_nanos,
+        normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata, sha256_hex,
+        strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -699,6 +726,102 @@ mod common_util_tests {
             std::os::unix::fs::symlink(&regular_dir, &dir_symlink).unwrap();
             let dir_link_meta = std::fs::symlink_metadata(&dir_symlink).unwrap();
             assert!(is_link_metadata(&dir_link_meta));
+        }
+    }
+
+    #[test]
+    fn read_non_link_metadata_checks_regular_entries_missing_links_and_entry_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular_dir = dir.path().join("regular-dir");
+        std::fs::create_dir(&regular_dir).unwrap();
+        let regular_file = regular_dir.join("sample.txt");
+        std::fs::write(&regular_file, b"hello").unwrap();
+
+        // 普通文件：require_file_or_dir 无论 false / true 均返回 Ok 且元数据匹配
+        for require_file_or_dir in [false, true] {
+            let meta = read_non_link_metadata(&regular_file, require_file_or_dir).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.len(), 5);
+        }
+
+        // 普通目录：require_file_or_dir 无论 false / true 均返回 Ok 且识别为目录
+        for require_file_or_dir in [false, true] {
+            let meta = read_non_link_metadata(&regular_dir, require_file_or_dir).unwrap();
+            assert!(meta.is_dir());
+        }
+
+        // 不存在路径：无论 require_file_or_dir 取值均返回 Io(NotFound)
+        let missing = dir.path().join("does-not-exist");
+        for require_file_or_dir in [false, true] {
+            match read_non_link_metadata(&missing, require_file_or_dir) {
+                Err(NonLinkMetadataError::Io(err)) => {
+                    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                }
+                other => panic!("expected Io(NotFound), got {other:?}"),
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            // Windows 目录联接点（重解析点）无需管理员权限，稳定覆盖 SymlinkOrReparse
+            let junction_path = dir.path().join("dir-junction");
+            let created = crate::process::hidden_command("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_path.to_string_lossy(),
+                    &regular_dir.to_string_lossy(),
+                ])
+                .status()
+                .is_ok_and(|status| status.success());
+            assert!(created, "创建测试用 Windows 目录联接点失败");
+            for require_file_or_dir in [false, true] {
+                assert!(matches!(
+                    read_non_link_metadata(&junction_path, require_file_or_dir),
+                    Err(NonLinkMetadataError::SymlinkOrReparse)
+                ));
+            }
+            let _ = std::fs::remove_dir(&junction_path);
+
+            // 若当前环境允许创建符号链接，同步验证文件符号链接
+            let file_symlink = dir.path().join("file-symlink.txt");
+            if std::os::windows::fs::symlink_file(&regular_file, &file_symlink).is_ok() {
+                for require_file_or_dir in [false, true] {
+                    assert!(matches!(
+                        read_non_link_metadata(&file_symlink, require_file_or_dir),
+                        Err(NonLinkMetadataError::SymlinkOrReparse)
+                    ));
+                }
+                let _ = std::fs::remove_file(&file_symlink);
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            // Unix 符号链接（文件与目录）均返回 SymlinkOrReparse
+            let file_symlink = dir.path().join("file-symlink.txt");
+            std::os::unix::fs::symlink(&regular_file, &file_symlink).unwrap();
+            let dir_symlink = dir.path().join("dir-symlink");
+            std::os::unix::fs::symlink(&regular_dir, &dir_symlink).unwrap();
+            for link in [&file_symlink, &dir_symlink] {
+                for require_file_or_dir in [false, true] {
+                    assert!(matches!(
+                        read_non_link_metadata(link, require_file_or_dir),
+                        Err(NonLinkMetadataError::SymlinkOrReparse)
+                    ));
+                }
+            }
+
+            // Unix 域套接字（既非普通文件也非目录）：false 放行，true 返回 UnsupportedEntryType
+            let sock_path = dir.path().join("sample.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+            let sock_meta = read_non_link_metadata(&sock_path, false).unwrap();
+            assert!(!sock_meta.is_file() && !sock_meta.is_dir());
+            assert!(matches!(
+                read_non_link_metadata(&sock_path, true),
+                Err(NonLinkMetadataError::UnsupportedEntryType)
+            ));
         }
     }
 }

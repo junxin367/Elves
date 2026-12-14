@@ -449,10 +449,7 @@ fn stored_file_attachment(directory: &Path, source: &str) -> Option<Value> {
         (input.kind.clone(), input.size)
     } else {
         // 远程内联附件仍使用现有目录结构；不读取文件内容，也不新建第二套附件存储。
-        let metadata = plain_metadata(&path).ok()?;
-        if !metadata.is_file() && !metadata.is_dir() {
-            return None;
-        }
+        let metadata = elves_core::read_non_link_metadata(&path, true).ok()?;
         (
             if metadata.is_dir() { "folder" } else { "file" }.into(),
             metadata.len(),
@@ -613,23 +610,23 @@ pub(super) fn retain_history_files(
     Ok(updated)
 }
 
-fn plain_metadata(path: &Path) -> Result<std::fs::Metadata, ApiError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| invalid("无法核对附件位置"))?;
-    #[cfg(windows)]
-    let reparse = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    };
-    #[cfg(not(windows))]
-    let reparse = false;
-    if metadata.is_symlink() || reparse {
-        return Err(invalid("附件不允许符号链接或重解析点"));
+fn metadata_api_error(error: elves_core::NonLinkMetadataError) -> ApiError {
+    match error {
+        elves_core::NonLinkMetadataError::Io(_) => invalid("无法核对附件位置"),
+        elves_core::NonLinkMetadataError::SymlinkOrReparse => {
+            invalid("附件不允许符号链接或重解析点")
+        }
+        elves_core::NonLinkMetadataError::UnsupportedEntryType => {
+            invalid("附件位置不是普通文件或目录")
+        }
     }
-    Ok(metadata)
 }
 
 fn checked_directory(path: &Path) -> Result<(), ApiError> {
-    if !plain_metadata(path)?.is_dir() {
+    if !elves_core::read_non_link_metadata(path, false)
+        .map_err(metadata_api_error)?
+        .is_dir()
+    {
         return Err(invalid("附件位置不是普通目录"));
     }
     Ok(())
@@ -645,7 +642,7 @@ fn plain_directory(path: &Path) -> Result<(), ApiError> {
 }
 
 fn checked_file(path: &Path) -> Result<std::fs::Metadata, ApiError> {
-    let metadata = plain_metadata(path)?;
+    let metadata = elves_core::read_non_link_metadata(path, false).map_err(metadata_api_error)?;
     if !metadata.is_file() {
         return Err(invalid("附件位置不是普通文件"));
     }
@@ -761,7 +758,7 @@ pub(super) fn staged_image_is_readable(path: &Path, size: Option<u64>) -> bool {
 }
 
 pub(super) fn staged_attachment_is_readable(path: &Path, kind: &str, size: Option<u64>) -> bool {
-    let Ok(metadata) = plain_metadata(path) else {
+    let Ok(metadata) = elves_core::read_non_link_metadata(path, false) else {
         return false;
     };
     if kind == "folder" {
@@ -1191,7 +1188,7 @@ fn collect_staged_tree(
         } else {
             format!("{prefix}/{name}")
         };
-        let metadata = plain_metadata(&child)
+        let metadata = elves_core::read_non_link_metadata(&child, false)
             .map_err(|_| ApiError::new(409, "原排队附件已不可用，尚未取回"))?;
         *total_entries = total_entries.saturating_add(1);
         if *total_entries >= MAX_ENTRIES {
