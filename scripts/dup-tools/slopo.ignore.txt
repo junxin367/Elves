@@ -230,3 +230,10 @@ a052e8c648fe # I3 Claude/Antigravity 与测试替身 impl QueuedEditStore::norma
 a209c659458a # I3 R33-Q77：sw.js 为经典非模块 Service Worker（register 未启用 type:module），无法与 ESM 模块 cache-recovery.js 共享 import，需各自保留 5 行大端 uint64 编码辅助（2026-12-15 00:27 用户批准「按推荐处理」）
 905dea46590b # I4 全部单元位于 crates/elves-harness/src/wsl_python.rs 的 #[cfg(test)] mod tests 辅助函数 strip_rust_comments 内（协调者逐行核对确认）
 8e830dd7d133 # I4 全部单元位于 crates/elves-harness/src/wsl_python.rs 的 #[cfg(test)] mod tests 内（strip_rust_comments 与 scan_quoted_string_end，协调者逐行核对确认）
+f041df43e615 # I1 原 42fad68dc501（R33-Q71 已批准）复扫重哈希：gateway/anthropic.rs::decode_response 与 gateway/responses.rs::decode_response 分属 Anthropic /v1/messages 与 OpenAI /v1/responses 独立响应反序列化规范（2026-12-15 00:27 & 00:59 用户批准「按推荐处理」）
+bd04b494d910 # I1 gateway/anthropic.rs::decode_request 解析 Anthropic /v1/messages 请求（入口 gateway/mod.rs:1022），gateway/chat.rs::decode_request 解析 OpenAI Chat Completions 请求（入口 gateway/mod.rs:1020），两套独立协议反序列化规范仅外层骨架相似（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d1e7c8b2860c # I3 gateway/chat.rs 与 gateway/responses.rs 已共用 encode_openai_tool_choice，仅外层传入各自协议专属的 function/web_search JSON 编码闭包样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+41ab5d7b4497 # I1 settings.rs::RelayProtocol::as_str 返回持久化与协议机器键，RelayProtocol::display_label 返回界面展示名，两方法职责不同仅同为 4 变体枚举映射（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d0cecb084331 # I3 删除转发壳后 codex/sides.rs 与 session_metrics.rs 测试各自直连唯一实现 observe_non_round_usage 并传入 MissingBaselineDecision 策略闭包的调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+0812af9cb399 # I1 gateway/ir.rs::join_non_empty_text_parts 过滤空白文本供 system/thinking 拼接，gateway/responses.rs::join_text_parts 保留全部 IrPart::Text 供 Responses 文本段还原，职责与过滤边界不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+7d91624d25ca # I2 单行 serde 惯用字段判断 .get("type").and_then(Value::as_str) == Some("text")，跨 gateway/chat.rs 与 claude_local/* 无合并价值三类（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
