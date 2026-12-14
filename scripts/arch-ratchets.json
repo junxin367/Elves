@@ -21,10 +21,10 @@
       "target": 0
     },
     "rustFunctionsGte300": {
-      "maxCount": 29
+      "maxCount": 28
     },
     "internalUnderscoreKeys": {
-      "maxOccurrences": 113,
+      "maxOccurrences": 111,
       "allowedKeys": [
         "_acpDiffFromContent",
         "_acpKind",
@@ -151,17 +151,17 @@
     },
     "modulepreload": {
       "maxEntries": 194,
-      "maxBytes": 5128333
+      "maxBytes": 5114574
     },
     "cssImportant": {
       "maxCount": 51
     },
     "frontendLargeFileLines": {
       "maxByFile": {
-        "assets/harness/core/object-capabilities.js": 2224,
-        "assets/harness/features/conversation/conversation-pane.js": 3239,
-        "assets/harness/features/conversation/session-reader.js": 2988,
-        "assets/harness/features/conversation/user-message-nav.js": 2420
+        "assets/harness/core/object-capabilities.js": 2208,
+        "assets/harness/features/conversation/conversation-pane.js": 3209,
+        "assets/harness/features/conversation/session-reader.js": 2977,
+        "assets/harness/features/conversation/user-message-nav.js": 2414
       }
     },
     "runtimeContextsPubCrateFields": {
@@ -193,9 +193,9 @@
     },
     "duplicatedLines": {
       "maxByScope": {
-        "frontend-prod": 1026,
+        "frontend-prod": 617,
         "frontend-test": 2165,
-        "rust-prod": 8565,
+        "rust-prod": 7413,
         "rust-test": 797
       },
       "metricCommit": "2f2eec95b",

@@ -208,3 +208,5 @@ b26d218bdb6b # I2 惯用结构体字面量映射：`controller_dispatch/backend_
 88bb9e79f429 # I2 惯用结构体字面量初始化：`quote_refs.rs:490-494` 与 `519-523` 仅用 `thread_id.to_owned()` 配合空 `Vec::new()` 与 `0` 构造私有结构体 `ThreadQuoteBucket`，不含业务常量、判断或错误文案，新增字段时由编译器强制检查全部字面量（2026-12-14 21:58 用户批准小簇盲审方案 A）
 255820c2f0e1 # I2 RGB 三通道打包为 Win32 GDI `COLORREF`（`0x00BBGGRR`）的通用位运算公式，不含业务常量、业务判断或文案，无一致性演进风险（2026-12-14 21:58 用户批准小簇盲审方案 A）
 7e3649e2251f # I1 三处分别负责记录定时消息（`scheduled_messages`）、定时任务（`scheduled_tasks`）与近期优先级（`recent_priority`）三个独立存储域各自的失败事件名，底层均已复用唯一的 `diagnostic_log::append_diagnostic_log`，无跨模块一致性或共同修改约束（2026-12-14 21:58 用户批准小簇盲审方案 A）
+b3f4ca7c27f0 # I4 全部 6 处单元位于 #[cfg(test)] 模块内（codex/queue_gate.rs:804/958/1019 在 L674 后、codex/store.rs:680/744/999 在 L674 后、codex/sides.rs:752 在 L150 后），均为 Queued 测试数据构造闭包
+5c5f17b355cd # I4 全部 2 处单元位于 #[cfg(test)] 模块内（antigravity/queue.rs:1305-1314 与 1364-1373，均在 L755 #[cfg(test)] mod tests 后），均为 QueuedMessage 测试数据构造闭包
