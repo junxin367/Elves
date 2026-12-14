@@ -1997,14 +1997,7 @@ fn unconfirmed_intent_is_not_native_acceptance_and_dispatching_restarts_as_unkno
         messages: vec![message],
         ..Default::default()
     };
-    crate::queue_input::recover_queue_after_restart(
-        &mut queue.messages,
-        queue.edits.values_mut(),
-        &mut queue.paused,
-        &mut queue.revision,
-        "消息送达结果待核对，未自动重发",
-        false,
-    );
+    recover_claude_queue(&mut queue);
     queue.reconcile(
         &BTreeMap::new(),
         &[json!({"clientUserMessageId":"C","deliveryConfirmed":false})],
@@ -2035,6 +2028,17 @@ async fn pausing_an_idle_remote_queue_does_not_interrupt_a_completed_reply_or_to
     assert!(calls.lock().await.is_empty());
 }
 
+fn recover_claude_queue(queue: &mut RemoteQueue) {
+    crate::queue_input::recover_queue_after_restart(
+        &mut queue.messages,
+        queue.edits.values_mut(),
+        &mut queue.paused,
+        &mut queue.revision,
+        "消息送达结果待核对，未自动重发",
+        false,
+    );
+}
+
 fn tracked(id: &str, state: &str, since: u64, compact: bool) -> Message {
     let mut message = queued_message(id, id, since);
     message.compact = compact;
@@ -2057,14 +2061,7 @@ fn receipt_recovery_preserves_unknown_messages_regardless_of_age() {
         awaiting_started: true,
         ..Default::default()
     };
-    crate::queue_input::recover_queue_after_restart(
-        &mut queue.messages,
-        queue.edits.values_mut(),
-        &mut queue.paused,
-        &mut queue.revision,
-        "消息送达结果待核对，未自动重发",
-        false,
-    );
+    recover_claude_queue(&mut queue);
     let restored: RemoteQueue =
         serde_json::from_value(serde_json::to_value(&queue).unwrap()).unwrap();
     assert_eq!(restored.messages.len(), 4);
@@ -2331,14 +2328,7 @@ fn claude_single_message_pause_and_resume_keeps_siblings_normal_and_respects_fif
         messages: vec![make("r1", "重启前整队暂停项", 30, false, false)],
         ..Default::default()
     };
-    crate::queue_input::recover_queue_after_restart(
-        &mut rq.messages,
-        rq.edits.values_mut(),
-        &mut rq.paused,
-        &mut rq.revision,
-        "消息送达结果待核对，未自动重发",
-        false,
-    );
+    recover_claude_queue(&mut rq);
     assert_eq!(rq.messages[0].state, "paused");
     assert!(!rq.messages[0].manual_paused);
     assert_eq!(
