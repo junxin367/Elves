@@ -1149,30 +1149,23 @@ impl ConversationNaming {
         let mut compact_user_chars: Option<usize> = None;
         let mut compact_assistant_chars: Option<usize> = None;
         let input = if initial {
-            let first = context["firstUserMessage"]
-                .as_str()
-                .and_then(ordinary_text)
-                .or_else(|| record.first_prompt.as_deref().and_then(ordinary_text));
-            let Some(first) = first else { return Ok(()) };
-            initial_user_chars = Some(first.chars().count());
-            anchor_candidate = Some(clip_anchor(first));
-            let mut payload = json!({
-                "mode": "initial",
-                "maxTitleChars": settings.max_title_chars,
-                "firstUserMessage": first,
-            });
             // 首条过短/纯数字/配图延迟至首轮 turn/completed 时，附带首轮终态助手摘要帮助识别真实主题。
-            if record.turn_ended_at > 0
-                && let Some(summary) = context["firstAssistantSummary"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                initial_assistant_chars = summary.chars().count();
-                assistant_summary = Some(summary.to_owned());
-                payload["firstAssistantSummary"] = json!(summary);
-            }
-            payload
+            let summary_src = (record.turn_ended_at > 0)
+                .then(|| context["firstAssistantSummary"].as_str())
+                .flatten();
+            let Some(built) = build_initial_naming_input(
+                context["firstUserMessage"].as_str(),
+                record.first_prompt.as_deref(),
+                summary_src,
+                settings.max_title_chars,
+            ) else {
+                return Ok(());
+            };
+            initial_user_chars = Some(built.user_chars);
+            anchor_candidate = Some(built.anchor_candidate);
+            initial_assistant_chars = built.assistant_chars;
+            assistant_summary = built.assistant_summary;
+            built.payload
         } else {
             let turns = context["messages"]
                 .as_array()
@@ -1191,32 +1184,23 @@ impl ConversationNaming {
             let uninitialized_title =
                 record.generated_title.is_none() && context["eligible"] == true;
             if uninitialized_title && turns.len() == 1 {
-                let first = turns[0]["users"][0]
-                    .as_str()
-                    .and_then(ordinary_text)
-                    .or_else(|| record.first_prompt.as_deref().and_then(ordinary_text));
-                let Some(first) = first else { return Ok(()) };
+                let Some(built) = build_initial_naming_input(
+                    turns[0]["users"][0].as_str(),
+                    record.first_prompt.as_deref(),
+                    turns[0]["assistantSummary"].as_str(),
+                    settings.max_title_chars,
+                ) else {
+                    return Ok(());
+                };
                 effective_mode = "initial";
                 if !record.force {
                     trigger_reason = "initial".to_owned();
                 }
-                initial_user_chars = Some(first.chars().count());
-                anchor_candidate = Some(clip_anchor(first));
-                let mut payload = json!({
-                    "mode": "initial",
-                    "maxTitleChars": settings.max_title_chars,
-                    "firstUserMessage": first,
-                });
-                if let Some(summary) = turns[0]["assistantSummary"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    initial_assistant_chars = summary.chars().count();
-                    assistant_summary = Some(summary.to_owned());
-                    payload["firstAssistantSummary"] = json!(summary);
-                }
-                payload
+                initial_user_chars = Some(built.user_chars);
+                anchor_candidate = Some(built.anchor_candidate);
+                initial_assistant_chars = built.assistant_chars;
+                assistant_summary = built.assistant_summary;
+                built.payload
             } else if record.force {
                 // 用户显式触发“重新生成标题 / 恢复自动命名”时，传入全部近期有效轮次并附带 forceRegenerate 标记。
                 new_turns_count = Some(turns.len());
@@ -1631,6 +1615,51 @@ impl ConversationNaming {
     }
 }
 
+struct InitialNamingInput {
+    payload: Value,
+    user_chars: usize,
+    anchor_candidate: String,
+    assistant_summary: Option<String>,
+    assistant_chars: usize,
+}
+
+/// 构造首次命名（`mode = "initial"`）请求载荷与锚点/字数统计；
+/// 供常规首次命名分支与单轮未初始化重生成分支共用，调用方各自传入首条用户消息来源及门控后的助手摘要。
+fn build_initial_naming_input(
+    raw_user: Option<&str>,
+    fallback_prompt: Option<&str>,
+    assistant_summary: Option<&str>,
+    max_title_chars: usize,
+) -> Option<InitialNamingInput> {
+    let first = raw_user
+        .and_then(ordinary_text)
+        .or_else(|| fallback_prompt.and_then(ordinary_text))?;
+    let user_chars = first.chars().count();
+    let anchor_candidate = clip_anchor(first);
+    let mut payload = json!({
+        "mode": "initial",
+        "maxTitleChars": max_title_chars,
+        "firstUserMessage": first,
+    });
+    let assistant_summary = assistant_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let assistant_chars = if let Some(summary) = assistant_summary.as_deref() {
+        payload["firstAssistantSummary"] = json!(summary);
+        summary.chars().count()
+    } else {
+        0
+    };
+    Some(InitialNamingInput {
+        payload,
+        user_chars,
+        anchor_candidate,
+        assistant_summary,
+        assistant_chars,
+    })
+}
+
 /// 清理记录中残留的待命名/待刷新边界状态，并按条件将 `queued`/`retry` 收敛为 `idle`。
 /// - `clear_substantive`：是否清零 `substantive_since_check`；
 /// - `idle_only_when_titled`：为 `true` 时仅在已生成标题时收敛 `queued`/`retry`（侧边会话保留首轮命名队列）。
@@ -1705,6 +1734,64 @@ mod tests {
             assert_eq!(record.retry_count == 0, expect_retry_cleared);
             assert_eq!(record.retry_at.is_none(), expect_retry_cleared);
             assert_eq!(record.error.is_none(), expect_retry_cleared);
+        }
+    }
+
+    #[test]
+    fn build_initial_naming_input_covers_sources_and_summary() {
+        let cases = [
+            // (raw_user, fallback_prompt, assistant_summary, max_chars, expect_user, expect_summary)
+            (
+                Some("  排查登录失败  "),
+                Some("回退消息"),
+                Some("  已定位到令牌过期 "),
+                36,
+                Some("排查登录失败"),
+                Some("已定位到令牌过期"),
+            ),
+            (
+                Some("/compact"),
+                Some("回退首条任务"),
+                Some("   "),
+                24,
+                Some("回退首条任务"),
+                None,
+            ),
+            (None, Some("仅回退有效"), None, 18, Some("仅回退有效"), None),
+            (
+                Some("/status"),
+                Some("/clear"),
+                Some("摘要"),
+                36,
+                None,
+                None,
+            ),
+        ];
+        for (raw, fallback, summary, max_chars, expect_user, expect_summary) in cases {
+            let built = build_initial_naming_input(raw, fallback, summary, max_chars);
+            match expect_user {
+                None => assert!(built.is_none()),
+                Some(user) => {
+                    let built = built.expect("应构造有效首次命名载荷");
+                    assert_eq!(built.payload["mode"], "initial");
+                    assert_eq!(built.payload["maxTitleChars"], max_chars);
+                    assert_eq!(built.payload["firstUserMessage"], user);
+                    assert_eq!(built.user_chars, user.chars().count());
+                    assert_eq!(built.anchor_candidate, clip_anchor(user));
+                    assert_eq!(built.assistant_summary.as_deref(), expect_summary);
+                    assert_eq!(
+                        built
+                            .payload
+                            .get("firstAssistantSummary")
+                            .and_then(Value::as_str),
+                        expect_summary
+                    );
+                    assert_eq!(
+                        built.assistant_chars,
+                        expect_summary.map_or(0, |s| s.chars().count())
+                    );
+                }
+            }
         }
     }
 }

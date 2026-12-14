@@ -4,3 +4,4 @@ valid:
   - 'fn clear_pending_naming_state_for_test() {}'
 invalid:
   - 'fn clear_pending_naming_state(record: &mut Record, clear_substantive: bool, idle_only_when_titled: bool) {}'
+  - 'fn build_initial_naming_input(raw_user: Option<&str>) {}'

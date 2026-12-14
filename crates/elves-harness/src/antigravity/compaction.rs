@@ -749,13 +749,7 @@ impl Antigravity {
                 && crate::conversation_naming::signals::item_is_completed_compaction(
                     &item_snapshot,
                 ))
-            .then(|| {
-                item_snapshot["id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{turn_id}:compaction"))
-            });
+            .then(|| crate::conversation_naming::compaction_item_id(&item_snapshot, turn_id));
             (usage_ev, standalone_compaction_id)
         };
         let (token_usage_event, standalone_compaction_id) = token_usage_event;

@@ -8,3 +8,4 @@ invalid:
   - 'pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String { String::new() }'
   - 'fn normalize_project_cwd_cmp(raw: &str) -> String { String::new() }'
   - 'fn outer() { fn normalize_project_cwd_cmp(raw: &str) -> String { String::new() } }'
+  - 'fn pending_entry_matches() -> bool { false }'

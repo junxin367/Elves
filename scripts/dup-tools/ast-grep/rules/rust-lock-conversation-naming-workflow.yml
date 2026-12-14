@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(clear_pending_naming_state)$
+    regex: ^(build_initial_naming_input|clear_pending_naming_state)$

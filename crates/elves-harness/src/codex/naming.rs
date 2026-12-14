@@ -49,7 +49,7 @@ impl CodexHarness {
                 turns.extend(page["data"].as_array().into_iter().flatten().cloned());
                 // 用户要求首条只有图片时等待后续首条文字，不能被第一页或内部侧边边界永久挡住。
                 let has_first_user_message =
-                    super::super::conversation_naming::first_user_message(&turns).is_some();
+                    super::super::conversation_naming::first_user_message(&turns, true).is_some();
                 if !initial || has_first_user_message {
                     break;
                 }
@@ -68,22 +68,19 @@ impl CodexHarness {
         let first = if side {
             super::super::conversation_naming::first_side_user_message(&turns)
         } else {
-            super::super::conversation_naming::first_user_message(&turns)
+            super::super::conversation_naming::first_user_message(&turns, true)
         };
-        let first_raw = super::super::conversation_naming::first_user_message_raw(&turns);
+        let first_raw = super::super::conversation_naming::first_user_message(&turns, false);
         let default_side_title = first
             .as_deref()
             .map(super::super::conversation_naming::side_title_from_message);
         let eligible = if side {
-            name.trim().is_empty()
-                || name == "侧边聊天"
-                || default_side_title.as_deref() == Some(name.as_str())
-                || first_raw
-                    .as_deref()
-                    .or(first.as_deref())
-                    .is_some_and(|raw| {
-                        super::super::quote_refs::matches_default_title(&name, raw, 15)
-                    })
+            super::super::conversation_naming::is_default_side_title(
+                &name,
+                true,
+                &[default_side_title.as_deref().unwrap_or("")],
+                first_raw.as_deref().or(first.as_deref()),
+            )
         } else {
             name.trim().is_empty()
         };

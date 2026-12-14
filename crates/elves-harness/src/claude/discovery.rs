@@ -874,51 +874,32 @@ impl Claude {
         let mut c = self.conversation(id).await?;
         // 仅在允许同步且需要最新轮次（刷新模式或首次命名尚无首条文字）时按需只读补读磁盘历史；
         // unknown 核对（sync=false）直接读本地元数据，且绝不在此路径静默清除未读标记。
-        if sync && (!initial || crate::conversation_naming::first_user_message(&c.turns).is_none())
+        if sync
+            && (!initial
+                || crate::conversation_naming::first_user_message(&c.turns, true).is_none())
         {
             self.sync_discovered_inner(id, None, false, false).await?;
             c = self.conversation(id).await?;
         }
-        let first = crate::conversation_naming::first_user_message(&c.turns);
-        let first_raw = crate::conversation_naming::first_user_message_raw(&c.turns);
-        let fallback =
-            crate::conversation_naming::compact_title_preview(first.as_deref().unwrap_or(""), 30);
-        let eligible = c.native_title.is_empty()
-            && (c.title.is_empty()
-                || c.title == fallback
-                || first_raw
-                    .as_deref()
-                    .or(first.as_deref())
-                    .is_some_and(|raw| {
-                        crate::quote_refs::matches_default_title(&c.title, raw, 30)
-                    }));
-        let first_assistant_summary = if initial {
-            crate::conversation_naming::first_turn_assistant_summary(&c.turns)
-        } else {
-            None
-        };
-        let refresh = crate::conversation_naming::recent_turns_refresh_context(&c.turns, initial);
-        let title_source = if eligible {
-            "preview"
-        } else if c.native_title.is_empty() && first.is_none() {
-            "unknown"
-        } else {
-            "external"
-        };
-        Ok(crate::conversation_naming::build_naming_context_value(
-            crate::conversation_naming::NamingContextPayload {
-                title: json!(c.title),
-                expected_name: json!(c.title),
-                eligible,
-                title_source,
-                side: None,
-                first_user_message: if initial { first } else { None },
-                first_user_message_raw: first_raw,
-                omit_null_raw: false,
-                first_assistant_summary: Some(first_assistant_summary),
-                refresh,
-            },
-        ))
+        Ok(
+            crate::conversation_naming::assemble_naming_context_from_turns(
+                &c.title,
+                &c.turns,
+                initial,
+                None,
+                c.native_title.is_empty(),
+                |first, first_raw| {
+                    let fallback =
+                        crate::conversation_naming::compact_title_preview(first.unwrap_or(""), 30);
+                    c.native_title.is_empty()
+                        && (c.title.is_empty()
+                            || c.title == fallback
+                            || first_raw.or(first).is_some_and(|raw| {
+                                crate::quote_refs::matches_default_title(&c.title, raw, 30)
+                            }))
+                },
+            ),
+        )
     }
 
     #[cfg(test)]

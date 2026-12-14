@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(normalize_mention_cmp_path|normalize_project_cwd_cmp)$
+    regex: ^(normalize_mention_cmp_path|normalize_project_cwd_cmp|pending_entry_matches)$

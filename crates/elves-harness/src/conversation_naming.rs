@@ -249,6 +249,14 @@ fn normalize_timestamp_ms(raw: u64) -> u64 {
     }
 }
 
+pub(crate) fn compaction_item_id(item: &Value, turn_id: &str) -> String {
+    item["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{turn_id}:compaction"))
+}
+
 pub(crate) fn extract_turn_compaction_id(
     turn: &Value,
     turn_id_fallback: Option<&str>,
@@ -264,13 +272,7 @@ pub(crate) fn extract_turn_compaction_id(
         .flatten()
         .rev()
         .find(|item| signals::item_is_completed_compaction(item))
-        .map(|item| {
-            item["id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{tid}:compaction"))
-        })
+        .map(|item| compaction_item_id(item, tid))
 }
 
 pub(crate) fn item_confirmed_user_text(item: &Value) -> Option<String> {
@@ -1073,28 +1075,32 @@ pub(super) fn first_turn_assistant_summary<T: std::borrow::Borrow<Value>>(
         .and_then(|turn| turn.assistant_summary)
 }
 
-pub(super) fn first_user_message<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Option<String> {
-    turns
-        .iter()
-        .flat_map(|turn| turn.borrow()["items"].as_array().into_iter().flatten())
-        .filter(|item| item["type"] == "userMessage")
-        .find_map(|item| first_user_text(&item_text(item)))
-}
-
-/// 提取未做 `FIRST_INPUT_CHARS` 截断的首条有效用户消息全文，专供 `quote_refs::matches_default_title`
+/// 提取首条有效用户消息；`truncate == true` 时按 `FIRST_INPUT_CHARS` 截断，
+/// `truncate == false` 时返回未截断全文，专供 `quote_refs::matches_default_title`
 /// 在首条携带长引用（≥ 2,000 字，仍在合法 12,000 字上限内）时完整跳过前置引用块比对后置纯提问。
-pub(super) fn first_user_message_raw<T: std::borrow::Borrow<Value>>(turns: &[T]) -> Option<String> {
+pub(super) fn first_user_message<T: std::borrow::Borrow<Value>>(
+    turns: &[T],
+    truncate: bool,
+) -> Option<String> {
     turns
         .iter()
         .flat_map(|turn| turn.borrow()["items"].as_array().into_iter().flatten())
         .filter(|item| item["type"] == "userMessage")
-        .find_map(|item| ordinary_text(&item_text(item)).map(str::to_owned))
+        .find_map(|item| {
+            let raw = item_text(item);
+            let clean = ordinary_text(&raw)?;
+            Some(if truncate {
+                clean.chars().take(FIRST_INPUT_CHARS).collect()
+            } else {
+                clean.to_owned()
+            })
+        })
 }
 
 pub(super) fn first_side_user_message<T: std::borrow::Borrow<Value>>(
     turns: &[T],
 ) -> Option<String> {
-    first_user_message(turns)
+    first_user_message(turns, true)
 }
 
 pub(super) fn first_user_text(text: &str) -> Option<String> {
@@ -1130,6 +1136,95 @@ pub(crate) fn compact_title_preview(text: &str, max_chars: usize) -> String {
 
 pub(super) fn side_title_from_message(text: &str) -> String {
     compact_title_preview(text, 15)
+}
+
+/// 分支标题统一编号规则（Codex / Antigravity 共用）：同一基础标题从 `(2)` 递增，总长最多 60 字符（含省略号与编号）。
+pub(crate) fn unique_fork_title(base: &str, mut is_taken: impl FnMut(&str) -> bool) -> String {
+    for number in 2.. {
+        let suffix = format!(" ({number})");
+        let remaining = 60_usize.saturating_sub(suffix.chars().count());
+        let prefix = if base.chars().count() > remaining {
+            format!(
+                "{}…",
+                base.chars()
+                    .take(remaining.saturating_sub(1))
+                    .collect::<String>()
+            )
+        } else {
+            base.to_owned()
+        };
+        let title = format!("{prefix}{suffix}");
+        if !is_taken(&title) {
+            return title;
+        }
+    }
+    unreachable!()
+}
+
+/// 判断侧边会话当前标题是否仍为默认或预览标题（Codex / Antigravity 共用）。
+/// `trim_empty` 保留 Codex（`title.trim().is_empty()`）与 Antigravity（`title.is_empty()`）的空白标题口径差异；
+/// `fallbacks` 中非空条目视为候选默认标题（覆盖预览名与 Antigravity `default_title_fallback`）。
+pub(super) fn is_default_side_title(
+    title: &str,
+    trim_empty: bool,
+    fallbacks: &[&str],
+    raw_user_message: Option<&str>,
+) -> bool {
+    let is_empty = if trim_empty {
+        title.trim().is_empty()
+    } else {
+        title.is_empty()
+    };
+    is_empty
+        || title == "侧边聊天"
+        || fallbacks
+            .iter()
+            .any(|fallback| !fallback.is_empty() && title == *fallback)
+        || raw_user_message
+            .is_some_and(|raw| crate::quote_refs::matches_default_title(title, raw, 15))
+}
+
+/// 从轮次列表装配本地存储型后端（Antigravity / Claude）的自动命名上下文：
+/// 统一抽取首条用户消息（截断版与未截断原文）、首轮终态助手摘要（仅主会话首次命名）、
+/// 近期刷新上下文、`titleSource` 与 `build_naming_context_value` 载荷。
+pub(super) fn assemble_naming_context_from_turns<T: std::borrow::Borrow<Value>>(
+    title: &str,
+    turns: &[T],
+    initial: bool,
+    side: Option<bool>,
+    allow_unknown_when_no_first: bool,
+    is_eligible: impl FnOnce(Option<&str>, Option<&str>) -> bool,
+) -> Value {
+    let first = first_user_message(turns, true);
+    let first_raw = first_user_message(turns, false);
+    let eligible = is_eligible(first.as_deref(), first_raw.as_deref());
+    let first_assistant_summary = if initial && side != Some(true) {
+        first_turn_assistant_summary(turns)
+    } else {
+        None
+    };
+    // 自动周期刷新已由 conversation_naming::workflow 的 !record.side 门控；
+    // 手动触发“重新生成标题 / 恢复自动命名 / 重试”走 initial == false，侧边会话同样需要提供近期消息上下文。
+    let refresh = recent_turns_refresh_context(turns, initial);
+    let title_source = if eligible {
+        "preview"
+    } else if allow_unknown_when_no_first && first.is_none() {
+        "unknown"
+    } else {
+        "external"
+    };
+    build_naming_context_value(NamingContextPayload {
+        title: json!(title),
+        expected_name: json!(title),
+        eligible,
+        title_source,
+        side,
+        first_user_message: if initial { first } else { None },
+        first_user_message_raw: first_raw,
+        omit_null_raw: false,
+        first_assistant_summary: Some(first_assistant_summary),
+        refresh,
+    })
 }
 
 pub(super) fn recent_turns_refresh_context<T: std::borrow::Borrow<Value>>(

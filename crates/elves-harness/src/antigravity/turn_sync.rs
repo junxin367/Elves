@@ -597,29 +597,6 @@ pub(super) fn prepare_inherited_turns<T: std::borrow::Borrow<Value>>(
         .collect()
 }
 
-/// 与 Codex 分支标题编号规则保持一致：同一基础标题从 `(2)` 递增，总长最多 60 字符（含省略号与编号）。
-pub(super) fn antigravity_fork_title(base: &str, existing_titles: &[String]) -> String {
-    for number in 2.. {
-        let suffix = format!(" ({number})");
-        let remaining = 60_usize.saturating_sub(suffix.chars().count());
-        let prefix = if base.chars().count() > remaining {
-            format!(
-                "{}…",
-                base.chars()
-                    .take(remaining.saturating_sub(1))
-                    .collect::<String>()
-            )
-        } else {
-            base.to_owned()
-        };
-        let title = format!("{prefix}{suffix}");
-        if !existing_titles.iter().any(|existing| existing == &title) {
-            return title;
-        }
-    }
-    unreachable!()
-}
-
 pub(super) fn is_manual_compact_turn(turn: &Value) -> bool {
     turn["id"].as_str().is_some_and(|id| {
         id.starts_with("agy-compact-turn-") || id.starts_with("agy-local-compact-turn-")

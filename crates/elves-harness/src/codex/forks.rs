@@ -55,7 +55,10 @@ impl CodexHarness {
             .unwrap_or(&source_title)
             .to_owned();
         let rows = self.fork_title_rows().await?;
-        let title = fork_title(&base, &rows);
+        let title = crate::conversation_naming::unique_fork_title(&base, |candidate| {
+            rows.iter()
+                .any(|row| row["name"] == candidate || row["title"] == candidate)
+        });
         let mut params = json!({
             "threadId":id,"cwd":cwd,"ephemeral":false,"excludeTurns":true,"threadSource":"user"
         });
@@ -189,30 +192,4 @@ impl CodexHarness {
             cursor = json!(next);
         }
     }
-}
-
-fn fork_title(base: &str, rows: &[Value]) -> String {
-    // 与 Codex 的编号标题一致：同一标题继续递增，标题最多 60 字符（含省略号和编号）。
-    for number in 2.. {
-        let suffix = format!(" ({number})");
-        let remaining = 60_usize.saturating_sub(suffix.chars().count());
-        let prefix = if base.chars().count() > remaining {
-            format!(
-                "{}…",
-                base.chars()
-                    .take(remaining.saturating_sub(1))
-                    .collect::<String>()
-            )
-        } else {
-            base.to_owned()
-        };
-        let title = format!("{prefix}{suffix}");
-        if !rows
-            .iter()
-            .any(|row| row["name"] == title || row["title"] == title)
-        {
-            return title;
-        }
-    }
-    unreachable!()
 }

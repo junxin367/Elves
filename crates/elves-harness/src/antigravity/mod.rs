@@ -3616,71 +3616,48 @@ impl Antigravity {
         if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
             return Err(error(409, reason));
         }
-        let first = super::conversation_naming::first_user_message(&c.turns);
-        let first_raw = super::conversation_naming::first_user_message_raw(&c.turns);
         let is_side = c.is_side();
         let side_fallback = c
             .side
             .as_ref()
-            .and_then(|s| s.default_title_fallback.clone())
-            .unwrap_or_default();
-        let fallback = if is_side {
-            first
-                .as_deref()
-                .map(super::conversation_naming::side_title_from_message)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| side_fallback.clone())
-        } else {
-            super::conversation_naming::compact_title_preview(first.as_deref().unwrap_or(""), 36)
-        };
-        let eligible = if is_side {
-            c.title.is_empty()
-                || c.title == sides::SIDE_DEFAULT_TITLE
-                || (!fallback.is_empty() && c.title == fallback)
-                || (!side_fallback.is_empty() && c.title == side_fallback)
-                || first_raw
-                    .as_deref()
-                    .or(first.as_deref())
-                    .is_some_and(|raw| super::quote_refs::matches_default_title(&c.title, raw, 15))
-        } else {
-            c.title.is_empty()
-                || c.title == "Antigravity 会话"
-                || c.title == "新会话"
-                || (!fallback.is_empty() && c.title == fallback)
-                || first_raw
-                    .as_deref()
-                    .or(first.as_deref())
-                    .is_some_and(|raw| super::quote_refs::matches_default_title(&c.title, raw, 36))
-        };
-        let first_assistant_summary = if initial && !is_side {
-            super::conversation_naming::first_turn_assistant_summary(&c.turns)
-        } else {
-            None
-        };
-        // 自动周期刷新已由 conversation_naming::workflow 的 !record.side 门控；
-        // 手动触发“重新生成标题 / 恢复自动命名 / 重试”走 initial == false，侧边会话同样需要提供近期消息上下文。
-        let refresh = super::conversation_naming::recent_turns_refresh_context(&c.turns, initial);
-        let title_source = if eligible {
-            "preview"
-        } else if first.is_none() {
-            "unknown"
-        } else {
-            "external"
-        };
-        Ok(super::conversation_naming::build_naming_context_value(
-            super::conversation_naming::NamingContextPayload {
-                title: json!(c.title),
-                expected_name: json!(c.title),
-                eligible,
-                title_source,
-                side: Some(is_side),
-                first_user_message: if initial { first } else { None },
-                first_user_message_raw: first_raw,
-                omit_null_raw: false,
-                first_assistant_summary: Some(first_assistant_summary),
-                refresh,
-            },
-        ))
+            .and_then(|s| s.default_title_fallback.as_deref())
+            .unwrap_or("");
+        Ok(
+            super::conversation_naming::assemble_naming_context_from_turns(
+                &c.title,
+                &c.turns,
+                initial,
+                Some(is_side),
+                true,
+                |first, first_raw| {
+                    let raw_or_first = first_raw.or(first);
+                    if is_side {
+                        let fallback = first
+                            .map(super::conversation_naming::side_title_from_message)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| side_fallback.to_owned());
+                        super::conversation_naming::is_default_side_title(
+                            &c.title,
+                            false,
+                            &[&fallback, side_fallback],
+                            raw_or_first,
+                        )
+                    } else {
+                        let fallback = super::conversation_naming::compact_title_preview(
+                            first.unwrap_or(""),
+                            36,
+                        );
+                        c.title.is_empty()
+                            || c.title == "Antigravity 会话"
+                            || c.title == "新会话"
+                            || (!fallback.is_empty() && c.title == fallback)
+                            || raw_or_first.is_some_and(|raw| {
+                                super::quote_refs::matches_default_title(&c.title, raw, 36)
+                            })
+                    }
+                },
+            ),
+        )
     }
 }
 

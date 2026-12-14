@@ -2982,7 +2982,9 @@ impl Antigravity {
             .filter(|conv| !conv.deleted)
             .map(|conv| conv.title.clone())
             .collect();
-        let title = antigravity_fork_title(&base_title, &existing_titles);
+        let title = crate::conversation_naming::unique_fork_title(&base_title, |candidate| {
+            existing_titles.iter().any(|existing| existing == candidate)
+        });
         let origin = json!({
             "threadId": id,
             "title": source_title,
@@ -3161,7 +3163,9 @@ impl Antigravity {
             .filter(|conv| !conv.deleted)
             .map(|conv| conv.title.clone())
             .collect();
-        new_conv.title = antigravity_fork_title(base_title, &live_titles);
+        new_conv.title = crate::conversation_naming::unique_fork_title(base_title, |candidate| {
+            live_titles.iter().any(|existing| existing == candidate)
+        });
         saved
             .conversations
             .insert(new_id.to_owned(), new_conv.clone());

@@ -838,7 +838,7 @@ impl SideThread {
         // 当 initial 且已记录净化后的 self.naming_prompt 时无需再读取原始 turns，保持首次受理输入稳定；
         // 回退读取历史或手动重生成（!initial）时附带未截断首条原文供 workflow 统一经 QuoteStore 净化。
         let first_raw = (!initial || self.naming_prompt.is_none())
-            .then(|| crate::conversation_naming::first_user_message_raw(&self.turns))
+            .then(|| crate::conversation_naming::first_user_message(&self.turns, false))
             .flatten();
         let refresh =
             crate::conversation_naming::recent_turns_refresh_context(&self.turns, initial);

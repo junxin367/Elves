@@ -212,6 +212,36 @@ struct PendingQuoteEntry {
     entry: MessageQuoteEntry,
 }
 
+#[derive(Clone, Copy)]
+enum PendingThreadMatch<'a> {
+    Exact(&'a str),
+    Unassigned,
+    AnyOrExact(&'a str),
+}
+
+fn pending_entry_matches(
+    pending: &PendingQuoteEntry,
+    target_digest: &str,
+    thread_match: PendingThreadMatch<'_>,
+    use_collapsed_hash: bool,
+) -> bool {
+    let hash_matches = if use_collapsed_hash {
+        pending.entry.collapsed_hash.as_deref() == Some(target_digest)
+    } else {
+        pending.entry.hash == target_digest
+    };
+    if !hash_matches {
+        return false;
+    }
+    match thread_match {
+        PendingThreadMatch::Exact(tid) => pending.thread_id.as_deref() == Some(tid),
+        PendingThreadMatch::Unassigned => pending.thread_id.is_none(),
+        PendingThreadMatch::AnyOrExact(tid) => {
+            pending.thread_id.as_deref().is_none_or(|id| id == tid)
+        }
+    }
+}
+
 #[derive(Default)]
 struct CacheState {
     buckets: HashMap<String, ThreadQuoteBucket>,
@@ -397,39 +427,29 @@ impl QuoteStore {
         let collapsed_expanded = expand_claude_collapsed_slash_skill(hash_input);
         let expanded_digest = collapsed_expanded.as_deref().map(elves_core::sha256_hex);
         self.ensure_thread_loaded(thread_id);
-        let lookup = |cache: &CacheState, target_digest: &str| {
+        let lookup = |cache: &CacheState, target_digest: &str, use_collapsed_hash: bool| {
             cache
                 .buckets
                 .get(thread_id)
                 .and_then(|bucket| {
-                    find_matching_entry(&bucket.entries, target_digest, None).cloned()
+                    if use_collapsed_hash {
+                        find_matching_collapsed_entry(&bucket.entries, target_digest, None)
+                    } else {
+                        find_matching_entry(&bucket.entries, target_digest, None)
+                    }
+                    .cloned()
                 })
                 .or_else(|| {
                     cache
                         .pending
                         .values()
                         .filter(|item| {
-                            item.entry.hash == target_digest
-                                && item.thread_id.as_deref().is_none_or(|tid| tid == thread_id)
-                        })
-                        .max_by_key(|item| item.entry.updated_at_ms)
-                        .map(|item| item.entry.clone())
-                })
-        };
-        let lookup_collapsed = |cache: &CacheState, target_digest: &str| {
-            cache
-                .buckets
-                .get(thread_id)
-                .and_then(|bucket| {
-                    find_matching_collapsed_entry(&bucket.entries, target_digest, None).cloned()
-                })
-                .or_else(|| {
-                    cache
-                        .pending
-                        .values()
-                        .filter(|item| {
-                            item.entry.collapsed_hash.as_deref() == Some(target_digest)
-                                && item.thread_id.as_deref().is_none_or(|tid| tid == thread_id)
+                            pending_entry_matches(
+                                item,
+                                target_digest,
+                                PendingThreadMatch::AnyOrExact(thread_id),
+                                use_collapsed_hash,
+                            )
                         })
                         .max_by_key(|item| item.entry.updated_at_ms)
                         .map(|item| item.entry.clone())
@@ -437,9 +457,9 @@ impl QuoteStore {
         };
         let (matched, effective_text) = {
             let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = lookup(&cache, &digest) {
+            if let Some(entry) = lookup(&cache, &digest, false) {
                 (entry, normalized_body.trim_matches('\n').to_owned())
-            } else if let Some(entry) = lookup_collapsed(&cache, &digest)
+            } else if let Some(entry) = lookup(&cache, &digest, true)
                 && let Some(restored) = entry
                     .collapsed_separator
                     .as_deref()
@@ -449,7 +469,7 @@ impl QuoteStore {
                 (entry, restored)
             } else if let (Some(expanded), Some(exp_digest)) =
                 (collapsed_expanded.as_deref(), expanded_digest.as_deref())
-                && let Some(entry) = lookup(&cache, exp_digest)
+                && let Some(entry) = lookup(&cache, exp_digest, false)
             {
                 (entry, expanded.to_owned())
             } else {
@@ -693,26 +713,44 @@ impl QuoteStore {
 
         let normalized_lines_len = normalized.split('\n').count();
         // 严格纯内存只读投影（不抢写锁、不触发 SQLite 写入），落盘统一由命令确认回调 commit_pending 负责。
-        let lookup = |cache: &CacheState, target_digest: &str| {
+        let lookup = |cache: &CacheState, target_digest: &str, use_collapsed_hash: bool| {
             let bucket_known = cache.buckets.contains_key(thread_id);
-            if let Some(bucket) = cache.buckets.get(thread_id)
-                && let Some(entry) = find_matching_entry(&bucket.entries, target_digest, client_id)
-            {
+            let bucket_match = cache.buckets.get(thread_id).and_then(|bucket| {
+                if use_collapsed_hash {
+                    find_matching_collapsed_entry(&bucket.entries, target_digest, client_id)
+                } else {
+                    find_matching_entry(&bucket.entries, target_digest, client_id)
+                }
+            });
+            if let Some(entry) = bucket_match {
                 Some(entry.clone())
             } else if let Some(cid) = client_id
                 && let Some(pending) = cache.pending.get(cid)
-                && pending.entry.hash == target_digest
-                && (pending.thread_id.is_none() || pending.thread_id.as_deref() == Some(thread_id))
+                && pending_entry_matches(
+                    pending,
+                    target_digest,
+                    PendingThreadMatch::AnyOrExact(thread_id),
+                    use_collapsed_hash,
+                )
             {
                 Some(pending.entry.clone())
             } else if let Some(pending) = cache.pending.values().find(|pending| {
-                pending.thread_id.as_deref() == Some(thread_id)
-                    && pending.entry.hash == target_digest
+                pending_entry_matches(
+                    pending,
+                    target_digest,
+                    PendingThreadMatch::Exact(thread_id),
+                    use_collapsed_hash,
+                )
             }) {
                 Some(pending.entry.clone())
             } else if !bucket_known
                 && let Some(pending) = cache.pending.values().find(|pending| {
-                    pending.thread_id.is_none() && pending.entry.hash == target_digest
+                    pending_entry_matches(
+                        pending,
+                        target_digest,
+                        PendingThreadMatch::Unassigned,
+                        use_collapsed_hash,
+                    )
                 })
             {
                 // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
@@ -721,40 +759,11 @@ impl QuoteStore {
                 None
             }
         };
-        let lookup_collapsed = |cache: &CacheState, target_digest: &str| {
-            let bucket_known = cache.buckets.contains_key(thread_id);
-            if let Some(bucket) = cache.buckets.get(thread_id)
-                && let Some(entry) =
-                    find_matching_collapsed_entry(&bucket.entries, target_digest, client_id)
-            {
-                Some(entry.clone())
-            } else if let Some(cid) = client_id
-                && let Some(pending) = cache.pending.get(cid)
-                && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
-                && (pending.thread_id.is_none() || pending.thread_id.as_deref() == Some(thread_id))
-            {
-                Some(pending.entry.clone())
-            } else if let Some(pending) = cache.pending.values().find(|pending| {
-                pending.thread_id.as_deref() == Some(thread_id)
-                    && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
-            }) {
-                Some(pending.entry.clone())
-            } else if !bucket_known
-                && let Some(pending) = cache.pending.values().find(|pending| {
-                    pending.thread_id.is_none()
-                        && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
-                })
-            {
-                Some(pending.entry.clone())
-            } else {
-                None
-            }
-        };
         let (entry, effective_text, matched_collapsed_sep) = {
             let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = lookup(&cache, &digest) {
+            if let Some(entry) = lookup(&cache, &digest, false) {
                 (entry, normalized, None)
-            } else if let Some(entry) = lookup_collapsed(&cache, &digest) {
+            } else if let Some(entry) = lookup(&cache, &digest, true) {
                 if let Some(sep) = entry.collapsed_separator.as_deref()
                     && let Some(restored) = restore_collapsed_slash_text(&normalized, sep)
                 {
@@ -767,7 +776,7 @@ impl QuoteStore {
                 }
             } else if let (Some(expanded), Some(exp_digest)) =
                 (collapsed_expanded, expanded_digest.as_deref())
-                && let Some(entry) = lookup(&cache, exp_digest)
+                && let Some(entry) = lookup(&cache, exp_digest, false)
             {
                 (entry, expanded, None)
             } else {
@@ -3691,6 +3700,150 @@ mod tests {
                 normalize_mention_cmp_path(raw, lowercase_posix),
                 expected,
                 "raw={raw:?}, lowercase_posix={lowercase_posix}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_entry_matches_covers_thread_modes_and_hash_variants() {
+        let make_pending =
+            |thread_id: Option<&str>, hash: &str, collapsed: Option<&str>| PendingQuoteEntry {
+                thread_id: thread_id.map(str::to_owned),
+                entry: MessageQuoteEntry {
+                    hash: hash.to_owned(),
+                    collapsed_hash: collapsed.map(str::to_owned),
+                    collapsed_separator: None,
+                    client_user_message_id: None,
+                    prompt_line_range: None,
+                    quotes: Vec::new(),
+                    updated_at_ms: 1,
+                },
+            };
+        let cases = [
+            // (pending_tid, hash, collapsed, target_digest, thread_match, use_collapsed, expected)
+            (
+                Some("t1"),
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::Exact("t1"),
+                false,
+                true,
+            ),
+            (
+                Some("t1"),
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::Exact("t2"),
+                false,
+                false,
+            ),
+            (
+                None,
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::Exact("t1"),
+                false,
+                false,
+            ),
+            (
+                None,
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::Unassigned,
+                false,
+                true,
+            ),
+            (
+                Some("t1"),
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::Unassigned,
+                false,
+                false,
+            ),
+            (
+                None,
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::AnyOrExact("t1"),
+                false,
+                true,
+            ),
+            (
+                Some("t1"),
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::AnyOrExact("t1"),
+                false,
+                true,
+            ),
+            (
+                Some("t2"),
+                "h1",
+                Some("c1"),
+                "h1",
+                PendingThreadMatch::AnyOrExact("t1"),
+                false,
+                false,
+            ),
+            (
+                Some("t1"),
+                "h1",
+                Some("c1"),
+                "c1",
+                PendingThreadMatch::Exact("t1"),
+                true,
+                true,
+            ),
+            (
+                Some("t1"),
+                "h1",
+                None,
+                "h1",
+                PendingThreadMatch::Exact("t1"),
+                true,
+                false,
+            ),
+            (
+                None,
+                "h1",
+                Some("c1"),
+                "c1",
+                PendingThreadMatch::Unassigned,
+                true,
+                true,
+            ),
+            (
+                None,
+                "h1",
+                Some("c1"),
+                "c1",
+                PendingThreadMatch::AnyOrExact("t1"),
+                true,
+                true,
+            ),
+            (
+                Some("t2"),
+                "h1",
+                Some("c1"),
+                "c1",
+                PendingThreadMatch::AnyOrExact("t1"),
+                true,
+                false,
+            ),
+        ];
+        for (pending_tid, hash, collapsed, target, mode, use_collapsed, expected) in cases {
+            let pending = make_pending(pending_tid, hash, collapsed);
+            assert_eq!(
+                pending_entry_matches(&pending, target, mode, use_collapsed),
+                expected
             );
         }
     }

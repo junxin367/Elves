@@ -135,17 +135,26 @@ fn conversation_naming_context_contains_only_bounded_text() {
     assert_eq!(result[0]["assistantSummary"], "已实现");
     assert!(!serde_json::to_string(&result).unwrap().contains("secret"));
     assert!(!serde_json::to_string(&result).unwrap().contains("private"));
-    assert_eq!(first_user_message(&turns).as_deref(), Some("设置会话命名"));
+    assert_eq!(
+        first_user_message(&turns, true).as_deref(),
+        Some("设置会话命名")
+    );
     assert!(
-        first_user_message(&[json!({"items":[{"type":"agentMessage","text":"无法读取仓库"}]})])
-            .is_none()
+        first_user_message(
+            &[json!({"items":[{"type":"agentMessage","text":"无法读取仓库"}]})],
+            true
+        )
+        .is_none()
     );
     assert_eq!(
-        first_user_message(&[
-            json!({"items":[{"type":"userMessage","content":[{"type":"image","url":"image"}]}]}),
-            json!({"items":[{"type":"userMessage","text":"/compact"}]}),
-            json!({"items":[{"type":"userMessage","text":"第一条有效文字"}]})
-        ])
+        first_user_message(
+            &[
+                json!({"items":[{"type":"userMessage","content":[{"type":"image","url":"image"}]}]}),
+                json!({"items":[{"type":"userMessage","text":"/compact"}]}),
+                json!({"items":[{"type":"userMessage","text":"第一条有效文字"}]})
+            ],
+            true
+        )
         .as_deref(),
         Some("第一条有效文字")
     );
@@ -2589,4 +2598,179 @@ async fn conversation_naming_r3_and_architecture_regression() {
         assert_eq!(state.settings_flags, Some((true, false)));
     }
     release_engine(&auth).await;
+}
+
+#[test]
+fn unique_fork_title_numbers_and_truncates_unicode_bounds() {
+    let long_base = "字".repeat(65);
+    let truncated_2 = format!("{}… (2)", "字".repeat(55));
+    let truncated_10 = format!("{}… (10)", "字".repeat(54));
+    let taken_rows: Vec<String> = (2..=9)
+        .map(|n| format!("{}… ({n})", "字".repeat(55)))
+        .collect();
+    let cases: [(&str, Vec<String>, String); 4] = [
+        ("会话标题", vec![], "会话标题 (2)".to_owned()),
+        (
+            "会话标题",
+            vec!["会话标题 (2)".to_owned()],
+            "会话标题 (3)".to_owned(),
+        ),
+        (long_base.as_str(), vec![], truncated_2.clone()),
+        (long_base.as_str(), taken_rows, truncated_10),
+    ];
+    for (base, taken, expected) in cases {
+        let got = unique_fork_title(base, |cand| taken.iter().any(|item| item == cand));
+        assert_eq!(got, expected);
+        assert!(got.chars().count() <= 60);
+    }
+}
+
+#[test]
+fn first_user_message_respects_truncate_flag() {
+    let long_msg = "文".repeat(FIRST_INPUT_CHARS + 120);
+    let turns = [
+        json!({"items": [{"type": "userMessage", "text": "/compact"}]}),
+        json!({"items": [{"type": "userMessage", "text": long_msg}]}),
+    ];
+    for (truncate, expected_len) in [(true, FIRST_INPUT_CHARS), (false, FIRST_INPUT_CHARS + 120)] {
+        let extracted = first_user_message(&turns, truncate).expect("应提取首条有效用户消息");
+        assert_eq!(extracted.chars().count(), expected_len);
+    }
+}
+
+#[test]
+fn is_default_side_title_covers_empty_fallbacks_and_quote_matches() {
+    let cases: [(&str, bool, &[&str], Option<&str>, bool); 8] = [
+        ("", false, &[], None, true),
+        ("   ", false, &[], None, false),
+        ("   ", true, &[], None, true),
+        ("侧边聊天", false, &[], None, true),
+        ("预览标题", false, &["预览标题", ""], None, true),
+        ("回退标题", false, &["预览标题", "回退标题"], None, true),
+        (
+            "排查超时问题",
+            false,
+            &[""],
+            Some("> 引用片段\n\n排查超时问题"),
+            true,
+        ),
+        ("用户手动改名", true, &["预览标题"], Some("原始提问"), false),
+    ];
+    for (title, trim_empty, fallbacks, raw_user, expected) in cases {
+        assert_eq!(
+            is_default_side_title(title, trim_empty, fallbacks, raw_user),
+            expected,
+            "title={title:?}, trim_empty={trim_empty}"
+        );
+    }
+}
+
+#[test]
+fn assemble_naming_context_from_turns_covers_modes_sides_and_sources() {
+    let turns_with_msg = [json!({
+        "items": [
+            {"type": "userMessage", "text": "修复同步重试"},
+            {"type": "agentMessage", "phase": "final_answer", "text": "已定位重试原因"}
+        ]
+    })];
+    let empty_turns: [Value; 0] = [];
+    let cases: [(
+        &str,
+        &[Value],
+        bool,
+        Option<bool>,
+        bool,
+        bool,
+        &str,
+        bool,
+        bool,
+    ); 5] = [
+        // (title, turns, initial, side, allow_unknown, eligible, expect_source, expect_summary, expect_side_field)
+        (
+            "修复同步重试",
+            &turns_with_msg,
+            true,
+            Some(false),
+            true,
+            true,
+            "preview",
+            true,
+            true,
+        ),
+        (
+            "侧边聊天",
+            &turns_with_msg,
+            true,
+            Some(true),
+            true,
+            true,
+            "preview",
+            false,
+            true,
+        ),
+        (
+            "自定义名",
+            &turns_with_msg,
+            false,
+            None,
+            true,
+            false,
+            "external",
+            false,
+            false,
+        ),
+        (
+            "旧标题",
+            &empty_turns,
+            true,
+            Some(false),
+            true,
+            false,
+            "unknown",
+            false,
+            true,
+        ),
+        (
+            "原生名",
+            &empty_turns,
+            true,
+            None,
+            false,
+            false,
+            "external",
+            false,
+            false,
+        ),
+    ];
+    for (
+        title,
+        turns,
+        initial,
+        side,
+        allow_unknown,
+        eligible,
+        expect_source,
+        expect_summary,
+        expect_side_field,
+    ) in cases
+    {
+        let out = assemble_naming_context_from_turns(
+            title,
+            turns,
+            initial,
+            side,
+            allow_unknown,
+            |_, _| eligible,
+        );
+        assert_eq!(out["title"], title);
+        assert_eq!(out["expectedName"], title);
+        assert_eq!(out["eligible"], eligible);
+        assert_eq!(out["titleSource"], expect_source);
+        assert_eq!(out.get("side").is_some(), expect_side_field);
+        assert_eq!(out["firstAssistantSummary"].is_string(), expect_summary);
+        assert_eq!(
+            out["firstUserMessage"].is_string(),
+            initial && !turns.is_empty()
+        );
+    }
 }
