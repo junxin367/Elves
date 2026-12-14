@@ -366,27 +366,6 @@ impl CachedCatalog {
         self.supports_session_fork && self.supports_fork_history
     }
 
-    fn to_persisted(
-        &self,
-        inst_id: &str,
-    ) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
-        self.models["data"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-            .then(|| crate::model_catalog_cache::PersistedModelCatalog {
-                version: crate::model_catalog_cache::CACHE_VERSION,
-                instance_id: inst_id.to_owned(),
-                backend: "antigravity".to_owned(),
-                collected_at_ms: elves_core::now_ms(),
-                stale: false,
-                models: self.models.clone(),
-                tier: self.tier.clone(),
-                agent_info: self.agent_info.clone(),
-                supports_session_fork: Some(self.supports_session_fork),
-                supports_side_threads: Some(self.supports_side_threads),
-            })
-    }
-
     fn from_persisted(record: crate::model_catalog_cache::PersistedModelCatalog) -> Self {
         let supports_session_fork = record.supports_session_fork.unwrap_or(false);
         let supports_fork_history = supports_session_fork
@@ -1662,7 +1641,7 @@ impl Antigravity {
         let enabled = controller
             .engines
             .shared_settings()
-            .enabled_antigravity_instance_ids()
+            .enabled_instance_ids_with_prefix("antigravity:")
             .await;
         if enabled.is_empty() {
             return agy_update::clamp_wait(None);
@@ -1841,7 +1820,7 @@ impl Antigravity {
             let enabled = controller
                 .engines
                 .shared_settings()
-                .enabled_antigravity_instance_ids()
+                .enabled_instance_ids_with_prefix("antigravity:")
                 .await;
             if enabled.is_empty() {
                 return;
@@ -2689,6 +2668,14 @@ impl Antigravity {
             Some(_) => Err(error(410, "Antigravity 会话已永久删除")),
             None => Err(error(404, "Antigravity 会话不存在或已删除")),
         }
+    }
+
+    pub(crate) async fn conversation_config_and_cwd(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(EnvConfig, String)> {
+        let c = self.conversation(id).await?;
+        Ok((c.config, c.cwd))
     }
 
     pub(crate) async fn instance_id(&self, thread_id: &str) -> anyhow::Result<String> {

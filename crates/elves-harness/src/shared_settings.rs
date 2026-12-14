@@ -334,9 +334,10 @@ impl SharedSettings {
         self.view(&self.read()?.0)
     }
 
-    /// 读取共享设置中已启用的 Antigravity 实例标识列表（供 Harness 启动期纯只读会话发现预热复用）。
-    /// Antigravity 默认未开启（legacyDefault=false），仅 `sessionInstances` 中显式为 true 的项才返回。
-    pub async fn enabled_antigravity_instance_ids(&self) -> Vec<String> {
+    /// 读取共享设置中指定前缀（如 `"antigravity:"`、`"claude:"`）下显式启用的实例标识列表
+    /// （供 Harness 启动期纯只读会话发现预热、空闲错峰模型目录预热及自动更新复用）。
+    /// 仅返回 `sessionInstances` 中显式为 `true` 的项（默认未开启的实例不视为已启用），并按字典序排序。
+    pub async fn enabled_instance_ids_with_prefix(&self, prefix: &str) -> Vec<String> {
         let _serial = self.serial.lock().await;
         let Ok((document, _)) = self.read() else {
             return Vec::new();
@@ -349,29 +350,7 @@ impl SharedSettings {
             .into_iter()
             .flat_map(|entries| entries.iter())
             .filter_map(|(id, enabled)| {
-                (id.starts_with("antigravity:") && enabled.as_bool() == Some(true))
-                    .then(|| id.clone())
-            })
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    /// 读取共享设置中显式启用的 Claude 实例标识列表（供 Harness 启动后空闲错峰预热模型目录复用）。
-    pub async fn enabled_claude_instance_ids(&self) -> Vec<String> {
-        let _serial = self.serial.lock().await;
-        let Ok((document, _)) = self.read() else {
-            return Vec::new();
-        };
-        let Ok(settings) = effective(&document.values) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<String> = settings["sessionInstances"]
-            .as_object()
-            .into_iter()
-            .flat_map(|entries| entries.iter())
-            .filter_map(|(id, enabled)| {
-                (id.starts_with("claude:") && enabled.as_bool() == Some(true)).then(|| id.clone())
+                (id.starts_with(prefix) && enabled.as_bool() == Some(true)).then(|| id.clone())
             })
             .collect();
         ids.sort();
@@ -1038,11 +1017,14 @@ mod shared_settings_development {
     }
 
     #[tokio::test]
-    async fn enabled_antigravity_instance_ids_filters_only_explicitly_enabled_antigravity() {
+    async fn enabled_instance_ids_with_prefix_filters_only_explicitly_enabled_antigravity() {
         let (_directory, auth) = fixture().await;
         let settings = &auth.controller.engines.shared_settings();
         assert!(
-            settings.enabled_antigravity_instance_ids().await.is_empty(),
+            settings
+                .enabled_instance_ids_with_prefix("antigravity:")
+                .await
+                .is_empty(),
             "默认 sessionInstances=null 时不得把任何 Antigravity 实例视为已启用"
         );
         settings
@@ -1065,7 +1047,9 @@ mod shared_settings_development {
             .await
             .unwrap();
         assert_eq!(
-            settings.enabled_antigravity_instance_ids().await,
+            settings
+                .enabled_instance_ids_with_prefix("antigravity:")
+                .await,
             vec![
                 "antigravity:local".to_owned(),
                 "antigravity:wsl:enabled".to_owned(),

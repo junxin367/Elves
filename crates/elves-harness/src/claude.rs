@@ -182,15 +182,15 @@ struct CompactionModelRestore {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Conversation {
+pub(crate) struct Conversation {
     #[serde(default = "claude_backend")]
     backend: String,
     id: String,
     native_id: String,
     project_id: Value,
-    cwd: String,
+    pub(crate) cwd: String,
     linux_cwd: String,
-    config: WslConfig,
+    pub(crate) config: WslConfig,
     title: String,
     model: String,
     effort: String,
@@ -1482,7 +1482,7 @@ impl Claude {
             let enabled = controller
                 .engines
                 .shared_settings()
-                .enabled_claude_instance_ids()
+                .enabled_instance_ids_with_prefix("claude:")
                 .await;
             if enabled.is_empty() {
                 return;
@@ -2810,7 +2810,7 @@ impl Claude {
         }
     }
 
-    async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
+    pub(crate) async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         if self.deletions.confirmed_thread(id) {
             return Err(error(404, "Claude 会话已永久删除"));
         }

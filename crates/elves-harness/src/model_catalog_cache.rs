@@ -46,7 +46,39 @@ pub(crate) struct PersistedModelCatalog {
     pub(crate) supports_side_threads: Option<bool>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PersistedCatalogExtras {
+    pub(crate) tier: Option<Value>,
+    pub(crate) agent_info: Value,
+    pub(crate) supports_session_fork: Option<bool>,
+    pub(crate) supports_side_threads: Option<bool>,
+}
+
 impl PersistedModelCatalog {
+    /// 从新鲜采集的模型目录 JSON 构造持久化记录；当 `models["data"]` 非数组或为空时返回 `None`。
+    pub(crate) fn from_fresh_models(
+        instance_id: &str,
+        backend: &str,
+        models: &Value,
+        extras: PersistedCatalogExtras,
+    ) -> Option<Self> {
+        models["data"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            .then(|| Self {
+                version: CACHE_VERSION,
+                instance_id: instance_id.to_owned(),
+                backend: backend.to_owned(),
+                collected_at_ms: elves_core::now_ms(),
+                stale: false,
+                models: models.clone(),
+                tier: extras.tier,
+                agent_info: extras.agent_info,
+                supports_session_fork: extras.supports_session_fork,
+                supports_side_threads: extras.supports_side_threads,
+            })
+    }
+
     pub(crate) fn is_usable(&self, now_ms: u64) -> bool {
         if self.version != CACHE_VERSION {
             return false;

@@ -1,0 +1,9 @@
+id: rust-lock-model-catalog-cache
+valid:
+  - 'use crate::model_catalog_cache::{PersistedCatalogExtras, PersistedModelCatalog};'
+  - 'fn encode(id: &str, v: &Value) -> Option<PersistedModelCatalog> { PersistedModelCatalog::from_fresh_models(id, "claude", v, PersistedCatalogExtras::default()) }'
+  - 'fn from_fresh_models_for_test() {}'
+invalid:
+  - 'fn from_fresh_models() {}'
+  - 'impl CachedCatalog { fn to_persisted(&self, inst_id: &str) {} }'
+  - 'impl ClaudeService { fn encode_persisted_models(instance_id: &str, data: &Value) {} }'

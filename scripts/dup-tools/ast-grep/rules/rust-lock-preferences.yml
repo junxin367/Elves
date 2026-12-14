@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(wsl_exponential_backoff|wsl_probe_backoff|delay_for_failures|reused_wsl_entry_from_record)$
+    regex: ^(wsl_exponential_backoff|wsl_probe_backoff|delay_for_failures|reused_wsl_entry_from_record|environment_matches_wsl|probe_verified_wsl_environment)$

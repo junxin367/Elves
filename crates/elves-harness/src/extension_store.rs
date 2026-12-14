@@ -552,3 +552,19 @@ where
             .find(|snap| is_available(snap) && snap.instance_id() == source_id && has_entry(snap))
     }
 }
+
+/// 统一解析单个会话的 Skills 列表：子智能体直接返回空数组，非子智能体委托调用方异步回调加载。
+pub(crate) async fn resolve_session_skills<F, Fut>(
+    backend: &str,
+    is_subagent: bool,
+    load: F,
+) -> anyhow::Result<Value>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<Value>>,
+{
+    if is_subagent {
+        return Ok(json!({ "ok": true, "backend": backend, "data": [], "errors": [] }));
+    }
+    load().await
+}

@@ -599,6 +599,21 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
     environment
 }
 
+/// 判断已探测的 WSL 环境条目是否匹配目标发行版与用户：
+/// - 要求环境本身无探测错误（`error.is_none()`）且发行版名大小写不敏感匹配；
+/// - `allow_empty_user = false` 时要求 `env.user == user` 精确匹配；
+/// - `allow_empty_user = true` 时空 `user` 通配该发行版下首个无错环境。
+pub(crate) fn environment_matches_wsl(
+    env: &Environment,
+    distribution: &str,
+    user: &str,
+    allow_empty_user: bool,
+) -> bool {
+    env.error.is_none()
+        && env.distribution.eq_ignore_ascii_case(distribution)
+        && ((allow_empty_user && user.is_empty()) || env.user == user)
+}
+
 // 额度读取只复用已经确认的 WSL Home，不为读账号配置触发全机发行版或 CLI 探测。
 pub(super) async fn cached_user_home(
     directory: &Path,
@@ -613,9 +628,7 @@ pub(super) async fn cached_user_home(
         .clone();
     snap.values
         .iter()
-        .find(|e| {
-            e.error.is_none() && e.distribution.eq_ignore_ascii_case(distribution) && e.user == user
-        })
+        .find(|e| environment_matches_wsl(e, distribution, user, false))
         .map(|e| e.home.clone())
         .filter(|s| s.starts_with('/'))
 }
@@ -1290,6 +1303,26 @@ pub(super) fn wsl_distribution(path: &Path) -> Option<String> {
     valid_distribution_name(distribution).then(|| distribution.to_owned())
 }
 
+/// 校验会话上下文中的非空 `wslUser` 与服务端推导的 `instanceId` 一致后再探测目标 WSL 环境。
+async fn probe_verified_wsl_environment(
+    context: &Value,
+    backend: &str,
+    distribution: &str,
+) -> Result<Environment, ApiError> {
+    let user = context["wslUser"]
+        .as_str()
+        .filter(|user| !user.is_empty())
+        .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 用户"))?;
+    if context["instanceId"] != super::instances::id(backend, distribution, user) {
+        return Err(ApiError::new(403, "会话实例身份已变化，请重新打开会话"));
+    }
+    Ok(probe_wsl(
+        distribution.to_owned(),
+        &json!({"distribution": distribution, "user": user}),
+    )
+    .await)
+}
+
 pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, ApiError> {
     // 用户要求文件访问覆盖当前 harness 的配置、指令、Skill 和插件；
     // 目录只由服务端确认的实例推导，不能接受客户端指定用户目录或借用另一实例。
@@ -1307,18 +1340,7 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
                 .as_str()
                 .filter(|name| valid_distribution_name(name));
             if let Some(distribution) = distribution {
-                let user = context["wslUser"]
-                    .as_str()
-                    .filter(|user| !user.is_empty())
-                    .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 用户"))?;
-                if context["instanceId"] != super::instances::id("claude", distribution, user) {
-                    return Err(ApiError::new(403, "会话实例身份已变化，请重新打开会话"));
-                }
-                probe_wsl(
-                    distribution.to_owned(),
-                    &json!({"distribution":distribution,"user":user}),
-                )
-                .await
+                probe_verified_wsl_environment(context, backend, distribution).await?
             } else if context["instanceId"].as_str() == Some("claude:local") {
                 native_environment()
             } else {
@@ -1330,19 +1352,7 @@ pub(super) async fn harness_file_roots(context: &Value) -> Result<Vec<PathBuf>, 
                 .as_str()
                 .filter(|name| valid_distribution_name(name));
             if let Some(distribution) = distribution {
-                let user = context["wslUser"]
-                    .as_str()
-                    .filter(|user| !user.is_empty())
-                    .ok_or_else(|| ApiError::new(403, "无法确认会话所属的 WSL 用户"))?;
-                if context["instanceId"] != super::instances::id("antigravity", distribution, user)
-                {
-                    return Err(ApiError::new(403, "会话实例身份已变化，请重新打开会话"));
-                }
-                probe_wsl(
-                    distribution.to_owned(),
-                    &json!({"distribution":distribution,"user":user}),
-                )
-                .await
+                probe_verified_wsl_environment(context, backend, distribution).await?
             } else {
                 native_environment()
             }
@@ -2425,5 +2435,128 @@ mod tests {
             .write()
             .unwrap()
             .remove(&dir);
+    }
+
+    #[test]
+    fn environment_matches_wsl_respects_error_distro_case_and_empty_user_mode() {
+        let make_env = |distribution: &str, user: &str, error: Option<&str>| Environment {
+            id: format!("wsl:{distribution}"),
+            label: format!("WSL · {distribution}"),
+            distribution: distribution.into(),
+            user: user.into(),
+            home: format!("/home/{user}"),
+            claude_executable: String::new(),
+            executables: BTreeMap::new(),
+            configured: true,
+            error: error.map(str::to_owned),
+            codex_home: String::new(),
+            claude_home: String::new(),
+        };
+        let cases = [
+            (
+                "strict_exact_match",
+                make_env("Ubuntu-24.04", "alice", None),
+                "ubuntu-24.04",
+                "alice",
+                false,
+                true,
+            ),
+            (
+                "strict_rejects_empty_user",
+                make_env("Ubuntu-24.04", "alice", None),
+                "Ubuntu-24.04",
+                "",
+                false,
+                false,
+            ),
+            (
+                "wildcard_allows_empty_user",
+                make_env("Ubuntu-24.04", "alice", None),
+                "ubuntu-24.04",
+                "",
+                true,
+                true,
+            ),
+            (
+                "wildcard_still_rejects_other_user",
+                make_env("Ubuntu-24.04", "alice", None),
+                "Ubuntu-24.04",
+                "bob",
+                true,
+                false,
+            ),
+            (
+                "rejects_errored_environment",
+                make_env("Ubuntu-24.04", "alice", Some("timeout")),
+                "Ubuntu-24.04",
+                "",
+                true,
+                false,
+            ),
+            (
+                "rejects_other_distribution",
+                make_env("Debian", "alice", None),
+                "Ubuntu-24.04",
+                "alice",
+                false,
+                false,
+            ),
+        ];
+        for (name, env, distro, user, allow_empty_user, expected) in cases {
+            assert_eq!(
+                environment_matches_wsl(&env, distro, user, allow_empty_user),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_verified_wsl_environment_rejects_missing_empty_user_and_mismatched_instance_id()
+    {
+        let cases = [
+            (
+                "claude_missing_user",
+                "claude",
+                "Ubuntu",
+                json!({"instanceId": "claude:wsl:Ubuntu"}),
+                "无法确认会话所属的 WSL 用户",
+            ),
+            (
+                "claude_empty_user",
+                "claude",
+                "Ubuntu",
+                json!({"wslUser": "", "instanceId": "claude:wsl:Ubuntu"}),
+                "无法确认会话所属的 WSL 用户",
+            ),
+            (
+                "antigravity_empty_user",
+                "antigravity",
+                "Ubuntu",
+                json!({"wslUser": "", "instanceId": "antigravity:wsl:Ubuntu"}),
+                "无法确认会话所属的 WSL 用户",
+            ),
+            (
+                "antigravity_mismatched_instance",
+                "antigravity",
+                "Ubuntu",
+                json!({"wslUser": "alice", "instanceId": "antigravity:local"}),
+                "会话实例身份已变化，请重新打开会话",
+            ),
+            (
+                "claude_cross_backend_instance",
+                "claude",
+                "Ubuntu",
+                json!({"wslUser": "alice", "instanceId": super::super::instances::id("antigravity", "Ubuntu", "alice")}),
+                "会话实例身份已变化，请重新打开会话",
+            ),
+        ];
+        for (name, backend, distro, context, expected_msg) in cases {
+            let err = probe_verified_wsl_environment(&context, backend, distro)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), 403, "{name}");
+            assert_eq!(err.message, expected_msg, "{name}");
+        }
     }
 }

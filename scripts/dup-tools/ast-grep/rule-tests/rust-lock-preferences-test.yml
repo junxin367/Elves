@@ -12,3 +12,5 @@ invalid:
   - 'fn delay_for_failures(failures: u32) -> Duration { Duration::from_secs(30) }'
   - 'impl Tracker { fn delay_for_failures(failures: u32) -> Duration { Duration::from_secs(30) } }'
   - 'fn reused_wsl_entry_from_record() {}'
+  - 'fn environment_matches_wsl() -> bool { false }'
+  - 'async fn probe_verified_wsl_environment() {}'

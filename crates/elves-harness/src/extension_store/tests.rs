@@ -534,3 +534,49 @@ fn find_import_source_snapshot_respects_explicit_source_and_fallback() {
         assert_eq!(found, expected, "{label}");
     }
 }
+
+#[tokio::test]
+async fn resolve_session_skills_handles_subagent_short_circuit_and_main_session_loader() {
+    let cases = [
+        ("antigravity_subagent", "antigravity", true, false),
+        ("claude_subagent", "claude", true, false),
+        ("antigravity_main_ok", "antigravity", false, false),
+        ("claude_main_err", "claude", false, true),
+    ];
+    for (label, backend, is_subagent, fail_load) in cases {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = called.clone();
+        let result = super::resolve_session_skills(backend, is_subagent, move || async move {
+            called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            if fail_load {
+                anyhow::bail!("load failed for {backend}");
+            }
+            Ok(json!({ "ok": true, "backend": backend, "data": ["skill-a"], "errors": [] }))
+        })
+        .await;
+        if is_subagent {
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
+            assert_eq!(
+                result.unwrap(),
+                json!({ "ok": true, "backend": backend, "data": [], "errors": [] }),
+                "{label}"
+            );
+        } else if fail_load {
+            assert!(called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("load failed for claude"),
+                "{label}"
+            );
+        } else {
+            assert!(called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
+            assert_eq!(
+                result.unwrap(),
+                json!({ "ok": true, "backend": backend, "data": ["skill-a"], "errors": [] }),
+                "{label}"
+            );
+        }
+    }
+}

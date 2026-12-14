@@ -1,0 +1,18 @@
+# ARCH-R47：按前缀查询已启用会话实例列表唯一实现位于 crates/elves-harness/src/shared_settings.rs。
+id: rust-lock-shared-settings
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/shared_settings.rs），不得在此重新定义，请调用 SharedSettings::enabled_instance_ids_with_prefix。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/shared_settings.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(enabled_instance_ids_with_prefix|enabled_antigravity_instance_ids|enabled_claude_instance_ids)$

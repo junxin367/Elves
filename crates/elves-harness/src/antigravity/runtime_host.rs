@@ -722,7 +722,19 @@ impl Antigravity {
                                     == version_epoch_before
                             },
                             cached,
-                            |cat| cat.to_persisted(&inst_id),
+                            |cat| {
+                                crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                                    &inst_id,
+                                    "antigravity",
+                                    &cat.models,
+                                    crate::model_catalog_cache::PersistedCatalogExtras {
+                                        tier: cat.tier.clone(),
+                                        agent_info: cat.agent_info.clone(),
+                                        supports_session_fork: Some(cat.supports_session_fork),
+                                        supports_side_threads: Some(cat.supports_side_threads),
+                                    },
+                                )
+                            },
                         )
                         .await;
                     {

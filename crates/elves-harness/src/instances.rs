@@ -197,15 +197,19 @@ pub(super) fn annotate_codex(value: &mut Value) {
     }
 }
 
+fn retain_enabled_instance_rows(container: &mut Value, field: &str, ids: &[String]) {
+    if let Some(rows) = container.get_mut(field).and_then(Value::as_array_mut) {
+        rows.retain(|row| {
+            row["instanceId"]
+                .as_str()
+                .is_some_and(|id| ids.iter().any(|enabled| enabled == id))
+        });
+    }
+}
+
 pub(super) fn filter_sidebar(value: &mut Value, ids: &[String]) {
     for key in ["recent", "pinnedThreads"] {
-        if let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) {
-            rows.retain(|row| {
-                row["instanceId"]
-                    .as_str()
-                    .is_some_and(|id| ids.iter().any(|enabled| enabled == id))
-            });
-        }
+        retain_enabled_instance_rows(value, key, ids);
     }
     for project in value
         .get_mut("projects")
@@ -213,13 +217,7 @@ pub(super) fn filter_sidebar(value: &mut Value, ids: &[String]) {
         .into_iter()
         .flatten()
     {
-        if let Some(rows) = project.get_mut("threads").and_then(Value::as_array_mut) {
-            rows.retain(|row| {
-                row["instanceId"]
-                    .as_str()
-                    .is_some_and(|id| ids.iter().any(|enabled| enabled == id))
-            });
-        }
+        retain_enabled_instance_rows(project, "threads", ids);
     }
 }
 

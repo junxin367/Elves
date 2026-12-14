@@ -329,7 +329,7 @@ impl HarnessController {
         let ids = self
             .engines
             .shared_settings()
-            .enabled_antigravity_instance_ids()
+            .enabled_instance_ids_with_prefix("antigravity:")
             .await;
         if ids.is_empty() {
             return;

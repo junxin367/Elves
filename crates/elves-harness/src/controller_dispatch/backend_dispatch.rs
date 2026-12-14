@@ -613,10 +613,17 @@ impl HarnessController {
                         .await
                 }
                 HarnessAction::Read(ReadAction::Skills) => {
-                    self.engines
-                        .antigravity()
-                        .session_skills(id, payload["forceReload"] == true)
-                        .await
+                    let antigravity = self.engines.antigravity();
+                    let force = payload["forceReload"] == true;
+                    extension_store::resolve_session_skills(
+                        "antigravity",
+                        antigravity::Antigravity::is_subagent_id(id),
+                        || async move {
+                            let (config, cwd) = antigravity.conversation_config_and_cwd(id).await?;
+                            antigravity.skills_in(config, &cwd, force).await
+                        },
+                    )
+                    .await
                 }
                 HarnessAction::Read(ReadAction::Queue) => {
                     self.engines.antigravity().queue(id).await
@@ -787,10 +794,19 @@ impl HarnessController {
                         .await
                 }
                 HarnessAction::Read(ReadAction::Skills) => {
-                    self.engines
-                        .claude()
-                        .session_skills(id, payload["forceReload"] == true)
-                        .await
+                    let claude = self.engines.claude();
+                    let force = payload["forceReload"] == true;
+                    extension_store::resolve_session_skills(
+                        "claude",
+                        claude::Claude::is_subagent_id(id),
+                        || async move {
+                            let conversation = claude.conversation(id).await?;
+                            claude
+                                .skills_in(conversation.config, &conversation.cwd, force)
+                                .await
+                        },
+                    )
+                    .await
                 }
                 HarnessAction::Read(ReadAction::Queue) => self.engines.claude().queue(id).await,
                 HarnessAction::Read(ReadAction::QueueEdit) => {

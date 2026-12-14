@@ -1178,7 +1178,17 @@ impl Antigravity {
             service
                 .catalog_store
                 .commit_fresh(&inst_id, catalog_epoch, catalog.clone(), |cat| {
-                    cat.to_persisted(&inst_id)
+                    crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                        &inst_id,
+                        "antigravity",
+                        &cat.models,
+                        crate::model_catalog_cache::PersistedCatalogExtras {
+                            tier: cat.tier.clone(),
+                            agent_info: cat.agent_info.clone(),
+                            supports_session_fork: Some(cat.supports_session_fork),
+                            supports_side_threads: Some(cat.supports_side_threads),
+                        },
+                    )
                 })
                 .await;
             {
@@ -1585,18 +1595,6 @@ impl Antigravity {
                 "side": catalog.supports_side_threads,
             },
         }))
-    }
-
-    pub(crate) async fn session_skills(
-        self: &Arc<Self>,
-        id: &str,
-        force: bool,
-    ) -> anyhow::Result<Value> {
-        if Self::is_subagent_id(id) {
-            return Ok(json!({ "ok": true, "backend": "antigravity", "data": [], "errors": [] }));
-        }
-        let c = self.conversation(id).await?;
-        self.skills_in(c.config, &c.cwd, force).await
     }
 
     /// 严格通过 ACP 获取 Antigravity 实例的官方订阅等级、CLI 版本、认证状态与 ACP 会话 Token 统计。
@@ -2335,9 +2333,7 @@ impl Antigravity {
         }
         let envs = crate::preferences::detect(&self.directory, false).await;
         if let Some(env) = envs.iter().find(|e| {
-            e.error.is_none()
-                && e.distribution.eq_ignore_ascii_case(&config.distribution)
-                && (config.user.is_empty() || e.user == config.user)
+            crate::preferences::environment_matches_wsl(e, &config.distribution, &config.user, true)
         }) {
             let home = env.antigravity_home();
             if !home.is_empty()

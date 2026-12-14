@@ -69,15 +69,6 @@ impl Claude {
         self.skill_metadata.lock().await.clear();
     }
 
-    pub async fn session_skills(self: &Arc<Self>, id: &str, force: bool) -> anyhow::Result<Value> {
-        if Self::is_subagent_id(id) {
-            return Ok(json!({"ok":true,"backend":"claude","data":[],"errors":[]}));
-        }
-        let conversation = self.conversation(id).await?;
-        self.skills_in(conversation.config, &conversation.cwd, force)
-            .await
-    }
-
     pub async fn skills_in(
         self: &Arc<Self>,
         config: WslConfig,

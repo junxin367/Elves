@@ -591,33 +591,17 @@ impl Claude {
                 let key = c.config.instance_id();
                 self.catalog_store
                     .commit_fresh(&key, process.catalog_epoch, data, |v| {
-                        Self::encode_persisted_models(&key, v)
+                        crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                            &key,
+                            "claude",
+                            v,
+                            crate::model_catalog_cache::PersistedCatalogExtras::default(),
+                        )
                     })
                     .await;
             }
         }
         Ok(Arc::new(process))
-    }
-
-    fn encode_persisted_models(
-        instance_id: &str,
-        data: &Value,
-    ) -> Option<crate::model_catalog_cache::PersistedModelCatalog> {
-        data["data"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-            .then(|| crate::model_catalog_cache::PersistedModelCatalog {
-                version: crate::model_catalog_cache::CACHE_VERSION,
-                instance_id: instance_id.to_owned(),
-                backend: "claude".to_owned(),
-                collected_at_ms: elves_core::now_ms(),
-                stale: false,
-                models: data.clone(),
-                tier: None,
-                agent_info: Value::Null,
-                supports_session_fork: None,
-                supports_side_threads: None,
-            })
     }
 
     /// 后台单飞探测：仅在锁内复核内存缓存仍缺失或已过期时才真正启动 CLI，避免与空闲预热或并发请求撞车双重冷启。
@@ -827,7 +811,12 @@ impl Claude {
                     // 既兼容 API 变更后新启动进程补填缓存，又杜绝锁外判空 TOCTOU 覆盖更新目录或老进程非法续命。
                     self.catalog_store
                         .commit_fresh_if_missing(&key, process.catalog_epoch, data.clone(), |v| {
-                            Self::encode_persisted_models(&key, v)
+                            crate::model_catalog_cache::PersistedModelCatalog::from_fresh_models(
+                                &key,
+                                "claude",
+                                v,
+                                crate::model_catalog_cache::PersistedCatalogExtras::default(),
+                            )
                         })
                         .await;
                     return self.model_visibility(&key, data).await;
