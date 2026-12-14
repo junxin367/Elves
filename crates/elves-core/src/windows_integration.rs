@@ -1511,8 +1511,12 @@ fn slice_as_u8(value: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), std::mem::size_of_val(value)) }
 }
 
+/// 将操作系统字符串按 Windows UTF-16 编码并附加末尾空终止符（`0u16`）。
+///
+/// 适用于向 Win32 `PCWSTR` / `PWSTR` 接口传参；输入中已有的内嵌 NUL 码元会原样保留，
+/// 并在整个切片末尾再追加一个 `0u16` 终止符。
 #[cfg(windows)]
-fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
+pub fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(once(0)).collect()
 }
 
@@ -1990,5 +1994,29 @@ mod tests {
             temp.path(),
             initial_nonce as isize
         ));
+    }
+
+    #[test]
+    fn wide_null_encodes_empty_ascii_chinese_and_embedded_nul() {
+        assert_eq!(wide_null(""), vec![0]);
+
+        let ascii = wide_null("ProxyEnable");
+        let expected_ascii: Vec<u16> = "ProxyEnable".encode_utf16().chain(once(0)).collect();
+        assert_eq!(ascii, expected_ascii);
+        assert_eq!(wide_null(Path::new(r"C:\Elves")), {
+            let expected: Vec<u16> = r"C:\Elves".encode_utf16().chain(once(0)).collect();
+            expected
+        });
+
+        let chinese = wide_null("精灵代理");
+        let expected_chinese: Vec<u16> = "精灵代理".encode_utf16().chain(once(0)).collect();
+        assert_eq!(chinese, expected_chinese);
+        assert_eq!(
+            OsString::from_wide(&chinese[..chinese.len() - 1]),
+            "精灵代理"
+        );
+
+        let with_nul = wide_null("a\0b");
+        assert_eq!(with_nul, vec![b'a' as u16, 0, b'b' as u16, 0]);
     }
 }

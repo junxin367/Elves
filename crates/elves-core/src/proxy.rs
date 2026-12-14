@@ -102,9 +102,8 @@ fn platform_system_proxy() -> Option<String> {
 
 #[cfg(windows)]
 fn windows_system_proxy() -> Option<String> {
-    use std::ffi::{OsStr, OsString};
-    use std::iter::once;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
         RRF_RT_REG_SZ, RegGetValueW,
@@ -113,13 +112,9 @@ fn windows_system_proxy() -> Option<String> {
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    fn wide_null(value: impl AsRef<OsStr>) -> Vec<u16> {
-        value.as_ref().encode_wide().chain(once(0)).collect()
-    }
-
     fn read_dword(subkey: &str, name: &str) -> Option<u32> {
-        let subkey = wide_null(subkey);
-        let name = wide_null(name);
+        let subkey = crate::windows_integration::wide_null(subkey);
+        let name = crate::windows_integration::wide_null(name);
         let mut value = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
         unsafe {
@@ -139,8 +134,8 @@ fn windows_system_proxy() -> Option<String> {
     }
 
     fn read_string(subkey: &str, name: &str) -> Option<String> {
-        let subkey = wide_null(subkey);
-        let name = wide_null(name);
+        let subkey = crate::windows_integration::wide_null(subkey);
+        let name = crate::windows_integration::wide_null(name);
         let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_RT_REG_EXPAND_SZ.0);
         let mut size = 0u32;
         unsafe {

@@ -1,0 +1,9 @@
+id: rust-lock-windows-integration
+valid:
+  - 'use crate::windows_integration::wide_null;'
+  - 'fn encode(s: &str) -> Vec<u16> { crate::windows_integration::wide_null(s) }'
+  - 'fn wide_null_bytes(s: &str) -> Vec<u8> { Vec::new() }'
+invalid:
+  - 'fn wide_null(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> { Vec::new() }'
+  - 'pub fn wide_null(s: &str) -> Vec<u16> { Vec::new() }'
+  - 'fn outer() { fn wide_null(s: &str) -> Vec<u16> { Vec::new() } }'
