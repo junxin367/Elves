@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-discovery-read
+valid:
+  - 'fn fallback_cached_commands_for_instance_helper() {}'
+  - 'fn call_helper() { let _ = fallback_cached_commands_for_instance("a"); }'
+invalid:
+  - 'async fn fallback_cached_commands_for_instance(&self, inst_id: &str) {}'
+  - 'async fn update_conversation_native_capability(&self) {}'

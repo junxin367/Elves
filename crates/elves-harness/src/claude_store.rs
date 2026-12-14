@@ -694,7 +694,10 @@ mod tests {
                 if let Some(conv) = saved.conversations.get(id)
                     && let Some(turns) = conv.turns.loaded_arc()
                 {
-                    let generation = self.bridge.next_mirror_generation(id);
+                    let generation = self.bridge.next_mirror_generation_for(
+                        id,
+                        crate::session_store_bridge::MirrorGenerationKind::Content,
+                    );
                     let mut dirty = TurnDirtyLog::default();
                     dirty.mark_full();
                     let meta = crate::session_store_bridge::SessionMetaInput::new(

@@ -11,3 +11,7 @@ invalid:
   - 'fn claim_update_meta_commit_with_fallback() {}'
   - 'fn is_exportable_session_id() -> bool { true }'
   - 'fn has_deletion_barrier(&self) -> bool { false }'
+  - 'fn next_mirror_generation_for(&self, session_id: &str) -> u64 { 0 }'
+  - 'fn next_mirror_generation(&self, session_id: &str) -> u64 { 0 }'
+  - 'fn next_mirror_delete_generation(&self, session_id: &str) -> u64 { 0 }'
+  - 'fn next_mirror_meta_generation(&self, session_id: &str) -> u64 { 0 }'

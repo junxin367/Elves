@@ -161,6 +161,16 @@ struct WriterState {
     aligned_sessions: HashSet<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MirrorGenerationKind {
+    /// 内容镜像写：同步递增 `latest` 与 `content`，并将 `deleted` 置为 `false`。
+    Content,
+    /// 级联删除：同步递增 `latest` 与 `content`，并将 `deleted` 置为 `true`（确保删除在途时只读端点不暴露旧数据）。
+    Delete,
+    /// 轻量元数据镜像写：仅递增 `latest`，不递增 `content` 也不改动 `deleted`（避免在飞内容镜像被紧随其后的 `UpdateMeta` 误判为过期而丢失新轮次正文）。
+    Meta,
+}
+
 #[derive(Clone, Copy, Default)]
 struct SessionGenerationState {
     /// 任意镜像写（增量/全量快照、元数据更新）或删除均递增的单调代次。
@@ -567,7 +577,8 @@ impl SessionStoreBridge {
         turns: &SharedTurnVec,
     ) -> anyhow::Result<()> {
         let session_id = meta.session_id.clone();
-        let generation = self.next_mirror_generation(&session_id);
+        let generation =
+            self.next_mirror_generation_for(&session_id, MirrorGenerationKind::Content);
         let meta_with_gen = meta.with_content_generation(generation);
         let patch = build_full_incremental_patch(turns);
         {
@@ -683,11 +694,15 @@ impl SessionStoreBridge {
         next
     }
 
-    /// 为指定会话分配单调递增的内容镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
+    /// 为指定会话分配单调递增的镜像代次（按 `session_id` 独立隔离且跨重启不回退，纯内存 O(1)）。
     ///
     /// 【SQLite 同步镜像/主写（旧 `{id}.json` 只读惰性导入用户要求计划退役版本：v0.1.5；
     /// 已登记于 `docs/待跟进/架构优化方向索引.md`）】
-    pub(crate) fn next_mirror_generation(&self, session_id: &str) -> u64 {
+    pub(crate) fn next_mirror_generation_for(
+        &self,
+        session_id: &str,
+        kind: MirrorGenerationKind,
+    ) -> u64 {
         let mut guard = self
             .inner
             .mirror_generations
@@ -695,35 +710,18 @@ impl SessionStoreBridge {
             .unwrap_or_else(|e| e.into_inner());
         let state = guard.entry(session_id.to_owned()).or_default();
         let next = self.advance_session_generation(state);
-        state.content = next;
-        state.deleted = false;
+        match kind {
+            MirrorGenerationKind::Content => {
+                state.content = next;
+                state.deleted = false;
+            }
+            MirrorGenerationKind::Delete => {
+                state.content = next;
+                state.deleted = true;
+            }
+            MirrorGenerationKind::Meta => {}
+        }
         next
-    }
-
-    /// 为指定会话分配级联删除内容代次（同步标记 `deleted = true`，确保删除在途时只读端点不暴露旧数据）。
-    pub(crate) fn next_mirror_delete_generation(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .inner
-            .mirror_generations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let state = guard.entry(session_id.to_owned()).or_default();
-        let next = self.advance_session_generation(state);
-        state.content = next;
-        state.deleted = true;
-        next
-    }
-
-    /// 为指定会话分配单调递增的轻量元数据镜像代次（仅递增 `latest`，不递增 `content`，
-    /// 避免在飞内容镜像被紧随其后的 `UpdateMeta` 误判为过期而丢失新轮次正文）。
-    pub(crate) fn next_mirror_meta_generation(&self, session_id: &str) -> u64 {
-        let mut guard = self
-            .inner
-            .mirror_generations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let state = guard.entry(session_id.to_owned()).or_default();
-        self.advance_session_generation(state)
     }
 
     /// 读取指定会话当前的镜像代次水位（未发生过实时镜像写入/删除时返回 `0`，纯只读不递增）。
@@ -1110,12 +1108,16 @@ impl SessionStoreBridge {
         for plan in plans {
             match plan {
                 SessionStoreRollbackPlan::Delete(session_id) => {
-                    let generation = self.next_mirror_delete_generation(&session_id);
+                    let generation =
+                        self.next_mirror_generation_for(&session_id, MirrorGenerationKind::Delete);
                     self.commit_delete_session_sync(generation, &session_id)
                         .await?;
                 }
                 SessionStoreRollbackPlan::RestoreTurns { meta, turns } => {
-                    let generation = self.next_mirror_generation(&meta.session_id);
+                    let generation = self.next_mirror_generation_for(
+                        &meta.session_id,
+                        MirrorGenerationKind::Content,
+                    );
                     let mut dirty = TurnDirtyLog::default();
                     dirty.mark_full();
                     self.commit_incremental_sync(IncrementalMirrorInput {
@@ -1129,7 +1131,8 @@ impl SessionStoreBridge {
                     .await?;
                 }
                 SessionStoreRollbackPlan::RestoreMeta(meta) => {
-                    let generation = self.next_mirror_meta_generation(&meta.session_id);
+                    let generation = self
+                        .next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Meta);
                     self.commit_update_meta_sync(generation, meta, None).await?;
                 }
             }
@@ -1143,7 +1146,8 @@ impl SessionStoreBridge {
         session_ids: Vec<String>,
     ) -> anyhow::Result<()> {
         for session_id in session_ids {
-            let generation = self.next_mirror_delete_generation(&session_id);
+            let generation =
+                self.next_mirror_generation_for(&session_id, MirrorGenerationKind::Delete);
             self.commit_delete_session_sync(generation, &session_id)
                 .await?;
         }
@@ -1495,7 +1499,8 @@ pub(crate) fn claim_incremental_commit(
     } else {
         prepare_dirty_turn_delta(prev, prev_snapshot_present, &turns_arc, &mut dirty)
     };
-    let generation = bridge.next_mirror_generation(&meta.session_id);
+    let generation =
+        bridge.next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Content);
     SessionStoreCommit::Incremental(IncrementalMirrorInput {
         content_generation: generation,
         meta,
@@ -1512,7 +1517,8 @@ pub(crate) fn claim_update_meta_commit(
     bridge: &SessionStoreBridge,
     meta: SessionMetaInput,
 ) -> SessionStoreCommit {
-    let generation = bridge.next_mirror_meta_generation(&meta.session_id);
+    let generation =
+        bridge.next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Meta);
     SessionStoreCommit::UpdateMeta {
         generation,
         meta,
@@ -1528,7 +1534,8 @@ pub(crate) fn claim_update_meta_commit_with_fallback(
     meta: SessionMetaInput,
     fallback_turns: SharedTurnVec,
 ) -> SessionStoreCommit {
-    let generation = bridge.next_mirror_meta_generation(&meta.session_id);
+    let generation =
+        bridge.next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Meta);
     SessionStoreCommit::UpdateMeta {
         generation,
         meta,
@@ -2458,7 +2465,7 @@ mod tests {
         assert!(dir.path().join(SESSION_STORE_DB_FILE).is_file());
 
         let sid = "antigravity-coexist-thread-1";
-        let g1 = bridge.next_mirror_generation(sid);
+        let g1 = bridge.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 &bridge,
@@ -2502,7 +2509,7 @@ mod tests {
                 sample_turn_with_output(seq, &format!("第 {seq} 轮提问"), output)
             })
             .collect();
-        let g1 = bridge.next_mirror_generation(session_id);
+        let g1 = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(&bridge, g1, sample_meta(session_id, "antigravity"), turns,)
                 .await
@@ -2578,7 +2585,7 @@ mod tests {
         );
 
         // 生产级联删除同步提交应彻底清理全部 4 张表数据。
-        let g_del = bridge.next_mirror_delete_generation(session_id);
+        let g_del = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Delete);
         assert!(
             bridge
                 .commit_delete_session_sync(g_del, session_id)
@@ -2630,7 +2637,7 @@ mod tests {
             None,
             vec![user_message_item("u1", "第二轮问题")],
         );
-        let g_agy = store.next_mirror_generation(agy_thread);
+        let g_agy = store.next_mirror_generation_for(agy_thread, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 store,
@@ -2650,7 +2657,8 @@ mod tests {
         claude_t0["_nativeUserId"] = json!("u-keep");
         claude_t0["_claudeInternalSecret"] = json!("must-strip");
         claude_t0["_meta"] = json!({ "ok": true });
-        let g_claude = store.next_mirror_generation(claude_thread);
+        let g_claude =
+            store.next_mirror_generation_for(claude_thread, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 store,
@@ -2826,9 +2834,9 @@ mod tests {
 
         // 1) 单调递增且按 session_id 独立隔离。
         assert_eq!(bridge.current_mirror_generation(session_id), 0);
-        let g1 = bridge.next_mirror_generation(session_id);
-        let g2 = bridge.next_mirror_generation(session_id);
-        let g_other = bridge.next_mirror_generation(other_id);
+        let g1 = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Content);
+        let g2 = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Content);
+        let g_other = bridge.next_mirror_generation_for(other_id, MirrorGenerationKind::Content);
         assert_eq!(g1, 1);
         assert_eq!(g2, 2);
         assert_eq!(g_other, 1);
@@ -2876,8 +2884,9 @@ mod tests {
         assert_eq!(idx[0].user_preview, "第一轮最新问题");
 
         // 3) 删除后滞后旧提交绝不能复活已删除会话。
-        let g_stale_save = bridge.next_mirror_generation(session_id);
-        let g_delete = bridge.next_mirror_delete_generation(session_id);
+        let g_stale_save =
+            bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Content);
+        let g_delete = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Delete);
         assert_eq!(g_stale_save, 3);
         assert_eq!(g_delete, 4);
         assert!(
@@ -2923,8 +2932,8 @@ mod tests {
         );
 
         // 5) 过时删除代次绝不能误删较新的保存。
-        let g_old_del = bridge.next_mirror_delete_generation(other_id);
-        let g_new_save = bridge.next_mirror_generation(other_id);
+        let g_old_del = bridge.next_mirror_generation_for(other_id, MirrorGenerationKind::Delete);
+        let g_new_save = bridge.next_mirror_generation_for(other_id, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 &bridge,
@@ -3457,7 +3466,8 @@ mod tests {
         );
         claude_t0["_nativeUserId"] = json!("nu-keep-1");
         claude_t0["_claudeInternalSecret"] = json!("strip-me");
-        let g_claude = store.next_mirror_generation(claude_thread);
+        let g_claude =
+            store.next_mirror_generation_for(claude_thread, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 store,
@@ -3503,7 +3513,7 @@ mod tests {
             "nativeCheckpointStep": 3,
             "recordedAtMs": 1_700_000_201_500i64
         }]);
-        let g_agy = store.next_mirror_generation(agy_thread);
+        let g_agy = store.next_mirror_generation_for(agy_thread, MirrorGenerationKind::Content);
         assert!(commit_turns_via_primary(store, g_agy, agy_meta, vec![agy_t0]).await);
 
         // 验证 Claude turnsAround 展示投影。
@@ -3855,11 +3865,11 @@ mod tests {
             .unwrap();
         let mut turns_step1 = base_turns.clone();
         turns_step1[4]["items"][0]["content"][0]["text"] = json!("超车暂存-第4轮");
-        let g_c1 = bridge.next_mirror_generation(sid);
+        let g_c1 = bridge.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
 
         let mut turns_step2 = turns_step1.clone();
         turns_step2[9]["items"][0]["content"][0]["text"] = json!("先行提交-第9轮");
-        let g_c2 = bridge.next_mirror_generation(sid);
+        let g_c2 = bridge.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
 
         // g_c2 先行落盘，随后滞后到达的 g_c1 被跳过但把 dirty1(idx=4) 暂存进 deferred_dirty。
         assert!(
@@ -3880,7 +3890,7 @@ mod tests {
 
         let mut turns_step3 = turns_step2;
         turns_step3[10]["items"][0]["content"][0]["text"] = json!("吸收合流-第10轮");
-        let g_c3 = bridge.next_mirror_generation(sid);
+        let g_c3 = bridge.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
         assert!(
             commit_dirty_index(
                 &bridge,
@@ -3911,7 +3921,8 @@ mod tests {
             .content_generation;
         assert!(persisted_gen >= g_c3);
         let reopened = SessionStoreBridge::open_in_dir(dir.path()).unwrap();
-        let next_after_restart = reopened.next_mirror_generation(sid);
+        let next_after_restart =
+            reopened.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
         assert!(
             next_after_restart > persisted_gen,
             "跨重启分配的新代次 {next_after_restart} 必须严格大于库内既有代次 {persisted_gen}"
@@ -4004,7 +4015,7 @@ mod tests {
         );
         assert!(gen_v2 > gen_v1);
         // 模拟新一轮保存刚在锁内分配代次、尚未完成 SQLite 写盘的在途窗口，确认只读端点优先走内存主数据。
-        let _pending_gen = store.next_mirror_generation(sid);
+        let _pending_gen = store.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
         let loaded_mem = fixture
             .controller
             .engines
@@ -4058,7 +4069,7 @@ mod tests {
 
         // === 场景 2：会话未加载在内存中 + 在途同步提交在 2 秒内完成 -> 等待追平后返回新内容 ===
         let unloaded_sid = "antigravity-r01-unloaded-wait";
-        let g_u1 = store.next_mirror_generation(unloaded_sid);
+        let g_u1 = store.next_mirror_generation_for(unloaded_sid, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 store,
@@ -4070,7 +4081,7 @@ mod tests {
         );
 
         // 先分配新代次 g_u2，150ms 后通过生产 commit_incremental_sync 提交 V2，让只读请求在 2 秒窗口内被唤醒追平。
-        let g_u2 = store.next_mirror_generation(unloaded_sid);
+        let g_u2 = store.next_mirror_generation_for(unloaded_sid, MirrorGenerationKind::Content);
         let store_for_catchup = Arc::clone(store);
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -4098,7 +4109,7 @@ mod tests {
         );
 
         // === 场景 3：会话未加载在内存中 + 在途提交超过 2 秒仍未落盘 -> 返回 503 + sessionStoreSyncing，绝不返回旧内容 ===
-        let _g_u3 = store.next_mirror_generation(unloaded_sid);
+        let _g_u3 = store.next_mirror_generation_for(unloaded_sid, MirrorGenerationKind::Content);
 
         let syncing_resp = fixture
             .post_raw(
@@ -4229,7 +4240,7 @@ mod tests {
         let session_id = "antigravity-r39-fallback-existing";
         let mut initial_meta = sample_meta(session_id, "antigravity");
         initial_meta.title = "库内原始标题".into();
-        let g1 = bridge.next_mirror_generation(session_id);
+        let g1 = bridge.next_mirror_generation_for(session_id, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 &bridge,
@@ -4313,7 +4324,7 @@ mod tests {
         let existing_id = "claude-r39-sqlite-trigger-err";
         let mut initial_meta = sample_meta(existing_id, "claude");
         initial_meta.title = "写错前原始标题".into();
-        let g1 = bridge.next_mirror_generation(existing_id);
+        let g1 = bridge.next_mirror_generation_for(existing_id, MirrorGenerationKind::Content);
         assert!(
             commit_turns_via_primary(
                 &bridge,
@@ -4389,7 +4400,8 @@ mod tests {
             "只读失败轮次",
             "ro-out",
         )]);
-        let readonly_gen = bridge.next_mirror_meta_generation(readonly_id);
+        let readonly_gen =
+            bridge.next_mirror_generation_for(readonly_id, MirrorGenerationKind::Meta);
         let readonly_err = bridge
             .commit_update_meta_sync(readonly_gen, readonly_meta, Some(readonly_turns))
             .await
@@ -4404,5 +4416,34 @@ mod tests {
             bridge.get_session_meta(readonly_id.into()).await.unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn next_mirror_generation_for_tracks_latest_content_and_deleted_by_kind() {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let sid = "session-gen-kind-table";
+        let cases = [
+            (MirrorGenerationKind::Content, 1, 1, false),
+            (MirrorGenerationKind::Meta, 2, 1, false),
+            (MirrorGenerationKind::Delete, 3, 3, true),
+            (MirrorGenerationKind::Meta, 4, 3, true),
+            (MirrorGenerationKind::Content, 5, 5, false),
+        ];
+        for (kind, expected_latest, expected_content, expected_deleted) in cases {
+            let generation = bridge.next_mirror_generation_for(sid, kind);
+            assert_eq!(generation, expected_latest);
+            assert_eq!(bridge.current_mirror_generation(sid), expected_latest);
+            assert_eq!(bridge.expected_content_generation(sid), expected_content);
+            assert_eq!(bridge.is_expected_deleted(sid), expected_deleted);
+        }
+        assert_eq!(
+            bridge.next_mirror_generation_for("session-gen-kind-other", MirrorGenerationKind::Meta),
+            1
+        );
+        assert_eq!(
+            bridge.expected_content_generation("session-gen-kind-other"),
+            0
+        );
+        assert!(!bridge.is_expected_deleted("session-gen-kind-other"));
     }
 }

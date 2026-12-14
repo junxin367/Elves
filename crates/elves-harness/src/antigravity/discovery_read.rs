@@ -898,6 +898,23 @@ impl Antigravity {
             .await
     }
 
+    /// 仅需模型/能力目录（`!need_commands` 或 SWR 回退）时，复用同实例任意未过期命令缓存中的
+    /// `supports_native_goal` 构造空命令列表兜底快照。
+    async fn fallback_cached_commands_for_instance(&self, inst_id: &str) -> CachedCommands {
+        let fallback_goal = self
+            .command_catalogs
+            .lock()
+            .await
+            .iter()
+            .find(|((id, _), c)| id == inst_id && c.is_fresh() && c.supports_native_goal.is_some())
+            .and_then(|(_, c)| c.supports_native_goal);
+        CachedCommands {
+            at: Instant::now(),
+            commands: Vec::new(),
+            supports_native_goal: fallback_goal,
+        }
+    }
+
     async fn try_cached_catalog(
         &self,
         inst_id: &str,
@@ -918,22 +935,9 @@ impl Antigravity {
         if !need_commands {
             // 用户要求提升设置页切换实例读取速度：仅需模型/能力目录（如设置页或额度视图，cwd 常为空）时，
             // 只要 `self.catalogs` 在 5 分钟有效期内就直接命中，不再因 `(inst_id, "")` 缺少斜杠命令缓存而穿透重起 ACP。
-            let fallback_goal = self
-                .command_catalogs
-                .lock()
-                .await
-                .iter()
-                .find(|((id, _), c)| {
-                    id == inst_id && c.is_fresh() && c.supports_native_goal.is_some()
-                })
-                .and_then(|(_, c)| c.supports_native_goal);
             return Some((
                 cached,
-                CachedCommands {
-                    at: Instant::now(),
-                    commands: Vec::new(),
-                    supports_native_goal: fallback_goal,
-                },
+                self.fallback_cached_commands_for_instance(inst_id).await,
             ));
         }
         None
@@ -1269,6 +1273,47 @@ impl Antigravity {
         self.side_support.lock().await.get(&inst_id).copied()
     }
 
+    /// 更新指定已落盘会话的单项原生能力标记，并在值发生变化时广播 `thread/settings/updated`。
+    async fn update_conversation_native_capability(
+        &self,
+        thread_id: Option<&str>,
+        capability_key: &'static str,
+        supported: bool,
+        field: impl FnOnce(&mut Conversation) -> &mut Option<bool>,
+    ) {
+        let Some(tid) =
+            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
+        else {
+            return;
+        };
+        let changed = {
+            let mut saved = self.saved.lock().await;
+            if let Some(conv) = saved
+                .conversations
+                .get_mut(tid)
+                .filter(|c| c.can_accept_runtime_write())
+            {
+                let slot = field(conv);
+                let changed = *slot != Some(supported);
+                *slot = Some(supported);
+                changed
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.publish(json!({
+                "method": "thread/settings/updated",
+                "params": {
+                    "threadId": tid,
+                    "nativeCapabilities": {
+                        capability_key: supported,
+                    }
+                }
+            }));
+        }
+    }
+
     pub(super) async fn record_fork_support(
         &self,
         instance_id: &str,
@@ -1282,35 +1327,10 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_session_fork = supported)
             .await;
-        if let Some(tid) =
-            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
-        {
-            let changed = {
-                let mut saved = self.saved.lock().await;
-                if let Some(conv) = saved
-                    .conversations
-                    .get_mut(tid)
-                    .filter(|c| c.can_accept_runtime_write())
-                {
-                    let changed = conv.supports_native_fork != Some(supported);
-                    conv.supports_native_fork = Some(supported);
-                    changed
-                } else {
-                    false
-                }
-            };
-            if changed {
-                self.publish(json!({
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": tid,
-                        "nativeCapabilities": {
-                            "fork": supported,
-                        }
-                    }
-                }));
-            }
-        }
+        self.update_conversation_native_capability(thread_id, "fork", supported, |conv| {
+            &mut conv.supports_native_fork
+        })
+        .await;
     }
 
     pub(super) async fn record_fork_history_support(
@@ -1326,35 +1346,10 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_fork_history = supported)
             .await;
-        if let Some(tid) =
-            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
-        {
-            let changed = {
-                let mut saved = self.saved.lock().await;
-                if let Some(conv) = saved
-                    .conversations
-                    .get_mut(tid)
-                    .filter(|c| c.can_accept_runtime_write())
-                {
-                    let changed = conv.supports_native_fork_history != Some(supported);
-                    conv.supports_native_fork_history = Some(supported);
-                    changed
-                } else {
-                    false
-                }
-            };
-            if changed {
-                self.publish(json!({
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": tid,
-                        "nativeCapabilities": {
-                            "forkHistory": supported,
-                        }
-                    }
-                }));
-            }
-        }
+        self.update_conversation_native_capability(thread_id, "forkHistory", supported, |conv| {
+            &mut conv.supports_native_fork_history
+        })
+        .await;
     }
 
     pub(super) async fn record_side_support(
@@ -1370,35 +1365,10 @@ impl Antigravity {
         self.catalog_store
             .mutate_in_place(instance_id, |cat| cat.supports_side_threads = supported)
             .await;
-        if let Some(tid) =
-            thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-"))
-        {
-            let changed = {
-                let mut saved = self.saved.lock().await;
-                if let Some(conv) = saved
-                    .conversations
-                    .get_mut(tid)
-                    .filter(|c| c.can_accept_runtime_write())
-                {
-                    let changed = conv.supports_native_side != Some(supported);
-                    conv.supports_native_side = Some(supported);
-                    changed
-                } else {
-                    false
-                }
-            };
-            if changed {
-                self.publish(json!({
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": tid,
-                        "nativeCapabilities": {
-                            "side": supported,
-                        }
-                    }
-                }));
-            }
-        }
+        self.update_conversation_native_capability(thread_id, "side", supported, |conv| {
+            &mut conv.supports_native_side
+        })
+        .await;
     }
 
     /// 判定目标实例在指定工作区 `cwd` 下是否确认支持原生 `/goal`：
@@ -1467,22 +1437,9 @@ impl Antigravity {
                     if needs_refresh {
                         self.refresh_models_in_background(&config);
                     }
-                    let fallback_goal = self
-                        .command_catalogs
-                        .lock()
-                        .await
-                        .iter()
-                        .find(|((id, _), c)| {
-                            id == &inst_id && c.is_fresh() && c.supports_native_goal.is_some()
-                        })
-                        .and_then(|(_, c)| c.supports_native_goal);
                     (
                         cat,
-                        CachedCommands {
-                            at: Instant::now(),
-                            commands: Vec::new(),
-                            supports_native_goal: fallback_goal,
-                        },
+                        self.fallback_cached_commands_for_instance(&inst_id).await,
                     )
                 } else {
                     self.probe_catalog_with_options(&config, cwd, false, false)
@@ -2434,5 +2391,100 @@ impl Antigravity {
             return None;
         };
         crate::preferences::wsl_path(&config.distribution, &fallback_home).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_conv(id: &str, deleted: bool) -> Conversation {
+        let mut saved = SavedStore::default();
+        assert!(Antigravity::merge_discovered_session(
+            &mut saved,
+            &EnvConfig::default(),
+            &json!({
+                "sessionId": id,
+                "cwd": "/work/project",
+                "title": "能力测试会话",
+                "updatedAt": "2026-12-14T00:00:00Z",
+            }),
+            &json!({}),
+        ));
+        let mut conv = saved
+            .conversations
+            .remove(&format!("antigravity-{id}"))
+            .unwrap();
+        conv.deleted = deleted;
+        conv
+    }
+
+    #[tokio::test]
+    async fn update_conversation_native_capability_updates_fields_and_publishes_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::open_for_test(dir.path()).unwrap();
+        let active_id = "antigravity-cap-active";
+        let deleted_id = "antigravity-cap-deleted";
+        {
+            let mut saved = ag.saved.lock().await;
+            saved
+                .conversations
+                .insert(active_id.into(), sample_conv("cap-active", false));
+            saved
+                .conversations
+                .insert(deleted_id.into(), sample_conv("cap-deleted", true));
+        }
+
+        // 无效/待定/已删除会话均不修改也不广播。
+        for skipped in [
+            None,
+            Some(""),
+            Some("antigravity-pending-1"),
+            Some(deleted_id),
+        ] {
+            ag.record_fork_support("inst-local", skipped, true).await;
+        }
+        assert!(ag.published_events.lock().unwrap().is_empty());
+        assert_eq!(
+            ag.saved.lock().await.conversations[deleted_id].supports_native_fork,
+            None
+        );
+
+        let cases: [(&str, bool, usize); 6] = [
+            ("fork", true, 1),
+            ("fork", true, 1),
+            ("forkHistory", false, 2),
+            ("forkHistory", false, 2),
+            ("side", true, 3),
+            ("side", false, 4),
+        ];
+        for (key, value, expected_events) in cases {
+            match key {
+                "fork" => {
+                    ag.record_fork_support("inst-local", Some(active_id), value)
+                        .await
+                }
+                "forkHistory" => {
+                    ag.record_fork_history_support("inst-local", Some(active_id), value)
+                        .await
+                }
+                "side" => {
+                    ag.record_side_support("inst-local", Some(active_id), value)
+                        .await
+                }
+                _ => unreachable!(),
+            }
+            let events = ag.published_events.lock().unwrap();
+            assert_eq!(events.len(), expected_events);
+            let last = events.last().unwrap();
+            assert_eq!(last["method"], "thread/settings/updated");
+            assert_eq!(last["params"]["threadId"], active_id);
+            assert_eq!(last["params"]["nativeCapabilities"][key], value);
+        }
+        let saved = ag.saved.lock().await;
+        let conv = &saved.conversations[active_id];
+        assert_eq!(conv.supports_native_fork, Some(true));
+        assert_eq!(conv.supports_native_fork_history, Some(false));
+        assert_eq!(conv.supports_native_side, Some(false));
     }
 }
