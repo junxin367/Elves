@@ -6549,6 +6549,9 @@ test("[ARCH-R45 r45-16-2] drafts.js::purgeSubmittedDraftPersistence 表驱动校
       storageWrites += 1;
       origSetItem(k, v);
     };
+    const removeRecovery = async (scope, kind, id) => {
+      idbRemovals.push([scope, kind, id]);
+    };
     await withHarnessMocks(
       mockModules(
         [
@@ -6571,24 +6574,10 @@ test("[ARCH-R45 r45-16-2] drafts.js::purgeSubmittedDraftPersistence 表驱动校
         {
           coreState: { session: { device: { id: "dev-1" } } },
           capabilities: { privateInputScope: () => "scope-1" },
-          stores: {
-            recoveryStore: {
-              remove: async (scope, kind, id) => {
-                idbRemovals.push([scope, kind, id]);
-              },
-              put: asyncNoop,
-            },
-          },
+          stores: { recoveryStore: { remove: removeRecovery, put: asyncNoop } },
           promptEditor: {
             sameSkills: (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []),
             serializeComposerPromptParts: text => ({ prompt: text, inlineQuotesWithRanges: [] }),
-          },
-          model: {
-            MAX_INLINE_QUOTES: 8,
-            normalizeInlineQuoteEntry: () => null,
-            sameInlineQuotesList: () => true,
-            sameQuotesList: () => true,
-            serializeQuotesPayload: () => [],
           },
         },
       ),

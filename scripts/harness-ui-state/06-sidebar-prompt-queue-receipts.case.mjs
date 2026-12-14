@@ -6587,6 +6587,11 @@ test("settleFailedPendingReceipt 表驱动：草稿恢复、AGY 引导保留、�
     const savedClears = [];
     const retryCalls = [];
     const noticeCalls = [];
+    const recoverFailedInput = async () => {
+      recoverCalls += 1;
+      if (c.failRecover) throw new Error("恢复失败");
+      if (c.replaceOwnDuringRecover) activeRec = { id: "rec-1", replaced: true };
+    };
     const loader = loadFixture(
       [
         "coreActions",
@@ -6603,6 +6608,7 @@ test("settleFailedPendingReceipt 表驱动：草稿恢复、AGY 引导保留、�
         "composerSubmission",
         "goalState",
         "queue",
+        "queueState",
         "queuedEditRecovery",
         "queuedEdit",
         "sentDisplay",
@@ -6610,37 +6616,15 @@ test("settleFailedPendingReceipt 表驱动：草稿恢复、AGY 引导保留、�
         "listState",
       ],
       {
-        messageEdit: {
-          editingMessage: { threadId: "t-1" },
-        },
-        queueState: {
-          pendingSteer: null,
-          queuedEditActions: new Set(),
-          queuedEditById: () => null,
-          setPendingSteer: () => {},
-        },
+        messageEdit: { editingMessage: { threadId: "t-1" } },
         recoveryStore: { recoveryStorageMessage: () => "" },
         pendingStore: {
           savePending: (next, rec) => {
             if (next === null) savedClears.push(rec);
           },
         },
-        draftRestore: {
-          clearSubmittedDraft: () => {},
-          restorePrivateInputs: () => {},
-          recoverFailedInput: async () => {
-            recoverCalls += 1;
-            if (c.failRecover) throw new Error("恢复失败");
-            if (c.replaceOwnDuringRecover) activeRec = { id: "rec-1", replaced: true };
-          },
-        },
-        receiptContext: {
-          beginReceiptActivity: () => {},
-          captureReceiptOwner: () => null,
-          receiptInView: () => true,
-          receiptNotice: (...args) => noticeCalls.push(args),
-          receiptSurface: () => "main",
-        },
+        draftRestore: { recoverFailedInput },
+        receiptContext: { receiptInView: () => true, receiptNotice: (...args) => noticeCalls.push(args) },
         receiptRegistry: {
           receiptById: id => (activeRec?.id === id ? activeRec : null),
           reserveReceipt: () => () => {},

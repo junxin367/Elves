@@ -332,7 +332,7 @@ const modules = {
       renderClaudeControlNotices: noop,
     }),
   ],
-  catalogResource: ["features/composer/catalog-resource.js"],
+  catalogResource: ["features/composer/catalog-resource.js", () => ({ awaitCatalogReplacement: async p => p, filterModelUltraReasoningEfforts: list => list })],
   claudeUsage: [
     "features/composer/claude-usage.js",
     () => ({
@@ -1414,6 +1414,7 @@ const modules = {
       setEditingQueuedMessage: noop,
       pendingSteer: null,
       queuedActionBusy: new Set(),
+      queuedEditActions: new Set(),
       syncEditableMessageMetadata: noop,
       queueDrag: null,
       sanitizeQueuedEdit: value => value,
