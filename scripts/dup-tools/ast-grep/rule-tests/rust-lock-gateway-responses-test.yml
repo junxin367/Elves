@@ -1,0 +1,8 @@
+id: rust-lock-gateway-responses
+valid:
+  - 'fn parse(ann: &Value) -> Option<IrCitation> { decode_url_citation_annotation(ann) }'
+  - 'fn decode_url_citation_annotation_helper() {}'
+invalid:
+  - 'fn decode_url_citation_annotation(ann: &Value) -> Option<IrCitation> { None }'
+  - 'pub(crate) fn decode_url_citation_annotation(ann: &Value) -> Option<IrCitation> { None }'
+  - 'fn outer() { fn decode_url_citation_annotation(ann: &Value) -> Option<IrCitation> { None } }'

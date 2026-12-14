@@ -157,6 +157,28 @@ enum GenMatch<'a> {
     Ineligible(&'a Key),
 }
 
+fn apply_gen_match<'a>(
+    hit: GenMatch<'a>,
+    index: i64,
+    paired: &mut HashMap<&'a Key, (u64, u64)>,
+    ineligible: &mut HashSet<&'a Key>,
+    locations: &mut HashMap<Key, i64>,
+) {
+    match hit {
+        GenMatch::Paired(k, us, first_us) => {
+            ineligible.remove(k);
+            paired.insert(k, (us, first_us));
+            locations.insert(k.clone(), index);
+        }
+        GenMatch::Ineligible(k) => {
+            if !paired.contains_key(k) {
+                ineligible.insert(k);
+                locations.insert(k.clone(), index);
+            }
+        }
+    }
+}
+
 fn paired_generation<'a>(data: &[u8], keys: &'a BTreeMap<u64, Key>) -> Option<GenMatch<'a>> {
     let g = Generation::decode(data).ok()?;
     let mut candidates = g.indices.iter().filter_map(|i| keys.get(&u64::from(*i)));
@@ -986,19 +1008,7 @@ fn read_paired_with_state(
             .ok()?
             && let Some(hit) = paired_generation(&data, &keys)
         {
-            match hit {
-                GenMatch::Paired(k, us, first_us) => {
-                    ineligible.remove(k);
-                    paired.insert(k, (us, first_us));
-                    locations.insert(k.clone(), index);
-                }
-                GenMatch::Ineligible(k) => {
-                    if !paired.contains_key(k) {
-                        ineligible.insert(k);
-                        locations.insert(k.clone(), index);
-                    }
-                }
-            }
+            apply_gen_match(hit, index, &mut paired, &mut ineligible, &mut locations);
         }
     }
     // 其余只查实际 gen.step_indices；冷读有界，不能用数组位置或下一步的开始时间补缺。
@@ -1027,19 +1037,7 @@ fn read_paired_with_state(
                 break;
             }
             if let Some(hit) = paired_generation(&data, &keys) {
-                match hit {
-                    GenMatch::Paired(k, us, first_us) => {
-                        ineligible.remove(k);
-                        paired.insert(k, (us, first_us));
-                        locations.insert(k.clone(), index);
-                    }
-                    GenMatch::Ineligible(k) => {
-                        if !paired.contains_key(k) {
-                            ineligible.insert(k);
-                            locations.insert(k.clone(), index);
-                        }
-                    }
-                }
+                apply_gen_match(hit, index, &mut paired, &mut ineligible, &mut locations);
             }
             if paired.len() + ineligible.len() == keys.len() {
                 break;

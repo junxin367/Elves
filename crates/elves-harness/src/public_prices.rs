@@ -342,6 +342,40 @@ fn format_context_suffix(threshold: u64) -> String {
     }
 }
 
+fn insert_models_dev_context_tiers<F>(
+    dst: &mut Map<String, Value>,
+    cost_obj: &Map<String, Value>,
+    extra_suffix: &str,
+    mut insert_block: F,
+) -> bool
+where
+    F: FnMut(&mut Map<String, Value>, &Map<String, Value>, &str),
+{
+    let Some(tiers) = cost_obj.get("tiers").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut applied = false;
+    for tier in tiers {
+        if tier.pointer("/tier/type").and_then(Value::as_str) != Some("context") {
+            continue;
+        }
+        let Some(size) = tier
+            .pointer("/tier/size")
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0)
+        else {
+            continue;
+        };
+        if let Some(obj) = tier.as_object() {
+            let mut suffix = format_context_suffix(size);
+            suffix.push_str(extra_suffix);
+            insert_block(dst, obj, &suffix);
+            applied = true;
+        }
+    }
+    applied
+}
+
 fn sanitize_price_row(name: &str, row: &Value) -> Option<Map<String, Value>> {
     if name.trim().is_empty() || name.len() > 256 {
         return None;
@@ -455,26 +489,7 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
             }
         };
     insert_cost_block(&mut row, cost, "");
-    let mut has_tiers = false;
-    if let Some(tiers) = cost.get("tiers").and_then(Value::as_array) {
-        for tier in tiers {
-            if tier.pointer("/tier/type").and_then(Value::as_str) != Some("context") {
-                continue;
-            }
-            let Some(size) = tier
-                .pointer("/tier/size")
-                .and_then(Value::as_u64)
-                .filter(|&s| s > 0)
-            else {
-                continue;
-            };
-            if let Some(obj) = tier.as_object() {
-                let suffix = format_context_suffix(size);
-                insert_cost_block(&mut row, obj, &suffix);
-                has_tiers = true;
-            }
-        }
-    }
+    let has_tiers = insert_models_dev_context_tiers(&mut row, cost, "", &insert_cost_block);
     // 新版 models.dev 会把 272k 阶梯镜像写入旧键 context_over_200k；仅在缺少 tiers 时采用旧键。
     if !has_tiers && let Some(over) = cost.get("context_over_200k").and_then(Value::as_object) {
         insert_cost_block(&mut row, over, "_above_200k_tokens");
@@ -506,25 +521,12 @@ fn parse_models_dev_row(entry: &Value) -> Option<Map<String, Value>> {
             };
             if let Some(tier_suffix) = tier_suffix {
                 insert_cost_block(&mut row, mode_cost, tier_suffix);
-                if let Some(mode_tiers) = mode_cost.get("tiers").and_then(Value::as_array) {
-                    for tier in mode_tiers {
-                        if tier.pointer("/tier/type").and_then(Value::as_str) != Some("context") {
-                            continue;
-                        }
-                        let Some(size) = tier
-                            .pointer("/tier/size")
-                            .and_then(Value::as_u64)
-                            .filter(|&s| s > 0)
-                        else {
-                            continue;
-                        };
-                        if let Some(obj) = tier.as_object() {
-                            let combined =
-                                format!("{}{}", format_context_suffix(size), tier_suffix);
-                            insert_cost_block(&mut row, obj, &combined);
-                        }
-                    }
-                }
+                insert_models_dev_context_tiers(
+                    &mut row,
+                    mode_cost,
+                    tier_suffix,
+                    &insert_cost_block,
+                );
             }
             // Claude 等支持 speed=fast 且无 service_tier 的模式，在倍率一致时补记 provider_specific_entry.fast。
             if name == "fast"
@@ -1754,5 +1756,53 @@ mod tests {
             "后台读盘应已结束"
         );
         assert_eq!(*snapshot(directory.path()), models);
+    }
+
+    #[test]
+    fn insert_models_dev_context_tiers_cases() {
+        let cases: &[(&str, Value, &str, bool, &[&str])] = &[
+            ("no_tiers", json!({"input": 1}), "", false, &[]),
+            (
+                "skip_non_context_and_zero_size",
+                json!({
+                    "tiers": [
+                        {"tier": {"type": "other", "size": 200_000}, "input": 2},
+                        {"tier": {"type": "context", "size": 0}, "input": 3}
+                    ]
+                }),
+                "",
+                false,
+                &[],
+            ),
+            (
+                "base_context_suffix",
+                json!({"tiers": [{"tier": {"type": "context", "size": 272_000}, "input": 4}]}),
+                "",
+                true,
+                &["_above_272k_tokens"],
+            ),
+            (
+                "mode_tier_combined_suffix",
+                json!({"tiers": [{"tier": {"type": "context", "size": 1_000_000}, "input": 5}]}),
+                "_priority",
+                true,
+                &["_above_1m_tokens_priority"],
+            ),
+        ];
+        for (name, raw_cost, extra_suffix, expected_applied, expected_suffixes) in cases {
+            let cost_obj = raw_cost.as_object().unwrap();
+            let mut row = Map::new();
+            let mut seen = Vec::new();
+            let applied =
+                insert_models_dev_context_tiers(&mut row, cost_obj, extra_suffix, |dst, obj, s| {
+                    seen.push(s.to_owned());
+                    if let Some(v) = obj.get("input") {
+                        dst.insert(format!("input{s}"), v.clone());
+                    }
+                });
+            assert_eq!(applied, *expected_applied, "{name}");
+            let expected: Vec<String> = expected_suffixes.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(seen, expected, "{name}");
+        }
     }
 }

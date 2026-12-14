@@ -1601,19 +1601,8 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                             }
                             if let Some(anns) = block.get("annotations").and_then(Value::as_array) {
                                 for ann in anns {
-                                    if ann.get("type").and_then(Value::as_str)
-                                        == Some("url_citation")
-                                    {
-                                        if let Some(url) = ann.get("url").and_then(Value::as_str) {
-                                            parts.push(IrPart::Citation(IrCitation {
-                                                url: url.to_string(),
-                                                title: ann
-                                                    .get("title")
-                                                    .and_then(Value::as_str)
-                                                    .map(ToOwned::to_owned),
-                                                cited_text: None,
-                                            }));
-                                        }
+                                    if let Some(cit) = decode_url_citation_annotation(ann) {
+                                        parts.push(IrPart::Citation(cit));
                                     }
                                 }
                             }
@@ -1857,6 +1846,21 @@ fn build_thinking_envelope_json(
         map.insert("model".into(), json!(normalized_model_slug(model)));
     }
     Value::Object(map)
+}
+
+fn decode_url_citation_annotation(ann: &Value) -> Option<IrCitation> {
+    if ann.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return None;
+    }
+    let url = ann.get("url").and_then(Value::as_str)?;
+    Some(IrCitation {
+        url: url.to_string(),
+        title: ann
+            .get("title")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        cited_text: None,
+    })
 }
 
 fn encode_url_citation(cit: &IrCitation) -> Value {
@@ -2132,23 +2136,11 @@ impl ResponsesStreamDecoder {
                 .filter(|s| !s.is_empty())
                 .map(|s| vec![IrEvent::TextDelta(s.to_string())])
                 .unwrap_or_default(),
-            "response.output_text.annotation.added" => {
-                if let Some(ann) = value.get("annotation") {
-                    if ann.get("type").and_then(Value::as_str) == Some("url_citation") {
-                        if let Some(url) = ann.get("url").and_then(Value::as_str) {
-                            return vec![IrEvent::Citation(IrCitation {
-                                url: url.to_string(),
-                                title: ann
-                                    .get("title")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned),
-                                cited_text: None,
-                            })];
-                        }
-                    }
-                }
-                Vec::new()
-            }
+            "response.output_text.annotation.added" => value
+                .get("annotation")
+                .and_then(decode_url_citation_annotation)
+                .map(|cit| vec![IrEvent::Citation(cit)])
+                .unwrap_or_default(),
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => value
                 .get("delta")
                 .and_then(Value::as_str)
@@ -3281,5 +3273,48 @@ mod tests {
         let all_text = join_text_parts(ir.messages.iter().flat_map(|m| m.parts.iter()));
         assert!(all_text.contains("先前阶段摘要"));
         assert!(all_text.contains("继续"));
+    }
+
+    #[test]
+    fn decode_url_citation_annotation_cases() {
+        let cases: &[(&str, Value, Option<(&str, Option<&str>)>)] = &[
+            (
+                "full_url_and_title",
+                json!({"type": "url_citation", "url": "https://example.com", "title": "Example"}),
+                Some(("https://example.com", Some("Example"))),
+            ),
+            (
+                "url_without_title",
+                json!({"type": "url_citation", "url": "https://example.com"}),
+                Some(("https://example.com", None)),
+            ),
+            (
+                "non_string_title_ignored",
+                json!({"type": "url_citation", "url": "https://example.com", "title": 42}),
+                Some(("https://example.com", None)),
+            ),
+            (
+                "wrong_type",
+                json!({"type": "file_citation", "url": "https://example.com"}),
+                None,
+            ),
+            (
+                "missing_url",
+                json!({"type": "url_citation", "title": "NoUrl"}),
+                None,
+            ),
+        ];
+        for (name, input, expected) in cases {
+            let got = decode_url_citation_annotation(input);
+            match expected {
+                Some((url, title)) => {
+                    let cit = got.unwrap_or_else(|| panic!("{name}: expected Some"));
+                    assert_eq!(cit.url, *url, "{name}");
+                    assert_eq!(cit.title.as_deref(), *title, "{name}");
+                    assert_eq!(cit.cited_text, None, "{name}");
+                }
+                None => assert!(got.is_none(), "{name}: expected None"),
+            }
+        }
     }
 }

@@ -1,0 +1,10 @@
+id: rust-lock-session-metrics
+valid:
+  - 'fn run() { let _ = live_in_progress_duration_ms(turn, now, start, timestamp); }'
+  - 'fn call(m: &mut CodexSideMetrics) { m.observe_non_round_usage(usage, model, at, |_| MissingBaselineDecision::Record); }'
+  - 'fn live_in_progress_duration_ms_helper() {}'
+invalid:
+  - 'fn live_in_progress_duration_ms() -> Option<u64> { None }'
+  - 'pub(super) fn live_in_progress_duration_ms() -> Option<u64> { None }'
+  - 'fn observe_non_round_usage() {}'
+  - 'impl S { fn observe_non_round_usage(&mut self) {} }'

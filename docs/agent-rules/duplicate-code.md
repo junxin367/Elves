@@ -180,6 +180,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Windows 存活进程身份（创建时间与完整镜像路径）防 PID 复用校验与 ToolHelp 子孙进程树枚举 | `rust-lock-elves-core-process` | `crates/elves-core/src/process.rs`：`process_identity`、`descendant_process_ids` |
 | Windows 终端登录/引导信号目录 6 小时过期清理、WSL 退出信号原子写入 trap 块生成与 WSL 终端脚本参数校验构造 | `rust-lock-open-in-windows` | `crates/elves-harness/src/open_in/windows.rs`：`cleanup_stale_signal_files`、`push_wsl_exit_signal_trap_lines`、`build_wsl_terminal_script_args`（同时锁定已删除旧名 `cleanup_stale_login_signals`、`cleanup_stale_onboarding_signals` 防复活） |
 | PC 三列工作区左右推栏规划 | `js-lock-panel-push-motion` | `assets/harness/ui/panel-push-motion.js`：`planWorkspacePushTransition`（同时锁定已删除旧名 `planDesktopSidebarPush`、`planReaderPush` 防复活） |
+| Antigravity 请求计时匹配结果写回 | `rust-lock-antigravity-request-timing` | `crates/elves-harness/src/antigravity/request_timing.rs`：`apply_gen_match` |
+| 进行中轮次墙钟耗时计算与非轮次用量增量观测 | `rust-lock-session-metrics` | `crates/elves-harness/src/session_metrics.rs`：`live_in_progress_duration_ms`、`observe_non_round_usage` |
+| 公开价格表 models.dev 长上下文阶梯字段拼装 | `rust-lock-public-prices` | `crates/elves-harness/src/public_prices.rs`：`insert_models_dev_context_tiers` |
+| 协议网关 Responses url_citation 注解解码 | `rust-lock-gateway-responses` | `crates/elves-core/src/gateway/responses.rs`：`decode_url_citation_annotation` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

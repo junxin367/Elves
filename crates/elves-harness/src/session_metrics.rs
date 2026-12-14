@@ -676,19 +676,9 @@ pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
     });
     // 用户要求“本轮耗时”与“速度分母”解耦：运行中在已知实时时钟时按墙钟 now - start 计算本轮耗时，
     // 终态沿用原生 durationMs 或起止时间；它们均不是速度分母。
-    let live_duration = live_now_ms.and_then(|now| {
-        let turn = latest?;
-        // 仅对明确进行中且尚无终态耗时的轮次推进墙钟，防止已结束但缺终态时间戳的旧轮次被误算为数小时。
-        if turn["status"] != "inProgress"
-            || count(&turn["durationMs"]).is_some()
-            || timestamp(&turn["turnCompletedAtMs"]).is_some()
-            || timestamp(&turn["completedAt"]).is_some()
-        {
-            return None;
-        }
-        let start =
-            timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
-        now.checked_sub(start).filter(|&ms| ms > 0)
+    let live_duration = latest.and_then(|turn| {
+        let start = timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]));
+        live_in_progress_duration_ms(turn, live_now_ms, start, timestamp)
     });
     // 用户确认“步”为模型调用次数，“总”为当前原生会话累计；不把工具数量或子代理汇总混入。
     let mut metrics = summary(
@@ -754,6 +744,25 @@ pub(super) fn claude_at<T: std::borrow::Borrow<Value>>(
     metrics
 }
 
+/// 仅对明确进行中且尚无终态耗时的轮次按墙钟 `now - start` 计算本轮已运行耗时，
+/// 防止已结束但缺终态时间戳的旧轮次被误算为数小时；不改变速度分母口径。
+fn live_in_progress_duration_ms(
+    turn: &Value,
+    live_now_ms: Option<u64>,
+    start_ms: Option<u64>,
+    parse_completed_at: fn(&Value) -> Option<u64>,
+) -> Option<u64> {
+    let now = live_now_ms?;
+    if turn["status"] != "inProgress"
+        || count(&turn["durationMs"]).is_some()
+        || timestamp(&turn["turnCompletedAtMs"]).is_some()
+        || parse_completed_at(&turn["completedAt"]).is_some()
+    {
+        return None;
+    }
+    now.checked_sub(start_ms?).filter(|&ms| ms > 0)
+}
+
 fn codex_side_time(value: &Value) -> Option<u64> {
     timestamp(value).map(|value| {
         if value < 100_000_000_000 {
@@ -789,6 +798,14 @@ struct CodexSideRound {
     billing_incomplete: bool,
 }
 
+/// 尚未建立侧边 `native_total` 基线时的处理策略（纯行为语义）。
+enum MissingBaselineDecision {
+    /// 作为有效增量继续推进基线、累加总量、记录计费并刷新缓存过期时间。
+    Record,
+    /// 保守只写回基线并早退（不累加、不刷新缓存），按需显式标 `total_incomplete`。
+    BaselineOnly { mark_incomplete: bool },
+}
+
 impl CodexSideMetrics {
     fn record_session_billing(
         &mut self,
@@ -808,7 +825,13 @@ impl CodexSideMetrics {
         }
     }
 
-    pub(super) fn observe_standalone_compaction(&mut self, usage: &Value, model: &str, at: u64) {
+    fn observe_non_round_usage(
+        &mut self,
+        usage: &Value,
+        model: &str,
+        at: u64,
+        on_missing_baseline: impl FnOnce(u64) -> MissingBaselineDecision,
+    ) {
         let last = &usage["last"];
         let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
             count(&usage["total"]["totalTokens"]),
@@ -818,7 +841,6 @@ impl CodexSideMetrics {
         ) else {
             return;
         };
-        // 独立 /compact 不新建聊天轮次，但真实模型调用会推进原生累计；
         // 仅拦截无输入输出的纯估测帧（允许非标中转站 total != input+output 也能推进基线），
         // 避免下一正常轮次被误判为 usage gap 永久清零总计。
         if tokens == 0 || (input == 0 && output == 0) {
@@ -827,19 +849,21 @@ impl CodexSideMetrics {
         let Some(base) = native_total.checked_sub(tokens) else {
             return;
         };
+        if self.native_total.is_none()
+            && let MissingBaselineDecision::BaselineOnly { mark_incomplete } =
+                on_missing_baseline(base)
+        {
+            self.native_total = Some(native_total);
+            if mark_incomplete {
+                self.total_incomplete = true;
+            }
+            return;
+        }
         if self.native_total.is_some_and(|previous| base < previous) {
             return;
         }
         let gap = self.native_total.is_some_and(|previous| base > previous);
-        let had_baseline = self.native_total.is_some();
         self.native_total = Some(native_total);
-        // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），
-        // 无法完全排除复述父快照的可能：保守只定基线、不刷新侧边缓存倒计时并显式标 total_incomplete，
-        // 避免伪造侧边缓存倒计时或静默输出漏算压缩消耗的假完整总量。
-        if !had_baseline && base > 0 {
-            self.total_incomplete = true;
-            return;
-        }
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
         self.record_session_billing(
@@ -860,6 +884,22 @@ impl CodexSideMetrics {
             let expiry = infer_cache_expiry("responses", model, &Value::Null, last, at, previous);
             self.cache = Some((at, model.to_owned(), expiry));
         }
+    }
+
+    pub(super) fn observe_standalone_compaction(&mut self, usage: &Value, model: &str, at: u64) {
+        // 独立 /compact 不新建聊天轮次，但真实模型调用会推进原生累计；
+        // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），
+        // 无法完全排除复述父快照的可能：保守只定基线、不刷新侧边缓存倒计时并显式标 total_incomplete，
+        // 避免伪造侧边缓存倒计时或静默输出漏算压缩消耗的假完整总量。
+        self.observe_non_round_usage(usage, model, at, |base| {
+            if base > 0 {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: true,
+                }
+            } else {
+                MissingBaselineDecision::Record
+            }
+        });
     }
 
     pub(super) fn current_round_id(&self) -> Option<&str> {
@@ -876,50 +916,15 @@ impl CodexSideMetrics {
         at: u64,
         has_model_output: bool,
     ) {
-        let last = &usage["last"];
-        let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
-            count(&usage["total"]["totalTokens"]),
-            count(&last["totalTokens"]),
-            count(&last["inputTokens"]),
-            count(&last["outputTokens"]),
-        ) else {
-            return;
-        };
-        if tokens == 0 || (input == 0 && output == 0) {
-            return;
-        }
-        let Some(base) = native_total.checked_sub(tokens) else {
-            return;
-        };
-        if self.native_total.is_none() && !has_model_output {
-            self.native_total = self.native_total.max(Some(native_total));
-            return;
-        }
-        if self.native_total.is_some_and(|previous| base < previous) {
-            return;
-        }
-        let gap = self.native_total.is_some_and(|previous| base > previous);
-        self.native_total = Some(native_total);
-        self.total_incomplete |= gap;
-        self.total = self.total.saturating_add(tokens);
-        self.record_session_billing(
-            model,
-            last,
-            &usage["serviceTier"],
-            input,
-            output,
-            tokens,
-            gap,
-        );
-        if !model.is_empty() {
-            let previous = self
-                .cache
-                .as_ref()
-                .filter(|(_, name, _)| name == model)
-                .and_then(|(_, _, expiry)| *expiry);
-            let expiry = infer_cache_expiry("responses", model, &Value::Null, last, at, previous);
-            self.cache = Some((at, model.to_owned(), expiry));
-        }
+        self.observe_non_round_usage(usage, model, at, |_| {
+            if has_model_output {
+                MissingBaselineDecision::Record
+            } else {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: false,
+                }
+            }
+        });
     }
 
     pub(super) fn observe(
@@ -1035,16 +1040,7 @@ impl CodexSideMetrics {
             end.checked_sub(start?)
         });
         // 临时侧边只在明确活跃且未终态时推进本轮墙钟，不改变请求速度。
-        let live_duration = live_now_ms.and_then(|now| {
-            if turn["status"] != "inProgress"
-                || count(&turn["durationMs"]).is_some()
-                || timestamp(&turn["turnCompletedAtMs"]).is_some()
-                || codex_side_time(&turn["completedAt"]).is_some()
-            {
-                return None;
-            }
-            now.checked_sub(start?).filter(|&ms| ms > 0)
-        });
+        let live_duration = live_in_progress_duration_ms(turn, live_now_ms, start, codex_side_time);
         let first_token = first_token
             .filter(|(id, _)| id == &round.id)
             .and_then(|(_, observed)| start.and_then(|start| observed.checked_sub(start)));
@@ -1789,3 +1785,174 @@ fn read_codex_kind_with_context(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod live_and_non_round_tests {
+    use super::*;
+
+    #[test]
+    fn live_in_progress_duration_ms_cases() {
+        let cases: &[(
+            &str,
+            Value,
+            Option<u64>,
+            Option<u64>,
+            fn(&Value) -> Option<u64>,
+            Option<u64>,
+        )] = &[
+            (
+                "claude_in_progress",
+                json!({"status": "inProgress"}),
+                Some(5_000),
+                Some(1_000),
+                timestamp,
+                Some(4_000),
+            ),
+            (
+                "codex_side_in_progress",
+                json!({"status": "inProgress"}),
+                Some(61_000),
+                Some(1_000),
+                codex_side_time,
+                Some(60_000),
+            ),
+            (
+                "blocked_by_completed_at_timestamp",
+                json!({"status": "inProgress", "completedAt": "2026-11-13T00:00:05Z"}),
+                Some(10_000),
+                Some(1_000),
+                timestamp,
+                None,
+            ),
+            (
+                "blocked_by_completed_at_codex_side_seconds",
+                json!({"status": "inProgress", "completedAt": 1_700_000_000}),
+                Some(10_000),
+                Some(1_000),
+                codex_side_time,
+                None,
+            ),
+            (
+                "blocked_by_non_in_progress",
+                json!({"status": "completed"}),
+                Some(5_000),
+                Some(1_000),
+                timestamp,
+                None,
+            ),
+            (
+                "blocked_by_duration_or_turn_completed",
+                json!({"status": "inProgress", "durationMs": 50}),
+                Some(5_000),
+                Some(1_000),
+                codex_side_time,
+                None,
+            ),
+            (
+                "zero_or_missing_start_or_now",
+                json!({"status": "inProgress"}),
+                Some(1_000),
+                Some(1_000),
+                timestamp,
+                None,
+            ),
+        ];
+        for (name, turn, live_now_ms, start_ms, parser, expected) in cases {
+            assert_eq!(
+                live_in_progress_duration_ms(turn, *live_now_ms, *start_ms, *parser),
+                *expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_non_round_usage_cases() {
+        let usage = json!({
+            "total": {"inputTokens": 12_500, "outputTokens": 500, "totalTokens": 13_000},
+            "last": {"inputTokens": 2_500, "outputTokens": 500, "totalTokens": 3_000}
+        });
+        let cases: &[(&str, Option<u64>, bool, Option<u64>, u64, bool, bool)] = &[
+            // (名称, 初始基线, 是否走 StandaloneCompaction 策略, 预期 native_total, 预期 total, 预期 incomplete, 预期有缓存)
+            (
+                "standalone_no_baseline_base_gt_0",
+                None,
+                true,
+                Some(13_000),
+                0,
+                true,
+                false,
+            ),
+            (
+                "late_no_baseline_no_output",
+                None,
+                false,
+                Some(13_000),
+                0,
+                false,
+                false,
+            ),
+            (
+                "existing_baseline_contiguous",
+                Some(10_000),
+                true,
+                Some(13_000),
+                3_000,
+                false,
+                true,
+            ),
+            (
+                "existing_baseline_gap",
+                Some(9_000),
+                false,
+                Some(13_000),
+                3_000,
+                true,
+                true,
+            ),
+            (
+                "existing_baseline_stale_ignored",
+                Some(11_000),
+                true,
+                Some(11_000),
+                0,
+                false,
+                false,
+            ),
+        ];
+        for (name, init, standalone, exp_native, exp_total, exp_incomplete, exp_cache) in cases {
+            let mut m = CodexSideMetrics {
+                native_total: *init,
+                ..Default::default()
+            };
+            if *standalone {
+                m.observe_standalone_compaction(&usage, "gpt-5.4", 20_000);
+            } else {
+                m.observe_late_turn_usage(&usage, "gpt-5.4", 20_000, false);
+            }
+            assert_eq!(m.native_total, *exp_native, "{name}");
+            assert_eq!(m.total, *exp_total, "{name}");
+            assert_eq!(m.total_incomplete, *exp_incomplete, "{name}");
+            assert_eq!(m.cache.is_some(), *exp_cache, "{name}");
+        }
+
+        // 无基线直接 Record（Standalone base == 0 与 Late has_model_output == true）
+        let base_zero = json!({
+            "total": {"inputTokens": 200, "outputTokens": 100, "totalTokens": 300},
+            "last": {"inputTokens": 200, "outputTokens": 100, "totalTokens": 300}
+        });
+        let mut m0 = CodexSideMetrics::default();
+        m0.observe_standalone_compaction(&base_zero, "gpt-5.4", 10_000);
+        assert_eq!(m0.native_total, Some(300));
+        assert_eq!(m0.total, 300);
+        assert!(!m0.total_incomplete);
+        assert!(m0.cache.is_some());
+
+        let mut m1 = CodexSideMetrics::default();
+        m1.observe_late_turn_usage(&usage, "", 20_000, true);
+        assert_eq!(m1.native_total, Some(13_000));
+        assert_eq!(m1.total, 3_000);
+        assert!(!m1.total_incomplete);
+        assert!(m1.cache.is_none());
+    }
+}
