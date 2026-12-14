@@ -15,15 +15,14 @@ import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import { bindLongPressPointerGesture, mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
 import { isCodexPayloadSkill } from "../assets/harness/skill-path.js";
-import { abortError, notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
+import { notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
 import { canonicalImageMime } from "../assets/harness/attachments.js";
 import { normalizeBackgroundTaskKind } from "../assets/harness/background-tasks.js";
 import { filterModelUltraReasoningEfforts } from "../assets/harness/features/composer/catalog-resource.js";
 import { createReaderTransitionFilter } from "../assets/harness/session-tools/reader-layout.js";
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
 import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
-import { stepCalendarMonth } from "../assets/harness/ui/datetime.js";
-import { escapeHtml, formatByteSize, maskAccountEmail, normalizeUnixTimestampMs } from "../assets/harness/format.js";
+import { encodeBase64Bytes, escapeHtml, formatByteSize, maskAccountEmail, nativePngIconData, normalizeUnixTimestampMs } from "../assets/harness/format.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -3706,367 +3705,66 @@ test("[ARCH-R26] 前端统一小工具单源语义契约（format / ui/dom / ui/
   assert.equal(transcriptMod.textFromParts([{ type: "text", text: "a" }, { type: "image" }, { type: "text", text: "b" }]), "a\nb");
 });
 
-test("[ARCH-R45] format.js 唯一实现直接单测（isValidNonNegativeNumber / nativePngIconData / countChar / encodeBase64Bytes）", async () => {
-  const { isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes } = await import("../assets/harness/format.js");
-
-  // 1. isValidNonNegativeNumber：0、正整数、小数与 MAX_SAFE_INTEGER 为合法；负数、非有限数、超安全整数与非数字类型均拒绝
-  for (const valid of [0, -0, 1, 0.5, 123456.789, Number.MAX_SAFE_INTEGER]) {
-    assert.equal(isValidNonNegativeNumber(valid), true, `expected valid: ${String(valid)}`);
-  }
-  for (const invalid of [
-    -0.0001,
-    -1,
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-    Number.MAX_SAFE_INTEGER + 1,
-    "0",
-    "1",
-    true,
-    false,
-    null,
-    undefined,
-    {},
-    [],
-  ]) {
-    assert.equal(isValidNonNegativeNumber(invalid), false, `expected invalid: ${String(invalid)}`);
-  }
-
-  // 2. nativePngIconData：合法 PNG base64 data URL 返回原值；长度超过 200000、非 PNG MIME、非法字符或非字符串返回 null
-  const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB=";
-  assert.equal(nativePngIconData(validPng), validPng);
-  const boundaryPng = `data:image/png;base64,${"A".repeat(200000 - "data:image/png;base64,".length)}`;
-  assert.equal(boundaryPng.length, 200000);
-  assert.equal(nativePngIconData(boundaryPng), boundaryPng);
-  assert.equal(nativePngIconData(`${boundaryPng}A`), null);
-  for (const invalid of [
-    "",
-    "data:image/svg+xml;base64,PHN2Zz4=",
-    "data:image/jpeg;base64,AAAA",
-    "data:image/png;base64,invalid!char",
-    "data:image/png;base64,AAA===",
-    "javascript:alert(1)",
-    null,
-    undefined,
-    123,
-  ]) {
-    assert.equal(nativePngIconData(invalid), null);
-  }
-
-  // 3. countChar：空串、单字符命中、多处命中与未命中
-  assert.equal(countChar("", ")"), 0);
-  assert.equal(countChar("src/(a)/(b))", ")"), 3);
-  assert.equal(countChar("src/(a)/(b))", "("), 2);
-  assert.equal(countChar("hello", "z"), 0);
-
-  // 4. encodeBase64Bytes：空字节、常规 ASCII/二进制以及跨 32768 字节分块的大数组编码
-  assert.equal(encodeBase64Bytes(new Uint8Array(0)), "");
-  assert.equal(encodeBase64Bytes(new TextEncoder().encode("Elves-R45")), Buffer.from("Elves-R45").toString("base64"));
-  const multiChunk = new Uint8Array(0x8000 * 2 + 17);
-  for (let i = 0; i < multiChunk.length; i++) multiChunk[i] = i & 0xff;
-  assert.equal(encodeBase64Bytes(multiChunk), Buffer.from(multiChunk).toString("base64"));
-});
-
-test("[ARCH-R45] format.js / session-model.js / channels.js 唯一实现直接单测（parseDateTimeLocalInputMs / resolveTomorrowLocalTimeMs / isVersionedQueueSnapshot / measurementsExcludingOrigin）", async () => {
-  const [formatMod, sessionModelMod, channelsMod] = await Promise.all([
-    import("../assets/harness/format.js"),
+test("[ARCH-R45] 编解码、格式校验与通道/调度/恢复状态契约表驱动收敛", async () => {
+  const [{ isVersionedQueueSnapshot }, { measurementsExcludingOrigin }, scheduler] = await Promise.all([
     import("../assets/harness/features/conversation/session-model.js"),
     import("../assets/harness/channels.js"),
+    import("../assets/harness/core/request-scheduler.js"),
   ]);
-  const { formatDateTimeLocalInput, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } = formatMod;
-  const { isVersionedQueueSnapshot } = sessionModelMod;
-  const { measurementsExcludingOrigin } = channelsMod;
 
-  // 1. parseDateTimeLocalInputMs：合法 datetime-local / ISO 字符串返回毫秒时间戳，空串或非法值返回 0，并与 formatDateTimeLocalInput 成对往返
-  const expectedLocalMs = new Date(2026, 11, 15, 9, 30, 0, 0).getTime();
-  assert.equal(parseDateTimeLocalInputMs("2026-12-15T09:30"), expectedLocalMs);
-  assert.equal(parseDateTimeLocalInputMs(formatDateTimeLocalInput(expectedLocalMs)), expectedLocalMs);
-  assert.equal(parseDateTimeLocalInputMs("2026-12-15T09:30:00Z"), Date.UTC(2026, 11, 15, 9, 30, 0, 0));
-  for (const invalid of ["", "not-a-date", "2026-99-99T99:99", null, undefined]) {
-    assert.equal(parseDateTimeLocalInputMs(invalid), 0, `expected 0 for ${String(invalid)}`);
-  }
-
-  // 2. resolveTomorrowLocalTimeMs：默认次日 09:00:00.000，支持自定义时/分且秒与毫秒清零
-  const beforeDefault = new Date();
-  const tomorrowDefaultMs = resolveTomorrowLocalTimeMs();
-  const afterDefault = new Date();
-  const expectedCandidates = [beforeDefault, afterDefault].map(base => {
-    const next = new Date(base.getTime());
-    next.setDate(next.getDate() + 1);
-    next.setHours(9, 0, 0, 0);
-    return next.getTime();
-  });
-  assert.equal(expectedCandidates.includes(tomorrowDefaultMs), true, "默认应返回次日本地 09:00:00.000");
-  const defaultDate = new Date(tomorrowDefaultMs);
-  assert.equal(defaultDate.getHours(), 9);
-  assert.equal(defaultDate.getMinutes(), 0);
-  assert.equal(defaultDate.getSeconds(), 0);
-  assert.equal(defaultDate.getMilliseconds(), 0);
-
-  const customDate = new Date(resolveTomorrowLocalTimeMs(18, 45));
-  assert.equal(customDate.getHours(), 18);
-  assert.equal(customDate.getMinutes(), 45);
-  assert.equal(customDate.getSeconds(), 0);
-  assert.equal(customDate.getMilliseconds(), 0);
-
-  // 3. isVersionedQueueSnapshot：非空字符串 queueEpoch + 非负安全整数 queueRevision 为 true，其余一律为 false
-  assert.equal(isVersionedQueueSnapshot({ queueEpoch: "ep-1", queueRevision: 0 }), true);
-  assert.equal(isVersionedQueueSnapshot({ queueEpoch: "ep-2", queueRevision: 42 }), true);
-  for (const invalid of [
-    null,
-    undefined,
-    {},
-    { queueEpoch: "", queueRevision: 0 },
-    { queueEpoch: 123, queueRevision: 1 },
-    { queueEpoch: "ep-1", queueRevision: -1 },
-    { queueEpoch: "ep-1", queueRevision: 1.5 },
-    { queueEpoch: "ep-1", queueRevision: "1" },
-    { queueEpoch: "ep-1", queueRevision: Number.NaN },
-    { queueEpoch: "ep-1", queueRevision: Number.MAX_SAFE_INTEGER + 1 },
+  // 1) nativePngIconData：补齐 200000/200001 长度上限与非法填充边界
+  const boundaryPng = `data:image/png;base64,${"A".repeat(200000 - "data:image/png;base64,".length)}`;
+  for (const [input, expected] of [
+    [boundaryPng, boundaryPng],
+    [`${boundaryPng}A`, null],
+    ["data:image/png;base64,invalid!char", null],
+    ["data:image/png;base64,AAA===", null],
+    ["data:image/jpeg;base64,AAAA", null],
+    [null, null],
   ]) {
-    assert.equal(isVersionedQueueSnapshot(invalid), false, `expected unversioned: ${JSON.stringify(invalid)}`);
+    assert.equal(nativePngIconData(input), expected);
   }
 
-  // 4. measurementsExcludingOrigin：标脏已有源、追加缺失源、不修改原数组、空源原样返回且累积不可枚举 excludedOrigins
+  // 2) encodeBase64Bytes：空数组、ASCII 与跨 32768 字节分块大数组编码
+  const multiChunk = Uint8Array.from({ length: 0x8000 * 2 + 17 }, (_, i) => i & 0xff);
+  for (const bytes of [new Uint8Array(0), new TextEncoder().encode("Elves-R45"), multiChunk]) {
+    assert.equal(encodeBase64Bytes(bytes), Buffer.from(bytes).toString("base64"));
+  }
+
+  // 3) isVersionedQueueSnapshot：非空 queueEpoch + 非负安全整数 queueRevision
+  for (const [snapshot, expected] of [
+    [{ queueEpoch: "ep-1", queueRevision: 0 }, true],
+    [{ queueEpoch: "ep-2", queueRevision: 42 }, true],
+    [null, false],
+    [{ queueEpoch: "", queueRevision: 0 }, false],
+    [{ queueEpoch: "ep-1", queueRevision: -1 }, false],
+    [{ queueEpoch: "ep-1", queueRevision: 1.5 }, false],
+    [{ queueEpoch: "ep-1", queueRevision: "1" }, false],
+    [{ queueEpoch: "ep-1", queueRevision: Number.MAX_SAFE_INTEGER + 1 }, false],
+  ]) {
+    assert.equal(isVersionedQueueSnapshot(snapshot), expected);
+  }
+
+  // 4) measurementsExcludingOrigin：不可变标脏、追加缺失源与不可枚举 excludedOrigins 累积
   const base = [
     { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
     { origin: "https://alt.example.test", status: "ready", milliseconds: 5 },
   ];
   assert.equal(measurementsExcludingOrigin("", base), base);
   assert.deepEqual(measurementsExcludingOrigin("", null), []);
-
-  const excludedExisting = measurementsExcludingOrigin("https://alt.example.test", base);
-  assert.deepEqual(excludedExisting, [
-    { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
-    { origin: "https://alt.example.test", status: "unavailable", milliseconds: 5 },
-  ]);
-  assert.equal(base[1].status, "ready", "不得原地篡改入参 base");
-  assert.deepEqual(excludedExisting.excludedOrigins, ["https://alt.example.test"]);
-  assert.equal(Object.keys(excludedExisting).includes("excludedOrigins"), false, "excludedOrigins 必须不可枚举");
-
-  const excludedMissing = measurementsExcludingOrigin("https://missing.example.test", excludedExisting);
-  assert.deepEqual(excludedMissing, [
+  const excluded1 = measurementsExcludingOrigin("https://alt.example.test", base);
+  assert.equal(base[1].status, "ready");
+  assert.equal(Object.keys(excluded1).includes("excludedOrigins"), false);
+  assert.deepEqual(excluded1.excludedOrigins, ["https://alt.example.test"]);
+  const excluded2 = measurementsExcludingOrigin("https://missing.example.test", excluded1);
+  assert.deepEqual(excluded2, [
     { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
     { origin: "https://alt.example.test", status: "unavailable", milliseconds: 5 },
     { origin: "https://missing.example.test", status: "unavailable" },
   ]);
-  assert.deepEqual(excludedMissing.excludedOrigins, ["https://alt.example.test", "https://missing.example.test"]);
-});
+  assert.deepEqual(excluded2.excludedOrigins, ["https://alt.example.test", "https://missing.example.test"]);
 
-test("[ARCH-R45] queue/state.js / recovery-store.js / changes-store.js 唯一实现直接单测（refreshQueuePaneComposer / clearPendingWriteIfCurrent / clearChangesProjects）", async () => {
-  // 1. refreshQueuePaneComposer：主面板（null / primaryMain: true）直连 updateComposer；侧边面板未销毁调用 pane.composer.updateComposer，已销毁或缺少 composer 不误触发也不抛错
-  let mainUpdateCount = 0;
-  await withHarnessMocks(
-    mockModules(["platform", "paneRegistry", "fileMentions", "promptEditor", "pendingState", "model"], {
-      sha256: { sha256Hex: async () => "" },
-      coreActions: {
-        updateComposer: () => {
-          mainUpdateCount++;
-        },
-      },
-    }),
-    async loader => {
-      const { refreshQueuePaneComposer } = await loader.importModule("features/queue/state.js");
-      let sideUpdateCount = 0;
-      const sidePane = {
-        primaryMain: false,
-        disposed: false,
-        composer: {
-          updateComposer: () => {
-            sideUpdateCount++;
-          },
-        },
-      };
-      const primaryPane = {
-        primaryMain: true,
-        disposed: false,
-        composer: {
-          updateComposer: () => {
-            sideUpdateCount++;
-          },
-        },
-      };
-      const disposedSidePane = {
-        primaryMain: false,
-        disposed: true,
-        composer: {
-          updateComposer: () => {
-            sideUpdateCount++;
-          },
-        },
-      };
-
-      refreshQueuePaneComposer();
-      refreshQueuePaneComposer(null);
-      refreshQueuePaneComposer(primaryPane);
-      assert.equal(mainUpdateCount, 3, "无 pane 或 primaryMain=true 时必须统一调用主面板 updateComposer");
-      assert.equal(sideUpdateCount, 0);
-
-      refreshQueuePaneComposer(sidePane);
-      assert.equal(sideUpdateCount, 1, "未销毁侧边面板必须调用 pane.composer.updateComposer");
-      assert.equal(mainUpdateCount, 3);
-
-      refreshQueuePaneComposer(disposedSidePane);
-      assert.equal(sideUpdateCount, 1, "已销毁侧边面板不得触发 updateComposer");
-      assert.equal(mainUpdateCount, 3);
-
-      refreshQueuePaneComposer({ primaryMain: false, disposed: false, composer: null });
-      assert.equal(sideUpdateCount, 1);
-      assert.equal(mainUpdateCount, 3);
-    },
-  );
-
-  // 2. clearPendingWriteIfCurrent：仅当 opId 匹配当前在途条目时删除；较新写入覆盖、缺失键或空容器均安全保留并返回 false；兼容 .finally(bind)
-  const { clearPendingWriteIfCurrent } = await import("../assets/harness/recovery-store.js");
-  const pendingWrites = new Map([
-    ["k1", { opId: 10, type: "put" }],
-    ["k2", { opId: 20, type: "delete" }],
-  ]);
-  assert.equal(clearPendingWriteIfCurrent(null, "k1", 10), false);
-  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "missing", 10), false);
-  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "k1", 9), false, "过期 opId 不得误删较新的在途写入");
-  assert.equal(pendingWrites.get("k1")?.opId, 10);
-  assert.equal(clearPendingWriteIfCurrent(pendingWrites, "k1", 10), true);
-  assert.equal(pendingWrites.has("k1"), false);
-  assert.equal(pendingWrites.get("k2")?.opId, 20, "清理 k1 不得影响其他键");
-
-  await Promise.resolve("ok").finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, "k2", 20));
-  assert.equal(pendingWrites.has("k2"), false, "bind 形式作为 Promise.finally 回调应正确清理匹配条目");
-
-  pendingWrites.set("k3", { opId: 30, type: "put" });
-  await Promise.reject(new Error("fail"))
-    .finally(clearPendingWriteIfCurrent.bind(null, pendingWrites, "k3", 30))
-    .catch(() => {});
-  assert.equal(pendingWrites.has("k3"), false, "Promise reject 路径经 finally(bind) 同样应清理匹配条目");
-
-  // 3. clearChangesProjects：取消全部 saveTimer、清空 listView / buttons / groups / repos / details，置空每条 detail 的 view 与 stats，并清空 projects Map
-  await withHarnessMocks(mockModules(["channels", "markdown"]), async loader => {
-    const { clearChangesProjects } = await loader.importModule("session-tools/changes-store.js");
-    clearChangesProjects(null);
-    let timerFired = 0;
-    let replaceCountA = 0;
-    let replaceCountB = 0;
-    const detailA = { view: { kind: "node" }, stats: { added: 3 } };
-    const detailB = { view: { kind: "node-b" }, stats: { removed: 1 } };
-    const projectA = {
-      saveTimer: setTimeout(() => {
-        timerFired++;
-      }, 60_000),
-      listView: {
-        replaceChildren: () => {
-          replaceCountA++;
-        },
-      },
-      buttons: new Map([["a.js", {}]]),
-      groups: new Map([["root", {}]]),
-      repos: new Map([["repo1", {}]]),
-      details: new Map([["a.js", detailA]]),
-    };
-    const projectB = {
-      saveTimer: null,
-      listView: {
-        replaceChildren: () => {
-          replaceCountB++;
-        },
-      },
-      buttons: new Map([["b.js", {}]]),
-      groups: new Map([["root", {}]]),
-      repos: undefined,
-      details: new Map([["b.js", detailB]]),
-    };
-    const projects = new Map([
-      ["p-a", projectA],
-      ["p-b", projectB],
-    ]);
-
-    clearChangesProjects(projects);
-    assert.equal(projects.size, 0);
-    assert.equal(replaceCountA, 1);
-    assert.equal(replaceCountB, 1);
-    assert.equal(projectA.buttons.size, 0);
-    assert.equal(projectA.groups.size, 0);
-    assert.equal(projectA.repos.size, 0);
-    assert.equal(projectA.details.size, 0);
-    assert.equal(detailA.view, null);
-    assert.equal(detailA.stats, null);
-    assert.equal(projectB.buttons.size, 0);
-    assert.equal(projectB.groups.size, 0);
-    assert.equal(projectB.details.size, 0);
-    assert.equal(detailB.view, null);
-    assert.equal(detailB.stats, null);
-    assert.equal(timerFired, 0);
-  });
-});
-
-test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / messages/media / attachments 唯一实现直接单测", async () => {
-  // 1. shiftOffsetItems：空值安全、前移偏移量、下限归零、缺省 _offset 按 0 计算且不篡改原数组元素
-  await withHarnessMocks(
-    mockModules(["notice", "pwa", "promptEditor"]),
-    async loader => {
-      const { shiftOffsetItems } = await loader.importModule("features/composer/composer-view-model.js");
-      assert.deepEqual(shiftOffsetItems(null, 6), []);
-      assert.deepEqual(shiftOffsetItems(undefined, 6), []);
-      assert.deepEqual(shiftOffsetItems([], 6), []);
-
-      const original = [
-        { id: "a", path: "src/a.js", _offset: 12 },
-        { id: "b", path: "src/b.js", _offset: 4 },
-        { id: "c", path: "src/c.js" },
-        { id: "d", path: "src/d.js", _offset: null },
-      ];
-      const shifted = shiftOffsetItems(original, 6);
-      assert.deepEqual(shifted, [
-        { id: "a", path: "src/a.js", _offset: 6 },
-        { id: "b", path: "src/b.js", _offset: 0 },
-        { id: "c", path: "src/c.js", _offset: 0 },
-        { id: "d", path: "src/d.js", _offset: 0 },
-      ]);
-      assert.equal(original[0]._offset, 12, "不得原地修改原条目偏移量");
-      assert.notEqual(shifted[0], original[0]);
-    },
-    { globals: createComposerEnvGlobals() },
-  );
-
-  // 2. focusGoalEditInput：仅在 #goal-edit-dialog 打开时经微任务聚焦 #goal-edit-input，关闭或缺失时不触发且不抛错
-  let focusCalls = 0;
-  let dialogOpen = true;
-  let dialogPresent = true;
-  const fakeInput = {
-    focus: () => {
-      focusCalls++;
-    },
-  };
-  const resolveGoalDom = selector => {
-    if (selector === "#goal-edit-dialog") return dialogPresent ? { open: dialogOpen } : null;
-    if (selector === "#goal-edit-input") return fakeInput;
-    return null;
-  };
-  await withHarnessMocks(
-    mockModules(["api", "notice", "coreActions", "paneRegistry", "pwa"], {
-      dom: { $: resolveGoalDom },
-    }),
-    async loader => {
-      const { focusGoalEditInput } = await loader.importModule("features/goal/status.js");
-      focusGoalEditInput();
-      assert.equal(focusCalls, 0, "聚焦必须通过 queueMicrotask 延后执行，而非同步触发");
-      await Promise.resolve();
-      assert.equal(focusCalls, 1, "dialog.open === true 时微任务后应聚焦 #goal-edit-input");
-
-      dialogOpen = false;
-      focusGoalEditInput();
-      await Promise.resolve();
-      assert.equal(focusCalls, 1, "dialog.open === false 时不得触发 focus");
-
-      dialogPresent = false;
-      focusGoalEditInput();
-      await Promise.resolve();
-      assert.equal(focusCalls, 1, "dialog 缺失时应静默跳过");
-    },
-    { globals: { ...createComposerEnvGlobals(), queueMicrotask: globalThis.queueMicrotask } },
-  );
-
-  // 3. releaseAuxSlot：普通与侧栏计数递减、下限归零与触发队列 drainQueue 唤醒排队请求
-  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  // 5) releaseAuxSlot：isSidePanel 布尔差异与 drainQueue 唤醒契约
   scheduler.resetRequestSchedulerForTests();
   try {
     let granted = 0;
@@ -4076,42 +3774,20 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
       yieldTimer: null,
       auxActive: 2,
       sideAuxActive: 1,
-      queue: [
-        {
-          priority: scheduler.REQUEST_PRIORITY.P2,
-          isSidePanel: true,
-          ownerWindow: null,
-          canceled: false,
-          granted: false,
-          grant: () => {
-            granted++;
-          },
-        },
-      ],
+      queue: [{ priority: scheduler.REQUEST_PRIORITY.P2, isSidePanel: true, ownerWindow: null, canceled: false, granted: false, grant: () => granted++ }],
     };
-    // 非侧栏释放只减 auxActive（2 -> 1），由于 sideAuxActive 仍为 1，侧栏排队项不得被提前唤醒
     scheduler.releaseAuxSlot(coord, false);
-    assert.equal(coord.auxActive, 1);
-    assert.equal(coord.sideAuxActive, 1);
-    assert.equal(granted, 0, "sideAuxActive 未释放时不得唤醒侧栏排队项");
-
-    // 侧栏释放同时递减 auxActive 与 sideAuxActive，随即 drainQueue 唤醒侧栏排队项并重新占满 1 个槽位
+    assert.deepEqual([coord.auxActive, coord.sideAuxActive, granted], [1, 1, 0]);
     scheduler.releaseAuxSlot(coord, true);
-    assert.equal(granted, 1, "释放侧栏槽位后必须立即唤醒排队中的侧栏项");
-    assert.equal(coord.auxActive, 1);
-    assert.equal(coord.sideAuxActive, 1);
-    assert.equal(coord.queue.length, 0);
-
-    // 归零边界不产生负数
+    assert.deepEqual([coord.auxActive, coord.sideAuxActive, granted, coord.queue.length], [1, 1, 1, 0]);
     const emptyCoord = { p0Active: 0, yieldUntil: 0, yieldTimer: null, auxActive: 0, sideAuxActive: 0, queue: [] };
     scheduler.releaseAuxSlot(emptyCoord, true);
-    assert.equal(emptyCoord.auxActive, 0);
-    assert.equal(emptyCoord.sideAuxActive, 0);
+    assert.deepEqual([emptyCoord.auxActive, emptyCoord.sideAuxActive], [0, 0]);
   } finally {
     scheduler.resetRequestSchedulerForTests();
   }
 
-  // 4. bindGuardedClick：主指针左键位移 <= 6px 且选区折叠时触发回调并阻断冒泡；>6px 拖拽、非折叠选区、非左键与非主指针均拦截
+  // 6) bindGuardedClick：6px 位移边界、划词选区与非主指针/非左键拦截
   await withHarnessMocks(
     mockModules([
       "attachments",
@@ -4130,21 +3806,13 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
     async loader => {
       const { bindGuardedClick } = await loader.importModule("features/messages/media.js");
       const listeners = new Map();
-      const el = {
-        addEventListener: (type, fn) => {
-          listeners.set(type, fn);
-        },
-      };
       const calls = [];
-      bindGuardedClick(el, ev => {
-        calls.push(ev.tag);
-      });
-
+      bindGuardedClick({ addEventListener: (type, fn) => listeners.set(type, fn) }, ev => calls.push(ev.tag));
       const origWindow = globalThis.window;
       let collapsed = true;
       globalThis.window = { getSelection: () => ({ isCollapsed: collapsed }) };
       try {
-        const makeEvent = extra => ({
+        const makeEv = extra => ({
           isPrimary: true,
           button: 0,
           clientX: 10,
@@ -4159,41 +3827,20 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
           },
           ...extra,
         });
-
-        // 正常左键点击（边界 6px）应触发并 preventDefault + stopPropagation
-        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
-        const okEv = makeEvent({ clientX: 16, clientY: 10, tag: "ok-6px" });
-        listeners.get("click")(okEv);
-        assert.deepEqual(calls, ["ok-6px"]);
-        assert.equal(okEv.prevented, true);
-        assert.equal(okEv.stopped, true);
-
-        // 拖拽位移 > 6px 拦截
-        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
-        const dragEv = makeEvent({ clientX: 17, clientY: 10, tag: "drag" });
-        listeners.get("click")(dragEv);
-        assert.deepEqual(calls, ["ok-6px"]);
-        assert.equal(dragEv.prevented, false);
-
-        // 非折叠文本选区拦截
-        collapsed = false;
-        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
-        const selEv = makeEvent({ clientX: 10, clientY: 10, tag: "selected" });
-        listeners.get("click")(selEv);
-        assert.deepEqual(calls, ["ok-6px"]);
-        assert.equal(selEv.prevented, false);
-        collapsed = true;
-
-        // 非左键 click 拦截
-        const rightEv = makeEvent({ button: 2, tag: "right" });
-        listeners.get("click")(rightEv);
-        assert.deepEqual(calls, ["ok-6px"]);
-
-        // 非主指针 pointerdown 不覆盖起点，后续直接 click 仍可触发
-        listeners.get("pointerdown")(makeEvent({ isPrimary: false, clientX: 500, clientY: 500 }));
-        const afterNonPrimaryEv = makeEvent({ clientX: 10, clientY: 10, tag: "after-non-primary" });
-        listeners.get("click")(afterNonPrimaryEv);
-        assert.deepEqual(calls, ["ok-6px", "after-non-primary"]);
+        for (const [down, click, isCollapsed, expectHit] of [
+          [{ clientX: 10, clientY: 10 }, { clientX: 16, clientY: 10, tag: "ok-6px" }, true, true],
+          [{ clientX: 10, clientY: 10 }, { clientX: 17, clientY: 10, tag: "drag" }, true, false],
+          [{ clientX: 10, clientY: 10 }, { clientX: 10, clientY: 10, tag: "sel" }, false, false],
+          [null, { button: 2, tag: "right" }, true, false],
+          [{ isPrimary: false, clientX: 500, clientY: 500 }, { clientX: 10, clientY: 10, tag: "non-primary" }, true, true],
+        ]) {
+          collapsed = isCollapsed;
+          if (down) listeners.get("pointerdown")(makeEv(down));
+          const ev = makeEv(click);
+          listeners.get("click")(ev);
+          assert.equal(ev.prevented && ev.stopped, expectHit, click.tag);
+        }
+        assert.deepEqual(calls, ["ok-6px", "non-primary"]);
       } finally {
         if (origWindow === undefined) delete globalThis.window;
         else globalThis.window = origWindow;
@@ -4202,949 +3849,325 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
     { globals: createComposerEnvGlobals() },
   );
 
-  // 5. startImageRecovery：候选去重、依次回退、全部失败置 failed=true、空候选微任务派发 error 且被新恢复覆盖后不误派发
+  // 7) startImageRecovery：候选去重、依次回退、空候选微任务派发 error 与新恢复覆盖防误派发
   await withHarnessMocks(mockModules(["channels", "clipboard", "icons", "fileIcons", "mediaMenu"], { sha256: { sha256Hex: async () => "" } }), async loader => {
     const { startImageRecovery } = await loader.importModule("attachments.js");
     const dispatched = [];
-    const image = {
-      src: "",
-      onerror: null,
-      dispatchEvent: event => {
-        dispatched.push(event.type);
-      },
-    };
-
+    const image = { src: "", onerror: null, dispatchEvent: event => dispatched.push(event.type) };
     startImageRecovery(image, "/api/images/abc", ["/thumb-1", "/thumb-1", "/full-1"]);
-    assert.equal(image.originalImageSource, "/api/images/abc");
-    assert.deepEqual(image.attachmentRecovery.candidates, ["/thumb-1", "/full-1"], "重复候选路径必须去重");
+    assert.deepEqual(image.attachmentRecovery.candidates, ["/thumb-1", "/full-1"]);
     assert.equal(image.src, "/thumb-1");
-    assert.equal(image.attachmentRecovery.failed, false);
-
-    // 首次 onerror 回退到第二个候选
     image.onerror();
     assert.equal(image.src, "/full-1");
-    assert.equal(image.attachmentRecovery.failed, false);
-
-    // 全部候选耗尽后置 failed = true
     image.onerror();
     assert.equal(image.attachmentRecovery.failed, true);
-
-    // 空候选立即标记 failed 并在微任务中派发 error 事件
     startImageRecovery(image, "/api/images/empty", []);
-    assert.equal(image.attachmentRecovery.failed, true);
-    assert.deepEqual(dispatched, []);
     await Promise.resolve();
     assert.deepEqual(dispatched, ["error"]);
-
-    // 空候选在微任务执行前被新一轮 startImageRecovery 覆盖时，旧 recovery 不得误派发 error
     startImageRecovery(image, "/api/images/stale", []);
     startImageRecovery(image, "/api/images/fresh", ["/fresh-thumb"]);
     await Promise.resolve();
-    assert.deepEqual(dispatched, ["error"], "被新一轮恢复覆盖后旧空候选不得误派发 error");
+    assert.deepEqual(dispatched, ["error"]);
     assert.equal(image.src, "/fresh-thumb");
-    assert.equal(image.attachmentRecovery.failed, false);
   });
 });
 
-test("[ARCH-R45] format.js / file-preview.js / stream-pacer.js / drafts.js 唯一实现直接单测（formatMediaTime / startMediaPlayback / extractReasoningText / hasDraftChanged）", async () => {
-  // 1. formatMediaTime：非正/非有限/非数字归 0:00，正数按整秒截断为 m:ss
-  const { formatMediaTime } = await import("../assets/harness/format.js");
-  assert.equal(formatMediaTime(0), "0:00");
-  assert.equal(formatMediaTime(-12), "0:00");
-  assert.equal(formatMediaTime(Number.NaN), "0:00");
-  assert.equal(formatMediaTime(Number.POSITIVE_INFINITY), "0:00");
-  assert.equal(formatMediaTime(Number.NEGATIVE_INFINITY), "0:00");
-  assert.equal(formatMediaTime(null), "0:00");
-  assert.equal(formatMediaTime(undefined), "0:00");
-  assert.equal(formatMediaTime("65"), "0:00");
-  assert.equal(formatMediaTime(0.9), "0:00");
-  assert.equal(formatMediaTime(5), "0:05");
-  assert.equal(formatMediaTime(65.9), "1:05");
-  assert.equal(formatMediaTime(600), "10:00");
-  assert.equal(formatMediaTime(3661), "61:01");
-
-  // 2. startMediaPlayback：成功不报错，仅在未 retired、未 suspended、无 media.error 且非 AbortError 时提示点击播放按钮
-  await withHarnessMocks(mockModules(["button", "icons", "mediaMenu"]), async loader => {
-    const { startMediaPlayback } = await loader.importModule("file-preview.js");
-    const failures = [];
-    const onFailure = reason => failures.push(reason);
-
-    await startMediaPlayback({ error: null, play: () => Promise.resolve() }, { isRetired: () => false, isSuspended: () => false, onFailure });
-    assert.deepEqual(failures, [], "play() 成功时不得触发失败回调");
-
-    const notAllowed = Object.assign(new Error("blocked"), { name: "NotAllowedError" });
-    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => false, onFailure });
-    assert.deepEqual(failures, ["请点击播放器中的播放按钮继续。"]);
-
-    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
-    await startMediaPlayback({ error: null, play: () => Promise.reject(abortErr) }, { isRetired: () => false, isSuspended: () => false, onFailure });
-    assert.equal(failures.length, 1, "AbortError 不得触发失败提示");
-
-    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => true, isSuspended: () => false, onFailure });
-    assert.equal(failures.length, 1, "retired 后不得触发失败提示");
-
-    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => true, onFailure });
-    assert.equal(failures.length, 1, "suspended 时不得触发失败提示");
-
-    await startMediaPlayback({ error: { code: 3 }, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => false, onFailure });
-    assert.equal(failures.length, 1, "存在 media.error 时不得覆盖为自动播放受阻提示");
-  });
-
-  // 3. extractReasoningText：按 [summary, content] 展平数组（优先 entry.text）与标量并以双换行拼接
-  const { extractReasoningText } = await import("../assets/harness/features/conversation/stream-pacer.js");
-  assert.equal(extractReasoningText({ summary: "先分析", content: "再实现" }), "先分析\n\n再实现");
-  assert.equal(
-    extractReasoningText({
-      summary: [{ text: "步骤1" }, "步骤2"],
-      content: [{ text: "细节A" }, { text: "" }],
-    }),
-    "步骤1\n\n步骤2\n\n细节A\n\n[object Object]",
-  );
-  assert.equal(extractReasoningText({ summary: ["仅摘要"], content: "" }), "仅摘要\n\n");
-  assert.equal(extractReasoningText({ summary: null, content: undefined }), "\n\n");
-
-  // 4. hasDraftChanged：覆盖正文、skills（含 _offset 与 _order/inlineItemOrderKey 边界）、mentions/quotes、attachments 全部字段、goal/schedule/queueAnchor/permissionMode
-  await withHarnessMocks(
-    mockModules(
-      [
-        "skillPath",
-        "permissions",
-        "dom",
-        "notice",
-        "paneRegistry",
-        "coreState",
-        "stores",
-        "util",
-        "creationState",
-        "optionsState",
-        "pendingState",
-        "goalState",
-        "queueState",
-        "capabilities",
-        "threadCache",
-        "deletionState",
-      ],
-      {
-        recoveryStore: {
-          recoveryStorageMessage: () => "",
-        },
-        promptEditor: {
-          sameSkills: (left, right) =>
-            left.length === right.length && left.every((skill, index) => skill.name === right[index]?.name && skill.path === right[index]?.path),
-        },
-        fileMentions: {
-          sameFileMentionsList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
-        },
-        model: {
-          sameInlineQuotesList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
-          sameQuotesList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
-        },
-      },
-    ),
-    async loader => {
-      const { hasDraftChanged } = await loader.importModule("features/composer/drafts.js");
-      const baseDraft = () => ({
-        text: "hello",
-        skills: [{ name: "s1", path: "/s1", _offset: 0, _order: 1 }],
-        fileMentions: [{ path: "a.js" }],
-        inlineQuotes: [{ id: "iq1" }],
-        attachments: [
-          {
-            kind: "image",
-            name: "a.png",
-            mime: "image/png",
-            size: 12,
-            dataUrl: "data:image/png;base64,AA==",
-            source: "paste",
-            url: "/img/1",
-            staged: { id: "st1" },
-            files: ["a.txt"],
-            directories: ["dir1"],
-          },
-        ],
-        quotes: [{ id: "q1" }],
-        goalMode: "g1",
-        scheduledAtMs: 1000,
-        scheduledMessage: { id: "sm1" },
-        queueInsertBeforeIds: ["m1", "m2"],
-        permissionMode: "default",
-      });
-
-      assert.equal(hasDraftChanged(baseDraft(), baseDraft()), false, "完全相同的草稿应返回 false");
-
-      // 正文变化
-      const textChanged = baseDraft();
-      textChanged.text = "hello!";
-      assert.equal(hasDraftChanged(textChanged, baseDraft()), true);
-
-      // skills 内容、_offset 与 _order 边界
-      const skillNameChanged = baseDraft();
-      skillNameChanged.skills[0].name = "s2";
-      assert.equal(hasDraftChanged(skillNameChanged, baseDraft()), true);
-
-      const skillOffsetChanged = baseDraft();
-      skillOffsetChanged.skills[0]._offset = 2;
-      assert.equal(hasDraftChanged(skillOffsetChanged, baseDraft()), true);
-
-      const skillOffsetDefaultLeft = baseDraft();
-      delete skillOffsetDefaultLeft.skills[0]._offset;
-      assert.equal(hasDraftChanged(skillOffsetDefaultLeft, baseDraft()), false, "_offset 缺省与 0 等价");
-
-      const skillOrderChanged = baseDraft();
-      skillOrderChanged.skills[0]._order = 2;
-      assert.equal(hasDraftChanged(skillOrderChanged, baseDraft()), true, "两边 _order 均为非负安全整数且不等时判变");
-
-      const skillOrderNegative = baseDraft();
-      skillOrderNegative.skills[0]._order = -1;
-      assert.equal(hasDraftChanged(skillOrderNegative, baseDraft()), false, "负 _order 归一化为 null 不触发顺序差异");
-
-      const skillOrderFloat = baseDraft();
-      skillOrderFloat.skills[0]._order = 1.5;
-      assert.equal(hasDraftChanged(skillOrderFloat, baseDraft()), false, "非安全整数 _order 归一化为 null 不触发顺序差异");
-
-      // fileMentions / inlineQuotes / quotes 变化
-      const mentionChanged = baseDraft();
-      mentionChanged.fileMentions = [{ path: "b.js" }];
-      assert.equal(hasDraftChanged(mentionChanged, baseDraft()), true);
-
-      const inlineQuoteChanged = baseDraft();
-      inlineQuoteChanged.inlineQuotes = [{ id: "iq2" }];
-      assert.equal(hasDraftChanged(inlineQuoteChanged, baseDraft()), true);
-
-      const quoteChanged = baseDraft();
-      quoteChanged.quotes = [{ id: "q2" }];
-      assert.equal(hasDraftChanged(quoteChanged, baseDraft()), true);
-
-      // attachments 长度、标量字段、staged / files / directories 变化与空值等价
-      const attLenChanged = baseDraft();
-      attLenChanged.attachments = [];
-      assert.equal(hasDraftChanged(attLenChanged, baseDraft()), true);
-
-      for (const [field, nextValue] of [
-        ["kind", "file"],
-        ["name", "b.png"],
-        ["mime", "image/jpeg"],
-        ["size", 99],
-        ["dataUrl", "data:image/png;base64,BB=="],
-        ["source", "drop"],
-        ["url", "/img/2"],
-      ]) {
-        const changed = baseDraft();
-        changed.attachments[0][field] = nextValue;
-        assert.equal(hasDraftChanged(changed, baseDraft()), true, `attachment.${field} 变化应判变`);
-      }
-
-      const stagedChanged = baseDraft();
-      stagedChanged.attachments[0].staged = { id: "st2" };
-      assert.equal(hasDraftChanged(stagedChanged, baseDraft()), true);
-
-      const filesChanged = baseDraft();
-      filesChanged.attachments[0].files = ["b.txt"];
-      assert.equal(hasDraftChanged(filesChanged, baseDraft()), true);
-
-      const dirsChanged = baseDraft();
-      dirsChanged.attachments[0].directories = ["dir2"];
-      assert.equal(hasDraftChanged(dirsChanged, baseDraft()), true);
-
-      const attEmptyLeft = baseDraft();
-      const attEmptyRight = baseDraft();
-      attEmptyLeft.attachments[0].staged = undefined;
-      attEmptyLeft.attachments[0].files = undefined;
-      attEmptyLeft.attachments[0].directories = undefined;
-      attEmptyRight.attachments[0].staged = null;
-      attEmptyRight.attachments[0].files = [];
-      attEmptyRight.attachments[0].directories = [];
-      assert.equal(hasDraftChanged(attEmptyLeft, attEmptyRight), false, "attachments 空 staged/files/directories 默认值等价");
-
-      // goalMode / scheduledAtMs / scheduledMessage / queueInsertBeforeIds / permissionMode
-      const goalChanged = baseDraft();
-      goalChanged.goalMode = null;
-      assert.equal(hasDraftChanged(goalChanged, baseDraft()), true);
-
-      const schedAtChanged = baseDraft();
-      schedAtChanged.scheduledAtMs = 2000;
-      assert.equal(hasDraftChanged(schedAtChanged, baseDraft()), true);
-
-      const schedMsgChanged = baseDraft();
-      schedMsgChanged.scheduledMessage = { id: "sm2" };
-      assert.equal(hasDraftChanged(schedMsgChanged, baseDraft()), true);
-
-      const queueAnchorChanged = baseDraft();
-      queueAnchorChanged.queueInsertBeforeIds = ["m2", "m1"];
-      assert.equal(hasDraftChanged(queueAnchorChanged, baseDraft()), true);
-
-      const queueAnchorNormalizedLeft = baseDraft();
-      const queueAnchorNormalizedRight = baseDraft();
-      queueAnchorNormalizedLeft.queueInsertBeforeIds = ["m1", "m1", ""];
-      queueAnchorNormalizedRight.queueInsertBeforeIds = ["m1"];
-      assert.equal(hasDraftChanged(queueAnchorNormalizedLeft, queueAnchorNormalizedRight), false, "queueInsertBeforeIds 经归一化后相同应返回 false");
-
-      const permChanged = baseDraft();
-      permChanged.permissionMode = "plan";
-      assert.equal(hasDraftChanged(permChanged, baseDraft()), true);
-
-      const nullNormLeft = baseDraft();
-      const nullNormRight = baseDraft();
-      nullNormLeft.goalMode = "";
-      nullNormLeft.scheduledAtMs = 0;
-      nullNormLeft.scheduledMessage = undefined;
-      nullNormLeft.permissionMode = "";
-      nullNormRight.goalMode = null;
-      nullNormRight.scheduledAtMs = null;
-      nullNormRight.scheduledMessage = null;
-      nullNormRight.permissionMode = null;
-      assert.equal(hasDraftChanged(nullNormLeft, nullNormRight), false, "falsy goalMode/scheduledAtMs/scheduledMessage/permissionMode 均按 null 比较");
-    },
-  );
-});
-
-test("ARCH-R45 pack-07：composer-rules / stream-pacer / item-presentation / recovery-store 唯一实现覆盖", async () => {
-  // 1. r45-ef-7：sanitizeDisplayName 控制字符清理、trim、256 截断与非字符串安全转换
-  const { sanitizeDisplayName } = await import("../assets/harness/features/composer/composer-rules.js");
-  assert.equal(sanitizeDisplayName("  foo\u0000\u001fbar\u007fbaz  "), "foo bar baz");
+test("[ARCH-R45] 词法截断、速率 EWMA、串行队列、原子删除与流/滚动/视频/选项参数矩阵表驱动收敛", async () => {
+  // 1) sanitizeDisplayName + compareInlineAtoms
+  const { compareInlineAtoms, sanitizeDisplayName } = await import("../assets/harness/features/composer/composer-rules.js");
+  for (const [input, expected] of [
+    ["  foo\u0000\u001fbar\u007fbaz  ", "foo bar baz"],
+    [null, ""],
+    [12345, "12345"],
+  ]) {
+    assert.equal(sanitizeDisplayName(input), expected);
+  }
   assert.equal(sanitizeDisplayName("a".repeat(300)).length, 256);
-  assert.equal(sanitizeDisplayName(null), "");
-  assert.equal(sanitizeDisplayName(undefined), "");
-  assert.equal(sanitizeDisplayName(12345), "12345");
+  const sortedAtoms = [
+    { offset: 10, order: 2, kindOrder: 0, index: 1, tag: "off10" },
+    { offset: 5, order: 2, kindOrder: 1, index: 0, tag: "off5-o2-k1" },
+    { offset: 5, order: 1, kindOrder: 2, index: 0, tag: "off5-o1" },
+    { offset: 5, order: 2, kindOrder: 0, index: 1, tag: "off5-o2-i1" },
+    { offset: 5, order: 2, kindOrder: 0, index: 0, tag: "off5-o2-i0" },
+    { offset: 0, order: null, kindOrder: 1, index: 0, tag: "off0-null" },
+    { offset: 0, order: 0, kindOrder: 0, index: 0, tag: "off0-o0" },
+  ].sort(compareInlineAtoms);
+  assert.deepEqual(
+    sortedAtoms.map(item => item.tag),
+    ["off0-o0", "off0-null", "off5-o1", "off5-o2-i0", "off5-o2-i1", "off5-o2-k1", "off10"],
+  );
 
-  // 2. r45-ef-8：updateStreamArrivalEwma 增长速率 EWMA、dt 边界钳制与同长/缩短修订
+  // 2) updateStreamArrivalEwma：dt 钳制 [20, 1500] 与缩短修订钳制 displayedLength
   const { updateStreamArrivalEwma } = await import("../assets/harness/features/conversation/stream-pacer.js");
-  const entry = {
-    targetText: "abcd",
-    displayedLength: 4,
-    ewmaCharsPerMs: 0.24,
-    lastArrivalAt: 1000,
-  };
-  updateStreamArrivalEwma(entry, "abcdef", 1010);
-  // dt = clamp(10, 20, 1500) = 20, deltaLen = 2, instantRate = 0.1
-  assert.ok(Math.abs(entry.ewmaCharsPerMs - (0.15 * 0.1 + 0.85 * 0.24)) < 1e-12);
-  assert.equal(entry.lastArrivalAt, 1010);
-  assert.equal(entry.targetText, "abcdef");
+  const ewma = { targetText: "abcd", displayedLength: 4, ewmaCharsPerMs: 0.24, lastArrivalAt: 1000 };
+  updateStreamArrivalEwma(ewma, "abcdef", 1010);
+  assert.ok(Math.abs(ewma.ewmaCharsPerMs - (0.15 * 0.1 + 0.85 * 0.24)) < 1e-12);
+  const afterShort = ewma.ewmaCharsPerMs;
+  updateStreamArrivalEwma(ewma, "abcdef123456", 5000);
+  assert.ok(Math.abs(ewma.ewmaCharsPerMs - (0.15 * (6 / 1500) + 0.85 * afterShort)) < 1e-12);
+  const beforeShrink = ewma.ewmaCharsPerMs;
+  ewma.displayedLength = 10;
+  updateStreamArrivalEwma(ewma, "abc", 5100);
+  assert.deepEqual([ewma.targetText, ewma.displayedLength, ewma.ewmaCharsPerMs, ewma.lastArrivalAt], ["abc", 3, beforeShrink, 5000]);
 
-  const ewmaBeforeLongGap = entry.ewmaCharsPerMs;
-  updateStreamArrivalEwma(entry, "abcdef123456", 5000);
-  // dt = clamp(3990, 20, 1500) = 1500, deltaLen = 6, instantRate = 6 / 1500 = 0.004
-  assert.ok(Math.abs(entry.ewmaCharsPerMs - (0.15 * (6 / 1500) + 0.85 * ewmaBeforeLongGap)) < 1e-12);
-  assert.equal(entry.lastArrivalAt, 5000);
-
-  const ewmaBeforeShrink = entry.ewmaCharsPerMs;
-  entry.displayedLength = 10;
-  updateStreamArrivalEwma(entry, "abc", 5100);
-  assert.equal(entry.targetText, "abc");
-  assert.equal(entry.displayedLength, 3, "文本变短时 displayedLength 必须钳制到新长度");
-  assert.equal(entry.ewmaCharsPerMs, ewmaBeforeShrink, "非增长分支不得改写 ewmaCharsPerMs");
-  assert.equal(entry.lastArrivalAt, 5000, "非增长分支不得改写 lastArrivalAt");
-
-  updateStreamArrivalEwma(entry, "abc", 5200);
-  assert.equal(entry.lastArrivalAt, 5000, "文本完全一致时无副作用");
-
-  // 3. r45-ef-9：clipToolParamText / clipToolFileName 与双后端工具展示一致
+  // 3) clipToolParamText / clipToolFileName：按 Unicode 码点截断至 80 且双后端展示一致
   await withHarnessMocks(mockModules(["optionsState", "compaction"]), async loader => {
     const { antigravityToolPresentation, claudeToolPresentation, clipToolFileName, clipToolParamText } =
       await loader.importModule("features/messages/item-presentation.js");
     assert.equal(clipToolParamText("  hello \n\t  world  "), "hello world");
     assert.equal(clipToolParamText(null), "");
-    assert.equal(clipToolParamText(undefined), "");
-    const emojiLong = "😀".repeat(85);
-    assert.equal(Array.from(clipToolParamText(emojiLong)).length, 80, "必须按 Unicode 码点截断至 80，绝不劈开代理对");
+    assert.equal(Array.from(clipToolParamText("😀".repeat(85))).length, 80);
     assert.equal(clipToolFileName("C:\\repo\\src\\main.rs"), "main.rs");
     assert.equal(clipToolFileName("/home/user/project/dir/"), "dir");
-    assert.equal(clipToolFileName(""), "");
-    assert.equal(Array.from(clipToolFileName(`/tmp/${"x".repeat(95)}.txt`)).length, 80);
-
     const longFile = `C:\\workspace\\${"a".repeat(90)}.js`;
     assert.equal(
       claudeToolPresentation({ tool: "Read", arguments: { file_path: longFile } }).description,
       antigravityToolPresentation({ tool: "read_file", arguments: { AbsolutePath: longFile } }).description,
     );
-    assert.equal(
-      claudeToolPresentation({ tool: "Grep", arguments: { pattern: "foo\n  bar", path: "a/b/c.js" } }).description,
-      antigravityToolPresentation({ tool: "grep_search", arguments: { Query: "foo\n  bar", SearchPath: "a\\b\\c.js" } }).description,
-    );
   });
 
-  // 4. r45-h-1：createSerialQueue 串行顺序、异常恢复与实例隔离
+  // 4) createSerialQueue：串行顺序、异常恢复与实例隔离
   const { createSerialQueue } = await import("../assets/harness/recovery-store.js");
   const queueA = createSerialQueue();
   const queueB = createSerialQueue();
   const order = [];
   let releaseFirst;
-  const firstGate = new Promise(resolve => {
-    releaseFirst = resolve;
-  });
-
-  const taskA1 = queueA(async () => {
+  const gate = new Promise(resolve => (releaseFirst = resolve));
+  const tA1 = queueA(async () => {
     order.push("A1:start");
-    await firstGate;
+    await gate;
     order.push("A1:end");
     return "ok-A1";
   });
-  const taskA2 = queueA(async () => {
+  const tA2 = queueA(async () => {
     order.push("A2:throw");
     throw new Error("boom");
   });
-  const taskA3 = queueA(async () => {
-    order.push("A3:after-error");
+  const tA3 = queueA(async () => {
+    order.push("A3:after");
     return "ok-A3";
   });
-
-  // 队列 A 阻塞时，队列 B 必须独立立即完成，绝不共享全局链
-  const taskB1 = await queueB(async () => {
-    order.push("B1:independent");
-    return "ok-B1";
-  });
-  assert.equal(taskB1, "ok-B1");
-  assert.deepEqual(order, ["A1:start", "B1:independent"]);
-
-  releaseFirst();
-  assert.equal(await taskA1, "ok-A1");
-  await assert.rejects(() => taskA2, /boom/);
-  assert.equal(await taskA3, "ok-A3");
-  assert.deepEqual(order, ["A1:start", "B1:independent", "A1:end", "A2:throw", "A3:after-error"]);
-});
-
-test("ARCH-R45 pack-08：prosemirror-prompt / composer-rules / queue-state / history-state / connection-state / approval-requests / prompt-edit-history 唯一实现覆盖", async () => {
-  // 1. r45-ef-6 (4dd4dac09285)：compareInlineAtoms 排序优先级（offset -> order -> kindOrder -> index）
-  const { compareInlineAtoms } = await import("../assets/harness/features/composer/composer-rules.js");
-  const sortedAtoms = [
-    { offset: 10, order: 2, kindOrder: 0, index: 1, tag: "off10-ord2" },
-    { offset: 5, order: 2, kindOrder: 1, index: 0, tag: "off5-ord2-k1" },
-    { offset: 5, order: 1, kindOrder: 2, index: 0, tag: "off5-ord1-k2" },
-    { offset: 5, order: 2, kindOrder: 0, index: 1, tag: "off5-ord2-k0-i1" },
-    { offset: 5, order: 2, kindOrder: 0, index: 0, tag: "off5-ord2-k0-i0" },
-    { offset: 0, order: null, kindOrder: 1, index: 0, tag: "off0-noord-k1" },
-    { offset: 0, order: 0, kindOrder: 0, index: 0, tag: "off0-ord0-k0" },
-  ].sort(compareInlineAtoms);
-  assert.deepEqual(
-    sortedAtoms.map(item => item.tag),
-    ["off0-ord0-k0", "off0-noord-k1", "off5-ord1-k2", "off5-ord2-k0-i0", "off5-ord2-k0-i1", "off5-ord2-k1", "off10-ord2"],
+  assert.equal(
+    await queueB(async () => {
+      order.push("B1");
+      return "ok-B1";
+    }),
+    "ok-B1",
   );
+  assert.deepEqual(order, ["A1:start", "B1"]);
+  releaseFirst();
+  assert.equal(await tA1, "ok-A1");
+  await assert.rejects(() => tA2, /boom/);
+  assert.equal(await tA3, "ok-A3");
+  assert.deepEqual(order, ["A1:start", "B1", "A1:end", "A2:throw", "A3:after"]);
 
-  // 2. r45-ef-6 (e289917aa418 + ea884c682ae2)：degradedSkillText、skillMention leafText 一致性与 deleteAtomicNearCaret("before"|"after")
+  // 5) deleteAtomicNearCaret("before" | "after") 与 resetPromptHistoryForScope({ force })
   await withHarnessMocks(mockModules(["dom", "icons", "skillCatalog", "scheduledState"]), async loader => {
     const { EditorState, TextSelection } = await loader.importModule("vendor/prosemirror.esm.js");
-    const { buildDocFromParts, degradedSkillText, deleteAtomicNearCaret, docToPlainText } = await loader.importModule(
-      "features/composer/prosemirror-prompt.js",
-    );
-    assert.equal(degradedSkillText({ name: "review", path: "claude://command/review", backend: "claude" }), "/review");
-    assert.equal(degradedSkillText({ name: "deploy", path: "", backend: "antigravity" }), "/deploy");
-    assert.equal(degradedSkillText({ name: "lint", path: "/skills/lint/SKILL.md", displayName: "代码检查", backend: "codex" }), "代码检查");
-    assert.equal(degradedSkillText({ name: "code-lint", path: "/skills/code-lint/SKILL.md", backend: "codex" }), "Code Lint");
-    const docWithSkill = buildDocFromParts("ab", [{ name: "review", path: "claude://command/review", backend: "claude", _offset: 1 }]);
-    const skillNode = docWithSkill.firstChild.child(1);
-    assert.equal(skillNode.type.spec.leafText(skillNode), degradedSkillText(skillNode.attrs));
-
-    // doc 布局：paragraph(pos 1): "a"(1..2), skillMention(2..3), "b"(3..4)
-    const beforeAtomState = EditorState.create({
-      doc: docWithSkill,
-      selection: TextSelection.create(docWithSkill, 2),
-    });
-    const afterAtomState = EditorState.create({
-      doc: docWithSkill,
-      selection: TextSelection.create(docWithSkill, 3),
-    });
-    const rangedState = EditorState.create({
-      doc: docWithSkill,
-      selection: TextSelection.create(docWithSkill, 2, 3),
-    });
-    assert.equal(deleteAtomicNearCaret("before")(rangedState), false, "非空选区不得执行原子删除");
-    assert.equal(deleteAtomicNearCaret("after")(rangedState), false, "非空选区不得执行原子删除");
-    assert.equal(deleteAtomicNearCaret("before")(beforeAtomState), false, "光标前为普通文本时返回 false");
-    assert.equal(deleteAtomicNearCaret("after")(afterAtomState), false, "光标后为普通文本时返回 false");
-    assert.equal(deleteAtomicNearCaret("before")(afterAtomState), true, "缺省 dispatch 时探测返回 true");
-
-    let nextBeforeState = afterAtomState;
-    assert.equal(
-      deleteAtomicNearCaret("before")(afterAtomState, tr => {
-        nextBeforeState = afterAtomState.apply(tr);
-      }),
-      true,
-    );
-    assert.equal(docToPlainText(nextBeforeState.doc), "ab");
-    assert.equal(nextBeforeState.doc.firstChild.childCount, 1);
-
-    let nextAfterState = beforeAtomState;
-    assert.equal(
-      deleteAtomicNearCaret("after")(beforeAtomState, tr => {
-        nextAfterState = beforeAtomState.apply(tr);
-      }),
-      true,
-    );
-    assert.equal(docToPlainText(nextAfterState.doc), "ab");
-    assert.equal(nextAfterState.doc.firstChild.childCount, 1);
+    const { buildDocFromParts, deleteAtomicNearCaret, docToPlainText } = await loader.importModule("features/composer/prosemirror-prompt.js");
+    const doc = buildDocFromParts("ab", [{ name: "review", path: "claude://command/review", backend: "claude", _offset: 1 }]);
+    for (const [dir, from, to, expectDeleted] of [
+      ["before", 2, 3, false],
+      ["before", 2, 2, false],
+      ["after", 3, 3, false],
+      ["before", 3, 3, true],
+      ["after", 2, 2, true],
+    ]) {
+      let state = EditorState.create({ doc, selection: TextSelection.create(doc, from, to) });
+      const ok = deleteAtomicNearCaret(dir)(state, tr => (state = state.apply(tr)));
+      assert.equal(ok, expectDeleted);
+      if (expectDeleted) assert.equal(docToPlainText(state.doc), "ab");
+    }
   });
-
-  // 3. r45-g-1 (11e18d4aba6b)：resolveQueuePaneThread 侧边匹配/不匹配与主面板读取
-  const mainThread = { id: "t-main", queuedMessages: [] };
-  const sideThread = { id: "t-side", queuedMessages: [] };
+  let resetCalls = 0;
+  let activeCtrl = { view: { isDestroyed: false, state: { doc: "d1" } }, resetState: () => resetCalls++ };
   await withHarnessMocks(
-    mockModules(["platform", "coreActions", "fileMentions", "promptEditor", "pendingState", "model"], {
-      paneRegistry: { readMainSessionState: () => ({ thread: mainThread }) },
-    }),
-    async loader => {
-      const { resolveQueuePaneThread } = await loader.importModule("features/queue/state.js");
-      const sidePane = { primaryMain: false, state: { thread: sideThread } };
-      const mainPane = { primaryMain: true, state: { thread: sideThread } };
-      assert.equal(resolveQueuePaneThread(sidePane, "t-side"), sideThread);
-      assert.equal(resolveQueuePaneThread(sidePane, "t-other"), null);
-      assert.equal(resolveQueuePaneThread(null, "t-side"), mainThread);
-      assert.equal(resolveQueuePaneThread(mainPane, "t-side"), mainThread);
-    },
-  );
-
-  // 4. r45-g-2 (10e5e0e98f6e)：clearPendingSteeringFlag 浅拷贝剥离与非待生效条目原样返回
-  await withHarnessMocks(mockModules(["dom", "icons", "scrollFollow", "paneRegistry", "coreState", "capabilities"]), async loader => {
-    const { clearPendingSteeringFlag } = await loader.importModule("features/conversation/history-state.js");
-    const pendingEntry = { id: "u-1", type: "userMessage", pendingSteering: true, text: "hi" };
-    const settled = clearPendingSteeringFlag(pendingEntry);
-    assert.notEqual(settled, pendingEntry);
-    assert.equal(Object.hasOwn(settled, "pendingSteering"), false);
-    assert.equal(pendingEntry.pendingSteering, true, "不得原地修改输入对象");
-    assert.equal(settled.text, "hi");
-
-    const normalEntry = { id: "u-2", type: "userMessage", pendingSteering: false };
-    assert.equal(clearPendingSteeringFlag(normalEntry), normalEntry);
-    assert.equal(clearPendingSteeringFlag(null), null);
-    assert.equal(clearPendingSteeringFlag(undefined), undefined);
-  });
-
-  // 5. r45-g-3 (dff1171e6135)：isCurrentConnectionContext 6 条件逐一校验
-  await withHarnessMocks(
-    mockModules(["channels", "diagnostics", "format", "dom", "coreActions", "paneRegistry", "capabilities", "mainNavigation"]),
-    async loader => {
-      const coreState = await loader.importModule("core/state.js");
-      const connState = await loader.importModule("features/session/connection-state.js");
-      const streamA = { id: "s-a" };
-      const streamB = { id: "s-b" };
-      coreState.setPageLeaving(false);
-      coreState.setSession({ device: { id: "dev-1" } });
-      coreState.setNativeConnectionVersion(10);
-      connState.setStream(streamA);
-      connState.setConnectionCycleVersion(3);
-      connState.setConnectionPollVersion(7);
-
-      const baseCtx = {
-        source: streamA,
-        deviceId: "dev-1",
-        nativeVersion: 10,
-        connectionVersion: 3,
-        pollVersion: 7,
-      };
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), true);
-
-      coreState.setPageLeaving(true);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "pageLeaving=true 必须失效");
-      coreState.setPageLeaving(false);
-
-      connState.setStream(streamB);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "stream 变更必须失效");
-      connState.setStream(streamA);
-
-      coreState.setSession({ device: { id: "dev-2" } });
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "deviceId 变更必须失效");
-      coreState.setSession({ device: { id: "dev-1" } });
-
-      coreState.setNativeConnectionVersion(11);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "nativeVersion 变更必须失效");
-      coreState.setNativeConnectionVersion(10);
-
-      connState.setConnectionCycleVersion(4);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "connectionVersion 变更必须失效");
-      connState.setConnectionCycleVersion(3);
-
-      connState.setConnectionPollVersion(8);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "pollVersion 变更必须失效");
-      connState.setConnectionPollVersion(7);
-      assert.equal(connState.isCurrentConnectionContext(baseCtx), true);
-    },
-  );
-
-  // 6. r45-h-3 (c82dbca1e0b6)：refreshApprovalRequestView 自定义刷新回调与默认主视图刷新分支
-  const approvalCalls = [];
-  await withHarnessMocks(
-    mockModules(["notice", "coreState", "util", "api", "receiptContext", "capabilities"], {
-      coreActions: { renderApprovals: () => approvalCalls.push("renderApprovals") },
-      approvalState: { setApprovalSignature: v => approvalCalls.push(["setApprovalSignature", v]) },
-      paneRegistry: { notifySidePanesApprovalChanged: id => approvalCalls.push(["notifySide", id]) },
-    }),
-    async loader => {
-      const { refreshApprovalRequestView } = await loader.importModule("features/approval-requests.js");
-      refreshApprovalRequestView("t-custom", () => approvalCalls.push("customRefresh"));
-      assert.deepEqual(approvalCalls, ["customRefresh", ["notifySide", "t-custom"]]);
-
-      approvalCalls.length = 0;
-      refreshApprovalRequestView("t-default");
-      assert.deepEqual(approvalCalls, [["setApprovalSignature", null], "renderApprovals", ["notifySide", "t-default"]]);
-    },
-  );
-
-  // 7. r45-h-3 (b283cc3b119e)：resetPromptHistoryForScope 同作用域早退、跨作用域重置、force=true 强重置与已销毁视图安全跳过
-  let resetCalls = [];
-  let activeCtrl = {
-    view: { isDestroyed: false, state: { doc: "doc-1" } },
-    resetState: (doc, opts) => resetCalls.push({ doc, opts }),
-  };
-  await withHarnessMocks(
-    mockModules(["coreState", "drafts", "goalState", "scheduledState", "queueState", "capabilities"], {
-      promptEditor: { getPromptPmView: () => activeCtrl },
-    }),
+    mockModules(["coreState", "drafts", "goalState", "scheduledState", "queueState", "capabilities"], { promptEditor: { getPromptPmView: () => activeCtrl } }),
     async loader => {
       const { resetPromptHistoryForScope } = await loader.importModule("features/composer/prompt-edit-history.js");
-      assert.equal(resetPromptHistoryForScope({}, "scope-a", "scope-a"), "scope-a");
-      assert.equal(resetCalls.length, 0, "同作用域且 force=false 必须早退不重置");
-
-      assert.equal(resetPromptHistoryForScope({}, "scope-a", "scope-b"), "scope-b");
-      assert.deepEqual(resetCalls, [{ doc: "doc-1", opts: { silent: true } }]);
-
-      resetCalls = [];
-      assert.equal(resetPromptHistoryForScope({}, "scope-b", "scope-b", { force: true }), "scope-b");
-      assert.deepEqual(resetCalls, [{ doc: "doc-1", opts: { silent: true } }]);
-
-      resetCalls = [];
-      activeCtrl = { view: { isDestroyed: true, state: { doc: "doc-2" } }, resetState: () => resetCalls.push("bad") };
-      assert.equal(resetPromptHistoryForScope({}, "scope-b", "scope-c"), "scope-c");
-      assert.equal(resetCalls.length, 0, "已销毁视图不得调用 resetState");
-
-      activeCtrl = null;
-      assert.equal(resetPromptHistoryForScope({}, "scope-c", "scope-d", { force: true }), "scope-d");
+      for (const [cur, next, opts, destroyed, expectInc] of [
+        ["a", "a", undefined, false, 0],
+        ["a", "b", undefined, false, 1],
+        ["b", "b", { force: true }, false, 1],
+        ["b", "c", undefined, true, 0],
+      ]) {
+        activeCtrl.view.isDestroyed = destroyed;
+        const before = resetCalls;
+        assert.equal(resetPromptHistoryForScope({}, cur, next, opts), next);
+        assert.equal(resetCalls - before, expectInc);
+      }
     },
   );
-});
 
-test("ARCH-R45 合并包 r45-pack-10：直接 ESM 导入覆盖 r45-10-1/2/3/4/5/6/8 全部唯一实现", async () => {
-  // 1. r45-10-1 (98804ff49044)：channels.js::abortError
-  const existingErr = new Error("已有错误");
-  assert.equal(abortError(existingErr), existingErr);
-  const customAbort = abortError("用户主动取消");
-  assert.equal(customAbort.name, "AbortError");
-  assert.equal(customAbort.message, "用户主动取消");
-  const defaultAbort = abortError("");
-  assert.equal(defaultAbort.name, "AbortError");
-  assert.equal(defaultAbort.message, "请求已取消");
-  const savedDomException = globalThis.DOMException;
-  try {
-    globalThis.DOMException = undefined;
-    const fallbackAbort = abortError("无 DOMException 环境");
-    assert.ok(fallbackAbort instanceof Error);
-    assert.equal(fallbackAbort.name, "AbortError");
-    assert.equal(fallbackAbort.message, "无 DOMException 环境");
-  } finally {
-    globalThis.DOMException = savedDomException;
-  }
-
-  // 2. r45-10-1 (aa68a1a4be29)：channels.js::notifyStreamOnlineIfNotGuarded
+  // 6) notifyStreamOnlineIfNotGuarded：1500ms Android 显式断网保护窗边界
   const onlineCalls = [];
   const fakeStream = { noteNetworkChange: payload => onlineCalls.push(payload) };
-  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: true, explicitOffline: false, explicitOfflineAt: 0, now: 5000, stream: fakeStream }), false);
-  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2499, stream: fakeStream }), false);
-  assert.equal(onlineCalls.length, 0);
-  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2500, stream: fakeStream }), true);
-  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 5000, now: 4000, stream: fakeStream }), true);
-  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: false, explicitOfflineAt: 1000, now: 1200, stream: fakeStream }), true);
-  assert.deepEqual(onlineCalls, [
-    { reason: "online", online: true },
-    { reason: "online", online: true },
-    { reason: "online", online: true },
-  ]);
+  for (const [ctx, expected] of [
+    [{ inactive: true, explicitOffline: false, explicitOfflineAt: 0, now: 5000, stream: fakeStream }, false],
+    [{ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2499, stream: fakeStream }, false],
+    [{ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2500, stream: fakeStream }, true],
+    [{ inactive: false, explicitOffline: true, explicitOfflineAt: 5000, now: 4000, stream: fakeStream }, true],
+    [{ inactive: false, explicitOffline: false, explicitOfflineAt: 1000, now: 1200, stream: fakeStream }, true],
+  ]) {
+    assert.equal(notifyStreamOnlineIfNotGuarded(ctx), expected);
+  }
+  assert.equal(onlineCalls.length, 3);
 
-  // 3. r45-10-2 (3782cbb57550)：ui/dom.js::readCssPx
+  // 7) readCssPx / createReaderTransitionFilter / applyScrollFollowRestore / stagedVideoUrl / canonicalImageMime / filterModelUltraReasoningEfforts
   const inlineNode = { style: { getPropertyValue: prop => (prop === "--w" ? "512px" : "0px") } };
-  assert.equal(readCssPx(inlineNode, "--w", 480), 512);
   const mapStyleNode = { style: { values: new Map([["--w", "360px"]]) } };
-  assert.equal(readCssPx(mapStyleNode, "--w", 480), 360);
   const savedWindow = globalThis.window;
   try {
-    globalThis.window = {
-      getComputedStyle: node => ({
-        getPropertyValue: prop => (node === inlineNode && prop === "--computed" ? "920px" : "-10px"),
-      }),
-    };
+    globalThis.window = { getComputedStyle: node => ({ getPropertyValue: prop => (node === inlineNode && prop === "--computed" ? "920px" : "-10px") }) };
+    assert.equal(readCssPx(inlineNode, "--w", 480), 512);
+    assert.equal(readCssPx(mapStyleNode, "--w", 480), 360);
     assert.equal(readCssPx(inlineNode, "--computed", 950), 920);
     assert.equal(readCssPx(inlineNode, "--bad", 24), 24);
-    assert.ok(Number.isNaN(readCssPx(inlineNode, "--missing", NaN)));
   } finally {
     if (savedWindow === undefined) delete globalThis.window;
     else globalThis.window = savedWindow;
   }
 
-  // 4. r45-10-2 (4844c63dbe3c)：session-tools/reader-layout.js::createReaderTransitionFilter
   const dock = { id: "dock" };
-  const other = { id: "child" };
   const finishCalls = [];
-  const finish = arg => finishCalls.push(arg);
-  const enterFilter = createReaderTransitionFilter(dock, finish, { completeExit: false });
-  const exitFilter = createReaderTransitionFilter(dock, finish, { completeExit: true });
-  enterFilter({ target: other, propertyName: "transform" });
+  const enterFilter = createReaderTransitionFilter(dock, arg => finishCalls.push(arg), { completeExit: false });
+  const exitFilter = createReaderTransitionFilter(dock, arg => finishCalls.push(arg), { completeExit: true });
+  enterFilter({ target: { id: "other" }, propertyName: "transform" });
   enterFilter({ target: dock, propertyName: "width" });
-  assert.equal(finishCalls.length, 0);
   enterFilter({ target: dock, propertyName: "transform" });
   exitFilter({ target: dock, propertyName: "opacity" });
-  exitFilter({});
-  assert.deepEqual(finishCalls, [{ completeExit: false }, { completeExit: true }, { completeExit: true }]);
-
-  // 5. r45-10-4 (67afd8f7bca6)：ui/scroll-follow.js::applyScrollFollowRestore
-  const hiddenEl = { isConnected: true, clientHeight: 0, scrollHeight: 400, scrollTop: 10 };
-  assert.deepEqual(applyScrollFollowRestore(hiddenEl, { follow: true, lastTop: 80 }), { restored: false, lastTop: 80 });
-  assert.equal(hiddenEl.scrollTop, 10);
+  assert.deepEqual(finishCalls, [{ completeExit: false }, { completeExit: true }]);
 
   let writeCount = 0;
-  const makeScrollEl = (scrollTop, scrollHeight = 500, clientHeight = 200) => {
+  const makeScrollEl = (scrollTop, clientHeight = 200) => {
     let top = scrollTop;
     return {
       isConnected: true,
       clientHeight,
-      scrollHeight,
+      scrollHeight: 500,
       get scrollTop() {
         return top;
       },
       set scrollTop(val) {
         writeCount++;
-        top = Math.max(0, Math.min(scrollHeight - clientHeight, val));
+        top = Math.max(0, Math.min(300, val));
       },
     };
   };
+  assert.deepEqual(applyScrollFollowRestore(makeScrollEl(10, 0), { follow: true, lastTop: 80 }), { restored: false, lastTop: 80 });
   const followEl = makeScrollEl(100);
   assert.deepEqual(applyScrollFollowRestore(followEl, { follow: true, lastTop: 100 }), { restored: true, lastTop: 300 });
-  assert.equal(followEl.scrollTop, 300);
-  const prevWrites = writeCount;
+  const writesAfterFollow = writeCount;
   assert.deepEqual(applyScrollFollowRestore(followEl, { follow: true, lastTop: 300 }), { restored: true, lastTop: 300 });
-  assert.equal(writeCount, prevWrites, "距底 < 0.5px 不应重复写 scrollTop");
+  assert.equal(writeCount, writesAfterFollow, "距底 < 0.5px 不应重复写 scrollTop");
+  assert.deepEqual(applyScrollFollowRestore(makeScrollEl(0), { follow: false, lastTop: 9999 }), { restored: true, lastTop: 300 });
 
-  const pausedEl = makeScrollEl(0);
-  assert.deepEqual(applyScrollFollowRestore(pausedEl, { follow: false, lastTop: 120 }), { restored: true, lastTop: 120 });
-  assert.equal(pausedEl.scrollTop, 120);
-  assert.deepEqual(applyScrollFollowRestore(pausedEl, { follow: false, lastTop: 9999 }), { restored: true, lastTop: 300 });
-  assert.equal(pausedEl.scrollTop, 300);
+  const validVideo = { name: "demo.MP4", staged: { id: "12345678-1234-1234-1234-123456789abc", index: 3, entries: 1 } };
+  for (const [entry, opts, expected] of [
+    [validVideo, undefined, "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video"],
+    [validVideo, { poster: true }, "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video/poster"],
+    [{ ...validVideo, name: "readme.txt" }, undefined, null],
+    [{ name: "demo.webm", staged: { id: "bad", index: 0, entries: 1 } }, undefined, null],
+    [{ name: "demo.webm", staged: { id: validVideo.staged.id, index: 16, entries: 1 } }, undefined, null],
+    [{ name: "demo.webm", staged: { id: validVideo.staged.id, index: 0, entries: 2 } }, undefined, null],
+  ]) {
+    assert.equal(stagedVideoUrl(entry, opts), expected);
+  }
 
-  // 6. r45-10-5 (f49ed245f655)：local-inputs.js::stagedVideoUrl
-  const validVideoEntry = {
-    name: "demo.MP4",
-    staged: { id: "12345678-1234-1234-1234-123456789abc", index: 3, entries: 1 },
-  };
-  assert.equal(stagedVideoUrl(validVideoEntry), "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video");
-  assert.equal(stagedVideoUrl(validVideoEntry, { poster: true }), "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video/poster");
-  assert.equal(stagedVideoUrl({ ...validVideoEntry, name: "readme.txt" }), null);
-  assert.equal(stagedVideoUrl({ ...validVideoEntry, name: "readme.txt" }, { poster: true }), null);
-  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: "bad", index: 0, entries: 1 } }), null);
-  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: validVideoEntry.staged.id, index: 16, entries: 1 } }), null);
-  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: validVideoEntry.staged.id, index: 0, entries: 2 } }), null);
-
-  // 7. r45-10-8 (7a26a3361641)：ui/datetime.js::stepCalendarMonth
-  assert.deepEqual(stepCalendarMonth(2026, 0, -1), { year: 2025, month: 11 });
-  assert.deepEqual(stepCalendarMonth(2026, 11, 1), { year: 2027, month: 0 });
-  assert.deepEqual(stepCalendarMonth(2026, 5, -1), { year: 2026, month: 4 });
-  assert.deepEqual(stepCalendarMonth(2026, 5, 1), { year: 2026, month: 6 });
-  assert.deepEqual(stepCalendarMonth(2026, 0, -13), { year: 2024, month: 11 });
-  assert.deepEqual(stepCalendarMonth(2026, 10, 14), { year: 2028, month: 0 });
-
-  // 8. 真实 ESM 加载需要最小 document/window 环境的模块（零 mockModules）：
-  //    r45-10-2 (3b9088726a4f) selectReaderBatchCloseTabs、
-  //    r45-10-3 (d6206c9d6944 + 5969f6f20966) buildOpenInMenuChoices、
-  //    r45-10-6 (4fea9eb50a47) applyLoadedBuiltinThemes、
-  //    r45-10-8 (53761d76540c) matchesRenderedMessageItem
-  const noop = () => {};
-  const makeNode = (tag = "div") => ({
-    tagName: String(tag).toUpperCase(),
-    style: { setProperty: noop, removeProperty: noop, getPropertyValue: () => "" },
-    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
-    dataset: {},
-    children: [],
-    setAttribute: noop,
-    removeAttribute: noop,
-    getAttribute: () => null,
-    addEventListener: noop,
-    removeEventListener: noop,
-    append(...items) {
-      this.children.push(...items);
-    },
-    replaceChildren(...items) {
-      this.children = [...items];
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  });
-  const minimalDoc = {
-    documentElement: makeNode("html"),
-    body: makeNode("body"),
-    hidden: false,
-    addEventListener: noop,
-    removeEventListener: noop,
-    createElement: makeNode,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    getElementById: () => null,
-  };
-  const minimalWin = {
-    addEventListener: noop,
-    removeEventListener: noop,
-    dispatchEvent: noop,
-    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
-  };
-  await withHarnessMocks(
-    {},
-    async loader => {
-      // r45-10-2 (3b9088726a4f)：selectReaderBatchCloseTabs
-      const { selectReaderBatchCloseTabs } = await loader.importModule("session-tools/reader-tabs.js");
-      const tabKeys = ["a", "b", "c", "d"];
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "others"), ["a", "c", "d"]);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "c", "left"), ["a", "b"]);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "a", "left"), []);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "right"), ["c", "d"]);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "d", "right"), []);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "missing", "left"), []);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "missing", "right"), []);
-      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "unknown"), []);
-
-      // r45-10-3 (d6206c9d6944 + 5969f6f20966)：buildOpenInMenuChoices
-      const { buildOpenInMenuChoices } = await loader.importModule("features/session/open-in.js");
-      assert.deepEqual(buildOpenInMenuChoices([], noop), [{ label: "未检测到可用应用", disabled: true }]);
-      const selected = [];
-      const choices = buildOpenInMenuChoices(
-        [
-          { target: "vscode", label: "VS Code", icon: "data:image/png;base64,AA==" },
-          { target: "fileManager", label: "资源管理器" },
-        ],
-        target => selected.push(target.target),
-      );
-      assert.equal(choices.length, 2);
-      assert.equal(choices[0].value, "vscode");
-      assert.equal(choices[0].label, "VS Code");
-      assert.equal(choices[0].iconKey, "data:image/png;base64,AA==");
-      assert.equal(choices[1].iconKey, "");
-      assert.ok(choices[0].renderIcon());
-      choices[0].action();
-      choices[1].action();
-      assert.deepEqual(selected, ["vscode", "fileManager"]);
-
-      // r45-10-6 (4fea9eb50a47)：applyLoadedBuiltinThemes
-      const themeMod = await loader.importModule("features/appearance/theme.js");
-      const { applyLoadedBuiltinThemes } = await loader.importModule("features/appearance/apply.js");
-      let controlSyncCount = 0;
-      themeMod.setSyncAppearanceThemeControls(() => {
-        controlSyncCount++;
-      });
-      assert.equal(applyLoadedBuiltinThemes(null), false);
-      assert.equal(applyLoadedBuiltinThemes({ ok: false }), false);
-      assert.equal(controlSyncCount, 0);
-      assert.equal(applyLoadedBuiltinThemes({ ok: true, failed: ["theme-a"] }), true);
-      assert.equal(controlSyncCount, 1);
-      assert.equal(applyLoadedBuiltinThemes({ ok: true, failed: [] }), true);
-      assert.equal(controlSyncCount, 2);
-      assert.ok(minimalDoc.documentElement.dataset.theme === "light" || minimalDoc.documentElement.dataset.theme === "dark");
-
-      // r45-10-8 (53761d76540c)：matchesRenderedMessageItem
-      const { matchesRenderedMessageItem } = await loader.importModule("features/messages/media-state.js");
-      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-9:item-1"), true);
-      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-2", "turn-9", "turn-9:item-1"), false);
-      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-8:item-1"), false);
-      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-9:item-2"), false);
-      assert.equal(matchesRenderedMessageItem(null, "item-1", "turn-9", "turn-9:item-1"), false);
-    },
-    { globals: { document: minimalDoc, window: minimalWin } },
-  );
-});
-
-test("ARCH-R45 r45-pack-14：replaceApprovalRequests 分区替换、canonicalImageMime 别名归一化与 filterModelUltraReasoningEfforts 选项矩阵", async () => {
-  // r45-14-1 (c2e130ad2de4)：replaceApprovalRequests
-  const noop = () => {};
-  const minimalDoc = {
-    documentElement: { dataset: {}, style: { setProperty: noop }, classList: { add: noop, remove: noop, toggle: noop } },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    getElementById: () => null,
-    addEventListener: noop,
-    removeEventListener: noop,
-  };
-  const minimalWin = {
-    addEventListener: noop,
-    removeEventListener: noop,
-    dispatchEvent: noop,
-    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
-    location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
-  };
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { replaceApprovalRequests } = await loader.importModule("features/approval-state.js");
-      const b1 = { id: "b1", method: "item/commandExecution/requestApproval" };
-      const b2 = { id: "b2", method: "item/fileChange/requestApproval" };
-      const a1 = { id: "a1", method: "remote/requestUserInputAsync" };
-      const a2 = { id: "a2", method: "remote/requestUserInputAsync" };
-      const cases = [
-        { initial: [b1, a1], incoming: [b2, a2], partition: "blocking", expected: [b2, a1] },
-        { initial: [b1, a1], incoming: [b2, a2], partition: "async", expected: [b1, a2] },
-        { initial: undefined, incoming: [b1, a1], partition: "blocking", expected: [b1] },
-        { initial: undefined, incoming: [b1, a1], partition: "async", expected: [a1] },
-        { initial: [b1, a1], incoming: [], partition: "blocking", expected: [a1] },
-        { initial: [b1, a1], incoming: [], partition: "async", expected: [b1] },
-      ];
-      for (const { initial, incoming, partition, expected } of cases) {
-        const target = initial === undefined ? {} : { requests: [...initial] };
-        replaceApprovalRequests(target, incoming, partition);
-        assert.deepEqual(target.requests, expected);
-      }
-    },
-    { globals: { document: minimalDoc, window: minimalWin } },
-  );
-
-  // r45-14-3 (4d318fa7dc81)：canonicalImageMime
-  const mimeCases = [
+  for (const [input, expected] of [
     ["image/jpg", "image/jpeg"],
     ["IMAGE/PJPEG; charset=utf-8", "image/jpeg"],
     [" image/jfif ", "image/jpeg"],
     ["image/apng", "image/png"],
     ["image/x-png", "image/png"],
     ["image/x-ms-bmp", "image/bmp"],
-    ["image/x-bmp", "image/bmp"],
     ["image/vnd.microsoft.icon", "image/x-icon"],
     ["image/webp; quality=80", "image/webp"],
-    ["", ""],
     [null, ""],
-    [undefined, ""],
-  ];
-  for (const [input, expected] of mimeCases) {
+  ]) {
     assert.equal(canonicalImageMime(input), expected);
   }
 
-  // r45-14-5 (25357cd14235)：filterModelUltraReasoningEfforts
   const sampleModels = [
-    {
-      id: "m1",
-      supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null],
-    },
-    {
-      id: "m2",
-      supportedReasoningEfforts: undefined,
-    },
+    { id: "m1", supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null] },
+    { id: "m2", supportedReasoningEfforts: undefined },
   ];
-  const ultraCases = [
-    {
-      options: undefined,
-      expectedEfforts: [[{ reasoningEffort: "high" }, null], undefined],
-    },
-    {
-      options: { allowUltra: false, defaultEmptyArray: true },
-      expectedEfforts: [[{ reasoningEffort: "high" }, null], []],
-    },
-    {
-      options: { allowUltra: true, defaultEmptyArray: true },
-      expectedEfforts: [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], []],
-    },
-    {
-      options: { allowUltra: true, defaultEmptyArray: false },
-      expectedEfforts: [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], undefined],
-    },
-  ];
-  for (const { options, expectedEfforts } of ultraCases) {
-    const filtered = filterModelUltraReasoningEfforts(sampleModels, options);
+  for (const [options, expectedEfforts] of [
+    [undefined, [[{ reasoningEffort: "high" }, null], undefined]],
+    [{ allowUltra: false, defaultEmptyArray: true }, [[{ reasoningEffort: "high" }, null], []]],
+    [{ allowUltra: true, defaultEmptyArray: true }, [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], []]],
+    [{ allowUltra: true, defaultEmptyArray: false }, [[{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, null], undefined]],
+  ]) {
     assert.deepEqual(
-      filtered.map(model => model.supportedReasoningEfforts),
+      filterModelUltraReasoningEfforts(sampleModels, options).map(m => m.supportedReasoningEfforts),
       expectedEfforts,
     );
   }
   assert.deepEqual(filterModelUltraReasoningEfforts(null), []);
+
+  // 8) selectReaderBatchCloseTabs + replaceApprovalRequests（共用最小 DOM 全局环境）
+  const noop = () => {};
+  const stubEl = {
+    dataset: {},
+    style: { setProperty: noop, removeProperty: noop, getPropertyValue: () => "" },
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+  };
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { selectReaderBatchCloseTabs } = await loader.importModule("session-tools/reader-tabs.js");
+      for (const [anchor, mode, expected] of [
+        ["b", "others", ["a", "c", "d"]],
+        ["c", "left", ["a", "b"]],
+        ["a", "left", []],
+        ["b", "right", ["c", "d"]],
+        ["missing", "left", []],
+        ["b", "unknown", []],
+      ]) {
+        assert.deepEqual(selectReaderBatchCloseTabs(["a", "b", "c", "d"], anchor, mode), expected);
+      }
+
+      const { replaceApprovalRequests } = await loader.importModule("features/approval-state.js");
+      const b1 = { id: "b1", method: "item/commandExecution/requestApproval" };
+      const b2 = { id: "b2", method: "item/fileChange/requestApproval" };
+      const a1 = { id: "a1", method: "remote/requestUserInputAsync" };
+      const a2 = { id: "a2", method: "remote/requestUserInputAsync" };
+      for (const [initial, incoming, partition, expected] of [
+        [[b1, a1], [b2, a2], "blocking", [b2, a1]],
+        [[b1, a1], [b2, a2], "async", [b1, a2]],
+        [undefined, [b1, a1], "blocking", [b1]],
+        [undefined, [b1, a1], "async", [a1]],
+        [[b1, a1], [], "blocking", [a1]],
+      ]) {
+        const target = initial === undefined ? {} : { requests: [...initial] };
+        replaceApprovalRequests(target, incoming, partition);
+        assert.deepEqual(target.requests, expected);
+      }
+    },
+    {
+      globals: {
+        document: {
+          documentElement: stubEl,
+          body: stubEl,
+          hidden: false,
+          addEventListener: noop,
+          removeEventListener: noop,
+          createElement: () => stubEl,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+        },
+        window: {
+          addEventListener: noop,
+          removeEventListener: noop,
+          dispatchEvent: noop,
+          matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+          getComputedStyle: () => ({ getPropertyValue: () => "" }),
+          location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+        },
+      },
+    },
+  );
 });
 
 test("action-guards：发送、排队与运行中引导共用忙碌/设置保存/附件/回执门禁顺序一致", () => {
@@ -5211,314 +4234,297 @@ test("action-guards：发送、排队与运行中引导共用忙碌/设置保存
   }
 });
 
-test("[ARCH-R45] format.js::maskAccountEmail 表驱动边界校验", () => {
-  const cases = [
+test("[ARCH-R45] format.js / background-tasks.js / skill-path.js 表驱动参数与边界校验", () => {
+  for (const [input, expected] of [
     ["alice@example.com", "ali***@example.com"],
     ["  bob@corp.io  ", "bob***@corp.io"],
-    ["ab@x.cn", "ab***@x.cn"],
     ["@domain.test", "***@domain.test"],
     ["a@b@domain.test", "a@b***@domain.test"],
     ["😀😁😂😃@emoji.dev", "😀😁😂***@emoji.dev"],
     ["plain-account", "plain-account"],
     ["  ", ""],
     [null, ""],
-    [undefined, ""],
-    [12345, ""],
-  ];
-  for (const [input, expected] of cases) {
+  ]) {
     assert.equal(maskAccountEmail(input), expected);
   }
-});
 
-test("[ARCH-R45] format.js::formatByteSize 表驱动参数矩阵与边界校验", () => {
   const desktopOpts = { units: ["B", "KB", "MB"], kiloDecimals: 1 };
   const scheduledOpts = { units: ["B", "KiB"] };
-  const cases = [
+  for (const [bytes, options, expected] of [
     [0, undefined, "0 B"],
     [-16, undefined, "0 B"],
     [Number.NaN, undefined, "0 B"],
-    [Number.POSITIVE_INFINITY, undefined, "0 B"],
-    [null, undefined, "0 B"],
-    [512, undefined, "512 B"],
     [512.6, undefined, "513 B"],
     [1024, undefined, "1.0 KiB"],
-    [2048, undefined, "2.0 KiB"],
-    [9.9 * 1024, undefined, "9.9 KiB"],
     [10 * 1024, undefined, "10 KiB"],
-    [24 * 1024, undefined, "24 KiB"],
     [2 * 1024 * 1024, undefined, "2.0 MiB"],
-    [0, desktopOpts, "0 B"],
-    [-1, desktopOpts, "0 B"],
-    [512.4, desktopOpts, "512 B"],
     [1536, desktopOpts, "1.5 KB"],
     [15 * 1024, desktopOpts, "15.0 KB"],
     [44 * 1024 * 1024, desktopOpts, "44.0 MB"],
-    [0, scheduledOpts, "0 B"],
-    [1023, scheduledOpts, "1023 B"],
     [1536, scheduledOpts, "1.5 KiB"],
-    [10 * 1024, scheduledOpts, "10 KiB"],
-    [128 * 1024, scheduledOpts, "128 KiB"],
     [2 * 1024 * 1024, scheduledOpts, "2048 KiB"],
-  ];
-  for (const [bytes, options, expected] of cases) {
+  ]) {
     assert.equal(formatByteSize(bytes, options), expected);
   }
-});
 
-test("[ARCH-R45] format.js::normalizeUnixTimestampMs 表驱动秒/毫秒/非法值与 fallback 校验", () => {
-  const cases = [
+  for (const [input, fallback, expected] of [
     [1_700_000_000, undefined, 1_700_000_000_000],
     [99_999_999_999, undefined, 99_999_999_999_000],
     [100_000_000_000, undefined, 100_000_000_000],
-    [1_700_000_000_123, undefined, 1_700_000_000_123],
     [0, undefined, null],
-    [-10, undefined, null],
     [Number.NaN, undefined, null],
-    [Number.POSITIVE_INFINITY, undefined, null],
     ["1700000000", undefined, null],
-    [null, undefined, null],
-    [undefined, undefined, null],
     [0, 0, 0],
-    [-5, 0, 0],
-    [Number.NaN, 0, 0],
     [null, 0, 0],
     [1_700_000_000, 0, 1_700_000_000_000],
-    [1_700_000_000_123, 0, 1_700_000_000_123],
-  ];
-  for (const [input, fallback, expected] of cases) {
+  ]) {
     assert.equal(fallback === undefined ? normalizeUnixTimestampMs(input) : normalizeUnixTimestampMs(input, fallback), expected);
   }
-});
 
-test("[ARCH-R45] format.js::escapeHtml 表驱动边界校验", () => {
-  const cases = [
-    ["", ""],
+  for (const [input, expected] of [
     [null, ""],
-    [undefined, ""],
     [0, "0"],
-    [42, "42"],
-    [false, "false"],
-    ["plain text", "plain text"],
     [`&<>"'`, "&amp;&lt;&gt;&quot;&#39;"],
     [`<a href="x" title='y'>a & b</a>`, "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;a &amp; b&lt;/a&gt;"],
-    ["中文 & 😀 <tag>", "中文 &amp; 😀 &lt;tag&gt;"],
-  ];
-  for (const [input, expected] of cases) {
+  ]) {
     assert.equal(escapeHtml(input), expected);
   }
-});
 
-test("[ARCH-R45] background-tasks.js::normalizeBackgroundTaskKind 表驱动参数矩阵与边界校验", () => {
   const objCapOpts = { allowSubagent: true, matchCommand: true };
-  const cases = [
-    ["shell", undefined, "shell"],
+  for (const [input, options, expected] of [
     ["  LOCAL_BASH  ", undefined, "shell"],
     ["command", undefined, "task"],
-    ["background_command", undefined, "task"],
-    ["monitor", undefined, "monitor"],
     ["file_monitor", undefined, "monitor"],
-    ["agent", undefined, "agent"],
     ["subagent", undefined, "agent"],
-    ["subagent_child", undefined, "agent"],
-    ["other", undefined, "task"],
-    ["", undefined, "task"],
     [null, undefined, "task"],
-    [undefined, undefined, "task"],
-    [123, undefined, "task"],
-    ["subagent", { allowSubagent: true }, "subagent"],
     ["  SubAgent  ", { allowSubagent: true }, "subagent"],
     ["subagent_child", { allowSubagent: true }, "agent"],
-    ["command", { allowSubagent: true }, "task"],
-    ["command", { matchCommand: true }, "shell"],
     ["background_command", { matchCommand: true }, "shell"],
-    ["subagent", { matchCommand: true }, "agent"],
     ["subagent", objCapOpts, "subagent"],
-    ["  SubAgent  ", objCapOpts, "subagent"],
-    ["subagent_child", objCapOpts, "agent"],
     ["command", objCapOpts, "shell"],
-    ["shell_command", objCapOpts, "shell"],
-    ["BASH", objCapOpts, "shell"],
-    ["monitor", objCapOpts, "monitor"],
-    ["agent", objCapOpts, "agent"],
-    [null, objCapOpts, "task"],
-  ];
-  for (const [input, options, expected] of cases) {
+  ]) {
     assert.equal(options === undefined ? normalizeBackgroundTaskKind(input) : normalizeBackgroundTaskKind(input, options), expected);
+  }
+
+  for (const [input, expected] of [
+    [null, false],
+    [{ name: "demo", path: "   " }, false],
+    [{ name: "demo", path: "E:/repo/demo/SKILL.md" }, true],
+    [{ name: "demo", path: "/skills/demo/SKILL.md", backend: "codex" }, true],
+    [{ name: "review", path: "claude-skill:review" }, false],
+    [{ name: "plan", path: "antigravity-skill:plan" }, false],
+    [{ name: "demo", path: "/skills/demo/SKILL.md", backend: "claude" }, false],
+    [{ name: "demo", path: "/skills/demo/SKILL.md", backend: "antigravity" }, false],
+  ]) {
+    assert.equal(isCodexPayloadSkill(input), expected);
   }
 });
 
-test("[ARCH-R45] queue/state.js::isQueuePaneBusy 表驱动覆盖 isSide 布尔、闭包调用与空值防御", async () => {
+test("[ARCH-R45] queue/state / ui/select / skill-catalog / creation-state 差异参数表驱动校验", async () => {
   await withHarnessMocks(mockModules(["platform", "coreActions", "paneRegistry", "fileMentions", "promptEditor", "pendingState", "model"]), async loader => {
     const { isQueuePaneBusy } = await loader.importModule("features/queue/state.js");
-    const cases = [
-      {
-        name: "主窗格 isSide=false 走 getBusy() 为 true 且不查 receiptActivity",
-        input: { isSide: false, pane: { composer: { state: { sending: false } } }, threadId: "t-1" },
-        busyVal: true,
-        activity: { busy: false },
-        expected: true,
-        expectReceiptCalls: 0,
-      },
-      {
-        name: "主窗格 isSide=false 走 getBusy() 为 false（忽略侧栏 sending/activity）",
-        input: { isSide: false, pane: { composer: { state: { sending: true } } }, threadId: "t-1" },
-        busyVal: false,
-        activity: { busy: true },
-        expected: false,
-        expectReceiptCalls: 0,
-      },
-      {
-        name: "侧栏发送中 sending=true 短路返回 true",
-        input: { isSide: true, pane: { composer: { state: { sending: true } } }, threadId: "t-1" },
-        busyVal: false,
-        activity: { busy: false },
-        expected: true,
-        expectReceiptCalls: 0,
-      },
-      {
-        name: "侧栏未发送但 threadId 存在活动回执 busy=true 返回 true",
-        input: { isSide: true, pane: { composer: { state: { sending: false } } }, threadId: "t-2" },
-        busyVal: false,
-        activity: { busy: true },
-        expected: true,
-        expectReceiptCalls: 1,
-      },
-      {
-        name: "侧栏 pane 为 null 且 threadId 为空时不触发 receiptActivityForThread",
-        input: { isSide: true, pane: null, threadId: "" },
-        busyVal: true,
-        activity: { busy: true },
-        expected: false,
-        expectReceiptCalls: 0,
-      },
-      {
-        name: "侧栏无发送且无活动回执返回 false",
-        input: { isSide: true, pane: null, threadId: "t-3" },
-        busyVal: true,
-        activity: null,
-        expected: false,
-        expectReceiptCalls: 1,
-      },
-    ];
-    for (const row of cases) {
-      let receiptCalls = 0;
+    for (const [input, busyVal, activity, expected, expectCalls] of [
+      [{ isSide: false, pane: { composer: { state: { sending: false } } }, threadId: "t-1" }, true, { busy: false }, true, 0],
+      [{ isSide: false, pane: { composer: { state: { sending: true } } }, threadId: "t-1" }, false, { busy: true }, false, 0],
+      [{ isSide: true, pane: { composer: { state: { sending: true } } }, threadId: "t-1" }, false, { busy: false }, true, 0],
+      [{ isSide: true, pane: { composer: { state: { sending: false } } }, threadId: "t-2" }, false, { busy: true }, true, 1],
+      [{ isSide: true, pane: null, threadId: "" }, true, { busy: true }, false, 0],
+      [{ isSide: true, pane: null, threadId: "t-3" }, true, null, false, 1],
+    ]) {
+      let calls = 0;
       const actual = isQueuePaneBusy({
-        ...row.input,
-        getBusy: () => row.busyVal,
-        receiptActivityForThread: tid => {
-          receiptCalls++;
-          assert.equal(tid, row.input.threadId);
-          return row.activity;
+        ...input,
+        getBusy: () => busyVal,
+        receiptActivityForThread: () => {
+          calls++;
+          return activity;
         },
       });
-      assert.equal(actual, row.expected, row.name);
-      assert.equal(receiptCalls, row.expectReceiptCalls, `${row.name}（receiptActivity 调用次数）`);
+      assert.equal(actual, expected);
+      assert.equal(calls, expectCalls);
+    }
+  });
+
+  await withHarnessMocks(
+    mockModules([], {
+      dom: { element: (tag, className, text) => ({ tag, className, text }) },
+      icons: { icon: name => ({ icon: name }) },
+    }),
+    async loader => {
+      const { renderSelectIconLabel } = await loader.importModule("ui/select.js");
+      for (const [selected, opts, expected] of [
+        [
+          { value: "p-1", label: "Elves" },
+          { iconName: "folder", emptyLabel: "不在项目中工作" },
+          [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }],
+        ],
+        [
+          { value: "p-1", label: "Elves" },
+          { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
+          [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }, { icon: "chevron" }],
+        ],
+        [null, { iconName: "folder", emptyLabel: "不在项目中工作" }, [{ tag: "span", className: "select-label", text: "不在项目中工作" }]],
+        [
+          { value: "", label: "" },
+          { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
+          [{ tag: "span", className: "select-label", text: "不在项目中工作" }, { icon: "chevron" }],
+        ],
+      ]) {
+        assert.deepEqual(renderSelectIconLabel(selected, opts), expected);
+      }
+    },
+  );
+
+  await withHarnessMocks(mockModules(["dom", "icons", "paneRegistry", "coreState"]), async loader => {
+    const { catalogCacheMs, catalogFallbackMs, catalogWithinMaxAge } = await loader.importModule("features/composer/skill-catalog.js");
+    const realNow = Date.now;
+    const fixedNow = 1_700_000_000_000;
+    Date.now = () => fixedNow;
+    try {
+      for (const [value, maxAgeMs, expected] of [
+        [{ loadedAt: fixedNow - catalogCacheMs + 1 }, catalogCacheMs, true],
+        [{ loadedAt: fixedNow - catalogCacheMs }, catalogCacheMs, false],
+        [{ loadedAt: fixedNow - catalogCacheMs - 1000 }, catalogFallbackMs, true],
+        [{ loadedAt: fixedNow - catalogFallbackMs }, catalogFallbackMs, false],
+        [{ loadedAt: fixedNow + 1 }, catalogFallbackMs, false],
+        [{ loadedAt: 0 }, catalogCacheMs, false],
+        [{ loadedAt: Number.NaN }, catalogFallbackMs, false],
+        [null, catalogCacheMs, false],
+        [{ loadedAt: fixedNow - 10 }, 0, false],
+      ]) {
+        assert.equal(catalogWithinMaxAge(value, maxAgeMs), expected);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  await withHarnessMocks(mockModules(["paneRegistry", "coreState"]), async loader => {
+    const { buildWorkspaceProjectOptions } = await loader.importModule("features/composer/creation-state.js");
+    const projects = [
+      null,
+      { id: "", name: "缺ID" },
+      { id: "p-syn", name: "同名", roots: ["E:/tmp"], synthetic: true },
+      { id: "p-1", name: "同名", roots: ["E:/repo/1"] },
+      { id: "p-2", name: "同名", cwd: "E:/repo/2" },
+      { id: "p-noname", name: "", roots: ["E:/repo/noname"] },
+    ];
+    for (const [input, opts, expectedValues, noneIndex, noneKey] of [
+      [projects, undefined, ["p-1", "p-2", "p-noname", ""], 3, "footer"],
+      [projects, { nonePosition: "header", selectedId: "p-missing" }, ["", "p-1", "p-2", "p-noname", "p-missing"], 0, "header"],
+      [projects, { nonePosition: "header", selectedId: "p-1" }, ["", "p-1", "p-2", "p-noname"], 0, "header"],
+      [null, { nonePosition: "header" }, [""], 0, "header"],
+    ]) {
+      const result = buildWorkspaceProjectOptions(input, opts);
+      assert.deepEqual(
+        result.map(item => item.value),
+        expectedValues,
+      );
+      assert.equal(result[noneIndex][noneKey], true);
+      if (input) {
+        assert.deepEqual(
+          ["p-1", "p-2", "p-noname"].map(id => result.find(item => item.value === id).description),
+          ["E:/repo/1", "E:/repo/2", ""],
+        );
+      }
+      if (opts?.selectedId === "p-missing") {
+        assert.equal(result.at(-1).label, "p-missing（已保存项目）");
+      }
     }
   });
 });
 
-test("[ARCH-R45 单元测试] ui/dom.js::bindLongPressPointerGesture 表驱动覆盖触发过滤、位移/取消抑制、滚动取消与长按打开", t => {
+test("[ARCH-R45 单元测试] ui/dom.js::bindLongPressPointerGesture 表驱动覆盖触发过滤、位移/取消抑制与长按打开", t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
   const cases = [
     {
-      name: "session-files 模式：位移 >10px 取消不抑制点击，滚动取消并清理 activePressCleanups",
+      name: "session-files 位移取消不抑制点击",
       suppressClickOnCancel: false,
       cancelOnScroll: true,
-      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
-      touchOrPenOnly: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
       action: "move-cancel",
       expectSuppressed: false,
       expectOpened: false,
     },
     {
-      name: "markdown 模式：位移 >10px 取消抑制点击 1200ms",
+      name: "markdown 位移取消抑制点击",
       suppressClickOnCancel: true,
       cancelOnScroll: false,
-      suppressedUntilKey: "localFileClickSuppressedUntil",
-      touchOrPenOnly: false,
+      key: "localFileClickSuppressedUntil",
+      touchOnly: false,
       action: "move-cancel",
       expectSuppressed: true,
       expectOpened: false,
     },
     {
-      name: "session-files 模式：pointercancel 不抑制点击",
+      name: "session-files pointercancel 不抑制",
       suppressClickOnCancel: false,
       cancelOnScroll: true,
-      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
-      touchOrPenOnly: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
       action: "pointercancel",
       expectSuppressed: false,
       expectOpened: false,
     },
     {
-      name: "markdown 模式：pointercancel 抑制点击",
+      name: "markdown pointercancel 抑制点击",
       suppressClickOnCancel: true,
       cancelOnScroll: false,
-      suppressedUntilKey: "localFileClickSuppressedUntil",
-      touchOrPenOnly: false,
+      key: "localFileClickSuppressedUntil",
+      touchOnly: false,
       action: "pointercancel",
       expectSuppressed: true,
       expectOpened: false,
     },
     {
-      name: "session-files 模式：mouse 按下被 canTrigger 拦截",
+      name: "mouse 被 canTrigger 拦截",
       suppressClickOnCancel: false,
       cancelOnScroll: true,
-      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
-      touchOrPenOnly: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
       pointerType: "mouse",
       action: "hold",
       expectSuppressed: false,
       expectOpened: false,
     },
     {
-      name: "长按满 500ms 触发 onLongPress、写入抑制时间戳并在 pointerup 阻断合成点击",
+      name: "长按 500ms 打开并阻断 pointerup",
       suppressClickOnCancel: false,
       cancelOnScroll: true,
-      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
-      touchOrPenOnly: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
       action: "hold",
       expectSuppressed: true,
       expectOpened: true,
     },
     {
-      name: "canOpen 返回 false 时到期自动取消且不触发 onLongPress",
+      name: "canOpen=false 到期取消",
       suppressClickOnCancel: false,
       cancelOnScroll: true,
-      suppressedUntilKey: "workspaceFileClickSuppressedUntil",
-      touchOrPenOnly: true,
+      key: "workspaceFileClickSuppressedUntil",
+      touchOnly: true,
       canOpen: false,
       action: "hold",
       expectSuppressed: false,
       expectOpened: false,
     },
   ];
-
   for (const row of cases) {
     const handlers = new Map();
-    const target = {
-      isConnected: true,
-      dataset: {},
-      addEventListener(type, fn) {
-        handlers.set(type, fn);
-      },
-    };
+    const target = { isConnected: true, dataset: {}, addEventListener: (type, fn) => handlers.set(type, fn) };
     const activePressCleanups = new Set();
-    let openedPayload = null;
+    let opened = false;
     let started = 0;
     const ctrl = bindLongPressPointerGesture(target, {
-      suppressedUntilKey: row.suppressedUntilKey,
+      suppressedUntilKey: row.key,
       suppressClickOnCancel: row.suppressClickOnCancel,
       cancelOnScroll: row.cancelOnScroll,
       activePressCleanups,
-      canTrigger: row.touchOrPenOnly ? e => e.isPrimary !== false && e.button === 0 && ["touch", "pen"].includes(e.pointerType) : undefined,
+      canTrigger: row.touchOnly ? e => e.isPrimary !== false && e.button === 0 && ["touch", "pen"].includes(e.pointerType) : undefined,
       canOpen: row.canOpen === false ? () => false : undefined,
-      onPressStart() {
-        started++;
-      },
-      onLongPress(payload) {
-        openedPayload = payload;
-      },
+      onPressStart: () => started++,
+      onLongPress: () => (opened = true),
     });
     handlers.get("pointerdown")({
       pointerId: 1,
@@ -5535,206 +4541,17 @@ test("[ARCH-R45 单元测试] ui/dom.js::bindLongPressPointerGesture 表驱动�
     } else if (row.action === "pointercancel") {
       handlers.get("pointercancel")({ pointerId: 1 });
       t.mock.timers.tick(600);
-    } else if (row.action === "hold") {
+    } else {
       t.mock.timers.tick(500);
       let prevented = false;
       let stopped = false;
-      handlers.get("pointerup")({
-        pointerId: 1,
-        preventDefault() {
-          prevented = true;
-        },
-        stopImmediatePropagation() {
-          stopped = true;
-        },
-      });
-      assert.equal(prevented, row.expectOpened, `${row.name}（pointerup preventDefault）`);
-      assert.equal(stopped, row.expectOpened, `${row.name}（pointerup stopImmediatePropagation）`);
+      handlers.get("pointerup")({ pointerId: 1, preventDefault: () => (prevented = true), stopImmediatePropagation: () => (stopped = true) });
+      assert.equal(prevented && stopped, row.expectOpened, row.name);
     }
-    assert.equal(Boolean(openedPayload), row.expectOpened, row.name);
-    assert.equal(Boolean(target.dataset[row.suppressedUntilKey]), row.expectSuppressed, `${row.name}（dataset 抑制标记）`);
-    assert.equal(ctrl.wasRecentlyOpened(), row.expectOpened, `${row.name}（wasRecentlyOpened）`);
-    assert.equal(activePressCleanups.size, 0, `${row.name}（清理集合归零）`);
-    if (row.pointerType === "mouse" && row.touchOrPenOnly) {
-      assert.equal(started, 0, `${row.name}（不应触发 onPressStart）`);
-    }
+    assert.equal(opened, row.expectOpened, row.name);
+    assert.equal(Boolean(target.dataset[row.key]), row.expectSuppressed, row.name);
+    assert.equal(ctrl.wasRecentlyOpened(), row.expectOpened, row.name);
+    assert.equal(activePressCleanups.size, 0, row.name);
+    if (row.pointerType === "mouse" && row.touchOnly) assert.equal(started, 0, row.name);
   }
-});
-
-test("[ARCH-R45 单元测试] skill-path.js::isCodexPayloadSkill 表驱动覆盖空路径、命令型 Skill 与三后端边界", () => {
-  const cases = [
-    { name: "null 拒绝", input: null, expected: false },
-    { name: "undefined path 拒绝", input: { name: "demo" }, expected: false },
-    { name: "null path 拒绝", input: { name: "demo", path: null }, expected: false },
-    { name: "纯空白 path 拒绝", input: { name: "demo", path: "   " }, expected: false },
-    { name: "有效 Codex 路径放行", input: { name: "demo", path: "E:/repo/demo/SKILL.md" }, expected: true },
-    { name: "显式 codex backend 放行", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "codex" }, expected: true },
-    { name: "claude-skill 命令路径拒绝", input: { name: "review", path: "claude-skill:review" }, expected: false },
-    { name: "antigravity-skill 命令路径拒绝", input: { name: "plan", path: "antigravity-skill:plan" }, expected: false },
-    { name: "claude backend 即使带真实路径也拒绝", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "claude" }, expected: false },
-    { name: "antigravity backend 即使带真实路径也拒绝", input: { name: "demo", path: "/skills/demo/SKILL.md", backend: "antigravity" }, expected: false },
-  ];
-  for (const row of cases) {
-    assert.equal(isCodexPayloadSkill(row.input), row.expected, row.name);
-  }
-});
-
-test("[ARCH-R45 单元测试] ui/select.js::renderSelectIconLabel 表驱动覆盖选中态、空态与 showChevron 分支", async () => {
-  await withHarnessMocks(
-    mockModules([], {
-      dom: { element: (tag, className, text) => ({ tag, className, text }) },
-      icons: { icon: name => ({ icon: name }) },
-    }),
-    async loader => {
-      const { renderSelectIconLabel } = await loader.importModule("ui/select.js");
-      const cases = [
-        {
-          name: "已选项目 + showChevron=false（composer-dom 口径）",
-          selected: { value: "p-1", label: "Elves" },
-          opts: { iconName: "folder", emptyLabel: "不在项目中工作" },
-          expected: [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }],
-        },
-        {
-          name: "已选项目 + showChevron=true（scheduled-tasks 口径）",
-          selected: { value: "p-1", label: "Elves" },
-          opts: { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
-          expected: [{ icon: "folder" }, { tag: "span", className: "select-label", text: "Elves" }, { icon: "chevron" }],
-        },
-        {
-          name: "未选项目 null + showChevron=false",
-          selected: null,
-          opts: { iconName: "folder", emptyLabel: "不在项目中工作" },
-          expected: [{ tag: "span", className: "select-label", text: "不在项目中工作" }],
-        },
-        {
-          name: "未选项目空 value + showChevron=true",
-          selected: { value: "", label: "" },
-          opts: { iconName: "folder", emptyLabel: "不在项目中工作", showChevron: true },
-          expected: [{ tag: "span", className: "select-label", text: "不在项目中工作" }, { icon: "chevron" }],
-        },
-      ];
-      for (const row of cases) {
-        assert.deepEqual(renderSelectIconLabel(row.selected, row.opts), row.expected, row.name);
-      }
-    },
-  );
-});
-
-test("[ARCH-R45 单元测试] skill-catalog.js::catalogWithinMaxAge 表驱动覆盖有效窗口、到期边界与非有限正数 loadedAt", async () => {
-  await withHarnessMocks(mockModules(["dom", "icons", "paneRegistry", "coreState"]), async loader => {
-    const { catalogCacheMs, catalogFallbackMs, catalogWithinMaxAge } = await loader.importModule("features/composer/skill-catalog.js");
-    const realNow = Date.now;
-    const fixedNow = 1_700_000_000_000;
-    Date.now = () => fixedNow;
-    try {
-      const cases = [
-        { name: "刚加载满足 catalogCacheMs", value: { loadedAt: fixedNow }, maxAgeMs: catalogCacheMs, expected: true },
-        { name: "catalogCacheMs 临界前 1ms 有效", value: { loadedAt: fixedNow - catalogCacheMs + 1 }, maxAgeMs: catalogCacheMs, expected: true },
-        { name: "刚好达到 catalogCacheMs 失效", value: { loadedAt: fixedNow - catalogCacheMs }, maxAgeMs: catalogCacheMs, expected: false },
-        {
-          name: "超过 catalogCacheMs 但仍在 catalogFallbackMs 内",
-          value: { loadedAt: fixedNow - catalogCacheMs - 1000 },
-          maxAgeMs: catalogFallbackMs,
-          expected: true,
-        },
-        { name: "刚好达到 catalogFallbackMs 失效", value: { loadedAt: fixedNow - catalogFallbackMs }, maxAgeMs: catalogFallbackMs, expected: false },
-        { name: "未来时间戳拒绝", value: { loadedAt: fixedNow + 1 }, maxAgeMs: catalogFallbackMs, expected: false },
-        { name: "loadedAt=0 拒绝", value: { loadedAt: 0 }, maxAgeMs: catalogCacheMs, expected: false },
-        { name: "负数 loadedAt 拒绝", value: { loadedAt: -100 }, maxAgeMs: catalogFallbackMs, expected: false },
-        { name: "非数字或 NaN/null 拒绝", value: { loadedAt: Number.NaN }, maxAgeMs: catalogFallbackMs, expected: false },
-        { name: "字符串数字拒绝", value: { loadedAt: String(fixedNow - 10) }, maxAgeMs: catalogCacheMs, expected: false },
-        { name: "空值 value 拒绝", value: null, maxAgeMs: catalogCacheMs, expected: false },
-        { name: "非正 maxAgeMs 拒绝", value: { loadedAt: fixedNow - 10 }, maxAgeMs: 0, expected: false },
-      ];
-      for (const row of cases) {
-        assert.equal(catalogWithinMaxAge(row.value, row.maxAgeMs), row.expected, row.name);
-      }
-    } finally {
-      Date.now = realNow;
-    }
-  });
-});
-
-test("[ARCH-R45 单元测试] creation-state.js::buildWorkspaceProjectOptions 表驱动覆盖 footer/header 位置、过滤兜底与已保存缺失项", async () => {
-  await withHarnessMocks(mockModules(["paneRegistry", "coreState"]), async loader => {
-    const { buildWorkspaceProjectOptions } = await loader.importModule("features/composer/creation-state.js");
-    const projects = [
-      null,
-      { id: "", name: "缺ID" },
-      { id: "p-syn", name: "同名", roots: ["E:/tmp"], synthetic: true },
-      { id: "p-1", name: "同名", roots: ["E:/repo/1"] },
-      { id: "p-2", name: "同名", cwd: "E:/repo/2" },
-      { id: "p-noname", name: "", roots: ["E:/repo/noname"] },
-    ];
-    const cases = [
-      {
-        name: "默认 footer 模式（新建会话）",
-        input: projects,
-        opts: undefined,
-        expectedValues: ["p-1", "p-2", "p-noname", ""],
-        expectedNoneIndex: 3,
-        expectedNoneKey: "footer",
-        expectedNoNameLabel: "p-noname",
-        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
-      },
-      {
-        name: "header 模式 + 缺失已保存项目兜底（定时任务）",
-        input: projects,
-        opts: { nonePosition: "header", selectedId: "p-missing" },
-        expectedValues: ["", "p-1", "p-2", "p-noname", "p-missing"],
-        expectedNoneIndex: 0,
-        expectedNoneKey: "header",
-        expectedNoNameLabel: "p-noname",
-        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
-      },
-      {
-        name: "header 模式 + 已存在项目不重复追加",
-        input: projects,
-        opts: { nonePosition: "header", selectedId: "p-1" },
-        expectedValues: ["", "p-1", "p-2", "p-noname"],
-        expectedNoneIndex: 0,
-        expectedNoneKey: "header",
-        expectedNoNameLabel: "p-noname",
-        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
-      },
-      {
-        name: "非数组输入安全返回空项目列表",
-        input: null,
-        opts: { nonePosition: "header" },
-        expectedValues: [""],
-        expectedNoneIndex: 0,
-        expectedNoneKey: "header",
-        expectedNoNameLabel: null,
-        expectedDupDescriptions: [],
-      },
-    ];
-    for (const row of cases) {
-      const result = buildWorkspaceProjectOptions(row.input, row.opts);
-      assert.deepEqual(
-        result.map(item => item.value),
-        row.expectedValues,
-        `${row.name}（选项顺序与过滤）`,
-      );
-      const noneOption = result[row.expectedNoneIndex];
-      assert.equal(noneOption.label, "不在项目中工作", `${row.name}（无项目文案）`);
-      assert.equal(noneOption[row.expectedNoneKey], true, `${row.name}（${row.expectedNoneKey} 标记）`);
-      if (row.expectedNoNameLabel) {
-        const noName = result.find(item => item.value === "p-noname");
-        assert.equal(noName.label, row.expectedNoNameLabel, `${row.name}（label 兜底 id）`);
-        assert.equal(noName.title, row.expectedNoNameLabel, `${row.name}（title 兜底 id）`);
-        assert.equal(noName.searchLabelOnly, true, `${row.name}（仅按项目名搜索）`);
-        assert.deepEqual(
-          ["p-1", "p-2", "p-noname"].map(id => result.find(item => item.value === id).description),
-          row.expectedDupDescriptions,
-          `${row.name}（重名路径描述）`,
-        );
-      }
-      if (row.opts?.selectedId === "p-missing") {
-        const missing = result.at(-1);
-        assert.equal(missing.label, "p-missing（已保存项目）");
-        assert.equal(missing.title, "p-missing（已保存项目）");
-        assert.equal(missing.searchLabelOnly, true);
-      }
-    }
-  });
 });

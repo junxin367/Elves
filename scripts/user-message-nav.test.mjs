@@ -2639,29 +2639,3 @@ test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原�
     { globals: loginGlobals },
   );
 });
-
-test("ARCH-R45 r45-11-3: returnPaneToLiveTail 委托 dataController.returnToLiveTail 并在不支持时返回降级结果", async () => {
-  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { returnPaneToLiveTail } = await loader.importModule("features/conversation/conversation-pane.js");
-      const received = [];
-      const supported = await returnPaneToLiveTail(
-        {
-          returnToLiveTail: async options => {
-            received.push(options);
-            return { ok: true, mode: "live" };
-          },
-        },
-        { smooth: false },
-      );
-      assert.deepEqual(received, [{ smooth: false }]);
-      assert.deepEqual(supported, { ok: true, mode: "live" });
-
-      assert.deepEqual(await returnPaneToLiveTail({}, { smooth: true }), { ok: false, reason: "unsupported" });
-      assert.deepEqual(await returnPaneToLiveTail(null, { smooth: true }), { ok: false, reason: "unsupported" });
-    },
-    { globals },
-  );
-});

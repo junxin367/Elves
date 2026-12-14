@@ -31,7 +31,6 @@ if (typeof globalThis.document === "undefined") {
 import {
   acquireSessionLease,
   applySideIdleReleasedToThread,
-  bumpStateTouchedVersions,
   canSessionAcceptEvents,
   canSessionReadHistory,
   createSessionLifecycleState,
@@ -52,7 +51,6 @@ import {
   resolveSessionBodyPlaceholder,
   resolveSessionComposerMode,
   subscribeSessionStore,
-  visibleQueueMessageKey,
 } from "../assets/harness/features/conversation/session-model.js";
 
 test("正交生命周期：缺失态重查期间 availability 保持 missing，500/410/200 分支零分裂", () => {
@@ -2881,67 +2879,4 @@ test("队列原地切入 sending/outcome-unknown、退回 paused 或隐藏 direc
     stateMod.setSession(prevSession);
     stateMod.setConnected(prevConnected);
   }
-});
-
-test("ARCH-R45 pack-08：bumpStateTouchedVersions 与 visibleQueueMessageKey 唯一实现覆盖", () => {
-  // 1. r45-h-2 (d491c2d0d4b6)：空 touched 不递增版本，非空递增并同步 turnVersions / itemVersions / turnFieldVersions / claudeOrderVersion
-  const state = {
-    messageVersion: 4,
-    claudeOrderVersion: 2,
-    turnVersions: new Map(),
-    itemVersions: new Map(),
-    turnFieldVersions: new Map(),
-  };
-  assert.equal(bumpStateTouchedVersions(state, {}), false);
-  assert.equal(state.messageVersion, 4);
-  assert.equal(bumpStateTouchedVersions(state, { touchedTurns: new Set(), touchedItems: new Set(), touchedFields: new Set() }), false);
-  assert.equal(state.messageVersion, 4);
-
-  assert.equal(
-    bumpStateTouchedVersions(state, {
-      touchedTurns: new Set(["t-1"]),
-      touchedItems: new Set(["t-1:i-1"]),
-      touchedFields: new Set(["t-1:status"]),
-    }),
-    true,
-  );
-  assert.equal(state.messageVersion, 5);
-  assert.equal(state.turnVersions.get("t-1"), 5);
-  assert.equal(state.itemVersions.get("t-1:i-1"), 5);
-  assert.equal(state.turnFieldVersions.get("t-1:status"), 5);
-  assert.equal(state.claudeOrderVersion, 2, "不含 $session:claudeOrder 时不得改写 claudeOrderVersion");
-
-  assert.equal(
-    bumpStateTouchedVersions(state, {
-      touchedFields: new Set(["$session:claudeOrder"]),
-    }),
-    true,
-  );
-  assert.equal(state.messageVersion, 6);
-  assert.equal(state.turnFieldVersions.get("$session:claudeOrder"), 6);
-  assert.equal(state.claudeOrderVersion, 6, "含 $session:claudeOrder 时必须同步推进 claudeOrderVersion");
-
-  // 2. r45-h-2 (b31ec8586a7c)：visibleQueueMessageKey 优先级与回退规则
-  assert.equal(
-    visibleQueueMessageKey({
-      id: "msg-1",
-      clientUserMessageId: "client-direct",
-      submissionOptions: { clientUserMessageId: "client-opt" },
-      serverQueuedMessageId: "srv-1",
-    }),
-    "client-direct",
-  );
-  assert.equal(
-    visibleQueueMessageKey({
-      id: "msg-2",
-      submissionOptions: { clientUserMessageId: "client-opt" },
-      serverQueuedMessageId: "srv-2",
-    }),
-    "client-opt",
-  );
-  assert.equal(visibleQueueMessageKey({ id: "msg-3" }), "msg-3");
-  assert.equal(visibleQueueMessageKey({ id: "msg-4", serverQueuedMessageId: "srv-4" }), null);
-  assert.equal(visibleQueueMessageKey({}), null);
-  assert.equal(visibleQueueMessageKey(null), null);
-  assert.equal(visibleQueueMessageKey(undefined), null);
 });

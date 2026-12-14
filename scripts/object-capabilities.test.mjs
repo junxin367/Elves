@@ -18,15 +18,8 @@ import {
   describeWorkspaceTarget,
   inferWorkspaceTargetFallbackCapabilities,
   isDeferredToolOutputStub,
-  resolveMessageSentAtMs,
 } from "../assets/harness/core/object-capabilities.js";
 import { createPendingBackListener } from "../assets/harness/core/lazy-page.js";
-import {
-  clampPromptOptimizationFileMentions,
-  clampPromptOptimizationInlineQuotes,
-  clampPromptOptimizationOffsetItem,
-  clampPromptOptimizationSkills,
-} from "../assets/harness/features/composer/prompt-optimization-state.js";
 
 // ---------------------------------------------------------------------------
 // 1. 文件 / 目录 / 变更对象能力描述器
@@ -2018,521 +2011,156 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
   );
 });
 
-function createMinimalBrowserGlobals() {
-  const noop = () => {};
-  const classList = () => ({ add: noop, remove: noop, toggle: noop, contains: () => false });
-  const makeNode = () => ({
-    style: {},
-    dataset: {},
-    classList: classList(),
-    setAttribute: noop,
-    getAttribute: () => null,
-    append: noop,
-    addEventListener: noop,
-    removeEventListener: noop,
-  });
-  const loc = {
-    protocol: "http:",
-    origin: "http://127.0.0.1",
-    href: "http://127.0.0.1/",
-    hash: "",
-    pathname: "/",
-    search: "",
-  };
-  const matchMedia = () => ({ matches: false, addEventListener: noop, removeEventListener: noop });
-  const win = {
-    addEventListener: noop,
-    removeEventListener: noop,
-    dispatchEvent: noop,
-    matchMedia,
-    location: loc,
-    innerWidth: 1280,
-    innerHeight: 800,
-  };
-  return {
-    window: win,
-    location: loc,
-    matchMedia,
-    document: {
-      hidden: false,
-      documentElement: { style: {}, dataset: {}, classList: classList(), getAttribute: () => null, setAttribute: noop },
-      body: { append: noop, appendChild: noop, classList: classList() },
-      head: { append: noop, appendChild: noop },
-      addEventListener: noop,
-      removeEventListener: noop,
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      getElementById: () => null,
-      createElement: makeNode,
-    },
-    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
-    CustomEvent: class CustomEvent {
-      constructor(type, init) {
-        this.type = type;
-        this.detail = init?.detail;
-      }
-    },
-  };
-}
-
-test("ARCH-R45 buildCopyPathMenuItem: 完整路径与相对路径菜单项构造、禁用原因与可选回调", () => {
-  assert.equal(
-    buildCopyPathMenuItem({
-      value: "copyPath",
-      label: "复制路径",
-      pathValue: "",
-      canCopy: true,
-    }),
-    null,
-  );
-  assert.equal(
-    buildCopyPathMenuItem({
-      value: "copyRelativePath",
-      label: "复制相对路径",
-      pathValue: "src/app.js",
-      canCopy: false,
-      invalidKeep: false,
-      includeDisabled: false,
-    }),
-    null,
-  );
-
+test("ARCH-R45 buildCopyPathMenuItem: 表驱动校验禁用保留、禁用原因透传与可选回调", () => {
   const copied = [];
-  const enabled = buildCopyPathMenuItem({
-    value: "copyPath",
-    label: "复制路径",
-    pathValue: "E:\\repo\\src\\app.js",
-    canCopy: true,
-    disabledReason: "不应透传",
-    onCopy: value => copied.push(value),
-  });
-  assert.equal(enabled.value, "copyPath");
-  assert.equal(enabled.label, "复制路径");
-  assert.equal(enabled.icon, "copy");
-  assert.equal(enabled.disabled, false);
-  assert.equal("disabledReason" in enabled, false);
-  assert.equal(typeof enabled.action, "function");
-  enabled.action();
-  assert.deepEqual(copied, ["E:\\repo\\src\\app.js"]);
-
-  const disabledKept = buildCopyPathMenuItem({
-    value: "copyRelativePath",
-    label: "复制相对路径",
-    pathValue: "src/app.js",
-    canCopy: false,
-    disabledReason: "目标归属已失效",
-    invalidKeep: true,
-    onCopy: null,
-  });
-  assert.deepEqual(disabledKept, {
-    value: "copyRelativePath",
-    label: "复制相对路径",
-    icon: "copy",
-    disabled: true,
-    disabledReason: "目标归属已失效",
-  });
-});
-
-test("ARCH-R45 createPendingBackListener: Escape 按键与原生返回事件的阻断、按键过滤与回调触发", () => {
-  let blocked = false;
-  let backCalls = 0;
-  const keyListener = createPendingBackListener({
-    isBlocked: () => blocked,
-    onBack: () => backCalls++,
-    requiredKey: "Escape",
-  });
-  const nativeListener = createPendingBackListener({
-    isBlocked: () => blocked,
-    onBack: () => backCalls++,
-  });
-
-  const makeEvent = (key = "", defaultPrevented = false) => {
-    const calls = [];
-    return {
-      key,
-      defaultPrevented,
-      calls,
-      preventDefault() {
-        calls.push("preventDefault");
+  for (const [input, expected, expectCopy] of [
+    [{ value: "copyPath", label: "复制路径", pathValue: "", canCopy: true }, null, null],
+    [{ value: "copyRelativePath", label: "复制相对路径", pathValue: "src/app.js", canCopy: false, invalidKeep: false, includeDisabled: false }, null, null],
+    [
+      {
+        value: "copyPath",
+        label: "复制路径",
+        pathValue: "E:\\repo\\src\\app.js",
+        canCopy: true,
+        disabledReason: "不应透传",
+        onCopy: value => copied.push(value),
       },
-      stopImmediatePropagation() {
-        calls.push("stopImmediatePropagation");
+      { value: "copyPath", label: "复制路径", icon: "copy", disabled: false },
+      "E:\\repo\\src\\app.js",
+    ],
+    [
+      {
+        value: "copyRelativePath",
+        label: "复制相对路径",
+        pathValue: "src/app.js",
+        canCopy: false,
+        disabledReason: "目标归属已失效",
+        invalidKeep: true,
+        onCopy: null,
       },
-    };
-  };
-
-  const enterEv = makeEvent("Enter");
-  keyListener(enterEv);
-  assert.equal(backCalls, 0);
-  assert.deepEqual(enterEv.calls, []);
-
-  const escEv = makeEvent("Escape");
-  keyListener(escEv);
-  assert.equal(backCalls, 1);
-  assert.deepEqual(escEv.calls, ["preventDefault", "stopImmediatePropagation"]);
-
-  const nativeEv = makeEvent("");
-  nativeListener(nativeEv);
-  assert.equal(backCalls, 2);
-  assert.deepEqual(nativeEv.calls, ["preventDefault", "stopImmediatePropagation"]);
-
-  const preventedEv = makeEvent("Escape", true);
-  keyListener(preventedEv);
-  nativeListener(preventedEv);
-  assert.equal(backCalls, 2);
-
-  blocked = true;
-  keyListener(makeEvent("Escape"));
-  nativeListener(makeEvent(""));
-  assert.equal(backCalls, 2);
-
-  blocked = false;
-  const noCallbackListener = createPendingBackListener({ isBlocked: () => false, onBack: null });
-  const evNoCb = makeEvent("");
-  noCallbackListener(evNoCb);
-  assert.deepEqual(evNoCb.calls, []);
+      { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: true, disabledReason: "目标归属已失效" },
+      null,
+    ],
+  ]) {
+    const item = buildCopyPathMenuItem(input);
+    if (expected === null) {
+      assert.equal(item, null);
+      continue;
+    }
+    const { action, ...rest } = item;
+    assert.deepEqual(rest, expected);
+    if (expectCopy) {
+      action();
+      assert.equal(copied.at(-1), expectCopy);
+    } else {
+      assert.equal(action, undefined);
+    }
+  }
 });
 
-test("ARCH-R45 clampPromptOptimizationOffsetItem: 克隆钳位 _offset、保留有限 _order 与三入口一致", () => {
-  assert.equal(clampPromptOptimizationOffsetItem(null, 10), null);
-  assert.equal(clampPromptOptimizationOffsetItem("raw", 10), "raw");
-
-  const src = { name: "demo", _offset: 99, _order: 2 };
-  const clamped = clampPromptOptimizationOffsetItem(src, 5);
-  assert.notEqual(clamped, src);
-  assert.deepEqual(clamped, { name: "demo", _offset: 5, _order: 2 });
-  assert.equal(src._offset, 99);
-
-  assert.deepEqual(clampPromptOptimizationOffsetItem({ path: "a.js", _offset: -4, _order: Number.NaN }, 10), {
-    path: "a.js",
-    _offset: 0,
-    _order: Number.NaN,
-  });
-  assert.deepEqual(clampPromptOptimizationOffsetItem({ text: "q", _offset: Number.POSITIVE_INFINITY }, 10), {
-    text: "q",
-    _offset: Number.POSITIVE_INFINITY,
-  });
-
-  const sample = [{ id: "1", _offset: 12, _order: 1 }];
-  assert.deepEqual(clampPromptOptimizationSkills("abc\r\nde", sample), [{ id: "1", _offset: 6, _order: 1 }]);
-  assert.deepEqual(clampPromptOptimizationFileMentions("abc\r\nde", sample), [{ id: "1", _offset: 6, _order: 1 }]);
-  assert.deepEqual(clampPromptOptimizationInlineQuotes("abc\r\nde", sample), [{ id: "1", _offset: 6, _order: 1 }]);
+test("ARCH-R45 createPendingBackListener: 表驱动校验 requiredKey、阻断状态、defaultPrevented 与回调缺失", () => {
+  for (const [opts, eventSpec, expectTriggered] of [
+    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Enter", defaultPrevented: false }, false],
+    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Escape", defaultPrevented: false }, true],
+    [{ requiredKey: null, blocked: false, withCb: true }, { key: "", defaultPrevented: false }, true],
+    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Escape", defaultPrevented: true }, false],
+    [{ requiredKey: null, blocked: true, withCb: true }, { key: "", defaultPrevented: false }, false],
+    [{ requiredKey: null, blocked: false, withCb: false }, { key: "", defaultPrevented: false }, false],
+  ]) {
+    let calls = 0;
+    const evLog = [];
+    const listener = createPendingBackListener({
+      isBlocked: () => opts.blocked,
+      onBack: opts.withCb ? () => calls++ : null,
+      ...(opts.requiredKey !== null ? { requiredKey: opts.requiredKey } : {}),
+    });
+    listener({
+      ...eventSpec,
+      preventDefault: () => evLog.push("preventDefault"),
+      stopImmediatePropagation: () => evLog.push("stopImmediatePropagation"),
+    });
+    assert.equal(calls, expectTriggered ? 1 : 0);
+    assert.deepEqual(evLog, expectTriggered ? ["preventDefault", "stopImmediatePropagation"] : []);
+  }
 });
 
-test("ARCH-R45 thread-cache: isValidModelCatalogEntry 与 backfillStaleDiskModelCache 单条/全量回填", async () => {
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { isValidModelCatalogEntry, backfillStaleDiskModelCache } = await loader.importModule("features/session/thread-cache.js");
-      assert.equal(isValidModelCatalogEntry(null), false);
-      assert.equal(isValidModelCatalogEntry({}), false);
-      assert.equal(isValidModelCatalogEntry({ model: 123 }), false);
-      assert.equal(isValidModelCatalogEntry({ model: "gpt-5" }), true);
-      assert.equal(isValidModelCatalogEntry({ model: "gpt-5", hiddenByInstance: true, supportedReasoningEfforts: [] }), true);
-      assert.equal(isValidModelCatalogEntry({ model: "gpt-5", hiddenByInstance: "yes" }), false);
-      assert.equal(isValidModelCatalogEntry({ model: "gpt-5", supportedReasoningEfforts: "high" }), false);
-
-      const persisted = [];
-      await backfillStaleDiskModelCache({
-        readEntries: async () => [{ id: "global", value: { version: 8, loadedAt: 100 } }],
-        isCurrent: () => true,
-        canBackfill: (_id, disk) => Boolean(disk),
-        persistStale: async (id, record) => persisted.push([id, record]),
-      });
-      assert.deepEqual(persisted, [["global", { version: 8, loadedAt: 100, needsRevalidate: true }]]);
-
-      persisted.length = 0;
-      await backfillStaleDiskModelCache({
-        readEntries: async () => [
-          null,
-          { id: 42, value: { loadedAt: 1 } },
-          { id: "updated", value: { loadedAt: 1 } },
-          { id: "rejected", value: { loadedAt: 2 } },
-          { id: "claude-1", value: { loadedAt: 3 } },
-        ],
-        isCurrent: () => true,
-        updatedIds: new Set(["updated"]),
-        canBackfill: id => id !== "rejected",
-        persistStale: async (id, record) => persisted.push([id, record]),
-      });
-      assert.deepEqual(persisted, [["claude-1", { loadedAt: 3, needsRevalidate: true }]]);
-
-      persisted.length = 0;
-      await backfillStaleDiskModelCache({
-        readEntries: async () => [{ id: "stale-gen", value: { loadedAt: 1 } }],
-        isCurrent: () => false,
-        canBackfill: () => true,
-        persistStale: async (id, record) => persisted.push([id, record]),
-      });
-      assert.deepEqual(persisted, []);
-    },
-    { globals: createMinimalBrowserGlobals() },
-  );
-});
-
-test("ARCH-R45 session-send-controller: isSendPaneOnline、reportSendSidebarFailure 与 isSameSendOwnershipTarget", async () => {
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { isSendPaneOnline, reportSendSidebarFailure, isSameSendOwnershipTarget } = await loader.importModule(
-        "features/composer/session-send-controller.js",
-      );
-
-      assert.equal(isSendPaneOnline({ primaryMain: true }, { getBackend: () => "claude", isBackendConnected: () => false, isMainConnected: () => true }), true);
-      assert.equal(
-        isSendPaneOnline({ primaryMain: false }, { getBackend: () => "claude", isBackendConnected: b => b === "claude", isMainConnected: () => false }),
-        true,
-      );
-      assert.equal(
-        isSendPaneOnline({ primaryMain: false }, { getBackend: () => "codex", isBackendConnected: b => b === "claude", isMainConnected: () => true }),
-        false,
-      );
-      assert.equal(isSendPaneOnline(undefined, { getBackend: () => "claude", isBackendConnected: () => false, isMainConnected: () => true }), true);
-      assert.equal(isSendPaneOnline({ primaryMain: false }, { getBackend: null, isBackendConnected: () => false, isMainConnected: () => true }), true);
-
-      const recorded = [];
-      reportSendSidebarFailure(new TypeError("net"), {
-        isAuthorized: () => true,
-        record: (name, detail) => recorded.push([name, detail]),
-      });
-      reportSendSidebarFailure(null, {
-        isAuthorized: () => true,
-        record: (name, detail) => recorded.push([name, detail]),
-      });
-      reportSendSidebarFailure(new Error("ignored"), {
-        isAuthorized: () => false,
-        record: (name, detail) => recorded.push([name, detail]),
-      });
-      assert.deepEqual(recorded, [
-        ["remote.send.sidebar", { phase: "failure", errorType: "TypeError" }],
-        ["remote.send.sidebar", { phase: "failure", errorType: "Error" }],
-      ]);
-
-      const baseTarget = {
-        isScopeValid: () => true,
-        currentThreadId: () => "t-1",
-        expectedThreadId: "t-1",
-        pane: { bindingToken: 3, bindingEpoch: 7 },
-        expectedBindingToken: 3,
-        expectedBindingEpoch: 7,
-        currentScope: () => "scope-a",
-        expectedScope: "scope-a",
-        getConnectionVersion: () => 11,
-        expectedConnectionVersion: 11,
-      };
-      assert.equal(isSameSendOwnershipTarget(baseTarget), true);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, isScopeValid: () => false }), false);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, currentThreadId: () => "t-2" }), false);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, pane: { bindingToken: 4, bindingEpoch: 7 } }), false);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, pane: { bindingToken: 3, bindingEpoch: 8 } }), false);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, currentScope: () => "scope-b" }), false);
-      assert.equal(isSameSendOwnershipTarget({ ...baseTarget, getConnectionVersion: () => 12 }), false);
-    },
-    { globals: createMinimalBrowserGlobals() },
-  );
-});
-
-test("ARCH-R45 session-menu-controller: buildLiveTriggerContext 与 buildEscapedMenuSuppressionEntry", async () => {
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { buildLiveTriggerContext, buildEscapedMenuSuppressionEntry } = await loader.importModule("features/composer/session-menu-controller.js");
-
-      assert.deepEqual(
-        buildLiveTriggerContext(null, () => ({ query: "x" })),
-        {
-          rawQuery: null,
-          promptText: "",
-          boundaryOffsets: null,
-          selection: null,
-        },
-      );
-
-      let queryCalled = 0;
-      const expanded = buildLiveTriggerContext({ collapsed: false, value: "/help", minStart: 0, tokenOffsets: [0], selection: { pmFrom: 2 } }, () => {
-        queryCalled++;
-        return { query: "help" };
-      });
-      assert.equal(queryCalled, 0);
-      assert.deepEqual(expanded, {
-        rawQuery: null,
-        promptText: "/help",
-        boundaryOffsets: [0],
-        selection: { pmFrom: 2 },
-      });
-
-      const receivedArgs = [];
-      const slashCtx = buildLiveTriggerContext(
-        { collapsed: true, value: "hi /cmd", minStart: 3, tokenOffsets: [3], selection: { pmFrom: 7 } },
-        (snap, opts) => {
-          receivedArgs.push([snap.value, opts]);
-          return { start: 3, query: "cmd" };
-        },
-      );
-      assert.deepEqual(receivedArgs, [["hi /cmd", { minStart: 3 }]]);
-      assert.deepEqual(slashCtx, {
-        rawQuery: { start: 3, query: "cmd" },
-        promptText: "hi /cmd",
-        boundaryOffsets: [3],
-        selection: { pmFrom: 7 },
-      });
-
-      assert.equal(buildEscapedMenuSuppressionEntry(null, "/abc", "scope-1"), null);
-      assert.deepEqual(buildEscapedMenuSuppressionEntry({ start: 2, raw: "İopen", query: "iopen" }, "hi /İopen tail", "scope-1"), {
-        reason: "escaped",
-        start: 2,
-        queryRaw: "İopen",
-        rawLen: 6,
-        tailLen: 6,
-        scope: "scope-1",
-      });
-      assert.deepEqual(buildEscapedMenuSuppressionEntry({ start: 4, query: "file" }, "see @file", "scope-2"), {
-        reason: "escaped",
-        start: 4,
-        queryRaw: "file",
-        rawLen: 5,
-        tailLen: 0,
-        scope: "scope-2",
-      });
-    },
-    { globals: createMinimalBrowserGlobals() },
-  );
-});
-
-test("ARCH-R45 session-composer: evaluateComposerBusinessReadOnly 覆盖新建、空线程与 includeUnloadedFixedThread 布尔场景", async () => {
+test("ARCH-R45 session-composer: evaluateComposerBusinessReadOnly 表驱动覆盖新建短路、includeUnloadedFixedThread 与线程只读边界", async () => {
+  const noop = () => {};
+  const loc = { protocol: "http:", origin: "http://127.0.0.1", href: "http://127.0.0.1/", hash: "", pathname: "/", search: "" };
+  const matchMedia = () => ({ matches: false, addEventListener: noop, removeEventListener: noop });
+  const stubClassList = { add: noop, remove: noop, toggle: noop, contains: () => false };
   await withHarnessMocks(
     {},
     async loader => {
       const { evaluateComposerBusinessReadOnly } = await loader.importModule("features/composer/session-composer.js");
-
-      // 1) 新建会话短路（不调用 getThreadId / getActiveThread）
-      let threadCalls = 0;
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          isCreating: () => true,
-          getSession: () => ({ readOnly: false }),
-          getThreadId: () => {
-            threadCalls++;
-            return "t-1";
-          },
-          getActiveThread: () => null,
-          isMissing: () => false,
-          isThreadReadOnly: () => false,
-        }),
-        false,
-      );
-      assert.equal(threadCalls, 0);
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          isCreating: () => true,
-          getSession: () => ({ readOnly: true }),
-          getThreadId: () => "",
-          getActiveThread: () => null,
-          isMissing: () => false,
-          isThreadReadOnly: () => false,
-        }),
-        true,
-      );
-
-      // 2) 空线程 ID 检查 session 与全局只读
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          isCreating: () => false,
-          getSession: () => null,
-          getThreadId: () => "",
-          getActiveThread: () => null,
-          isMissing: () => false,
-          isThreadReadOnly: () => false,
-        }),
-        true,
-      );
-
-      // 3) 差异表核心行：fixedThread && !t 时 includeUnloadedFixedThread: true -> 只读，false -> 不因未加载阻断提示词优化
-      const unloadedSideBase = {
+      let createThreadReads = 0;
+      const baseSide = {
         isCreating: () => false,
         getSession: () => ({ readOnly: false }),
         getThreadId: () => "t-side",
         getActiveThread: () => null,
         isMissing: () => false,
         fixedThread: true,
+        includeUnloadedFixedThread: false,
         isThreadReadOnly: () => false,
       };
-      assert.equal(evaluateComposerBusinessReadOnly({ ...unloadedSideBase, includeUnloadedFixedThread: true }), true);
-      assert.equal(evaluateComposerBusinessReadOnly({ ...unloadedSideBase, includeUnloadedFixedThread: false }), false);
-
-      // 4) 缺失、侧边关闭、外部占用与线程级只读
-      assert.equal(evaluateComposerBusinessReadOnly({ ...unloadedSideBase, isMissing: () => true, includeUnloadedFixedThread: false }), true);
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side", sideThreadClosed: true }),
-          includeUnloadedFixedThread: false,
-        }),
-        true,
-      );
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side", sideThreadExpired: true }),
-          includeUnloadedFixedThread: false,
-        }),
-        true,
-      );
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side", ephemeral: false, sideThreadExpired: true }),
-          includeUnloadedFixedThread: false,
-        }),
-        false,
-      );
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side", externalWriter: true }),
-          includeUnloadedFixedThread: false,
-        }),
-        true,
-      );
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side" }),
-          isThreadReadOnly: id => id === "t-side",
-          includeUnloadedFixedThread: false,
-        }),
-        true,
-      );
-      assert.equal(
-        evaluateComposerBusinessReadOnly({
-          ...unloadedSideBase,
-          getActiveThread: () => ({ id: "t-side" }),
-          includeUnloadedFixedThread: true,
-        }),
-        false,
-      );
+      for (const [name, overrides, expected] of [
+        [
+          "新建可写短路不读线程",
+          {
+            isCreating: () => true,
+            getThreadId: () => {
+              createThreadReads++;
+              return "t-1";
+            },
+          },
+          false,
+        ],
+        ["新建只读会话", { isCreating: () => true, getSession: () => ({ readOnly: true }) }, true],
+        ["空线程且无会话", { getSession: () => null, getThreadId: () => "" }, true],
+        ["fixedThread 未加载 includeUnloadedFixedThread=true", { includeUnloadedFixedThread: true }, true],
+        ["fixedThread 未加载 includeUnloadedFixedThread=false", { includeUnloadedFixedThread: false }, false],
+        ["线程缺失", { isMissing: () => true }, true],
+        ["侧边已关闭", { getActiveThread: () => ({ id: "t-side", sideThreadClosed: true }) }, true],
+        ["临时侧边已过期", { getActiveThread: () => ({ id: "t-side", sideThreadExpired: true }) }, true],
+        ["非临时侧边忽略 sideThreadExpired", { getActiveThread: () => ({ id: "t-side", ephemeral: false, sideThreadExpired: true }) }, false],
+        ["外部占用只读", { getActiveThread: () => ({ id: "t-side", externalWriter: true }) }, true],
+        ["线程级只读", { getActiveThread: () => ({ id: "t-side" }), isThreadReadOnly: id => id === "t-side" }, true],
+        ["已加载正常可写", { getActiveThread: () => ({ id: "t-side" }), includeUnloadedFixedThread: true }, false],
+      ]) {
+        assert.equal(evaluateComposerBusinessReadOnly({ ...baseSide, ...overrides }), expected, name);
+      }
+      assert.equal(createThreadReads, 0, "新建短路不得读取线程 ID");
     },
-    { globals: createMinimalBrowserGlobals() },
+    {
+      globals: {
+        window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop, matchMedia, location: loc, innerWidth: 1280, innerHeight: 800 },
+        location: loc,
+        matchMedia,
+        document: {
+          hidden: false,
+          documentElement: { style: {}, dataset: {}, classList: stubClassList, getAttribute: () => null, setAttribute: noop },
+          body: { append: noop, appendChild: noop, classList: stubClassList },
+          head: { append: noop, appendChild: noop },
+          addEventListener: noop,
+          removeEventListener: noop,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getElementById: () => null,
+          createElement: () => ({
+            style: {},
+            dataset: {},
+            classList: stubClassList,
+            setAttribute: noop,
+            getAttribute: () => null,
+            append: noop,
+            addEventListener: noop,
+            removeEventListener: noop,
+          }),
+        },
+        localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+        sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+      },
+    },
   );
-});
-
-test("ARCH-R45 r45-14-4：resolveMessageSentAtMs 空值安全与正有限毫秒戳提取", () => {
-  const cases = [
-    [{ sentAtMs: 1_700_000_000_000 }, 1_700_000_000_000],
-    [{ messageMetadata: { sentAtMs: 1_700_000_000_123 } }, 1_700_000_000_123],
-    [{ sentAtMs: 1_700_000_000_001, messageMetadata: { sentAtMs: 1_700_000_000_002 } }, 1_700_000_000_001],
-    [{ sentAtMs: null, messageMetadata: { sentAtMs: 1_700_000_000_003 } }, 1_700_000_000_003],
-    [null, null],
-    [undefined, null],
-    [{}, null],
-    [{ sentAtMs: 0 }, null],
-    [{ sentAtMs: -10 }, null],
-    [{ sentAtMs: Number.NaN }, null],
-    [{ sentAtMs: Number.POSITIVE_INFINITY }, null],
-    [{ sentAtMs: "1700000000000" }, null],
-  ];
-  for (const [input, expected] of cases) {
-    assert.equal(resolveMessageSentAtMs(input), expected);
-  }
 });

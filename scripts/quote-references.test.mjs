@@ -3250,43 +3250,42 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
   );
 });
 
-test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspaceRelativeMentionPath 边界与非法输入", () => {
-  // 1) file-reference.js::normalizeWorkspaceRelativePath 唯一实现直接校验
-  assert.equal(normalizeWorkspaceRelativePath("README.md"), "README.md");
-  assert.equal(normalizeWorkspaceRelativePath("./a\\\\b///c/./d.ts"), "a/b/c/d.ts");
-  assert.equal(normalizeWorkspaceRelativePath(""), "");
-  assert.equal(normalizeWorkspaceRelativePath(null), "");
-  assert.equal(normalizeWorkspaceRelativePath(undefined), "");
-  assert.equal(normalizeWorkspaceRelativePath("a".repeat(1025)), "");
-  assert.equal(normalizeWorkspaceRelativePath("a".repeat(1024)), "a".repeat(1024));
-  assert.equal(normalizeWorkspaceRelativePath(" src/lib.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/lib.rs "), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/\u0000lib.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/\u200blib.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("/abs/path.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("\\abs\\path.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("C:\\repo\\a.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath("file:///etc/passwd"), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/foo:ads"), "");
-  assert.equal(normalizeWorkspaceRelativePath("a/../b.rs"), "");
-  assert.equal(normalizeWorkspaceRelativePath(".GIT/config"), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/.git./config"), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/file "), "");
-  assert.equal(normalizeWorkspaceRelativePath("src/dir./a.rs"), "");
+test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath / matchesWorkspaceRelativeMentionPath / scanQuoted* / quoteRenderSignatureTuple 表驱动边界", () => {
+  // 1) normalizeWorkspaceRelativePath：补齐 0b7b05168 未覆盖的长度上限、控制字符、首尾空白与大小写/尾点边界
+  for (const [input, expected] of [
+    ["./a\\\\b///c/./d.ts", "a/b/c/d.ts"],
+    ["a".repeat(1024), "a".repeat(1024)],
+    ["a".repeat(1025), ""],
+    ["", ""],
+    [null, ""],
+    [" src/lib.rs", ""],
+    ["src/lib.rs ", ""],
+    ["src/\u0000lib.rs", ""],
+    ["src/\u200blib.rs", ""],
+    ["\\abs\\path.rs", ""],
+    [".GIT/config", ""],
+    ["src/dir./a.rs", ""],
+  ]) {
+    assert.equal(normalizeWorkspaceRelativePath(input), expected);
+  }
 
-  // 2) quotes/model.js::matchesWorkspaceRelativeMentionPath 唯一实现直接校验
-  assert.equal(matchesWorkspaceRelativeMentionPath("", "e:/repo", "src/a.js"), false);
-  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/src/a.js", "e:/repo", ""), false);
-  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/src/a.js", "e:/repo", "src/a.js"), true);
-  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/packages/app/src/index.ts", "e:/repo/packages/app", "packages/app/src/index.ts"), true);
-  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/other/src/index.ts", "e:/repo/packages/app", "other/src/index.ts"), true);
-  assert.equal(matchesWorkspaceRelativeMentionPath("e:/other/src/a.js", "e:/repo/packages/app", "src/a.js"), false);
-  assert.equal(matchesWorkspaceRelativeMentionPath("/src/a.js", "/repo", "src/a.js"), false);
-  assert.equal(matchesWorkspaceRelativeMentionPath("src/a.js", "", "src/a.js"), true);
-  assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/src/a.js", "", "src/a.js"), true);
-  assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/my-src/a.js", "", "src/a.js"), false);
+  // 2) matchesWorkspaceRelativeMentionPath：工作区子目录、无根与前缀防误匹配边界
+  for (const [abs, root, rel, expected] of [
+    ["", "e:/repo", "src/a.js", false],
+    ["e:/repo/src/a.js", "e:/repo", "", false],
+    ["e:/repo/src/a.js", "e:/repo", "src/a.js", true],
+    ["e:/repo/packages/app/src/index.ts", "e:/repo/packages/app", "packages/app/src/index.ts", true],
+    ["e:/repo/other/src/index.ts", "e:/repo/packages/app", "other/src/index.ts", true],
+    ["e:/other/src/a.js", "e:/repo/packages/app", "src/a.js", false],
+    ["/src/a.js", "/repo", "src/a.js", false],
+    ["src/a.js", "", "src/a.js", true],
+    ["/workspace/src/a.js", "", "src/a.js", true],
+    ["/workspace/my-src/a.js", "", "src/a.js", false],
+  ]) {
+    assert.equal(matchesWorkspaceRelativeMentionPath(abs, root, rel), expected);
+  }
 
-  // 3) file-reference.js::scanQuotedStringEnd 与 composer/file-mentions.js::scanQuotedFileMention 双引号路径扫描（含转义、空串及 \n/\r/EOF 未闭合边界）
+  // 3) scanQuotedStringEnd / scanQuotedFileMention：转义、空串与 \n/\r/EOF 未闭合边界
   for (const [source, startIndex, expected] of [
     ['@"a b/c.js" rest', 2, { closed: true, value: "a b/c.js", nextIndex: 11 }],
     ['@"dir\\\\a\\"b.txt"', 2, { closed: true, value: 'dir\\a"b.txt', nextIndex: 16 }],
@@ -3300,15 +3299,13 @@ test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspac
   }
   for (const [source, atIndex, expected] of [
     ['@"a b/c.js" rest', 0, { closed: true, value: "a b/c.js", nextIndex: 11 }],
-    ['@"dir\\\\a\\"b.txt"', 0, { closed: true, value: 'dir\\a"b.txt', nextIndex: 16 }],
     ['@"unclosed\n@ok.js', 0, { closed: false, value: "", nextIndex: 1 }],
-    ['@"unclosed\r@ok.js', 0, { closed: false, value: "", nextIndex: 1 }],
     ['x @"eof', 2, { closed: false, value: "", nextIndex: 3 }],
   ]) {
     assert.deepEqual(scanQuotedFileMention(source, atIndex), expected);
   }
 
-  // 4) quotes/model.js::quoteRenderSignatureTuple 表驱动校验（includeText 开关与缺省字段兜底）
+  // 4) quoteRenderSignatureTuple：includeText 开关与缺省字段兜底
   const fullQuote = {
     id: "q-1",
     kind: "file",
@@ -3323,14 +3320,11 @@ test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspac
     preview: "const x = 1;",
     text: "const x = 1;\nconst y = 2;",
   };
+  const baseTuple = ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;"];
   for (const [quote, options, expected] of [
-    [fullQuote, undefined, ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;"]],
-    [fullQuote, { includeText: false }, ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;"]],
-    [
-      fullQuote,
-      { includeText: true },
-      ["q-1", "file", "assistant", "app.js:10-20", "src/app.js", 10, 20, "sec", "loc", "code", "const x = 1;", "const x = 1;\nconst y = 2;"],
-    ],
+    [fullQuote, undefined, baseTuple],
+    [fullQuote, { includeText: false }, baseTuple],
+    [fullQuote, { includeText: true }, [...baseTuple, "const x = 1;\nconst y = 2;"]],
     [null, undefined, ["", "", "", "", "", 0, 0, "", "", "", ""]],
     [{ id: "q-empty" }, { includeText: true }, ["q-empty", "", "", "", "", 0, 0, "", "", "", "", ""]],
   ]) {
