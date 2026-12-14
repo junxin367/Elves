@@ -28,10 +28,7 @@ pub fn projectless_workspace_root(codex_home: &std::path::Path) -> anyhow::Resul
 }
 
 pub fn default_codex_home_dir() -> PathBuf {
-    resolve_codex_home_dir_from_store(
-        &crate::settings::SettingsStore::default(),
-        std::env::var_os("CODEX_HOME"),
-    )
+    codex_home_dir_for_settings_path(crate::paths::default_settings_path())
 }
 
 /// 从指定路径的设置文件加载并解析 `CODEX_HOME`（读盘失败回退默认设置，再依次回退环境变量与 `~/.codex`）。

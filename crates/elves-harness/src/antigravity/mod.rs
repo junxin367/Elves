@@ -1829,9 +1829,11 @@ impl Antigravity {
             let targets: Vec<EnvConfig> = super::instances::catalog(&environments)
                 .into_iter()
                 .filter(|instance| {
-                    instance.backend == "antigravity"
-                        && instance.ready
-                        && enabled.iter().any(|id| id == &instance.id)
+                    super::instances::is_ready_enabled_backend_instance(
+                        instance,
+                        "antigravity",
+                        &enabled,
+                    )
                 })
                 .map(|instance| EnvConfig {
                     distribution: instance.distribution,
@@ -2658,7 +2660,7 @@ impl Antigravity {
         self.persist_locked(&mut saved, Some(id)).await
     }
 
-    async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
+    pub(crate) async fn conversation(&self, id: &str) -> anyhow::Result<Conversation> {
         if self.deletions.confirmed_thread(id) {
             return Err(error(410, "Antigravity 会话已永久删除"));
         }

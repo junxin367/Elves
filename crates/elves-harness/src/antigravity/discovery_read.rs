@@ -1970,23 +1970,6 @@ impl Antigravity {
         Ok(metrics)
     }
 
-    pub(crate) async fn workspace(&self, id: &str) -> anyhow::Result<Value> {
-        let parent = subagents::parse_id(id).map(|(p, _)| p);
-        let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
-        Ok(json!({
-            "ok": true,
-            "threadId": id,
-            "hostId": "local",
-            "backend": "antigravity",
-            "instanceId": c.config.instance_id(),
-            "cwd": c.cwd,
-            "linuxCwd": c.linux_cwd,
-            "wslDistribution": if c.config.is_local() { Value::Null } else { json!(c.config.distribution) },
-            "wslUser": if c.config.is_local() { Value::Null } else { json!(c.config.user) },
-            "projectId": c.project_id,
-        }))
-    }
-
     /// 返回 Antigravity 会话所属实例的运行环境配置，供本机桌面客户端启动纯 `agy` 首次引导终端（不绑定会话、不抢占锁）。
     pub(crate) async fn onboarding_config(&self, id: &str) -> anyhow::Result<acp::EnvConfig> {
         let c = self.conversation(id).await?;

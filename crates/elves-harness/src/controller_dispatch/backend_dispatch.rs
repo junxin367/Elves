@@ -600,7 +600,23 @@ impl HarnessController {
                         .await
                 }
                 HarnessAction::Read(ReadAction::WorkspaceContext) => {
-                    self.engines.antigravity().workspace(id).await
+                    let parent = antigravity::subagents::parse_id(id).map(|(p, _)| p);
+                    let c = self
+                        .engines
+                        .antigravity()
+                        .conversation(parent.as_deref().unwrap_or(id))
+                        .await?;
+                    Ok(workspace::build_local_session_workspace_context(
+                        id,
+                        "antigravity",
+                        &c.config.instance_id(),
+                        &c.cwd,
+                        &c.linux_cwd,
+                        c.config.is_local(),
+                        &c.config.distribution,
+                        &c.config.user,
+                        Some(&c.project_id),
+                    ))
                 }
                 HarnessAction::Read(ReadAction::Models) => {
                     self.engines
@@ -781,7 +797,23 @@ impl HarnessController {
                         .await
                 }
                 HarnessAction::Read(ReadAction::WorkspaceContext) => {
-                    self.engines.claude().workspace(id).await
+                    let parent = claude::Claude::subagent_parent_id(id);
+                    let c = self
+                        .engines
+                        .claude()
+                        .conversation(parent.as_deref().unwrap_or(id))
+                        .await?;
+                    Ok(workspace::build_local_session_workspace_context(
+                        id,
+                        "claude",
+                        &c.config.instance_id(),
+                        &c.cwd,
+                        &c.linux_cwd,
+                        c.config.is_local(),
+                        &c.config.distribution,
+                        &c.config.user,
+                        None,
+                    ))
                 }
                 HarnessAction::Read(ReadAction::Models) => {
                     self.engines

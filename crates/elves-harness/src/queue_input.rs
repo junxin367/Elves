@@ -489,22 +489,7 @@ fn has_valid_optional_order(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
-    if let Some(skills) = payload.get("skills") {
-        let Some(skills) = skills.as_array().filter(|skills| skills.len() <= 16) else {
-            return Err(ApiError::new(400, "Skill 选择无效，最多选择 16 项"));
-        };
-        for skill in skills {
-            if skill["name"]
-                .as_str()
-                .is_none_or(|s| s.is_empty() || s.len() > 256)
-                || skill["path"]
-                    .as_str()
-                    .is_none_or(|s| s.is_empty() || s.len() > 4096)
-            {
-                return Err(ApiError::new(400, "Skill 选择无效"));
-            }
-        }
-    }
+    crate::http_api::validate_skills_selection(payload.get("skills"), false, "Skill 选择无效")?;
     if let Some(quotes) = payload.get("quotes") {
         crate::quote_refs::validate_draft_quotes(quotes)?;
     }

@@ -9,3 +9,4 @@ invalid:
   - 'fn filter_sidebar() {}'
   - "pub(crate) fn find_sidebar_project_by_id<'a>(sidebar: &'a Value, project_id: &Value, keys: &[&str]) -> Option<&'a Value> { None }"
   - 'fn retain_enabled_instance_rows(container: &mut Value, field: &str, ids: &[String]) {}'
+  - 'pub(crate) fn is_ready_enabled_backend_instance(instance: &Instance, backend: &str, enabled: &[String]) -> bool { false }'

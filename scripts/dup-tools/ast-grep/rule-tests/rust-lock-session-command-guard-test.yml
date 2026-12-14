@@ -7,3 +7,4 @@ invalid:
   - 'async fn enter_command_gate() {}'
   - 'pub(crate) async fn reject_mismatched_payload_backend() {}'
   - 'async fn probe_external_occupancy_and_reload() {}'
+  - 'pub(crate) async fn try_metadata_read_fast_path() {}'

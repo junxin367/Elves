@@ -2792,6 +2792,53 @@ fn revision_payload(mut payload: Value, if_revision: Option<&str>) -> Result<Val
     Ok(payload)
 }
 
+/// 组装本机/WSL 会话的工作区上下文响应（Claude 与 Antigravity 共用唯一实现）。
+/// 本机实例不返回空串 `wslDistribution` / `wslUser`，避免上层文件浏览误走 `preferences::wsl_path("")`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_local_session_workspace_context(
+    thread_id: &str,
+    backend: &str,
+    instance_id: &str,
+    cwd: &str,
+    linux_cwd: &str,
+    is_local: bool,
+    distribution: &str,
+    user: &str,
+    project_id: Option<&Value>,
+) -> Value {
+    let wsl_distribution = if is_local {
+        Value::Null
+    } else {
+        json!(distribution)
+    };
+    let wsl_user = if is_local { Value::Null } else { json!(user) };
+    match project_id {
+        Some(project_id) => json!({
+            "ok": true,
+            "threadId": thread_id,
+            "hostId": "local",
+            "backend": backend,
+            "instanceId": instance_id,
+            "cwd": cwd,
+            "linuxCwd": linux_cwd,
+            "wslDistribution": wsl_distribution,
+            "wslUser": wsl_user,
+            "projectId": project_id,
+        }),
+        None => json!({
+            "ok": true,
+            "threadId": thread_id,
+            "cwd": cwd,
+            "linuxCwd": linux_cwd,
+            "wslDistribution": wsl_distribution,
+            "wslUser": wsl_user,
+            "instanceId": instance_id,
+            "hostId": "local",
+            "backend": backend,
+        }),
+    }
+}
+
 mod git;
 pub(crate) use git::resolve_workspace_root;
 use git::*;

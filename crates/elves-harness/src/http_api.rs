@@ -2363,7 +2363,11 @@ pub(super) async fn action(
         "send" | "create" | "createScheduledMessage"
     ) && payload["goalMode"] != true
     {
-        validate_skills_selection(payload.get("skills"), false)?;
+        validate_skills_selection(
+            payload.get("skills"),
+            false,
+            "Skill 选择无效，最多选择 16 项",
+        )?;
         validate_input_images(&payload)?;
     }
     if matches!(

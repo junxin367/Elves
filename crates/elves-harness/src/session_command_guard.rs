@@ -120,6 +120,30 @@ pub(crate) fn metadata_unchanged_response(id: &str) -> Value {
     })
 }
 
+/// 高频 `markRead` / `markUnread` 无锁快照幂等快路径：
+/// 先通过 `load_state` 完成存在性与删除屏障校验；
+/// `markRead` 本已已读直接短路；`markUnread` 先异步校验资格，通过且本已未读时短路返回 `changed: false`，
+/// 跳过后续写锁、落盘与侧栏广播。
+pub(crate) async fn try_metadata_read_fast_path<T, Fut>(
+    action: &str,
+    id: &str,
+    load_state: impl FnOnce() -> anyhow::Result<(bool, T)>,
+    check_mark_unread_eligible: impl FnOnce(T) -> Fut,
+) -> anyhow::Result<Option<Value>>
+where
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    if !matches!(action, "markRead" | "markUnread") {
+        return Ok(None);
+    }
+    let (unread, state) = load_state()?;
+    if action == "markRead" {
+        return Ok((!unread).then(|| metadata_unchanged_response(id)));
+    }
+    check_mark_unread_eligible(state).await?;
+    Ok(unread.then(|| metadata_unchanged_response(id)))
+}
+
 /// 用户要求（OPT-017）：三后端共用的手动标记未读资格校验——仅主会话且空闲无待处理请求时允许。
 pub(crate) fn check_mark_unread_eligibility(
     is_side: bool,
@@ -159,5 +183,108 @@ pub(crate) fn metadata_sidebar_reason(action: &str) -> &'static str {
         "markRead" => "read",
         "markUnread" => "unread",
         _ => "metadata",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn try_metadata_read_fast_path_handles_actions_and_eligibility() {
+        let cases = [
+            (
+                "non_read_action_skips",
+                "rename",
+                Ok((false, false)),
+                Ok(()),
+                Ok(false),
+                false,
+                false,
+            ),
+            (
+                "load_error_propagates",
+                "markRead",
+                Err("missing"),
+                Ok(()),
+                Err("missing"),
+                true,
+                false,
+            ),
+            (
+                "mark_read_already_read_short_circuits",
+                "markRead",
+                Ok((false, false)),
+                Ok(()),
+                Ok(true),
+                true,
+                false,
+            ),
+            (
+                "mark_read_unread_continues",
+                "markRead",
+                Ok((true, false)),
+                Ok(()),
+                Ok(false),
+                true,
+                false,
+            ),
+            (
+                "mark_unread_ineligible_propagates",
+                "markUnread",
+                Ok((true, true)),
+                Err("busy"),
+                Err("busy"),
+                true,
+                true,
+            ),
+            (
+                "mark_unread_already_unread_short_circuits",
+                "markUnread",
+                Ok((true, false)),
+                Ok(()),
+                Ok(true),
+                true,
+                true,
+            ),
+            (
+                "mark_unread_read_continues",
+                "markUnread",
+                Ok((false, false)),
+                Ok(()),
+                Ok(false),
+                true,
+                true,
+            ),
+        ];
+        for (name, action, load_res, elig_res, expected, expect_load, expect_elig) in cases {
+            let load_called = AtomicBool::new(false);
+            let elig_called = AtomicBool::new(false);
+            let actual = try_metadata_read_fast_path(
+                action,
+                "thr-1",
+                || {
+                    load_called.store(true, Ordering::SeqCst);
+                    load_res.map_err(|msg| anyhow::anyhow!(msg))
+                },
+                |_| {
+                    elig_called.store(true, Ordering::SeqCst);
+                    async move { elig_res.map_err(|msg| anyhow::anyhow!(msg)) }
+                },
+            )
+            .await;
+            assert_eq!(load_called.load(Ordering::SeqCst), expect_load, "{name}");
+            assert_eq!(elig_called.load(Ordering::SeqCst), expect_elig, "{name}");
+            match expected {
+                Ok(true) => assert_eq!(
+                    actual.unwrap(),
+                    Some(metadata_unchanged_response("thr-1")),
+                    "{name}"
+                ),
+                Ok(false) => assert_eq!(actual.unwrap(), None, "{name}"),
+                Err(msg) => assert_eq!(actual.unwrap_err().to_string(), msg, "{name}"),
+            }
+        }
     }
 }

@@ -3262,34 +3262,30 @@ impl Antigravity {
         id: &str,
         payload: &Value,
     ) -> anyhow::Result<Value> {
-        if matches!(action, "markRead" | "markUnread") {
-            // 切会话高频 markRead 与重复 markUnread 幂等快速路径：走无锁快照，免抢 write 锁、免落盘、免广播。
-            let snap = self.saved.read_snapshot();
-            let c = snap
-                .conversations
-                .get(id)
-                .filter(|c| !c.deleted)
-                .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
-            self.deletions
-                .barrier(&c.config.instance_id(), &c.native_id)?;
-            if action == "markRead" && !c.unread {
-                return Ok(crate::session_command_guard::metadata_unchanged_response(
-                    id,
-                ));
-            }
-            if action == "markUnread" {
+        if let Some(response) = crate::session_command_guard::try_metadata_read_fast_path(
+            action,
+            id,
+            || {
+                let snap = self.saved.read_snapshot();
+                let c = snap
+                    .conversations
+                    .get(id)
+                    .filter(|c| !c.deleted)
+                    .ok_or_else(|| error(404, "Antigravity 会话不存在或已删除"))?;
+                self.deletions
+                    .barrier(&c.config.instance_id(), &c.native_id)?;
+                Ok((c.unread, (c.is_side(), c.active())))
+            },
+            |(is_side, is_active)| async move {
                 let pending = self.has_pending_interaction_locked(id).await;
                 crate::session_command_guard::check_mark_unread_eligibility(
-                    c.is_side(),
-                    c.active(),
-                    pending,
-                )?;
-                if c.unread {
-                    return Ok(crate::session_command_guard::metadata_unchanged_response(
-                        id,
-                    ));
-                }
-            }
+                    is_side, is_active, pending,
+                )
+            },
+        )
+        .await?
+        {
+            return Ok(response);
         }
         let mut renamed_title: Option<String> = None;
         let mut side_parent_id: Option<String> = None;

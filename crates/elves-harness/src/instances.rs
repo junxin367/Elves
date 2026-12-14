@@ -221,6 +221,15 @@ pub(super) fn filter_sidebar(value: &mut Value, ids: &[String]) {
     }
 }
 
+/// 校验实例是否属于目标后端、已就绪且在显式启用列表中。
+pub(crate) fn is_ready_enabled_backend_instance(
+    instance: &Instance,
+    backend: &str,
+    enabled: &[String],
+) -> bool {
+    instance.backend == backend && instance.ready && enabled.iter().any(|id| id == &instance.id)
+}
+
 /// 历史会话已知实例配置的轻量只读视图（供 Claude / Antigravity 共用实例回填）。
 pub(crate) struct KnownInstanceConfig<'a> {
     pub id: String,

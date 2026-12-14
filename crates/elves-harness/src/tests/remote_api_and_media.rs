@@ -1478,13 +1478,32 @@ fn validate_skills_selection_enforces_bounds_and_strict_keys_mode() {
     ];
 
     for (name, value, strict_keys, expected_ok) in cases {
-        let result = validate_skills_selection(value.as_ref(), strict_keys);
+        let result = validate_skills_selection(
+            value.as_ref(),
+            strict_keys,
+            "Skill 选择无效，最多选择 16 项",
+        );
         assert_eq!(result.is_ok(), expected_ok, "case {name}: {result:?}");
         if let Err(err) = result {
             assert_eq!(err.status_code(), 400, "case {name}");
             assert_eq!(err.message, "Skill 选择无效，最多选择 16 项", "case {name}");
         }
     }
+    let custom_item_err = validate_skills_selection(
+        Some(&json!([{"name": "", "path": "/tmp/a"}])),
+        false,
+        "Skill 选择无效",
+    )
+    .unwrap_err();
+    assert_eq!(custom_item_err.status_code(), 400);
+    assert_eq!(custom_item_err.message, "Skill 选择无效");
+    let custom_non_array_err =
+        validate_skills_selection(Some(&json!("bad")), false, "Skill 选择无效").unwrap_err();
+    assert_eq!(custom_non_array_err.status_code(), 400);
+    assert_eq!(
+        custom_non_array_err.message,
+        "Skill 选择无效，最多选择 16 项"
+    );
 }
 
 #[test]

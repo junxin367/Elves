@@ -703,28 +703,28 @@ impl Claude {
         } else {
             false
         };
-        if matches!(action, "markRead" | "markUnread") {
-            // 高频已读/重复标未读幂等快速路径：走无锁快照，避免无意义的落盘与侧栏广播。
-            let conversations = self.saved.read_snapshot();
-            let c = conversations
-                .get(id)
-                .filter(|c| !c.deleted)
-                .context("Claude 会话不存在")?;
-            self.deletions
-                .barrier(&c.config.instance_id(), &c.native_id)?;
-            if action == "markRead" && !c.unread {
-                return Ok(crate::session_command_guard::metadata_unchanged_response(
-                    id,
-                ));
-            }
-            if action == "markUnread" {
-                Self::ensure_mark_unread_eligible(c, has_pending_requests)?;
-                if c.unread {
-                    return Ok(crate::session_command_guard::metadata_unchanged_response(
-                        id,
-                    ));
-                }
-            }
+        if let Some(response) = crate::session_command_guard::try_metadata_read_fast_path(
+            action,
+            id,
+            || {
+                let conversations = self.saved.read_snapshot();
+                let c = conversations
+                    .get(id)
+                    .filter(|c| !c.deleted)
+                    .context("Claude 会话不存在")?;
+                self.deletions
+                    .barrier(&c.config.instance_id(), &c.native_id)?;
+                Ok((
+                    c.unread,
+                    (action == "markUnread")
+                        .then(|| Self::ensure_mark_unread_eligible(c, has_pending_requests)),
+                ))
+            },
+            |eligible| async move { eligible.unwrap_or(Ok(())) },
+        )
+        .await?
+        {
+            return Ok(response);
         }
         let (_, changed) = self
             .change_if_changed(|saved| {

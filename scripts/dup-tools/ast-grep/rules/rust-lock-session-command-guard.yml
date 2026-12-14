@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(enter_command_gate|probe_external_occupancy_and_reload|reject_mismatched_payload_backend)$
+    regex: ^(enter_command_gate|probe_external_occupancy_and_reload|reject_mismatched_payload_backend|try_metadata_read_fast_path)$

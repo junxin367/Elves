@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(annotate_codex|append_known_backend_instances|filter_sidebar|find_sidebar_project_by_id|retain_enabled_instance_rows)$
+    regex: ^(annotate_codex|append_known_backend_instances|filter_sidebar|find_sidebar_project_by_id|is_ready_enabled_backend_instance|retain_enabled_instance_rows)$

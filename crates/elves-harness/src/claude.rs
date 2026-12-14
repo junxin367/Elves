@@ -189,7 +189,7 @@ pub(crate) struct Conversation {
     native_id: String,
     project_id: Value,
     pub(crate) cwd: String,
-    linux_cwd: String,
+    pub(crate) linux_cwd: String,
     pub(crate) config: WslConfig,
     title: String,
     model: String,
@@ -1491,9 +1491,9 @@ impl Claude {
             let targets: Vec<WslConfig> = super::instances::catalog(&environments)
                 .into_iter()
                 .filter(|instance| {
-                    instance.backend == "claude"
-                        && instance.ready
-                        && enabled.iter().any(|id| id == &instance.id)
+                    super::instances::is_ready_enabled_backend_instance(
+                        instance, "claude", &enabled,
+                    )
                 })
                 .map(|instance| WslConfig {
                     distribution: instance.distribution,
@@ -2833,22 +2833,8 @@ impl Claude {
         subagents::parse_id(id).is_some()
     }
 
-    pub async fn workspace(&self, id: &str) -> anyhow::Result<Value> {
-        let parent = subagents::parse_id(id).map(|(parent, _)| parent);
-        let c = self.conversation(parent.as_deref().unwrap_or(id)).await?;
-        let local = c.config.is_local();
-        Ok(json!({
-            "ok": true,
-            "threadId": id,
-            "cwd": c.cwd,
-            "linuxCwd": c.linux_cwd,
-            // 本机 Claude 实例不返回空串 wslDistribution，避免上层文件浏览误走 preferences::wsl_path("")。
-            "wslDistribution": if local { Value::Null } else { json!(c.config.distribution) },
-            "wslUser": if local { Value::Null } else { json!(c.config.user) },
-            "instanceId": c.config.instance_id(),
-            "hostId": "local",
-            "backend": "claude"
-        }))
+    pub(crate) fn subagent_parent_id(id: &str) -> Option<String> {
+        subagents::parse_id(id).map(|(parent, _)| parent)
     }
 
     /// “在终端 / WSL 打开”所需的启动参数，以及会话此刻由谁持有。只读核对，不停止任何进程；

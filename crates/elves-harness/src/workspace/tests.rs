@@ -6559,3 +6559,138 @@ async fn diff_modified_content_covers_staged_and_unstaged_repo_and_single_path()
         );
     }
 }
+
+#[test]
+fn build_local_session_workspace_context_preserves_fields_and_key_order() {
+    let project_id = json!("proj-1");
+    let cases = [
+        (
+            "local_without_project",
+            "claude",
+            "claude:local",
+            true,
+            "",
+            "",
+            None,
+            vec![
+                "ok",
+                "threadId",
+                "cwd",
+                "linuxCwd",
+                "wslDistribution",
+                "wslUser",
+                "instanceId",
+                "hostId",
+                "backend",
+            ],
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "wsl_without_project",
+            "claude",
+            "claude:wsl:abc",
+            false,
+            "Ubuntu",
+            "alice",
+            None,
+            vec![
+                "ok",
+                "threadId",
+                "cwd",
+                "linuxCwd",
+                "wslDistribution",
+                "wslUser",
+                "instanceId",
+                "hostId",
+                "backend",
+            ],
+            json!("Ubuntu"),
+            json!("alice"),
+        ),
+        (
+            "local_with_project",
+            "antigravity",
+            "antigravity:local",
+            true,
+            "",
+            "",
+            Some(&project_id),
+            vec![
+                "ok",
+                "threadId",
+                "hostId",
+                "backend",
+                "instanceId",
+                "cwd",
+                "linuxCwd",
+                "wslDistribution",
+                "wslUser",
+                "projectId",
+            ],
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            "wsl_with_project",
+            "antigravity",
+            "antigravity:wsl:xyz",
+            false,
+            "claude-us",
+            "junes",
+            Some(&project_id),
+            vec![
+                "ok",
+                "threadId",
+                "hostId",
+                "backend",
+                "instanceId",
+                "cwd",
+                "linuxCwd",
+                "wslDistribution",
+                "wslUser",
+                "projectId",
+            ],
+            json!("claude-us"),
+            json!("junes"),
+        ),
+    ];
+    for (
+        name,
+        backend,
+        instance_id,
+        is_local,
+        distribution,
+        user,
+        pid,
+        expected_keys,
+        expected_distro,
+        expected_user,
+    ) in cases
+    {
+        let value = build_local_session_workspace_context(
+            "thr-1",
+            backend,
+            instance_id,
+            r"C:\repo",
+            "/repo",
+            is_local,
+            distribution,
+            user,
+            pid,
+        );
+        let obj = value.as_object().unwrap();
+        let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected_keys, "{name}");
+        assert_eq!(obj["ok"], json!(true), "{name}");
+        assert_eq!(obj["threadId"], json!("thr-1"), "{name}");
+        assert_eq!(obj["backend"], json!(backend), "{name}");
+        assert_eq!(obj["instanceId"], json!(instance_id), "{name}");
+        assert_eq!(obj["hostId"], json!("local"), "{name}");
+        assert_eq!(obj["cwd"], json!(r"C:\repo"), "{name}");
+        assert_eq!(obj["linuxCwd"], json!("/repo"), "{name}");
+        assert_eq!(obj["wslDistribution"], expected_distro, "{name}");
+        assert_eq!(obj["wslUser"], expected_user, "{name}");
+        assert_eq!(obj.get("projectId"), pid, "{name}");
+    }
+}

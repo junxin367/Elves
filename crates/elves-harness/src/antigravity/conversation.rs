@@ -117,15 +117,15 @@ pub(super) struct CompactionModelRestore {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Conversation {
+pub(crate) struct Conversation {
     #[serde(default = "antigravity_backend")]
     pub(super) backend: String,
     pub(super) id: String,
     pub(super) native_id: String,
-    pub(super) project_id: Value,
-    pub(super) cwd: String,
-    pub(super) linux_cwd: String,
-    pub(super) config: EnvConfig,
+    pub(crate) project_id: Value,
+    pub(crate) cwd: String,
+    pub(crate) linux_cwd: String,
+    pub(crate) config: EnvConfig,
     pub(super) title: String,
     pub(super) model: String,
     pub(super) effort: String,
@@ -1347,9 +1347,7 @@ pub(super) fn update_targets(
     instances
         .iter()
         .filter(|instance| {
-            instance.backend == "antigravity"
-                && instance.ready
-                && enabled.iter().any(|id| *id == instance.id)
+            crate::instances::is_ready_enabled_backend_instance(instance, "antigravity", enabled)
                 && !disabled_auto_update.contains(&instance.id)
         })
         .map(|instance| EnvConfig {
