@@ -264,6 +264,15 @@ function createTouchTracker(store, previous = null) {
   store.touchedFields = wrap(fieldSeq, previous?.touchedFields);
 }
 
+// 滞后或未读到队列版本的快照/空壳面板回写 liveStore 时，不得擦除已有队列版本与待发队列内容。
+function preserveExistingThreadQueueState(nextThread, existingThread, existingQueueVersion) {
+  if (!nextThread || !existingQueueVersion || existingThread?.id !== nextThread.id) return;
+  if (Array.isArray(existingThread.queuedMessages)) nextThread.queuedMessages = existingThread.queuedMessages;
+  if (Array.isArray(existingThread.queuedEdits)) nextThread.queuedEdits = existingThread.queuedEdits;
+  nextThread.queueEpoch = existingQueueVersion.queueEpoch;
+  nextThread.queueRevision = existingQueueVersion.queueRevision;
+}
+
 export function putLiveThreadStore(
   scope,
   threadId,
@@ -375,18 +384,11 @@ export function putLiveThreadStore(
       if (queueEval.decision === "apply") {
         if (queueEval.retireEpoch) resolvedRetiredQueueEpochs.add(queueEval.retireEpoch);
         resolvedQueueSnapshotVersion = queueEval.nextVersion;
-      } else if (nextThread && existing?.thread?.id === nextThread.id) {
-        if (Array.isArray(existing.thread.queuedMessages)) nextThread.queuedMessages = existing.thread.queuedMessages;
-        if (Array.isArray(existing.thread.queuedEdits)) nextThread.queuedEdits = existing.thread.queuedEdits;
-        nextThread.queueEpoch = existingQueueVersion.queueEpoch;
-        nextThread.queueRevision = existingQueueVersion.queueRevision;
+      } else {
+        preserveExistingThreadQueueState(nextThread, existing?.thread, existingQueueVersion);
       }
-    } else if (nextThread && existing?.thread?.id === nextThread.id) {
-      // 滞后或未读到队列版本的空壳面板回写 liveStore 时，不得擦除已有队列版本与队列内容。
-      if (Array.isArray(existing.thread.queuedMessages)) nextThread.queuedMessages = existing.thread.queuedMessages;
-      if (Array.isArray(existing.thread.queuedEdits)) nextThread.queuedEdits = existing.thread.queuedEdits;
-      nextThread.queueEpoch = existingQueueVersion.queueEpoch;
-      nextThread.queueRevision = existingQueueVersion.queueRevision;
+    } else {
+      preserveExistingThreadQueueState(nextThread, existing?.thread, existingQueueVersion);
     }
   } else if (incomingQueueCandidate && !resolvedRetiredQueueEpochs.has(incomingQueueCandidate.queueEpoch)) {
     resolvedQueueSnapshotVersion = {

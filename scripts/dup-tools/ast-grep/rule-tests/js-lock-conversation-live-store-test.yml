@@ -1,0 +1,12 @@
+id: js-lock-conversation-live-store
+valid:
+  - 'import { preserveExistingThreadQueueState } from "./live-store.js";'
+  - 'preserveExistingThreadQueueState(nextThread, existing?.thread, existingQueueVersion);'
+  - 'function preserveExistingThreadQueueStateLocal(nextThread) { return nextThread; }'
+  - 'export { preserveExistingThreadQueueStateLocal } from "./other.js";'
+invalid:
+  - 'function preserveExistingThreadQueueState(nextThread, existingThread, version) { return nextThread; }'
+  - 'const preserveExistingThreadQueueState = (nextThread, existingThread, version) => nextThread;'
+  - 'export { preserveExistingThreadQueueState } from "./live-store.js";'
+  - 'export { keepQueue as preserveExistingThreadQueueState };'
+  - 'export { keepQueue as preserveExistingThreadQueueState } from "./live-store.js";'

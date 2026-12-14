@@ -153,6 +153,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 侧栏优先事项悬停失活回调、侧栏下一页加载回调与优先级排序切换动作 | `js-lock-sidebar-list` | `assets/harness/features/sidebar/list.js`：`createPriorityHoverDeactivateHandler`、`loadNextSidebarPage`、`createPrioritySortSwitchAction` |
 | Claude 实例 API 模型映射行 1m 后缀剥离与归一化、Codex 模型配置行字段归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow`、`normalizeCodexModelRow` |
 | 会话面板回底实时流委托、不支持降级返回与队列回执收口 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`、`applyQueueReceiptSettlement`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
+| 滞后或无队列版本快照回写 liveStore 时保留既有线程队列与版本 | `js-lock-conversation-live-store` | `assets/harness/features/conversation/live-store.js`：`preserveExistingThreadQueueState` |
 | 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
 | 工作区文件列表结构校验、列表行右键/长按菜单手势绑定与语法高亮块注释扫描 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList`、`bindWorkspaceContextMenuGesture`、`scanBlockCommentSegment`（`cancelPress` 因 `assets/harness/session-menu.js` 仍有不同语义的同名函数暂不纳入全仓禁用正则） |
 | 审批面板提问提交按钮定位、步进提交与索引激活 | `js-lock-approval-deck-render` | `assets/harness/features/approval-deck-render.js`：`activateApprovalRequestIndex`、`commitApprovalQuestionStep`、`findQuestionSubmitButton`（同时锁定已删除旧名 `getCardSubmitButton` 防复活） |
