@@ -79,6 +79,42 @@ impl Queued {
     }
 }
 
+impl crate::queue_edit::QueuedEditMessage for Queued {
+    fn message_id(&self) -> &str {
+        &self.id
+    }
+
+    fn payload(&self) -> &Value {
+        &self.payload
+    }
+
+    fn is_compact(&self) -> bool {
+        self.compact
+    }
+
+    fn created_at(&self) -> u64 {
+        self.created_at
+    }
+
+    fn state(&self) -> &str {
+        &self.state
+    }
+
+    fn is_direct(&self) -> bool {
+        self.state.starts_with("direct-")
+    }
+
+    fn apply_committed_payload(&mut self, payload: Value) {
+        self.payload = payload;
+        self.state = "queued".into();
+        self.manual_paused = false;
+    }
+
+    fn render_view(&self, _queue_paused: bool) -> Value {
+        self.view()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Edit {
@@ -89,6 +125,160 @@ pub(super) struct Edit {
     pub result: Value,
     #[serde(default)]
     pub terminal_fingerprint: Option<String>,
+}
+
+impl Edit {
+    pub(super) fn as_edit_ref<'a>(
+        &'a self,
+        edit_id: &'a str,
+    ) -> crate::queue_edit::QueuedEditRef<'a, Queued> {
+        crate::queue_edit::QueuedEditRef {
+            edit_id,
+            thread_id: &self.thread_id,
+            message_id: &self.message_id,
+            state: &self.state,
+            original: &self.original,
+            result: &self.result,
+            fingerprint: self.terminal_fingerprint.as_deref(),
+        }
+    }
+}
+
+/// Codex 主会话与侧边会话共用的 `queue_edit::QueuedEditStore` 适配器：
+/// 保留既有 `Data` / `Edit`（含 `thread_id` 防串号与 `terminal_fingerprint`）落盘结构，零迁移。
+pub(super) struct CodexQueueEditStore<'a> {
+    pub(super) data: &'a mut Data,
+    pub(super) editing_active: Option<String>,
+    pub(super) editing_compacting: bool,
+}
+
+impl crate::queue_edit::QueuedEditStore for CodexQueueEditStore<'_> {
+    type Message = Queued;
+
+    fn is_queue_paused(&self) -> bool {
+        false
+    }
+
+    fn native_paths(&self) -> bool {
+        false
+    }
+
+    fn find_message(&self, thread_id: &str, message_id: &str) -> Option<&Self::Message> {
+        self.data
+            .queues
+            .get(thread_id)?
+            .iter()
+            .find(|message| message.id == message_id)
+    }
+
+    fn mark_message_editing(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), crate::ApiError> {
+        let slot = self
+            .data
+            .queues
+            .get_mut(thread_id)
+            .and_then(|queue| queue.iter_mut().find(|message| message.id == message_id))
+            .ok_or_else(|| crate::ApiError::new(409, "队列消息已变化"))?;
+        slot.state = crate::queue_edit::EDIT_STATE_EDITING.into();
+        Ok(())
+    }
+
+    fn replace_editing_message(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        replacement: Self::Message,
+    ) -> Result<(), crate::ApiError> {
+        let slot = self
+            .data
+            .queues
+            .get_mut(thread_id)
+            .and_then(|queue| {
+                queue.iter_mut().find(|message| {
+                    message.id == message_id
+                        && message.state == crate::queue_edit::EDIT_STATE_EDITING
+                })
+            })
+            .ok_or_else(|| crate::ApiError::new(409, "编辑中的消息已变化"))?;
+        *slot = replacement;
+        Ok(())
+    }
+
+    fn get_edit(
+        &self,
+        edit_id: &str,
+    ) -> Option<crate::queue_edit::QueuedEditRecord<Self::Message>> {
+        let edit = self.data.edits.get(edit_id)?;
+        Some(crate::queue_edit::QueuedEditRecord {
+            thread_id: edit.thread_id.clone(),
+            message_id: edit.message_id.clone(),
+            state: edit.state.clone(),
+            original: edit.original.clone(),
+            result: edit.result.clone(),
+            fingerprint: edit.terminal_fingerprint.clone(),
+        })
+    }
+
+    fn put_edit(
+        &mut self,
+        edit_id: &str,
+        record: crate::queue_edit::QueuedEditRecord<Self::Message>,
+    ) {
+        self.data.edits.insert(
+            edit_id.to_owned(),
+            Edit {
+                thread_id: record.thread_id,
+                message_id: record.message_id,
+                state: record.state,
+                original: record.original,
+                result: record.result,
+                terminal_fingerprint: record.fingerprint,
+            },
+        );
+    }
+
+    fn remove_edit(&mut self, edit_id: &str) -> bool {
+        self.data.edits.remove(edit_id).is_some()
+    }
+
+    fn validate_committed_payload(&self, edited_payload: &Value) -> anyhow::Result<()> {
+        super::commands::inputs(edited_payload)?;
+        Ok(())
+    }
+
+    fn on_edit_committed(&mut self, thread_id: &str, committed_message_id: &str) {
+        self.data.authorize_queue_edit(
+            thread_id,
+            committed_message_id,
+            self.editing_active.clone(),
+            self.editing_compacting,
+        );
+    }
+
+    fn normalize_canceled_message(&self, thread_id: &str, message: &mut Self::Message) {
+        let gate_paused_or_recovering = self
+            .data
+            .queue_gates
+            .get(thread_id)
+            .is_some_and(|gate| matches!(gate.phase.as_str(), "paused" | "recovering"));
+        if gate_paused_or_recovering {
+            message.state = "paused".into();
+            message.manual_paused = false;
+        } else if message.state != "paused" {
+            message.state = "queued".into();
+        }
+    }
+
+    fn compact_completed_edits(&mut self) {
+        crate::queue_edit::compact_edits_map(
+            &mut self.data.edits,
+            |edit| edit.state.as_str(),
+            |edit| edit.original.payload = json!({"prompt": ""}),
+        );
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,26 +472,30 @@ impl Store {
         &mut self,
         change: impl FnOnce(&mut Data) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.commit_if_changed(|data| Ok((change(data)?, true)))
+            .map(|(value, _)| value)
+    }
+
+    pub fn commit_if_changed<T>(
+        &mut self,
+        change: impl FnOnce(&mut Data) -> anyhow::Result<(T, bool)>,
+    ) -> anyhow::Result<(T, bool)> {
         let mut next = self.data.clone();
-        let value = change(&mut next)?;
+        let (value, mutated) = change(&mut next)?;
+        if !mutated {
+            return Ok((value, false));
+        }
         next.prune_stale_queue_gates();
         while next.sent.len() > 4096 {
             next.sent.pop_first();
         }
         next.sent_hashes.retain(|id, _| next.sent.contains_key(id));
         // 已结束编辑只保留回执和内容指纹，不能长期重复保存原图片挤占待发容量。
-        let completed: Vec<_> = next
-            .edits
-            .iter_mut()
-            .filter(|(_, edit)| matches!(edit.state.as_str(), "committed" | "canceled"))
-            .map(|(id, edit)| {
-                edit.original.payload = json!({"prompt":""});
-                id.clone()
-            })
-            .collect();
-        for id in completed.iter().take(completed.len().saturating_sub(256)) {
-            next.edits.remove(id);
-        }
+        crate::queue_edit::compact_edits_map(
+            &mut next.edits,
+            |edit| edit.state.as_str(),
+            |edit| edit.original.payload = json!({"prompt": ""}),
+        );
         while next.answered_questions.len() > 4096 {
             next.answered_questions.pop_first();
         }
@@ -316,7 +510,7 @@ impl Store {
         let published = std::sync::Arc::new((next.clone(), self.revision));
         self.data = next;
         *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = published;
-        Ok(value)
+        Ok((value, true))
     }
 
     pub fn queue(&self, thread_id: &str, epoch: &str) -> Value {
@@ -390,11 +584,11 @@ impl Data {
                 view
             })
             .collect();
-        let edits: Vec<_> = self.edits.iter().filter(|(_, e)| e.thread_id == thread_id
-            && !["committed","canceled"].contains(&e.state.as_str()))
-            .map(|(id,e)| json!({"editId":id,"messageId":e.message_id,"state":e.state,
-                "editState":e.state,"originalText":e.original.payload["prompt"],"createdAt":e.original.created_at,
-                "message":e.original.view()})).collect();
+        let edits = crate::queue_edit::build_queued_edits_snapshot(
+            self.edits.iter().map(|(id, edit)| edit.as_edit_ref(id)),
+            thread_id,
+            false,
+        );
         json!({"ok":true,"threadId":thread_id,"queueEpoch":epoch,"queueRevision":revision,
             "queuedMessages":messages,"queuedEdits":edits})
     }
@@ -1109,5 +1303,543 @@ mod tests {
             data.sent_hashes.get(&orphan_key),
             Some(&super::super::commands::payload_hash(&orphan.payload))
         );
+    }
+
+    #[test]
+    fn codex_queue_edit_store_covers_begin_commit_cancel_dismiss_and_cross_thread_guards() {
+        let make_msg = |id: &str, prompt: &str, state: &str, manual_paused: bool| Queued {
+            id: id.into(),
+            payload: json!({
+                "prompt": prompt,
+                "clientUserMessageId": format!("cid-{id}"),
+            }),
+            compact: false,
+            created_at: 100,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused,
+            request_id: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let img_a_path = dir.path().join("a.png");
+        let img_b_path = dir.path().join("b.png");
+        std::fs::write(&img_a_path, b"0123456789").unwrap();
+        std::fs::write(&img_b_path, b"0123456789").unwrap();
+        let img_a = img_a_path.to_string_lossy().into_owned();
+        let img_b = img_b_path.to_string_lossy().into_owned();
+
+        let mut data = Data::default();
+        let mut img_msg = make_msg("m1", "原始文本", "queued", false);
+        img_msg.payload["images"] = json!([
+            {"name": "a.png", "localPath": img_a, "size": 10},
+            {"name": "b.png", "localPath": img_b, "size": 10},
+        ]);
+        let mut compact_msg = make_msg("m-compact", "压缩上下文", "queued", false);
+        compact_msg.compact = true;
+        let direct_msg = make_msg("m-direct", "直发", "direct-sending", false);
+        let sending_msg = make_msg("m-sending", "发送中", "sending", false);
+        let m2 = make_msg("m2", "第二条", "queued", false);
+        let m3_manual = make_msg("m3", "手动暂停项", "paused", true);
+        let m4_sys = make_msg("m4", "系统暂停项", "queued", false);
+        data.queues.insert(
+            "t1".into(),
+            vec![
+                img_msg,
+                compact_msg,
+                direct_msg,
+                sending_msg,
+                m2,
+                m3_manual,
+                m4_sys,
+            ],
+        );
+        data.queues.insert(
+            "t2".into(),
+            vec![make_msg("m-other", "异会话", "queued", false)],
+        );
+
+        let mut store = CodexQueueEditStore {
+            data: &mut data,
+            editing_active: None,
+            editing_compacting: false,
+        };
+
+        // 1) begin_edit：直发项 409、压缩项 400、非可编辑态 409、图片不匹配 409
+        let direct_err = crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m-direct",
+            "e-direct",
+            &json!({"originalText": "直发", "clientUserMessageId": "cid-m-direct", "createdAt": 100}),
+        )
+        .unwrap_err();
+        assert_eq!(direct_err.status_code(), 409);
+
+        let compact_err = crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m-compact",
+            "e-compact",
+            &json!({"originalText": "压缩上下文", "clientUserMessageId": "cid-m-compact", "createdAt": 100}),
+        )
+        .unwrap_err();
+        assert_eq!(compact_err.status_code(), 400);
+        assert_eq!(compact_err.message, "排队压缩不能编辑，只能删除或调整顺序");
+
+        let busy_err = crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m-sending",
+            "e-sending",
+            &json!({"originalText": "发送中", "clientUserMessageId": "cid-m-sending", "createdAt": 100}),
+        )
+        .unwrap_err();
+        assert_eq!(busy_err.status_code(), 409);
+
+        let bad_img_err = crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m1",
+            "e1",
+            &json!({
+                "originalText": "原始文本",
+                "clientUserMessageId": "cid-m1",
+                "createdAt": 100,
+                "expectedImageSources": [img_a],
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_img_err.status_code(), 409);
+
+        // 正常进入 editing，并验证同会话同消息幂等、异消息 409、跨会话 409
+        let begin_payload = json!({
+            "originalText": "原始文本",
+            "clientUserMessageId": "cid-m1",
+            "createdAt": 100,
+            "expectedImageSources": [img_a, img_b],
+        });
+        let begun =
+            crate::queue_edit::begin_edit(&mut store, "t1", "m1", "e1", &begin_payload).unwrap();
+        assert!(begun.mutated);
+        assert_eq!(begun.response["editState"], "editing");
+
+        let idem =
+            crate::queue_edit::begin_edit(&mut store, "t1", "m1", "e1", &begin_payload).unwrap();
+        assert!(!idem.mutated);
+        assert_eq!(idem.response["editState"], "editing");
+
+        let reused_err =
+            crate::queue_edit::begin_edit(&mut store, "t1", "m2", "e1", &begin_payload)
+                .unwrap_err();
+        assert_eq!(reused_err.status_code(), 409);
+        assert_eq!(reused_err.message, "编辑标识已使用");
+
+        let cross_thread_err =
+            crate::queue_edit::begin_edit(&mut store, "t2", "m1", "e1", &begin_payload)
+                .unwrap_err();
+        assert_eq!(cross_thread_err.status_code(), 409);
+        assert_eq!(cross_thread_err.message, "编辑标识不属于此会话");
+
+        // 2) R33-Q31 dismiss_edit：!confirmed、仍在 editing、跨会话均返 409
+        let unconfirmed_err =
+            crate::queue_edit::dismiss_edit(&mut store, "t1", "e1", false).unwrap_err();
+        assert_eq!(unconfirmed_err.status_code(), 409);
+        assert_eq!(unconfirmed_err.message, "编辑尚未结束，不能清除取回草稿");
+        let active_dismiss_err =
+            crate::queue_edit::dismiss_edit(&mut store, "t1", "e1", true).unwrap_err();
+        assert_eq!(active_dismiss_err.status_code(), 409);
+        assert_eq!(active_dismiss_err.message, "编辑尚未结束，不能清除取回草稿");
+        let cross_dismiss_err =
+            crate::queue_edit::dismiss_edit(&mut store, "t2", "e1", true).unwrap_err();
+        assert_eq!(cross_dismiss_err.status_code(), 409);
+        assert_eq!(cross_dismiss_err.message, "编辑标识不属于此会话");
+
+        // 3) commit_edit：retainedImageSources 查重 409、空正文无图校验失败且不污染原槽位
+        let dup_img_err = crate::queue_edit::commit_edit(
+            &mut store,
+            "t1",
+            "e1",
+            &json!({
+                "prompt": "修改后",
+                "retainedImageSources": [img_a, img_a],
+                "images": [],
+            }),
+        )
+        .unwrap_err()
+        .downcast::<crate::ApiError>()
+        .unwrap();
+        assert_eq!(dup_img_err.status_code(), 409);
+        assert_eq!(dup_img_err.message, "保留图片的来源已变化");
+
+        let empty_err = crate::queue_edit::commit_edit(
+            &mut store,
+            "t1",
+            "e1",
+            &json!({
+                "prompt": "   ",
+                "retainedImageSources": [],
+                "images": [],
+            }),
+        )
+        .unwrap_err()
+        .downcast::<crate::ApiError>()
+        .unwrap();
+        assert_eq!(empty_err.status_code(), 400);
+        // 失败未污染队列槽位和编辑态
+        assert_eq!(store.data.queues["t1"][0].state, "editing");
+        assert_eq!(store.data.edits["e1"].state, "editing");
+
+        // 正常提交：先将门禁置 paused 验证 on_edit_committed 触发 authorize_queue_edit 冻结兄弟项
+        store.data.queue_gates.insert(
+            "t1".into(),
+            QueueGate {
+                turn_id: None,
+                kind: "turn".into(),
+                phase: "paused".into(),
+                reason: "失败暂停".into(),
+            },
+        );
+        let commit_payload = json!({
+            "prompt": "已修改",
+            "retainedImageSources": [img_a],
+            "images": [],
+        });
+        let committed =
+            crate::queue_edit::commit_edit(&mut store, "t1", "e1", &commit_payload).unwrap();
+        assert!(committed.mutated);
+        assert_eq!(committed.response["editState"], "committed");
+        assert_eq!(committed.response["message"]["text"], "已修改");
+        assert!(store.data.edits["e1"].result.get("message").is_none());
+        assert_eq!(store.data.queue_gates["t1"].phase, "ready");
+        // m2 在暂停门禁下被 authorize_queue_edit 冻结为 paused
+        assert_eq!(
+            store.data.queues["t1"]
+                .iter()
+                .find(|q| q.id == "m2")
+                .unwrap()
+                .state,
+            "paused"
+        );
+
+        // 终态同指纹幂等重放（mutated = false），异指纹 409 "此次编辑已按其他内容完成"
+        let replayed =
+            crate::queue_edit::commit_edit(&mut store, "t1", "e1", &commit_payload).unwrap();
+        assert!(!replayed.mutated);
+        assert_eq!(replayed.response["editState"], "committed");
+
+        let conflict_err = crate::queue_edit::commit_edit(
+            &mut store,
+            "t1",
+            "e1",
+            &json!({"prompt": "换个内容", "retainedImageSources": [], "images": []}),
+        )
+        .unwrap_err()
+        .downcast::<crate::ApiError>()
+        .unwrap();
+        assert_eq!(conflict_err.status_code(), 409);
+        assert_eq!(conflict_err.message, "此次编辑已按其他内容完成");
+
+        // R33-Q31：对已结束编辑 dismiss_edit(confirmed=true) 返回 editState="missing"，二次调用幂等
+        let dismissed = crate::queue_edit::dismiss_edit(&mut store, "t1", "e1", true).unwrap();
+        assert!(dismissed.mutated);
+        assert_eq!(dismissed.response["editState"], "missing");
+        assert!(!store.data.edits.contains_key("e1"));
+
+        let dismissed_again =
+            crate::queue_edit::dismiss_edit(&mut store, "t1", "e1", true).unwrap();
+        assert!(!dismissed_again.mutated);
+        assert_eq!(dismissed_again.response["editState"], "missing");
+
+        // 4) cancel_edit 暂停态归一化：手动暂停保持 manual_paused=true；gate=paused 时升级为系统暂停
+        // 先恢复 gate 为 ready，测试手动暂停项保留 manual_paused=true
+        store.data.queue_gates.insert(
+            "t1".into(),
+            QueueGate {
+                phase: "ready".into(),
+                ..Default::default()
+            },
+        );
+        // m3_manual 在前面 authorize_queue_edit 被升级成系统暂停，重新设回手动暂停做独立验证
+        if let Some(m3) = store
+            .data
+            .queues
+            .get_mut("t1")
+            .unwrap()
+            .iter_mut()
+            .find(|q| q.id == "m3")
+        {
+            m3.state = "paused".into();
+            m3.manual_paused = true;
+        }
+        crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m3",
+            "e-manual",
+            &json!({"originalText": "手动暂停项", "clientUserMessageId": "cid-m3", "createdAt": 100}),
+        )
+        .unwrap();
+        let cancel_manual = crate::queue_edit::cancel_edit(
+            &mut store,
+            "t1",
+            "e-manual",
+            &json!({"editId": "e-manual"}),
+        )
+        .unwrap();
+        assert!(cancel_manual.mutated);
+        assert_eq!(cancel_manual.response["editState"], "canceled");
+        let m3_after = store.data.queues["t1"]
+            .iter()
+            .find(|q| q.id == "m3")
+            .unwrap();
+        assert_eq!(m3_after.state, "paused");
+        assert!(m3_after.manual_paused);
+
+        // 再测试 gate 为 recovering 时取消原 queued 项升级为系统暂停（manual_paused=false）
+        if let Some(m4) = store
+            .data
+            .queues
+            .get_mut("t1")
+            .unwrap()
+            .iter_mut()
+            .find(|q| q.id == "m4")
+        {
+            m4.state = "queued".into();
+            m4.manual_paused = false;
+        }
+        crate::queue_edit::begin_edit(
+            &mut store,
+            "t1",
+            "m4",
+            "e-sys",
+            &json!({"originalText": "系统暂停项", "clientUserMessageId": "cid-m4", "createdAt": 100}),
+        )
+        .unwrap();
+        store.data.queue_gates.insert(
+            "t1".into(),
+            QueueGate {
+                phase: "recovering".into(),
+                ..Default::default()
+            },
+        );
+        crate::queue_edit::cancel_edit(&mut store, "t1", "e-sys", &json!({"editId": "e-sys"}))
+            .unwrap();
+        let m4_after = store.data.queues["t1"]
+            .iter()
+            .find(|q| q.id == "m4")
+            .unwrap();
+        assert_eq!(m4_after.state, "paused");
+        assert!(!m4_after.manual_paused);
+
+        // cancel 终态同指纹幂等 & 异指纹冲突
+        let cancel_idem =
+            crate::queue_edit::cancel_edit(&mut store, "t1", "e-sys", &json!({"editId": "e-sys"}))
+                .unwrap();
+        assert!(!cancel_idem.mutated);
+        let cancel_conflict = crate::queue_edit::commit_edit(
+            &mut store,
+            "t1",
+            "e-sys",
+            &json!({"prompt": "尝试提交已取消编辑"}),
+        )
+        .unwrap_err()
+        .downcast::<crate::ApiError>()
+        .unwrap();
+        assert_eq!(cancel_conflict.status_code(), 409);
+        assert_eq!(cancel_conflict.message, "此次编辑已按其他内容完成");
+    }
+
+    #[test]
+    fn codex_store_commit_compacts_completed_edits_via_shared_helper_and_skips_noop() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let initial_rev = store.revision;
+
+        // commit_if_changed 返回 false 时不递增 revision 也不写库
+        let (_, mutated) = store
+            .commit_if_changed(|data| {
+                data.thread_pins.insert("should-not-persist".into());
+                Ok(((), false))
+            })
+            .unwrap();
+        assert!(!mutated);
+        assert_eq!(store.revision, initial_rev);
+        assert!(!store.data.thread_pins.contains("should-not-persist"));
+
+        // 插入 260 条已结束编辑与 1 条进行中编辑，验证 compact_edits_map 裁剪到 256 并保留 editing 原载荷
+        store
+            .commit(|data| {
+                for index in 0..260usize {
+                    let mut orig = test_queued(&format!("m-{index:03}"), "queued");
+                    orig.payload = json!({
+                        "prompt": format!("done-{index:03}"),
+                        "images": [{"dataUrl": "data:image/png;base64,AAAA"}],
+                    });
+                    data.edits.insert(
+                        format!("edit-{index:03}"),
+                        Edit {
+                            thread_id: "t1".into(),
+                            message_id: format!("m-{index:03}"),
+                            state: if index % 2 == 0 {
+                                "committed"
+                            } else {
+                                "canceled"
+                            }
+                            .into(),
+                            original: orig,
+                            result: json!({"ok": true}),
+                            terminal_fingerprint: Some(format!("fp-{index:03}")),
+                        },
+                    );
+                }
+                let mut active = test_queued("m-active", "editing");
+                active.payload = json!({
+                    "prompt": "保留中的草稿",
+                    "images": [{"dataUrl": "data:image/png;base64,BBBB"}],
+                });
+                data.edits.insert(
+                    "edit-000-active".into(),
+                    Edit {
+                        thread_id: "t1".into(),
+                        message_id: "m-active".into(),
+                        state: "editing".into(),
+                        original: active,
+                        result: Value::Null,
+                        terminal_fingerprint: None,
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.data.edits.len(),
+            crate::queue_edit::MAX_COMPLETED_QUEUE_EDITS + 1
+        );
+        // 最早 4 条已结束记录（edit-000 .. edit-003）被淘汰
+        for evicted in ["edit-000", "edit-001", "edit-002", "edit-003"] {
+            assert!(!store.data.edits.contains_key(evicted));
+        }
+        assert!(store.data.edits.contains_key("edit-004"));
+        assert_eq!(
+            store.data.edits["edit-004"].original.payload,
+            json!({"prompt": ""})
+        );
+        // 进行中的草稿即使字典序靠前也不会被淘汰且保留原载荷
+        assert_eq!(
+            store.data.edits["edit-000-active"].original.payload["prompt"],
+            "保留中的草稿"
+        );
+        assert!(
+            store.data.edits["edit-000-active"].original.payload["images"]
+                .as_array()
+                .is_some_and(|images| images.len() == 1)
+        );
+    }
+
+    #[test]
+    fn codex_queue_snapshot_and_edit_state_view_use_unified_queue_edit_builders() {
+        let mut data = Data::default();
+        let mut orig = test_queued("m1", "queued");
+        orig.payload = json!({
+            "prompt": "合并引用后的文本",
+            "inputPrompt": "纯输入正文",
+            "clientUserMessageId": "cid-m1",
+        });
+        data.edits.insert(
+            "e-active".into(),
+            Edit {
+                thread_id: "t1".into(),
+                message_id: "m1".into(),
+                state: "editing".into(),
+                original: orig.clone(),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+        data.edits.insert(
+            "e-done".into(),
+            Edit {
+                thread_id: "t1".into(),
+                message_id: "m2".into(),
+                state: "committed".into(),
+                original: test_queued("m2", "queued"),
+                result: json!({"ok": true, "editId": "e-done", "editState": "committed"}),
+                terminal_fingerprint: Some("fp-done".into()),
+            },
+        );
+        data.edits.insert(
+            "e-other".into(),
+            Edit {
+                thread_id: "t2".into(),
+                message_id: "m3".into(),
+                state: "editing".into(),
+                original: test_queued("m3", "queued"),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            },
+        );
+
+        let snap = data.queue("t1", "ep1", 3);
+        let edits = snap["queuedEdits"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["editId"], "e-active");
+        assert_eq!(edits[0]["messageId"], "m1");
+        assert_eq!(edits[0]["editState"], "editing");
+        assert_eq!(edits[0]["originalText"], "纯输入正文");
+
+        let active_view = crate::queue_edit::build_queue_edit_state_view(
+            snap.clone(),
+            "t1",
+            "e-active",
+            Some(data.edits["e-active"].as_edit_ref("e-active")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(active_view["messageId"], "m1");
+        assert_eq!(active_view["editState"], "editing");
+        assert_eq!(active_view["canResume"], true);
+        assert_eq!(active_view["canDismiss"], false);
+        assert_eq!(active_view["draftText"], "纯输入正文");
+        assert!(active_view["message"].is_object());
+
+        let done_view = crate::queue_edit::build_queue_edit_state_view(
+            snap.clone(),
+            "t1",
+            "e-done",
+            Some(data.edits["e-done"].as_edit_ref("e-done")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(done_view["messageId"], "m2");
+        assert_eq!(done_view["editState"], "committed");
+        assert_eq!(done_view["canResume"], false);
+        assert_eq!(done_view["canDismiss"], true);
+        assert_eq!(done_view["operationFingerprint"], "fp-done");
+        assert!(done_view["message"].is_null());
+
+        let cross_err = crate::queue_edit::build_queue_edit_state_view(
+            snap.clone(),
+            "t1",
+            "e-other",
+            Some(data.edits["e-other"].as_edit_ref("e-other")),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(cross_err.status_code(), 409);
+        assert_eq!(cross_err.message, "编辑标识不属于此会话");
+
+        let missing_view = crate::queue_edit::build_queue_edit_state_view::<Queued>(
+            snap,
+            "t1",
+            "e-missing",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(missing_view["editState"], "missing");
+        assert_eq!(missing_view["canDismiss"], true);
+        assert!(missing_view["messageId"].is_null());
     }
 }

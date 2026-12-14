@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::super::HarnessAuthorization;
-use super::store::{Data, Edit, Queued};
+use super::store::{CodexQueueEditStore, Data, Queued};
 use super::{CodexHarness, error, required, sent_key};
 use crate::codex_service::{
     attached_parent_id, normalize_session_response, normalize_thread_response,
@@ -2597,7 +2597,7 @@ impl CodexHarness {
                 .flatten()
                 .find(|q| q.id == message_id)
                 .ok_or_else(|| error(409, "队列消息已变化"))?;
-            validate_return_draft_target(msg, payload)?;
+            crate::queue_edit::validate_return_draft_preflight(msg, payload)?;
             (msg.payload.clone(), msg.created_at)
         } else {
             let store = self.store_read();
@@ -2609,13 +2609,14 @@ impl CodexHarness {
                 .flatten()
                 .find(|q| q.id == message_id)
                 .ok_or_else(|| error(409, "队列消息已变化"))?;
-            validate_return_draft_target(msg, payload)?;
+            crate::queue_edit::validate_return_draft_preflight(msg, payload)?;
             (msg.payload.clone(), msg.created_at)
         };
-        let restaged = crate::input_files::restage_queued_draft_async(
+        let (restaged, expected_at, target_payload) = crate::queue_edit::restage_return_draft(
             self.state_dir.clone(),
-            authorization.device.id.clone(),
-            target_payload.clone(),
+            authorization,
+            target_payload,
+            expected_at,
         )
         .await?;
         Ok(PreparedReturnDraft {
@@ -2683,8 +2684,10 @@ impl CodexHarness {
                 })?;
                 response["clientUserMessageId"] = json!(cid);
             } else {
-                permit.commit(|| {
-                    side.change_queue(|data| apply_queue_edit_mutation(data, ctx, &mut response))
+                mutated = permit.commit(|| {
+                    side.change_queue_if_changed(|data| {
+                        apply_queue_edit_mutation(data, ctx, &mut response)
+                    })
                 })?;
                 if action == "removeQueued"
                     && payload["confirmed"] == true
@@ -2703,8 +2706,10 @@ impl CodexHarness {
                 mutated = false;
                 response["messageId"] = json!(payload["messageId"].as_str().unwrap_or(""));
             } else {
-                permit.commit(|| {
-                    store.commit(|data| apply_queue_edit_mutation(data, ctx, &mut response))
+                (_, mutated) = permit.commit(|| {
+                    store.commit_if_changed(|data| {
+                        Ok(((), apply_queue_edit_mutation(data, ctx, &mut response)?))
+                    })
                 })?;
             }
         }
@@ -2729,49 +2734,55 @@ struct QueueEditContext<'a> {
     prepared_draft: Option<&'a PreparedReturnDraft>,
 }
 
-fn validate_return_draft_target(msg: &Queued, payload: &Value) -> anyhow::Result<()> {
-    if !["queued", "paused"].contains(&msg.state.as_str()) {
-        return Err(error(409, "消息正在发送或待核对"));
-    }
-    if msg.compact {
-        return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-    }
-    if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
-        && !expected_cid.is_null()
-        && expected_cid != &msg.payload["clientUserMessageId"]
-    {
-        return Err(error(409, "队列消息的内容或身份已变化"));
-    }
-    if let Some(expected_created) = payload.get("expectedCreatedAt")
-        && !expected_created.is_null()
-        && expected_created != &json!(msg.created_at)
-    {
-        return Err(error(409, "队列消息的内容或身份已变化"));
-    }
-    Ok(())
-}
-
-/// 在持锁的 `super::store::Data` 内执行全部队列编辑动作（重排、带 editId 编辑、删除、暂停/恢复及旧版编辑）。
+/// 在持锁的 `super::store::Data` 内执行全部队列编辑动作（重排、统一队列编辑状态机、删除、暂停/恢复及旧版无 `editId` 编辑）。
 fn apply_queue_edit_mutation(
     data: &mut super::store::Data,
     ctx: &QueueEditContext<'_>,
     response: &mut Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let id = ctx.thread_id;
     let action = ctx.action;
     let payload = ctx.payload;
-    let _ = data.queues.entry(id.to_owned()).or_default();
 
     if action == "reorderQueued" {
         let queue = data.queues.entry(id.to_owned()).or_default();
-        return apply_reorder_queued(queue, payload);
+        apply_reorder_queued(queue, payload)?;
+        return Ok(true);
     }
     if matches!(
         action,
-        "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit"
-    ) && payload["editId"].is_string()
+        "beginQueuedEdit" | "cancelQueuedEdit" | "dismissQueuedEdit"
+    ) || (action == "editQueued" && payload["editId"].is_string())
     {
-        return apply_tracked_queued_edit(data, ctx, response);
+        let mut edit_store = CodexQueueEditStore {
+            data,
+            editing_active: ctx.editing_active.clone(),
+            editing_compacting: ctx.editing_compacting,
+        };
+        let outcome = match action {
+            "beginQueuedEdit" => {
+                let message_id = required(payload, "messageId")?;
+                let edit_id = required(payload, "editId")?;
+                crate::queue_edit::begin_edit(&mut edit_store, id, message_id, edit_id, payload)?
+            }
+            "editQueued" => {
+                let edit_id = required(payload, "editId")?;
+                crate::queue_edit::commit_edit(&mut edit_store, id, edit_id, payload)?
+            }
+            "cancelQueuedEdit" => {
+                let edit_id = required(payload, "editId")?;
+                crate::queue_edit::cancel_edit(&mut edit_store, id, edit_id, payload)?
+            }
+            "dismissQueuedEdit" => {
+                let edit_id = required(payload, "editId")?;
+                let confirmed = payload["confirmed"] == true;
+                crate::queue_edit::dismiss_edit(&mut edit_store, id, edit_id, confirmed)?
+            }
+            _ => unreachable!(),
+        };
+        *response = outcome.response;
+        response["threadId"] = json!(id);
+        return Ok(outcome.mutated);
     }
 
     let queue = data.queues.entry(id.to_owned()).or_default();
@@ -2781,14 +2792,11 @@ fn apply_queue_edit_mutation(
 
     if action == "removeQueued" {
         if let Some(prepared) = ctx.prepared_draft {
-            if queue[index].compact {
-                return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-            }
-            if queue[index].created_at != prepared.expected_at
-                || queue[index].payload != prepared.target_payload
-            {
-                return Err(error(409, "队列消息的内容或身份已变化"));
-            }
+            crate::queue_edit::validate_return_draft_commit(
+                &queue[index],
+                prepared.expected_at,
+                &prepared.target_payload,
+            )?;
             response["draft"] = prepared.restaged.draft.clone();
             // 用户要求（2026-12-10）：取回为普通草稿时原子记录其后续可见排队项 ID，供重新入队插回原位；
             // 即使目标位于队尾也显式返回空数组，使前端能明确区分权威“队尾无锚点”与旧服务缺省字段。
@@ -2804,7 +2812,7 @@ fn apply_queue_edit_mutation(
         if let Some(cid) = removed.payload["clientUserMessageId"].as_str() {
             response["clientUserMessageId"] = json!(cid);
         }
-        return Ok(());
+        return Ok(true);
     }
     if action == "pauseQueued" {
         // 用户要求仅暂停当前这一条排队消息，其他排队项保持正常，也不触发整队级 gate 暂停；
@@ -2814,7 +2822,7 @@ fn apply_queue_edit_mutation(
             queue[index].manual_paused = true;
         }
         response["messageId"] = json!(message_id);
-        return Ok(());
+        return Ok(true);
     }
     if action == "resumeQueued" {
         // 用户要求点击“重试”后仅恢复当前单条手动暂停消息为正常排队状态：
@@ -2830,10 +2838,48 @@ fn apply_queue_edit_mutation(
             queue[index].key_id = ctx.authorization.device.key_id.clone();
         }
         response["messageId"] = json!(message_id);
-        return Ok(());
+        return Ok(true);
     }
 
-    apply_legacy_or_begin_queued_edit(data, ctx, index, &target_id, response)
+    // 兼容旧版无 editId 的原地 editQueued 正文编辑路径。
+    if queue[index].compact {
+        return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
+    }
+    if &payload["originalText"] != crate::queue_input::prompt(&queue[index].payload)
+        || payload["clientUserMessageId"] != queue[index].payload["clientUserMessageId"]
+        || payload["createdAt"] != queue[index].created_at
+    {
+        return Err(error(409, "队列消息的内容或身份已变化"));
+    }
+    if crate::quote_refs::has_quotes(&queue[index].payload) {
+        return Err(crate::ApiError::new(
+            409,
+            "该排队消息包含引用内容，请使用新版编辑或撤回后重新发送",
+        )
+        .into());
+    }
+    queue[index].payload["prompt"] = payload["prompt"].clone();
+    // 用户选择方案 A：旧版无 editId 的 editQueued 同步刷新或清理 `_workspaceMentions`，避免编辑删改 `@path` 后残留旧 mention。
+    if let Some(obj) = queue[index].payload.as_object_mut() {
+        let mut map_mut = PayloadMapMut::new(obj);
+        if let Some(mentions) = PayloadRef::new(payload).workspace_mentions_value() {
+            map_mut.set_workspace_mentions(mentions.clone());
+        } else {
+            map_mut.clear_workspace_mentions();
+        }
+    }
+    queue[index].state = "queued".into();
+    queue[index].manual_paused = false;
+    inputs(&queue[index].payload)?;
+    response["messageId"] = json!(message_id);
+    // 与新版带 editId 的 editQueued 保持一致：旧版无 editId 编辑提交后同步授权当前条目的门禁，避免系统暂停门禁滞留导致 750ms 空转。
+    data.authorize_queue_edit(
+        id,
+        message_id,
+        ctx.editing_active.clone(),
+        ctx.editing_compacting,
+    );
+    Ok(true)
 }
 
 fn apply_reorder_queued(queue: &mut [Queued], payload: &Value) -> anyhow::Result<()> {
@@ -2880,134 +2926,6 @@ fn apply_reorder_queued(queue: &mut [Queued], payload: &Value) -> anyhow::Result
     Ok(())
 }
 
-/// 处理带 `editId` 的新版队列编辑提交、取消及确认关闭（含附件图片合并与大小校验）。
-fn apply_tracked_queued_edit(
-    data: &mut super::store::Data,
-    ctx: &QueueEditContext<'_>,
-    response: &mut Value,
-) -> anyhow::Result<()> {
-    let id = ctx.thread_id;
-    let action = ctx.action;
-    let payload = ctx.payload;
-    let edit_id = required(payload, "editId")?;
-    if action == "dismissQueuedEdit" {
-        if payload["confirmed"] != true {
-            return Err(error(409, "编辑尚未结束"));
-        }
-        if let Some(edit) = data.edits.get(edit_id) {
-            if edit.thread_id != id {
-                return Err(error(409, "编辑标识不属于此会话"));
-            }
-            if edit.state == "editing" {
-                return Err(error(409, "编辑尚未结束"));
-            }
-            data.edits.remove(edit_id);
-            response["editState"] = json!("dismissed");
-        } else {
-            // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等确认结束。
-            response["editState"] = json!("missing");
-        }
-        response["editId"] = json!(edit_id);
-        return Ok(());
-    }
-    let queue = data.queues.entry(id.to_owned()).or_default();
-    let edit = data
-        .edits
-        .get_mut(edit_id)
-        .ok_or_else(|| error(409, "队列编辑已失效"))?;
-    if edit.thread_id != id {
-        return Err(error(409, "编辑标识不属于此会话"));
-    }
-    if edit.state != "editing" {
-        if edit.terminal_fingerprint.as_deref()
-            != Some(&crate::queue_input::operation_fingerprint(action, payload))
-        {
-            return Err(error(409, "这次编辑已按其他内容完成"));
-        }
-        *response = edit.result.clone();
-        return Ok(());
-    }
-    let message = queue
-        .iter_mut()
-        .find(|q| q.id == edit.message_id && q.state == "editing")
-        .ok_or_else(|| error(409, "编辑中的队列消息已变化"))?;
-    if action == "editQueued" {
-        message.payload = crate::queue_input::edit_content(&message.payload, payload, false)?;
-        let retained = payload["retainedImageSources"].as_array();
-        if retained.is_some_and(|sources| {
-            sources.iter().any(|source| {
-                !edit.original.payload["images"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|image| *source == json!(image_source(image)))
-            })
-        }) {
-            return Err(error(409, "保留图片的来源已变化"));
-        }
-        let mut images: Vec<_> = edit.original.payload["images"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|i| retained.is_none_or(|sources| sources.contains(&json!(image_source(i)))))
-            .cloned()
-            .collect();
-        images.extend(payload["images"].as_array().into_iter().flatten().cloned());
-        // 未传保留列表时会保留旧图；按最终合并后的真实张数和内联大小拒绝超限。
-        if images.len() > super::super::MAX_INPUT_IMAGE_COUNT {
-            return Err(error(400, "每条消息最多保留或新增 8 张图片"));
-        }
-        let inline_bytes = images
-            .iter()
-            .filter(|image| image.get("localPath").is_none())
-            .filter_map(|image| image["size"].as_u64())
-            .fold(0, u64::saturating_add);
-        if inline_bytes > super::super::MAX_INPUT_IMAGES_TOTAL_BYTES as u64 {
-            return Err(error(413, "图片总大小不能超过 12 MiB"));
-        }
-        message.payload["images"] = json!(images);
-        inputs(&message.payload)?;
-    } else {
-        *message = edit.original.clone();
-    }
-    message.state = if action == "cancelQueuedEdit"
-        && (edit.original.state == "paused"
-            || data
-                .queue_gates
-                .get(id)
-                .is_some_and(|gate| matches!(gate.phase.as_str(), "paused" | "recovering")))
-    {
-        "paused"
-    } else {
-        "queued"
-    }
-    .into();
-    if action == "editQueued" {
-        message.manual_paused = false;
-    }
-    edit.state = if action == "editQueued" {
-        "committed"
-    } else {
-        "canceled"
-    }
-    .into();
-    let committed_message_id = message.id.clone();
-    response["editId"] = json!(edit_id);
-    response["editState"] = json!(&edit.state);
-    response["messageId"] = json!(&committed_message_id);
-    edit.result = response.clone();
-    edit.terminal_fingerprint = Some(crate::queue_input::operation_fingerprint(action, payload));
-    if action == "editQueued" {
-        data.authorize_queue_edit(
-            id,
-            &committed_message_id,
-            ctx.editing_active.clone(),
-            ctx.editing_compacting,
-        );
-    }
-    Ok(())
-}
-
 fn locate_editable_queued_index(
     queue: &[Queued],
     action: &str,
@@ -3044,96 +2962,6 @@ fn locate_editable_queued_index(
         return Err(error(409, "消息正在发送或待核对"));
     }
     Ok(index)
-}
-
-/// 处理 `beginQueuedEdit` 进入编辑态及旧版无 `editId` 的原地正文编辑。
-fn apply_legacy_or_begin_queued_edit(
-    data: &mut super::store::Data,
-    ctx: &QueueEditContext<'_>,
-    index: usize,
-    message_id: &str,
-    response: &mut Value,
-) -> anyhow::Result<()> {
-    let id = ctx.thread_id;
-    let payload = ctx.payload;
-    let queue = data.queues.entry(id.to_owned()).or_default();
-    if queue[index].compact {
-        return Err(error(409, "排队压缩不能编辑，只能删除或调整顺序"));
-    }
-    if payload["originalText"] != queue[index].payload["prompt"]
-        || payload["clientUserMessageId"] != queue[index].payload["clientUserMessageId"]
-        || payload["createdAt"] != queue[index].created_at
-    {
-        return Err(error(409, "队列消息的内容或身份已变化"));
-    }
-    if ctx.action == "beginQueuedEdit" {
-        let edit_id = required(payload, "editId")?;
-        if data.edits.contains_key(edit_id) {
-            return Err(error(409, "编辑标识已使用"));
-        }
-        // 用户要求参考 Codex App 的队列编辑逻辑：允许同会话连续取回多条排队消息编辑，
-        // 不按单编辑互斥锁死；各条通过独立 editId 保留原位槽位与原始附件快照（与 Claude / Antigravity 对齐）。
-        let original = queue[index].clone();
-        if let Some(expected) = payload["expectedImageSources"].as_array() {
-            let current: Vec<_> = original.payload["images"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|i| json!(image_source(i)))
-                .collect();
-            if &current != expected {
-                return Err(error(409, "队列图片已变化"));
-            }
-        }
-        queue[index].state = "editing".into();
-        data.edits.insert(
-            edit_id.to_owned(),
-            Edit {
-                thread_id: id.to_owned(),
-                message_id: message_id.to_owned(),
-                state: "editing".into(),
-                original,
-                result: Value::Null,
-                terminal_fingerprint: None,
-            },
-        );
-        response["editId"] = json!(edit_id);
-        response["editState"] = json!("editing");
-        response["messageId"] = json!(message_id);
-        if let Some(edit) = data.edits.get(edit_id) {
-            response["message"] = edit.original.view();
-        }
-    } else {
-        if crate::quote_refs::has_quotes(&queue[index].payload) {
-            return Err(crate::ApiError::new(
-                409,
-                "该排队消息包含引用内容，请使用新版编辑或撤回后重新发送",
-            )
-            .into());
-        }
-        queue[index].payload["prompt"] = payload["prompt"].clone();
-        // 用户选择方案 A：旧版无 editId 的 editQueued 同步刷新或清理 `_workspaceMentions`，避免编辑删改 `@path` 后残留旧 mention。
-        if let Some(obj) = queue[index].payload.as_object_mut() {
-            let mut map_mut = PayloadMapMut::new(obj);
-            if let Some(mentions) = PayloadRef::new(payload).workspace_mentions_value() {
-                map_mut.set_workspace_mentions(mentions.clone());
-            } else {
-                map_mut.clear_workspace_mentions();
-            }
-        }
-        queue[index].state = "queued".into();
-        queue[index].manual_paused = false;
-        inputs(&queue[index].payload)?;
-        response["messageId"] = json!(message_id);
-        // 与新版带 editId 的 editQueued 保持一致：旧版无 editId 编辑提交后同步授权当前条目的门禁，避免系统暂停门禁滞留导致 750ms 空转。
-        data.authorize_queue_edit(
-            id,
-            message_id,
-            ctx.editing_active.clone(),
-            ctx.editing_compacting,
-        );
-    }
-    Ok(())
 }
 
 pub(super) fn payload_hash(payload: &Value) -> String {
@@ -3180,20 +3008,6 @@ pub(super) fn async_reply_message(
         json!({"prompt":format!("<send_user_message_question_reply>\n{}\n</send_user_message_question_reply>",serde_json::to_string(&replies)?),
         "clientUserMessageId":uuid::Uuid::new_v4().to_string()}),
     ))
-}
-
-fn image_source(image: &Value) -> String {
-    if let Some(path) = image["localPath"].as_str() {
-        return path.to_owned();
-    }
-    use sha2::{Digest, Sha256};
-    image["dataUrl"]
-        .as_str()
-        .and_then(|source| {
-            super::super::decode_data_image(source, super::super::MAX_INPUT_IMAGE_BYTES).ok()
-        })
-        .map(|image| format!("inline:{:x}", Sha256::digest(&image.bytes)))
-        .unwrap_or_default()
 }
 
 pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {

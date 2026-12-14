@@ -1389,3 +1389,236 @@ fn validate_send_mode_payload_enforces_enum_and_action_boundaries() {
         );
     }
 }
+
+#[tokio::test]
+async fn codex_main_and_side_unified_queue_edit_lifecycle_and_r33_q31_contract() {
+    let (_directory, authorization) = harness_fixture().await;
+    let controller = &authorization.controller;
+
+    let main_id = create_thread_ok(&authorization, "project-a", "wait main active").await;
+    let other_main_id = create_thread_ok(&authorization, "project-a", "wait other active").await;
+    let side_created = call_ok(
+        &authorization,
+        "createSideThread",
+        json!({"threadId": main_id}),
+    )
+    .await;
+    let side_id = side_created["threadId"].as_str().unwrap().to_owned();
+    send_message_ok(
+        &authorization,
+        &side_id,
+        "wait side active",
+        Some("side-active"),
+    )
+    .await;
+
+    for (label, thread_id, cross_thread_id) in [
+        ("main", main_id.as_str(), Some(other_main_id.as_str())),
+        ("side", side_id.as_str(), None),
+    ] {
+        let q1 = send_message_ok(
+            &authorization,
+            thread_id,
+            &format!("{label} queued 1"),
+            Some(&format!("{label}-q1")),
+        )
+        .await;
+        let q2 = send_message_ok(
+            &authorization,
+            thread_id,
+            &format!("{label} queued 2"),
+            Some(&format!("{label}-q2")),
+        )
+        .await;
+        let msg1 = q1["queuedMessages"][0].clone();
+        let msg2 = q2["queuedMessages"][1].clone();
+        let edit_id = format!("edit-{label}-1");
+
+        // 1) beginQueuedEdit 正常进入 + 同会话同消息幂等不递增 queueRevision
+        let begin_payload = json!({
+            "threadId": thread_id,
+            "messageId": msg1["id"],
+            "editId": edit_id,
+            "originalText": msg1["text"],
+            "clientUserMessageId": msg1["clientUserMessageId"],
+            "createdAt": msg1["createdAt"],
+        });
+        let begun = call_ok(&authorization, "beginQueuedEdit", begin_payload.clone()).await;
+        assert_eq!(begun["editState"], "editing");
+        assert_eq!(begun["threadId"], thread_id);
+        let rev_after_begin = begun["queueRevision"].as_u64().unwrap();
+
+        let begun_idem = call_ok(&authorization, "beginQueuedEdit", begin_payload).await;
+        assert_eq!(begun_idem["editState"], "editing");
+        assert_eq!(
+            begun_idem["queueRevision"].as_u64().unwrap(),
+            rev_after_begin,
+            "{label}: 幂等 beginQueuedEdit 不应递增 queueRevision"
+        );
+
+        // 2) queueEdit 返回三端统一超集视图（含 messageId）
+        let read_view = call_ok(
+            &authorization,
+            "queueEdit",
+            json!({"threadId": thread_id, "editId": edit_id}),
+        )
+        .await;
+        assert_eq!(read_view["messageId"], msg1["id"]);
+        assert_eq!(read_view["editState"], "editing");
+        assert_eq!(read_view["canResume"], true);
+        assert_eq!(read_view["canDismiss"], false);
+        assert_eq!(read_view["draftText"], msg1["text"]);
+
+        // 3) R33-Q31：!confirmed 与 editing 中 dismissQueuedEdit 均返 409 "编辑尚未结束，不能清除取回草稿"
+        let err_unconfirmed = call_err(
+            &authorization,
+            "dismissQueuedEdit",
+            json!({"threadId": thread_id, "editId": edit_id, "confirmed": false}),
+        )
+        .await;
+        assert_eq!(api_error_status(&err_unconfirmed), 409);
+        assert!(
+            err_unconfirmed
+                .to_string()
+                .contains("编辑尚未结束，不能清除取回草稿")
+        );
+
+        let err_active = call_err(
+            &authorization,
+            "dismissQueuedEdit",
+            json!({"threadId": thread_id, "editId": edit_id, "confirmed": true}),
+        )
+        .await;
+        assert_eq!(api_error_status(&err_active), 409);
+        assert!(
+            err_active
+                .to_string()
+                .contains("编辑尚未结束，不能清除取回草稿")
+        );
+
+        // 主会话间跨会话防串号校验（begin / queueEdit / dismiss）
+        if let Some(other_id) = cross_thread_id {
+            let err_cross_read = call_err(
+                &authorization,
+                "queueEdit",
+                json!({"threadId": other_id, "editId": edit_id}),
+            )
+            .await;
+            assert_eq!(api_error_status(&err_cross_read), 409);
+            assert!(err_cross_read.to_string().contains("编辑标识不属于此会话"));
+
+            let err_cross_dismiss = call_err(
+                &authorization,
+                "dismissQueuedEdit",
+                json!({"threadId": other_id, "editId": edit_id, "confirmed": true}),
+            )
+            .await;
+            assert_eq!(api_error_status(&err_cross_dismiss), 409);
+            assert!(
+                err_cross_dismiss
+                    .to_string()
+                    .contains("编辑标识不属于此会话")
+            );
+        }
+
+        // 4) editQueued 提交 + 同指纹幂等 + 异指纹 409 "此次编辑已按其他内容完成"
+        let commit_payload = json!({
+            "threadId": thread_id,
+            "editId": edit_id,
+            "prompt": format!("{label} edited 1"),
+            "images": [],
+        });
+        let committed = call_ok(&authorization, "editQueued", commit_payload.clone()).await;
+        assert_eq!(committed["editState"], "committed");
+        assert_eq!(committed["message"]["text"], format!("{label} edited 1"));
+        let rev_after_commit = committed["queueRevision"].as_u64().unwrap();
+
+        let commit_idem = call_ok(&authorization, "editQueued", commit_payload).await;
+        assert_eq!(commit_idem["editState"], "committed");
+        assert_eq!(
+            commit_idem["queueRevision"].as_u64().unwrap(),
+            rev_after_commit
+        );
+
+        let commit_conflict = call_err(
+            &authorization,
+            "editQueued",
+            json!({
+                "threadId": thread_id,
+                "editId": edit_id,
+                "prompt": "冲突内容",
+                "images": [],
+            }),
+        )
+        .await;
+        assert_eq!(api_error_status(&commit_conflict), 409);
+        assert!(
+            commit_conflict
+                .to_string()
+                .contains("此次编辑已按其他内容完成")
+        );
+
+        // 5) R33-Q31：对已结束编辑 dismissQueuedEdit(confirmed=true) 统一返 editState="missing"，二次调用幂等
+        let dismissed = call_ok(
+            &authorization,
+            "dismissQueuedEdit",
+            json!({"threadId": thread_id, "editId": edit_id, "confirmed": true}),
+        )
+        .await;
+        assert_eq!(dismissed["editState"], "missing");
+        let rev_after_dismiss = dismissed["queueRevision"].as_u64().unwrap();
+
+        let dismissed_again = call_ok(
+            &authorization,
+            "dismissQueuedEdit",
+            json!({"threadId": thread_id, "editId": edit_id, "confirmed": true}),
+        )
+        .await;
+        assert_eq!(dismissed_again["editState"], "missing");
+        assert_eq!(
+            dismissed_again["queueRevision"].as_u64().unwrap(),
+            rev_after_dismiss
+        );
+
+        // 6) 旧版无 editId 的 editQueued 兼容路径
+        let legacy_edited = call_ok(
+            &authorization,
+            "editQueued",
+            json!({
+                "threadId": thread_id,
+                "messageId": msg2["id"],
+                "originalText": msg2["text"],
+                "clientUserMessageId": msg2["clientUserMessageId"],
+                "createdAt": msg2["createdAt"],
+                "prompt": format!("{label} legacy edited 2"),
+            }),
+        )
+        .await;
+        assert_eq!(legacy_edited["messageId"], msg2["id"]);
+        assert_eq!(
+            legacy_edited["queuedMessages"][1]["text"],
+            format!("{label} legacy edited 2")
+        );
+
+        // 7) removeQueued(returnDraft=true) 复用 queue_edit::validate_return_draft_* 与 restage_return_draft
+        let returned = call_ok(
+            &authorization,
+            "removeQueued",
+            json!({
+                "threadId": thread_id,
+                "messageId": msg2["id"],
+                "returnDraft": true,
+                "expectedClientUserMessageId": msg2["clientUserMessageId"],
+                "expectedCreatedAt": msg2["createdAt"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            returned["draft"]["prompt"],
+            format!("{label} legacy edited 2")
+        );
+        assert_eq!(returned["queueInsertBeforeIds"], json!([]));
+    }
+
+    controller.engines.codex().release().await;
+}

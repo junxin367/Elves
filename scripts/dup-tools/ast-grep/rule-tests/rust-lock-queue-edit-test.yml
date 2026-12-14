@@ -15,3 +15,6 @@ invalid:
   - 'fn validate_return_draft_preflight() {}'
   - 'pub(crate) fn validate_return_draft_commit() {}'
   - 'pub(crate) async fn restage_return_draft() {}'
+  - 'fn apply_tracked_queued_edit() {}'
+  - 'fn apply_legacy_or_begin_queued_edit() {}'
+  - 'fn validate_return_draft_target() {}'

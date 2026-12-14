@@ -704,6 +704,85 @@ mod tests {
         assert_eq!(m4["turnTokens"], 300);
         assert_eq!(m4["totalTokens"], 2970);
     }
+
+    #[test]
+    fn side_thread_change_queue_compacts_completed_edits_and_skips_noop_revision() {
+        let mut s = side();
+        let make_queued = |id: &str, prompt: &str, state: &str| super::super::store::Queued {
+            id: id.into(),
+            payload: json!({"prompt": prompt, "clientUserMessageId": format!("cid-{id}")}),
+            compact: false,
+            created_at: 10,
+            device_id: "dev".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused: false,
+            request_id: None,
+        };
+
+        // 幂等无变更时不递增 queue_revision
+        let initial_rev = s.queue_revision;
+        let mutated = s
+            .change_queue_if_changed(|data| {
+                data.thread_pins.insert("noop".into());
+                Ok(false)
+            })
+            .unwrap();
+        assert!(!mutated);
+        assert_eq!(s.queue_revision, initial_rev);
+        assert!(!s.queue.thread_pins.contains("noop"));
+
+        // 超过 256 条已结束编辑由 compact_edits_map 裁剪，同时保留 editing 项与原载荷
+        s.change_queue(|data| {
+            for index in 0..259usize {
+                let mut orig = make_queued(&format!("m-{index:03}"), "done", "queued");
+                orig.payload["images"] = json!([{"dataUrl": "data:image/png;base64,AAAA"}]);
+                data.edits.insert(
+                    format!("e-{index:03}"),
+                    super::super::store::Edit {
+                        thread_id: "side".into(),
+                        message_id: format!("m-{index:03}"),
+                        state: "committed".into(),
+                        original: orig,
+                        result: json!({"ok": true}),
+                        terminal_fingerprint: Some(format!("fp-{index:03}")),
+                    },
+                );
+            }
+            data.edits.insert(
+                "e-000-active".into(),
+                super::super::store::Edit {
+                    thread_id: "side".into(),
+                    message_id: "m-active".into(),
+                    state: "editing".into(),
+                    original: make_queued("m-active", "侧边编辑草稿", "editing"),
+                    result: Value::Null,
+                    terminal_fingerprint: None,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(s.queue_revision, initial_rev + 1);
+        assert_eq!(
+            s.queue.edits.len(),
+            crate::queue_edit::MAX_COMPLETED_QUEUE_EDITS + 1
+        );
+        for evicted in ["e-000", "e-001", "e-002"] {
+            assert!(!s.queue.edits.contains_key(evicted));
+        }
+        assert_eq!(
+            s.queue.edits["e-003"].original.payload,
+            json!({"prompt": ""})
+        );
+        let snap = s.queue_snapshot();
+        let edits = snap["queuedEdits"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0]["editId"], "e-000-active");
+        assert_eq!(edits[0]["editState"], "editing");
+        assert_eq!(edits[0]["originalText"], "侧边编辑草稿");
+    }
 }
 
 #[derive(Default)]
@@ -811,22 +890,29 @@ impl SideThread {
         &mut self,
         change: impl FnOnce(&mut Data) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.change_queue_if_changed(|data| {
+            change(data)?;
+            Ok(true)
+        })
+        .map(|_| ())
+    }
+
+    pub fn change_queue_if_changed(
+        &mut self,
+        change: impl FnOnce(&mut Data) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         let mut next = self.queue.clone();
-        change(&mut next)?;
+        let mutated = change(&mut next)?;
+        if !mutated {
+            return Ok(false);
+        }
         next.prune_stale_queue_gates();
         // 与 Store::commit 同步保留最近 256 份已结束编辑回执并释放原图；编辑中的草稿仍计入 16 MiB 上限。
-        let completed: Vec<_> = next
-            .edits
-            .iter_mut()
-            .filter(|(_, edit)| matches!(edit.state.as_str(), "committed" | "canceled"))
-            .map(|(id, edit)| {
-                edit.original.payload = json!({"prompt":""});
-                id.clone()
-            })
-            .collect();
-        for id in completed.iter().take(completed.len().saturating_sub(256)) {
-            next.edits.remove(id);
-        }
+        crate::queue_edit::compact_edits_map(
+            &mut next.edits,
+            |edit| edit.state.as_str(),
+            |edit| edit.original.payload = json!({"prompt": ""}),
+        );
         if serde_json::to_vec(&next)?.len() > MAX_QUEUE_BYTES {
             return Err(error(
                 429,
@@ -835,7 +921,7 @@ impl SideThread {
         }
         self.queue = next;
         self.queue_revision += 1;
-        Ok(())
+        Ok(true)
     }
 
     pub fn expire(&mut self) {

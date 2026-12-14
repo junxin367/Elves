@@ -1428,7 +1428,7 @@ impl CodexHarness {
     pub(super) async fn queue_edit(&self, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
         let edit_id = required(payload, "editId")?;
-        let mut snapshot = self.queue(id).await;
+        let snapshot = self.queue(id).await;
         let side_edit = self
             .projection
             .read()
@@ -1441,24 +1441,12 @@ impl CodexHarness {
             Some(edit) => edit,
             None => self.store_read().0.edits.get(edit_id).cloned(),
         };
-        let edit = edit.as_ref();
-        if edit.is_some_and(|e| e.thread_id != id) {
-            return Err(error(409, "编辑标识不属于此会话"));
-        }
-        snapshot["editId"] = json!(edit_id);
-        snapshot["editState"] = json!(edit.map(|e| e.state.as_str()).unwrap_or("missing"));
-        snapshot["canResume"] = json!(edit.is_some_and(|e| e.state == "editing"));
-        snapshot["canDismiss"] = json!(edit.is_none_or(|e| e.state != "editing"));
-        snapshot["operationPending"] = json!(false);
-        snapshot["operationFingerprint"] = edit.and_then(|e| e.terminal_fingerprint.clone()).into();
-        snapshot["message"] = edit
-            .filter(|e| e.state == "editing")
-            .map(|e| e.original.view())
-            .unwrap_or(Value::Null);
-        snapshot["draftText"] = edit
-            .map(|e| e.original.payload["prompt"].clone())
-            .unwrap_or(json!(""));
-        snapshot["result"] = edit.map(|e| e.result.clone()).unwrap_or(Value::Null);
-        Ok(snapshot)
+        Ok(crate::queue_edit::build_queue_edit_state_view(
+            snapshot,
+            id,
+            edit_id,
+            edit.as_ref().map(|entry| entry.as_edit_ref(edit_id)),
+            false,
+        )?)
     }
 }
