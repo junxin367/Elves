@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(mark_compaction_interrupted)$
+    regex: ^(mark_compaction_interrupted|model_source_rank|complete_matching_native_commands)$

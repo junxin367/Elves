@@ -29,8 +29,9 @@ use super::history::{
     truncate_chars,
 };
 use super::{
-    FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
-    is_image_content_part, is_reparse_or_symlink, is_valid_local_cwd, open_shared_read, strip_ansi,
+    FileIdentity, NativeError, content_text_parts, default_claude_root, file_stat,
+    find_session_jsonl, is_active_native_command, is_image_content_part, is_reparse_or_symlink,
+    is_valid_local_cwd, join_content_text_parts, open_shared_read, strip_ansi,
 };
 
 /// Claude CLI 系统提示中的 Goal 纯文本状态通知（上游无结构化枚举，收敛到单一纯函数分类）。
@@ -146,15 +147,6 @@ fn valid_compaction_model_name(value: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
-}
-
-fn model_source_rank(source: &str) -> u8 {
-    match source {
-        "inferred" => 1,
-        "specified" => 2,
-        "native" => 3,
-        _ => 0,
-    }
 }
 
 fn is_valid_version_triple(value: &str) -> Option<(u32, u32, u32)> {
@@ -822,7 +814,7 @@ impl NativeSession {
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
                 {
-                    model_source_rank(
+                    crate::compaction_facts::rank(
                         event
                             .get("compactionModelSource")
                             .and_then(Value::as_str)
@@ -831,7 +823,7 @@ impl NativeSession {
                 } else {
                     0
                 };
-                if model_source_rank(source) > existing_rank {
+                if crate::compaction_facts::rank(source) > existing_rank {
                     event.insert("compactionModel".to_owned(), Value::String(clean_val));
                     event.insert("compactionModelSource".to_owned(), json!(source));
                 }
@@ -881,6 +873,33 @@ impl NativeSession {
         self.compaction.clear();
         self.compaction.insert("state".to_owned(), json!("idle"));
         self.compaction.insert("itemId".to_owned(), json!(id));
+    }
+
+    pub(super) fn complete_matching_native_commands(
+        &mut self,
+        name: &str,
+        allowed_states: &[&str],
+        row_uuid: &str,
+        at: i64,
+        predicate: impl Fn(&Map<String, Value>) -> bool,
+    ) {
+        for cmd in &mut self.native_commands {
+            let Some(obj) = cmd.as_object_mut() else {
+                continue;
+            };
+            if obj.get("name").and_then(Value::as_str) == Some(name)
+                && obj
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|st| allowed_states.contains(&st))
+                && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
+                && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
+                && predicate(obj)
+            {
+                obj.insert("state".to_owned(), json!("completed"));
+                obj.insert("nativeId".to_owned(), json!(row_uuid));
+            }
+        }
     }
 
     fn observe_control_record(&mut self, row: &Value) {
@@ -1026,25 +1045,16 @@ impl NativeSession {
                 }
             }
         }
-        for cmd in &mut self.native_commands {
-            let Some(obj) = cmd.as_object_mut() else {
-                continue;
-            };
-            if obj.get("name").and_then(Value::as_str) == Some("goal")
-                && matches!(
-                    obj.get("state").and_then(Value::as_str),
-                    Some("pending" | "unknown")
-                )
-                && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
-                && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
-            {
+        self.complete_matching_native_commands(
+            "goal",
+            &["pending", "unknown"],
+            row_uuid,
+            at,
+            |obj| {
                 let arg = obj.get("argument").and_then(Value::as_str).unwrap_or("");
-                if (arg == condition && !met) || (arg == "clear" && met && sentinel) {
-                    obj.insert("state".to_owned(), json!("completed"));
-                    obj.insert("nativeId".to_owned(), json!(row_uuid));
-                }
-            }
-        }
+                (arg == condition && !met) || (arg == "clear" && met && sentinel)
+            },
+        );
     }
 
     fn observe_compact_boundary(&mut self, row: &Value, row_uuid: &str, at: i64) {
@@ -1060,13 +1070,7 @@ impl NativeSession {
         let active_cmd = self
             .native_commands
             .iter()
-            .find(|c| {
-                c.get("name").and_then(Value::as_str) == Some("compact")
-                    && matches!(
-                        c.get("state").and_then(Value::as_str),
-                        Some("pending" | "running" | "stopping" | "unknown")
-                    )
-            })
+            .find(|c| is_active_native_command(c, "compact", true))
             .cloned();
         let current_ev = self
             .compaction_events
@@ -1161,22 +1165,13 @@ impl NativeSession {
         self.compaction.clear();
         self.compaction.insert("state".to_owned(), json!("idle"));
         self.compaction.insert("itemId".to_owned(), json!(row_uuid));
-        for cmd in &mut self.native_commands {
-            let Some(obj) = cmd.as_object_mut() else {
-                continue;
-            };
-            if obj.get("name").and_then(Value::as_str) == Some("compact")
-                && matches!(
-                    obj.get("state").and_then(Value::as_str),
-                    Some("pending" | "running" | "stopping" | "unknown")
-                )
-                && at >= obj.get("issuedAt").and_then(Value::as_i64).unwrap_or(0)
-                && obj.get("baseline").and_then(Value::as_str) != Some(row_uuid)
-            {
-                obj.insert("state".to_owned(), json!("completed"));
-                obj.insert("nativeId".to_owned(), json!(row_uuid));
-            }
-        }
+        self.complete_matching_native_commands(
+            "compact",
+            &["pending", "running", "stopping", "unknown"],
+            row_uuid,
+            at,
+            |_| true,
+        );
     }
 
     pub(super) fn context_configuration(&mut self) -> Value {
@@ -1375,12 +1370,7 @@ impl NativeSession {
         content: &[Value],
         client_id: &str,
     ) -> Result<String, NativeError> {
-        let mut text = content
-            .iter()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = join_content_text_parts(content, "\n");
         let images: Vec<&Value> = content
             .iter()
             .filter(|part| is_image_content_part(part))
@@ -1472,11 +1462,7 @@ impl NativeSession {
         let text = if let Some(s) = content.as_str() {
             s.to_owned()
         } else if let Some(arr) = content.as_array() {
-            arr.iter()
-                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
+            join_content_text_parts(arr, "\n")
         } else {
             return None;
         };
@@ -1763,12 +1749,7 @@ impl NativeSession {
             .unwrap_or("");
         let text = match row.get("message").and_then(|m| m.get("content")) {
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Some(Value::Array(arr)) => join_content_text_parts(arr, "\n"),
             _ => String::new(),
         };
         let uploads = self.root.join("remote-attachments");
@@ -1943,13 +1924,10 @@ impl NativeSession {
         self.goal = None;
         self.goal_revision.clear();
         self.goal_notice.clear();
-        let active_compact = self.native_commands.iter().find(|c| {
-            c.get("name").and_then(Value::as_str) == Some("compact")
-                && matches!(
-                    c.get("state").and_then(Value::as_str),
-                    Some("pending" | "running" | "stopping" | "unknown")
-                )
-        });
+        let active_compact = self
+            .native_commands
+            .iter()
+            .find(|c| is_active_native_command(c, "compact", true));
         self.compaction.clear();
         if let Some(cmd) = active_compact {
             let st = cmd.get("state").and_then(Value::as_str).unwrap_or("");
@@ -2586,12 +2564,7 @@ impl NativeSession {
             }
             let text = match row.get("message").and_then(|m| m.get("content")) {
                 Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                Some(Value::Array(arr)) => join_content_text_parts(arr, "\n"),
                 _ => String::new(),
             };
             let skill_accepted = row
@@ -2653,12 +2626,7 @@ impl NativeSession {
                 let Some(content) = message.get("content").and_then(Value::as_array) else {
                     continue;
                 };
-                let texts: Vec<&str> = content
-                    .iter()
-                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .filter(|t| !t.is_empty())
-                    .collect();
+                let texts = content_text_parts(content, true);
                 if message.get("model").and_then(Value::as_str) == Some("<synthetic>")
                     && row.get("isApiErrorMessage") == Some(&Value::Bool(false))
                     && content.len() == 1

@@ -19,7 +19,10 @@ use super::history::{
 };
 use super::holders::{HOLDER_RELEASE_WAIT, wait_for_external_holders, wait_for_no_holders};
 use super::session::{NativeSession, RewindError};
-use super::{NativeError, is_image_content_part, is_valid_local_cwd, spawn_duplex_write_pump};
+use super::{
+    NativeError, is_active_native_command, is_image_content_part, is_valid_local_cwd,
+    spawn_duplex_write_pump,
+};
 
 const SNAPSHOT_FREE_COST: Duration = Duration::from_millis(20);
 const SNAPSHOT_COST_FACTOR: u32 = 8;
@@ -406,13 +409,12 @@ impl LocalSdkReader {
                 ));
             }
         }
-        if self.session.native_commands.iter().any(|c| {
-            c.get("name").and_then(Value::as_str) == Some(name)
-                && matches!(
-                    c.get("state").and_then(Value::as_str),
-                    Some("pending" | "running" | "stopping" | "unknown")
-                )
-        }) {
+        if self
+            .session
+            .native_commands
+            .iter()
+            .any(|c| is_active_native_command(c, name, true))
+        {
             return Err(ReaderError::native(
                 "EBUSY",
                 "上一条同类原生命令尚未确认，请先核对状态",
@@ -544,13 +546,7 @@ impl LocalSdkReader {
                 .session
                 .native_commands
                 .iter()
-                .find(|v| {
-                    v.get("name").and_then(Value::as_str) == Some("compact")
-                        && matches!(
-                            v.get("state").and_then(Value::as_str),
-                            Some("pending" | "running" | "unknown")
-                        )
-                })
+                .find(|v| is_active_native_command(v, "compact", false))
                 .cloned();
             let previous = self
                 .session

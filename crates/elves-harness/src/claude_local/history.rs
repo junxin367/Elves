@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::super::projection::interruption_response_id;
 use super::{
     FileIdentity, NativeError, file_stat, find_session_jsonl, html_unescape, is_reparse_or_symlink,
-    is_within_root, open_shared_read, strip_ansi,
+    is_within_root, join_content_text_parts, open_shared_read, strip_ansi,
 };
 
 pub(super) const ROW_LINK_LIMIT: usize = 4096;
@@ -1642,16 +1642,7 @@ pub(super) fn preview_prompt_key(content: &Value) -> String {
     let text = if let Some(s) = content.as_str() {
         s.to_owned()
     } else if let Some(arr) = content.as_array() {
-        arr.iter()
-            .filter_map(|part| {
-                if part.get("type").and_then(Value::as_str) == Some("text") {
-                    part.get("text").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        join_content_text_parts(arr, "\n")
     } else {
         return String::new();
     };

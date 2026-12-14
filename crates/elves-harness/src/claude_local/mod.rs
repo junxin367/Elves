@@ -390,6 +390,38 @@ pub(super) fn is_image_content_part(part: &Value) -> bool {
     part.get("type").and_then(Value::as_str) == Some("image")
 }
 
+/// 从 Claude 消息的 `content` 数组提取 `type == "text"` 的文本分片；`skip_empty` 为 `true` 时过滤空串。
+pub(super) fn content_text_parts(parts: &[Value], skip_empty: bool) -> Vec<&str> {
+    parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .filter(|text| !skip_empty || !text.is_empty())
+        .collect()
+}
+
+/// 将 Claude 消息 `content` 数组中 `type == "text"` 的文本分片按指定分隔符 `sep` 拼接。
+pub(super) fn join_content_text_parts(parts: &[Value], sep: &str) -> String {
+    content_text_parts(parts, false).join(sep)
+}
+
+/// 判定 Claude 本机原生命令条目是否处于指定 `expected_name` 的活跃态；
+/// `include_stopping` 控制是否将 `"stopping"` 视为活跃态。
+pub(super) fn is_active_native_command(
+    cmd: &Value,
+    expected_name: &str,
+    include_stopping: bool,
+) -> bool {
+    if cmd.get("name").and_then(Value::as_str) != Some(expected_name) {
+        return false;
+    }
+    match cmd.get("state").and_then(Value::as_str) {
+        Some("pending" | "running" | "unknown") => true,
+        Some("stopping") => include_stopping,
+        _ => false,
+    }
+}
+
 pub(super) fn spawn_duplex_write_pump(
     mut writer: tokio::io::DuplexStream,
     mut out_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
@@ -1263,6 +1295,158 @@ mod tests {
             let mut cmds = vec![json!({"name": name, "state": init})];
             reader::transition_compact_command_states(&mut cmds, from, to);
             assert_eq!(cmds[0]["state"], want);
+        }
+    }
+
+    #[test]
+    fn content_text_parts_and_join_preserve_separator_and_empty_filtering() {
+        let parts = vec![
+            json!({"type": "text", "text": "alpha"}),
+            json!({"type": "image", "source": {}}),
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text", "text": "  "}),
+            json!({"type": "text", "text": 42}),
+            json!({"type": "text"}),
+            json!({"text": "no-type"}),
+            json!({"type": "text", "text": "beta"}),
+        ];
+        for (skip_empty, want) in [
+            (false, vec!["alpha", "", "  ", "beta"]),
+            (true, vec!["alpha", "  ", "beta"]),
+        ] {
+            assert_eq!(content_text_parts(&parts, skip_empty), want);
+        }
+        for (sep, want) in [("\n", "alpha\n\n  \nbeta"), (" ", "alpha     beta")] {
+            assert_eq!(join_content_text_parts(&parts, sep), want);
+        }
+    }
+
+    #[test]
+    fn is_active_native_command_respects_name_and_stopping_flag() {
+        for (cmd, expected_name, include_stopping, want) in [
+            (
+                json!({"name": "compact", "state": "pending"}),
+                "compact",
+                true,
+                true,
+            ),
+            (
+                json!({"name": "compact", "state": "running"}),
+                "compact",
+                false,
+                true,
+            ),
+            (
+                json!({"name": "compact", "state": "unknown"}),
+                "compact",
+                false,
+                true,
+            ),
+            (
+                json!({"name": "compact", "state": "stopping"}),
+                "compact",
+                true,
+                true,
+            ),
+            (
+                json!({"name": "compact", "state": "stopping"}),
+                "compact",
+                false,
+                false,
+            ),
+            (
+                json!({"name": "compact", "state": "completed"}),
+                "compact",
+                true,
+                false,
+            ),
+            (
+                json!({"name": "goal", "state": "pending"}),
+                "goal",
+                true,
+                true,
+            ),
+            (
+                json!({"name": "goal", "state": "pending"}),
+                "compact",
+                true,
+                false,
+            ),
+            (json!({"state": "pending"}), "compact", true, false),
+        ] {
+            assert_eq!(
+                is_active_native_command(&cmd, expected_name, include_stopping),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn complete_matching_native_commands_respects_states_bounds_and_predicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &[&str], Value, bool, &str, Option<&str>)] = &[
+            (
+                "goal",
+                &["pending", "unknown"],
+                json!({"name": "goal", "state": "pending", "issuedAt": 100, "baseline": "old", "argument": "keep"}),
+                true,
+                "completed",
+                Some("row-1"),
+            ),
+            (
+                "goal",
+                &["pending", "unknown"],
+                json!({"name": "goal", "state": "pending", "issuedAt": 100, "baseline": "old", "argument": "drop"}),
+                false,
+                "pending",
+                None,
+            ),
+            (
+                "goal",
+                &["pending", "unknown"],
+                json!({"name": "goal", "state": "running", "issuedAt": 100, "baseline": "old"}),
+                true,
+                "running",
+                None,
+            ),
+            (
+                "compact",
+                &["pending", "running", "stopping", "unknown"],
+                json!({"name": "compact", "state": "stopping", "issuedAt": 100, "baseline": "old"}),
+                true,
+                "completed",
+                Some("row-1"),
+            ),
+            (
+                "compact",
+                &["pending", "running", "stopping", "unknown"],
+                json!({"name": "compact", "state": "running", "issuedAt": 101, "baseline": "old"}),
+                true,
+                "running",
+                None,
+            ),
+            (
+                "compact",
+                &["pending", "running", "stopping", "unknown"],
+                json!({"name": "compact", "state": "running", "issuedAt": 100, "baseline": "row-1"}),
+                true,
+                "running",
+                None,
+            ),
+        ];
+        for (name, allowed, cmd, pred_allow, want_state, want_native_id) in cases {
+            let mut sess =
+                session::NativeSession::with_root("unused", "sid", dir.path().to_path_buf());
+            sess.native_commands = vec![cmd.clone(), json!("non-object")];
+            sess.complete_matching_native_commands(name, allowed, "row-1", 100, |_| *pred_allow);
+            assert_eq!(sess.native_commands[0]["state"], *want_state);
+            assert_eq!(
+                sess.native_commands[0]
+                    .get("nativeId")
+                    .and_then(Value::as_str),
+                *want_native_id
+            );
+            assert_eq!(sess.native_commands[1], json!("non-object"));
         }
     }
 }

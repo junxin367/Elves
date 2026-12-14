@@ -23,8 +23,8 @@ use super::holders::{
 use super::reader::LocalSdkReader;
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
-    is_valid_local_cwd, is_within_root, list_all_project_jsonl, open_shared_read,
-    spawn_duplex_write_pump,
+    is_valid_local_cwd, is_within_root, join_content_text_parts, list_all_project_jsonl,
+    open_shared_read, spawn_duplex_write_pump,
 };
 
 const READER_LRU_CAP: usize = 16;
@@ -166,11 +166,7 @@ impl LocalNativeDiscovery {
                         } else if let Some(s) = content.and_then(Value::as_str) {
                             s.to_owned()
                         } else if let Some(arr) = content.and_then(Value::as_array) {
-                            arr.iter()
-                                .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
-                                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            join_content_text_parts(arr, " ")
                         } else {
                             String::new()
                         };

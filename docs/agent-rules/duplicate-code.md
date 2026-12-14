@@ -87,9 +87,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 协议网关上游 WebSocket 连接池过期淘汰 | `rust-lock-gateway-upstream-ws` | `crates/elves-core/src/gateway/upstream_ws.rs`：`prune_expired_locked` |
 | 协议网关 beta 查询参数判定、assistant 角色消息判定、Anthropic 鉴权头设置、流式 SSE/IR 事件转发与 Chat Completions `choices[].finish_reason` 终态判定 | `rust-lock-gateway` | `crates/elves-core/src/gateway/mod.rs`：`path_has_beta_query`、`is_assistant_role_message`、`apply_anthropic_auth_headers`、`emit_sse_relay_chunk`、`forward_decoded_ir_events`、`choices_has_finish_reason` |
 | 中继模型目录条目 slug 忽略大小写匹配 | `rust-lock-relay-config` | `crates/elves-core/src/relay_config.rs`：`model_entry_matches_slug` |
-| Claude 本机图片分片判定与 duplex 写泵 | `rust-lock-claude-local` | `crates/elves-harness/src/claude_local/mod.rs`：`is_image_content_part`、`spawn_duplex_write_pump` |
+| Claude 本机图片分片判定、内容文本分片提取拼接、活跃原生命令判定与 duplex 写泵 | `rust-lock-claude-local` | `crates/elves-harness/src/claude_local/mod.rs`：`is_image_content_part`、`spawn_duplex_write_pump`、`content_text_parts`、`join_content_text_parts`、`is_active_native_command` |
 | Claude 本机 compact 原生命令状态迁移 | `rust-lock-claude-local-reader` | `crates/elves-harness/src/claude_local/reader.rs`：`transition_compact_command_states` |
-| Claude 本机会话压缩中断状态重置 | `rust-lock-claude-local-session` | `crates/elves-harness/src/claude_local/session.rs`：`mark_compaction_interrupted` |
+| Claude 本机会话压缩中断状态重置与原生命令完成态落定 | `rust-lock-claude-local-session` | `crates/elves-harness/src/claude_local/session.rs`：`mark_compaction_interrupted`、`complete_matching_native_commands`（同时锁定已删除旧名 `model_source_rank` 防复活；其唯一实现为既有的 `crates/elves-harness/src/compaction_facts.rs::rank`） |
 | Claude 本机用户内容有效分片判定 | `rust-lock-claude-local-history` | `crates/elves-harness/src/claude_local/history.rs`：`is_meaningful_user_content_part` |
 | Claude 原生中断响应 ID 提取、按原生用户 ID 索引轮次与合成已完成单条目轮次 | `rust-lock-claude-projection` | `crates/elves-harness/src/claude/projection.rs`：`interruption_response_id`、`index_turns_by_native_user_id`、`push_synthetic_completed_turn` |
 | Antigravity ACP WSL 子进程优雅关闭、退出超时清理与强制收尾 | `rust-lock-antigravity-acp` | `crates/elves-harness/src/antigravity/acp.rs`：`close_wsl_child_process`、`cleanup_and_force_kill_child` |

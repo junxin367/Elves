@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_image_content_part|spawn_duplex_write_pump)$
+    regex: ^(is_image_content_part|spawn_duplex_write_pump|content_text_parts|join_content_text_parts|is_active_native_command)$
