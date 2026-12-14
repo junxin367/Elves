@@ -535,6 +535,7 @@ const PARTIAL_MOCK_DEFAULTS = {
   }),
   sharedState: () => ({ defaultSharedSettings: () => ({}), sharedSettingsState: {} }),
   drafts: () => ({
+    hasDraftChanged: (draft, previous) => JSON.stringify(draft ?? null) !== JSON.stringify(previous ?? null),
     normalizeQueueInsertBeforeIds: v => v || [],
     recoveryGeneration: 0,
     submittedDrafts: new Map(),
@@ -577,6 +578,7 @@ const PARTIAL_MOCK_DEFAULTS = {
   }),
   draftRestore: () => ({ recoverFailedInput: noop }),
   format: () => ({
+    formatMediaTime: () => "0:00",
     formatTokenCount: v => String(v ?? "—"),
     formatExactTokenCount: v => String(v ?? "—"),
     formatDuration: v => String(v ?? ""),

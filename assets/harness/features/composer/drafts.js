@@ -373,27 +373,17 @@ export function persistSmallInputRecoveries() {
 export function ordinaryInputRecord(record) {
   return record && ["send", "create", "editMessage"].includes(record.action) && !goalComposerAction(record.action, record.payload);
 }
-export function rememberDraft() {
-  const mainState = readMainSessionState();
-  // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿；
-  // 刚永久删除/关闭的会话在异步 history.back() popstate 离开前也不得将 DOM 残留草稿回写复活。
-  if (!mainState.selectedId && !mainState.creating) return;
-  if (!mainState.creating && mainState.selectedId && threadDeleted(mainState.selectedId)) return;
-  if (editingQueuedMessage?.threadId === mainState.selectedId) {
-    rememberQueuedMessageEdit();
-    return;
-  }
-  const key = draftKey(),
-    draft = snapshotDraft(),
-    previous = storedDraft(key);
-  const orderKey = item => (Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null);
-  const changed =
+function inlineItemOrderKey(item) {
+  return Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null;
+}
+export function hasDraftChanged(draft, previous) {
+  return (
     draft.text !== previous.text ||
     !sameSkills(draft.skills, previous.skills) ||
     draft.skills.some((skill, index) => {
       const prevSkill = previous.skills[index];
-      const curOrder = orderKey(skill);
-      const prevOrder = orderKey(prevSkill);
+      const curOrder = inlineItemOrderKey(skill);
+      const prevOrder = inlineItemOrderKey(prevSkill);
       return (skill._offset ?? 0) !== (prevSkill?._offset ?? 0) || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
     }) ||
     !sameFileMentionsList(draft.fileMentions, previous.fileMentions) ||
@@ -410,12 +400,25 @@ export function rememberDraft() {
     (draft.goalMode || null) !== (previous.goalMode || null) ||
     (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null) ||
     JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null) ||
-    !(typeof sameQueueInsertBeforeIds === "function"
-      ? sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds)
-      : JSON.stringify(draft.queueInsertBeforeIds || null) === JSON.stringify(previous.queueInsertBeforeIds || null)) ||
-    (draft.permissionMode || null) !== (previous.permissionMode || null);
+    !sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds) ||
+    (draft.permissionMode || null) !== (previous.permissionMode || null)
+  );
+}
+export function rememberDraft() {
+  const mainState = readMainSessionState();
+  // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿；
+  // 刚永久删除/关闭的会话在异步 history.back() popstate 离开前也不得将 DOM 残留草稿回写复活。
+  if (!mainState.selectedId && !mainState.creating) return;
+  if (!mainState.creating && mainState.selectedId && threadDeleted(mainState.selectedId)) return;
+  if (editingQueuedMessage?.threadId === mainState.selectedId) {
+    rememberQueuedMessageEdit();
+    return;
+  }
+  const key = draftKey(),
+    draft = snapshotDraft(),
+    previous = storedDraft(key);
   // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
-  if (!changed) return;
+  if (!hasDraftChanged(draft, previous)) return;
   const currentGoal = readMainComposerState().selectedGoal;
   if (currentGoal && previous.goalMode === currentGoal) {
     // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。

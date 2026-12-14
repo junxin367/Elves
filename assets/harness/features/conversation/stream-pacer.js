@@ -179,7 +179,7 @@ export function unregisterStreamPacerListener(id) {
   tickListeners.delete(id);
 }
 
-function reasoningTextForSeed(item) {
+export function extractReasoningText(item) {
   return [item.summary, item.content].flatMap(value => (Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""])).join("\n\n");
 }
 
@@ -201,7 +201,7 @@ export function seedStreamPacerFromTurns(turnsCollection, keyPrefix = "", render
         // 切回已展开 <details> 思考区时以当前全文打底，避免恢复既有 .tool-body 触发 seedIfNew=false 从第 0 字重播。
         const cached = renderedItems.get(`${turn.id}:${item.id}`);
         if (cached?.node?.tagName === "DETAILS" && cached.node.open) {
-          text = reasoningTextForSeed(item);
+          text = extractReasoningText(item);
         }
       }
       if (text == null) continue;

@@ -23,7 +23,7 @@ import { observeSendTimingMessages } from "../composer/send-timing.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import { historyLoadButton, legacySentDisplayTurn, renderTurnPlan, setRecentHistoryPage, threadInlineError, visibleMessageAnchor } from "./history-state.js";
 import { cloneTurnsMap, getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
-import { feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
+import { extractReasoningText, feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
 import { compactionAfterTurn, replaceTranscriptEvents, transcriptEventTypes } from "./transcript-events.js";
@@ -141,9 +141,7 @@ export function scheduleStreamItemUpdateFor(pane, turnId, item) {
       return;
     }
     if (item.type === "reasoning") {
-      const text = [item.summary, item.content]
-        .flatMap(value => (Array.isArray(value) ? value.map(entry => entry?.text || entry) : [value || ""]))
-        .join("\n\n");
+      const text = extractReasoningText(item);
       if (feedStreamText(fullKey, text)) {
         cached.item = item;
         if (cached.node.tagName === "DETAILS") cached.node._toolOutputItem = item;

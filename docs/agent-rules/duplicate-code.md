@@ -65,7 +65,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
 | UI 组件 DOM 辅助 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（同时锁定已删除旧名 `createNode` 防复活） |
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
-| 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码与定时时间解析 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput` 防复活；`base64` 词面过泛暂不纳入正则） |
+| 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
 | UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
 | 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
@@ -84,6 +84,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | HTTP 辅助并发槽位释放与队列唤醒 | `js-lock-request-scheduler` | `assets/harness/core/request-scheduler.js`：`releaseAuxSlot` |
 | 行内标签指针 6px 位移与非折叠选区防误触点击守卫 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`bindGuardedClick` |
 | 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
+| 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
+| 思考条目流式文本提取 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
+| 输入草稿变更判定与行内条目排序键归一化 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`（同时锁定已删除旧名 `orderKey` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

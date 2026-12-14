@@ -1,5 +1,5 @@
 import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
-import { encodeBase64Bytes } from "./format.js";
+import { encodeBase64Bytes, formatMediaTime } from "./format.js";
 import { sha256Hex } from "./sha256.js";
 import {
   copyLocalInput,
@@ -109,11 +109,6 @@ export function videoPreviewMarkup(asset, label = "") {
     `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escape(asset.poster)}" alt="${name}" loading="lazy" decoding="async">` +
     `<span class="message-video-badge">▶</span></span><span class="message-video-name">${name}</span></button>`
   );
-}
-
-function videoTime(value) {
-  const seconds = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
 function videoPreviewIcon(name) {
@@ -554,8 +549,8 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     progress.max = String(duration || 1);
     progress.disabled = !duration || !video.getAttribute("src");
     if (!seeking) progress.value = String(video.currentTime || 0);
-    progress.setAttribute("aria-valuetext", `${videoTime(video.currentTime)} / ${videoTime(duration)}`);
-    time.textContent = `${videoTime(video.currentTime)} / ${videoTime(duration)}`;
+    progress.setAttribute("aria-valuetext", `${formatMediaTime(video.currentTime)} / ${formatMediaTime(duration)}`);
+    time.textContent = `${formatMediaTime(video.currentTime)} / ${formatMediaTime(duration)}`;
     play.replaceChildren(videoPreviewIcon(wantsPlayback ? "pause" : "play"));
     const playLabel = wantsPlayback ? "暂停视频" : video.ended ? "重播视频" : failed ? "重试播放视频" : "播放视频";
     play.setAttribute("aria-label", playLabel);
@@ -685,7 +680,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   errorOverlay.onclick = event => event.stopPropagation();
   progress.oninput = () => {
     seeking = true;
-    time.textContent = `${videoTime(Number(progress.value))} / ${videoTime(video.duration)}`;
+    time.textContent = `${formatMediaTime(Number(progress.value))} / ${formatMediaTime(video.duration)}`;
   };
   progress.onchange = () => {
     seeking = false;

@@ -46,6 +46,17 @@ export function pad2(value) {
 }
 
 /**
+ * 将媒体秒数格式化为 `m:ss`（无效值或非正数按 `0:00` 展示）。
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatMediaTime(value) {
+  const seconds = typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  return `${Math.floor(seconds / 60)}:${pad2(seconds % 60)}`;
+}
+
+/**
  * 判断值是否为普通键值对象（字面量对象或无原型对象，拒绝 Date/Map/Set 等类实例；用户拍板 R26-Q4 统一采用此口径）。
  *
  * @param {unknown} value

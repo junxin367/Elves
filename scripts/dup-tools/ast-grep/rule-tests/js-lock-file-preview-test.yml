@@ -1,0 +1,13 @@
+id: js-lock-file-preview
+valid:
+  - 'import { startMediaPlayback } from "./file-preview.js";'
+  - 'startMediaPlayback(media, { isRetired: () => false, isSuspended: () => false, onFailure: () => {} });'
+  - 'const helper = { startMediaPlayback(media) {} };'
+  - 'function startMediaPlaybackLater(media) {}'
+  - 'export { startMediaPlaybackLater } from "./other.js";'
+invalid:
+  - 'function startMediaPlayback(media, opts) {}'
+  - 'export const startMediaPlayback = (media, opts) => media.play();'
+  - 'export { startMediaPlayback } from "./file-preview.js";'
+  - 'export { playMedia as startMediaPlayback };'
+  - 'export { playMedia as startMediaPlayback } from "./file-preview.js";'

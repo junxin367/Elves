@@ -1,6 +1,7 @@
 id: js-lock-format
 valid:
-  - 'import { isPlainObject, pad2, finiteTime, nonempty, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'import { isPlainObject, pad2, finiteTime, formatMediaTime, nonempty, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'const clock = formatMediaTime(65);'
   - 'const ts = parseDateTimeLocalInputMs("2026-12-15T09:00");'
   - 'const tomorrow = resolveTomorrowLocalTimeMs(9, 0);'
   - 'const label = pad2(new Date().getMinutes());'
@@ -42,3 +43,9 @@ invalid:
   - 'export { scheduledFromLocalInput };'
   - 'export { resolveTomorrowLocalTimeMs } from "./format.js";'
   - 'export { foo as resolveTomorrowLocalTimeMs };'
+  - 'function formatMediaTime(value) { return "0:00"; }'
+  - 'function videoTime(value) { return "0:00"; }'
+  - 'const formatTime = value => "0:00";'
+  - 'export { formatMediaTime } from "./format.js";'
+  - 'export { videoTime };'
+  - 'export { foo as formatTime } from "./format.js";'

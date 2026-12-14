@@ -4235,3 +4235,255 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
     assert.equal(image.attachmentRecovery.failed, false);
   });
 });
+
+test("[ARCH-R45] format.js / file-preview.js / stream-pacer.js / drafts.js 唯一实现直接单测（formatMediaTime / startMediaPlayback / extractReasoningText / hasDraftChanged）", async () => {
+  // 1. formatMediaTime：非正/非有限/非数字归 0:00，正数按整秒截断为 m:ss
+  const { formatMediaTime } = await import("../assets/harness/format.js");
+  assert.equal(formatMediaTime(0), "0:00");
+  assert.equal(formatMediaTime(-12), "0:00");
+  assert.equal(formatMediaTime(Number.NaN), "0:00");
+  assert.equal(formatMediaTime(Number.POSITIVE_INFINITY), "0:00");
+  assert.equal(formatMediaTime(Number.NEGATIVE_INFINITY), "0:00");
+  assert.equal(formatMediaTime(null), "0:00");
+  assert.equal(formatMediaTime(undefined), "0:00");
+  assert.equal(formatMediaTime("65"), "0:00");
+  assert.equal(formatMediaTime(0.9), "0:00");
+  assert.equal(formatMediaTime(5), "0:05");
+  assert.equal(formatMediaTime(65.9), "1:05");
+  assert.equal(formatMediaTime(600), "10:00");
+  assert.equal(formatMediaTime(3661), "61:01");
+
+  // 2. startMediaPlayback：成功不报错，仅在未 retired、未 suspended、无 media.error 且非 AbortError 时提示点击播放按钮
+  await withHarnessMocks(mockModules(["button", "icons", "mediaMenu"]), async loader => {
+    const { startMediaPlayback } = await loader.importModule("file-preview.js");
+    const failures = [];
+    const onFailure = reason => failures.push(reason);
+
+    await startMediaPlayback({ error: null, play: () => Promise.resolve() }, { isRetired: () => false, isSuspended: () => false, onFailure });
+    assert.deepEqual(failures, [], "play() 成功时不得触发失败回调");
+
+    const notAllowed = Object.assign(new Error("blocked"), { name: "NotAllowedError" });
+    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => false, onFailure });
+    assert.deepEqual(failures, ["请点击播放器中的播放按钮继续。"]);
+
+    const abortErr = Object.assign(new Error("aborted"), { name: "AbortError" });
+    await startMediaPlayback({ error: null, play: () => Promise.reject(abortErr) }, { isRetired: () => false, isSuspended: () => false, onFailure });
+    assert.equal(failures.length, 1, "AbortError 不得触发失败提示");
+
+    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => true, isSuspended: () => false, onFailure });
+    assert.equal(failures.length, 1, "retired 后不得触发失败提示");
+
+    await startMediaPlayback({ error: null, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => true, onFailure });
+    assert.equal(failures.length, 1, "suspended 时不得触发失败提示");
+
+    await startMediaPlayback({ error: { code: 3 }, play: () => Promise.reject(notAllowed) }, { isRetired: () => false, isSuspended: () => false, onFailure });
+    assert.equal(failures.length, 1, "存在 media.error 时不得覆盖为自动播放受阻提示");
+  });
+
+  // 3. extractReasoningText：按 [summary, content] 展平数组（优先 entry.text）与标量并以双换行拼接
+  const { extractReasoningText } = await import("../assets/harness/features/conversation/stream-pacer.js");
+  assert.equal(extractReasoningText({ summary: "先分析", content: "再实现" }), "先分析\n\n再实现");
+  assert.equal(
+    extractReasoningText({
+      summary: [{ text: "步骤1" }, "步骤2"],
+      content: [{ text: "细节A" }, { text: "" }],
+    }),
+    "步骤1\n\n步骤2\n\n细节A\n\n[object Object]",
+  );
+  assert.equal(extractReasoningText({ summary: ["仅摘要"], content: "" }), "仅摘要\n\n");
+  assert.equal(extractReasoningText({ summary: null, content: undefined }), "\n\n");
+
+  // 4. hasDraftChanged：覆盖正文、skills（含 _offset 与 _order/inlineItemOrderKey 边界）、mentions/quotes、attachments 全部字段、goal/schedule/queueAnchor/permissionMode
+  await withHarnessMocks(
+    mockModules(
+      [
+        "skillPath",
+        "permissions",
+        "dom",
+        "notice",
+        "paneRegistry",
+        "coreState",
+        "stores",
+        "util",
+        "creationState",
+        "optionsState",
+        "pendingState",
+        "goalState",
+        "queueState",
+        "capabilities",
+        "threadCache",
+        "deletionState",
+      ],
+      {
+        recoveryStore: {
+          recoveryStorageMessage: () => "",
+        },
+        promptEditor: {
+          sameSkills: (left, right) =>
+            left.length === right.length && left.every((skill, index) => skill.name === right[index]?.name && skill.path === right[index]?.path),
+        },
+        fileMentions: {
+          sameFileMentionsList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
+        },
+        model: {
+          sameInlineQuotesList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
+          sameQuotesList: (left, right) => JSON.stringify(left || []) === JSON.stringify(right || []),
+        },
+      },
+    ),
+    async loader => {
+      const { hasDraftChanged } = await loader.importModule("features/composer/drafts.js");
+      const baseDraft = () => ({
+        text: "hello",
+        skills: [{ name: "s1", path: "/s1", _offset: 0, _order: 1 }],
+        fileMentions: [{ path: "a.js" }],
+        inlineQuotes: [{ id: "iq1" }],
+        attachments: [
+          {
+            kind: "image",
+            name: "a.png",
+            mime: "image/png",
+            size: 12,
+            dataUrl: "data:image/png;base64,AA==",
+            source: "paste",
+            url: "/img/1",
+            staged: { id: "st1" },
+            files: ["a.txt"],
+            directories: ["dir1"],
+          },
+        ],
+        quotes: [{ id: "q1" }],
+        goalMode: "g1",
+        scheduledAtMs: 1000,
+        scheduledMessage: { id: "sm1" },
+        queueInsertBeforeIds: ["m1", "m2"],
+        permissionMode: "default",
+      });
+
+      assert.equal(hasDraftChanged(baseDraft(), baseDraft()), false, "完全相同的草稿应返回 false");
+
+      // 正文变化
+      const textChanged = baseDraft();
+      textChanged.text = "hello!";
+      assert.equal(hasDraftChanged(textChanged, baseDraft()), true);
+
+      // skills 内容、_offset 与 _order 边界
+      const skillNameChanged = baseDraft();
+      skillNameChanged.skills[0].name = "s2";
+      assert.equal(hasDraftChanged(skillNameChanged, baseDraft()), true);
+
+      const skillOffsetChanged = baseDraft();
+      skillOffsetChanged.skills[0]._offset = 2;
+      assert.equal(hasDraftChanged(skillOffsetChanged, baseDraft()), true);
+
+      const skillOffsetDefaultLeft = baseDraft();
+      delete skillOffsetDefaultLeft.skills[0]._offset;
+      assert.equal(hasDraftChanged(skillOffsetDefaultLeft, baseDraft()), false, "_offset 缺省与 0 等价");
+
+      const skillOrderChanged = baseDraft();
+      skillOrderChanged.skills[0]._order = 2;
+      assert.equal(hasDraftChanged(skillOrderChanged, baseDraft()), true, "两边 _order 均为非负安全整数且不等时判变");
+
+      const skillOrderNegative = baseDraft();
+      skillOrderNegative.skills[0]._order = -1;
+      assert.equal(hasDraftChanged(skillOrderNegative, baseDraft()), false, "负 _order 归一化为 null 不触发顺序差异");
+
+      const skillOrderFloat = baseDraft();
+      skillOrderFloat.skills[0]._order = 1.5;
+      assert.equal(hasDraftChanged(skillOrderFloat, baseDraft()), false, "非安全整数 _order 归一化为 null 不触发顺序差异");
+
+      // fileMentions / inlineQuotes / quotes 变化
+      const mentionChanged = baseDraft();
+      mentionChanged.fileMentions = [{ path: "b.js" }];
+      assert.equal(hasDraftChanged(mentionChanged, baseDraft()), true);
+
+      const inlineQuoteChanged = baseDraft();
+      inlineQuoteChanged.inlineQuotes = [{ id: "iq2" }];
+      assert.equal(hasDraftChanged(inlineQuoteChanged, baseDraft()), true);
+
+      const quoteChanged = baseDraft();
+      quoteChanged.quotes = [{ id: "q2" }];
+      assert.equal(hasDraftChanged(quoteChanged, baseDraft()), true);
+
+      // attachments 长度、标量字段、staged / files / directories 变化与空值等价
+      const attLenChanged = baseDraft();
+      attLenChanged.attachments = [];
+      assert.equal(hasDraftChanged(attLenChanged, baseDraft()), true);
+
+      for (const [field, nextValue] of [
+        ["kind", "file"],
+        ["name", "b.png"],
+        ["mime", "image/jpeg"],
+        ["size", 99],
+        ["dataUrl", "data:image/png;base64,BB=="],
+        ["source", "drop"],
+        ["url", "/img/2"],
+      ]) {
+        const changed = baseDraft();
+        changed.attachments[0][field] = nextValue;
+        assert.equal(hasDraftChanged(changed, baseDraft()), true, `attachment.${field} 变化应判变`);
+      }
+
+      const stagedChanged = baseDraft();
+      stagedChanged.attachments[0].staged = { id: "st2" };
+      assert.equal(hasDraftChanged(stagedChanged, baseDraft()), true);
+
+      const filesChanged = baseDraft();
+      filesChanged.attachments[0].files = ["b.txt"];
+      assert.equal(hasDraftChanged(filesChanged, baseDraft()), true);
+
+      const dirsChanged = baseDraft();
+      dirsChanged.attachments[0].directories = ["dir2"];
+      assert.equal(hasDraftChanged(dirsChanged, baseDraft()), true);
+
+      const attEmptyLeft = baseDraft();
+      const attEmptyRight = baseDraft();
+      attEmptyLeft.attachments[0].staged = undefined;
+      attEmptyLeft.attachments[0].files = undefined;
+      attEmptyLeft.attachments[0].directories = undefined;
+      attEmptyRight.attachments[0].staged = null;
+      attEmptyRight.attachments[0].files = [];
+      attEmptyRight.attachments[0].directories = [];
+      assert.equal(hasDraftChanged(attEmptyLeft, attEmptyRight), false, "attachments 空 staged/files/directories 默认值等价");
+
+      // goalMode / scheduledAtMs / scheduledMessage / queueInsertBeforeIds / permissionMode
+      const goalChanged = baseDraft();
+      goalChanged.goalMode = null;
+      assert.equal(hasDraftChanged(goalChanged, baseDraft()), true);
+
+      const schedAtChanged = baseDraft();
+      schedAtChanged.scheduledAtMs = 2000;
+      assert.equal(hasDraftChanged(schedAtChanged, baseDraft()), true);
+
+      const schedMsgChanged = baseDraft();
+      schedMsgChanged.scheduledMessage = { id: "sm2" };
+      assert.equal(hasDraftChanged(schedMsgChanged, baseDraft()), true);
+
+      const queueAnchorChanged = baseDraft();
+      queueAnchorChanged.queueInsertBeforeIds = ["m2", "m1"];
+      assert.equal(hasDraftChanged(queueAnchorChanged, baseDraft()), true);
+
+      const queueAnchorNormalizedLeft = baseDraft();
+      const queueAnchorNormalizedRight = baseDraft();
+      queueAnchorNormalizedLeft.queueInsertBeforeIds = ["m1", "m1", ""];
+      queueAnchorNormalizedRight.queueInsertBeforeIds = ["m1"];
+      assert.equal(hasDraftChanged(queueAnchorNormalizedLeft, queueAnchorNormalizedRight), false, "queueInsertBeforeIds 经归一化后相同应返回 false");
+
+      const permChanged = baseDraft();
+      permChanged.permissionMode = "plan";
+      assert.equal(hasDraftChanged(permChanged, baseDraft()), true);
+
+      const nullNormLeft = baseDraft();
+      const nullNormRight = baseDraft();
+      nullNormLeft.goalMode = "";
+      nullNormLeft.scheduledAtMs = 0;
+      nullNormLeft.scheduledMessage = undefined;
+      nullNormLeft.permissionMode = "";
+      nullNormRight.goalMode = null;
+      nullNormRight.scheduledAtMs = null;
+      nullNormRight.scheduledMessage = null;
+      nullNormRight.permissionMode = null;
+      assert.equal(hasDraftChanged(nullNormLeft, nullNormRight), false, "falsy goalMode/scheduledAtMs/scheduledMessage/permissionMode 均按 null 比较");
+    },
+  );
+});

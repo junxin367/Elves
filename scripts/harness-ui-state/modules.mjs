@@ -2,6 +2,7 @@
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
 import { applyThreadSettingsUpdate } from "../../assets/harness/features/conversation/session-model.js";
+import { extractReasoningText } from "../../assets/harness/features/conversation/stream-pacer.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import {
   blockF5Shortcut,
@@ -404,6 +405,7 @@ const modules = {
       failedInputRecoveries: new Map(),
       persistSmallInputRecoveries: noop,
       rememberQueuedMessageEdit: noop,
+      hasDraftChanged: (draft, previous) => JSON.stringify(draft ?? null) !== JSON.stringify(previous ?? null),
       sameQueueInsertBeforeIds: () => true,
       drafts: new Map(),
       goalDrafts: new Map(),
@@ -1013,6 +1015,7 @@ const modules = {
     "features/conversation/stream-pacer.js",
     () => ({
       flushStreamPacer: noop,
+      extractReasoningText,
       seedStreamPacerFromTurns: noop,
       clearStreamPacer: noop,
       syncStreamText: noop,
@@ -1976,6 +1979,7 @@ const modules = {
       validResource: () => false,
       validFormat: () => false,
       renderTextWindow: noop,
+      startMediaPlayback: noop,
       mountFileMedia: noop,
       formatNav: noop,
       mountPicture: noop,

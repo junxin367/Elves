@@ -51,7 +51,7 @@ import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { getPaneEditingQueuedMessage, queuedEdits } from "../queue/state.js";
-import { MAX_INLINE_QUOTES, isGoalSlashPrompt, normalizeInlineQuoteEntry, normalizeQuoteInput, sameInlineQuotesList, sameQuotesList } from "../quotes/model.js";
+import { MAX_INLINE_QUOTES, isGoalSlashPrompt, normalizeInlineQuoteEntry, normalizeQuoteInput } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, backendConnected, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -74,6 +74,7 @@ import { codexCreationDefaultsState, creationProject } from "./creation-state.js
 import {
   deleteDraft,
   failedInputRecoveries,
+  hasDraftChanged,
   inputDraftEmpty,
   isNewDraftKey,
   matchingDraft,
@@ -84,13 +85,12 @@ import {
   queueAnchorDrafts,
   recoveryGeneration,
   rememberQueuedMessageEdit,
-  sameQueueInsertBeforeIds,
   scheduledMessageDrafts,
   storeDraft,
   storedDraft,
   submittedDrafts,
 } from "./drafts.js";
-import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList } from "./file-mentions.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "./file-mentions.js";
 import { composerInputContent } from "./input-content.js";
 import { tokenCount } from "./metrics.js";
 import { modelContext, modelForId, readModelCatalogForInstance, rememberRemoteFastPreference } from "./model-catalog.js";
@@ -124,15 +124,7 @@ import {
 } from "./options-state.js";
 import { catalogUsable } from "./skill-catalog.js";
 import { loadInstancePermissionCatalog } from "./permissions.js";
-import {
-  composerPrompt,
-  focusPromptEditor,
-  promptPlainText,
-  resizeEditorInput,
-  sameSkills,
-  syncSelectedSkillsFromPrompt,
-  writePromptContent,
-} from "./prompt-editor.js";
+import { composerPrompt, focusPromptEditor, promptPlainText, resizeEditorInput, syncSelectedSkillsFromPrompt, writePromptContent } from "./prompt-editor.js";
 import {
   cancelPromptOptimizationForScope,
   clampPromptOptimizationFileMentions,
@@ -367,34 +359,8 @@ export function createSessionSendController({
     if (!key) return;
     const draft = draftSnapshot();
     const previous = storedDraft(key);
-    const orderKey = item => (Number.isSafeInteger(item?._order) && item._order >= 0 ? item._order : null);
-    const changed =
-      draft.text !== previous.text ||
-      !sameSkills(draft.skills, previous.skills) ||
-      draft.skills.some((skill, index) => {
-        const prevSkill = previous.skills[index];
-        const curOrder = orderKey(skill);
-        const prevOrder = orderKey(prevSkill);
-        return (skill._offset ?? 0) !== (prevSkill?._offset ?? 0) || (curOrder !== null && prevOrder !== null && curOrder !== prevOrder);
-      }) ||
-      !sameFileMentionsList(draft.fileMentions, previous.fileMentions) ||
-      !sameInlineQuotesList(draft.inlineQuotes, previous.inlineQuotes) ||
-      draft.attachments.length !== previous.attachments.length ||
-      draft.attachments.some(
-        (image, index) =>
-          ["kind", "name", "mime", "size", "dataUrl", "source", "url"].some(name => image[name] !== previous.attachments[index]?.[name]) ||
-          JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null) ||
-          JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || []) ||
-          JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []),
-      ) ||
-      !sameQuotesList(draft.quotes, previous.quotes) ||
-      (draft.goalMode || null) !== (previous.goalMode || null) ||
-      (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null) ||
-      JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null) ||
-      !sameQueueInsertBeforeIds(draft.queueInsertBeforeIds, previous.queueInsertBeforeIds) ||
-      (draft.permissionMode || null) !== (previous.permissionMode || null);
     // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
-    if (!changed) return;
+    if (!hasDraftChanged(draft, previous)) return;
     if (state.selectedGoal && previous.goalMode === state.selectedGoal) {
       // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
       state.selectedGoal = randomId();

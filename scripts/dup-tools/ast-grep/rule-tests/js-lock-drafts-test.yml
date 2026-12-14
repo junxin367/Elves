@@ -1,0 +1,15 @@
+id: js-lock-drafts
+valid:
+  - 'import { hasDraftChanged } from "./drafts.js";'
+  - 'if (!hasDraftChanged(draft, previous)) return;'
+  - 'const helper = { hasDraftChanged() { return false; }, orderKey() { return null; } };'
+  - 'function hasDraftChangedSince(draft, previous) { return false; }'
+  - 'export { hasDraftChangedSince } from "./other.js";'
+invalid:
+  - 'function hasDraftChanged(draft, previous) { return false; }'
+  - 'const inlineItemOrderKey = item => item?._order ?? null;'
+  - 'const orderKey = item => item?._order ?? null;'
+  - 'export { hasDraftChanged } from "./drafts.js";'
+  - 'export { inlineItemOrderKey };'
+  - 'export { foo as hasDraftChanged } from "./drafts.js";'
+  - 'export { foo as orderKey };'

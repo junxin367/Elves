@@ -1,3 +1,4 @@
+import { formatMediaTime } from "./format.js";
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
@@ -364,6 +365,11 @@ export function renderArchive(v, body) {
   if (!v.count) list.append(tag("dt", "空压缩包"));
   body.append(list);
 }
+export function startMediaPlayback(media, { isRetired, isSuspended, onFailure }) {
+  return media.play().catch(error => {
+    if (!isRetired() && !isSuspended() && !media.error && error?.name !== "AbortError") onFailure("请点击播放器中的播放按钮继续。");
+  });
+}
 export function mountFileMedia(v, body, view, invalidate, openVideoPreview = null) {
   const video = v.mime.startsWith("video/");
   const posterUrl = video && typeof v.poster === "string" && posterPattern.test(v.poster) && v.poster === `${v.resource}/poster` ? v.poster : "";
@@ -385,10 +391,6 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   media.disableRemotePlayback = true;
   media.setAttribute("controlsList", video ? "nodownload noremoteplayback nofullscreen" : "nodownload noremoteplayback");
   media.addEventListener("contextmenu", event => event.preventDefault());
-  const formatTime = value => {
-    const seconds = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
-    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  };
   const MEDIA_LOADING_DELAY_MS = 180;
   const box = video ? tag("div") : null;
   let posterImg = null,
@@ -590,8 +592,8 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     if (!seeking) progress.value = String(duration ? Math.min(current, duration) : 0);
     // 拖动进度条期间使用当前拖动位置展示计时与无障碍读数，防止 input 或播放中的 timeupdate 立即覆写回旧时间。
     const displayedCurrent = seeking && Number.isFinite(Number(progress.value)) ? Number(progress.value) : current;
-    progress.setAttribute("aria-valuetext", `${formatTime(displayedCurrent)} / ${formatTime(duration)}`);
-    timeLabel.textContent = `${formatTime(displayedCurrent)} / ${formatTime(duration)}`;
+    progress.setAttribute("aria-valuetext", `${formatMediaTime(displayedCurrent)} / ${formatMediaTime(duration)}`);
+    timeLabel.textContent = `${formatMediaTime(displayedCurrent)} / ${formatMediaTime(duration)}`;
     const muted = media.muted === true || media.volume === 0;
     muteButton.replaceChildren(icon(muted ? "volumeOff" : "volume"));
     const muteText = muted ? "取消静音" : "静音";
@@ -764,19 +766,14 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     }
     hasStartedPlayback = true;
     clearFailure();
-    void media.play().catch(error => {
-      if (!retired && !suspended && !media.error && error.name !== "AbortError") failure("请点击播放器中的播放按钮继续。");
-    });
+    void startMediaPlayback(media, { isRetired: () => retired, isSuspended: () => suspended, onFailure: failure });
     syncControls();
   };
   const retry = () => {
     unload();
     load();
     hasStartedPlayback = true;
-    if (!suspended)
-      void media.play().catch(error => {
-        if (!retired && !suspended && !media.error && error.name !== "AbortError") failure("请点击播放器中的播放按钮继续。");
-      });
+    if (!suspended) void startMediaPlayback(media, { isRetired: () => retired, isSuspended: () => suspended, onFailure: failure });
     syncControls();
   };
   const failure = reason => {
