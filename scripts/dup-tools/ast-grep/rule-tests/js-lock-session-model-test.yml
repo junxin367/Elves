@@ -1,0 +1,15 @@
+id: js-lock-session-model
+valid:
+  - 'import { isVersionedQueueSnapshot } from "../conversation/session-model.js";'
+  - 'const versioned = isVersionedQueueSnapshot(snapshot);'
+  - 'const helper = { isVersionedQueueSnapshot() { return false; } };'
+  - 'function isVersionedQueueSnapshotLike(snapshot) { return Boolean(snapshot); }'
+  - 'export { isVersionedQueueSnapshotLike } from "./other.js";'
+invalid:
+  - 'function isVersionedQueueSnapshot(snapshot) { return Boolean(snapshot?.queueEpoch); }'
+  - 'export function queueSnapshotIsVersioned(snapshot) { return Boolean(snapshot?.queueEpoch); }'
+  - 'const queueSnapshotIsVersioned = snapshot => Boolean(snapshot?.queueEpoch);'
+  - 'export { isVersionedQueueSnapshot } from "../conversation/session-model.js";'
+  - 'export { queueSnapshotIsVersioned };'
+  - 'export { check as isVersionedQueueSnapshot };'
+  - 'export { check as queueSnapshotIsVersioned } from "./state.js";'

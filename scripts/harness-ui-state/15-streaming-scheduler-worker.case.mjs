@@ -20,7 +20,10 @@ import {
   realModuleWith,
   registerDefaultActions,
 } from "./r30-media-stream-fixture.mjs";
-import { WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH } from "../../assets/harness/channels.js";
+import {
+  WORKSPACE_READ_ENDPOINT_BY_PATH as REAL_WORKSPACE_READ_ENDPOINT_BY_PATH,
+  measurementsExcludingOrigin as REAL_measurementsExcludingOrigin,
+} from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 
 const noop = () => {};
@@ -43,7 +46,13 @@ function withMockedApi(
 ) {
   return withHarnessMocks(
     mockModules(["diagnostics", "pwa", "capabilities", "deletionState"], {
-      channels: { WORKSPACE_READ_ENDPOINT_BY_PATH, raceRemoteRead, requestReadOverWs, requestRemote },
+      channels: {
+        WORKSPACE_READ_ENDPOINT_BY_PATH,
+        measurementsExcludingOrigin: REAL_measurementsExcludingOrigin,
+        raceRemoteRead,
+        requestReadOverWs,
+        requestRemote,
+      },
       coreActions: { requireAuthentication },
       requestScheduler: scheduler,
       coreState: { session },

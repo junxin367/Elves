@@ -1,0 +1,13 @@
+id: js-lock-channels
+valid:
+  - 'import { measurementsExcludingOrigin } from "../channels.js";'
+  - 'const next = measurementsExcludingOrigin(origin, latest);'
+  - 'const helper = { measurementsExcludingOrigin() { return []; } };'
+  - 'function measurementsExcludingOrigins(origins) { return []; }'
+  - 'export { measurementsExcludingOrigins } from "./other.js";'
+invalid:
+  - 'function measurementsExcludingOrigin(origin, base) { return []; }'
+  - 'export const measurementsExcludingOrigin = (origin, base) => [];'
+  - 'export { measurementsExcludingOrigin } from "../channels.js";'
+  - 'export { excludeOrigin as measurementsExcludingOrigin };'
+  - 'export { excludeOrigin as measurementsExcludingOrigin } from "../channels.js";'

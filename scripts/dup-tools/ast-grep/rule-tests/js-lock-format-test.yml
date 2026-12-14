@@ -1,6 +1,8 @@
 id: js-lock-format
 valid:
-  - 'import { isPlainObject, pad2, finiteTime, nonempty, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes } from "./format.js";'
+  - 'import { isPlainObject, pad2, finiteTime, nonempty, duration, isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'const ts = parseDateTimeLocalInputMs("2026-12-15T09:00");'
+  - 'const tomorrow = resolveTomorrowLocalTimeMs(9, 0);'
   - 'const label = pad2(new Date().getMinutes());'
   - 'const duration = endMs - startMs;'
   - 'const countChar = 3;'
@@ -31,3 +33,12 @@ invalid:
   - 'export { encodeBase64Bytes };'
   - 'export { isValidNonNegativeNumber } from "./format.js";'
   - 'export { foo as countChar } from "./format.js";'
+  - 'function parseDateTimeLocalInputMs(value) { return Date.parse(value) || 0; }'
+  - 'export function scheduleInputValueMs(value) { return Date.parse(value) || 0; }'
+  - 'const scheduledFromLocalInput = value => Date.parse(value) || 0;'
+  - 'function resolveTomorrowLocalTimeMs(hours = 9, minutes = 0) { return 0; }'
+  - 'export { parseDateTimeLocalInputMs } from "./format.js";'
+  - 'export { scheduleInputValueMs };'
+  - 'export { scheduledFromLocalInput };'
+  - 'export { resolveTomorrowLocalTimeMs } from "./format.js";'
+  - 'export { foo as resolveTomorrowLocalTimeMs };'

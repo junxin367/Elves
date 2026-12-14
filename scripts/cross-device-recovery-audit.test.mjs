@@ -520,7 +520,6 @@ test("[P0-3 & P2-8] 定时撤回回执 404 标记 receiptMissing 并开放人工
           isPersistentSideThread: () => true,
           maxScheduledAtMs: () => 0,
           minScheduledAtMs: () => 0,
-          scheduleInputValueMs: () => 0,
         },
         drafts: {
           failedInputRecoveries,

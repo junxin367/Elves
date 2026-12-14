@@ -62,7 +62,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
 | UI 组件 DOM 辅助 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（同时锁定已删除旧名 `createNode` 防复活） |
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
-| 格式化、类型判断、PNG 图标校验、字符计数与 Base64 编码 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64` 防复活；`base64` 词面过泛暂不纳入正则） |
+| 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码与定时时间解析 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
 | UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
 | 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
@@ -70,6 +70,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
 | 工作区相对路径提及归属匹配 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath` |
 | 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
+| 排队快照版本号有效性判定 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
+| 排除指定故障源的通道测量快照构造 | `js-lock-channels` | `assets/harness/channels.js`：`measurementsExcludingOrigin` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

@@ -12,6 +12,7 @@ import {
   isOpenableSkillPath,
   normalizeSkillFilePath,
 } from "../../skill-path.js";
+import { resolveTomorrowLocalTimeMs } from "../../format.js";
 import { canScheduleMessage, canStartGoal, canSteerRunningTurn, evaluateComposerGuards } from "../../core/action-guards.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
@@ -159,11 +160,6 @@ export function evaluateFastModePolicy({
   };
 }
 
-export function scheduleInputValueMs(value) {
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : 0;
-}
-
 export function minScheduledAtMs(now = Date.now()) {
   return Math.ceil((now + 60_000) / 60_000) * 60_000;
 }
@@ -179,12 +175,7 @@ export function buildSchedulePresets() {
     { label: "+3 小时", resolve: () => Math.ceil((Date.now() + 180 * 60_000) / 60_000) * 60_000 },
     {
       label: "明天 09:00",
-      resolve: () => {
-        const next = new Date();
-        next.setDate(next.getDate() + 1);
-        next.setHours(9, 0, 0, 0);
-        return next.getTime();
-      },
+      resolve: () => resolveTomorrowLocalTimeMs(9, 0),
     },
   ];
 }

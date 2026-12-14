@@ -21,9 +21,10 @@ import {
 import { getBusy, getConnected, getNativeConnectionVersion, getPageLeaving, session, getStopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
+import { parseDateTimeLocalInputMs } from "../../format.js";
 import { api, receiptResultState } from "../api.js";
 import { buildMainComposerGuardSnapshot } from "./composer.js";
-import { buildSchedulePresets, maxScheduledAtMs, minScheduledAtMs, scheduleInputValueMs } from "./composer-rules.js";
+import { buildSchedulePresets, maxScheduledAtMs, minScheduledAtMs } from "./composer-rules.js";
 import {
   failedInputRecoveries,
   inputDraftEmpty,
@@ -96,9 +97,6 @@ export function evaluateMainScheduleGuard(overrides = {}) {
   return actionGuards.canScheduleMessage(buildMainScheduleGuardSnapshot(overrides));
 }
 
-function inputValueMs(value) {
-  return scheduleInputValueMs(value);
-}
 function minScheduledAt() {
   return minScheduledAtMs();
 }
@@ -195,7 +193,7 @@ function ensureDialog() {
         closeDateTimePicker();
         return dialog.close();
       }
-      const value = inputValueMs(input.value);
+      const value = parseDateTimeLocalInputMs(input.value);
       const timeGuard = evaluateMainScheduleGuard({
         scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
         nowMs: Date.now(),

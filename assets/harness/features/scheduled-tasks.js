@@ -18,7 +18,7 @@ import { createStateBlock, syncStateStage } from "../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
 import { getSidebar } from "../core/state.js";
-import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
+import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "../format.js";
 import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
@@ -136,14 +136,9 @@ function scheduledToLocalInput(value) {
   return formatDateTimeLocalInput(Number.isFinite(value) && value > 0 ? value : fallback);
 }
 
-function scheduledFromLocalInput(value) {
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : 0;
-}
-
 function scheduledReadDateTimeMs(node) {
   if (Number.isFinite(node?.valueMs) && node.valueMs > 0) return node.valueMs;
-  return scheduledFromLocalInput(node?.value);
+  return parseDateTimeLocalInputMs(node?.value);
 }
 
 function scheduledAdvanceIntervalSlot(startAtMs, intervalMinutes, now = Date.now()) {
@@ -174,12 +169,7 @@ function scheduledTaskPresets() {
   presets.push(
     {
       label: "明天 09:00",
-      resolve: () => {
-        const next = new Date();
-        next.setDate(next.getDate() + 1);
-        next.setHours(9, 0, 0, 0);
-        return next.getTime();
-      },
+      resolve: () => resolveTomorrowLocalTimeMs(9, 0),
     },
     {
       label: "下周一 09:00",

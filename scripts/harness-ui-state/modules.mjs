@@ -1366,7 +1366,6 @@ const modules = {
       moveQueueItem: value => value,
       moveQueueDrag: noop,
       scrollQueueDrag: noop,
-      queueSnapshotIsVersioned: () => false,
       queuedEditChain: () => [],
       queuedEditContainsMessage: () => false,
       queuedEditAttachmentKeys: () => [],

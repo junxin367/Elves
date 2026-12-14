@@ -13,7 +13,7 @@ import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards
 import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
-import { isValidNonNegativeNumber } from "../../format.js";
+import { isValidNonNegativeNumber, parseDateTimeLocalInputMs } from "../../format.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
 import { closeDateTimePicker } from "../../ui/datetime.js";
@@ -39,14 +39,7 @@ import { antigravityThreadId, backendConnected, claudeThreadId, conversationBack
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
-import {
-  buildSchedulePresets,
-  fitFloatingApprovalArea,
-  isPersistentSideThread,
-  maxScheduledAtMs,
-  minScheduledAtMs,
-  scheduleInputValueMs,
-} from "./composer-rules.js";
+import { buildSchedulePresets, fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs, minScheduledAtMs } from "./composer-rules.js";
 import { creationProject } from "./creation-state.js";
 import { recoverFailedInput } from "./draft-restore.js";
 import {
@@ -246,7 +239,7 @@ export function createSessionAuxController({
           closeSessionScheduleDialog();
           return;
         }
-        const value = scheduleInputValueMs(pickerInput.value);
+        const value = parseDateTimeLocalInputMs(pickerInput.value);
         const timeGuard = evaluateScheduleGuard({
           scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
           nowMs: Date.now(),

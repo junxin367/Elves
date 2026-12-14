@@ -3,6 +3,7 @@
 import {
   WORKSPACE_READ_ENDPOINT_BY_PATH,
   activateRemoteChannels,
+  measurementsExcludingOrigin,
   raceRemoteRead,
   requestReadOverWs,
   requestRemote,
@@ -166,15 +167,7 @@ export async function api(
         wsMarkedUnavailable = true;
         markMessageChannelUnavailable(origin, measurements);
         // 回落 HTTP 必须构造最新且显式标脏故障源的测量快照，避免复用调用前旧快照再次选到刚报错/断流的次通道。
-        const latest = currentChannelMeasurements();
-        const list = Array.isArray(latest) ? latest : [];
-        let found = false;
-        httpMeasurements = list.map(item => {
-          if (item?.origin !== origin) return item;
-          found = true;
-          return { ...item, status: "unavailable" };
-        });
-        if (!found) httpMeasurements = [...httpMeasurements, { origin, status: "unavailable" }];
+        httpMeasurements = measurementsExcludingOrigin(origin, currentChannelMeasurements());
       };
       // 白名单只读 JSON 查询（/api/read/*、/api/workspace/* 及只读 /api/settings/*）优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
       // WS 未就绪、断连、429 并发满、413 超大载荷（改走 gzip HTTP）或第二通道鉴权/网关故障时自动回落 HTTP。

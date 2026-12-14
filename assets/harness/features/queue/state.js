@@ -240,11 +240,6 @@ export function scrollQueueDrag(drag) {
     }
   });
 }
-export function queueSnapshotIsVersioned(snapshot) {
-  return (
-    typeof snapshot?.queueEpoch === "string" && snapshot.queueEpoch.length > 0 && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0
-  );
-}
 export function queueMessageIdentity(message) {
   return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId ?? (!message?.serverQueuedMessageId ? message?.id : null);
 }

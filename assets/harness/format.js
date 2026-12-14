@@ -375,6 +375,29 @@ export function formatDateTimeLocalInput(value) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
+// 解析原生 <input type="datetime-local">（或可被 Date.parse 识别的时间字符串）为毫秒时间戳，非法值返回 0。
+/**
+ * @param {string | null | undefined} value
+ * @returns {number}
+ */
+export function parseDateTimeLocalInputMs(value) {
+  const timestamp = Date.parse(/** @type {string} */ (value));
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+// 计算次日指定本地整点时间（默认 09:00:00.000）的毫秒时间戳，供定时发送与定时任务快捷预设复用。
+/**
+ * @param {number} [hours]
+ * @param {number} [minutes]
+ * @returns {number}
+ */
+export function resolveTomorrowLocalTimeMs(hours = 9, minutes = 0) {
+  const next = new Date();
+  next.setDate(next.getDate() + 1);
+  next.setHours(hours, minutes, 0, 0);
+  return next.getTime();
+}
+
 // 后台任务详情响应式三档时间分段（>=500px 完整 YYYY-MM-DD HH:mm:ss，384~499px MM-DD HH:mm:ss，更窄 HH:mm:ss）。
 /**
  * @param {number | Date | null | undefined} value

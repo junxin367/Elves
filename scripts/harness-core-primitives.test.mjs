@@ -3756,3 +3756,89 @@ test("[ARCH-R45] format.js 唯一实现直接单测（isValidNonNegativeNumber /
   for (let i = 0; i < multiChunk.length; i++) multiChunk[i] = i & 0xff;
   assert.equal(encodeBase64Bytes(multiChunk), Buffer.from(multiChunk).toString("base64"));
 });
+
+test("[ARCH-R45] format.js / session-model.js / channels.js 唯一实现直接单测（parseDateTimeLocalInputMs / resolveTomorrowLocalTimeMs / isVersionedQueueSnapshot / measurementsExcludingOrigin）", async () => {
+  const [formatMod, sessionModelMod, channelsMod] = await Promise.all([
+    import("../assets/harness/format.js"),
+    import("../assets/harness/features/conversation/session-model.js"),
+    import("../assets/harness/channels.js"),
+  ]);
+  const { formatDateTimeLocalInput, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } = formatMod;
+  const { isVersionedQueueSnapshot } = sessionModelMod;
+  const { measurementsExcludingOrigin } = channelsMod;
+
+  // 1. parseDateTimeLocalInputMs：合法 datetime-local / ISO 字符串返回毫秒时间戳，空串或非法值返回 0，并与 formatDateTimeLocalInput 成对往返
+  const expectedLocalMs = new Date(2026, 11, 15, 9, 30, 0, 0).getTime();
+  assert.equal(parseDateTimeLocalInputMs("2026-12-15T09:30"), expectedLocalMs);
+  assert.equal(parseDateTimeLocalInputMs(formatDateTimeLocalInput(expectedLocalMs)), expectedLocalMs);
+  assert.equal(parseDateTimeLocalInputMs("2026-12-15T09:30:00Z"), Date.UTC(2026, 11, 15, 9, 30, 0, 0));
+  for (const invalid of ["", "not-a-date", "2026-99-99T99:99", null, undefined]) {
+    assert.equal(parseDateTimeLocalInputMs(invalid), 0, `expected 0 for ${String(invalid)}`);
+  }
+
+  // 2. resolveTomorrowLocalTimeMs：默认次日 09:00:00.000，支持自定义时/分且秒与毫秒清零
+  const beforeDefault = new Date();
+  const tomorrowDefaultMs = resolveTomorrowLocalTimeMs();
+  const afterDefault = new Date();
+  const expectedCandidates = [beforeDefault, afterDefault].map(base => {
+    const next = new Date(base.getTime());
+    next.setDate(next.getDate() + 1);
+    next.setHours(9, 0, 0, 0);
+    return next.getTime();
+  });
+  assert.equal(expectedCandidates.includes(tomorrowDefaultMs), true, "默认应返回次日本地 09:00:00.000");
+  const defaultDate = new Date(tomorrowDefaultMs);
+  assert.equal(defaultDate.getHours(), 9);
+  assert.equal(defaultDate.getMinutes(), 0);
+  assert.equal(defaultDate.getSeconds(), 0);
+  assert.equal(defaultDate.getMilliseconds(), 0);
+
+  const customDate = new Date(resolveTomorrowLocalTimeMs(18, 45));
+  assert.equal(customDate.getHours(), 18);
+  assert.equal(customDate.getMinutes(), 45);
+  assert.equal(customDate.getSeconds(), 0);
+  assert.equal(customDate.getMilliseconds(), 0);
+
+  // 3. isVersionedQueueSnapshot：非空字符串 queueEpoch + 非负安全整数 queueRevision 为 true，其余一律为 false
+  assert.equal(isVersionedQueueSnapshot({ queueEpoch: "ep-1", queueRevision: 0 }), true);
+  assert.equal(isVersionedQueueSnapshot({ queueEpoch: "ep-2", queueRevision: 42 }), true);
+  for (const invalid of [
+    null,
+    undefined,
+    {},
+    { queueEpoch: "", queueRevision: 0 },
+    { queueEpoch: 123, queueRevision: 1 },
+    { queueEpoch: "ep-1", queueRevision: -1 },
+    { queueEpoch: "ep-1", queueRevision: 1.5 },
+    { queueEpoch: "ep-1", queueRevision: "1" },
+    { queueEpoch: "ep-1", queueRevision: Number.NaN },
+    { queueEpoch: "ep-1", queueRevision: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    assert.equal(isVersionedQueueSnapshot(invalid), false, `expected unversioned: ${JSON.stringify(invalid)}`);
+  }
+
+  // 4. measurementsExcludingOrigin：标脏已有源、追加缺失源、不修改原数组、空源原样返回且累积不可枚举 excludedOrigins
+  const base = [
+    { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
+    { origin: "https://alt.example.test", status: "ready", milliseconds: 5 },
+  ];
+  assert.equal(measurementsExcludingOrigin("", base), base);
+  assert.deepEqual(measurementsExcludingOrigin("", null), []);
+
+  const excludedExisting = measurementsExcludingOrigin("https://alt.example.test", base);
+  assert.deepEqual(excludedExisting, [
+    { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
+    { origin: "https://alt.example.test", status: "unavailable", milliseconds: 5 },
+  ]);
+  assert.equal(base[1].status, "ready", "不得原地篡改入参 base");
+  assert.deepEqual(excludedExisting.excludedOrigins, ["https://alt.example.test"]);
+  assert.equal(Object.keys(excludedExisting).includes("excludedOrigins"), false, "excludedOrigins 必须不可枚举");
+
+  const excludedMissing = measurementsExcludingOrigin("https://missing.example.test", excludedExisting);
+  assert.deepEqual(excludedMissing, [
+    { origin: "http://127.0.0.1:45223", status: "ready", milliseconds: 12 },
+    { origin: "https://alt.example.test", status: "unavailable", milliseconds: 5 },
+    { origin: "https://missing.example.test", status: "unavailable" },
+  ]);
+  assert.deepEqual(excludedMissing.excludedOrigins, ["https://alt.example.test", "https://missing.example.test"]);
+});

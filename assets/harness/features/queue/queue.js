@@ -18,6 +18,7 @@ import { beginSendTiming, observeSendTimingQueue } from "../composer/send-timing
 import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleReload } from "../conversation/event-sync.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
+import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
 import { beginQueuedMessageEdit, finishQueuedMessageEdit } from "./queued-edit.js";
@@ -41,7 +42,6 @@ import {
   queueMessageDisplayPrompt,
   queueMessageIdentity,
   queueMessageQuotes,
-  queueSnapshotIsVersioned,
   queuedActionBusy,
   queuedEditActions,
   queuedEditChain,
@@ -183,7 +183,7 @@ export function applyQueueReorderResult(id, result, readVersion, pane = null) {
     const versionMatches = pane || targetPane.primaryMain ? readVersion === state.queueVersion : false;
     if (
       !Array.isArray(result?.queuedMessages) ||
-      (!versionMatches && !queueSnapshotIsVersioned(result)) ||
+      (!versionMatches && !isVersionedQueueSnapshot(result)) ||
       !applyQueueSnapshot(id, result.queuedMessages, result.queuedEdits, result, {
         pane: targetPane,
         broadcast: panes.length === 1,
@@ -409,7 +409,7 @@ export function applyQueueRead(id, snapshot, readVersion, pane = null) {
   const panes = targetPanesForQueue(id, pane);
   if (!panes.length) return true;
   let allApplied = true;
-  const versioned = queueSnapshotIsVersioned(snapshot);
+  const versioned = isVersionedQueueSnapshot(snapshot);
   for (const targetPane of panes) {
     const currentQueueVer = targetPane.state?.queueVersion ?? 0;
     const checkVersion = pane || targetPane.primaryMain;
@@ -455,7 +455,7 @@ export function applyQueuedSendResult(id, result, readVersion, payload = null, p
   }
   if (Array.isArray(result?.queuedMessages) || result?.queueSyncPending) {
     if (!panes.length) reconcileSentMessageDisplays(id, result.queuedMessages, { removeMissing: false });
-    const versioned = queueSnapshotIsVersioned(result);
+    const versioned = isVersionedQueueSnapshot(result);
     for (const targetPane of panes) {
       const currentVer = targetPane.state?.queueVersion ?? 0;
       const versionMatches = pane || targetPane.primaryMain ? readVersion === currentVer : false;
@@ -895,7 +895,7 @@ function applyQueuedMutationSnapshot({ threadId, result, readVersion, ctx, pane,
   const latestVer = ctx.readQueueVersion();
   const nextMessages = Array.isArray(result?.queuedMessages) ? result.queuedMessages : fallbackMessages;
   if (!Array.isArray(nextMessages)) return false;
-  if (readVersion !== latestVer && !queueSnapshotIsVersioned(result)) return false;
+  if (readVersion !== latestVer && !isVersionedQueueSnapshot(result)) return false;
   return applyQueueSnapshot(threadId, nextMessages, result?.queuedEdits, result, ctx.isSide ? { pane } : undefined);
 }
 async function runQueuedMessageAction({

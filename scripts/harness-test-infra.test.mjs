@@ -111,6 +111,7 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
       "/channels.js": {
         WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
         activateRemoteChannels() {},
+        measurementsExcludingOrigin: (_origin, base = []) => base,
         raceRemoteRead: async () => ({ status: 200, ok: true }),
         requestReadOverWs: async () => null,
         requestRemote: async () => ({ status: 200, ok: true }),
