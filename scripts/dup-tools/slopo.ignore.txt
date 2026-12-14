@@ -163,3 +163,5 @@ e376f0809c2b # I4 全部单元为事件名明确标为 test.concurrent_a/b 且�
 05f86dea712a # I5 全部单元位于 build.rs（SHA-256 消息扩展循环），按 ARCH-R26 构建脚本各留一份
 75a76a953ca8 # I5 全部单元位于 build.rs（SHA-256 块压缩函数），按 ARCH-R26 构建脚本各留一份
 75ddcbbb5f2c # I5 全部单元位于 build.rs（SHA-256 64 轮压缩循环），按 ARCH-R26 构建脚本各留一份
+1618d49ac824 # I1 R33-Q22 用户批准（2026-12-14 12:36）：legacy_migration::remove_path_if_exists 删除目录/文件/符号链接并返回 io::Result，isolated_inference::try_remove_dir_once 仅删非链接目录且拒绝碰文件与链接并返回 bool 重试信号，职责与安全边界截然不同
+fa377e2db7e0 # I2 R33-Q23 用户批准（2026-12-14 12:36）：lib.rs:728 与 quote_refs.rs:673 仅 1 行 serde_json::Value 非空 threadId 惯用读取链，不含业务常量或判断
