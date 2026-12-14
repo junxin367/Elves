@@ -149,18 +149,7 @@ pub(super) fn native_session_holders_by_id(
         if !holders.contains_key(native_id) {
             continue;
         }
-        let pid = obj
-            .get("pid")
-            .and_then(|v| {
-                v.as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-            })
-            .or_else(|| {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u32>().ok())
-            });
+        let pid = crate::session_deletion::claude::parse_session_lock_pid(obj.get("pid"), &path);
         let Some(pid) = pid else {
             continue;
         };

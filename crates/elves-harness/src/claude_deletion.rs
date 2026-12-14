@@ -127,17 +127,6 @@ impl Claude {
     ) -> Value {
         permanent::recover_receipt(self, receipt, value).await
     }
-
-    /// 保护记录里保存的环境必须与记录所属实例一致，避免用别的实例的路径执行或核对删除。
-    fn deletion_config(record: &Record) -> anyhow::Result<WslConfig> {
-        let config: WslConfig = serde_json::from_value(record.environment.clone())?;
-        config.validate()?;
-        anyhow::ensure!(
-            config.instance_id() == record.instance_id,
-            "删除回执所属实例不匹配"
-        );
-        Ok(config)
-    }
 }
 
 impl permanent::Backend for Claude {
@@ -146,7 +135,8 @@ impl permanent::Backend for Claude {
     }
 
     async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
-        let config = Self::deletion_config(record)?;
+        let config: WslConfig =
+            permanent::parse_deletion_config(record, WslConfig::validate, WslConfig::instance_id)?;
         if config.is_local() {
             let plan = record.plan.clone();
             Ok(tokio::task::spawn_blocking(move || permanent::claude::delete(&plan)).await?)
@@ -161,7 +151,8 @@ impl permanent::Backend for Claude {
     }
 
     async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
-        let config = Self::deletion_config(record)?;
+        let config: WslConfig =
+            permanent::parse_deletion_config(record, WslConfig::validate, WslConfig::instance_id)?;
         if config.is_local() {
             let plan = record.plan.clone();
             tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))

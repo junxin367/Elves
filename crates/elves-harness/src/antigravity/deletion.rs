@@ -909,7 +909,11 @@ impl Antigravity {
             if latest.state != "deferred" {
                 continue;
             }
-            let Ok(config) = Self::deletion_config(&latest) else {
+            let Ok(config) = permanent::parse_deletion_config::<EnvConfig>(
+                &latest,
+                EnvConfig::validate,
+                EnvConfig::instance_id,
+            ) else {
                 continue;
             };
             let discovery_gate = self.lock(&format!("discover:{}", latest.instance_id)).await;
@@ -1142,16 +1146,6 @@ impl Antigravity {
     ) -> Value {
         permanent::recover_receipt(self, receipt, value).await
     }
-
-    /// 保护记录里保存的环境必须与记录所属实例一致，避免用别的实例的路径执行或核对删除。
-    fn deletion_config(record: &Record) -> anyhow::Result<EnvConfig> {
-        let config: EnvConfig = serde_json::from_value(record.environment.clone())?;
-        anyhow::ensure!(
-            config.instance_id() == record.instance_id,
-            "删除回执所属实例不匹配"
-        );
-        Ok(config)
-    }
 }
 
 impl permanent::Backend for Antigravity {
@@ -1160,7 +1154,8 @@ impl permanent::Backend for Antigravity {
     }
 
     async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
-        let config = Self::deletion_config(record)?;
+        let config: EnvConfig =
+            permanent::parse_deletion_config(record, EnvConfig::validate, EnvConfig::instance_id)?;
         self.native_delete_call(
             &config,
             json!({
@@ -1174,7 +1169,8 @@ impl permanent::Backend for Antigravity {
     }
 
     async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
-        let config = Self::deletion_config(record)?;
+        let config: EnvConfig =
+            permanent::parse_deletion_config(record, EnvConfig::validate, EnvConfig::instance_id)?;
         self.native_delete_call(
             &config,
             json!({"backend":"antigravity","action":"verify","plan":record.plan}),

@@ -744,6 +744,18 @@ fn normalize_reused_wsl_entry(
     entry
 }
 
+fn reused_wsl_entry_from_record(
+    record: &WslProbeRecord,
+    distribution: &str,
+    configured: &Value,
+    expected_user: Option<&str>,
+) -> PersistedWslEnvironment {
+    PersistedWslEnvironment {
+        env: normalize_reused_wsl_environment(record.latest.clone(), distribution, configured),
+        probed_user_mode: Some(probed_user_mode_for_target(expected_user)),
+    }
+}
+
 /// 决定单个已安装 WSL 发行版在本轮环境扫描中应立即探测还是复用缓存：
 /// - 用户要求（2026-12-09）：设置页不区分“未运行”等 WSL 状态，同时后台禁止周期性频繁唤醒已停止 WSL。
 ///   - 处于 `Stopped` 状态且已命中与当前 `configured` 目标用户一致的内存/磁盘持久缓存（含未安装 CLI 的负缓存）的发行版，
@@ -771,10 +783,6 @@ fn decide_wsl_probe(
                 .filter(|entry| persisted_entry_matches_configured(entry, distribution, configured))
         })
         .filter(|entry| is_valid_wsl_env_cache_entry(&entry.env));
-    let failed_reuse = |rec: &WslProbeRecord| PersistedWslEnvironment {
-        env: normalize_reused_wsl_environment(rec.latest.clone(), distribution, configured),
-        probed_user_mode: Some(probed_user_mode_for_target(expected_user)),
-    };
     if !distribution_in_running_list(distribution, running) {
         if let Some(entry) = best_valid {
             return WslProbeDecision::Reuse(normalize_reused_wsl_entry(
@@ -789,7 +797,12 @@ fn decide_wsl_probe(
                 if force && rec.next_retry_at.is_none_or(|until| now >= until) {
                     WslProbeDecision::ProbeNow
                 } else {
-                    WslProbeDecision::Reuse(failed_reuse(rec))
+                    WslProbeDecision::Reuse(reused_wsl_entry_from_record(
+                        rec,
+                        distribution,
+                        configured,
+                        expected_user,
+                    ))
                 }
             }
         };
@@ -801,7 +814,9 @@ fn decide_wsl_probe(
         if rec.next_retry_at.is_some_and(|until| now < until) {
             let entry = best_valid
                 .map(|valid| normalize_reused_wsl_entry(valid.clone(), distribution, configured))
-                .unwrap_or_else(|| failed_reuse(rec));
+                .unwrap_or_else(|| {
+                    reused_wsl_entry_from_record(rec, distribution, configured, expected_user)
+                });
             return WslProbeDecision::Reuse(entry);
         }
         if rec.latest.error.is_none()
@@ -812,13 +827,8 @@ fn decide_wsl_probe(
         {
             let entry = best_valid
                 .map(|valid| normalize_reused_wsl_entry(valid.clone(), distribution, configured))
-                .unwrap_or_else(|| PersistedWslEnvironment {
-                    env: normalize_reused_wsl_environment(
-                        rec.latest.clone(),
-                        distribution,
-                        configured,
-                    ),
-                    probed_user_mode: Some(probed_user_mode_for_target(expected_user)),
+                .unwrap_or_else(|| {
+                    reused_wsl_entry_from_record(rec, distribution, configured, expected_user)
                 });
             return WslProbeDecision::Reuse(entry);
         }

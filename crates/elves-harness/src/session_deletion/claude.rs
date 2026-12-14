@@ -94,12 +94,19 @@ fn file_stamp(path: &Path) -> anyhow::Result<Value> {
     Ok(json!([vol, hi, lo, size, mtime_ns]))
 }
 
-fn read_index(path: &Path) -> anyhow::Result<Vec<u8>> {
-    ensure!(
-        fs::metadata(path)?.len() <= MAX_INDEX_BYTES,
-        "会话索引过大，无法安全清理"
-    );
-    Ok(fs::read(path)?)
+/// 从 Claude 会话锁文件 JSON 的 `pid` 字段（数字或数字字符串）解析 PID，缺失或无效时回退解析文件名主干。
+pub(crate) fn parse_session_lock_pid(pid_value: Option<&Value>, path: &Path) -> Option<u32> {
+    pid_value
+        .and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+        })
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u32>().ok())
+        })
 }
 
 fn filter_index(kind: &str, data: &[u8], ids: &HashSet<&str>) -> anyhow::Result<Vec<u8>> {
@@ -261,7 +268,14 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
             let index = dir.join("sessions-index.json");
             if index.exists() {
                 let checked = safe_path(&root, &rel_slash(&index, &root)?)?;
-                if claude_index_mentions(&read_index(&checked)?, sid)? {
+                if claude_index_mentions(
+                    &super::read_bounded_index(
+                        &checked,
+                        MAX_INDEX_BYTES,
+                        "会话索引过大，无法安全清理",
+                    )?,
+                    sid,
+                )? {
                     project_indexes.push(index);
                 }
             }
@@ -343,7 +357,7 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
         let rel = idx["path"].as_str().context("索引路径无效")?;
         let kind = idx["kind"].as_str().context("索引类型无效")?;
         let path = safe_path(&root, rel)?;
-        let raw = read_index(&path)?;
+        let raw = super::read_bounded_index(&path, MAX_INDEX_BYTES, "会话索引过大，无法安全清理")?;
         filter_index(kind, &raw, &id_set)?;
         idx["stamp"] = file_stamp(&path)?;
     }
@@ -385,18 +399,7 @@ fn ensure_no_holders(root: &Path, ids: &[String]) -> anyhow::Result<()> {
         if !id_set.contains(sid) {
             continue;
         }
-        let pid = row
-            .get("pid")
-            .and_then(|v| {
-                v.as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-            })
-            .or_else(|| {
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u32>().ok())
-            });
+        let pid = parse_session_lock_pid(row.get("pid"), &path);
         let Some(pid) = pid else {
             continue;
         };
@@ -468,7 +471,8 @@ pub(crate) fn verify_in(root: &Path, plan: &Value) -> anyhow::Result<bool> {
             if !path.exists() {
                 continue;
             }
-            let content = read_index(&path)?;
+            let content =
+                super::read_bounded_index(&path, MAX_INDEX_BYTES, "会话索引过大，无法安全清理")?;
             let filtered = filter_index(kind, &content, &id_set)?;
             if kind == "jsonl" {
                 if filtered != content {
@@ -511,7 +515,15 @@ pub(crate) fn delete_in(root: &Path, plan: &Value) -> Value {
                     &file_stamp(&path)? == expected,
                     "会话索引已变化，本次未删除"
                 );
-                let filtered = filter_index(kind, &read_index(&path)?, &id_set)?;
+                let filtered = filter_index(
+                    kind,
+                    &super::read_bounded_index(
+                        &path,
+                        MAX_INDEX_BYTES,
+                        "会话索引过大，无法安全清理",
+                    )?,
+                    &id_set,
+                )?;
                 replacements.push((path, filtered, expected.clone()));
             }
         }
@@ -772,5 +784,50 @@ mod tests {
         assert_eq!(index["entries"], json!([{"sessionId":other,"keep":true}]));
         let history = fs::read_to_string(root.join("history.jsonl")).unwrap();
         assert!(!history.contains(sid) && history.contains(other));
+    }
+
+    #[test]
+    fn parse_session_lock_pid_resolves_json_and_filename_stem() {
+        let cases = [
+            ("json_u64", Some(json!(4242)), "9999.json", Some(4242)),
+            ("json_str", Some(json!("12345")), "9999.json", Some(12345)),
+            (
+                "json_u64_overflow_falls_back_to_stem",
+                Some(json!(u64::from(u32::MAX) + 1)),
+                "777.json",
+                Some(777),
+            ),
+            (
+                "json_invalid_str_falls_back_to_stem",
+                Some(json!("not-a-pid")),
+                "888.json",
+                Some(888),
+            ),
+            (
+                "json_null_falls_back_to_stem",
+                Some(Value::Null),
+                "555.json",
+                Some(555),
+            ),
+            (
+                "missing_field_falls_back_to_stem",
+                None,
+                "666.json",
+                Some(666),
+            ),
+            (
+                "both_invalid_returns_none",
+                Some(json!("abc")),
+                "non-numeric.json",
+                None,
+            ),
+        ];
+        for (name, pid_val, filename, expected) in cases {
+            assert_eq!(
+                parse_session_lock_pid(pid_val.as_ref(), Path::new(filename)),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

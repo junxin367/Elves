@@ -137,10 +137,10 @@ impl CodexHarness {
             .values()
             .filter(|deletion| deletion.state != "deleted" || deletion.cleanup_pending)
             .filter_map(|deletion| {
-                deletion
-                    .request_id
-                    .as_ref()
-                    .map(|request| format!("{}:{request}", deletion.device_id))
+                crate::session_deletion::receipt_key(
+                    &deletion.device_id,
+                    deletion.request_id.as_deref(),
+                )
             })
             .collect()
     }

@@ -122,14 +122,16 @@ impl Store {
         self.records.lock().unwrap().get(id).cloned()
     }
 
+    fn has_native_record(&self, instance: &str, native: &str, include_pending: bool) -> bool {
+        self.records.lock().unwrap().values().any(|r| {
+            r.instance_id == instance
+                && (include_pending || r.state != "pending")
+                && r.native_ids.iter().any(|id| id == native)
+        })
+    }
+
     pub fn barrier(&self, instance: &str, native: &str) -> anyhow::Result<()> {
-        if self
-            .records
-            .lock()
-            .unwrap()
-            .values()
-            .any(|r| r.instance_id == instance && r.native_ids.iter().any(|id| id == native))
-        {
+        if self.has_native_record(instance, native, true) {
             return Err(super::ApiError::new(
                 409,
                 "该会话已有永久删除记录，当前操作未执行；请核对原删除回执，不要重复删除。",
@@ -156,11 +158,7 @@ impl Store {
     }
 
     pub fn deleted(&self, instance: &str, native: &str) -> bool {
-        self.records.lock().unwrap().values().any(|r| {
-            r.instance_id == instance
-                && r.state != "pending"
-                && r.native_ids.iter().any(|id| id == native)
-        })
+        self.has_native_record(instance, native, false)
     }
 
     pub fn confirmed_thread(&self, id: &str) -> bool {
@@ -248,13 +246,42 @@ impl Store {
             .unwrap()
             .values()
             .filter(|r| r.state != "cleaned")
-            .filter_map(|r| {
-                r.request_id
-                    .as_ref()
-                    .map(|id| format!("{}:{id}", r.device_id))
-            })
+            .filter_map(|r| receipt_key(&r.device_id, r.request_id.as_deref()))
             .collect()
     }
+}
+
+/// 构造受保护删除回执的统一索引键（`<device_id>:<request_id>`）；无 `request_id` 时返回 `None`。
+pub(crate) fn receipt_key(device_id: &str, request_id: Option<&str>) -> Option<String> {
+    request_id.map(|id| format!("{device_id}:{id}"))
+}
+
+/// 保护记录里保存的环境必须通过校验并与记录所属实例一致，避免用别的实例的路径执行或核对删除。
+pub(crate) fn parse_deletion_config<T: serde::de::DeserializeOwned>(
+    record: &Record,
+    validate: impl FnOnce(&T) -> anyhow::Result<()>,
+    instance_id: impl FnOnce(&T) -> String,
+) -> anyhow::Result<T> {
+    let config: T = serde_json::from_value(record.environment.clone())?;
+    validate(&config)?;
+    anyhow::ensure!(
+        instance_id(&config) == record.instance_id,
+        "删除回执所属实例不匹配"
+    );
+    Ok(config)
+}
+
+/// 校验原生索引文件长度不超过 `max_bytes` 后读取全部字节；超限时返回调用方指定的业务错误文案。
+pub(crate) fn read_bounded_index(
+    path: &Path,
+    max_bytes: u64,
+    oversize_error: &str,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        std::fs::metadata(path)?.len() <= max_bytes,
+        "{oversize_error}"
+    );
+    Ok(std::fs::read(path)?)
 }
 
 /// 原生删除的后端适配。永久删除的事务骨架（落盘意图、应答分类、状态推进、对账、回执恢复）统一在本模块，
@@ -679,5 +706,141 @@ mod tests {
 
         let err = wsl("", "user", json!({})).await.unwrap_err();
         assert!(err.to_string().contains("删除目标 WSL 身份无效"));
+    }
+
+    #[test]
+    fn parse_deletion_config_enforces_validation_and_instance_match() {
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct DummyCfg {
+            instance: String,
+            valid: bool,
+        }
+        let native = uuid::Uuid::new_v4().to_string();
+        let cases = [
+            (
+                "valid_matching_instance",
+                json!({"instance": "antigravity:local", "valid": true}),
+                Ok(DummyCfg {
+                    instance: "antigravity:local".into(),
+                    valid: true,
+                }),
+            ),
+            (
+                "fails_validation_before_instance_check",
+                json!({"instance": "antigravity:local", "valid": false}),
+                Err("配置校验失败"),
+            ),
+            (
+                "fails_instance_mismatch",
+                json!({"instance": "antigravity:wsl:other", "valid": true}),
+                Err("删除回执所属实例不匹配"),
+            ),
+            (
+                "fails_invalid_environment_json",
+                json!({"wrong": 1}),
+                Err("missing field"),
+            ),
+        ];
+        for (name, env, expected) in cases {
+            let mut record = sample_record(&native, "pending", Value::Null);
+            record.environment = env;
+            let actual = parse_deletion_config::<DummyCfg>(
+                &record,
+                |cfg| {
+                    anyhow::ensure!(cfg.valid, "配置校验失败");
+                    Ok(())
+                },
+                |cfg| cfg.instance.clone(),
+            );
+            match expected {
+                Ok(cfg) => assert_eq!(actual.expect(name), cfg, "{name}"),
+                Err(needle) => {
+                    let msg = format!("{:#}", actual.expect_err(name));
+                    assert!(msg.contains(needle), "{name}: {msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_bounded_index_enforces_size_limit_and_error_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "within_limit",
+                b"hello".as_slice(),
+                8u64,
+                "err-a",
+                Ok(b"hello".as_slice()),
+            ),
+            (
+                "exact_limit",
+                b"12345678".as_slice(),
+                8u64,
+                "err-b",
+                Ok(b"12345678".as_slice()),
+            ),
+            (
+                "over_limit_agy_message",
+                b"123456789".as_slice(),
+                8u64,
+                "原生会话索引过大，未删除",
+                Err("原生会话索引过大，未删除"),
+            ),
+            (
+                "over_limit_claude_message",
+                b"123456789".as_slice(),
+                8u64,
+                "会话索引过大，无法安全清理",
+                Err("会话索引过大，无法安全清理"),
+            ),
+        ];
+        for (name, content, limit, msg, expected) in cases {
+            let path = temp.path().join(format!("{name}.idx"));
+            std::fs::write(&path, content).unwrap();
+            let actual = read_bounded_index(&path, limit, msg);
+            match expected {
+                Ok(bytes) => assert_eq!(actual.expect(name), bytes, "{name}"),
+                Err(needle) => {
+                    let err = format!("{:#}", actual.expect_err(name));
+                    assert!(err.contains(needle), "{name}: {err}");
+                }
+            }
+        }
+        assert!(read_bounded_index(&temp.path().join("missing.idx"), 8, "err").is_err());
+    }
+
+    #[test]
+    fn has_native_record_respects_include_pending_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path(), "antigravity").unwrap();
+        let states = ["pending", "deferred", "deleted", "cleaned"];
+        let mut ids = Vec::new();
+        for state in states {
+            let native = uuid::Uuid::new_v4().to_string();
+            let record = sample_record(&native, state, Value::Null);
+            store.save(record).unwrap();
+            ids.push((state, native));
+        }
+        for (state, native) in &ids {
+            assert!(
+                store.has_native_record("antigravity:local", native, true),
+                "{state} 应在 include_pending=true 时命中"
+            );
+            assert_eq!(
+                store.has_native_record("antigravity:local", native, false),
+                *state != "pending",
+                "{state} 在 include_pending=false 时状态应一致"
+            );
+            assert!(
+                !store.has_native_record("antigravity:wsl:other", native, true),
+                "{state} 不应跨实例命中"
+            );
+        }
+        assert!(!store.has_native_record(
+            "antigravity:local",
+            "00000000-0000-0000-0000-000000000000",
+            true
+        ));
     }
 }

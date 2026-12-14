@@ -11,3 +11,4 @@ invalid:
   - 'fn wsl_probe_backoff(failures: u32) -> Duration { Duration::from_secs(30) }'
   - 'fn delay_for_failures(failures: u32) -> Duration { Duration::from_secs(30) }'
   - 'impl Tracker { fn delay_for_failures(failures: u32) -> Duration { Duration::from_secs(30) } }'
+  - 'fn reused_wsl_entry_from_record() {}'

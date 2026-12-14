@@ -55,6 +55,10 @@ pub(super) struct BackgroundTasks {
     sequence: u64,
 }
 
+fn is_matching_local_bash_record(record: &Value, id: &str, run: &str) -> bool {
+    record["taskId"] == id && record["runId"] == run && record["kind"] == "local_bash"
+}
+
 impl BackgroundTasks {
     pub(super) fn can_control(&self, id: &str, run: &str) -> bool {
         self.active
@@ -66,13 +70,13 @@ impl BackgroundTasks {
             && self
                 .finished
                 .iter()
-                .any(|r| r["taskId"] == id && r["runId"] == run && r["kind"] == "local_bash")
+                .any(|r| is_matching_local_bash_record(r, id, run))
     }
     pub(super) fn save_output(&mut self, id: &str, run: &str, response: &Value) -> bool {
         let Some(r) = self
             .finished
             .iter_mut()
-            .find(|r| r["taskId"] == id && r["runId"] == run && r["kind"] == "local_bash")
+            .find(|r| is_matching_local_bash_record(r, id, run))
         else {
             return false;
         };

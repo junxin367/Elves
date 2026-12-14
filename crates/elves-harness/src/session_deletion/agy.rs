@@ -292,14 +292,6 @@ fn native_db_idle(root: &Path, product: &str, id: &str) -> bool {
     ok
 }
 
-fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
-    ensure!(
-        fs::metadata(path)?.len() <= MAX_INDEX,
-        "原生会话索引过大，未删除"
-    );
-    Ok(fs::read(path)?)
-}
-
 fn varint(bytes: &[u8], offset: &mut usize) -> anyhow::Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
@@ -387,6 +379,13 @@ struct Row {
     status: String,
     steps: i64,
     source: String,
+}
+
+/// 核对同一原生会话在全部产品摘要库中的副本均非忙碌且状态为空或 `CASCADE_RUN_STATUS_IDLE`。
+fn summary_copies_clean(copies: &[Row]) -> bool {
+    copies.iter().all(|copy| {
+        !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE")
+    })
 }
 
 fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)> {
@@ -898,9 +897,7 @@ fn resolve_scope(
                     "目标或关联子会话的父子关联索引互相冲突，本次未删除"
                 );
             }
-            let summaries_clean = copies.iter().all(|copy| {
-                !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE")
-            });
+            let summaries_clean = summary_copies_clean(copies);
             let idle = summaries_clean && presence_unoccupied(&root, id);
             if !idle {
                 busy_ids.push(id.clone());
@@ -935,9 +932,7 @@ fn resolve_scope(
         // 只对本次删除范围校验关联；执行状态以实际数据所属目录为基础，
         // 任何副本明确忙碌或返回未知状态仍阻止删除。副本的空状态不能替代所属目录的空闲证据；
         // 若所属目录自身因原生 `ListConversations` 同步而为空状态且已有步数，则必须经原生 `.db` 占用锁与 `steps` 终态联合核验。
-        let replicas_clean = copies.iter().all(|copy| {
-            !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE")
-        });
+        let replicas_clean = summary_copies_clean(copies);
         let owner_idle = !row.busy
             && (row.status == "CASCADE_RUN_STATUS_IDLE"
                 || row.status.is_empty() && (row.steps == 0 || native_db_idle(&root, product, id)));
@@ -968,7 +963,11 @@ fn resolve_scope(
                 let relative = format!("{product}/{tail}");
                 let path = safe(&root, &relative)?;
                 if path.try_exists()? {
-                    filter_index(kind, &read(&path)?, &ids)?;
+                    filter_index(
+                        kind,
+                        &super::read_bounded_index(&path, MAX_INDEX, "原生会话索引过大，未删除")?,
+                        &ids,
+                    )?;
                     indexes.push(Index {
                         path: relative,
                         kind: kind.into(),
@@ -1149,7 +1148,10 @@ fn clean_shared_index_best_effort(root: &Path, index: &Index, ids: &[String]) {
                 continue;
             }
         }
-        let (Ok(before), Ok(bytes)) = (stamp(&path), read(&path)) else {
+        let (Ok(before), Ok(bytes)) = (
+            stamp(&path),
+            super::read_bounded_index(&path, MAX_INDEX, "原生会话索引过大，未删除"),
+        ) else {
             retry();
             continue;
         };

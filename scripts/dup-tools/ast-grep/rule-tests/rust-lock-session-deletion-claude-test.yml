@@ -1,0 +1,8 @@
+id: rust-lock-session-deletion-claude
+valid:
+  - 'use crate::session_deletion::claude::parse_session_lock_pid;'
+  - 'fn load_pid(v: Option<&Value>, p: &Path) -> Option<u32> { crate::session_deletion::claude::parse_session_lock_pid(v, p) }'
+  - 'fn parse_session_lock_pid_for_test() {}'
+invalid:
+  - 'fn parse_session_lock_pid(pid_value: Option<&Value>, path: &Path) -> Option<u32> { None }'
+  - 'pub(crate) fn parse_session_lock_pid(pid_value: Option<&Value>, path: &Path) -> Option<u32> { None }'

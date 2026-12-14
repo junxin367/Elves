@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(check_conversation_barriers|is_permanently_deleted_completed_receipt|recover_receipt)$
+    regex: ^(check_conversation_barriers|is_permanently_deleted_completed_receipt|recover_receipt|parse_deletion_config|deletion_config|receipt_key|read_bounded_index|read_index|has_native_record)$

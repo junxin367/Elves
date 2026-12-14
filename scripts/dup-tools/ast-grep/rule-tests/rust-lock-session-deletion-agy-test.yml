@@ -1,0 +1,7 @@
+id: rust-lock-session-deletion-agy
+valid:
+  - 'fn check(copies: &[Row]) -> bool { summary_copies_clean(copies) }'
+  - 'fn summary_copies_clean_for_test() {}'
+invalid:
+  - 'fn summary_copies_clean(copies: &[Row]) -> bool { true }'
+  - 'pub(crate) fn summary_copies_clean(copies: &[Row]) -> bool { false }'
