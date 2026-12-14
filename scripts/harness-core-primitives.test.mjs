@@ -5143,3 +5143,67 @@ test("ARCH-R45 r45-pack-14：replaceApprovalRequests 分区替换、canonicalIma
   }
   assert.deepEqual(filterModelUltraReasoningEfforts(null), []);
 });
+
+test("action-guards：发送、排队与运行中引导共用忙碌/设置保存/附件/回执门禁顺序一致", () => {
+  const base = { hasThread: true, hasDraft: true, running: true };
+  const cases = [
+    {
+      fn: canSteerRunningTurn,
+      patch: { permissionsSaving: true, fastSaving: true, attachmentsLoading: true },
+      expectedCode: ACTION_GUARD_CODES.ALLOWED,
+    },
+    {
+      fn: canSteerRunningTurn,
+      patch: { busySending: true, busyStopping: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.BUSY,
+    },
+    {
+      fn: canSteerRunningTurn,
+      patch: { busyStopping: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.STOPPING,
+    },
+    {
+      fn: canSteerRunningTurn,
+      patch: { attachmentsLoading: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.PENDING_RECEIPT,
+    },
+    {
+      fn: canQueueMessage,
+      patch: { permissionsSaving: true, fastSaving: true },
+      expectedCode: ACTION_GUARD_CODES.ALLOWED,
+    },
+    {
+      fn: canQueueMessage,
+      patch: { permissionsSaving: true, attachmentsLoading: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.ATTACHMENTS_LOADING,
+    },
+    {
+      fn: canQueueMessage,
+      patch: { pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.PENDING_RECEIPT,
+    },
+    {
+      fn: canSendMessage,
+      patch: { permissionsSaving: true, fastSaving: true, attachmentsLoading: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.PERMISSIONS_SAVING,
+    },
+    {
+      fn: canSendMessage,
+      patch: { fastSaving: true, attachmentsLoading: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.FAST_SAVING,
+    },
+    {
+      fn: canSendMessage,
+      patch: { attachmentsLoading: true, pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.ATTACHMENTS_LOADING,
+    },
+    {
+      fn: canSendMessage,
+      patch: { pendingReceipt: true },
+      expectedCode: ACTION_GUARD_CODES.PENDING_RECEIPT,
+    },
+  ];
+  for (const { fn, patch, expectedCode } of cases) {
+    assert.equal(fn({ ...base, ...patch }).code, expectedCode);
+  }
+});

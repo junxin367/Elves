@@ -11,3 +11,8 @@ invalid:
   - 'export { patchFrpConfigWithAutoOrigin } from "./remote-access.js";'
   - 'export { updateFrp as patchFrpConfigWithAutoOrigin };'
   - 'export { updateFrp as patchFrpConfigWithAutoOrigin } from "./remote-access.js";'
+  - 'async function copyRemoteText(value, onFeedback) { return value; }'
+  - 'const copyValue = async value => value;'
+  - 'const copyPrimaryValue = async value => value;'
+  - 'export { copyRemoteText } from "./remote-access.js";'
+  - 'export { copyRemoteText as copyValue } from "./remote-access.js";'

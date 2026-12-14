@@ -73,26 +73,28 @@ export function replaceApprovalRequests(target, requests, partition) {
 export function approvalReplyKey(id, request, deviceId = session?.device.id) {
   return JSON.stringify([deviceId, id, blockingRequestState(id).sourceVersion, request.id, request.method]);
 }
+export function normalizeBlockingApprovalParams(params, { stripNativeState = false } = {}) {
+  if (!params?.nativeQuestion) return params;
+  const hasQuestions = Array.isArray(params.questions);
+  if (!stripNativeState && !hasQuestions) return params;
+  const next = { ...params };
+  if (stripNativeState) {
+    const { state: _state, ...nativeQuestion } = params.nativeQuestion;
+    next.nativeQuestion = nativeQuestion;
+  }
+  if (hasQuestions) {
+    next.questions = params.questions.map(({ multiSelect, ...question }) => question);
+  }
+  return next;
+}
 export function blockingApprovalIdentity(id, request) {
-  let params = request.params;
   // Claude 问题身份已绑定原生内容与等待代次；补齐多选显示属性时保留已填写答案，原生问题变更仍会更换 ID。
-  if (params?.nativeQuestion && Array.isArray(params.questions))
-    params = { ...params, questions: params.questions.map(({ multiSelect, ...question }) => question) };
-  return JSON.stringify([approvalReplyKey(id, request), params]);
+  return JSON.stringify([approvalReplyKey(id, request), normalizeBlockingApprovalParams(request.params)]);
 }
 export function blockingApprovalDraftKey(id, request) {
-  let params = request.params;
   // 草稿键忽略 Claude nativeQuestion.state（waiting -> submitted），确保提交进入确认态时原位锁定保留用户已填答案不清空表单，
   // 同时保持 blockingApprovalIdentity 的防重放契约不变。
-  if (params?.nativeQuestion) {
-    const { state: _state, ...nativeQuestion } = params.nativeQuestion;
-    params = {
-      ...params,
-      nativeQuestion,
-      ...(Array.isArray(params.questions) ? { questions: params.questions.map(({ multiSelect, ...question }) => question) } : {}),
-    };
-  }
-  return JSON.stringify([approvalReplyKey(id, request), params]);
+  return JSON.stringify([approvalReplyKey(id, request), normalizeBlockingApprovalParams(request.params, { stripNativeState: true })]);
 }
 export function blockingApprovalDraft(id, request) {
   const key = blockingApprovalDraftKey(id, request);

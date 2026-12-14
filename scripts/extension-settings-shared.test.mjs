@@ -4,6 +4,7 @@ import "./harness-test-safety.mjs";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 import { LOCAL_3, MULTI_5, createModalTestDom, mountRealSettingsPageHarness } from "./extension-settings-test-helper.mjs";
+import { awaitWithAbort } from "../assets/harness/core/util.js";
 import {
   bindInputValue,
   createDynamicError,
@@ -181,7 +182,7 @@ test("extension-settings-shell：热缓存、共享在途读、Abort 隔离、R2
     assert.equal(apiCalls, 1);
 
     const ac = new AbortController();
-    const abortedPromise = shell.awaitWithAbort(p1, ac.signal);
+    const abortedPromise = awaitWithAbort(p1, ac.signal);
     ac.abort();
     await assert.rejects(abortedPromise, err => err?.name === "AbortError");
     resolveRead({ ok: true });

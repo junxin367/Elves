@@ -1,4 +1,4 @@
-# ARCH-R45：FRP 配置字段更新并按自定义公网来源标志清空 publicOrigin，唯一实现位于 assets/harness/features/remote-access.js。
+# ARCH-R45：FRP 配置自动公网来源更新与剪贴板复制反馈辅助，唯一实现位于 assets/harness/features/remote-access.js。
 id: js-lock-remote-access
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^patchFrpConfigWithAutoOrigin$
+        regex: ^(patchFrpConfigWithAutoOrigin|copyRemoteText|copyValue|copyPrimaryValue)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^patchFrpConfigWithAutoOrigin$
+        regex: ^(patchFrpConfigWithAutoOrigin|copyRemoteText|copyValue|copyPrimaryValue)$

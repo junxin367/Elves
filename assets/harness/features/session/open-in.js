@@ -6,7 +6,7 @@ import { confirmAction } from "../../ui/dialog.js";
 import { activePopup, closePopup, openPopup, renderPopup } from "../../ui/popup.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { getNativeConnectionVersion, getPageLeaving, session, getSidebar } from "../../core/state.js";
-import { randomId } from "../../core/util.js";
+import { awaitWithAbort, randomId } from "../../core/util.js";
 import { validateRemoteReceipt } from "../../channels.js";
 import { nativePngIconData } from "../../format.js";
 import { reloadThread } from "../../core/actions.js";
@@ -743,33 +743,13 @@ function peekWorkspaceOpenInTargets(context) {
   return null;
 }
 
-function raceOpenInSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const done = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener?.("abort", onAbort);
-      fn(value);
-    };
-    const onAbort = () => done(reject, Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    signal.addEventListener?.("abort", onAbort, { once: true });
-    Promise.resolve(promise).then(
-      v => done(resolve, v),
-      e => done(reject, e),
-    );
-  });
-}
-
 function createWorkspaceOpenInMenu(context, current) {
   const owns = expected => !!expected && current()?.key === expected.key;
   const fetchTargets = (signal, { reuseInFlight = false } = {}) => {
     if (!owns(context)) return Promise.reject(new Error("会话已变化，请重新打开菜单。"));
     const existing = reuseInFlight && context?.key ? workspaceOpenInTargetsInFlight.get(context.key) : null;
     if (existing && existing.epoch === workspaceOpenInCacheEpoch && !existing.signal?.aborted) {
-      return raceOpenInSignal(existing.promise, signal);
+      return awaitWithAbort(existing.promise, signal);
     }
     const epoch = workspaceOpenInCacheEpoch;
     const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };

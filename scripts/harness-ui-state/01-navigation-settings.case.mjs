@@ -920,6 +920,34 @@ test("远程会话原生页面校验回环地址、端口、授权有效期与 F
   );
 });
 
+test("copyRemoteText 按空值拦截与剪贴板成败分派反馈回调", async () => {
+  const cases = [
+    { value: "", shouldReject: false, copied: [], feedback: [] },
+    { value: "https://example.com", shouldReject: false, copied: ["https://example.com"], feedback: [true] },
+    { value: "secret-key", shouldReject: true, copied: ["secret-key"], feedback: [false] },
+  ];
+  for (const row of cases) {
+    const copied = [];
+    const feedback = [];
+    await withHarnessMocks(
+      mockModules(["api", "dialog"], {
+        clipboard: {
+          copyText: async text => {
+            copied.push(text);
+            if (row.shouldReject) throw new Error("clipboard denied");
+          },
+        },
+      }),
+      async loader => {
+        const { copyRemoteText } = await loader.importModule("features/remote-access.js");
+        await copyRemoteText(row.value, ok => feedback.push(ok));
+      },
+    );
+    assert.deepEqual(copied, row.copied);
+    assert.deepEqual(feedback, row.feedback);
+  }
+});
+
 test("独立客户端忽略历史远程登录标记，网页和 Android 保留密码登录要求", async () => {
   for (const native of [false, true]) {
     const values = new Map([["elves-auth-required", "1"]]);

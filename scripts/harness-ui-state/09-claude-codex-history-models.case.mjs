@@ -4265,6 +4265,37 @@ test("Claude 补齐多选显示不清除问答草稿，新问题和已提交状�
       request.id = request.params.nativeQuestion.id = "native-question-two";
       assert.notEqual(approvalStateMod.blockingApprovalIdentity("thread", request), identity);
       assert.equal(approvalStateMod.blockingApprovalDraft("thread", request).get("q"), undefined, "新问答不得串用旧草稿");
+
+      const normalizeCases = [
+        {
+          params: { questions: [{ id: "q1", multiSelect: true }] },
+          options: { stripNativeState: true },
+          expected: { questions: [{ id: "q1", multiSelect: true }] },
+        },
+        {
+          params: { nativeQuestion: { id: "nq", state: "waiting" } },
+          options: { stripNativeState: false },
+          expected: { nativeQuestion: { id: "nq", state: "waiting" } },
+        },
+        {
+          params: { nativeQuestion: { id: "nq", state: "waiting" } },
+          options: { stripNativeState: true },
+          expected: { nativeQuestion: { id: "nq" } },
+        },
+        {
+          params: { nativeQuestion: { id: "nq", state: "waiting" }, questions: [{ id: "q1", multiSelect: true }] },
+          options: { stripNativeState: false },
+          expected: { nativeQuestion: { id: "nq", state: "waiting" }, questions: [{ id: "q1" }] },
+        },
+        {
+          params: { nativeQuestion: { id: "nq", state: "waiting" }, questions: [{ id: "q1", multiSelect: true }] },
+          options: { stripNativeState: true },
+          expected: { nativeQuestion: { id: "nq" }, questions: [{ id: "q1" }] },
+        },
+      ];
+      for (const row of normalizeCases) {
+        assert.deepEqual(approvalStateMod.normalizeBlockingApprovalParams(row.params, row.options), row.expected);
+      }
     },
     { globals: createWindowGlobals(doc) },
   );

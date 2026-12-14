@@ -1,4 +1,4 @@
-# ARCH-R45：审批与异步问答请求数组按半区分区替换，唯一实现位于 assets/harness/features/approval-state.js。
+# ARCH-R45：审批与异步问答请求数组按半区分区替换及阻塞审批参数归一化，唯一实现位于 assets/harness/features/approval-state.js。
 id: js-lock-approval-state
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions)$
+        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions|normalizeBlockingApprovalParams)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions)$
+        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions|normalizeBlockingApprovalParams)$

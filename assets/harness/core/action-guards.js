@@ -525,6 +525,35 @@ function checkWritableEnvironment(s, options = {}) {
 }
 
 /**
+ * 校验发送、排队与运行中引导共用的提交前忙碌/附件/回执门禁，严格保持各动作既有的拦截顺序与错误码。
+ *
+ * @param {ActionGuardSnapshot} s
+ * @param {{ includeSettingsSaving?: boolean, includeAttachmentsLoading?: boolean }} [options]
+ * @returns {ActionGuardResult | null}
+ */
+function checkSubmissionBusyGuards(s, { includeSettingsSaving = false, includeAttachmentsLoading = false } = {}) {
+  if (s.busySending) {
+    return deny(ACTION_GUARD_CODES.BUSY, "正在发送中，请稍候");
+  }
+  if (s.busyStopping) {
+    return deny(ACTION_GUARD_CODES.STOPPING, "正在停止当前任务，请稍候");
+  }
+  if (includeSettingsSaving && s.permissionsSaving) {
+    return deny(ACTION_GUARD_CODES.PERMISSIONS_SAVING, "正在保存权限设置，请稍候");
+  }
+  if (includeSettingsSaving && s.fastSaving) {
+    return deny(ACTION_GUARD_CODES.FAST_SAVING, "正在保存 Fast 设置，请稍候");
+  }
+  if (includeAttachmentsLoading && s.attachmentsLoading) {
+    return deny(ACTION_GUARD_CODES.ATTACHMENTS_LOADING, "正在处理附件，请稍候");
+  }
+  if (s.pendingReceipt) {
+    return deny(ACTION_GUARD_CODES.PENDING_RECEIPT, "请先核对上次提交回执");
+  }
+  return null;
+}
+
+/**
  * 内部版本：校验设置/提交定时发送权限。
  * 架构意图（UI-010 单源约束）：
  * 定时发送本质是服务端持久化的未来预约投递，不立即消耗当前额度、不抢占运行中轮次或现有队列；
@@ -620,15 +649,8 @@ function checkSteerRunningTurn(s) {
   if (s.editingMessage || s.editingQueued || s.editingQueuedLoading) {
     return deny(ACTION_GUARD_CODES.EDITING, "请先完成消息或队列编辑");
   }
-  if (s.busySending) {
-    return deny(ACTION_GUARD_CODES.BUSY, "正在发送中，请稍候");
-  }
-  if (s.busyStopping) {
-    return deny(ACTION_GUARD_CODES.STOPPING, "正在停止当前任务，请稍候");
-  }
-  if (s.pendingReceipt) {
-    return deny(ACTION_GUARD_CODES.PENDING_RECEIPT, "请先核对上次提交回执");
-  }
+  const busyBlocked = checkSubmissionBusyGuards(s);
+  if (busyBlocked) return busyBlocked;
   if (s.requireDraftForSteer && !s.hasDraft) {
     return deny(ACTION_GUARD_CODES.EMPTY_DRAFT, "请输入要引导的内容");
   }
@@ -737,18 +759,8 @@ function checkQueueMessage(s) {
   if (s.scheduling) {
     return deny(ACTION_GUARD_CODES.SCHEDULE_MODE_CONFLICT, "定时发送消息不会立即进入普通队列");
   }
-  if (s.busySending) {
-    return deny(ACTION_GUARD_CODES.BUSY, "正在发送中，请稍候");
-  }
-  if (s.busyStopping) {
-    return deny(ACTION_GUARD_CODES.STOPPING, "正在停止当前任务，请稍候");
-  }
-  if (s.attachmentsLoading) {
-    return deny(ACTION_GUARD_CODES.ATTACHMENTS_LOADING, "正在处理附件，请稍候");
-  }
-  if (s.pendingReceipt) {
-    return deny(ACTION_GUARD_CODES.PENDING_RECEIPT, "请先核对上次提交回执");
-  }
+  const busyBlocked = checkSubmissionBusyGuards(s, { includeAttachmentsLoading: true });
+  if (busyBlocked) return busyBlocked;
   if (!s.hasDraft) {
     return deny(ACTION_GUARD_CODES.EMPTY_DRAFT, "请输入消息、引用或添加附件");
   }
@@ -779,24 +791,8 @@ function checkSendMessage(s) {
   if (s.editingQueued) {
     return deny(ACTION_GUARD_CODES.EDITING, "请先完成消息或队列编辑");
   }
-  if (s.busySending) {
-    return deny(ACTION_GUARD_CODES.BUSY, "正在发送中，请稍候");
-  }
-  if (s.busyStopping) {
-    return deny(ACTION_GUARD_CODES.STOPPING, "正在停止当前任务，请稍候");
-  }
-  if (s.permissionsSaving) {
-    return deny(ACTION_GUARD_CODES.PERMISSIONS_SAVING, "正在保存权限设置，请稍候");
-  }
-  if (s.fastSaving) {
-    return deny(ACTION_GUARD_CODES.FAST_SAVING, "正在保存 Fast 设置，请稍候");
-  }
-  if (s.attachmentsLoading) {
-    return deny(ACTION_GUARD_CODES.ATTACHMENTS_LOADING, "正在处理附件，请稍候");
-  }
-  if (s.pendingReceipt) {
-    return deny(ACTION_GUARD_CODES.PENDING_RECEIPT, "请先核对上次提交回执");
-  }
+  const busyBlocked = checkSubmissionBusyGuards(s, { includeSettingsSaving: true, includeAttachmentsLoading: true });
+  if (busyBlocked) return busyBlocked;
   if (s.backend === "claude" && !s.claudeModelsReady) {
     return deny(ACTION_GUARD_CODES.CLAUDE_MODELS_LOADING, "正在读取 Claude 模型目录，请稍候");
   }

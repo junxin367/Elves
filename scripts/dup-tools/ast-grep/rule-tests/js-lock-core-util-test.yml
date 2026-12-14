@@ -1,0 +1,15 @@
+id: js-lock-core-util
+valid:
+  - 'import { awaitWithAbort } from "../core/util.js";'
+  - 'const result = await awaitWithAbort(promise, signal);'
+  - 'const helper = { awaitWithAbort(promise) { return promise; } };'
+  - 'function awaitWithAbortTimeout(promise) { return promise; }'
+  - 'export { awaitWithAbortTimeout } from "./other.js";'
+invalid:
+  - 'function awaitWithAbort(promise, signal) { return promise; }'
+  - 'const awaitWithAbort = (promise, signal) => promise;'
+  - 'function raceOpenInSignal(promise, signal) { return promise; }'
+  - 'function raceWithAbortSignal(promise, signal) { return promise; }'
+  - 'export { awaitWithAbort } from "../core/util.js";'
+  - 'export { awaitWithAbort as raceOpenInSignal } from "../core/util.js";'
+  - 'export { helper as raceWithAbortSignal };'

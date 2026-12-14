@@ -80,6 +80,16 @@ export function patchFrpConfigWithAutoOrigin(config, patch, customPublicOrigin) 
   };
 }
 
+export async function copyRemoteText(value, onFeedback) {
+  if (!value) return;
+  try {
+    await copyText(value);
+    onFeedback?.(true);
+  } catch {
+    onFeedback?.(false);
+  }
+}
+
 export function remoteAccessValidation(settings) {
   if (!Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) {
     return "端口必须在 1–65535 之间。";
@@ -548,7 +558,7 @@ export function mountRemoteAccessPage(root) {
   const zrokUrlLabel = element("label", "", "固定公网地址");
   zrokUrlLabel.htmlFor = "remote-zrok-url";
   const zrokUrlRow = element("div", "remote-access-input-row remote-access-public-row");
-  const zrokUrlCopyButton = button("", "复制固定公网地址", () => void copyValue(zrokUrlInput.value), "remote-key-action");
+  const zrokUrlCopyButton = button("", "复制固定公网地址", () => void copyRemoteText(zrokUrlInput.value, statusCopyFeedback), "remote-key-action");
   zrokUrlCopyButton.append(icon("copy"));
   const { wrap: zrokUrlBox, input: zrokUrlInput } = createActionInput({
     id: "remote-zrok-url",
@@ -628,7 +638,7 @@ export function mountRemoteAccessPage(root) {
       primaryFeedback = null;
       render();
     },
-    onCopy: value => copyPrimaryValue(value),
+    onCopy: value => copyRemoteText(value, primaryCopyFeedback),
   });
   frpTokenField.append(frpTokenLabel, frpTokenControl.wrap);
 
@@ -671,7 +681,7 @@ export function mountRemoteAccessPage(root) {
   const frpOriginField = element("div", "remote-field remote-access-wide");
   const frpOriginLabel = element("label", "", "固定公网地址");
   frpOriginLabel.htmlFor = "remote-frp-url";
-  const frpOriginCopyButton = button("", "复制固定公网地址", () => void copyPrimaryValue(frpPublicOrigin(frpConfig)), "remote-key-action");
+  const frpOriginCopyButton = button("", "复制固定公网地址", () => void copyRemoteText(frpPublicOrigin(frpConfig), primaryCopyFeedback), "remote-key-action");
   frpOriginCopyButton.append(icon("copy"));
   const { wrap: frpOriginBox, input: frpOriginInput } = createActionInput({
     id: "remote-frp-url",
@@ -771,7 +781,7 @@ export function mountRemoteAccessPage(root) {
       ngrokToken = value;
       render();
     },
-    onCopy: value => copyValue(value),
+    onCopy: value => copyRemoteText(value, statusCopyFeedback),
   });
   const ngrokSaveButton = createButton({
     label: "保存并测试",
@@ -822,7 +832,7 @@ export function mountRemoteAccessPage(root) {
       keyValue = value;
       render();
     },
-    onCopy: value => copyValue(value),
+    onCopy: value => copyRemoteText(value, statusCopyFeedback),
   });
   const generateKeyButton = createButton({
     label: "生成",
@@ -859,28 +869,16 @@ export function mountRemoteAccessPage(root) {
     messageEl.hidden = !text;
   }
 
-  const copyValue = async value => {
-    if (!value) return;
-    try {
-      await copyText(value);
-      setStatusMessage("已复制到剪贴板");
-      notice("已复制到剪贴板");
-    } catch {
-      setStatusMessage("复制失败，请手动选择文本复制");
-      notice("复制失败，请手动选择文本复制", true);
-    }
+  const statusCopyFeedback = copied => {
+    const message = copied ? "已复制到剪贴板" : "复制失败，请手动选择文本复制";
+    setStatusMessage(message);
+    if (copied) notice(message);
+    else notice(message, true);
   };
 
-  const copyPrimaryValue = async value => {
-    if (!value) return;
-    try {
-      await copyText(value);
-      primaryFeedback = { text: "已复制到剪贴板。", kind: "success" };
-      render();
-    } catch {
-      primaryFeedback = { text: "复制失败，请手动选择文本复制。", kind: "error" };
-      render();
-    }
+  const primaryCopyFeedback = copied => {
+    primaryFeedback = copied ? { text: "已复制到剪贴板。", kind: "success" } : { text: "复制失败，请手动选择文本复制。", kind: "error" };
+    render();
   };
 
   function updatePolling() {

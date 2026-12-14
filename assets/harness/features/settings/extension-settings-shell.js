@@ -27,6 +27,7 @@ import { createSegmented } from "../../ui/segmented.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { installRichHoverTooltip } from "../../ui/tooltip.js";
 import { getConnected, session } from "../../core/state.js";
+import { awaitWithAbort } from "../../core/util.js";
 import { nativePngIconData } from "../../format.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
@@ -79,25 +80,6 @@ export function clearHotCache(store) {
   store.hotCacheEpoch += 1;
   store.inflightRead = null;
   store.hotCache = { scopeKey: "", loadedAt: 0, snapshot: null };
-}
-
-export function awaitWithAbort(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      val => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      err => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 export function startOrJoinSharedRead(store, scopeKey, startEpoch, resourcePriority) {

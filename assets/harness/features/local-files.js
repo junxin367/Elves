@@ -9,6 +9,7 @@ import { copyText } from "../ui/clipboard.js";
 import { activePopup, cancelPendingPopup, openDeferredPopup, openPopup } from "../ui/popup.js";
 import { readMainSessionState } from "../core/pane-registry.js";
 import { getPageLeaving, session } from "../core/state.js";
+import { awaitWithAbort } from "../core/util.js";
 import { buildWorkspaceTargetMenuDescriptors, inferWorkspaceTargetFallbackCapabilities, utf8ByteLength } from "../core/object-capabilities.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
@@ -503,30 +504,13 @@ export function peekFileMenuCapabilities(cacheKey) {
   return hit.value;
 }
 
-function raceWithAbortSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.resolve(null);
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = value => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener?.("abort", onAbort);
-      resolve(value);
-    };
-    const onAbort = () => finish(null);
-    signal.addEventListener?.("abort", onAbort, { once: true });
-    Promise.resolve(promise).then(finish, () => finish(null));
-  });
-}
-
 export async function probeFileMenuCapabilities(payload, { cacheKey = "", signal = null, ownerKey = "", requestedPath = "" } = {}) {
   if (session?.capabilities?.workspaceFileCapabilities !== true || !payload) return null;
   const cached = peekFileMenuCapabilities(cacheKey);
   if (cached) return cached;
   const existing = cacheKey ? fileMenuCapabilitiesInFlight.get(cacheKey) : null;
   if (existing && existing.epoch === fileMenuCapabilitiesEpoch && !existing.signal?.aborted) {
-    return raceWithAbortSignal(existing.promise, signal);
+    return awaitWithAbort(existing.promise, signal).catch(() => null);
   }
   const epoch = fileMenuCapabilitiesEpoch;
   // 无 signal 的预热请求可由随后到来的 contextmenu 无缝复用；

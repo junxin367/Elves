@@ -3,6 +3,7 @@ import { canonicalImageMime } from "../../assets/harness/attachments.js";
 import { abortError, notifyStreamOnlineIfNotGuarded, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
+import { awaitWithAbort } from "../../assets/harness/core/util.js";
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
 import { compareInlineAtoms, sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
@@ -214,7 +215,7 @@ const modules = {
       recoveryStore: { observe: async () => null },
     }),
   ],
-  util: ["core/util.js", () => ({ randomId: () => "id-1" })],
+  util: ["core/util.js", () => ({ randomId: () => "id-1", awaitWithAbort })],
   diagnostics: [
     "diagnostics.js",
     () => ({

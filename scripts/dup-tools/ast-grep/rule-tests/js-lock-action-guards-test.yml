@@ -16,3 +16,6 @@ invalid:
   - 'const sessionHasUnfinishedGoal = thread => Boolean(thread?.goal);'
   - 'export { hasThreadUnfinishedGoal } from "./core/action-guards.js";'
   - 'export { check as sessionHasUnfinishedGoal };'
+  - 'function checkSubmissionBusyGuards(s) { return null; }'
+  - 'const checkSubmissionBusyGuards = s => null;'
+  - 'export { checkSubmissionBusyGuards } from "./core/action-guards.js";'

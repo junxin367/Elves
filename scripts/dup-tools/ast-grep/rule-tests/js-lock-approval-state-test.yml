@@ -14,3 +14,5 @@ invalid:
   - 'export { replaceApprovalRequests } from "./approval-state.js";'
   - 'export { replaceApprovalRequests as replaceBlockingRequests } from "./approval-state.js";'
   - 'export { replaceApprovalRequests as replaceAsyncQuestions } from "./approval-state.js";'
+  - 'function normalizeBlockingApprovalParams(params) { return params; }'
+  - 'export { normalizeBlockingApprovalParams } from "./approval-state.js";'

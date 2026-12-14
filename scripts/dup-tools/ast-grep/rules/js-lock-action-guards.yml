@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39 / ARCH-R45：后端标识归一化与未完成目标判定，唯一实现位于 assets/harness/core/action-guards.js。
+# ARCH-R26 / ARCH-R39 / ARCH-R45：后端标识归一化、未完成目标判定与提交前忙碌门禁，唯一实现位于 assets/harness/core/action-guards.js。
 id: js-lock-action-guards
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(normalizeBackend|hasThreadUnfinishedGoal|sessionHasUnfinishedGoal)$
+        regex: ^(normalizeBackend|hasThreadUnfinishedGoal|sessionHasUnfinishedGoal|checkSubmissionBusyGuards)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(normalizeBackend|hasThreadUnfinishedGoal|sessionHasUnfinishedGoal)$
+        regex: ^(normalizeBackend|hasThreadUnfinishedGoal|sessionHasUnfinishedGoal|checkSubmissionBusyGuards)$
