@@ -203,7 +203,7 @@ fn bound_diagnostic_line(event: &str, line: String) -> String {
         pid: std::process::id(),
         event: "diagnostic_log.entry_too_large".to_string(),
         detail: json!({
-            "original_event": truncate_for_diagnostic_summary(event, 1024),
+            "original_event": crate::truncate_to_utf8_byte_limit(event, 1024),
             "original_bytes": line.len()
         }),
     };
@@ -215,18 +215,6 @@ fn bound_diagnostic_line(event: &str, line: String) -> String {
             line.len()
         )
     })
-}
-
-fn truncate_for_diagnostic_summary(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 fn start_log_writer() -> SyncSender<LogWrite> {

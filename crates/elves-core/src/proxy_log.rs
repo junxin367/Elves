@@ -404,7 +404,7 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
             response_truncated: record.response_truncated,
             error: error
                 .as_deref()
-                .map(|error| truncate_to_utf8_byte_limit(error, MAX_SUMMARY_ERROR_BYTES)),
+                .map(|error| crate::truncate_to_utf8_byte_limit(error, MAX_SUMMARY_ERROR_BYTES)),
         }
     }
 }
@@ -693,7 +693,7 @@ impl UpstreamResponseModelObserver {
                 .and_then(|error| error.get("message"))
                 .or_else(|| response.get("message"))
                 .and_then(Value::as_str)
-                .map(|message| truncate_to_utf8_byte_limit(message, MAX_SUMMARY_ERROR_BYTES))
+                .map(|message| crate::truncate_to_utf8_byte_limit(message, MAX_SUMMARY_ERROR_BYTES))
                 .or_else(|| Some("上游返回失败".to_string()));
         } else if matches!(
             event_type,
@@ -1907,7 +1907,7 @@ fn trim_old_request_bodies(path: &Path, summaries: &[ProxyRequestSummary], budge
                 return Ok(false);
             }
             record.request_body =
-                truncate_to_utf8_byte_limit(&record.request_body, OLD_REQUEST_BODY_BYTES)
+                crate::truncate_to_utf8_byte_limit(&record.request_body, OLD_REQUEST_BODY_BYTES)
                     + OLD_REQUEST_BODY_MARKER;
             let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
             crate::settings::atomic_write(&detail_record_path(path, &record.id), line.as_bytes())
@@ -1987,8 +1987,10 @@ fn serialize_record_for_log(record: &ProxyRequestRecord) -> serde_json::Result<S
         .min(record.response_body.len());
 
     loop {
-        trimmed.request_body = truncate_to_utf8_byte_limit(&record.request_body, request_budget);
-        trimmed.response_body = truncate_to_utf8_byte_limit(&record.response_body, response_budget);
+        trimmed.request_body =
+            crate::truncate_to_utf8_byte_limit(&record.request_body, request_budget);
+        trimmed.response_body =
+            crate::truncate_to_utf8_byte_limit(&record.response_body, response_budget);
         trimmed.response_truncated = true;
         trimmed.response_captured_bytes = Some(trimmed.response_body.len());
 
@@ -2005,18 +2007,6 @@ fn serialize_record_for_log(record: &ProxyRequestRecord) -> serde_json::Result<S
             return Ok(line);
         }
     }
-}
-
-fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
 }
 
 fn find_reasoning_tokens(value: &Value) -> Option<u64> {

@@ -12,6 +12,9 @@ valid:
   - 'fn created_at() -> u64 { elves_core::unix_now_seconds() }'
   - 'use elves_core::unix_now_seconds;'
   - 'fn unix_now_seconds_label() -> u64 { 0 }'
+  - 'fn clip(text: &str) -> String { elves_core::truncate_to_utf8_byte_limit(text, 16) }'
+  - 'use elves_core::truncate_to_utf8_byte_limit;'
+  - 'fn truncate_to_utf8_byte_limit_label() -> String { String::new() }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -22,3 +25,6 @@ invalid:
   - 'pub fn file_modified_time(path: &std::path::Path) -> Option<std::time::SystemTime> { None }'
   - 'fn unix_now_seconds() -> u64 { 0 }'
   - 'pub fn unix_now_seconds() -> u64 { 0 }'
+  - 'fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String { String::new() }'
+  - 'pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String { String::new() }'
+  - 'fn truncate_for_diagnostic_summary(text: &str, max_bytes: usize) -> String { String::new() }'

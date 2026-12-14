@@ -83,6 +83,19 @@ pub fn file_modified_time(path: &std::path::Path) -> Option<SystemTime> {
         .and_then(|metadata| metadata.modified().ok())
 }
 
+/// 按最大字节数 `max_bytes` 截断 UTF-8 字符串；若截断点落在多字节字符中间，则向左回退至最近的 UTF-8 字符边界。
+pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -106,7 +119,8 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex, unix_now_seconds,
+        file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex,
+        truncate_to_utf8_byte_limit, unix_now_seconds,
     };
     use std::io;
 
@@ -162,5 +176,44 @@ mod common_util_tests {
 
         assert_eq!(file_modified_time(&existing), Some(expected));
         assert_eq!(file_modified_time(&dir.path().join("missing.txt")), None);
+    }
+
+    #[test]
+    fn truncate_to_utf8_byte_limit_preserves_utf8_boundaries() {
+        assert_eq!(truncate_to_utf8_byte_limit("", 0), "");
+        assert_eq!(truncate_to_utf8_byte_limit("", 16), "");
+
+        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 0), "");
+        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 3), "abc");
+        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 6), "abcdef");
+        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 10), "abcdef");
+
+        // 中文字符各占 3 字节：'a'(1) + '你'(3) + '好'(3) = 7 字节。
+        assert_eq!(truncate_to_utf8_byte_limit("你好", 0), "");
+        assert_eq!(truncate_to_utf8_byte_limit("你好", 1), "");
+        assert_eq!(truncate_to_utf8_byte_limit("你好", 2), "");
+        assert_eq!(truncate_to_utf8_byte_limit("你好", 3), "你");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 1), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 2), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 3), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 4), "a你");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 5), "a你");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 6), "a你");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 7), "a你好");
+        assert_eq!(truncate_to_utf8_byte_limit("a你好", 12), "a你好");
+
+        // emoji 占 4 字节：'a'(1) + '😀'(4) + 'b'(1) = 6 字节。
+        assert_eq!(truncate_to_utf8_byte_limit("😀", 0), "");
+        assert_eq!(truncate_to_utf8_byte_limit("😀", 1), "");
+        assert_eq!(truncate_to_utf8_byte_limit("😀", 2), "");
+        assert_eq!(truncate_to_utf8_byte_limit("😀", 3), "");
+        assert_eq!(truncate_to_utf8_byte_limit("😀", 4), "😀");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 1), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 2), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 3), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 4), "a");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 5), "a😀");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 6), "a😀b");
+        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 10), "a😀b");
     }
 }
