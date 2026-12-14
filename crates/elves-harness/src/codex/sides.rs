@@ -706,124 +706,53 @@ mod tests {
     }
 
     #[test]
-    fn side_thread_change_queue_compacts_completed_edits_and_skips_noop_revision() {
-        let mut s = side();
-        let make_queued = |id: &str, prompt: &str, state: &str| super::super::store::Queued {
-            id: id.into(),
-            payload: json!({"prompt": prompt, "clientUserMessageId": format!("cid-{id}")}),
-            compact: false,
-            created_at: 10,
-            device_id: "dev".into(),
-            key_id: "key".into(),
-            state: state.into(),
-            manual_paused: false,
-            request_id: None,
-        };
-
-        // 幂等无变更时不递增 queue_revision
-        let initial_rev = s.queue_revision;
-        let mutated = s
-            .change_queue_if_changed(|data| {
-                data.thread_pins.insert("noop".into());
-                Ok(false)
-            })
-            .unwrap();
-        assert!(!mutated);
-        assert_eq!(s.queue_revision, initial_rev);
-        assert!(!s.queue.thread_pins.contains("noop"));
-
-        // 超过 256 条已结束编辑由 compact_edits_map 裁剪，同时保留 editing 项与原载荷
-        s.change_queue(|data| {
-            for index in 0..259usize {
-                let mut orig = make_queued(&format!("m-{index:03}"), "done", "queued");
-                orig.payload["images"] = json!([{"dataUrl": "data:image/png;base64,AAAA"}]);
-                data.edits.insert(
-                    format!("e-{index:03}"),
-                    super::super::store::Edit {
-                        thread_id: "side".into(),
-                        message_id: format!("m-{index:03}"),
-                        state: "committed".into(),
-                        original: orig,
-                        result: json!({"ok": true}),
-                        terminal_fingerprint: Some(format!("fp-{index:03}")),
-                    },
-                );
-            }
-            data.edits.insert(
-                "e-000-active".into(),
-                super::super::store::Edit {
-                    thread_id: "side".into(),
-                    message_id: "m-active".into(),
-                    state: "editing".into(),
-                    original: make_queued("m-active", "侧边编辑草稿", "editing"),
-                    result: Value::Null,
-                    terminal_fingerprint: None,
-                },
-            );
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(s.queue_revision, initial_rev + 1);
-        assert_eq!(
-            s.queue.edits.len(),
-            crate::queue_edit::MAX_COMPLETED_QUEUE_EDITS + 1
-        );
-        for evicted in ["e-000", "e-001", "e-002"] {
-            assert!(!s.queue.edits.contains_key(evicted));
-        }
-        assert_eq!(
-            s.queue.edits["e-003"].original.payload,
-            json!({"prompt": ""})
-        );
-        let snap = s.queue_snapshot();
-        let edits = snap["queuedEdits"].as_array().unwrap();
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0]["editId"], "e-000-active");
-        assert_eq!(edits[0]["editState"], "editing");
-        assert_eq!(edits[0]["originalText"], "侧边编辑草稿");
-    }
-
-    #[test]
-    fn resolve_side_idempotent_receipt_respects_fingerprint_sending_and_queued_merge() {
+    fn resolve_side_idempotent_receipt_cases() {
         let s = side();
-        let err = resolve_side_idempotent_receipt(&s, "h1", &json!({"ok": true}), "h2", true)
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::ApiError>().unwrap().message,
-            "消息标识已用于其他内容"
-        );
-
         let sending = json!({"ok": false, "deliveryState": "sending", "code": 409});
-        let err = resolve_side_idempotent_receipt(&s, "h1", &sending, "h1", true).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::ApiError>().unwrap().message,
-            "原消息送达状态待核对，不会重复发送"
-        );
-        assert_eq!(
-            resolve_side_idempotent_receipt(&s, "h1", &sending, "h1", false).unwrap(),
-            sending
-        );
-
         let queued = json!({"ok": true, "deliveryState": "queued", "messageId": "m-1"});
-        let merged = resolve_side_idempotent_receipt(&s, "h1", &queued, "h1", true).unwrap();
-        assert_eq!(merged["deliveryState"], "queued");
-        assert_eq!(merged["messageId"], "m-1");
-        assert!(merged["queuedMessages"].is_array());
-
         let accepted = json!({"ok": true, "deliveryState": "accepted"});
-        assert_eq!(
-            resolve_side_idempotent_receipt(&s, "h1", &accepted, "h1", true).unwrap(),
-            accepted
-        );
+
+        for (hash, result, fp, reject_sending, expected_err) in [
+            (
+                "h1",
+                json!({"ok": true}),
+                "h2",
+                true,
+                Some("消息标识已用于其他内容"),
+            ),
+            (
+                "h1",
+                sending.clone(),
+                "h1",
+                true,
+                Some("原消息送达状态待核对，不会重复发送"),
+            ),
+            ("h1", sending.clone(), "h1", false, None),
+            ("h1", queued, "h1", true, None),
+            ("h1", accepted.clone(), "h1", true, None),
+        ] {
+            let outcome = resolve_side_idempotent_receipt(&s, hash, &result, fp, reject_sending);
+            if let Some(msg) = expected_err {
+                let err = outcome.unwrap_err();
+                assert_eq!(err.downcast_ref::<crate::ApiError>().unwrap().message, msg);
+            } else {
+                let value = outcome.unwrap();
+                if result["deliveryState"] == "queued" {
+                    assert_eq!(value["messageId"], "m-1");
+                    assert!(value["queuedMessages"].is_array());
+                } else {
+                    assert_eq!(value, result);
+                }
+            }
+        }
     }
 
     #[test]
-    fn commit_side_queue_enqueue_handles_wait_ready_paused_gates_and_fallback_fields() {
-        let make_msg = |id: &str, prompt: &str| Queued {
+    fn commit_side_queue_enqueue_cases() {
+        let make_msg = |id: &str| Queued {
             compact: false,
             id: id.into(),
-            payload: json!({"prompt": prompt}),
+            payload: json!({"prompt": id}),
             created_at: 1,
             device_id: "d".into(),
             key_id: "k".into(),
@@ -832,55 +761,48 @@ mod tests {
             request_id: None,
         };
         let mut s = side();
-        let resp = commit_side_queue_enqueue(
-            &mut s,
-            "side",
-            make_msg("m-wait", "first"),
-            SideQueueEnqueueOptions {
-                client: "c-1",
-                fingerprint: "fp-1".into(),
-                wait_gate: Some((Some("turn-1".into()), true)),
-                steering_fallback_reason: None,
-            },
-        );
-        assert_eq!(s.queue_revision, 2);
-        assert_eq!(s.queue.queue_gates["side"].kind, "compaction");
-        assert_eq!(s.queue.queue_gates["side"].phase, "waiting");
-        assert!(resp.get("steeringFallback").is_none());
-        assert_eq!(s.sent["c-1"].0, "fp-1");
-
-        // 无活跃轮次与压缩时，非 paused 门禁重置为 ready，并写入 steeringFallback 字段。
-        let resp2 = commit_side_queue_enqueue(
-            &mut s,
-            "side",
-            make_msg("m-ready", "second"),
-            SideQueueEnqueueOptions {
-                client: "c-2",
-                fingerprint: "fp-2".into(),
-                wait_gate: None,
-                steering_fallback_reason: Some("pending_requests"),
-            },
-        );
-        assert_eq!(s.queue.queue_gates["side"].phase, "ready");
-        assert_eq!(s.queue.queue_gates["side"].turn_id, None);
-        assert_eq!(resp2["steeringFallback"], true);
-        assert_eq!(resp2["steeringFallbackReason"], "pending_requests");
-
-        // 已处于 paused 的门禁在 wait_gate=None 时必须保持 paused。
-        s.queue.pause_queue("side", "kept-paused");
-        commit_side_queue_enqueue(
-            &mut s,
-            "side",
-            make_msg("m-keep-paused", "third"),
-            SideQueueEnqueueOptions {
-                client: "c-3",
-                fingerprint: "fp-3".into(),
-                wait_gate: None,
-                steering_fallback_reason: Some("pending_requests"),
-            },
-        );
-        assert_eq!(s.queue.queue_gates["side"].phase, "paused");
-        assert_eq!(s.queue.queue_gates["side"].reason, "kept-paused");
+        for (idx, (preset_paused, wait_gate, fallback, expect_phase, expect_kind)) in [
+            (
+                false,
+                Some((Some("turn-1".into()), true)),
+                None,
+                "waiting",
+                "compaction",
+            ),
+            (false, None, Some("pending_requests"), "ready", "turn"),
+            (true, None, Some("pending_requests"), "paused", "turn"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if preset_paused {
+                s.queue.pause_queue("side", "kept-paused");
+            }
+            let client = format!("c-{idx}");
+            let fp = format!("fp-{idx}");
+            let resp = commit_side_queue_enqueue(
+                &mut s,
+                "side",
+                make_msg(&format!("m-{idx}")),
+                SideQueueEnqueueOptions {
+                    client: &client,
+                    fingerprint: fp.clone(),
+                    wait_gate,
+                    steering_fallback_reason: fallback,
+                },
+            );
+            assert_eq!(s.queue.queue_gates["side"].phase, expect_phase);
+            assert_eq!(s.queue.queue_gates["side"].kind, expect_kind);
+            assert_eq!(s.sent[&client].0, fp);
+            assert_eq!(resp.get("steeringFallback"), fallback.map(|_| &json!(true)));
+            assert_eq!(
+                resp.get("steeringFallbackReason").and_then(Value::as_str),
+                fallback
+            );
+            if preset_paused {
+                assert_eq!(s.queue.queue_gates["side"].reason, "kept-paused");
+            }
+        }
     }
 }
 

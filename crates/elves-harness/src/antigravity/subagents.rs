@@ -3342,155 +3342,94 @@ mod tests;
 mod unit_tests {
     use super::*;
 
-    fn sample_unbound_card(accepted: bool) -> Value {
-        let mut item = json!({
-            "id": "tool-1",
-            "type": "collabAgentToolCall",
-            "source": "antigravity",
-            "status": "inProgress",
-            "displayName": "Explorer",
-            "arguments": { "Prompt": "check codebase layout" }
-        });
-        if accepted {
-            item["_agySpawnAccepted"] = json!(true);
+    #[test]
+    fn turns_have_unbound_subagent_cards_cases() {
+        let make_turn = |id: &str, accepted: bool, inherited: bool| {
+            let mut card = json!({
+                "id": "tool-1",
+                "type": "collabAgentToolCall",
+                "source": "antigravity",
+                "status": "inProgress",
+                "displayName": "Explorer",
+                "arguments": { "Prompt": "check codebase layout" }
+            });
+            if accepted {
+                card["_agySpawnAccepted"] = json!(true);
+            }
+            let mut turn = json!({ "id": id, "status": "inProgress", "items": [card] });
+            if inherited {
+                turn["_agyInheritedHistory"] = json!(true);
+            }
+            turn
+        };
+
+        for (id, accepted, inherited, active_turn_id, expected) in [
+            ("turn-active", false, false, None, true),
+            ("turn-active", false, false, Some("turn-active"), false),
+            ("turn-active", false, false, Some("turn-other"), true),
+            ("turn-active", true, false, Some("turn-active"), true),
+            ("turn-inherited", true, true, None, false),
+            ("turn-inherited", true, true, Some("turn-inherited"), false),
+        ] {
+            let turn = make_turn(id, accepted, inherited);
+            assert_eq!(
+                turns_have_unbound_subagent_cards(&[turn], active_turn_id),
+                expected
+            );
         }
-        item
     }
 
     #[test]
-    fn turns_have_unbound_subagent_cards_respects_active_turn_filter_and_inheritance() {
-        let active_unaccepted = json!({
-            "id": "turn-active",
-            "status": "inProgress",
-            "items": [sample_unbound_card(false)]
-        });
-        let active_accepted = json!({
-            "id": "turn-active",
-            "status": "inProgress",
-            "items": [sample_unbound_card(true)]
-        });
-        let inherited = json!({
-            "id": "turn-inherited",
-            "_agyInheritedHistory": true,
-            "items": [sample_unbound_card(true)]
-        });
-
-        // 1) active_turn_id = None：即使处于活跃轮且尚未受理也命中
-        assert!(turns_have_unbound_subagent_cards(
-            &[active_unaccepted.clone()],
-            None
-        ));
-        // 2) active_turn_id = Some("turn-active")：未受理的活跃卡片跳过，已受理的命中，非活跃轮次命中
-        assert!(!turns_have_unbound_subagent_cards(
-            &[active_unaccepted.clone()],
-            Some("turn-active")
-        ));
-        assert!(turns_have_unbound_subagent_cards(
-            &[active_unaccepted],
-            Some("turn-other")
-        ));
-        assert!(turns_have_unbound_subagent_cards(
-            &[active_accepted],
-            Some("turn-active")
-        ));
-        // 3) 继承历史轮次始终忽略
-        assert!(!turns_have_unbound_subagent_cards(
-            &[inherited.clone()],
-            None
-        ));
-        assert!(!turns_have_unbound_subagent_cards(
-            &[inherited],
-            Some("turn-inherited")
-        ));
-    }
-
-    #[test]
-    fn bind_matching_subagent_candidates_picks_nearest_and_updates_occupancy_across_passes() {
-        let card_a = SubagentCardMeta {
+    fn bind_matching_subagent_candidates_cases() {
+        let make_card = |item_idx: usize, text: &str| SubagentCardMeta {
             turn_idx: 0,
-            item_idx: 0,
+            item_idx,
             display_name: "Explorer".into(),
             role: "explorer".into(),
             type_name: "agent".into(),
             requested_model: String::new(),
             prompt: "inspect subagent lifecycle carefully".into(),
-            user_texts: vec!["排查子代理".into()],
+            user_texts: vec![text.into()],
             turn_started_at_ms: 1_000,
             item_spawn_completed_at_ms: 10_000,
         };
-        let card_b = SubagentCardMeta {
-            turn_idx: 0,
-            item_idx: 1,
+        let make_cand = |native_id: &str, completed_at_ms: u64| SubagentSpawnCandidate {
+            native_id: native_id.into(),
             display_name: "Explorer".into(),
             role: "explorer".into(),
             type_name: "agent".into(),
             requested_model: String::new(),
-            prompt: "inspect subagent lifecycle carefully".into(),
-            user_texts: vec!["不同轮次文本".into()],
+            prompt_raw: "inspect subagent lifecycle carefully".into(),
+            turn_user_texts: vec!["排查子代理".into()],
             turn_started_at_ms: 1_000,
-            item_spawn_completed_at_ms: 10_000,
+            completed_at_ms: Some(completed_at_ms),
+            display_status: "completed".into(),
         };
-        let candidates = vec![
-            SubagentSpawnCandidate {
-                native_id: "sub-far".into(),
-                display_name: "Explorer".into(),
-                role: "explorer".into(),
-                type_name: "agent".into(),
-                requested_model: String::new(),
-                prompt_raw: "inspect subagent lifecycle carefully".into(),
-                turn_user_texts: vec!["排查子代理".into()],
-                turn_started_at_ms: 1_000,
-                completed_at_ms: Some(15_000),
-                display_status: "completed".into(),
-            },
-            SubagentSpawnCandidate {
-                native_id: "sub-near".into(),
-                display_name: "Explorer".into(),
-                role: "explorer".into(),
-                type_name: "agent".into(),
-                requested_model: String::new(),
-                prompt_raw: "inspect subagent lifecycle carefully".into(),
-                turn_user_texts: vec!["排查子代理".into()],
-                turn_started_at_ms: 1_000,
-                completed_at_ms: Some(10_200),
-                display_status: "completed".into(),
-            },
-        ];
-        let unbound = vec![card_a, card_b];
+        let unbound = vec![make_card(0, "排查子代理"), make_card(1, "不同轮次文本")];
+        let candidates = vec![make_cand("sub-far", 15_000), make_cand("sub-near", 10_200)];
         let mut used_candidates = vec![false; candidates.len()];
         let mut used_native_ids = HashSet::new();
         let mut assigned = vec![None; unbound.len()];
 
-        // 第一阶段：严格要求用户输入一致，card_a 命中更近的 sub-near（idx 1），card_b 暂不命中
-        bind_matching_subagent_candidates(
-            &unbound,
-            &candidates,
-            &mut used_candidates,
-            &mut used_native_ids,
-            &mut assigned,
-            |card, cand, pm, dist| {
-                matches!(pm, PromptMatch::Exact)
-                    && card.user_texts == cand.turn_user_texts
-                    && dist.is_some_and(|d| d <= 120_000)
-            },
-        );
-        assert_eq!(assigned, vec![Some(1), None]);
-        assert_eq!(used_candidates, vec![false, true]);
-        assert!(used_native_ids.contains("sub-near"));
-
-        // 第二阶段：放宽文本条件，已分配的 card_a 保持 idx 1，card_b 跳过已占用的 sub-near 并绑定 sub-far（idx 0）
-        bind_matching_subagent_candidates(
-            &unbound,
-            &candidates,
-            &mut used_candidates,
-            &mut used_native_ids,
-            &mut assigned,
-            |_card, _cand, pm, dist| {
-                matches!(pm, PromptMatch::Exact) && dist.is_some_and(|d| d <= 120_000)
-            },
-        );
-        assert_eq!(assigned, vec![Some(1), Some(0)]);
+        for (require_user_text, expect_assigned, expect_native) in [
+            (true, vec![Some(1), None], "sub-near"),
+            (false, vec![Some(1), Some(0)], "sub-far"),
+        ] {
+            bind_matching_subagent_candidates(
+                &unbound,
+                &candidates,
+                &mut used_candidates,
+                &mut used_native_ids,
+                &mut assigned,
+                |card, cand, pm, dist| {
+                    matches!(pm, PromptMatch::Exact)
+                        && (!require_user_text || card.user_texts == cand.turn_user_texts)
+                        && dist.is_some_and(|d| d <= 120_000)
+                },
+            );
+            assert_eq!(assigned, expect_assigned);
+            assert!(used_native_ids.contains(expect_native));
+        }
         assert_eq!(used_candidates, vec![true, true]);
-        assert!(used_native_ids.contains("sub-far"));
     }
 }

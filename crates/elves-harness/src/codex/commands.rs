@@ -665,63 +665,69 @@ mod timing_tests {
         );
     }
 
-    #[test]
-    fn apply_direct_dispatch_commit_handles_accepted_deferred_not_sent_and_unknown_outcomes() {
-        let make = |id: &str, state: &str, payload: Value| Queued {
+    fn sample_queued(id: &str, state: &str, payload: Value, manual_paused: bool) -> Queued {
+        Queued {
             compact: false,
             id: id.into(),
             payload,
             created_at: 1,
-            device_id: "device".into(),
-            key_id: "key".into(),
+            device_id: "d".into(),
+            key_id: "k".into(),
             state: state.into(),
-            manual_paused: false,
+            manual_paused,
             request_id: None,
-        };
+        }
+    }
 
-        // 1) Ok(Some(response))：写入 sent 回执并从队列移除直发占位项。
+    #[test]
+    fn apply_direct_dispatch_commit_cases() {
+        // 1) Ok(Some)：写回执并移除占位
         let mut data = Data::default();
-        let msg = make(
+        let ok_msg = sample_queued(
             "m-ok",
             "direct-sending",
             json!({"prompt": "hi", "clientUserMessageId": "c-ok"}),
+            false,
         );
-        data.queues.insert("t1".into(), vec![msg.clone()]);
-        let response = json!({"ok": true, "turnId": "turn-1"});
+        data.queues.insert("t1".into(), vec![ok_msg.clone()]);
+        let resp = json!({"ok": true, "turnId": "turn-1"});
         apply_direct_dispatch_commit(
             &mut data,
             "t1",
-            &msg,
-            &Ok(Some(response.clone())),
+            &ok_msg,
+            &Ok(Some(resp.clone())),
             true,
             None,
         );
         assert!(data.queues["t1"].is_empty());
-        assert_eq!(data.sent.get("t1:c-ok"), Some(&response));
+        assert_eq!(data.sent.get("t1:c-ok"), Some(&resp));
 
-        // 2) Ok(None)：降级为 queued、按锚点重排并写入 queue_gates 等待状态。
+        // 2) Ok(None)：降级 queued、按锚点重排并写等待门禁
         let mut data = Data::default();
-        let first = make(
-            "m-first",
-            "queued",
-            json!({"prompt": "first", "clientUserMessageId": "c-1"}),
-        );
-        let second = make(
-            "m-second",
-            "queued",
-            json!({"prompt": "second", "clientUserMessageId": "c-2"}),
-        );
-        let deferred = make(
+        let deferred = sample_queued(
             "m-def",
             "direct-sending",
-            json!({
-                "prompt": "between",
-                "clientUserMessageId": "c-def",
-                "queueInsertBeforeIds": ["m-second"]
-            }),
+            json!({"prompt": "between", "clientUserMessageId": "c-def", "queueInsertBeforeIds": ["m-2"]}),
+            false,
         );
-        data.queues
-            .insert("t1".into(), vec![first, second, deferred.clone()]);
+        data.queues.insert(
+            "t1".into(),
+            vec![
+                sample_queued(
+                    "m-1",
+                    "queued",
+                    json!({"prompt": "1", "clientUserMessageId": "c-1"}),
+                    false,
+                ),
+                sample_queued(
+                    "m-2",
+                    "queued",
+                    json!({"prompt": "2", "clientUserMessageId": "c-2"}),
+                    false,
+                ),
+                deferred.clone(),
+            ],
+        );
         apply_direct_dispatch_commit(
             &mut data,
             "t1",
@@ -730,98 +736,52 @@ mod timing_tests {
             false,
             Some((Some("turn-comp".into()), true)),
         );
+        let order: Vec<_> = data.queues["t1"]
+            .iter()
+            .map(|q| (q.id.as_str(), q.state.as_str()))
+            .collect();
         assert_eq!(
-            data.queues["t1"]
-                .iter()
-                .map(|q| (q.id.as_str(), q.state.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("m-first", "queued"),
-                ("m-def", "queued"),
-                ("m-second", "queued"),
-            ]
+            order,
+            vec![("m-1", "queued"), ("m-def", "queued"), ("m-2", "queued")]
         );
         assert_eq!(data.queue_gates["t1"].kind, "compaction");
         assert_eq!(data.queue_gates["t1"].phase, "waiting");
         assert_eq!(data.queue_gates["t1"].turn_id.as_deref(), Some("turn-comp"));
 
-        // 3) Err + !attempted 或明确未发出（ApiError / DispatchFailure::unwritten）：直接移除占位项。
-        let mut data = Data::default();
-        let m_unattempted = make(
-            "m-unattempted",
-            "direct-sending",
-            json!({"prompt": "a", "clientUserMessageId": "c-a"}),
-        );
-        let m_not_sent = make(
-            "m-not-sent",
-            "direct-sending",
-            json!({"prompt": "b", "clientUserMessageId": "c-b"}),
-        );
-        let m_unknown = make(
-            "m-unknown",
-            "direct-sending",
-            json!({"prompt": "c", "clientUserMessageId": "c-c"}),
-        );
-        data.queues.insert(
-            "t1".into(),
-            vec![m_unattempted.clone(), m_not_sent.clone(), m_unknown.clone()],
-        );
-        apply_direct_dispatch_commit(
-            &mut data,
-            "t1",
-            &m_unattempted,
-            &Err(anyhow::anyhow!("failed before dispatch")),
-            false,
-            None,
-        );
-        apply_direct_dispatch_commit(
-            &mut data,
-            "t1",
-            &m_not_sent,
-            &Err(crate::ApiError::new(409, "rejected").into()),
-            true,
-            None,
-        );
-        // 4) Err + attempted 且结果未知：保留为 direct-unknown 保护项。
-        apply_direct_dispatch_commit(
-            &mut data,
-            "t1",
-            &m_unknown,
-            &Err(anyhow::anyhow!("connection dropped after write")),
-            true,
-            None,
-        );
-        assert_eq!(
-            data.queues["t1"]
-                .iter()
-                .map(|q| (q.id.as_str(), q.state.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("m-unknown", "direct-unknown")]
-        );
+        // 3) Err：!attempted / 明确未发 -> 移除；attempted 且未知 -> direct-unknown
+        for (attempted, err, expect_state) in [
+            (false, anyhow::anyhow!("pre-dispatch"), None),
+            (true, crate::ApiError::new(409, "rejected").into(), None),
+            (
+                true,
+                anyhow::anyhow!("eof after write"),
+                Some("direct-unknown"),
+            ),
+        ] {
+            let mut data = Data::default();
+            let msg = sample_queued(
+                "m",
+                "direct-sending",
+                json!({"prompt": "x", "clientUserMessageId": "c"}),
+                false,
+            );
+            data.queues.insert("t1".into(), vec![msg.clone()]);
+            apply_direct_dispatch_commit(&mut data, "t1", &msg, &Err(err), attempted, None);
+            let actual = data.queues["t1"].first().map(|q| q.state.as_str());
+            assert_eq!(actual, expect_state);
+        }
     }
 
     #[test]
-    fn commit_queued_dispatch_outcome_records_sent_hash_and_pauses_with_given_reason() {
-        let new_item = |id: &str, prompt: &str, client: &str| Queued {
-            compact: false,
-            id: id.into(),
-            payload: json!({"prompt": prompt, "clientUserMessageId": client}),
-            created_at: 1,
-            device_id: "d".into(),
-            key_id: "k".into(),
-            state: "sending".into(),
-            manual_paused: true,
-            request_id: None,
-        };
+    fn commit_queued_dispatch_outcome_cases() {
         let mut data = Data::default();
-        let ok_msg = new_item("m-ok", "hello", "c-ok");
-        let paused_msg = new_item("m-paused", "not-sent", "c-p");
-        let unknown_msg = new_item("m-unk", "dropped", "c-u");
-        data.queues.insert(
-            "t1".into(),
-            vec![ok_msg.clone(), paused_msg.clone(), unknown_msg.clone()],
+        let ok_msg = sample_queued(
+            "m-ok",
+            "sending",
+            json!({"prompt": "ok", "clientUserMessageId": "c-ok"}),
+            true,
         );
-
+        data.queues.insert("t1".into(), vec![ok_msg.clone()]);
         let resp = json!({"ok": true, "turnId": "turn-1"});
         commit_queued_dispatch_outcome(&mut data, "t1", &ok_msg, &Ok(resp.clone()), "unused");
         let key = sent_key("t1", &ok_msg.payload);
@@ -830,35 +790,34 @@ mod timing_tests {
             data.sent_hashes.get(&key).map(String::as_str),
             Some(payload_hash(&ok_msg.payload).as_str())
         );
-        assert!(data.queues["t1"].iter().all(|q| q.id != "m-ok"));
+        assert!(data.queues["t1"].is_empty());
 
-        commit_queued_dispatch_outcome(
-            &mut data,
-            "t1",
-            &paused_msg,
-            &Err(crate::ApiError::new(409, "rejected").into()),
-            "原因-明确未发",
-        );
-        let p = data.queues["t1"]
-            .iter()
-            .find(|q| q.id == "m-paused")
-            .unwrap();
-        assert_eq!(p.state, "paused");
-        assert!(!p.manual_paused);
-        assert_eq!(data.queue_gates["t1"].phase, "paused");
-        assert_eq!(data.queue_gates["t1"].reason, "原因-明确未发");
-
-        commit_queued_dispatch_outcome(
-            &mut data,
-            "t1",
-            &unknown_msg,
-            &Err(anyhow::anyhow!("eof after write")),
-            "原因-结果未知",
-        );
-        let u = data.queues["t1"].iter().find(|q| q.id == "m-unk").unwrap();
-        assert_eq!(u.state, "unknown");
-        assert!(!u.manual_paused);
-        assert_eq!(data.queue_gates["t1"].reason, "原因-结果未知");
+        for (err, reason, expect_state) in [
+            (
+                crate::ApiError::new(409, "rejected").into(),
+                "原因-明确未发",
+                "paused",
+            ),
+            (
+                anyhow::anyhow!("eof after write"),
+                "原因-结果未知",
+                "unknown",
+            ),
+        ] {
+            let mut data = Data::default();
+            let msg = sample_queued(
+                "m",
+                "sending",
+                json!({"prompt": "p", "clientUserMessageId": "c"}),
+                true,
+            );
+            data.queues.insert("t1".into(), vec![msg.clone()]);
+            commit_queued_dispatch_outcome(&mut data, "t1", &msg, &Err(err), reason);
+            assert_eq!(data.queues["t1"][0].state, expect_state);
+            assert!(!data.queues["t1"][0].manual_paused);
+            assert_eq!(data.queue_gates["t1"].phase, "paused");
+            assert_eq!(data.queue_gates["t1"].reason, reason);
+        }
     }
 }
 

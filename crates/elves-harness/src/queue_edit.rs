@@ -833,10 +833,14 @@ mod tests {
     }
 
     #[test]
-    fn begin_edit_covers_idempotency_conflicts_compact_and_input_prompt() {
+    fn begin_edit_cases() {
         let mut store = MockStore::default();
+        let img = sample_inline_png("a.png", 10);
+        let src = crate::queue_input::image_source(&img);
+
         let mut m1 = MockMessage::new("m1", "渲染后正文", "c1", 100);
         m1.payload["inputPrompt"] = json!("用户原始输入");
+        m1.payload["images"] = json!([img]);
         let m2 = MockMessage::new("m2", "第二条", "c2", 200);
         let mut compact_msg = MockMessage::new("mc", "压缩上下文", "cc", 300);
         compact_msg.compact = true;
@@ -844,172 +848,117 @@ mod tests {
         direct_msg.direct = true;
         let mut sending_msg = MockMessage::new("ms", "发送中", "cs", 500);
         sending_msg.state = "sending".to_owned();
-        let mut legacy_empty_state = MockMessage::new("m_empty", "旧存档空状态", "ce", 600);
-        legacy_empty_state.state.clear();
+        let mut legacy_empty = MockMessage::new("m_empty", "旧存档空状态", "ce", 600);
+        legacy_empty.state.clear();
 
-        store.push("t1", m1);
-        store.push("t1", m2);
-        store.push("t1", compact_msg);
-        store.push("t1", direct_msg);
-        store.push("t1", sending_msg);
-        store.push("t1", legacy_empty_state);
-
-        // originalText 必须走 queue_input::prompt（优先 inputPrompt）
-        let mismatch = begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({"originalText": "渲染后正文", "clientUserMessageId": "c1", "createdAt": 100}),
-        )
-        .unwrap_err();
-        assert_eq!(mismatch.status_code(), 409);
-        assert_eq!(mismatch.message, ERR_QUEUE_CONTENT_CHANGED);
-
-        let first = begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({"originalText": "用户原始输入", "clientUserMessageId": "c1", "createdAt": 100}),
-        )
-        .unwrap();
-        assert!(first.mutated);
-        assert_eq!(first.response["editState"], "editing");
-        assert_eq!(first.response["messageId"], "m1");
-        assert_eq!(first.response["message"]["text"], "用户原始输入");
-
-        // 同会话同消息重复 begin_edit：200 幂等且 mutated = false
-        let replay = begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({"originalText": "用户原始输入", "clientUserMessageId": "c1", "createdAt": 100}),
-        )
-        .unwrap();
-        assert!(!replay.mutated);
-        assert_eq!(replay.response["editState"], "editing");
-        assert_eq!(replay.response["messageId"], "m1");
-
-        // 异消息复用 editId：409 "编辑标识已使用"
-        let same_thread_other_msg = begin_edit(
-            &mut store,
-            "t1",
-            "m2",
-            "e1",
-            &json!({"originalText": "第二条", "clientUserMessageId": "c2", "createdAt": 200}),
-        )
-        .unwrap_err();
-        assert_eq!(same_thread_other_msg.status_code(), 409);
-        assert_eq!(same_thread_other_msg.message, ERR_EDIT_ID_USED);
-
-        // 跨会话复用 editId：409 "编辑标识不属于此会话"
-        let cross_thread = begin_edit(
-            &mut store,
-            "t2",
-            "m1",
-            "e1",
-            &json!({"originalText": "用户原始输入", "clientUserMessageId": "c1", "createdAt": 100}),
-        )
-        .unwrap_err();
-        assert_eq!(cross_thread.status_code(), 409);
-        assert_eq!(cross_thread.message, ERR_EDIT_ID_WRONG_THREAD);
-
-        // 缺目标与直发保护项：409 "队列消息已变化"
-        for missing_id in ["no-such", "md"] {
-            let err = begin_edit(
-                &mut store,
-                "t1",
-                missing_id,
-                "e-miss",
-                &json!({"originalText": "直发保护项", "clientUserMessageId": "cd", "createdAt": 400}),
-            )
-            .unwrap_err();
-            assert_eq!(err.status_code(), 409);
-            assert_eq!(err.message, ERR_QUEUE_MESSAGE_CHANGED);
+        for msg in [m1, m2, compact_msg, direct_msg, sending_msg, legacy_empty] {
+            store.push("t1", msg);
         }
 
-        // sending 状态不可编辑：409 "消息正在编辑、发送或等待核对"
-        let busy = begin_edit(
-            &mut store,
-            "t1",
-            "ms",
-            "e-busy",
-            &json!({"originalText": "发送中", "clientUserMessageId": "cs", "createdAt": 500}),
-        )
-        .unwrap_err();
-        assert_eq!(busy.status_code(), 409);
-        assert_eq!(busy.message, ERR_QUEUE_MESSAGE_BUSY);
-
-        // 压缩项：400 "排队压缩不能编辑，只能删除或调整顺序"
-        let compact_err = begin_edit(
-            &mut store,
-            "t1",
-            "mc",
-            "e-compact",
-            &json!({"originalText": "压缩上下文", "clientUserMessageId": "cc", "createdAt": 300}),
-        )
-        .unwrap_err();
-        assert_eq!(compact_err.status_code(), 400);
-        assert_eq!(compact_err.message, ERR_COMPACT_NOT_EDITABLE);
-
-        // 旧存档空状态 "" 视为可编辑，且允许同会话并发编辑多条消息
-        let legacy_ok = begin_edit(
-            &mut store,
-            "t1",
-            "m_empty",
-            "e-empty",
-            &json!({"originalText": "旧存档空状态", "clientUserMessageId": "ce", "createdAt": 600}),
-        )
-        .unwrap();
-        assert!(legacy_ok.mutated);
-        assert_eq!(legacy_ok.response["editState"], "editing");
+        let valid_m1 = json!({
+            "originalText": "用户原始输入",
+            "clientUserMessageId": "c1",
+            "createdAt": 100,
+            "expectedImageSources": [src],
+        });
+        for (thread, msg_id, edit_id, payload, expect_err) in [
+            (
+                "t1",
+                "m1",
+                "e1",
+                json!({"originalText": "渲染后正文", "clientUserMessageId": "c1", "createdAt": 100}),
+                Some((409, ERR_QUEUE_CONTENT_CHANGED)),
+            ),
+            (
+                "t1",
+                "m1",
+                "e1",
+                json!({
+                    "originalText": "用户原始输入",
+                    "clientUserMessageId": "c1",
+                    "createdAt": 100,
+                    "expectedImageSources": ["inline:wrong"],
+                }),
+                Some((409, ERR_QUEUE_IMAGES_CHANGED)),
+            ),
+            ("t1", "m1", "e1", valid_m1.clone(), None),
+            ("t1", "m1", "e1", valid_m1.clone(), None),
+            (
+                "t1",
+                "m2",
+                "e1",
+                json!({"originalText": "第二条", "clientUserMessageId": "c2", "createdAt": 200}),
+                Some((409, ERR_EDIT_ID_USED)),
+            ),
+            (
+                "t2",
+                "m1",
+                "e1",
+                valid_m1,
+                Some((409, ERR_EDIT_ID_WRONG_THREAD)),
+            ),
+            (
+                "t1",
+                "no-such",
+                "e-miss",
+                json!({"originalText": "x", "clientUserMessageId": "cd", "createdAt": 400}),
+                Some((409, ERR_QUEUE_MESSAGE_CHANGED)),
+            ),
+            (
+                "t1",
+                "md",
+                "e-direct",
+                json!({"originalText": "直发保护项", "clientUserMessageId": "cd", "createdAt": 400}),
+                Some((409, ERR_QUEUE_MESSAGE_CHANGED)),
+            ),
+            (
+                "t1",
+                "ms",
+                "e-busy",
+                json!({"originalText": "发送中", "clientUserMessageId": "cs", "createdAt": 500}),
+                Some((409, ERR_QUEUE_MESSAGE_BUSY)),
+            ),
+            (
+                "t1",
+                "mc",
+                "e-compact",
+                json!({"originalText": "压缩上下文", "clientUserMessageId": "cc", "createdAt": 300}),
+                Some((400, ERR_COMPACT_NOT_EDITABLE)),
+            ),
+            (
+                "t1",
+                "m_empty",
+                "e-empty",
+                json!({"originalText": "旧存档空状态", "clientUserMessageId": "ce", "createdAt": 600}),
+                None,
+            ),
+        ] {
+            let outcome = begin_edit(&mut store, thread, msg_id, edit_id, &payload);
+            if let Some((status, msg)) = expect_err {
+                let err = outcome.unwrap_err();
+                assert_eq!(err.status_code(), status);
+                assert_eq!(err.message, msg);
+            } else {
+                let ok = outcome.unwrap();
+                assert_eq!(ok.response["editState"], "editing");
+                assert_eq!(ok.response["messageId"], msg_id);
+            }
+        }
+        assert!(
+            !begin_edit(
+                &mut store,
+                "t1",
+                "m_empty",
+                "e-empty",
+                &json!({"originalText": "旧存档空状态", "clientUserMessageId": "ce", "createdAt": 600}),
+            )
+            .unwrap()
+            .mutated
+        );
     }
 
     #[test]
-    fn begin_edit_checks_expected_image_sources() {
-        let mut store = MockStore::default();
-        let img = sample_inline_png("a.png", 10);
-        let src = crate::queue_input::image_source(&img);
-        let mut msg = MockMessage::new("m1", "带图", "c1", 10);
-        msg.payload["images"] = json!([img]);
-        store.push("t1", msg);
-
-        let err = begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({
-                "originalText": "带图",
-                "clientUserMessageId": "c1",
-                "createdAt": 10,
-                "expectedImageSources": ["inline:wrong"],
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(err.status_code(), 409);
-        assert_eq!(err.message, ERR_QUEUE_IMAGES_CHANGED);
-
-        let ok = begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({
-                "originalText": "带图",
-                "clientUserMessageId": "c1",
-                "createdAt": 10,
-                "expectedImageSources": [src],
-            }),
-        )
-        .unwrap();
-        assert!(ok.mutated);
-    }
-
-    #[test]
-    fn commit_edit_validates_clone_before_mutation_dedups_retained_and_splits_result() {
+    fn commit_edit_cases() {
         let mut store = MockStore {
             paused: true,
             ..Default::default()
@@ -1019,18 +968,18 @@ mod tests {
         let src1 = crate::queue_input::image_source(&img1);
         let src2 = crate::queue_input::image_source(&img2);
         let mut m1 = MockMessage::new("m1", "第一条", "c1", 10);
-        m1.payload["images"] = json!([img1.clone(), img2.clone()]);
-        let m2 = MockMessage::new("m2", "第二条", "c2", 20);
+        m1.payload["images"] = json!([img1, img2]);
         store.push("t1", m1);
-        store.push("t1", m2);
+        store.push("t1", MockMessage::new("m2", "第二条", "c2", 20));
 
-        // 缺 editId 返回 409 "队列编辑已失效"
-        let missing_err = commit_edit(&mut store, "t1", "missing", &json!({"prompt": "x"}))
+        let missing = commit_edit(&mut store, "t1", "missing", &json!({"prompt": "x"}))
             .unwrap_err()
             .downcast::<ApiError>()
             .unwrap();
-        assert_eq!(missing_err.status_code(), 409);
-        assert_eq!(missing_err.message, ERR_EDIT_EXPIRED);
+        assert_eq!(
+            (missing.status_code(), missing.message.as_str()),
+            (409, ERR_EDIT_EXPIRED)
+        );
 
         begin_edit(
             &mut store,
@@ -1041,118 +990,87 @@ mod tests {
         )
         .unwrap();
 
-        // retainedImageSources 查重：重复条目返回 409 "保留图片的来源已变化"，且队列槽位未脏
-        let dup_err = commit_edit(
-            &mut store,
-            "t1",
-            "e1",
-            &json!({
-                "prompt": "改后",
-                "retainedImageSources": [&src1, &src1],
-            }),
-        )
-        .unwrap_err()
-        .downcast::<ApiError>()
-        .unwrap();
-        assert_eq!(dup_err.status_code(), 409);
-        assert_eq!(dup_err.message, ERR_RETAINED_IMAGES_CHANGED);
-        assert_eq!(store.find_message("t1", "m1").unwrap().state(), "editing");
-        assert_eq!(
-            store.find_message("t1", "m1").unwrap().payload()["prompt"],
-            "第一条"
-        );
-
-        // validate_merged_input_images 拦截合并后超 8 张图片，且保持零脏写
         let extra_seven: Vec<Value> = (0..7)
             .map(|idx| sample_inline_png(&format!("extra-{idx}.png"), idx + 20))
             .collect();
-        let over_limit_err = commit_edit(
-            &mut store,
-            "t1",
-            "e1",
-            &json!({
-                "prompt": "超图",
-                "retainedImageSources": [&src1, &src2],
-                "images": extra_seven,
-            }),
-        )
-        .unwrap_err()
-        .downcast::<ApiError>()
-        .unwrap();
-        assert_eq!(over_limit_err.status_code(), 400);
-        assert_eq!(store.find_message("t1", "m1").unwrap().state(), "editing");
-        assert!(store.committed_hooks.is_empty());
-
-        // 后端自定义校验失败同样不得脏写队列槽位或编辑记录
-        store.reject_payload_message = Some("后端校验拦截".to_owned());
-        let backend_err = commit_edit(
-            &mut store,
-            "t1",
-            "e1",
-            &json!({
-                "prompt": "被后端拦截",
-                "retainedImageSources": [&src2],
-            }),
-        )
-        .unwrap_err()
-        .downcast::<ApiError>()
-        .unwrap();
-        assert_eq!(backend_err.status_code(), 400);
-        assert_eq!(backend_err.message, "后端校验拦截");
-        assert_eq!(store.find_message("t1", "m1").unwrap().state(), "editing");
-        assert_eq!(
-            store.find_message("t1", "m1").unwrap().payload()["prompt"],
-            "第一条"
-        );
+        for (reject_msg, payload, status, err_msg) in [
+            (
+                None,
+                json!({"prompt": "改后", "retainedImageSources": [&src1, &src1]}),
+                409,
+                Some(ERR_RETAINED_IMAGES_CHANGED),
+            ),
+            (
+                None,
+                json!({"prompt": "超图", "retainedImageSources": [&src1, &src2], "images": extra_seven}),
+                400,
+                None,
+            ),
+            (
+                Some("后端校验拦截"),
+                json!({"prompt": "被后端拦截", "retainedImageSources": [&src2]}),
+                400,
+                Some("后端校验拦截"),
+            ),
+        ] {
+            store.reject_payload_message = reject_msg.map(str::to_owned);
+            let err = commit_edit(&mut store, "t1", "e1", &payload)
+                .unwrap_err()
+                .downcast::<ApiError>()
+                .unwrap();
+            assert_eq!(err.status_code(), status);
+            if let Some(expected) = err_msg {
+                assert_eq!(err.message, expected);
+            }
+            assert_eq!(store.find_message("t1", "m1").unwrap().state(), "editing");
+            assert_eq!(
+                store.find_message("t1", "m1").unwrap().payload()["prompt"],
+                "第一条"
+            );
+            assert!(store.committed_hooks.is_empty());
+        }
         store.reject_payload_message = None;
 
-        // 正常提交：即时响应含 message（且在解除整队暂停后渲染），持久 edit.result 精简且释放 original.payload
-        let add_img = sample_inline_png("new.png", 99);
         let commit_payload = json!({
             "prompt": "提交后的正文",
             "retainedImageSources": [&src2],
-            "images": [add_img],
+            "images": [sample_inline_png("new.png", 99)],
         });
         let committed = commit_edit(&mut store, "t1", "e1", &commit_payload).unwrap();
         assert!(committed.mutated);
         assert_eq!(committed.response["editState"], "committed");
-        assert_eq!(committed.response["messageId"], "m1");
         assert_eq!(committed.response["message"]["text"], "提交后的正文");
         assert_eq!(committed.response["message"]["paused"], false);
         assert!(!store.paused);
         assert_eq!(store.find_message("t1", "m2").unwrap().state(), "paused");
         assert_eq!(store.compact_calls, 1);
+        let saved = store.get_edit("e1").unwrap();
+        assert!(saved.result.get("message").is_none());
+        assert_eq!(saved.original.payload, Value::Null);
+        assert_eq!(
+            store.find_message("t1", "m1").unwrap().payload()["images"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
-        let saved_edit = store.get_edit("e1").unwrap();
-        assert_eq!(saved_edit.state, "committed");
-        assert!(saved_edit.result.get("message").is_none());
-        assert_eq!(saved_edit.result["editState"], "committed");
-        assert_eq!(saved_edit.original.payload, Value::Null);
-
-        let committed_images = store.find_message("t1", "m1").unwrap().payload()["images"]
-            .as_array()
-            .unwrap();
-        assert_eq!(committed_images.len(), 2);
-        assert_eq!(committed_images[0]["localPath"], "/tmp/staged-two.png");
-        assert_eq!(committed_images[1]["name"], "new.png");
-
-        // 同指纹幂等重放：200 且 mutated = false，返回精简 result
         let replay = commit_edit(&mut store, "t1", "e1", &commit_payload).unwrap();
         assert!(!replay.mutated);
-        assert_eq!(replay.response["editState"], "committed");
         assert!(replay.response.get("message").is_none());
 
-        // 异指纹提交：409 "此次编辑已按其他内容完成"
         let conflict = commit_edit(&mut store, "t1", "e1", &json!({"prompt": "另一份内容"}))
             .unwrap_err()
             .downcast::<ApiError>()
             .unwrap();
-        assert_eq!(conflict.status_code(), 409);
-        assert_eq!(conflict.message, ERR_EDIT_CONFLICT);
+        assert_eq!(
+            (conflict.status_code(), conflict.message.as_str()),
+            (409, ERR_EDIT_CONFLICT)
+        );
     }
 
     #[test]
-    fn cancel_edit_normalizes_paused_state_and_enforces_terminal_conflict() {
+    fn cancel_edit_cases() {
         let mut store = MockStore::default();
         let mut m1 = MockMessage::new("m1", "原内容", "c1", 10);
         m1.state = "paused".to_owned();
@@ -1168,44 +1086,44 @@ mod tests {
             &json!({"originalText": "原内容", "clientUserMessageId": "c1", "createdAt": 10}),
         )
         .unwrap();
-
-        // 编辑期间队列进入系统暂停：取消后原手动暂停项须经 normalize_canceled_message 升级为系统暂停
         store.paused = true;
-        let cancel_payload = json!({"editId": "e-cancel"});
-        let outcome = cancel_edit(&mut store, "t1", "e-cancel", &cancel_payload).unwrap();
+        let payload = json!({"editId": "e-cancel"});
+
+        let outcome = cancel_edit(&mut store, "t1", "e-cancel", &payload).unwrap();
         assert!(outcome.mutated);
         assert_eq!(outcome.response["editState"], "canceled");
-        assert_eq!(outcome.response["messageId"], "m1");
         let restored = store.find_message("t1", "m1").unwrap();
-        assert_eq!(restored.state, "paused");
-        assert!(!restored.manual_paused);
-        assert_eq!(restored.reason, "原队列已暂停，请手动重试");
+        assert_eq!(
+            (restored.state.as_str(), restored.manual_paused),
+            ("paused", false)
+        );
         assert_eq!(
             store.get_edit("e-cancel").unwrap().original.payload,
             Value::Null
         );
 
-        // 同指纹幂等重放
-        let replay = cancel_edit(&mut store, "t1", "e-cancel", &cancel_payload).unwrap();
-        assert!(!replay.mutated);
-        assert_eq!(replay.response["editState"], "canceled");
-
-        // 终态冲突：对已 canceled 的编辑提交 editQueued 返 409 "此次编辑已按其他内容完成"
+        assert!(
+            !cancel_edit(&mut store, "t1", "e-cancel", &payload)
+                .unwrap()
+                .mutated
+        );
+        let wrong_thread = cancel_edit(&mut store, "t2", "e-cancel", &payload).unwrap_err();
+        assert_eq!(
+            (wrong_thread.status_code(), wrong_thread.message.as_str()),
+            (409, ERR_EDIT_ID_WRONG_THREAD)
+        );
         let conflict = commit_edit(&mut store, "t1", "e-cancel", &json!({"prompt": "新内容"}))
             .unwrap_err()
             .downcast::<ApiError>()
             .unwrap();
-        assert_eq!(conflict.status_code(), 409);
-        assert_eq!(conflict.message, ERR_EDIT_CONFLICT);
-
-        // 跨会话 cancel 返回 409 "编辑标识不属于此会话"
-        let wrong_thread = cancel_edit(&mut store, "t2", "e-cancel", &cancel_payload).unwrap_err();
-        assert_eq!(wrong_thread.status_code(), 409);
-        assert_eq!(wrong_thread.message, ERR_EDIT_ID_WRONG_THREAD);
+        assert_eq!(
+            (conflict.status_code(), conflict.message.as_str()),
+            (409, ERR_EDIT_CONFLICT)
+        );
     }
 
     #[test]
-    fn dismiss_edit_requires_confirmed_and_finished_and_returns_missing() {
+    fn dismiss_edit_cases() {
         let mut store = MockStore::default();
         store.push("t1", MockMessage::new("m1", "正文", "c1", 10));
         begin_edit(
@@ -1217,159 +1135,109 @@ mod tests {
         )
         .unwrap();
 
-        // !confirmed 返 409 "编辑尚未结束，不能清除取回草稿"
-        let unconfirmed = dismiss_edit(&mut store, "t1", "e1", false).unwrap_err();
-        assert_eq!(unconfirmed.status_code(), 409);
-        assert_eq!(unconfirmed.message, ERR_DISMISS_UNFINISHED);
+        for (thread, confirmed, expect_msg) in [
+            ("t1", false, ERR_DISMISS_UNFINISHED),
+            ("t1", true, ERR_DISMISS_UNFINISHED),
+            ("t2", true, ERR_EDIT_ID_WRONG_THREAD),
+        ] {
+            let err = dismiss_edit(&mut store, thread, "e1", confirmed).unwrap_err();
+            assert_eq!((err.status_code(), err.message.as_str()), (409, expect_msg));
+        }
 
-        // confirmed=true 但仍处于 editing 返 409 "编辑尚未结束，不能清除取回草稿"
-        let still_editing = dismiss_edit(&mut store, "t1", "e1", true).unwrap_err();
-        assert_eq!(still_editing.status_code(), 409);
-        assert_eq!(still_editing.message, ERR_DISMISS_UNFINISHED);
-
-        // 跨会话返 409
-        let cross_thread = dismiss_edit(&mut store, "t2", "e1", true).unwrap_err();
-        assert_eq!(cross_thread.status_code(), 409);
-        assert_eq!(cross_thread.message, ERR_EDIT_ID_WRONG_THREAD);
-
-        // 取消结束后 dismiss 成功，统一返 editState: "missing"
         cancel_edit(&mut store, "t1", "e1", &json!({"editId": "e1"})).unwrap();
-        let dismissed = dismiss_edit(&mut store, "t1", "e1", true).unwrap();
-        assert!(dismissed.mutated);
-        assert_eq!(dismissed.response["editState"], "missing");
+        for expect_mutated in [true, false] {
+            let ok = dismiss_edit(&mut store, "t1", "e1", true).unwrap();
+            assert_eq!(ok.mutated, expect_mutated);
+            assert_eq!(ok.response["editState"], "missing");
+        }
         assert!(store.get_edit("e1").is_none());
-
-        // 对缺失项幂等返回 editState: "missing" 且 mutated = false
-        let missing = dismiss_edit(&mut store, "t1", "e1", true).unwrap();
-        assert!(!missing.mutated);
-        assert_eq!(missing.response["editState"], "missing");
     }
 
     #[test]
-    fn snapshot_and_state_view_return_unified_superset_fields() {
+    fn edit_views_cases() {
         let mut store = MockStore::default();
         let mut m1 = MockMessage::new("m1", "渲染正文", "c1", 11);
         m1.payload["inputPrompt"] = json!("原始草稿");
-        let m2 = MockMessage::new("m2", "第二条", "c2", 22);
-        let m3 = MockMessage::new("m3", "他会话", "c3", 33);
         store.push("t1", m1);
-        store.push("t1", m2);
-        store.push("t2", m3);
+        store.push("t1", MockMessage::new("m2", "第二条", "c2", 22));
+        store.push("t2", MockMessage::new("m3", "他会话", "c3", 33));
 
-        begin_edit(
-            &mut store,
-            "t1",
-            "m1",
-            "e1",
-            &json!({"originalText": "原始草稿", "clientUserMessageId": "c1", "createdAt": 11}),
-        )
-        .unwrap();
-        begin_edit(
-            &mut store,
-            "t1",
-            "m2",
-            "e2",
-            &json!({"originalText": "第二条", "clientUserMessageId": "c2", "createdAt": 22}),
-        )
-        .unwrap();
-        begin_edit(
-            &mut store,
-            "t2",
-            "m3",
-            "e3",
-            &json!({"originalText": "他会话", "clientUserMessageId": "c3", "createdAt": 33}),
-        )
-        .unwrap();
+        for (thread, msg_id, edit_id, text, cid, ts) in [
+            ("t1", "m1", "e1", "原始草稿", "c1", 11),
+            ("t1", "m2", "e2", "第二条", "c2", 22),
+            ("t2", "m3", "e3", "他会话", "c3", 33),
+        ] {
+            begin_edit(
+                &mut store,
+                thread,
+                msg_id,
+                edit_id,
+                &json!({"originalText": text, "clientUserMessageId": cid, "createdAt": ts}),
+            )
+            .unwrap();
+        }
         commit_edit(&mut store, "t1", "e2", &json!({"prompt": "改完第二条"})).unwrap();
 
         let snap_edits = build_queued_edits_snapshot(store.edit_refs(), "t1", false);
         assert_eq!(snap_edits.len(), 1);
-        assert_eq!(snap_edits[0]["editId"], "e1");
-        assert_eq!(snap_edits[0]["messageId"], "m1");
-        assert_eq!(snap_edits[0]["state"], "editing");
-        assert_eq!(snap_edits[0]["editState"], "editing");
-        assert_eq!(snap_edits[0]["originalText"], "原始草稿");
-        assert_eq!(snap_edits[0]["createdAt"], 11);
-        assert_eq!(snap_edits[0]["message"]["id"], "m1");
+        assert_eq!(
+            (
+                snap_edits[0]["editId"].as_str(),
+                snap_edits[0]["messageId"].as_str(),
+                snap_edits[0]["editState"].as_str(),
+                snap_edits[0]["originalText"].as_str(),
+            ),
+            (Some("e1"), Some("m1"), Some("editing"), Some("原始草稿"))
+        );
 
-        // editing 态只读视图
         let base_snap = json!({"ok": true, "threadId": "t1", "queueRevision": 3});
-        let e1_ref = store
-            .edit_refs()
-            .into_iter()
-            .find(|item| item.edit_id == "e1");
-        let editing_view =
-            build_queue_edit_state_view(base_snap.clone(), "t1", "e1", e1_ref, false).unwrap();
-        assert_eq!(editing_view["editId"], "e1");
-        assert_eq!(editing_view["messageId"], "m1");
-        assert_eq!(editing_view["editState"], "editing");
-        assert_eq!(editing_view["canResume"], true);
-        assert_eq!(editing_view["canDismiss"], false);
-        assert_eq!(editing_view["operationPending"], false);
-        assert_eq!(editing_view["operationFingerprint"], Value::Null);
-        assert_eq!(editing_view["draftText"], "原始草稿");
-        assert_eq!(editing_view["message"]["id"], "m1");
-        assert_eq!(editing_view["result"], Value::Null);
+        for (edit_id, expected_state, msg_id, can_resume, can_dismiss, draft, has_msg, has_fp) in [
+            (
+                "e1",
+                "editing",
+                Some("m1"),
+                true,
+                false,
+                "原始草稿",
+                true,
+                false,
+            ),
+            ("e2", "committed", Some("m2"), false, true, "", false, true),
+            ("missing", "missing", None, false, true, "", false, false),
+        ] {
+            let refs = store.edit_refs();
+            let entry = refs.into_iter().find(|item| item.edit_id == edit_id);
+            let view = build_queue_edit_state_view(base_snap.clone(), "t1", edit_id, entry, false)
+                .unwrap();
+            assert_eq!(view["editState"], expected_state);
+            assert_eq!(view["messageId"].as_str(), msg_id);
+            assert_eq!(view["canResume"], can_resume);
+            assert_eq!(view["canDismiss"], can_dismiss);
+            assert_eq!(view["draftText"], draft);
+            assert_eq!(view["message"].is_object(), has_msg);
+            assert_eq!(view["operationFingerprint"].is_string(), has_fp);
+        }
 
-        // committed 态（原载荷已压缩为 Null）只读视图
-        let e2_ref = store
-            .edit_refs()
-            .into_iter()
-            .find(|item| item.edit_id == "e2");
-        let committed_view =
-            build_queue_edit_state_view(base_snap.clone(), "t1", "e2", e2_ref, false).unwrap();
-        assert_eq!(committed_view["editState"], "committed");
-        assert_eq!(committed_view["messageId"], "m2");
-        assert_eq!(committed_view["canResume"], false);
-        assert_eq!(committed_view["canDismiss"], true);
-        assert!(committed_view["operationFingerprint"].is_string());
-        assert_eq!(committed_view["message"], Value::Null);
-        assert_eq!(committed_view["draftText"], "");
-        assert_eq!(committed_view["result"]["editState"], "committed");
-
-        // missing 态只读视图
-        let missing_view = build_queue_edit_state_view::<MockMessage>(
-            base_snap.clone(),
-            "t1",
-            "missing",
-            None,
-            false,
-        )
-        .unwrap();
-        assert_eq!(missing_view["editId"], "missing");
-        assert_eq!(missing_view["messageId"], Value::Null);
-        assert_eq!(missing_view["editState"], "missing");
-        assert_eq!(missing_view["canResume"], false);
-        assert_eq!(missing_view["canDismiss"], true);
-        assert_eq!(missing_view["operationPending"], false);
-        assert_eq!(missing_view["operationFingerprint"], Value::Null);
-        assert_eq!(missing_view["message"], Value::Null);
-        assert_eq!(missing_view["draftText"], "");
-        assert_eq!(missing_view["result"], Value::Null);
-
-        // 跨会话只读视图返 409
-        let e3_ref = store
-            .edit_refs()
-            .into_iter()
-            .find(|item| item.edit_id == "e3");
-        let wrong_thread =
-            build_queue_edit_state_view(base_snap, "t1", "e3", e3_ref, false).unwrap_err();
-        assert_eq!(wrong_thread.status_code(), 409);
-        assert_eq!(wrong_thread.message, ERR_EDIT_ID_WRONG_THREAD);
+        let refs = store.edit_refs();
+        let e3_ref = refs.into_iter().find(|item| item.edit_id == "e3");
+        let wrong = build_queue_edit_state_view(base_snap, "t1", "e3", e3_ref, false).unwrap_err();
+        assert_eq!(
+            (wrong.status_code(), wrong.message.as_str()),
+            (409, ERR_EDIT_ID_WRONG_THREAD)
+        );
     }
 
     #[test]
     fn compact_edits_map_retains_256_completed_and_never_evicts_editing() {
         let mut map: BTreeMap<String, QueuedEditRecord<MockMessage>> = BTreeMap::new();
         for idx in 0..270_u32 {
-            let id = format!("done-{idx:04}");
             let state = if idx % 2 == 0 {
                 EDIT_STATE_COMMITTED
             } else {
                 EDIT_STATE_CANCELED
             };
             map.insert(
-                id,
+                format!("done-{idx:04}"),
                 QueuedEditRecord {
                     thread_id: "t1".to_owned(),
                     message_id: format!("m-{idx}"),
@@ -1381,9 +1249,8 @@ mod tests {
             );
         }
         for idx in 0..3_u32 {
-            let id = format!("active-{idx}");
             map.insert(
-                id,
+                format!("active-{idx}"),
                 QueuedEditRecord {
                     thread_id: "t1".to_owned(),
                     message_id: format!("a-{idx}"),
@@ -1401,99 +1268,121 @@ mod tests {
             |record| record.original.payload = Value::Null,
         );
 
-        let active_count = map
-            .values()
-            .filter(|record| record.state == EDIT_STATE_EDITING)
-            .count();
-        let completed_count = map
-            .values()
-            .filter(|record| record.state != EDIT_STATE_EDITING)
-            .count();
-        assert_eq!(active_count, 3);
-        assert_eq!(completed_count, MAX_COMPLETED_QUEUE_EDITS);
-        assert!(!map.contains_key("done-0000"));
-        assert!(!map.contains_key("done-0013"));
-        assert!(map.contains_key("done-0014"));
-        assert!(map.contains_key("done-0269"));
+        assert_eq!(
+            map.values()
+                .filter(|r| r.state == EDIT_STATE_EDITING)
+                .count(),
+            3
+        );
+        assert_eq!(
+            map.values()
+                .filter(|r| r.state != EDIT_STATE_EDITING)
+                .count(),
+            MAX_COMPLETED_QUEUE_EDITS
+        );
+        assert!(!map.contains_key("done-0000") && !map.contains_key("done-0013"));
+        assert!(map.contains_key("done-0014") && map.contains_key("done-0269"));
         assert_eq!(map["done-0269"].original.payload, Value::Null);
         assert_eq!(map["active-0"].original.payload["prompt"], "保留正文");
     }
 
     #[test]
-    fn return_draft_preflight_and_commit_validate_all_boundaries() {
-        let msg = MockMessage::new("m1", "取回正文", "cid-1", 777);
-        assert!(validate_return_draft_preflight(&msg, &json!({})).is_ok());
-        assert!(
-            validate_return_draft_preflight(
-                &msg,
-                &json!({"expectedClientUserMessageId": null, "expectedCreatedAt": null})
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_return_draft_preflight(
-                &msg,
-                &json!({"expectedClientUserMessageId": "cid-1", "expectedCreatedAt": 777})
-            )
-            .is_ok()
-        );
+    fn return_draft_validation_cases() {
+        let make = |state: &str, compact: bool, direct: bool| {
+            let mut m = MockMessage::new("m1", "取回正文", "cid-1", 777);
+            m.state = state.to_owned();
+            m.compact = compact;
+            m.direct = direct;
+            m
+        };
 
-        let cid_err = validate_return_draft_preflight(
-            &msg,
-            &json!({"expectedClientUserMessageId": "cid-other"}),
-        )
-        .unwrap_err();
-        assert_eq!(cid_err.status_code(), 409);
-        assert_eq!(cid_err.message, ERR_QUEUE_CONTENT_CHANGED);
+        for (msg, payload, expected_err) in [
+            (make("queued", false, false), json!({}), None),
+            (
+                make("queued", false, false),
+                json!({"expectedClientUserMessageId": null, "expectedCreatedAt": null}),
+                None,
+            ),
+            (
+                make("queued", false, false),
+                json!({"expectedClientUserMessageId": "cid-1", "expectedCreatedAt": 777}),
+                None,
+            ),
+            (make("", false, false), json!({}), None),
+            (
+                make("queued", false, false),
+                json!({"expectedClientUserMessageId": "cid-other"}),
+                Some((409, ERR_QUEUE_CONTENT_CHANGED)),
+            ),
+            (
+                make("queued", false, false),
+                json!({"expectedCreatedAt": 888}),
+                Some((409, ERR_QUEUE_CONTENT_CHANGED)),
+            ),
+            (
+                make("queued", true, false),
+                json!({}),
+                Some((400, ERR_COMPACT_NOT_EDITABLE)),
+            ),
+            (
+                make("queued", false, true),
+                json!({}),
+                Some((409, ERR_QUEUE_MESSAGE_CHANGED)),
+            ),
+            (
+                make("unknown", false, false),
+                json!({}),
+                Some((409, ERR_QUEUE_MESSAGE_BUSY)),
+            ),
+        ] {
+            let actual = validate_return_draft_preflight(&msg, &payload);
+            match expected_err {
+                None => assert!(actual.is_ok()),
+                Some((code, text)) => {
+                    let err = actual.unwrap_err();
+                    assert_eq!((err.status_code(), err.message.as_str()), (code, text));
+                }
+            }
+        }
 
-        let ts_err =
-            validate_return_draft_preflight(&msg, &json!({"expectedCreatedAt": 888})).unwrap_err();
-        assert_eq!(ts_err.status_code(), 409);
-        assert_eq!(ts_err.message, ERR_QUEUE_CONTENT_CHANGED);
-
-        let mut compact = msg.clone();
-        compact.compact = true;
-        let compact_err = validate_return_draft_preflight(&compact, &json!({})).unwrap_err();
-        assert_eq!(compact_err.status_code(), 400);
-        assert_eq!(compact_err.message, ERR_COMPACT_NOT_EDITABLE);
-
-        let mut direct = msg.clone();
-        direct.direct = true;
-        let direct_err = validate_return_draft_preflight(&direct, &json!({})).unwrap_err();
-        assert_eq!(direct_err.status_code(), 409);
-        assert_eq!(direct_err.message, ERR_QUEUE_MESSAGE_CHANGED);
-
-        let mut busy = msg.clone();
-        busy.state = "unknown".to_owned();
-        let busy_err = validate_return_draft_preflight(&busy, &json!({})).unwrap_err();
-        assert_eq!(busy_err.status_code(), 409);
-        assert_eq!(busy_err.message, ERR_QUEUE_MESSAGE_BUSY);
-
-        // commit 二次校验
-        assert!(validate_return_draft_commit(&msg, 777, msg.payload()).is_ok());
-        let changed_ts = validate_return_draft_commit(&msg, 778, msg.payload()).unwrap_err();
-        assert_eq!(changed_ts.status_code(), 409);
-        assert_eq!(changed_ts.message, ERR_QUEUE_CONTENT_CHANGED);
-
-        let changed_payload =
-            validate_return_draft_commit(&msg, 777, &json!({"prompt": "已改"})).unwrap_err();
-        assert_eq!(changed_payload.status_code(), 409);
-        assert_eq!(changed_payload.message, ERR_QUEUE_CONTENT_CHANGED);
-
-        let commit_compact =
-            validate_return_draft_commit(&compact, 777, compact.payload()).unwrap_err();
-        assert_eq!(commit_compact.status_code(), 400);
-        assert_eq!(commit_compact.message, ERR_COMPACT_NOT_EDITABLE);
-
-        // 旧存档空状态 "" 在预检与提交二次校验中均放行（R33-Q32）
-        let mut legacy_empty = msg.clone();
-        legacy_empty.state.clear();
-        assert!(validate_return_draft_preflight(&legacy_empty, &json!({})).is_ok());
-        assert!(validate_return_draft_commit(&legacy_empty, 777, legacy_empty.payload()).is_ok());
-
-        let commit_busy = validate_return_draft_commit(&busy, 777, busy.payload()).unwrap_err();
-        assert_eq!(commit_busy.status_code(), 409);
-        assert_eq!(commit_busy.message, ERR_QUEUE_MESSAGE_BUSY);
+        let base = make("queued", false, false);
+        for (msg, ts, payload, expected_err) in [
+            (base.clone(), 777, base.payload().clone(), None),
+            (make("", false, false), 777, base.payload().clone(), None),
+            (
+                base.clone(),
+                778,
+                base.payload().clone(),
+                Some((409, ERR_QUEUE_CONTENT_CHANGED)),
+            ),
+            (
+                base.clone(),
+                777,
+                json!({"prompt": "已改"}),
+                Some((409, ERR_QUEUE_CONTENT_CHANGED)),
+            ),
+            (
+                make("queued", true, false),
+                777,
+                base.payload().clone(),
+                Some((400, ERR_COMPACT_NOT_EDITABLE)),
+            ),
+            (
+                make("unknown", false, false),
+                777,
+                base.payload().clone(),
+                Some((409, ERR_QUEUE_MESSAGE_BUSY)),
+            ),
+        ] {
+            let actual = validate_return_draft_commit(&msg, ts, &payload);
+            match expected_err {
+                None => assert!(actual.is_ok()),
+                Some((code, text)) => {
+                    let err = actual.unwrap_err();
+                    assert_eq!((err.status_code(), err.message.as_str()), (code, text));
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -1112,67 +1112,55 @@ mod tests {
     }
 
     #[test]
-    fn pause_editing_originals_supports_optional_exclusion_and_change_flag() {
+    fn pause_editing_originals_cases() {
         use super::super::store::Edit;
 
-        let make = |id: &str, state: &str, manual_paused: bool| Queued {
-            id: id.into(),
-            payload: json!({"prompt": id, "clientUserMessageId": id}),
-            compact: false,
-            created_at: 1,
-            device_id: "device".into(),
-            key_id: "key".into(),
-            state: state.into(),
-            manual_paused,
-            request_id: None,
-        };
-        let make_edit =
-            |thread: &str, msg_id: &str, edit_state: &str, orig_state: &str, manual: bool| Edit {
-                thread_id: thread.into(),
-                message_id: msg_id.into(),
-                state: edit_state.into(),
-                original: make(msg_id, orig_state, manual),
-                result: Value::Null,
-                terminal_fingerprint: None,
-            };
-
         let mut data = Data::default();
-        data.edits.insert(
-            "e-queued".into(),
-            make_edit("t1", "m1", "editing", "queued", false),
-        );
-        data.edits.insert(
-            "e-manual".into(),
-            make_edit("t1", "m2", "editing", "paused", true),
-        );
-        data.edits.insert(
-            "e-system".into(),
-            make_edit("t1", "m3", "editing", "paused", false),
-        );
-        data.edits.insert(
-            "e-committed".into(),
-            make_edit("t1", "m4", "committed", "queued", false),
-        );
-        data.edits.insert(
-            "e-other".into(),
-            make_edit("t2", "m5", "editing", "queued", false),
-        );
+        for (edit_id, thread, msg_id, edit_state, orig_state, manual) in [
+            ("e-queued", "t1", "m1", "editing", "queued", false),
+            ("e-manual", "t1", "m2", "editing", "paused", true),
+            ("e-system", "t1", "m3", "editing", "paused", false),
+            ("e-committed", "t1", "m4", "committed", "queued", false),
+            ("e-other", "t2", "m5", "editing", "queued", false),
+        ] {
+            data.edits.insert(
+                edit_id.into(),
+                Edit {
+                    thread_id: thread.into(),
+                    message_id: msg_id.into(),
+                    state: edit_state.into(),
+                    original: Queued {
+                        id: msg_id.into(),
+                        payload: json!({"prompt": msg_id, "clientUserMessageId": msg_id}),
+                        compact: false,
+                        created_at: 1,
+                        device_id: "device".into(),
+                        key_id: "key".into(),
+                        state: orig_state.into(),
+                        manual_paused: manual,
+                        request_id: None,
+                    },
+                    result: Value::Null,
+                    terminal_fingerprint: None,
+                },
+            );
+        }
 
-        // 1) 传入 Some("m1")：排除 m1，仅将 m2 从手动暂停升级为系统暂停，返回 true。
-        assert!(data.pause_editing_originals("t1", Some("m1")));
-        assert_eq!(data.edits["e-queued"].original.state, "queued");
-        assert_eq!(data.edits["e-manual"].original.state, "paused");
-        assert!(!data.edits["e-manual"].original.manual_paused);
-        assert_eq!(data.edits["e-committed"].original.state, "queued");
-        assert_eq!(data.edits["e-other"].original.state, "queued");
-
-        // 2) 再次传入 Some("m1")：仅剩被排除的 m1 与已系统暂停项，返回 false。
-        assert!(!data.pause_editing_originals("t1", Some("m1")));
-
-        // 3) 传入 None：不排除任何项，将剩余的 m1 暂停并返回 true；再次调用幂等返回 false。
-        assert!(data.pause_editing_originals("t1", None));
-        assert_eq!(data.edits["e-queued"].original.state, "paused");
-        assert!(!data.pause_editing_originals("t1", None));
-        assert_eq!(data.edits["e-other"].original.state, "queued");
+        for (excluded, expected_changed, expected_m1_state) in [
+            (Some("m1"), true, "queued"),
+            (Some("m1"), false, "queued"),
+            (None, true, "paused"),
+            (None, false, "paused"),
+        ] {
+            assert_eq!(
+                data.pause_editing_originals("t1", excluded),
+                expected_changed
+            );
+            assert_eq!(data.edits["e-queued"].original.state, expected_m1_state);
+            assert_eq!(data.edits["e-manual"].original.state, "paused");
+            assert!(!data.edits["e-manual"].original.manual_paused);
+            assert_eq!(data.edits["e-committed"].original.state, "queued");
+            assert_eq!(data.edits["e-other"].original.state, "queued");
+        }
     }
 }

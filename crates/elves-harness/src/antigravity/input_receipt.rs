@@ -1904,89 +1904,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_supports_optional_written_signal_and_steering_mode() {
+    async fn verify_optional_written_and_steering_cases() {
         let dir = tempfile::tempdir().unwrap();
         let source =
             Source::new(dir.path().into(), "antigravity-cli", "verify-opt", false).unwrap();
         let path = dir.path().join(&source.relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
-        fs::write(&path, base).unwrap();
+        fs::write(&path, "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n").unwrap();
 
-        // 1) 无基线直接返回 false
+        let make_row = |step: u64, text: &str| {
+            json!({
+                "step_index": step,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::Utc::now().to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")
+            })
+        };
+
         assert!(!verify(None, None, elves_core::now_ms(), false).await);
 
-        // 2) written = Some(dropped) 立即拒绝，不等待转录
-        let cursor_drop = source
-            .clone()
-            .baseline(TranscriptOrigin::Existing)
-            .await
-            .unwrap();
-        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
-        drop(tx_drop);
-        assert!(
-            !verify(
-                Some((cursor_drop, text_input("普通派发"))),
-                Some(rx_drop),
-                elves_core::now_ms(),
-                false
-            )
-            .await
-        );
-
-        // 3) written = Some(sent) + steering = false：走普通派发核对
-        let cursor_dispatch = source
-            .clone()
-            .baseline(TranscriptOrigin::Existing)
-            .await
-            .unwrap();
-        let now = elves_core::now_ms();
-        let dispatch_input = json!({
-            "step_index": 6,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "<USER_REQUEST>\n普通派发\n</USER_REQUEST>"
-        });
-        fs::write(&path, format!("{base}{dispatch_input}\n")).unwrap();
-        let (tx_ok, rx_ok) = tokio::sync::oneshot::channel();
-        let _ = tx_ok.send(());
-        assert!(
-            verify(
-                Some((cursor_dispatch, text_input("普通派发"))),
-                Some(rx_ok),
-                now,
-                false
-            )
-            .await
-        );
-
-        // 4) written = None + steering = true：跳过写信号等待，直接允许模型步骤插队后命中引导输入
-        let cursor_steer = source.baseline(TranscriptOrigin::Existing).await.unwrap();
-        let now_steer = elves_core::now_ms();
-        let model = json!({"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE"});
-        let steer_input = json!({
-            "step_index": 8,
-            "source": "USER_EXPLICIT",
-            "type": "USER_INPUT",
-            "status": "DONE",
-            "created_at": chrono::Utc::now().to_rfc3339(),
-            "content": "<USER_REQUEST>\n运行中引导\n</USER_REQUEST>"
-        });
-        {
-            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            writeln!(f, "{model}").unwrap();
-            writeln!(f, "{steer_input}").unwrap();
+        let mut step = 6_u64;
+        for (written_mode, steering, text, with_model, expected) in [
+            ("drop", false, "未写入", false, false),
+            ("send", false, "普通派发", false, true),
+            ("none", true, "运行中引导", true, true),
+        ] {
+            let cursor = source
+                .clone()
+                .baseline(TranscriptOrigin::Existing)
+                .await
+                .unwrap();
+            let since = elves_core::now_ms();
+            if expected {
+                let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                if with_model {
+                    writeln!(
+                        f,
+                        "{}",
+                        json!({"step_index": step, "source": "MODEL", "type": "GENERIC", "status": "DONE"})
+                    )
+                    .unwrap();
+                    step += 1;
+                }
+                writeln!(f, "{}", make_row(step, text)).unwrap();
+                step += 1;
+            }
+            let written = match written_mode {
+                "none" => None,
+                "drop" => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    drop(tx);
+                    Some(rx)
+                }
+                _ => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(());
+                    Some(rx)
+                }
+            };
+            assert_eq!(
+                verify(Some((cursor, text_input(text))), written, since, steering).await,
+                expected
+            );
         }
-        assert!(
-            verify(
-                Some((cursor_steer, text_input("运行中引导"))),
-                None,
-                now_steer,
-                true
-            )
-            .await
-        );
     }
 }

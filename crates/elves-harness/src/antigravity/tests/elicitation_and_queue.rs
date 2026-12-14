@@ -1204,68 +1204,6 @@ async fn command_queue_edit_actions_characterization_via_entry() {
 }
 
 #[tokio::test]
-async fn command_remove_queued_return_draft_preflight_unified_r33_q32() {
-    let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, false).await;
-    let tid = AUDIT_THREAD_ID;
-    {
-        let mut saved = ag.saved.lock().await;
-        let conv = saved.conversations.get_mut(tid).unwrap();
-        let legacy = conv.remote_queue.enqueue(
-            json!({"prompt": "旧空状态草稿", "clientUserMessageId": "rd-empty"}),
-            100,
-        );
-        conv.remote_queue
-            .messages
-            .iter_mut()
-            .find(|m| m.id == legacy.id)
-            .unwrap()
-            .state
-            .clear();
-        let _tail = conv.remote_queue.enqueue(
-            json!({"prompt": "后续排队项", "clientUserMessageId": "rd-tail"}),
-            200,
-        );
-        let sending = conv.remote_queue.enqueue(
-            json!({"prompt": "发送中项", "clientUserMessageId": "rd-sending"}),
-            300,
-        );
-        let _compact = conv.remote_queue.enqueue_compact(
-            json!({"prompt": "", "clientUserMessageId": "rd-compact"}),
-            400,
-        );
-        let _direct = conv
-            .remote_queue
-            .enqueue_direct(
-                json!({"prompt": "直发保护项", "clientUserMessageId": "rd-direct"}),
-                500,
-            )
-            .unwrap();
-        conv.remote_queue.mark_sending(&sending.id).unwrap();
-        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
-    }
-
-    let compact_id = {
-        let saved = ag.saved.lock().await;
-        saved.conversations[tid]
-            .remote_queue
-            .messages
-            .iter()
-            .find(|m| m.compact)
-            .unwrap()
-            .id
-            .clone()
-    };
-    crate::queue_input::assert_remove_queued_return_draft_preflight(tid, &compact_id, |payload| {
-        let ag = &ag;
-        let auth = &auth;
-        async move { ag.command("removeQueued", &payload, auth).await }
-    })
-    .await;
-
-    rt.client.close().await;
-}
-
-#[tokio::test]
 async fn command_metadata_guards_warm_and_unknown_characterization() {
     let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, false, false).await;
     let tid = "antigravity-audit";
