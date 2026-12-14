@@ -1053,6 +1053,7 @@ async function runCheckHarnessAssets() {
       { entry: "features/composer/prompt-optimization.js", preloadConst: null },
       { entry: "features/desktop-update.js", preloadConst: null },
       { entry: "features/approval-deck-render.js", preloadConst: null },
+      { entry: "ui/image-zoom.js", preloadConst: null },
       { entry: "markdown-renderer.js", preloadConst: null },
       { entry: "vendor/mermaid.esm.js", preloadConst: null },
     ];

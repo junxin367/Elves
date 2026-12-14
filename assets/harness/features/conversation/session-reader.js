@@ -584,6 +584,11 @@ export function createSessionDataController({
     return state.retiredQueueEpochs;
   }
 
+  function applyNotifiedQueueFromThread(thread) {
+    if (Array.isArray(thread?.queuedMessages)) state.notifiedQueue = thread.queuedMessages;
+    if (Array.isArray(thread?.queuedEdits)) state.notifiedQueueEdits = thread.queuedEdits;
+  }
+
   function syncQueueVersionFromStore(liveStore, { replace = false } = {}) {
     const retired = ensureRetiredQueueEpochs();
     if (replace) {
@@ -595,12 +600,7 @@ export function createSessionDataController({
           ? { queueEpoch: state.thread.queueEpoch, queueRevision: state.thread.queueRevision }
           : null;
       state.notifiedQueueRevision = state.queueSnapshotVersion?.queueRevision ?? null;
-      if (Array.isArray(liveStore?.thread?.queuedMessages)) {
-        state.notifiedQueue = liveStore.thread.queuedMessages;
-      }
-      if (Array.isArray(liveStore?.thread?.queuedEdits)) {
-        state.notifiedQueueEdits = liveStore.thread.queuedEdits;
-      }
+      applyNotifiedQueueFromThread(liveStore?.thread);
       return { adoptQueue: true };
     }
     for (const epoch of liveStore?.retiredQueueEpochs || []) retired.add(epoch);
@@ -618,12 +618,7 @@ export function createSessionDataController({
         if (evaluation.retireEpoch) retired.add(evaluation.retireEpoch);
         state.queueSnapshotVersion = evaluation.nextVersion;
         state.notifiedQueueRevision = evaluation.nextVersion?.queueRevision ?? null;
-        if (Array.isArray(liveStore?.thread?.queuedMessages)) {
-          state.notifiedQueue = liveStore.thread.queuedMessages;
-        }
-        if (Array.isArray(liveStore?.thread?.queuedEdits)) {
-          state.notifiedQueueEdits = liveStore.thread.queuedEdits;
-        }
+        applyNotifiedQueueFromThread(liveStore?.thread);
         state.queueVersion += 1;
         return { adoptQueue: true };
       }

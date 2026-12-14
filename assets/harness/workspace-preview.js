@@ -11,7 +11,6 @@ import { desktopWindowBridge } from "./platform.js";
 import { createButton } from "./ui/button.js";
 import { element } from "./ui/dom.js";
 import { icon } from "./ui/icons.js";
-import { enableImagePreviewZoom } from "./ui/image-zoom.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 import { activePopup, closePopup } from "./ui/popup.js";
 import {
@@ -272,7 +271,14 @@ export function openImagePreviewDialog({
     }
     layout.resize();
     if (!disposeZoom) {
-      disposeZoom = enableImagePreviewZoom(viewport, picture, mediaPreviewContainsPoint);
+      // 图片缩放手势仅在打开预览弹窗时按需加载，避免首屏预加载非关键交互模块。
+      try {
+        const zoomMod = await import("./ui/image-zoom.js");
+        if (!dialog.open) return;
+        disposeZoom = zoomMod.enableImagePreviewZoom(viewport, picture, mediaPreviewContainsPoint);
+      } catch {
+        if (!dialog.open) return;
+      }
       picture.classList.add("image-preview-ready");
     }
     finishLoading();
