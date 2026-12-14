@@ -22,7 +22,6 @@ pub(super) const ROW_LINK_LIMIT: usize = 4096;
 pub(super) const NATIVE_PATCH_LIMIT: usize = 1024 * 1024;
 pub(super) const REMOTE_IMAGE_LIMIT: usize = 5 * 1024 * 1024;
 pub(super) const REMOTE_IMAGES_TOTAL_LIMIT: usize = 12 * 1024 * 1024;
-pub(super) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 const SDK_INTERRUPTION_TEXTS: [&str; 2] = [
     "[Request interrupted by user]",
@@ -69,15 +68,6 @@ pub(super) fn native_time(value: Option<&Value>) -> i64 {
         return (f as i64).max(0);
     }
     0
-}
-
-pub(super) fn valid_safe_int(value: Option<&Value>) -> Option<i64> {
-    let v = value?;
-    if v.is_boolean() || v.is_f64() {
-        return None;
-    }
-    let n = v.as_i64()?;
-    (0..=MAX_SAFE_INTEGER).contains(&n).then_some(n)
 }
 
 fn is_cmd_ident_char(ch: char) -> bool {
@@ -1312,10 +1302,10 @@ pub(super) fn native_tool_result(row: &Value, root: Option<&Path>) -> Option<Val
             };
             let nums: Option<[i64; 4]> = (|| {
                 Some([
-                    valid_safe_int(hobj.get("oldStart"))?,
-                    valid_safe_int(hobj.get("oldLines"))?,
-                    valid_safe_int(hobj.get("newStart"))?,
-                    valid_safe_int(hobj.get("newLines"))?,
+                    elves_core::valid_safe_int(hobj.get("oldStart"))?,
+                    elves_core::valid_safe_int(hobj.get("oldLines"))?,
+                    elves_core::valid_safe_int(hobj.get("newStart"))?,
+                    elves_core::valid_safe_int(hobj.get("newLines"))?,
                 ])
             })();
             let Some([old_start, old_lines, new_start, new_lines]) = nums else {
@@ -1366,7 +1356,7 @@ pub(super) fn native_tool_result(row: &Value, root: Option<&Path>) -> Option<Val
     {
         if let Some(s) = id_val.as_str() {
             value.insert("createdTaskId".to_owned(), Value::String(s.to_owned()));
-        } else if let Some(n) = valid_safe_int(Some(id_val)) {
+        } else if let Some(n) = elves_core::valid_safe_int(Some(id_val)) {
             value.insert("createdTaskId".to_owned(), Value::String(n.to_string()));
         }
     }

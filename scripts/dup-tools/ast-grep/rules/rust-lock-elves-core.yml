@@ -17,4 +17,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(now_ms|now_ms_i64|unix_now_seconds|sha256_hex|is_file_locked_error|is_locked_io_error|file_modified_time|truncate_to_utf8_byte_limit|truncate_for_diagnostic_summary|metadata_mtime_nanos|modified_ns|is_canonical_uuid|command_line_tokens|parse_cmdline_tokens)$
+    regex: ^(now_ms|now_ms_i64|unix_now_seconds|sha256_hex|is_file_locked_error|is_locked_io_error|file_modified_time|truncate_to_utf8_byte_limit|truncate_for_diagnostic_summary|metadata_mtime_nanos|modified_ns|is_canonical_uuid|command_line_tokens|parse_cmdline_tokens|valid_safe_int|valid_json_int)$

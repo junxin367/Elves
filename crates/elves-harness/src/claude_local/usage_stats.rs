@@ -18,7 +18,6 @@ use super::{
     default_claude_root, file_stat, is_reparse_or_symlink, open_shared_read, strip_verbatim_prefix,
 };
 
-const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const SAFE_FLOAT_MAX: f64 = 9_007_199_254_740_991.0;
 const MAX_LINE: usize = 32 * 1024 * 1024;
 const SCAN_BUDGET: Duration = Duration::from_secs(12);
@@ -34,15 +33,6 @@ fn valid_json_number(value: Option<&Value>) -> Option<f64> {
     }
     let f = v.as_f64()?;
     valid_f64(f).then_some(f)
-}
-
-fn valid_json_int(value: Option<&Value>) -> Option<i64> {
-    let v = value?;
-    if v.is_boolean() || v.is_f64() {
-        return None;
-    }
-    let n = v.as_i64()?;
-    (0..=SAFE_INTEGER).contains(&n).then_some(n)
 }
 
 fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
@@ -140,21 +130,21 @@ fn parse_event(row: &Value) -> Option<Value> {
         if !part.contains_key("input_tokens") || !part.contains_key("output_tokens") {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         }
-        let Some(input) = valid_json_int(part.get("input_tokens")) else {
+        let Some(input) = elves_core::valid_safe_int(part.get("input_tokens")) else {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         };
-        let Some(output) = valid_json_int(part.get("output_tokens")) else {
+        let Some(output) = elves_core::valid_safe_int(part.get("output_tokens")) else {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         };
         let Some(read) = (match part.get("cache_read_input_tokens") {
             None | Some(Value::Null) => Some(0),
-            Some(v) => valid_json_int(Some(v)),
+            Some(v) => elves_core::valid_safe_int(Some(v)),
         }) else {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         };
         let Some(create_total) = (match part.get("cache_creation_input_tokens") {
             None | Some(Value::Null) => Some(0),
-            Some(v) => valid_json_int(Some(v)),
+            Some(v) => elves_core::valid_safe_int(Some(v)),
         }) else {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         };
@@ -166,7 +156,7 @@ fn parse_event(row: &Value) -> Option<Value> {
         };
         let hour = match creation.and_then(|c| c.get("ephemeral_1h_input_tokens")) {
             None | Some(Value::Null) => 0,
-            Some(v) => match valid_json_int(Some(v)) {
+            Some(v) => match elves_core::valid_safe_int(Some(v)) {
                 Some(h) if h <= create_total => h,
                 _ => return Some(json!({"id": identity, "at": at, "invalid": true})),
             },
@@ -174,7 +164,7 @@ fn parse_event(row: &Value) -> Option<Value> {
         if let Some(five_min) = creation
             .and_then(|c| c.get("ephemeral_5m_input_tokens"))
             .filter(|v| !v.is_null())
-            && valid_json_int(Some(five_min)) != Some(create_total - hour)
+            && elves_core::valid_safe_int(Some(five_min)) != Some(create_total - hour)
         {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         }
@@ -191,7 +181,7 @@ fn parse_event(row: &Value) -> Option<Value> {
             .saturating_add(output)
             .saturating_add(read)
             .saturating_add(create_total);
-        if sum > SAFE_INTEGER {
+        if sum > elves_core::MAX_SAFE_INTEGER {
             return Some(json!({"id": identity, "at": at, "invalid": true}));
         }
         total_tokens = total_tokens.saturating_add(sum);
@@ -424,7 +414,7 @@ fn merge_event(old: Option<Value>, new: Value) -> Value {
                 .saturating_add(write)
                 .saturating_add(hour);
             let tokens = context.saturating_add(out);
-            if tokens > SAFE_INTEGER {
+            if tokens > elves_core::MAX_SAFE_INTEGER {
                 ok = false;
                 break;
             }
@@ -465,7 +455,7 @@ fn merge_event(old: Option<Value>, new: Value) -> Value {
                 "geo": geo,
             }));
         }
-        if ok && total_tokens <= SAFE_INTEGER {
+        if ok && total_tokens <= elves_core::MAX_SAFE_INTEGER {
             return json!({
                 "id": new["id"],
                 "at": earliest,
@@ -914,7 +904,9 @@ pub(crate) fn collect_in(
                 .iter()
                 .filter_map(|item| item.get("tokens").and_then(Value::as_i64))
                 .sum();
-            (0..=SAFE_INTEGER).contains(&sum).then_some(sum)
+            (0..=elves_core::MAX_SAFE_INTEGER)
+                .contains(&sum)
+                .then_some(sum)
         } else {
             None
         };

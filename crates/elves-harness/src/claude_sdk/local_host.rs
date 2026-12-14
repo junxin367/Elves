@@ -31,7 +31,6 @@ use super::Io;
 pub const CLAUDE_HOST_ARG: &str = "--claude-host";
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
-const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const MAX_TASK_STARTED_ENTRIES: usize = 512;
 const MAX_GENERATION_TIMING_ENTRIES: usize = 2048;
 const MAX_STDERR_LINES: usize = 40;
@@ -928,19 +927,11 @@ impl HostCore {
         {
             return None;
         }
-        let valid_int = |value: Option<&Value>| -> Option<i64> {
-            let v = value?;
-            if v.is_boolean() || v.is_f64() {
-                return None;
-            }
-            let n = v.as_i64()?;
-            (0..=MAX_SAFE_INTEGER).contains(&n).then_some(n)
-        };
-        let Some(index) = valid_int(frame.get("result_index")) else {
+        let Some(index) = elves_core::valid_safe_int(frame.get("result_index")) else {
             self.api_baseline = None;
             return None;
         };
-        let Some(cumulative) = valid_int(frame.get("duration_api_ms")) else {
+        let Some(cumulative) = elves_core::valid_safe_int(frame.get("duration_api_ms")) else {
             self.api_baseline = None;
             return None;
         };
@@ -1000,7 +991,7 @@ impl HostCore {
             messages.push(text.to_owned());
         }
         let delta = cumulative - prev_cumulative;
-        let wall = valid_int(frame.get("duration_ms"))?;
+        let wall = elves_core::valid_safe_int(frame.get("duration_ms"))?;
         if delta < 0 || delta > wall {
             return None;
         }

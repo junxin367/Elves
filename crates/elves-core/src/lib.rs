@@ -146,6 +146,22 @@ pub fn command_line_tokens(command_line: &str) -> Vec<String> {
     tokens
 }
 
+/// IEEE 754 双精度浮点数可精确表示的最大安全整数（`2^53 - 1`，即 JavaScript `Number.MAX_SAFE_INTEGER`）。
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// 校验可选的 JSON 数值是否为非负安全整数（`0..=MAX_SAFE_INTEGER`）：
+/// - 输入为 `None`、布尔值、浮点数（含 `1.0` 等带小数点或指数形式的浮点 JSON 数值）或非数字类型时返回 `None`；
+/// - 整数小于 `0` 或大于 `MAX_SAFE_INTEGER`（含超出 `i64` 范围的无符号整数如 `u64::MAX`）时返回 `None`；
+/// - 合法非负安全整数返回 `Some(n)`。
+pub fn valid_safe_int(value: Option<&serde_json::Value>) -> Option<i64> {
+    let v = value?;
+    if v.is_boolean() || v.is_f64() {
+        return None;
+    }
+    let n = v.as_i64()?;
+    (0..=MAX_SAFE_INTEGER).contains(&n).then_some(n)
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -169,9 +185,9 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        command_line_tokens, file_modified_time, is_canonical_uuid, is_file_locked_error,
-        metadata_mtime_nanos, now_ms, now_ms_i64, sha256_hex, truncate_to_utf8_byte_limit,
-        unix_now_seconds,
+        MAX_SAFE_INTEGER, command_line_tokens, file_modified_time, is_canonical_uuid,
+        is_file_locked_error, metadata_mtime_nanos, now_ms, now_ms_i64, sha256_hex,
+        truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -353,5 +369,44 @@ mod common_util_tests {
             command_line_tokens(r#"prefix\"quoted value" next"#),
             vec![r"prefix\quoted value", "next"]
         );
+    }
+
+    #[test]
+    fn valid_safe_int_accepts_nonnegative_safe_integers_only() {
+        use serde_json::json;
+
+        // 合法非负安全整数边界与常规值
+        assert_eq!(valid_safe_int(Some(&json!(0))), Some(0));
+        assert_eq!(valid_safe_int(Some(&json!(42))), Some(42));
+        assert_eq!(
+            valid_safe_int(Some(&json!(MAX_SAFE_INTEGER))),
+            Some(MAX_SAFE_INTEGER)
+        );
+
+        // None 与 null
+        assert_eq!(valid_safe_int(None), None);
+        assert_eq!(valid_safe_int(Some(&json!(null))), None);
+
+        // 负数与越界整数
+        assert_eq!(valid_safe_int(Some(&json!(-1))), None);
+        assert_eq!(valid_safe_int(Some(&json!(i64::MIN))), None);
+        assert_eq!(valid_safe_int(Some(&json!(MAX_SAFE_INTEGER + 1))), None);
+        assert_eq!(valid_safe_int(Some(&json!(i64::MAX))), None);
+        assert_eq!(valid_safe_int(Some(&json!(u64::MAX))), None);
+
+        // 浮点数（含整数值形式如 1.0 与小数 1.5）
+        assert_eq!(valid_safe_int(Some(&json!(0.0))), None);
+        assert_eq!(valid_safe_int(Some(&json!(1.0))), None);
+        assert_eq!(valid_safe_int(Some(&json!(1.5))), None);
+        assert_eq!(valid_safe_int(Some(&json!(-1.0))), None);
+
+        // 布尔值、字符串与复合 JSON 值
+        assert_eq!(valid_safe_int(Some(&json!(true))), None);
+        assert_eq!(valid_safe_int(Some(&json!(false))), None);
+        assert_eq!(valid_safe_int(Some(&json!("0"))), None);
+        assert_eq!(valid_safe_int(Some(&json!("42"))), None);
+        assert_eq!(valid_safe_int(Some(&json!(""))), None);
+        assert_eq!(valid_safe_int(Some(&json!([]))), None);
+        assert_eq!(valid_safe_int(Some(&json!({}))), None);
     }
 }

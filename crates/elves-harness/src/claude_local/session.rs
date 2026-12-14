@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::sdk::local_host::{process_identity, terminate_process_tree};
 use super::history::{
-    MAX_SAFE_INTEGER, NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
+    NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
     REMOTE_IMAGES_TOTAL_LIMIT, ROW_LINK_LIMIT, after_delivery_intent, is_valid_agent_id,
     is_valid_client_id, match_local_output_xml, native_agent_notification,
     native_command_input_key, native_control_command, native_local_command, native_local_output,
@@ -25,7 +25,7 @@ use super::history::{
     native_time, native_tool_interruption, native_tool_result, native_turn_start,
     normalize_skill_records, preview_prompt_key, preview_text_key, queued_human_prompt, real_user,
     remote_upload_path, remote_upload_url, sanitize_message_content, skill_input_key,
-    truncate_chars, valid_safe_int,
+    truncate_chars,
 };
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
@@ -1009,7 +1009,7 @@ impl NativeSession {
                 ("iterations", "iterations"),
                 ("durationMs", "timeUsedSeconds"),
             ] {
-                if let Some(val) = valid_safe_int(att.get(source)) {
+                if let Some(val) = elves_core::valid_safe_int(att.get(source)) {
                     if source == "durationMs" {
                         g.insert(target.to_owned(), json!(val as f64 / 1000.0));
                     } else {
@@ -1107,7 +1107,7 @@ impl NativeSession {
 
         let mut fields = Map::new();
         for key in ["preTokens", "postTokens", "durationMs"] {
-            if let Some(val) = valid_safe_int(metadata.get(key)) {
+            if let Some(val) = elves_core::valid_safe_int(metadata.get(key)) {
                 fields.insert(key.to_owned(), json!(val));
             }
         }
@@ -1236,7 +1236,9 @@ impl NativeSession {
                 if m == "<synthetic>" {
                     return None;
                 }
-                if valid_safe_int(msg.get("usage").and_then(|u| u.get("input_tokens"))).is_some() {
+                if elves_core::valid_safe_int(msg.get("usage").and_then(|u| u.get("input_tokens")))
+                    .is_some()
+                {
                     Some(m.to_owned())
                 } else {
                     None
@@ -1265,7 +1267,7 @@ impl NativeSession {
             let upper = if field == "triggerPercent" {
                 100
             } else {
-                MAX_SAFE_INTEGER
+                elves_core::MAX_SAFE_INTEGER
             };
             if count <= 0 || count > upper {
                 continue;
@@ -1329,7 +1331,8 @@ impl NativeSession {
         let Some(model) = model.filter(|s| !s.is_empty()) else {
             return;
         };
-        let Some(size) = valid_safe_int(context.get("context_window_size")).filter(|&n| n > 0)
+        let Some(size) =
+            elves_core::valid_safe_int(context.get("context_window_size")).filter(|&n| n > 0)
         else {
             return;
         };
@@ -1350,7 +1353,7 @@ impl NativeSession {
                 "cache_read_input_tokens",
                 "cache_creation_input_tokens",
             ] {
-                if let Some(v) = valid_safe_int(usage.get(key)) {
+                if let Some(v) = elves_core::valid_safe_int(usage.get(key)) {
                     u.insert(key.to_owned(), json!(v));
                 }
             }

@@ -24,6 +24,9 @@ valid:
   - 'fn split_cmd(cmd: &str) -> Vec<String> { elves_core::command_line_tokens(cmd) }'
   - 'use elves_core::command_line_tokens;'
   - 'fn command_line_tokens_label() -> Vec<String> { Vec::new() }'
+  - 'fn parse_tokens(v: Option<&serde_json::Value>) -> Option<i64> { elves_core::valid_safe_int(v) }'
+  - 'use elves_core::valid_safe_int;'
+  - 'fn valid_safe_int_label() -> Option<i64> { None }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -45,3 +48,6 @@ invalid:
   - 'fn command_line_tokens(command_line: &str) -> Vec<String> { Vec::new() }'
   - 'pub fn command_line_tokens(command_line: &str) -> Vec<String> { Vec::new() }'
   - 'fn parse_cmdline_tokens(command_line: &str) -> Vec<String> { Vec::new() }'
+  - 'fn valid_safe_int(value: Option<&serde_json::Value>) -> Option<i64> { None }'
+  - 'pub fn valid_safe_int(value: Option<&serde_json::Value>) -> Option<i64> { None }'
+  - 'fn valid_json_int(value: Option<&serde_json::Value>) -> Option<i64> { None }'
