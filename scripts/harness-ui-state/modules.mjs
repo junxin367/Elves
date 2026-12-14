@@ -7,7 +7,12 @@ import { awaitWithAbort } from "../../assets/harness/core/util.js";
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
 import { compareInlineAtoms, sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
-import { applyThreadSettingsUpdate, bumpStateTouchedVersions, visibleQueueMessageKey } from "../../assets/harness/features/conversation/session-model.js";
+import {
+  applyPaneQueueSnapshotOrReload,
+  applyThreadSettingsUpdate,
+  bumpStateTouchedVersions,
+  visibleQueueMessageKey,
+} from "../../assets/harness/features/conversation/session-model.js";
 import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
 import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../../assets/harness/ui/dom.js";
 import {
@@ -951,6 +956,7 @@ const modules = {
       currentClaudeHistoryOrder: () => null,
       clearAllThreadInlineErrors: noop,
       syncHistoryButtons: noop,
+      syncHistoryLoadButtons: noop,
       setThreadInlineError: noop,
       threadInlineError: () => null,
       transcriptEventTypes: new Set(),
@@ -1076,6 +1082,7 @@ const modules = {
     "features/conversation/session-model.js",
     () => ({
       createPaneThreadUnreadControls: () => ({ markThreadReadLocally: () => false, markThreadUnreadLocally: () => false }),
+      applyPaneQueueSnapshotOrReload,
       applyThreadSettingsUpdate,
       bumpStateTouchedVersions,
       isVersionedQueueSnapshot: () => false,
@@ -1293,6 +1300,10 @@ const modules = {
     "features/messages/media.js",
     () => ({
       resolvePendingFileReferencesInRoot: noop,
+      refreshMarkdownWithStableLayout: (_root, refresh) => {
+        refresh?.();
+        return false;
+      },
       setMarkdown: noop,
       messageImage: () => null,
       installMarkdownRefresh: noop,

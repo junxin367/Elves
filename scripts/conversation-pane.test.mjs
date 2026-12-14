@@ -2952,3 +2952,332 @@ test("ensureActivePaneLiveStore 精确保留 requireTurns 与 extraSnapshot 差�
     clearLiveThreadStores(scope);
   }
 });
+
+test("refreshMarkdownWithStableLayout 精确保留可见性守卫、贴底与折叠态及锚点/滚动回调差异", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  if (!globalThis.document) {
+    globalThis.document = {
+      documentElement: { style: { setProperty() {}, removeProperty() {} } },
+      addEventListener() {},
+      removeEventListener() {},
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+  }
+  if (!globalThis.window) {
+    globalThis.window = {
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      matchMedia: () => ({ matches: false }),
+    };
+  }
+  try {
+    const { refreshMarkdownWithStableLayout } = await import("../assets/harness/features/messages/media.js");
+    for (const [name, rootSpec, opts, expectStable, expectAnchorRefresh] of [
+      [
+        "可见贴底未折叠",
+        { isConnected: true, clientHeight: 240, scrollHeight: 400, scrollTop: 160 },
+        { followMessages: true, composerCollapsed: false },
+        true,
+        false,
+      ],
+      [
+        "可见贴底已折叠不重采样锚点",
+        { isConnected: true, clientHeight: 240, scrollHeight: 400, scrollTop: 160 },
+        { followMessages: true, composerCollapsed: true },
+        true,
+        false,
+      ],
+      [
+        "可见非贴底触发宽度锚点重采样",
+        { isConnected: true, clientHeight: 240, scrollHeight: 600, scrollTop: 80 },
+        { followMessages: false, composerCollapsed: false },
+        true,
+        true,
+      ],
+      [
+        "不可见或未连接跳过稳定布局仅刷新",
+        { isConnected: true, clientHeight: 0, scrollHeight: 400, scrollTop: 40 },
+        { followMessages: false, composerCollapsed: false },
+        false,
+        false,
+      ],
+      ["空容器跳过稳定布局仅刷新", null, { followMessages: true, composerCollapsed: false }, false, false],
+    ]) {
+      const events = [];
+      const root = rootSpec
+        ? Object.assign(new PaneDomEl("div"), rootSpec, {
+            getBoundingClientRect: () => ({ top: 0, bottom: rootSpec.clientHeight, height: rootSpec.clientHeight }),
+          })
+        : null;
+      const widthAnchor = {
+        noteProgrammaticScroll: () => events.push("noteScroll"),
+        scheduleRefresh: () => events.push("anchorRefresh"),
+      };
+      const applied = refreshMarkdownWithStableLayout(root, () => events.push("refresh"), {
+        ...opts,
+        widthAnchor,
+        onRecordScrollTop: top => events.push(`scroll:${top}`),
+        onUpdateScrollControl: () => events.push("scrollControl"),
+        onScheduleHistoryLoad: () => events.push("historyLoad"),
+      });
+      assert.equal(applied, expectStable, name);
+      assert.equal(events.includes("refresh"), true, name);
+      assert.equal(events.includes("anchorRefresh"), expectAnchorRefresh, name);
+      assert.equal(events.includes("scrollControl"), expectStable, name);
+      assert.equal(events.includes("historyLoad"), expectStable, name);
+      if (expectStable) {
+        assert.ok(events.indexOf("scrollControl") < events.indexOf("historyLoad"), name);
+      }
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test("syncHistoryLoadButtons 精确保留容器作用域与 older/newer/turnId 文案规则", async () => {
+  const { syncHistoryLoadButtons } = await import("../assets/harness/features/conversation/history-state.js");
+  const makeBtn = (label, dataset = {}) => {
+    const btn = new PaneDomEl("button");
+    btn.className = "history-load";
+    btn.dataset = { label, ...dataset };
+    btn.textContent = label;
+    btn.disabled = false;
+    return btn;
+  };
+  const root = new PaneDomEl("div");
+  const olderBtn = makeBtn("加载更早", { historyPage: "older" });
+  const newerBtn = makeBtn("回到最新", { historyPage: "newer" });
+  const turnBtn = makeBtn("加载轮次", { historyPage: "older", turnId: "turn-2" });
+  const plainBtn = makeBtn("重试加载");
+  root.append(olderBtn, newerBtn, turnBtn, plainBtn);
+  const prevDocument = globalThis.document;
+  const globalBtn = makeBtn("全局按钮");
+  globalThis.document = { querySelectorAll: selector => (selector === "#messages .history-load" ? [globalBtn] : []) };
+  try {
+    for (const [name, target, opts, expectedTexts, expectDisabled] of [
+      ["按 turnId 加载", root, { loading: true, loadingTurnId: "turn-2", loadingOlder: false }, ["加载更早", "回到最新", "加载中…", "重试加载"], true],
+      ["按 older 加载", root, { loading: true, loadingTurnId: "", loadingOlder: true }, ["加载中…", "回到最新", "加载轮次", "重试加载"], true],
+      ["普通加载排除 newer", root, { loading: true, loadingTurnId: "", loadingOlder: false }, ["加载更早", "回到最新", "加载轮次", "加载中…"], true],
+      ["非加载恢复原标签", root, { loading: false, loadingTurnId: "turn-2", loadingOlder: true }, ["加载更早", "回到最新", "加载轮次", "重试加载"], false],
+      ["root 为空查全局 #messages", null, { loading: true, loadingTurnId: "", loadingOlder: false }, ["加载中…"], true],
+    ]) {
+      syncHistoryLoadButtons(target, opts);
+      const list = target ? [olderBtn, newerBtn, turnBtn, plainBtn] : [globalBtn];
+      assert.deepEqual(
+        list.map(node => node.textContent),
+        expectedTexts,
+        name,
+      );
+      assert.deepEqual(
+        list.map(node => node.disabled),
+        list.map(() => expectDisabled),
+        name,
+      );
+    }
+  } finally {
+    globalThis.document = prevDocument;
+  }
+});
+
+test("session-reader 前台读有效性守卫精确保留 reloadQueue(!isDisposed) 与 reloadThread(isVisible/blockedByEnded) 差异", async () => {
+  const [readerMod, modelMod, stateMod, liveStoreMod] = await Promise.all([
+    import("../assets/harness/features/conversation/session-reader.js"),
+    import("../assets/harness/features/conversation/session-model.js"),
+    import("../assets/harness/core/state.js"),
+    import("../assets/harness/features/conversation/live-store.js"),
+  ]);
+  const scope = JSON.stringify(["r45-reader-guard", 1]);
+  const restoreEnv = captureGlobalEnv(stateMod, liveStoreMod, scope, []);
+  const prevDoc = globalThis.document;
+  globalThis.sessionStorage = createMemoryStorage();
+  globalThis.document = { hidden: false, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    stateMod.setSession({ device: { id: "r45-reader-guard", createdAtMs: 1 }, capabilities: {} });
+    stateMod.setConnected(true);
+    for (const [name, kind, mutateInFlight, expectApplied] of [
+      [
+        "reloadQueue 隐藏但未销毁仍提交",
+        "queue",
+        ctx => {
+          ctx.visible = false;
+        },
+        true,
+      ],
+      [
+        "reloadQueue 在途销毁丢弃",
+        "queue",
+        ctx => {
+          ctx.disposed = true;
+        },
+        false,
+      ],
+      [
+        "reloadThread 在途隐藏丢弃",
+        "thread",
+        ctx => {
+          ctx.visible = false;
+        },
+        false,
+      ],
+      [
+        "reloadThread 在途切入 ended 丢弃",
+        "thread",
+        ctx => {
+          ctx.paneState.lifecycle = modelMod.reduceSessionLifecycle(ctx.paneState.lifecycle, { type: "SIDE_CLOSED" }).state;
+        },
+        false,
+      ],
+    ]) {
+      let releaseFetch = null;
+      globalThis.fetch = async input => {
+        const pathname = new URL(String(input), "http://127.0.0.1:45222").pathname;
+        if (pathname === "/api/read/history") return jsonResponse({ data: [], nextCursor: null });
+        await new Promise(resolve => {
+          releaseFetch = resolve;
+        });
+        if (pathname === "/api/read/queue") {
+          return jsonResponse({ queuedMessages: [{ id: "q-guard-1", text: "ok" }], queueEpoch: "ep-1", queueRevision: 1 });
+        }
+        return jsonResponse({ thread: { id: "t-guard", title: "after", status: "idle" } });
+      };
+      const ctx = {
+        disposed: false,
+        visible: true,
+        paneState: {
+          threadId: "t-guard",
+          bindingEpoch: 1,
+          thread: { id: "t-guard", title: "before", status: "idle" },
+          turns: new Map(),
+          queuedMessages: [],
+          queuedEdits: [],
+          queueVersion: 0,
+          queueSnapshotVersion: null,
+          retiredQueueEpochs: new Set(),
+          threadReadVersion: 0,
+          tokenUsageVersion: 0,
+          statusVersion: 0,
+          goalVersion: 0,
+          questionVersion: 0,
+          fastModeVersion: 0,
+          readMarkVersion: 0,
+          messageVersion: 0,
+          historyInitialized: true,
+          transcriptChecking: false,
+          historyError: "",
+          lifecycle: modelMod.createSessionLifecycleState({ availability: "active" }),
+        },
+      };
+      const controller = readerMod.createSessionDataController({
+        paneId: `guard-${name}`,
+        paneMode: "side",
+        fixedThreadId: "t-guard",
+        ownerScope: scope,
+        state: ctx.paneState,
+        getMessagesEl: () => null,
+        isDisposed: () => ctx.disposed,
+        isVisible: () => ctx.visible,
+        isScopeValid: () => true,
+        isActiveThread: () => false,
+        onRenderMessages() {},
+        onScheduleMessages() {},
+        onStreamItemUpdate() {},
+        onSyncHistoryButtons() {},
+        onSyncTabState() {},
+        onSyncPresence() {},
+        onSyncSubagentMetaBar() {},
+        onThreadLoaded() {},
+        onUpdateComposer() {},
+        onUpdateContextUsage() {},
+        onRenderGoalStatus() {},
+        onRenderQueueArea() {},
+        onRequestsChanged() {},
+        onAsyncQuestionsChanged() {},
+        onScheduledMessagesChanged() {},
+        onMarkVisibleRead() {},
+      });
+      try {
+        const pendingRead = kind === "queue" ? controller.reloadQueue() : controller.reloadThread();
+        await flushMicrotasks();
+        mutateInFlight(ctx);
+        releaseFetch?.();
+        await pendingRead;
+        if (kind === "queue") {
+          assert.equal((ctx.paneState.thread.queuedMessages?.length || 0) === 1, expectApplied, name);
+        } else {
+          assert.equal(ctx.paneState.thread.title === "after", expectApplied, name);
+        }
+      } finally {
+        controller.dispose();
+      }
+    }
+  } finally {
+    globalThis.document = prevDoc;
+    restoreEnv();
+  }
+});
+
+test("applyPaneQueueSnapshotOrReload 精确保留非权威门控与权威覆盖兜底重拉差异", async () => {
+  const { applyPaneQueueSnapshotOrReload } = await import("../assets/harness/features/conversation/session-model.js");
+  for (const [name, paneQueueVersion, result, opts, outcome, expectApplied, expectReload] of [
+    ["非权威无快照无 pending 不重拉", 1, { ok: true }, { authoritative: false, readVersion: 1 }, null, false, false],
+    ["非权威无快照但 queueSyncPending 触发重拉", 1, { queueSyncPending: true }, { authoritative: false, readVersion: 1 }, null, false, true],
+    ["非权威版本匹配应用且不重拉", 2, { queuedMessages: [{ id: "q1" }] }, { authoritative: false, readVersion: 2 }, { needsReload: false }, true, false],
+    [
+      "非权威版本匹配但 outcome.needsReload 触发重拉",
+      2,
+      { queuedMessages: [{ id: "q1" }] },
+      { authoritative: false, readVersion: 2 },
+      { needsReload: true },
+      true,
+      true,
+    ],
+    ["非权威版本失配且无版本号跳过应用并重拉", 3, { queuedMessages: [{ id: "q1" }] }, { authoritative: false, readVersion: 2 }, null, false, true],
+    [
+      "非权威版本失配但带有效版本号直接应用",
+      3,
+      { queuedMessages: [{ id: "q1" }], queueEpoch: "ep-1", queueRevision: 4 },
+      { authoritative: false, readVersion: 2 },
+      { needsReload: false },
+      true,
+      false,
+    ],
+    [
+      "权威带快照即使失配与 pending 也仅覆盖不重拉",
+      5,
+      { queuedMessages: [], queueSyncPending: true },
+      { authoritative: true, readVersion: 1, reloadWhenMissing: true },
+      { needsReload: true },
+      true,
+      false,
+    ],
+    ["权威缺快照且 reloadWhenMissing 触发重拉", 5, { ok: true }, { authoritative: true, readVersion: 5, reloadWhenMissing: true }, null, false, true],
+  ]) {
+    const appliedCalls = [];
+    let reloadCalls = 0;
+    const target = {
+      state: { queueVersion: paneQueueVersion },
+      applyQueueSnapshot(messages, edits, snapshot, options) {
+        appliedCalls.push({ messages, edits, snapshot, options });
+        return outcome;
+      },
+      reloadQueue: () => {
+        reloadCalls += 1;
+        return Promise.reject(new Error("expected-swallowed"));
+      },
+    };
+    const needsReload = applyPaneQueueSnapshotOrReload(target, "t-q", result, opts);
+    assert.equal(appliedCalls.length > 0, expectApplied, name);
+    if (expectApplied) {
+      assert.equal(appliedCalls[0].options.authoritative, Boolean(opts.authoritative), name);
+      assert.equal(appliedCalls[0].options.readVersion, opts.readVersion, name);
+      assert.equal(appliedCalls[0].options.threadId, "t-q", name);
+    }
+    assert.equal(needsReload, expectReload, name);
+    assert.equal(reloadCalls > 0, expectReload, name);
+  }
+});

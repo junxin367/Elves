@@ -4,13 +4,7 @@
 // 主会话与侧边输入区统一由 session-composer.js 按 capabilities 实例化承载；
 // 只读子智能体在视图层与命令/API 层双重拒绝写操作。
 
-import {
-  clearScrollShrinkBuffer,
-  createWidthScrollAnchor,
-  decayScrollShrinkBufferOnUserScroll,
-  getScrollShrinkBufferPx,
-  withStableMessageLayout,
-} from "../../markdown.js";
+import { clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll, getScrollShrinkBufferPx } from "../../markdown.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { isActiveStatusType, sessionStatusPresentation, statusTypeOf } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
@@ -48,14 +42,14 @@ import { syncGoalLiveTimer } from "../goal/state.js";
 import { registerActivityMap, unregisterActivityMap } from "../messages/activity-state.js";
 import { transcriptModelName } from "../messages/item-presentation.js";
 import { abortMessageImageRefreshes, markdownRenderVersion } from "../messages/media-state.js";
-import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
+import { refreshMarkdownWithStableLayout, resolvePendingFileReferencesInRoot } from "../messages/media.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { reconcileSentMessageDisplays, sentMessageDisplayFor, withSentMessageDisplays } from "../queue/sent-display.js";
 import { antigravityThreadId, backendConnected, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { releasePaneSidePresence, syncPaneSidePresence } from "../session/side-panel.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
 import { compactionLocked } from "./compaction.js";
-import { visibleMessageAnchor } from "./history-state.js";
+import { syncHistoryLoadButtons, visibleMessageAnchor } from "./history-state.js";
 import { flushPendingStreamItemsFor, flushStreamingTickFor, renderMessages, scheduleStreamItemUpdateFor } from "./history-view.js";
 import { cloneTurnsMap, getLiveThreadStore, pruneLiveThreadStores, removeLiveThreadStore } from "./live-store.js";
 import { beginReceiptActivity, syncReceiptNotices } from "./receipt-context.js";
@@ -1134,17 +1128,11 @@ export function createSessionPanel({
   function syncHistoryButtons() {
     if (disposed || !messagesEl) return;
     const loading = state.historyLoading && (capabilities.fixedThread || state.historyLoadingVersion === state.bindingEpoch);
-    for (const node of messagesEl.querySelectorAll(".history-load")) {
-      node.disabled = loading;
-      const requested = state.historyLoadingTurnId
-        ? node.dataset.turnId === state.historyLoadingTurnId
-        : state.historyLoadingOlder
-          ? node.dataset.historyPage === "older" && !node.dataset.turnId
-          : node.dataset.historyPage === "newer"
-            ? false
-            : !node.dataset.historyPage;
-      node.textContent = loading && requested ? "加载中…" : node.dataset.label;
-    }
+    syncHistoryLoadButtons(messagesEl, {
+      loading,
+      loadingTurnId: state.historyLoadingTurnId,
+      loadingOlder: state.historyLoadingOlder,
+    });
   }
 
   function syncTabState(force = false) {
@@ -1744,21 +1732,16 @@ export function createSessionPanel({
         if (cached.node?.isConnected) cached.markdownVersion = markdownRenderVersion;
       }
     };
-    if (visible && messagesEl?.isConnected && messagesEl.clientHeight > 0) {
-      // 与主面板 refreshMarkdown 保持一致：冷启动纯文本占位升级正式 Markdown 属于一次性初始化切换，
-      // 禁用底部收缩缓冲吸收（allowShrinkAbsorb: false），防止侧边/子代理面板底部残留空白。
-      withStableMessageLayout(messagesEl, runRefresh, {
-        follow: state.followMessages && !(callbacks.isComposerCollapsed?.() === true),
-        allowShrinkAbsorb: false,
-        onScrollChange: (node, beforeTop, meta) => widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta),
-      });
-      state.historyScrollTop = messagesEl.scrollTop;
-      if (!state.followMessages) widthAnchor?.scheduleRefresh?.();
-      updateScrollControl();
-      schedulePaneHistoryLoad();
-    } else {
-      runRefresh();
-    }
+    refreshMarkdownWithStableLayout(visible ? messagesEl : null, runRefresh, {
+      followMessages: Boolean(state.followMessages),
+      composerCollapsed: callbacks.isComposerCollapsed?.() === true,
+      widthAnchor,
+      onRecordScrollTop: top => {
+        state.historyScrollTop = top;
+      },
+      onUpdateScrollControl: updateScrollControl,
+      onScheduleHistoryLoad: schedulePaneHistoryLoad,
+    });
   }
 
   // 宽度锚点与滚轮、滚动条、ResizeObserver 生命周期

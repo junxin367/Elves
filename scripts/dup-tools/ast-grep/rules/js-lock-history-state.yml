@@ -1,4 +1,4 @@
-# ARCH-R45：终态轮次条目待生效引导标记清除，唯一实现位于 assets/harness/features/conversation/history-state.js。
+# ARCH-R45：终态轮次条目待生效引导标记清除与历史分页加载按钮状态同步，唯一实现位于 assets/harness/features/conversation/history-state.js。
 id: js-lock-history-state
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^clearPendingSteeringFlag$
+        regex: ^(clearPendingSteeringFlag|syncHistoryLoadButtons)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^clearPendingSteeringFlag$
+        regex: ^(clearPendingSteeringFlag|syncHistoryLoadButtons)$

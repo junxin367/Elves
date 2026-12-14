@@ -37,7 +37,7 @@ import {
 } from "../conversation/receipt-context.js";
 import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt } from "../conversation/receipt-registry.js";
-import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
+import { applyPaneQueueSnapshotOrReload } from "../conversation/session-model.js";
 import { flushStreamPacer } from "../conversation/stream-pacer.js";
 import { isRetryableTurnError } from "../conversation/turn-error.js";
 import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
@@ -2101,22 +2101,10 @@ export function createSessionSendController({
       } else {
         queued = !wasCreating && action === "send" && isQueuedSendResult(result);
         if (!wasCreating && action === "send" && pane.state.thread?.id === id) {
-          let queueNeedsReload = Boolean(result?.queueSyncPending);
-          if (Array.isArray(result?.queuedMessages)) {
-            if (queueReadVersion === pane.state.queueVersion || isVersionedQueueSnapshot(result)) {
-              const outcome = pane.applyQueueSnapshot?.(result.queuedMessages, result.queuedEdits, result, {
-                authoritative: false,
-                readVersion: queueReadVersion,
-                threadId: id,
-              });
-              if (outcome?.needsReload) queueNeedsReload = true;
-            } else {
-              queueNeedsReload = true;
-            }
-          }
-          if (queueNeedsReload) {
-            void pane.reloadQueue?.().catch(() => {});
-          }
+          applyPaneQueueSnapshotOrReload(pane, id, result, {
+            authoritative: false,
+            readVersion: queueReadVersion,
+          });
         }
         if (action === "send" && !queued && sendDisplay) {
           // 遵守 AGENTS.md《远程会话发送与显示约束》：仅确认入队的消息绝不提前插入会话正文，

@@ -18,6 +18,7 @@ import {
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
+import { applyPaneQueueSnapshotOrReload } from "../conversation/session-model.js";
 import { restoreDraft } from "../composer/draft-restore.js";
 import { compareInlineAtoms } from "../composer/composer-rules.js";
 import { MAX_FILE_MENTIONS } from "../composer/file-mentions.js";
@@ -417,15 +418,11 @@ function applyRemovedQueueSnapshot(threadId, result, { pane = null, readVersion 
     if (candidate && !candidate.disposed && !targets.includes(candidate)) targets.push(candidate);
   }
   for (const target of targets) {
-    if (Array.isArray(result?.queuedMessages)) {
-      target.applyQueueSnapshot?.(result.queuedMessages, result?.queuedEdits, result, {
-        authoritative: true,
-        readVersion: target === pane || (!isSide && target === mainPane) ? readVersion : (target.state?.queueVersion ?? 0),
-        threadId,
-      });
-    } else {
-      void target.reloadQueue?.().catch(() => {});
-    }
+    applyPaneQueueSnapshotOrReload(target, threadId, result, {
+      authoritative: true,
+      readVersion: target === pane || (!isSide && target === mainPane) ? readVersion : (target.state?.queueVersion ?? 0),
+      reloadWhenMissing: true,
+    });
   }
 }
 

@@ -1,6 +1,7 @@
 id: js-lock-history-state
 valid:
-  - 'import { clearPendingSteeringFlag } from "./history-state.js";'
+  - 'import { clearPendingSteeringFlag, syncHistoryLoadButtons } from "./history-state.js";'
+  - 'syncHistoryLoadButtons(root, { loading: true });'
   - 'const items = list.map(clearPendingSteeringFlag);'
   - 'const helper = { clearPendingSteeringFlag(e) { return e; } };'
   - 'function clearPendingSteeringFlags(list) { return list; }'
@@ -11,3 +12,7 @@ invalid:
   - 'export { clearPendingSteeringFlag } from "./history-state.js";'
   - 'export { clearPendingSteeringFlag };'
   - 'export { fn as clearPendingSteeringFlag } from "./history-state.js";'
+  - 'function syncHistoryLoadButtons(root, opts) {}'
+  - 'const syncHistoryLoadButtons = (root, opts) => {};'
+  - 'export { syncHistoryLoadButtons } from "./history-state.js";'
+  - 'export { sync as syncHistoryLoadButtons };'

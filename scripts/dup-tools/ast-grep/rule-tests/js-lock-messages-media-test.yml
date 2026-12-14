@@ -1,6 +1,7 @@
 id: js-lock-messages-media
 valid:
-  - 'import { applySettledPendingFileReferences, bindGuardedClick, runWithStableMessageLayout } from "./media.js";'
+  - 'import { applySettledPendingFileReferences, bindGuardedClick, refreshMarkdownWithStableLayout, runWithStableMessageLayout } from "./media.js";'
+  - 'refreshMarkdownWithStableLayout(root, refresh, { followMessages: true });'
   - 'bindGuardedClick(node, () => {});'
   - 'runWithStableMessageLayout(root, pane, change);'
   - 'applySettledPendingFileReferences(work, { allowDetached: true });'
@@ -17,3 +18,7 @@ invalid:
   - 'export const applySettledPendingFileReferences = (work, opts) => {};'
   - 'export { runWithStableMessageLayout } from "./media.js";'
   - 'export { settleAll as applySettledPendingFileReferences };'
+  - 'function refreshMarkdownWithStableLayout(root, refresh, opts) {}'
+  - 'const refreshMarkdownWithStableLayout = (root, refresh) => false;'
+  - 'export { refreshMarkdownWithStableLayout } from "./media.js";'
+  - 'export { refresh as refreshMarkdownWithStableLayout };'

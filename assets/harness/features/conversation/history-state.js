@@ -91,6 +91,20 @@ export function updateScrollControl() {
   control.setAttribute("aria-label", running ? "会话正在执行，跳转到最新消息" : "跳转到最新消息");
   control.title = running ? "会话正在执行，回到最新消息" : "回到最新消息";
 }
+export function syncHistoryLoadButtons(root, { loading = false, loadingTurnId = "", loadingOlder = false } = {}) {
+  const nodes = root ? root.querySelectorAll(".history-load") : document.querySelectorAll("#messages .history-load");
+  for (const node of nodes) {
+    node.disabled = Boolean(loading);
+    const requested = loadingTurnId
+      ? node.dataset.turnId === loadingTurnId
+      : loadingOlder
+        ? node.dataset.historyPage === "older" && !node.dataset.turnId
+        : node.dataset.historyPage === "newer"
+          ? false
+          : !node.dataset.historyPage;
+    node.textContent = loading && requested ? "加载中…" : node.dataset.label;
+  }
+}
 export function syncHistoryButtons() {
   const mainPane = getMainConversationPane();
   if (mainPane) {
@@ -99,15 +113,11 @@ export function syncHistoryButtons() {
   }
   const st = readMainSessionState();
   const loading = st.historyLoading && st.historyLoadingVersion === st.selectionVersion;
-  for (const node of document.querySelectorAll("#messages .history-load")) {
-    node.disabled = loading;
-    const requested = st.historyLoadingTurnId
-      ? node.dataset.turnId === st.historyLoadingTurnId
-      : st.historyLoadingOlder
-        ? node.dataset.historyPage === "older" && !node.dataset.turnId
-        : !node.dataset.historyPage;
-    node.textContent = loading && requested ? "加载中…" : node.dataset.label;
-  }
+  syncHistoryLoadButtons(null, {
+    loading,
+    loadingTurnId: st.historyLoadingTurnId,
+    loadingOlder: st.historyLoadingOlder,
+  });
 }
 export function historyLoadButton(label, action, turnId = "") {
   const node = button(label, label, action, "load-more history-load");

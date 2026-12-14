@@ -1,6 +1,7 @@
 id: js-lock-session-model
 valid:
-  - 'import { bumpStateTouchedVersions, isVersionedQueueSnapshot, visibleQueueMessageKey } from "../conversation/session-model.js";'
+  - 'import { applyPaneQueueSnapshotOrReload, bumpStateTouchedVersions, isVersionedQueueSnapshot, visibleQueueMessageKey } from "../conversation/session-model.js";'
+  - 'applyPaneQueueSnapshotOrReload(pane, threadId, result, { authoritative: false, readVersion: 1 });'
   - 'const versioned = isVersionedQueueSnapshot(snapshot);'
   - 'bumpStateTouchedVersions(state, liveStore);'
   - 'const key = visibleQueueMessageKey(message);'
@@ -19,3 +20,7 @@ invalid:
   - 'const visibleQueueMessageKey = msg => msg?.id ?? null;'
   - 'export { bumpStateTouchedVersions, visibleQueueMessageKey } from "./session-model.js";'
   - 'export { keyOf as visibleQueueMessageKey };'
+  - 'function applyPaneQueueSnapshotOrReload(target, threadId, result, opts) { return false; }'
+  - 'const applyPaneQueueSnapshotOrReload = (target, threadId, result) => false;'
+  - 'export { applyPaneQueueSnapshotOrReload } from "../conversation/session-model.js";'
+  - 'export { applyQueue as applyPaneQueueSnapshotOrReload };'

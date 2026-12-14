@@ -1,0 +1,12 @@
+id: js-lock-session-reader
+valid:
+  - 'const ok = isForegroundReadCurrent(request, { requireNotDisposed: true });'
+  - 'const helper = { isForegroundReadCurrent(req) { return Boolean(req); } };'
+  - 'function isForegroundReadCurrentCheck(req) { return Boolean(req); }'
+  - 'export { isForegroundReadCurrentCheck } from "./other.js";'
+invalid:
+  - 'function isForegroundReadCurrent(req, opts) { return Boolean(req); }'
+  - 'const isForegroundReadCurrent = (req, opts) => Boolean(req);'
+  - 'export { isForegroundReadCurrent } from "./session-reader.js";'
+  - 'export { isForegroundReadCurrent };'
+  - 'export { check as isForegroundReadCurrent } from "./session-reader.js";'

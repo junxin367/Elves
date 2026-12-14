@@ -249,6 +249,21 @@ export function createSessionDataController({
   const activeBindingEpoch = () => (typeof getBindingEpoch === "function" ? getBindingEpoch() : (state.bindingEpoch ?? 0));
   const activeScope = () => (typeof getOwnerScope === "function" ? getOwnerScope() : ownerScope || privateInputScope(session));
   const isBindingCurrent = (threadId, epoch) => Boolean(threadId) && threadId === activeThreadId() && epoch === activeBindingEpoch();
+  // 用户要求删除成功后不再弹旧读取错误；成功与失败必须核对同一会话、授权及读取代次。
+  function isForegroundReadCurrent(request, { requireNotDisposed = false, requireVisible = false, isBlocked = null } = {}) {
+    return (
+      (!requireNotDisposed || !isDisposed()) &&
+      isScopeValid() &&
+      (!requireVisible || isVisible()) &&
+      !getPageLeaving() &&
+      !request?.controller?.signal?.aborted &&
+      request?.generation === foregroundReadGeneration &&
+      isBindingCurrent(request?.threadId, request?.epoch) &&
+      request?.scope === activeScope() &&
+      !threadDeleted(request?.threadId) &&
+      !(typeof isBlocked === "function" && isBlocked())
+    );
+  }
   const effectiveSideMode = () => paneMode === "side" || state.relatedView?.kind === "side";
   const isDetachedWindow = () => windowController.mode === WINDOW_MODES.DETACHED;
   const markDetachedHasNewer = () => windowController.updateWindowMeta({ hasNewer: true });
@@ -1073,24 +1088,15 @@ export function createSessionDataController({
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const generation = foregroundReadGeneration;
     const request = { threadId, epoch, scope, generation, controller, again: false, promise: null };
-    const stillValid = () =>
-      !isDisposed() &&
-      isScopeValid() &&
-      !getPageLeaving() &&
-      !controller?.signal?.aborted &&
-      generation === foregroundReadGeneration &&
-      isBindingCurrent(threadId, epoch) &&
-      scope === activeScope() &&
-      !threadDeleted(threadId);
     request.promise = (async () => {
       let needsReloadRetries = 0;
       const maxNeedsReloadRetries = 2;
       do {
-        if (!stillValid()) return;
+        if (!isForegroundReadCurrent(request, { requireNotDisposed: true })) return;
         request.again = false;
         const readVersion = state.queueVersion;
         const result = await api("/api/read/queue", { threadId }, undefined, controller?.signal);
-        if (!stillValid()) return;
+        if (!isForegroundReadCurrent(request, { requireNotDisposed: true })) return;
         if (!Array.isArray(result?.queuedMessages)) return;
         const versioned = isVersionedQueueSnapshot(result);
         if (readVersion === state.queueVersion || versioned) {
@@ -1106,7 +1112,7 @@ export function createSessionDataController({
             request.again = true;
           }
         }
-      } while (request.again && stillValid());
+      } while (request.again && isForegroundReadCurrent(request, { requireNotDisposed: true }));
     })();
     queueRequest = request;
     try {
@@ -1933,17 +1939,7 @@ export function createSessionDataController({
       initialSelection,
       promise: null,
     };
-    const isCurrent = () =>
-      isScopeValid() &&
-      isVisible() &&
-      !getPageLeaving() &&
-      !request.controller.signal.aborted &&
-      // 用户要求删除成功后不再弹旧读取错误；成功与失败必须核对同一会话、授权及读取代次。
-      generation === foregroundReadGeneration &&
-      isBindingCurrent(threadId, epoch) &&
-      scope === activeScope() &&
-      !threadDeleted(threadId) &&
-      !blockedByEnded(request.allowMissingCheck);
+    const currentCheck = { requireVisible: true, isBlocked: () => blockedByEnded(request.allowMissingCheck) };
     request.promise = (async () => {
       let firstRun = true;
       do {
@@ -1954,7 +1950,7 @@ export function createSessionDataController({
           request.initialSelection = false;
         }
         firstRun = false;
-        if (!isCurrent()) return;
+        if (!isForegroundReadCurrent(request, currentCheck)) return;
         request.again = false;
         const readVer = ++state.threadReadVersion;
         const usageVer = state.tokenUsageVersion;
@@ -1983,7 +1979,7 @@ export function createSessionDataController({
         try {
           ({ thread: latest } = await api("/api/read/thread", { threadId }, undefined, request.controller.signal));
         } catch (error) {
-          if (!isCurrent() || readVer !== state.threadReadVersion) return;
+          if (!isForegroundReadCurrent(request, currentCheck) || readVer !== state.threadReadVersion) return;
           if (onMissingThread) {
             const handledMissing = await onMissingThread(threadId, error, {
               awaitHistory: async () => {
@@ -1992,7 +1988,7 @@ export function createSessionDataController({
                   await historyRead.catch(() => {});
                 }
               },
-              isStillCurrent: () => isCurrent() && readVer === state.threadReadVersion,
+              isStillCurrent: () => isForegroundReadCurrent(request, currentCheck) && readVer === state.threadReadVersion,
             });
             if (handledMissing) return;
           } else if (
@@ -2003,20 +1999,20 @@ export function createSessionDataController({
               abortHistoryRead();
               await historyRead.catch(() => {});
             }
-            if (!isCurrent() || readVer !== state.threadReadVersion) return;
+            if (!isForegroundReadCurrent(request, currentCheck) || readVer !== state.threadReadVersion) return;
             if (request.again && request.nextAllowMissingCheck) continue;
             handleMissingOrExpired(error, threadId);
             return;
           }
           state.threadReadFailed = true;
           if (onThreadReadError?.(threadId, error, { epoch, initialSelection: request.initialSelection }) === true) {
-            if (request.again && isCurrent()) continue;
+            if (request.again && isForegroundReadCurrent(request, currentCheck)) continue;
             return;
           }
-          if (request.again && isCurrent()) continue;
+          if (request.again && isForegroundReadCurrent(request, currentCheck)) continue;
           throw error;
         }
-        if (!isCurrent() || readVer !== state.threadReadVersion) return;
+        if (!isForegroundReadCurrent(request, currentCheck) || readVer !== state.threadReadVersion) return;
         state.threadReadFailed = false;
         if (request.again && request.nextAllowMissingCheck) continue;
         if (questionVer !== state.questionVersion && !Array.isArray(state.notifiedQuestions)) {
@@ -2119,7 +2115,7 @@ export function createSessionDataController({
             }
             if (historyRead) await historyRead.catch(() => {});
           }
-          if (!isCurrent()) return;
+          if (!isForegroundReadCurrent(request, currentCheck)) return;
           dispatchLifecycle({ type: "THREAD_LOADED", thread: latest, requestId: readVer, historySettled: true }, { threadId, epoch });
           onSyncTabState?.(true);
           onRenderMessages?.(true);
@@ -2172,7 +2168,7 @@ export function createSessionDataController({
           historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
         }
         await historyRead;
-        // 仅豁免刚由本轮首读切入 expired/idle_released 的 !blockedByEnded，完整保留 isCurrent() 其余 6 项守卫
+        // 仅豁免刚由本轮首读切入 expired/idle_released 的 !blockedByEnded，完整保留 isForegroundReadCurrent() 其余 6 项守卫
         // 与 readVer 代次一致性，防止中途退订中止、面板隐藏、切页或换网后逃逸提交 syncLiveStore / markRead。
         const canFinalizeExpired =
           wasActiveBeforeThreadLoaded &&
@@ -2187,13 +2183,13 @@ export function createSessionDataController({
           readVer === state.threadReadVersion &&
           !isDisposed() &&
           !threadDeleted(threadId);
-        if (!isCurrent() && !canFinalizeExpired) return;
+        if (!isForegroundReadCurrent(request, currentCheck) && !canFinalizeExpired) return;
         syncLiveStore({ broadcast: true });
         if (isDetachedWindow()) continue;
         if (onAfterThreadAndHistory) {
-          onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isCurrent() || canFinalizeExpired });
+          onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired });
         } else if (
-          (isCurrent() || canFinalizeExpired) &&
+          (isForegroundReadCurrent(request, currentCheck) || canFinalizeExpired) &&
           isVisible() &&
           !document.hidden &&
           writableMode &&
@@ -2214,7 +2210,7 @@ export function createSessionDataController({
             pendingOpenRead = false;
           }
         }
-      } while (request.again && isCurrent());
+      } while (request.again && isForegroundReadCurrent(request, currentCheck));
     })();
     threadRequest = request;
     try {

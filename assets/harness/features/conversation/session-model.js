@@ -1001,6 +1001,46 @@ export function isVersionedQueueSnapshot(snapshot) {
   );
 }
 
+/**
+ * 统一对会话面板应用排队快照并在需要时触发兜底 reloadQueue：
+ * - 非权威路径（authoritative: false）：尊重 queueSyncPending、readVersion/版本号门控与 outcome.needsReload；
+ * - 权威路径（authoritative: true）：携带 queuedMessages 数组时直接权威覆盖，否则按 reloadWhenMissing 触发重读。
+ *
+ * @param {{
+ *   state?: { queueVersion?: number } | null,
+ *   applyQueueSnapshot?: (messages: unknown[], edits: unknown, snapshot: unknown, options: { authoritative: boolean, readVersion: number, threadId: string }) => { needsReload?: boolean } | null | undefined,
+ *   reloadQueue?: () => Promise<unknown>,
+ * } | null | undefined} target
+ * @param {string} threadId
+ * @param {{ queuedMessages?: unknown, queuedEdits?: unknown, queueSyncPending?: unknown, queueEpoch?: unknown, queueRevision?: unknown } | null | undefined} result
+ * @param {{ authoritative?: boolean, readVersion?: number, reloadWhenMissing?: boolean }} [options]
+ * @returns {boolean}
+ */
+export function applyPaneQueueSnapshotOrReload(target, threadId, result, { authoritative = false, readVersion = 0, reloadWhenMissing = false } = {}) {
+  if (!target) return false;
+  let needsReload = !authoritative && Boolean(result?.queueSyncPending);
+  const queuedMessages = result?.queuedMessages;
+  const queuedEdits = result?.queuedEdits;
+  if (Array.isArray(queuedMessages)) {
+    if (authoritative || readVersion === target.state?.queueVersion || isVersionedQueueSnapshot(result)) {
+      const outcome = target.applyQueueSnapshot?.(queuedMessages, queuedEdits, result, {
+        authoritative,
+        readVersion,
+        threadId,
+      });
+      if (!authoritative && outcome?.needsReload) needsReload = true;
+    } else {
+      needsReload = true;
+    }
+  } else if (reloadWhenMissing) {
+    needsReload = true;
+  }
+  if (needsReload) {
+    void target.reloadQueue?.().catch(() => {});
+  }
+  return needsReload;
+}
+
 // 唯一排队快照版本/过期判断纯函数（供 live-ingest、session-reader、队列动作与面板回执共用）：
 // 完整保留原 applyQueueSnapshot 语义：
 // 1. 已作废 epoch（retiredEpochs.has）直接静默忽略（ignore，不触发重读）；

@@ -1024,6 +1024,37 @@ function refreshMarkdownContainer(container) {
     refreshMarkdownNode(node);
   }
 }
+// 冷启动异步加载 Markdown 渲染库就绪后，主面板与侧边/子代理面板均会将所有历史消息从较高的纯文本 + .markdown-deferred 占位
+// 一次性替换为紧凑正式排版；必须传 allowShrinkAbsorb: false 禁止把该一次性高度回缩吸收进 --messages-shrink-buffer，
+// 否则程序启动默认进入会话时底部会多出最高 160px 空白，直到切换会话清零缓冲才恢复。
+export function refreshMarkdownWithStableLayout(
+  root,
+  refresh,
+  {
+    followMessages = false,
+    composerCollapsed = false,
+    widthAnchor = null,
+    onRecordScrollTop = null,
+    onUpdateScrollControl = null,
+    onScheduleHistoryLoad = null,
+  } = {},
+) {
+  if (root?.isConnected && root.clientHeight > 0) {
+    withStableMessageLayout(root, refresh, {
+      follow: Boolean(followMessages) && !composerCollapsed,
+      allowShrinkAbsorb: false,
+      onScrollChange: (node, beforeTop, meta) => widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta),
+    });
+    onRecordScrollTop?.(root.scrollTop);
+    // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
+    if (!followMessages) widthAnchor?.scheduleRefresh?.();
+    onUpdateScrollControl?.();
+    onScheduleHistoryLoad?.();
+    return true;
+  }
+  refresh();
+  return false;
+}
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
   const mainPane = getMainConversationPane();
@@ -1033,24 +1064,14 @@ function refreshMarkdown() {
     if (root) refreshMarkdownContainer(root);
     for (const cached of mainState.renderedItems.values()) if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
   };
-  const mainVisible = !!(root?.isConnected && root.clientHeight > 0);
-  if (mainVisible) {
-    // 冷启动异步加载 Markdown 渲染库就绪后，会将所有历史消息从较高的纯文本 + .markdown-deferred 占位一次性替换为紧凑正式排版；
-    // 必须传 allowShrinkAbsorb: false 禁止把该一次性高度回缩吸收进 --messages-shrink-buffer，
-    // 否则程序启动默认进入会话时底部会多出最高 160px 空白，直到切换会话清零缓冲才恢复。
-    withStableMessageLayout(root, refreshMain, {
-      follow: mainState.followMessages && !composerScroll?.collapsed,
-      allowShrinkAbsorb: false,
-      onScrollChange: (node, beforeTop, meta) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta),
-    });
-    mainPane?.setHistoryScrollTop?.(root.scrollTop);
-    // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
-    if (!mainState.followMessages) messagesWidthAnchor?.scheduleRefresh();
-    updateScrollControl();
-    scheduleHistoryLoad();
-  } else {
-    refreshMain();
-  }
+  refreshMarkdownWithStableLayout(root, refreshMain, {
+    followMessages: Boolean(mainState.followMessages),
+    composerCollapsed: Boolean(composerScroll?.collapsed),
+    widthAnchor: messagesWidthAnchor,
+    onRecordScrollTop: top => mainPane?.setHistoryScrollTop?.(top),
+    onUpdateScrollControl: updateScrollControl,
+    onScheduleHistoryLoad: scheduleHistoryLoad,
+  });
   // 侧边与子智能体面板各自在自身 .messages 容器上执行 withStableMessageLayout，避免全局扫描破坏其贴底/锚点位置。
   notifySidePanesMarkdownRefresh(refreshMarkdownContainer);
   // 刷新非消息滚动区内的 Markdown 节点（含各面板 approvalArea 计划审批卡、文件预览、定时任务详情等），
