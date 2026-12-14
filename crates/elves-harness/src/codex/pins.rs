@@ -11,17 +11,6 @@ use crate::codex_service::{normalize_thread, normalize_thread_response};
 const PINNED_SECTION_ID: &str = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
 const PAGE_LIMIT: usize = 100;
 
-fn next_cursor(page: &Value, cursors: &mut HashSet<String>) -> anyhow::Result<Option<String>> {
-    match &page["nextCursor"] {
-        Value::Null => Ok(None),
-        Value::String(cursor) if !cursor.is_empty() && cursor.len() <= 4096 => {
-            anyhow::ensure!(cursors.insert(cursor.clone()), "原生置顶分页游标重复");
-            Ok(Some(cursor.clone()))
-        }
-        _ => Err(error(503, "原生置顶分页游标无效")),
-    }
-}
-
 impl CodexHarness {
     pub(super) async fn native_pinned_section_available(&self) -> anyhow::Result<bool> {
         let generation = self.runtime.connection().await?.generation.clone();
@@ -61,7 +50,12 @@ impl CodexHarness {
                 *capability = Some((generation, true));
                 return Ok(true);
             }
-            cursor = next_cursor(&page, &mut cursors)?;
+            cursor = super::reads::next_page_cursor(
+                &page,
+                &mut cursors,
+                "原生置顶分页游标重复",
+                "原生置顶分页游标无效",
+            )?;
             if cursor.is_none() {
                 return Err(error(503, "执行引擎缺少原生置顶分区"));
             }
@@ -104,7 +98,12 @@ impl CodexHarness {
                     rows.push(row.clone());
                 }
             }
-            cursor = next_cursor(&page, &mut cursors)?;
+            cursor = super::reads::next_page_cursor(
+                &page,
+                &mut cursors,
+                "原生置顶分页游标重复",
+                "原生置顶分页游标无效",
+            )?;
             if cursor.is_none() {
                 return Ok(Some(rows));
             }

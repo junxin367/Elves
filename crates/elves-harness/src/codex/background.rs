@@ -234,25 +234,7 @@ impl CodexHarness {
         .ok()?;
         match reply {
             Ok(page) => page["data"].as_array().map(|rows| !rows.is_empty()),
-            Err(err) => {
-                let unsupported = err
-                    .downcast_ref::<super::runtime::UnsupportedMethod>()
-                    .is_some()
-                    || err.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<super::super::ApiError>()
-                            .is_some_and(|api| {
-                                api.error_kind()
-                                    == elves_protocol_types::ElvesErrorKind::MethodNotSupported
-                            })
-                    })
-                    || elves_protocol_types::classify_codex_rpc_error(
-                        None,
-                        None,
-                        &format!("{err:#}"),
-                    ) == elves_protocol_types::ElvesErrorKind::MethodNotSupported;
-                unsupported.then_some(false)
-            }
+            Err(err) => super::runtime::is_method_not_supported_error(&err).then_some(false),
         }
     }
 

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(collect_ephemeral_sides_for_sidebar|find_turn_send_evidence|hydrate_history_turns)$
+    regex: ^(collect_ephemeral_sides_for_sidebar|find_turn_send_evidence|hydrate_history_turns|next_page_cursor|page_cursor)$

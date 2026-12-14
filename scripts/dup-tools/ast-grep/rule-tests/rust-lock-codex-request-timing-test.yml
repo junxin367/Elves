@@ -1,0 +1,6 @@
+id: rust-lock-codex-request-timing
+valid:
+  - 'fn apply(client: &mut BTreeMap<String, (u64, u64)>, expected: &mut BTreeMap<String, Option<u64>>) { retain_consistent_client_rows(client, expected); }'
+  - 'fn retain_consistent_client_rows_for_test() {}'
+invalid:
+  - 'fn retain_consistent_client_rows(client: &mut BTreeMap<String, (u64, u64)>, expected: &mut BTreeMap<String, Option<u64>>) {}'

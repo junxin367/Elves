@@ -7,3 +7,4 @@ invalid:
   - 'fn push_unique_absolute_root(roots: &mut Vec<std::path::PathBuf>, seen: &mut std::collections::HashSet<String>, raw: &str) {}'
   - 'pub(super) fn push_unique_absolute_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<String>, raw: &str) {}'
   - 'fn outer() { fn push_unique_absolute_root() {} }'
+  - 'fn matches_project_id(project: &Value, id: &str) -> bool { false }'

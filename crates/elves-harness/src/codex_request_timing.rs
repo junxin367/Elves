@@ -501,6 +501,21 @@ fn combine(
     }
     Some(CodexTotals { totals, source })
 }
+fn retain_consistent_client_rows(
+    client: &mut BTreeMap<String, (u64, u64)>,
+    expected: &mut BTreeMap<String, Option<u64>>,
+) {
+    client.retain(|id, (out, _)| {
+        let known = expected.entry(id.clone()).or_insert(Some(*out));
+        if *known == Some(*out) {
+            true
+        } else {
+            *known = None;
+            false
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn read(
     dir: &Path,
@@ -511,15 +526,7 @@ pub(crate) fn read(
 ) -> Option<CodexTotals> {
     let mut expected = witnesses.cloned().unwrap_or_default();
     let mut client = client_rows(dir, home, thread, turn).unwrap_or_default();
-    client.retain(|id, (out, _)| {
-        let known = expected.entry(id.clone()).or_insert(Some(*out));
-        if *known == Some(*out) {
-            true
-        } else {
-            *known = None;
-            false
-        }
-    });
+    retain_consistent_client_rows(&mut client, &mut expected);
     let proxy = crate::proxy_log::matched_request_timing_rows(
         &crate::paths::proxy_log_path_in(dir),
         thread,
@@ -574,15 +581,7 @@ pub(crate) fn read_session(
             .cloned()
             .unwrap_or_default();
         let mut client = client_by_turn.remove(turn).unwrap_or_default();
-        client.retain(|id, (out, _)| {
-            let known = expected.entry(id.clone()).or_insert(Some(*out));
-            if *known == Some(*out) {
-                true
-            } else {
-                *known = None;
-                false
-            }
-        });
+        retain_consistent_client_rows(&mut client, &mut expected);
         if !expected.is_empty() {
             per_turn_expected.insert(turn.clone(), expected);
         }

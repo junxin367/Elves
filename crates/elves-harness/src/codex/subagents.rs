@@ -291,17 +291,6 @@ fn belongs_to(root: &str, id: &str, rows: &HashMap<String, Value>) -> bool {
     false
 }
 
-fn page_cursor(page: &Value, seen: &mut HashSet<String>) -> anyhow::Result<Option<String>> {
-    match &page["nextCursor"] {
-        Value::Null => Ok(None),
-        Value::String(cursor) if !cursor.is_empty() && cursor.len() <= 4096 => {
-            anyhow::ensure!(seen.insert(cursor.clone()), "子智能体分页游标循环");
-            Ok(Some(cursor.clone()))
-        }
-        _ => Err(error(503, "子智能体分页游标无效")),
-    }
-}
-
 impl CodexHarness {
     async fn read_subagent_candidate(&self, id: &str) -> anyhow::Result<Value> {
         let response = self
@@ -458,7 +447,13 @@ impl CodexHarness {
                     .iter()
                     .cloned(),
             );
-            let Some(cursor) = page_cursor(&page, &mut seen)? else {
+            let Some(cursor) = super::reads::next_page_cursor(
+                &page,
+                &mut seen,
+                "子智能体分页游标循环",
+                "子智能体分页游标无效",
+            )?
+            else {
                 return Ok(rows);
             };
             params["cursor"] = json!(cursor);

@@ -82,6 +82,19 @@ impl std::fmt::Display for UnsupportedMethod {
     }
 }
 
+pub(super) fn is_method_not_supported_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<UnsupportedMethod>().is_some()
+        || err.chain().any(|cause| {
+            cause
+                .downcast_ref::<super::super::ApiError>()
+                .is_some_and(|api| {
+                    api.error_kind() == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+                })
+        })
+        || elves_protocol_types::classify_codex_rpc_error(None, None, &format!("{err:#}"))
+            == elves_protocol_types::ElvesErrorKind::MethodNotSupported
+}
+
 pub(super) struct Runtime {
     audit: Arc<execution::Audit>,
     health: Mutex<Option<(Instant, String, Result<(), String>)>>,
@@ -1330,6 +1343,40 @@ input.on('line', line => {
                 }
                 None => assert!(!ok, "case {name} expected None"),
             }
+        }
+    }
+
+    #[test]
+    fn is_method_not_supported_error_cases() {
+        let cases: [(&str, anyhow::Error, bool); 5] = [
+            (
+                "unsupported_method_marker",
+                anyhow::anyhow!("rpc error").context(UnsupportedMethod),
+                true,
+            ),
+            (
+                "wrapped_api_error_method_not_supported",
+                anyhow::Error::new(
+                    super::super::ApiError::new(501, "unsupported")
+                        .with_error_kind(elves_protocol_types::ElvesErrorKind::MethodNotSupported),
+                )
+                .context("outer context"),
+                true,
+            ),
+            (
+                "rpc_method_not_found_text",
+                anyhow::anyhow!("JSON-RPC -32601: Method not found"),
+                true,
+            ),
+            (
+                "other_api_error",
+                anyhow::Error::new(super::super::ApiError::new(500, "internal error")),
+                false,
+            ),
+            ("generic_error", anyhow::anyhow!("connection reset"), false),
+        ];
+        for (name, err, expected) in cases {
+            assert_eq!(is_method_not_supported_error(&err), expected, "case {name}");
         }
     }
 }

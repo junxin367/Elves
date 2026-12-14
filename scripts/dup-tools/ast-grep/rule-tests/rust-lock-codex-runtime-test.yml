@@ -4,3 +4,5 @@ valid:
   - 'fn parse_loaded_thread_ids_for_test() {}'
 invalid:
   - 'fn parse_loaded_thread_ids(rows: &[Value], seen: &mut HashSet<String>, out: &mut Vec<String>) -> Option<()> { None }'
+  - 'fn is_method_not_supported_error(err: &anyhow::Error) -> bool { false }'
+  - 'fn is_method_not_found(err: &anyhow::Error) -> bool { false }'

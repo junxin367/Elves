@@ -859,18 +859,8 @@ impl CodexHarness {
         if native_execution(thread) != NativeExecution::NotRunning {
             return true;
         }
-        {
-            let projection = self.projection.read().await;
-            if projection.active.contains_key(id)
-                || projection.compactions.contains_key(id)
-                || !projection.requests_for(id).is_empty()
-                || projection
-                    .threads
-                    .get(id)
-                    .is_some_and(|item| item["goal"]["status"] == "active")
-            {
-                return true;
-            }
+        if self.projection.read().await.has_active_work(id) {
+            return true;
         }
         if let Some(generation) = owned_generation {
             let owned = HashMap::from([(id.to_owned(), generation.to_owned())]);

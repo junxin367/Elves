@@ -227,11 +227,20 @@ fn initialize_project(project: &mut Value, roots: Vec<String>) {
     project["instanceId"] = json!("codex:local");
 }
 
+const PROJECT_ID_KEYS: [&str; 3] = ["id", "serverProjectId", "desktopProjectId"];
+
 fn project_ids(project: &Value) -> Vec<&str> {
-    ["id", "serverProjectId", "desktopProjectId"]
+    PROJECT_ID_KEYS
         .into_iter()
         .filter_map(|key| project[key].as_str())
         .collect()
+}
+
+/// 检查项目记录的 `id`、`serverProjectId` 或 `desktopProjectId` 是否命中指定项目 ID。
+pub(super) fn matches_project_id(project: &Value, id: &str) -> bool {
+    PROJECT_ID_KEYS
+        .iter()
+        .any(|key| project[*key].as_str() == Some(id))
 }
 
 fn same_roots(roots: &[String], other: &Value) -> bool {

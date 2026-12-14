@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(upsert_compaction_transcript_event)$
+    regex: ^(upsert_compaction_transcript_event|try_append_goal_completion_record|has_active_work)$

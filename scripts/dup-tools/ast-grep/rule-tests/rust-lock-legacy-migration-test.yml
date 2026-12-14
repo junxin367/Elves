@@ -1,0 +1,9 @@
+id: rust-lock-legacy-migration
+valid:
+  - 'fn run() -> anyhow::Result<ScopeReport> { finish_no_legacy_source("CLI Wrapper 配置", target, marker) }'
+  - 'fn copy_migration_dir_for_test() {}'
+invalid:
+  - 'fn copy_migration_dir(source: &Path, target: &Path) -> anyhow::Result<()> { Ok(()) }'
+  - 'fn copy_cli_dir(source: &Path, target: &Path) -> anyhow::Result<()> { Ok(()) }'
+  - 'fn copy_generic_dir(source: &Path, target: &Path) -> anyhow::Result<()> { Ok(()) }'
+  - 'fn finish_no_legacy_source(name: &str, target: &Path, marker: &Path) -> anyhow::Result<ScopeReport> { todo!() }'

@@ -35,7 +35,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Codex CLI 版本解析比较链、候选统一排序、运行时目录扫描与修改时间降序路径比较 | `rust-lock-cli-wrapper` | `crates/elves-core/src/cli_wrapper.rs`：`parse_codex_cli_version`、`compare_codex_versions`、`compare_numeric_components`、`compare_prerelease`、`compare_version_identifiers`、`compare_codex_candidate_order`、`codex_runtime_candidates_from_bin`、`compare_paths_by_mtime_desc`（附 `CodexCliVersion`；同时锁定已删除旧名 `compare_candidates` 防复活） |
 | 诊断日志失败事件 JSON 错误行构造 | `rust-lock-diagnostic-log` | `crates/elves-core/src/diagnostic_log.rs`：`diagnostic_error_line`（同时锁定已删除旧名 `rotation_failed_line` 防复活） |
 | 空白折叠归一化文本（连续空白含换行/制表符/Unicode 空白折叠为单空格并去首尾空白）与空双向轮次窗口构造 | `rust-lock-session-store-turn-store` | `crates/elves-session-store/src/turn_store.rs`：`collapse_whitespace_text`、`empty_turn_window`（经 `crates/elves-session-store/src/lib.rs` 同名再导出；同时锁定已删除旧名 `empty_window` 防复活；因表外 `crates/elves-data/src/markdown.rs` 仍有同名 `collapse_whitespace` 暂不锁旧名） |
-| Codex 绝对项目根路径规范化去重 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root` |
+| Codex 绝对项目根路径规范化去重与项目三字段 ID 匹配 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root`、`matches_project_id` |
 | HTTP 实体标识校验 | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |
 | 账号邮箱归一化、订阅类型安全校验、IANA 时区探测、观测账号档案构造、活跃账号停用、Codex 主目录复用与连接激活判定、账号档案写库判定与 API 模式同步 | `rust-lock-account-profile` | `crates/elves-harness/src/account_profile.rs`：`normalize_email`（同时锁定已删除旧名 `normalize_codex_email`）、`sanitize_subscription_type`、`valid_time_zone`、`time_zone_from_probe`、`build_observed`、`deactivate_active_accounts`、`matches_reusable_codex_home`、`connection_needs_account_activation`、`needs_active_profile_write`、`matches_snapshot`、`sync_api_mode`（附 `ApiModeSyncInput`；同时锁定已删除旧名 `sync_codex_api_mode`、`sync_claude_api_mode` 防复活） |
 | Antigravity 问答条目题干提取、轮次流式文本/思考分片投影、终态工具原始输出文本匹配、未定态条目终态收尾与 `available_commands_update` 单帧提取 | `rust-lock-antigravity-projection` | `crates/elves-harness/src/antigravity/projection.rs`：`append_projected_text_chunk`、`extract_available_commands_update`、`extract_question_titles`、`raw_output_matches_settled_text`、`settle_item_terminal_status`、`try_close_in_progress_text_item`（同时锁定已删除旧名 `extract_question_titles_from_answers` 防复活） |
@@ -66,7 +66,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Codex 直发 / 直发引导结果提交与队列消息派发 / 引导结果提交事务 | `rust-lock-codex-commands` | `crates/elves-harness/src/codex/commands.rs`：`apply_direct_dispatch_commit`、`commit_queued_dispatch_outcome` |
 | Codex 临时侧边幂等回执解析与队列入队提交事务 | `rust-lock-codex-sides` | `crates/elves-harness/src/codex/sides.rs`：`resolve_side_idempotent_receipt`、`commit_side_queue_enqueue`（附 `SideQueueEnqueueOptions`） |
 | Codex 队列并发编辑原件暂停（含可选排除与手动暂停升级） | `rust-lock-codex-queue-gate` | `crates/elves-harness/src/codex/queue_gate.rs`：`pause_editing_originals` |
-| Codex 轮次发送证据检索、侧栏临时侧边收集与历史轮次并发补水归一化 | `rust-lock-codex-reads` | `crates/elves-harness/src/codex/reads.rs`：`collect_ephemeral_sides_for_sidebar`、`find_turn_send_evidence`、`hydrate_history_turns` |
+| Codex 轮次发送证据检索、侧栏临时侧边收集、历史轮次并发补水归一化与分页游标解析判重 | `rust-lock-codex-reads` | `crates/elves-harness/src/codex/reads.rs`：`collect_ephemeral_sides_for_sidebar`、`find_turn_send_evidence`、`hydrate_history_turns`、`next_page_cursor`（同时锁定已删除旧名 `page_cursor` 防复活；`next_cursor` 因表外 `crates/elves-harness/src/codex/catalog.rs` 存在不同语义同名函数暂未纳入正则） |
 | 跨后端派发明确未送达错误判定与写入前取消派发失败判定 | `rust-lock-service-transport` | `crates/elves-harness/src/service_transport.rs`：`is_confirmed_not_sent`、`is_unwritten_dispatch_failure`（同时锁定已删除旧名 `definite_failure` 防复活） |
 | Codex 压缩入队上限校验与等待门控登记 | `rust-lock-codex-compaction` | `crates/elves-harness/src/codex/compaction.rs`：`enqueue_compaction_item` |
 | Antigravity 运行中引导可写活跃运行时目标过滤 | `rust-lock-antigravity-steering` | `crates/elves-harness/src/antigravity/steering.rs`：`matches_writable_active_runtime` |
@@ -207,8 +207,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 空闲非本机只读辅助进程槽位超时回收与失活计数、兼容本机与 WSL 的无窗口 Claude CLI 命令构造及 `saved` 事务落盘/后置镜像提交/写失败回滚 | `rust-lock-claude` | `crates/elves-harness/src/claude.rs`：`reclaim_idle_native_reader_slots`、`cli_command`、`begin_saved_transaction`、`commit_transaction_write_result`、`commit_post_write_session_store_mirrors`、`handle_write_locked_failure`（同时锁定已删除旧名 `home_command`、`cwd_command` 防复活） |
 | Codex 子进程与 proxy stderr 异步逐行截断诊断日志采集 | `rust-lock-codex-server` | `crates/elves-harness/src/codex_server.rs`：`spawn_stderr_diagnostic_logger` |
 | 轮次列表按索引 COW 暂存、标脏与单轮可变引用核心逻辑 | `rust-lock-turn-list` | `crates/elves-harness/src/turn_list.rs`：`get_mut_by_index` |
-| Codex 压缩转录事件按 `(turnId, item.id)` 原地替换追加 | `rust-lock-codex-projection` | `crates/elves-harness/src/codex/projection.rs`：`upsert_compaction_transcript_event` |
-| Codex 已加载线程列表行数组解析与跨页保序去重 | `rust-lock-codex-runtime` | `crates/elves-harness/src/codex/runtime.rs`：`parse_loaded_thread_ids` |
+| Codex 压缩转录事件按 `(turnId, item.id)` 原地替换追加、目标完成记录去重写入与会话核心活跃工作判定 | `rust-lock-codex-projection` | `crates/elves-harness/src/codex/projection.rs`：`upsert_compaction_transcript_event`、`try_append_goal_completion_record`、`has_active_work` |
+| Codex 已加载线程列表行数组解析与跨页保序去重、方法不支持错误链判定 | `rust-lock-codex-runtime` | `crates/elves-harness/src/codex/runtime.rs`：`parse_loaded_thread_ids`、`is_method_not_supported_error`（同时锁定已删除旧名 `is_method_not_found` 防复活） |
 | Antigravity 本地摘要库安全子文件探测与 SQLite WAL 旁路文件安全/活跃态校验 | `rust-lock-antigravity-local-store` | `crates/elves-harness/src/antigravity/local_store.rs`：`has_any_safe_descendant_file`、`inspect_summary_db_sidecars` |
 | Antigravity 在线重绑原生 ID 同实例冲突校验 | `rust-lock-antigravity-admin` | `crates/elves-harness/src/antigravity/admin.rs`：`ensure_no_rebind_native_id_conflict` |
 | Claude 运行中轮次进程代次校验与代次匹配会话持久写操作 | `rust-lock-claude-runtime` | `crates/elves-harness/src/claude/runtime.rs`：`is_in_progress_turn_for_generation`、`change_if_generation_matches` |
@@ -238,6 +238,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 上游工作树远端存在性校验、请求载荷前后缀解析与源引用验证准备 | `rust-lock-upstream-worktree-git` | `crates/elves-core/src/upstream_worktree/git.rs`：`ensure_remote_exists`、`parse_payload_repo_target`、`parse_payload_source_options`、`resolve_verified_source_ref`（附 `VerifiedSourceRef`） |
 | 上游工作树远端 SSH Git 与 Shell 命令统一执行 | `rust-lock-upstream-worktree-remote` | `crates/elves-core/src/upstream_worktree/remote.rs`：`run_remote_command`（附 `RemoteSshCommand`；同时锁定已删除旧名 `remote_git`、`remote_shell` 防复活） |
 | Antigravity 命令派发失败 503 与 `outcome_unknown` ApiError 映射 | `rust-lock-antigravity-commands` | `crates/elves-harness/src/antigravity/commands.rs`：`map_dispatch_api_error` |
+| Codex 请求计时客户端行一致性保留与冲突标记 | `rust-lock-codex-request-timing` | `crates/elves-harness/src/codex_request_timing.rs`：`retain_consistent_client_rows` |
+| 历史目录迁移安全递归复制（统一/根目录白名单锁跳过策略）与无旧版源目录早退落标 | `rust-lock-legacy-migration` | `crates/elves-core/src/legacy_migration.rs`：`copy_migration_dir`、`finish_no_legacy_source`（附 `LockedSkipPolicy`；同时锁定已删除旧名 `copy_cli_dir`、`copy_generic_dir` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

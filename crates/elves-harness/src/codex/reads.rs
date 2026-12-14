@@ -77,6 +77,22 @@ pub(super) fn history_cursor<'a>(value: &'a Value, label: &str) -> anyhow::Resul
         .ok_or_else(|| error(400, &format!("{label}无效")))
 }
 
+pub(super) fn next_page_cursor(
+    page: &Value,
+    seen: &mut HashSet<String>,
+    duplicate_msg: &str,
+    invalid_msg: &str,
+) -> anyhow::Result<Option<String>> {
+    match &page["nextCursor"] {
+        Value::Null => Ok(None),
+        Value::String(cursor) if !cursor.is_empty() && cursor.len() <= 4096 => {
+            anyhow::ensure!(seen.insert(cursor.clone()), "{duplicate_msg}");
+            Ok(Some(cursor.clone()))
+        }
+        _ => Err(error(503, invalid_msg)),
+    }
+}
+
 fn executing_history_turn(status: &Value) -> bool {
     matches!(
         status.as_str().or_else(|| status["type"].as_str()),
@@ -301,6 +317,112 @@ mod session_status_tests {
                     assert_eq!(receipt["rejected"] == true, !accepted);
                 }
                 None => assert!(actual.is_none()),
+            }
+        }
+    }
+
+    #[test]
+    fn next_page_cursor_cases() {
+        let max_len_cursor = "a".repeat(4096);
+        let over_len_cursor = "a".repeat(4097);
+        let cases: [(
+            &str,
+            Value,
+            &[&str],
+            &str,
+            &str,
+            Result<Option<&str>, (Option<u16>, &str)>,
+        ); 8] = [
+            (
+                "null_cursor_ends_pagination",
+                json!({"nextCursor": null}),
+                &[],
+                "dup",
+                "inv",
+                Ok(None),
+            ),
+            (
+                "missing_cursor_treated_as_null",
+                json!({}),
+                &[],
+                "dup",
+                "inv",
+                Ok(None),
+            ),
+            (
+                "valid_cursor_inserted",
+                json!({"nextCursor": "c-1"}),
+                &[],
+                "原生置顶分页游标重复",
+                "原生置顶分页游标无效",
+                Ok(Some("c-1")),
+            ),
+            (
+                "max_4096_bytes_allowed",
+                json!({"nextCursor": max_len_cursor}),
+                &[],
+                "dup",
+                "inv",
+                Ok(Some(max_len_cursor.as_str())),
+            ),
+            (
+                "duplicate_cursor_uses_pins_message",
+                json!({"nextCursor": "c-1"}),
+                &["c-1"],
+                "原生置顶分页游标重复",
+                "原生置顶分页游标无效",
+                Err((None, "原生置顶分页游标重复")),
+            ),
+            (
+                "duplicate_cursor_uses_subagent_message",
+                json!({"nextCursor": "c-2"}),
+                &["c-2"],
+                "子智能体分页游标循环",
+                "子智能体分页游标无效",
+                Err((None, "子智能体分页游标循环")),
+            ),
+            (
+                "empty_or_over_4096_cursor_returns_503",
+                json!({"nextCursor": over_len_cursor}),
+                &[],
+                "子智能体分页游标循环",
+                "子智能体分页游标无效",
+                Err((Some(503), "子智能体分页游标无效")),
+            ),
+            (
+                "non_string_cursor_returns_503",
+                json!({"nextCursor": 42}),
+                &[],
+                "原生置顶分页游标重复",
+                "原生置顶分页游标无效",
+                Err((Some(503), "原生置顶分页游标无效")),
+            ),
+        ];
+        for (name, page, initial_seen, dup_msg, inv_msg, expected) in cases {
+            let mut seen: HashSet<String> = initial_seen.iter().map(|s| (*s).to_owned()).collect();
+            let result = next_page_cursor(&page, &mut seen, dup_msg, inv_msg);
+            match expected {
+                Ok(want) => {
+                    let got = result.unwrap_or_else(|e| panic!("case {name} unexpected err: {e}"));
+                    assert_eq!(got.as_deref(), want, "case {name}");
+                    if let Some(c) = want {
+                        assert!(seen.contains(c), "case {name} should record cursor");
+                    }
+                }
+                Err((want_status, want_msg)) => {
+                    let err = result.expect_err(&format!("case {name} expected err"));
+                    assert_eq!(
+                        err.downcast_ref::<super::super::ApiError>()
+                            .map(|api| api.status_code()),
+                        want_status,
+                        "case {name}"
+                    );
+                    assert!(
+                        err.to_string().contains(want_msg),
+                        "case {name} err={} want={want_msg}",
+                        err
+                    );
+                }
             }
         }
     }
@@ -853,11 +975,7 @@ impl CodexHarness {
         let projects = desktop.merge(native);
         let project = projects
             .iter()
-            .find(|project| {
-                ["id", "serverProjectId", "desktopProjectId"]
-                    .iter()
-                    .any(|key| project[*key].as_str() == Some(id))
-            })
+            .find(|project| super::projects::matches_project_id(project, id))
             .ok_or_else(|| error(404, "项目不存在"))?;
         let cwd = project["roots"]
             .as_array()

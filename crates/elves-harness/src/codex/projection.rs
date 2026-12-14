@@ -887,6 +887,39 @@ impl Projection {
         }
     }
 
+    /// 判定会话是否存在核心活跃工作：运行中轮次、进行中压缩、待答复服务端请求或活跃目标。
+    pub(super) fn has_active_work(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+            || self.compactions.contains_key(id)
+            || !self.requests_for(id).is_empty()
+            || self
+                .threads
+                .get(id)
+                .is_some_and(|thread| thread["goal"]["status"] == "active")
+    }
+
+    fn try_append_goal_completion_record(
+        &mut self,
+        id: &str,
+        turn_id: &str,
+        goal: &Value,
+        observed_at: u64,
+    ) -> Option<Value> {
+        let item =
+            super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
+        let already_recorded = self.goal_records.get(id).is_some_and(|rows| {
+            super::goal_events::has_goal_completion_record(rows, turn_id, &item)
+        });
+        if already_recorded {
+            return None;
+        }
+        self.goal_records
+            .entry(id.to_owned())
+            .or_default()
+            .push(json!({"turnId": turn_id, "item": item}));
+        Some(item)
+    }
+
     /// 重启冷启动期间收到 `thread/goal/updated(complete)` 且内存 `last_turn_ids` 为空时，
     /// 由事件循环异步补查 `latest_turn` 后调用本方法补记旁路锚点并即时推送 `item/completed(goalCompleted)`。
     pub(super) fn record_goal_completion_for_turn(
@@ -899,21 +932,10 @@ impl Projection {
         if turn_id.is_empty() || self.is_deleted(id) || self.sides.threads.contains_key(id) {
             return None;
         }
-        let item =
-            super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
-        let already_recorded = self.goal_records.get(id).is_some_and(|rows| {
-            super::goal_events::has_goal_completion_record(rows, turn_id, &item)
-        });
-        if already_recorded {
-            return None;
-        }
+        let item = self.try_append_goal_completion_record(id, turn_id, goal, observed_at)?;
         self.last_turn_ids
             .entry(id.to_owned())
             .or_insert_with(|| turn_id.to_owned());
-        self.goal_records
-            .entry(id.to_owned())
-            .or_default()
-            .push(json!({"turnId": turn_id, "item": item}));
         self.push(json!({
             "method": "item/completed",
             "params": {
@@ -1248,22 +1270,13 @@ impl Projection {
                         .or_else(|| self.last_turn_ids.get(&id))
                         .cloned();
                     if !prev_was_same_complete {
-                        if let Some(ref turn_id) = turn_id
-                            && let Some(item) = super::goal_events::build_codex_goal_completed_item(
-                                &next_goal,
+                        if let Some(ref turn_id) = turn_id {
+                            if let Some(item) = self.try_append_goal_completion_record(
+                                &id,
                                 turn_id,
+                                &next_goal,
                                 observed_at,
-                                false,
-                            )
-                        {
-                            let already_recorded = self.goal_records.get(&id).is_some_and(|rows| {
-                                super::goal_events::has_goal_completion_record(rows, turn_id, &item)
-                            });
-                            if !already_recorded {
-                                self.goal_records
-                                    .entry(id.clone())
-                                    .or_default()
-                                    .push(json!({"turnId": turn_id, "item": item}));
+                            ) {
                                 self.pending_goal_completions
                                     .insert(id.clone(), (turn_id.clone(), item.clone()));
                                 // 先发原 `thread/goal/updated` 收起顶部目标条，再发 `item/completed(goalCompleted)` 渲染正文完成事件行。
@@ -1279,7 +1292,7 @@ impl Projection {
                                 }));
                                 return;
                             }
-                        } else if turn_id.is_none() {
+                        } else {
                             // 仅在内存确无已知轮次 ID（如冷启动刚重连）且未去重时，显式登记一次回查。
                             self.pending_goal_turn_lookups
                                 .insert(id.clone(), (next_goal, observed_at));

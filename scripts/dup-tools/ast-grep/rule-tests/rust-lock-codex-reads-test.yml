@@ -7,3 +7,5 @@ invalid:
   - 'fn find_turn_send_evidence(turn: &Value, id: &str, client: &str) -> Option<(bool, Value)> { None }'
   - 'fn collect_ephemeral_sides_for_sidebar() -> anyhow::Result<()> { Ok(()) }'
   - 'async fn hydrate_history_turns(&self, thread_id: &str, turns: &mut [Value], decorate_message_edits: bool) -> anyhow::Result<()> { Ok(()) }'
+  - 'fn next_page_cursor(page: &Value, seen: &mut HashSet<String>, duplicate_msg: &str, invalid_msg: &str) -> anyhow::Result<Option<String>> { Ok(None) }'
+  - 'fn page_cursor(page: &Value, seen: &mut HashSet<String>) -> anyhow::Result<Option<String>> { Ok(None) }'

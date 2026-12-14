@@ -225,20 +225,6 @@ impl ServiceDispatchPermit for MainIdlePermit {
     }
 }
 
-fn is_method_not_found(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<super::runtime::UnsupportedMethod>()
-        .is_some()
-        || err.chain().any(|cause| {
-            cause
-                .downcast_ref::<super::super::ApiError>()
-                .is_some_and(|api| {
-                    api.error_kind() == elves_protocol_types::ElvesErrorKind::MethodNotSupported
-                })
-        })
-        || elves_protocol_types::classify_codex_rpc_error(None, None, &format!("{err:#}"))
-            == elves_protocol_types::ElvesErrorKind::MethodNotSupported
-}
-
 impl CodexHarness {
     pub(super) async fn touch_main_thread_loaded(&self, id: &str, generation: &str) {
         self.idle_reclaim
@@ -274,14 +260,8 @@ impl CodexHarness {
             if projection.sides.threads.contains_key(id)
                 || projection.persistent_sides.contains_key(id)
                 || projection.is_deleted(id)
-                || projection.active.contains_key(id)
-                || projection.compactions.contains_key(id)
                 || projection.pending_compaction_models.contains_key(id)
-                || !projection.requests_for(id).is_empty()
-                || projection
-                    .threads
-                    .get(id)
-                    .is_some_and(|thread| thread["goal"]["status"] == "active")
+                || projection.has_active_work(id)
             {
                 return false;
             }
@@ -431,7 +411,7 @@ impl CodexHarness {
                             goal["goal"]["status"].as_str(),
                             Some("paused" | "complete" | "blocked")
                         ) => {}
-                Ok(Err(err)) if is_method_not_found(&err) => {}
+                Ok(Err(err)) if super::runtime::is_method_not_supported_error(&err) => {}
                 _ => {
                     if let Some(entry) = self.idle_reclaim.lock().await.main_threads.get_mut(&id)
                         && entry.generation == generation

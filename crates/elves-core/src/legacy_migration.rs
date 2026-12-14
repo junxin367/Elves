@@ -371,18 +371,7 @@ fn migrate_state_scope(
     }
 
     let Some(source) = source.filter(|path| is_usable_source_dir(path, target)) else {
-        write_marker(&marker, "no_legacy_source")?;
-        return Ok(ScopeReport {
-            name: "共享配置与会话状态",
-            source: None,
-            target: target.to_path_buf(),
-            outcome: ScopeOutcome::NoLegacySource,
-            copied_files: 0,
-            skipped_existing_files: 0,
-            skipped_locked_files: 0,
-            failed_files: Vec::new(),
-            notes: Vec::new(),
-        });
+        return finish_no_legacy_source("共享配置与会话状态", target, &marker);
     };
 
     let mut stats = CopyStats::default();
@@ -442,18 +431,7 @@ where
     }
 
     let Some(source) = select_legacy_desktop_source(candidates, target) else {
-        write_marker(&marker, "no_legacy_source")?;
-        return Ok(ScopeReport {
-            name: "桌面客户端配置与缓存",
-            source: None,
-            target: target.to_path_buf(),
-            outcome: ScopeOutcome::NoLegacySource,
-            copied_files: 0,
-            skipped_existing_files: 0,
-            skipped_locked_files: 0,
-            failed_files: Vec::new(),
-            notes: Vec::new(),
-        });
+        return finish_no_legacy_source("桌面客户端配置与缓存", target, &marker);
     };
 
     fs::create_dir_all(target)
@@ -499,11 +477,12 @@ where
     let source_resources = source.join(DESKTOP_RESOURCES_DIR);
     let target_resources = target.join(DESKTOP_RESOURCES_DIR);
     if is_regular_dir(&source_resources) {
-        copy_generic_dir(
+        copy_migration_dir(
             &source_resources,
             &target_resources,
             Path::new(DESKTOP_RESOURCES_DIR),
-            true,
+            LockedSkipPolicy::Uniform(true),
+            None,
             &mut stats,
         )?;
     }
@@ -631,22 +610,18 @@ fn migrate_cli_scope(
     }
 
     let Some(source) = source.filter(|path| is_usable_source_dir(path, target)) else {
-        write_marker(&marker, "no_legacy_source")?;
-        return Ok(ScopeReport {
-            name: "CLI Wrapper 配置",
-            source: None,
-            target: target.to_path_buf(),
-            outcome: ScopeOutcome::NoLegacySource,
-            copied_files: 0,
-            skipped_existing_files: 0,
-            skipped_locked_files: 0,
-            failed_files: Vec::new(),
-            notes: Vec::new(),
-        });
+        return finish_no_legacy_source("CLI Wrapper 配置", target, &marker);
     };
 
     let mut stats = CopyStats::default();
-    copy_cli_dir(source, target, Path::new(""), &mut stats)?;
+    copy_migration_dir(
+        source,
+        target,
+        Path::new(""),
+        LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+        Some("读取旧 CLI 目录失败"),
+        &mut stats,
+    )?;
 
     let outcome = if stats.failed_files.is_empty() {
         write_marker(&marker, &format!("migrated_from={}", source.display()))?;
@@ -665,6 +640,25 @@ fn migrate_cli_scope(
         skipped_locked_files: stats.skipped_locked_files,
         failed_files: stats.failed_files,
         notes: stats.notes,
+    })
+}
+
+fn finish_no_legacy_source(
+    name: &'static str,
+    target: &Path,
+    marker: &Path,
+) -> anyhow::Result<ScopeReport> {
+    write_marker(marker, "no_legacy_source")?;
+    Ok(ScopeReport {
+        name,
+        source: None,
+        target: target.to_path_buf(),
+        outcome: ScopeOutcome::NoLegacySource,
+        copied_files: 0,
+        skipped_existing_files: 0,
+        skipped_locked_files: 0,
+        failed_files: Vec::new(),
+        notes: Vec::new(),
     })
 }
 
@@ -756,18 +750,51 @@ fn copy_state_dir(
     Ok(())
 }
 
-fn copy_cli_dir(
+#[derive(Clone, Copy)]
+enum LockedSkipPolicy {
+    /// 整个目录树统一控制是否跳过锁定目录与文件。
+    Uniform(bool),
+    /// 仅根目录命中白名单（忽略大小写）的文件允许跳过锁定错误；目录读取失败不跳过。
+    RootFilesOnly(&'static [&'static str]),
+}
+
+impl LockedSkipPolicy {
+    fn allow_dir_locked_skip(self) -> bool {
+        matches!(self, Self::Uniform(true))
+    }
+
+    fn allow_file_locked_skip(self, is_root: bool, file_name: &str) -> bool {
+        match self {
+            Self::Uniform(allow) => allow,
+            Self::RootFilesOnly(files) => is_root && matches_any_ignore_case(file_name, files),
+        }
+    }
+}
+
+fn copy_migration_dir(
     source: &Path,
     target: &Path,
     relative: &Path,
+    locked_skip: LockedSkipPolicy,
+    read_dir_error_prefix: Option<&str>,
     stats: &mut CopyStats,
 ) -> anyhow::Result<()> {
     let entries = match fs::read_dir(source) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error)
+            if locked_skip.allow_dir_locked_skip() && crate::is_file_locked_error(&error) =>
+        {
+            stats.skipped_locked_files += 1;
+            return Ok(());
+        }
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("读取旧 CLI 目录失败：{}", source.display()));
+            return match read_dir_error_prefix {
+                Some(prefix) => {
+                    Err(error).with_context(|| format!("{prefix}：{}", source.display()))
+                }
+                None => Err(error.into()),
+            };
         }
     };
     let is_root = relative.as_os_str().is_empty();
@@ -785,21 +812,23 @@ fn copy_cli_dir(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        let child_relative = if is_root {
-            PathBuf::from(&name_os)
-        } else {
-            relative.join(&name_os)
-        };
+        let child_relative = relative.join(&name_os);
         let target_path = target.join(&name_os);
 
         if metadata.is_dir() {
-            copy_cli_dir(&source_path, &target_path, &child_relative, stats)?;
+            copy_migration_dir(
+                &source_path,
+                &target_path,
+                &child_relative,
+                locked_skip,
+                read_dir_error_prefix,
+                stats,
+            )?;
         } else if metadata.is_file() {
             if is_temp_or_lock_filename(&name) {
                 continue;
             }
-            let allow_locked_skip =
-                is_root && matches_any_ignore_case(&name, CLI_BEST_EFFORT_ROOT_FILES);
+            let allow_locked_skip = locked_skip.allow_file_locked_skip(is_root, &name);
             copy_single_file(
                 &source_path,
                 &target_path,
@@ -864,63 +893,6 @@ fn copy_webview_dir(
                 &target_path,
                 &child_relative.to_string_lossy(),
                 true,
-                stats,
-            );
-        }
-    }
-    Ok(())
-}
-
-fn copy_generic_dir(
-    source: &Path,
-    target: &Path,
-    relative: &Path,
-    allow_locked_skip: bool,
-    stats: &mut CopyStats,
-) -> anyhow::Result<()> {
-    let entries = match fs::read_dir(source) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if allow_locked_skip && crate::is_file_locked_error(&error) => {
-            stats.skipped_locked_files += 1;
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let name_os = entry.file_name();
-        let name = name_os.to_string_lossy();
-        let source_path = entry.path();
-        if is_reparse_or_symlink(&source_path)? {
-            continue;
-        }
-        let metadata = match fs::symlink_metadata(&source_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let child_relative = relative.join(&name_os);
-        let target_path = target.join(&name_os);
-
-        if metadata.is_dir() {
-            copy_generic_dir(
-                &source_path,
-                &target_path,
-                &child_relative,
-                allow_locked_skip,
-                stats,
-            )?;
-        } else if metadata.is_file() {
-            if is_temp_or_lock_filename(&name) {
-                continue;
-            }
-            copy_single_file(
-                &source_path,
-                &target_path,
-                &child_relative.to_string_lossy(),
-                allow_locked_skip,
                 stats,
             );
         }
@@ -1655,5 +1627,118 @@ mod tests {
         );
         assert!(!target_desktop.join("webview.migrating").exists());
         assert!(migrations_dir.join(DESKTOP_MIGRATION_MARKER).is_file());
+    }
+
+    #[test]
+    fn copy_migration_dir_policy_cases() {
+        let policy_cases: [(&str, LockedSkipPolicy, bool, &str, bool, bool); 5] = [
+            (
+                "uniform_true_skips_dir_and_nested_files",
+                LockedSkipPolicy::Uniform(true),
+                false,
+                "any.bin",
+                true,
+                true,
+            ),
+            (
+                "uniform_false_disallows_all_skips",
+                LockedSkipPolicy::Uniform(false),
+                true,
+                "codex-wrapper.log",
+                false,
+                false,
+            ),
+            (
+                "root_files_only_matches_case_insensitive_root_file",
+                LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+                true,
+                "CODEX-WRAPPER.LOG",
+                false,
+                true,
+            ),
+            (
+                "root_files_only_rejects_nested_same_name_file",
+                LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+                false,
+                "codex-wrapper.log",
+                false,
+                false,
+            ),
+            (
+                "root_files_only_rejects_non_whitelist_root_file",
+                LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+                true,
+                "config.toml",
+                false,
+                false,
+            ),
+        ];
+        for (name, policy, is_root, file_name, want_dir_skip, want_file_skip) in policy_cases {
+            assert_eq!(policy.allow_dir_locked_skip(), want_dir_skip, "case {name}");
+            assert_eq!(
+                policy.allow_file_locked_skip(is_root, file_name),
+                want_file_skip,
+                "case {name}"
+            );
+        }
+
+        // 验证实际目录复制：跳过临时/锁文件、递归子目录、已存在目标不覆盖，以及 read_dir 错误前缀差异。
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("keep.txt"), "root-v1").unwrap();
+        fs::write(src.join("nested/sub.txt"), "sub-v1").unwrap();
+        fs::write(src.join("skip.tmp"), "temp").unwrap();
+        fs::write(src.join("busy.lock"), "lock").unwrap();
+
+        let mut stats = CopyStats::default();
+        copy_migration_dir(
+            &src,
+            &dst,
+            Path::new(""),
+            LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+            Some("读取旧 CLI 目录失败"),
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(stats.copied_files, 2);
+        assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "root-v1");
+        assert_eq!(
+            fs::read_to_string(dst.join("nested/sub.txt")).unwrap(),
+            "sub-v1"
+        );
+        assert!(!dst.join("skip.tmp").exists());
+        assert!(!dst.join("busy.lock").exists());
+
+        // 对普通文件作为 source 调用 read_dir 触发非 NotFound 错误，核对 Some/None 错误上下文差异。
+        let not_a_dir = temp.path().join("plain-file");
+        fs::write(&not_a_dir, "x").unwrap();
+        let with_prefix = copy_migration_dir(
+            &not_a_dir,
+            &dst,
+            Path::new(""),
+            LockedSkipPolicy::RootFilesOnly(CLI_BEST_EFFORT_ROOT_FILES),
+            Some("读取旧 CLI 目录失败"),
+            &mut CopyStats::default(),
+        )
+        .unwrap_err();
+        assert!(
+            with_prefix.to_string().contains("读取旧 CLI 目录失败："),
+            "unexpected err: {with_prefix}"
+        );
+        let without_prefix = copy_migration_dir(
+            &not_a_dir,
+            &dst,
+            Path::new(DESKTOP_RESOURCES_DIR),
+            LockedSkipPolicy::Uniform(true),
+            None,
+            &mut CopyStats::default(),
+        )
+        .unwrap_err();
+        assert!(
+            !without_prefix.to_string().contains("读取旧 CLI 目录失败："),
+            "unexpected err: {without_prefix}"
+        );
     }
 }

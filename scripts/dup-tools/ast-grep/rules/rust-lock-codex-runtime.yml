@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(parse_loaded_thread_ids)$
+    regex: ^(parse_loaded_thread_ids|is_method_not_supported_error|is_method_not_found)$

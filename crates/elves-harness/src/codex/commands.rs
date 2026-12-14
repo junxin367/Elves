@@ -1555,11 +1555,7 @@ impl CodexHarness {
             let id = required(payload, "projectId")?;
             let project = projects
                 .iter()
-                .find(|project| {
-                    ["id", "serverProjectId", "desktopProjectId"]
-                        .iter()
-                        .any(|key| project[*key].as_str() == Some(id))
-                })
+                .find(|project| super::projects::matches_project_id(project, id))
                 .ok_or_else(|| error(404, "项目不存在"))?;
             preferences.pin_revision(project)
         } else {
