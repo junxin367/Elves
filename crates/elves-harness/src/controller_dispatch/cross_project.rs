@@ -185,14 +185,19 @@ impl HarnessController {
                     } else {
                         raw_cwd.to_owned()
                     };
-                    target_roots_norm.insert(normalize_project_cwd_cmp(&effective_cwd));
+                    target_roots_norm.insert(quote_refs::normalize_mention_cmp_path(
+                        &effective_cwd,
+                        false,
+                    ));
                     let p = PathBuf::from(&effective_cwd);
                     if p.is_absolute()
                         && let Ok(ws_root) =
                             workspace::resolve_workspace_root(p, authorization).await
                     {
-                        target_roots_norm
-                            .insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
+                        target_roots_norm.insert(quote_refs::normalize_mention_cmp_path(
+                            &ws_root.to_string_lossy(),
+                            false,
+                        ));
                     }
                 }
             }
@@ -231,14 +236,16 @@ impl HarnessController {
                     );
                 }
                 for r in raw_roots {
-                    target_roots_norm.insert(normalize_project_cwd_cmp(r));
+                    target_roots_norm.insert(quote_refs::normalize_mention_cmp_path(r, false));
                     let p = PathBuf::from(r);
                     if p.is_absolute()
                         && let Ok(ws_root) =
                             workspace::resolve_workspace_root(p, authorization).await
                     {
-                        target_roots_norm
-                            .insert(normalize_project_cwd_cmp(&ws_root.to_string_lossy()));
+                        target_roots_norm.insert(quote_refs::normalize_mention_cmp_path(
+                            &ws_root.to_string_lossy(),
+                            false,
+                        ));
                     }
                 }
             }
@@ -288,9 +295,10 @@ impl HarnessController {
         let src_ws_root_norm = workspace::resolve_workspace_root(cwd.clone(), authorization)
             .await
             .ok()
-            .map(|r| normalize_project_cwd_cmp(&r.to_string_lossy()));
+            .map(|r| quote_refs::normalize_mention_cmp_path(&r.to_string_lossy(), false));
         // 若来源项目 cwd 或其 Git 工作区根命中当前目标工作区根集，视为同项目（兼容 Git 子目录会话与项目别名）。
-        let is_same = target_roots_norm.contains(&normalize_project_cwd_cmp(cwd_str))
+        let is_same = target_roots_norm
+            .contains(&quote_refs::normalize_mention_cmp_path(cwd_str, false))
             || src_ws_root_norm
                 .as_deref()
                 .is_some_and(|n| target_roots_norm.contains(n));
@@ -373,7 +381,7 @@ impl HarnessController {
                     resolved_scoped
                         .insert((Some(src_pid.clone()), rel_path.clone()), full_str.clone());
                 }
-                if seen_physical.insert(quote_refs::normalize_mention_cmp_path(full_str)) {
+                if seen_physical.insert(quote_refs::normalize_mention_cmp_path(full_str, true)) {
                     let name = std::path::Path::new(rel_path)
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -407,7 +415,9 @@ impl HarnessController {
                         .await
                     {
                         let full_str = canonical_clean.to_string_lossy().into_owned();
-                        if seen_physical.insert(quote_refs::normalize_mention_cmp_path(&full_str)) {
+                        if seen_physical
+                            .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
+                        {
                             let name = std::path::Path::new(&rel_path)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -509,7 +519,7 @@ impl HarnessController {
                                 }
                             }
                             if seen_physical
-                                .insert(quote_refs::normalize_mention_cmp_path(&full_str))
+                                .insert(quote_refs::normalize_mention_cmp_path(&full_str, true))
                             {
                                 mentions.push(json!({
                                     "name": name,
@@ -855,50 +865,8 @@ fn extract_wsl_distro_from_instance_id(instance_id: Option<&str>) -> Option<Stri
     (!distro.is_empty()).then(|| distro.to_owned())
 }
 
-fn normalize_project_cwd_cmp(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = if let Some(rest) = trimmed
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
-    {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
-    if let Some(rest) = unified
-        .strip_prefix("//wsl.localhost/")
-        .or_else(|| unified.strip_prefix("//WSL.LOCALHOST/"))
-        .or_else(|| unified.strip_prefix("//wsl$/"))
-        .or_else(|| unified.strip_prefix("//WSL$/"))
-    {
-        let mut iter = rest.splitn(2, '/');
-        let distro = iter.next().unwrap_or("").to_ascii_lowercase();
-        let tail = iter.next().unwrap_or("");
-        return format!("//wsl/{distro}/{tail}");
-    }
-    if cfg!(windows) && !unified.starts_with('/') {
-        unified.to_ascii_lowercase()
-    } else {
-        unified
-    }
-}
-
 fn format_cross_project_path_for_instance(raw_full: &str, wsl_distro: Option<&str>) -> String {
-    let trimmed = raw_full.trim();
-    let stripped = if let Some(rest) = trimmed
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
-    {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    let normalized = stripped.replace('\\', "/");
+    let (normalized, wsl_unc) = elves_core::strip_extended_and_parse_wsl_unc(raw_full);
     if let Some(target_distro) = wsl_distro {
         let bytes = normalized.as_bytes();
         if bytes.len() >= 3
@@ -910,21 +878,11 @@ fn format_cross_project_path_for_instance(raw_full: &str, wsl_distro: Option<&st
             return format!("/mnt/{drive}{}", &normalized[2..]);
         }
         // 同 WSL 发行版的项目路径还原为原生 Linux 绝对路径 `/...`，确保 WSL CLI 直接可读。
-        let lower = normalized.to_ascii_lowercase();
-        let unc_rest = if lower.starts_with("//wsl.localhost/") {
-            Some(&normalized["//wsl.localhost/".len()..])
-        } else if lower.starts_with("//wsl$/") {
-            Some(&normalized["//wsl$/".len()..])
-        } else {
-            None
-        };
-        if let Some(rest) = unc_rest {
-            let mut iter = rest.splitn(2, '/');
-            let src_distro = iter.next().unwrap_or("");
-            let tail = iter.next().unwrap_or("");
-            if src_distro.eq_ignore_ascii_case(target_distro) && !tail.is_empty() {
-                return format!("/{tail}");
-            }
+        if let Some((src_distro, tail)) = wsl_unc
+            && src_distro.eq_ignore_ascii_case(target_distro)
+            && !tail.is_empty()
+        {
+            return format!("/{tail}");
         }
     }
     normalized
@@ -1118,4 +1076,64 @@ pub(crate) fn rewrite_cross_project_mentions_in_prompt(
         q.prompt_range = Some([s, e]);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod cross_project_path_tests {
+    use super::format_cross_project_path_for_instance;
+
+    #[test]
+    fn format_cross_project_path_for_instance_handles_windows_and_wsl_targets() {
+        // 1) 本机非 WSL 实例：剥离扩展前缀并统一为正斜杠，保留尾斜杠
+        assert_eq!(
+            format_cross_project_path_for_instance(r"\\?\E:\ProjA\src\lib.rs", None),
+            "E:/ProjA/src/lib.rs"
+        );
+        assert_eq!(
+            format_cross_project_path_for_instance(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\user\README.md",
+                None
+            ),
+            "//wsl.localhost/Ubuntu/home/user/README.md"
+        );
+
+        // 2) 目标为 WSL 实例：Windows 盘符路径转为 /mnt/<drive>/...
+        assert_eq!(
+            format_cross_project_path_for_instance(r"\\?\E:\ProjA\src\lib.rs", Some("Ubuntu")),
+            "/mnt/e/ProjA/src/lib.rs"
+        );
+        assert_eq!(
+            format_cross_project_path_for_instance("//?/D:/Dir/", Some("Ubuntu")),
+            "/mnt/d/Dir/"
+        );
+
+        // 3) 目标为 WSL 实例：同发行版 WSL UNC（含扩展前缀、wsl.localhost/wsl$ 与大小写无关匹配）还原为 /<tail>
+        assert_eq!(
+            format_cross_project_path_for_instance(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\user\proj\a.rs",
+                Some("ubuntu")
+            ),
+            "/home/user/proj/a.rs"
+        );
+        assert_eq!(
+            format_cross_project_path_for_instance(
+                "//?/unc/WSL$/Ubuntu/home/user/dir/",
+                Some("Ubuntu")
+            ),
+            "/home/user/dir/"
+        );
+
+        // 4) 不同发行版或无 tail 时保持规范化 UNC 路径不变
+        assert_eq!(
+            format_cross_project_path_for_instance(
+                r"\\wsl.localhost\Debian\home\user\a.rs",
+                Some("Ubuntu")
+            ),
+            "//wsl.localhost/Debian/home/user/a.rs"
+        );
+        assert_eq!(
+            format_cross_project_path_for_instance(r"\\wsl.localhost\Ubuntu\", Some("Ubuntu")),
+            "//wsl.localhost/Ubuntu/"
+        );
+    }
 }

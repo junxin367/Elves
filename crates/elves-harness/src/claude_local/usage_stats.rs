@@ -536,21 +536,8 @@ fn read_events(
                 buf.extend_from_slice(&available[..keep]);
                 reader.consume(len);
                 too_long = true;
-                let mut drained_newline = false;
                 // 丢弃该超长行剩余字节直到换行或超时；未遇换行（含超时与 EOF）时回退至 before，避免半行错位。
-                while Instant::now() < deadline {
-                    let rest = reader.fill_buf()?;
-                    if rest.is_empty() {
-                        break;
-                    }
-                    if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-                        reader.consume(nl + 1);
-                        drained_newline = true;
-                        break;
-                    }
-                    let rlen = rest.len();
-                    reader.consume(rlen);
-                }
+                let drained_newline = elves_core::drain_until_newline(&mut reader, Some(deadline))?;
                 if !drained_newline {
                     if bad_pending {
                         let fallback = if file_mtime_ms > 0 {
@@ -1086,5 +1073,58 @@ mod tests {
         // 7d 窗口包含 7 小时前的损坏文件，因此必须保持未知（null）而非伪造偏小值
         assert!(out["sevenDay"]["usedTokens"].is_null());
         assert!(out["sevenDay"]["usedCostUsd"].is_null());
+    }
+
+    #[test]
+    fn read_events_handles_overlong_line_newline_and_eof_rollback() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now = elves_core::now_ms() as i64;
+        let chunk = vec![b'x'; 64 * 1024];
+
+        // 1) 超长行未遇到 '\n' 直达 EOF：必须回退至行首 offset=0，不前进偏移
+        let eof_path = dir.path().join("overlong-eof.jsonl");
+        {
+            let mut f = fs::File::create(&eof_path).unwrap();
+            let mut written = 0usize;
+            while written <= MAX_LINE + 64 * 1024 {
+                f.write_all(&chunk).unwrap();
+                written += chunk.len();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (_, complete, new_offset, _) = read_events(&eof_path, 0, 0, deadline, now).unwrap();
+        assert!(complete);
+        assert_eq!(new_offset, 0);
+
+        // 2) 超长行以 '\n' 结尾并紧跟有效行：完整跳过超长行并推进到文件末尾，后续有效行被解析
+        let nl_path = dir.path().join("overlong-nl.jsonl");
+        let valid_row = json!({
+            "type": "assistant",
+            "uuid": "u-after-overlong",
+            "timestamp": now,
+            "message": {
+                "id": "req-after-overlong",
+                "model": "claude-sonnet-5-5",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }
+        })
+        .to_string();
+        let expected_len = {
+            let mut f = fs::File::create(&nl_path).unwrap();
+            let mut written = 0usize;
+            while written <= MAX_LINE + 64 * 1024 {
+                f.write_all(&chunk).unwrap();
+                written += chunk.len();
+            }
+            f.write_all(b"\n").unwrap();
+            f.write_all(valid_row.as_bytes()).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.metadata().unwrap().len()
+        };
+        let (rows, _, new_offset, _) = read_events(&nl_path, 0, 0, deadline, now).unwrap();
+        assert_eq!(new_offset, expected_len);
+        assert_eq!(rows.len(), 1);
     }
 }

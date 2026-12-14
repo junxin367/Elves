@@ -212,6 +212,52 @@ pub fn normalize_path_key(path: &str) -> String {
     normalized_fs_path_key(std::path::Path::new(trimmed))
 }
 
+/// 剥离字符串路径首尾空白与 Windows 扩展前缀（`\\?\`、`//?/`、`\\?\UNC\`、`//?/UNC/`，不区分大小写），
+/// 并将反斜杠统一为 `/`（保留原有尾部 `/`）；若结果属于 WSL UNC 路径
+/// （`//wsl.localhost/<distro>[/<tail>]` 或 `//wsl$/<distro>[/<tail>]`，主机前缀不区分大小写且 `<distro>` 非空），
+/// 同时返回 `Some((distro, tail))`（保留 `<distro>` 与 `<tail>` 原大小写及尾部 `/`）。
+pub fn strip_extended_and_parse_wsl_unc(raw: &str) -> (String, Option<(String, String)>) {
+    const EXTENDED_UNC_PREFIX: &str = "//?/unc/";
+    const EXTENDED_PREFIX: &str = "//?/";
+    const WSL_LOCALHOST_PREFIX: &str = "//wsl.localhost/";
+    const WSL_DOLLAR_PREFIX: &str = "//wsl$/";
+
+    let unified = raw.trim().replace('\\', "/");
+    let normalized = if unified
+        .get(..EXTENDED_UNC_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EXTENDED_UNC_PREFIX))
+    {
+        format!("//{}", &unified[EXTENDED_UNC_PREFIX.len()..])
+    } else if let Some(rest) = unified.strip_prefix(EXTENDED_PREFIX) {
+        rest.to_owned()
+    } else {
+        unified
+    };
+
+    let wsl_rest = if normalized
+        .get(..WSL_LOCALHOST_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WSL_LOCALHOST_PREFIX))
+    {
+        Some(&normalized[WSL_LOCALHOST_PREFIX.len()..])
+    } else if normalized
+        .get(..WSL_DOLLAR_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WSL_DOLLAR_PREFIX))
+    {
+        Some(&normalized[WSL_DOLLAR_PREFIX.len()..])
+    } else {
+        None
+    };
+
+    let wsl_unc = wsl_rest.and_then(|rest| {
+        let mut iter = rest.splitn(2, '/');
+        let distro = iter.next().unwrap_or("");
+        let tail = iter.next().unwrap_or("");
+        (!distro.is_empty()).then(|| (distro.to_owned(), tail.to_owned()))
+    });
+
+    (normalized, wsl_unc)
+}
+
 /// 判断文件元数据是否表示符号链接或 Windows 重解析点（含 NTFS 目录联接点等 `FILE_ATTRIBUTE_REPARSE_POINT`）。
 pub fn is_link_metadata(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -333,6 +379,29 @@ pub fn join_json_text_parts(parts: &[serde_json::Value]) -> String {
         .join("\n")
 }
 
+/// 从带缓冲读取器持续丢弃字节直至遇到 `\n`（并消费该 `\n`）、到达 EOF 或超过 `deadline`：
+/// - 成功消费到 `\n` 时返回 `Ok(true)`；
+/// - 未遇到 `\n`（到达 EOF，或 `deadline` 已到达）时返回 `Ok(false)`；
+/// - 底层 `fill_buf` 发生 I/O 错误时透传 `Err`。
+pub fn drain_until_newline<R: std::io::BufRead>(
+    reader: &mut R,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<bool> {
+    while deadline.is_none_or(|limit| std::time::Instant::now() < limit) {
+        let rest = reader.fill_buf()?;
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            reader.consume(nl + 1);
+            return Ok(true);
+        }
+        let rlen = rest.len();
+        reader.consume(rlen);
+    }
+    Ok(false)
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -356,12 +425,13 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
-        format_json_preserving_style, is_ascii_token, is_canonical_uuid, is_file_locked_error,
-        is_hex_len, is_link_metadata, is_single_line_text, join_json_text_parts,
-        metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64,
-        read_non_link_metadata, rfc3339_field_ms, sha256_hex, strip_verbatim_prefix,
-        truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
+        MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, drain_until_newline,
+        file_modified_time, format_json_preserving_style, is_ascii_token, is_canonical_uuid,
+        is_file_locked_error, is_hex_len, is_link_metadata, is_single_line_text,
+        join_json_text_parts, metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key,
+        now_ms, now_ms_i64, read_non_link_metadata, rfc3339_field_ms, sha256_hex,
+        strip_extended_and_parse_wsl_unc, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
+        unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -1414,6 +1484,180 @@ mod common_util_tests {
                 serde_json::json!({ "text": 1 }),
             ]),
             ""
+        );
+    }
+
+    #[test]
+    fn drain_until_newline_handles_newline_eof_deadline_multi_chunk_and_io_error() {
+        use std::io::{BufRead, BufReader, Cursor, Read};
+        use std::time::{Duration, Instant};
+
+        // 1) 无 deadline，跨多个小缓冲块持续丢弃至 '\n' 并保留后续行
+        let mut reader = BufReader::with_capacity(4, Cursor::new(b"abcdefghij\nnext-line\n"));
+        assert!(drain_until_newline(&mut reader, None).unwrap());
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next-line\n");
+
+        // 2) 首字节即为 '\n' 时只消费该 '\n'
+        let mut reader = BufReader::with_capacity(4, Cursor::new(b"\nafter"));
+        assert!(drain_until_newline(&mut reader, None).unwrap());
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "after");
+
+        // 3) EOF 前未遇到 '\n' 时消费完所有字节并返回 Ok(false)
+        let mut reader = BufReader::with_capacity(4, Cursor::new(b"no-newline-here"));
+        assert!(!drain_until_newline(&mut reader, None).unwrap());
+        assert!(reader.fill_buf().unwrap().is_empty());
+
+        // 4) 空输入返回 Ok(false)
+        let mut reader = BufReader::new(Cursor::new(b""));
+        assert!(!drain_until_newline(&mut reader, None).unwrap());
+
+        // 5) 未来 deadline 正常消费至 '\n' 与 EOF 语义一致
+        let future = Instant::now() + Duration::from_secs(10);
+        let mut reader = BufReader::with_capacity(3, Cursor::new(b"0123456\ntail"));
+        assert!(drain_until_newline(&mut reader, Some(future)).unwrap());
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "tail");
+
+        let mut reader = BufReader::with_capacity(3, Cursor::new(b"0123456"));
+        assert!(!drain_until_newline(&mut reader, Some(future)).unwrap());
+
+        // 6) 已超时 deadline 立即返回 Ok(false) 且不消费未读字节
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let mut reader = BufReader::new(Cursor::new(b"still-here\n"));
+        assert!(!drain_until_newline(&mut reader, Some(expired)).unwrap());
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "still-here\n");
+
+        // 7) 底层 I/O 错误透传
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"))
+            }
+        }
+        let mut reader = BufReader::new(FailingReader);
+        let err = drain_until_newline(&mut reader, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn strip_extended_and_parse_wsl_unc_handles_all_prefixes_wsl_variants_and_boundaries() {
+        // Windows 扩展盘符前缀（反斜杠与正斜杠），保留尾部 '/'
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"  \\?\C:\Users\Demo\file.rs  "),
+            ("C:/Users/Demo/file.rs".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//?/C:/Users/Demo/dir/"),
+            ("C:/Users/Demo/dir/".to_owned(), None)
+        );
+
+        // Windows 扩展常规 UNC 前缀（大小写与斜杠组合）
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\?\UNC\Server\Share\Dir\"),
+            ("//Server/Share/Dir/".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\?\unc\Server\Share"),
+            ("//Server/Share".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//?/UNC/Server/Share"),
+            ("//Server/Share".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//?/unc/Server/Share"),
+            ("//Server/Share".to_owned(), None)
+        );
+
+        // WSL UNC 全变体（含扩展前缀、wsl.localhost / wsl$、大小写混合、原样保留 distro/tail 大小写与尾斜杠）
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\"),
+            (
+                "//wsl.localhost/Ubuntu/Home/Repo/".to_owned(),
+                Some(("Ubuntu".to_owned(), "Home/Repo/".to_owned()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\?\unc\WSL$\Ubuntu-24.04\Home\App"),
+            (
+                "//WSL$/Ubuntu-24.04/Home/App".to_owned(),
+                Some(("Ubuntu-24.04".to_owned(), "Home/App".to_owned()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//?/UNC/wsl.localhost/Debian/srv/app"),
+            (
+                "//wsl.localhost/Debian/srv/app".to_owned(),
+                Some(("Debian".to_owned(), "srv/app".to_owned()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//?/unc/wsl$/Arch"),
+            (
+                "//wsl$/Arch".to_owned(),
+                Some(("Arch".to_owned(), String::new()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\wsl.localhost\Ubuntu\"),
+            (
+                "//wsl.localhost/Ubuntu/".to_owned(),
+                Some(("Ubuntu".to_owned(), String::new()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//WSL.LOCALHOST/Ubuntu/home/u"),
+            (
+                "//WSL.LOCALHOST/Ubuntu/home/u".to_owned(),
+                Some(("Ubuntu".to_owned(), "home/u".to_owned()))
+            )
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//wsl$/Ubuntu/home/u"),
+            (
+                "//wsl$/Ubuntu/home/u".to_owned(),
+                Some(("Ubuntu".to_owned(), "home/u".to_owned()))
+            )
+        );
+
+        // 缺少 distro 名称时按普通路径处理（wsl_unc 为 None）
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc(r"\\wsl.localhost\"),
+            ("//wsl.localhost/".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//wsl.localhost//home/u"),
+            ("//wsl.localhost//home/u".to_owned(), None)
+        );
+
+        // POSIX、空串与多字节 UTF-8 路径边界（无 panic）
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("/home/User/Repo/"),
+            ("/home/User/Repo/".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("   "),
+            (String::new(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("中文路径"),
+            ("中文路径".to_owned(), None)
+        );
+        assert_eq!(
+            strip_extended_and_parse_wsl_unc("//wsl$/中文发行版/目录/文件.txt"),
+            (
+                "//wsl$/中文发行版/目录/文件.txt".to_owned(),
+                Some(("中文发行版".to_owned(), "目录/文件.txt".to_owned()))
+            )
         );
     }
 }

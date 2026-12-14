@@ -293,7 +293,8 @@ impl CodexHarness {
         // OPT-011 + 方案 A：历史原地编辑时，先按 `_previousQuoteWorkspacePaths` 与原正文行内 `@path` 解析出的工作区候选路径
         // （含词法 `ws_root.join(&rel)`、`canon_root.join(&rel)`、工作区内 `canonicalize` 及 `cwd.join(&rel)`）
         // 精准移除旧工作区 mention（绝不误删位于应用暂存目录的用户上传附件），再追加本次编辑保留的 `_workspaceMentions`。
-        let normalize_cmp_path = crate::quote_refs::normalize_mention_cmp_path;
+        let normalize_cmp_path =
+            |raw: &str| crate::quote_refs::normalize_mention_cmp_path(raw, true);
         let is_abs_normalized = |p: &str| -> bool {
             let bytes = p.as_bytes();
             p.starts_with('/')

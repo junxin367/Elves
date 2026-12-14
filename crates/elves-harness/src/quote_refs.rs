@@ -2243,54 +2243,29 @@ pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Va
     map_mut.set_workspace_mentions(Value::Array(mentions));
 }
 
-/// 统一规范化工作区物理路径用于 Codex mention 去重与历史编辑剥离比对：
-/// 先转换 Windows `\\?\UNC\` → `//` 再剥 `\\?\`，统一斜杠为 `/` 并去尾 `/`；
-/// 统一忽略大小写将 `//wsl.localhost/<distro>/...` 与 `//wsl$/<distro>/...` 归一为 `//wsl/<distro_lower>/...`，Windows 下忽略大小写。
-pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = if let Some(unc) = trimmed
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
-        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
-        .or_else(|| trimmed.strip_prefix("//?/unc/"))
-    {
-        format!("//{unc}")
-    } else if let Some(rest) = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix("//?/"))
-    {
-        rest.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
-    let lower = unified.to_ascii_lowercase();
-    let wsl_rest = if lower.starts_with("//wsl.localhost/") {
-        Some(&unified["//wsl.localhost/".len()..])
-    } else if lower.starts_with("//wsl$/") {
-        Some(&unified["//wsl$/".len()..])
-    } else {
-        None
-    };
-    if let Some(rest) = wsl_rest {
-        let mut iter = rest.splitn(2, '/');
-        let distro = iter.next().unwrap_or("").to_ascii_lowercase();
-        let tail = iter.next().unwrap_or("");
-        if !distro.is_empty() {
-            let norm = if tail.is_empty() {
-                format!("//wsl/{distro}")
-            } else if cfg!(windows) {
-                format!("//wsl/{distro}/{}", tail.to_ascii_lowercase())
-            } else {
-                format!("//wsl/{distro}/{tail}")
-            };
-            return norm;
-        }
+/// 统一规范化工作区物理路径用于 Codex mention 去重、历史编辑剥离比对及跨项目工作区根比对：
+/// 先经 `elves_core::strip_extended_and_parse_wsl_unc` 剥离 Windows 扩展前缀（`\\?\UNC\`、`//?/UNC/`、`\\?\`、`//?/`）并统一斜杠为 `/`；
+/// 再去尾 `/` 并将 `//wsl.localhost/<distro>/...` 与 `//wsl$/<distro>/...` 归一为 `//wsl/<distro_lower>/...`；
+/// - `lowercase_posix = true`：Windows 下对全部路径（含 WSL tail 与 `/...` POSIX 路径）做 ASCII 小写化（用于 mention 去重与历史编辑比对）；
+/// - `lowercase_posix = false`：Windows 下仅对非 `/` 开头的本地 Windows 路径做 ASCII 小写化，保留 WSL tail 与 POSIX `/...` 路径大小写（用于项目 cwd / 工作区根比对）。
+pub(crate) fn normalize_mention_cmp_path(raw: &str, lowercase_posix: bool) -> String {
+    let (normalized, wsl_unc) = elves_core::strip_extended_and_parse_wsl_unc(raw);
+    if let Some((distro, tail)) = wsl_unc {
+        let distro_lower = distro.to_ascii_lowercase();
+        let tail_trimmed = tail.trim_end_matches('/');
+        return if tail_trimmed.is_empty() {
+            format!("//wsl/{distro_lower}")
+        } else if cfg!(windows) && lowercase_posix {
+            format!("//wsl/{distro_lower}/{}", tail_trimmed.to_ascii_lowercase())
+        } else {
+            format!("//wsl/{distro_lower}/{tail_trimmed}")
+        };
     }
-    if cfg!(windows) {
+    let unified = normalized.trim_end_matches('/');
+    if cfg!(windows) && (lowercase_posix || !unified.starts_with('/')) {
         unified.to_ascii_lowercase()
     } else {
-        unified
+        unified.to_owned()
     }
 }
 
@@ -3671,5 +3646,82 @@ mod tests {
         too_long.placement = Some("inline".into());
         too_long.prompt_range = Some([0, MAX_INLINE_QUOTE_CHARS + 3]);
         assert!(assemble_message(&format!("「{}」", too_long.text), vec![too_long], None).is_err());
+    }
+
+    #[test]
+    fn normalize_mention_cmp_path_respects_extended_prefixes_wsl_unc_and_lowercase_posix() {
+        // 1) WSL UNC 各种前缀变体归一到 //wsl/<distro_lower>/...，按 lowercase_posix 控制 tail 大小写
+        let variants = [
+            r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\",
+            r"\\?\unc\WSL$\Ubuntu\Home\Repo",
+            "//?/UNC/wsl.localhost/Ubuntu/Home/Repo/",
+            "//?/unc/wsl$/Ubuntu/Home/Repo",
+            r"\\WSL.LOCALHOST\Ubuntu\Home\Repo\",
+            "//wsl$/Ubuntu/Home/Repo",
+        ];
+        for raw in variants {
+            let expected_true = if cfg!(windows) {
+                "//wsl/ubuntu/home/repo"
+            } else {
+                "//wsl/ubuntu/Home/Repo"
+            };
+            assert_eq!(
+                normalize_mention_cmp_path(raw, true),
+                expected_true,
+                "raw={raw}"
+            );
+            assert_eq!(
+                normalize_mention_cmp_path(raw, false),
+                "//wsl/ubuntu/Home/Repo",
+                "raw={raw}"
+            );
+        }
+
+        // 2) WSL 发行版根路径（无 tail 或仅含尾斜杠）统一输出 //wsl/<distro_lower>
+        assert_eq!(
+            normalize_mention_cmp_path(r"\\wsl.localhost\Ubuntu\", true),
+            "//wsl/ubuntu"
+        );
+        assert_eq!(
+            normalize_mention_cmp_path("//wsl$/Ubuntu///", false),
+            "//wsl/ubuntu"
+        );
+
+        // 3) Windows 本地盘符路径在 Windows 下无论 lowercase_posix 取值均小写化
+        let expected_win = if cfg!(windows) {
+            "e:/work/repo"
+        } else {
+            "E:/Work/Repo"
+        };
+        assert_eq!(
+            normalize_mention_cmp_path(r"  \\?\E:\Work\Repo\  ", true),
+            expected_win
+        );
+        assert_eq!(
+            normalize_mention_cmp_path("//?/E:/Work/Repo/", false),
+            expected_win
+        );
+
+        // 4) POSIX 路径：lowercase_posix=true 在 Windows 下小写化，false 时始终保留大小写
+        let expected_posix_true = if cfg!(windows) {
+            "/home/user/repo"
+        } else {
+            "/home/User/Repo"
+        };
+        assert_eq!(
+            normalize_mention_cmp_path("/home/User/Repo/", true),
+            expected_posix_true
+        );
+        assert_eq!(
+            normalize_mention_cmp_path("/home/User/Repo/", false),
+            "/home/User/Repo"
+        );
+
+        // 5) 空串与缺失 distro 边界
+        assert_eq!(normalize_mention_cmp_path("   ", false), "");
+        assert_eq!(
+            normalize_mention_cmp_path(r"\\wsl.localhost\", true),
+            "//wsl.localhost"
+        );
     }
 }

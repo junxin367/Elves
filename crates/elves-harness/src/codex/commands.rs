@@ -3170,7 +3170,7 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
         }
         // 文件和文件夹沿用 Codex app-server 的结构化 mention；路径不再写入用户正文。
         // app-server 原生 mention 只接受 name/path；附件类型仅用于 Harness 的校验和界面显示。
-        seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path));
+        seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path, true));
         input.push(json!({"type":"mention","name":name,"path":path}));
     }
     // OPT-011 + 方案 A：工作区原位整文件引用与行内 `@path` 提及（已在 lib.rs 经工作区严格解析器核验安全范围），
@@ -3181,7 +3181,7 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
         .flatten()
     {
         if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str())
-            && seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path))
+            && seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path, true))
         {
             input.push(json!({"type":"mention","name":name,"path":path}));
         }

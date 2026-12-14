@@ -3857,18 +3857,7 @@ fn read_bounded_jsonl_line(
                 .min(len);
             buf.extend_from_slice(&available[..keep]);
             reader.consume(len);
-            loop {
-                let rest = reader.fill_buf()?;
-                if rest.is_empty() {
-                    break;
-                }
-                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-                    reader.consume(nl + 1);
-                    break;
-                }
-                let rlen = rest.len();
-                reader.consume(rlen);
-            }
+            elves_core::drain_until_newline(reader, None)?;
             return Ok(Some(true));
         }
         buf.extend_from_slice(available);
@@ -4562,5 +4551,56 @@ mod timezone_probe_command_tests {
         );
         assert_eq!(args[12], "-c");
         assert_eq!(args[13], TIMEZONE_PROBE);
+    }
+
+    #[test]
+    fn read_bounded_jsonl_line_drains_overlong_line_via_shared_helper() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("transcript.jsonl");
+        {
+            let mut f = std::fs::File::create(&file_path).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut written = 0usize;
+            while written <= MAX_TRANSCRIPT_LINE_BYTES + 128 * 1024 {
+                f.write_all(&chunk).unwrap();
+                written += chunk.len();
+            }
+            f.write_all(b"\n{\"ok\":true}\n").unwrap();
+            let mut tail_written = 0usize;
+            while tail_written <= MAX_TRANSCRIPT_LINE_BYTES + 32 * 1024 {
+                f.write_all(&chunk).unwrap();
+                tail_written += chunk.len();
+            }
+        }
+
+        let file = std::fs::File::open(&file_path).unwrap();
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+
+        // 1) 超长行含换行：返回 Ok(Some(true)) 且消费至换行，后续正常行完整可读
+        assert_eq!(
+            read_bounded_jsonl_line(&mut reader, &mut buf).unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf.len(), MAX_TRANSCRIPT_LINE_BYTES + 1);
+
+        // 2) 紧随其后的普通行正常读出
+        assert_eq!(
+            read_bounded_jsonl_line(&mut reader, &mut buf).unwrap(),
+            Some(false)
+        );
+        assert_eq!(buf, b"{\"ok\":true}\n");
+
+        // 3) 末尾超长行无换行直达 EOF：返回 Ok(Some(true))，随后返回 Ok(None)
+        assert_eq!(
+            read_bounded_jsonl_line(&mut reader, &mut buf).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            read_bounded_jsonl_line(&mut reader, &mut buf).unwrap(),
+            None
+        );
     }
 }

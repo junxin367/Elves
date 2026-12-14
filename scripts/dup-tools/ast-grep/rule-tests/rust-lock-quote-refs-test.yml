@@ -1,0 +1,10 @@
+id: rust-lock-quote-refs
+valid:
+  - 'use crate::quote_refs::normalize_mention_cmp_path;'
+  - 'fn key(raw: &str) -> String { crate::quote_refs::normalize_mention_cmp_path(raw, false) }'
+  - 'fn normalize_mention_cmp_path_for_test() {}'
+invalid:
+  - 'fn normalize_mention_cmp_path(raw: &str, lowercase_posix: bool) -> String { String::new() }'
+  - 'pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String { String::new() }'
+  - 'fn normalize_project_cwd_cmp(raw: &str) -> String { String::new() }'
+  - 'fn outer() { fn normalize_project_cwd_cmp(raw: &str) -> String { String::new() } }'
