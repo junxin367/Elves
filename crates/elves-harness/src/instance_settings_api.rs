@@ -1980,39 +1980,6 @@ fn parse_login_signal(content: &str) -> LoginSignalOutcome {
 }
 
 #[cfg(windows)]
-fn safe_windows_signal_path(path: &Path) -> Option<String> {
-    // 先剥离 Windows Verbatim `\\?\` 前缀并强制要求盘符绝对路径（`X:\` 或 `X:/`），
-    // 避免相对 `state_dir` 与 `local_home` 错位，或 `\\?\` / UNC 破坏 `cmd.exe /c` 与 WSL `/mnt/<drive>/` 转换。
-    let raw = elves_core::strip_verbatim_prefix(path, false)
-        .to_string_lossy()
-        .into_owned();
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || (bytes[2] != b'\\' && bytes[2] != b'/')
-        || trimmed.chars().any(|ch| {
-            matches!(
-                ch,
-                '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '%' | '$' | '`' | ';' | '\r' | '\n'
-            ) || ch.is_control()
-        })
-    {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-#[cfg(windows)]
-fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
-    let raw = safe_windows_signal_path(path)?;
-    let drive = (raw.as_bytes()[0] as char).to_ascii_lowercase();
-    let rest = raw[3..].replace('\\', "/");
-    Some(format!("/mnt/{drive}/{rest}"))
-}
-
-#[cfg(windows)]
 fn ps_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -2035,7 +2002,7 @@ fn render_windows_login_capture_ps1(
     {
         return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
     }
-    let email_path = safe_windows_signal_path(email_file)
+    let email_path = crate::terminal_launch::safe_windows_shell_signal_path(email_file)
         .ok_or_else(|| ApiError::new(500, "无法构造有效的登录邮箱临时文件路径"))?;
     let ps_exe = ps_single_quote(&spec.executable);
     let ps_args = spec
@@ -2199,7 +2166,7 @@ fn render_windows_login_batch_script(
             crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_VALUE
         ));
     }
-    let sig_safe = signal_file.and_then(safe_windows_signal_path);
+    let sig_safe = signal_file.and_then(crate::terminal_launch::safe_windows_shell_signal_path);
     if spec.interactive_agy_onboarding {
         // 交互式纯 `agy` 首次引导+登录必须直连原生控制台 TTY（严禁经 PowerShell 管道捕获输出）；
         // 用户通过 `/exit` 或 `Ctrl+C` 退出时均写入 `ok` 信号，由后台轻量 ACP 核验真实登录态并补齐邮箱。
@@ -2222,7 +2189,7 @@ fn render_windows_login_batch_script(
         return Ok(lines.join("\r\n") + "\r\n");
     }
     let ps1_safe = (spec.disable_agy_auto_update && sig_safe.is_some())
-        .then(|| capture_ps1.and_then(safe_windows_signal_path))
+        .then(|| capture_ps1.and_then(crate::terminal_launch::safe_windows_shell_signal_path))
         .flatten();
     if let Some(ref ps1) = ps1_safe {
         // 优先经临时 PowerShell 捕获器实时透传终端输出并在内存中提取 `Logged in as <email>.`；
@@ -2286,7 +2253,7 @@ fn render_wsl_login_shell_script(spec: &LoginCliSpec, signal_file: Option<&Path>
     //   `Logged in as <email>.`，仅将单个合法邮箱写入信号文件（无 `python3` 时平滑降级为直接执行 `"$@"`）；
     // - 有状态信号文件时挂接 `EXIT` trap，确保 `Ctrl+C` 或提前关窗也能原子写入 `fail`，避免登录等待轮询空转至超时；
     // - 必须使用纯 LF（`\n`），禁止写入 `\r\n`，否则 Linux Bash 解析报错。
-    let signal_mnt = signal_file.and_then(windows_path_to_wsl_mnt);
+    let signal_mnt = signal_file.and_then(crate::terminal_launch::windows_path_to_wsl_mnt);
     let capture_agy_email =
         spec.disable_agy_auto_update && !spec.interactive_agy_onboarding && signal_mnt.is_some();
     let mut lines = Vec::new();
@@ -2490,19 +2457,16 @@ fn build_windows_login_launch_request(
     use crate::antigravity::agy_update::{
         AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
     };
-    use crate::desktop_launch::{LaunchAction, LaunchRequest};
     use crate::terminal_launch::{
-        BASH_RUN_ARGS_ZERO_DQ, terminal_foreground_policy, terminal_owner_exe_names,
-        windows_cmd_exe, windows_wsl_exe, wt_new_tab_prefix,
+        BASH_RUN_ARGS_ZERO_DQ, WindowsTerminalTarget, build_windows_terminal_launch_request,
+        windows_path_to_wsl_mnt,
     };
-    use std::ffi::OsString;
 
-    let mut args: Vec<OsString> = Vec::new();
-    let (direct_program, current_dir) = if !distribution.trim().is_empty() {
+    let target = if !distribution.trim().is_empty() {
         // WSL 启动严格经 /bin/bash -l 继承目标发行版登录环境与有效时区，固定在 ~ 目录；
         // 优先经临时 `.sh` 脚本文件执行（零内联双引号/分号，免疫 wt.exe 二次重拼引号破坏）；
         // 若临时目录不可用回落到 `-lc`，使用共享 `BASH_RUN_ARGS_ZERO_DQ` 保持零双引号且不污染 `IFS` / `set -f`。
-        args = crate::open_in::windows::build_wsl_terminal_script_args(
+        let args = crate::open_in::windows::build_wsl_terminal_script_args(
             distribution,
             user,
             &spec.executable,
@@ -2540,76 +2504,39 @@ fn build_windows_login_launch_request(
                 }
             },
         )?;
-        (windows_wsl_exe(), local_home.to_path_buf())
+        WindowsTerminalTarget::Wsl { args }
+    } else if let Some(batch) = login_script {
+        // 有 wt.exe 时走 cmd.exe /c "<batch>"；无 wt.exe 时直启 .cmd 避免 cmd.exe 去引号缺陷。
+        WindowsTerminalTarget::LocalBatch(batch)
     } else {
-        let cmd_exe = windows_cmd_exe();
-        if let Some(batch) = login_script {
-            if terminal.is_some() {
-                // 有 wt.exe 时由 wt.exe 按标准 CRT 规则解析 `/c` 再启动 `cmd.exe /c "<batch>"`，完整保留标题与标签页。
-                args.push(OsString::from("/c"));
-                args.push(batch.as_os_str().to_os_string());
-                (cmd_exe, local_home.to_path_buf())
-            } else {
-                // 无 wt.exe 时直接以 `.cmd` 作为可执行目标交由 ShellExecuteExW / Command 启动可见控制台（lpParameters 为空），
-                // 彻底避免 `desktop_launch::quoted` 把 `"/c"` 加引号导致含空格路径在 `cmd.exe` 去引号规则下必败。
-                (batch.to_path_buf(), local_home.to_path_buf())
-            }
-        } else {
-            if spec.disable_agy_auto_update {
-                // 强制遵守 Antigravity 约束：无法准备注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 的批处理脚本时，
-                // 严禁回落裸启 `agy.exe`，避免触发自带弹窗自更新。
-                return Err(ApiError::new(
-                    500,
-                    "无法准备 Antigravity 登录终端脚本，已取消启动以避免触发自更新弹窗",
-                ));
-            }
-            if spec
-                .executable
-                .chars()
-                .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
-            {
-                return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
-            }
-            if terminal.is_some() {
-                args.push(OsString::from("/c"));
-                args.push(OsString::from(&spec.executable));
-                args.extend(spec.args.iter().map(OsString::from));
-                (cmd_exe, local_home.to_path_buf())
-            } else {
-                // 无 wt.exe 且无临时批处理脚本时，直接将目标程序作为 lpFile 交由 ShellExecuteExW / Command 启动，
-                // 避免经过 `cmd.exe "/c" "<含空格路径>"` 触发 `cmd.exe` 去首尾引号缺陷。
-                args.extend(spec.args.iter().map(OsString::from));
-                (
-                    std::path::PathBuf::from(&spec.executable),
-                    local_home.to_path_buf(),
-                )
-            }
+        if spec.disable_agy_auto_update {
+            // 强制遵守 Antigravity 约束：无法准备注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 的批处理脚本时，
+            // 严禁回落裸启 `agy.exe`，避免触发自带弹窗自更新。
+            return Err(ApiError::new(
+                500,
+                "无法准备 Antigravity 登录终端脚本，已取消启动以避免触发自更新弹窗",
+            ));
+        }
+        if spec
+            .executable
+            .chars()
+            .any(|ch| matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n'))
+        {
+            return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
+        }
+        // 无 wt.exe 且无临时批处理脚本时直启目标程序，避免 cmd.exe /c 对含空格路径去引号失败。
+        WindowsTerminalTarget::LocalDirect {
+            executable: &spec.executable,
+            args: &spec.args,
         }
     };
 
-    let (program, final_args) = if let Some(wt) = terminal {
-        let mut wt_args = wt_new_tab_prefix(&current_dir, &spec.window_title, &direct_program);
-        wt_args.extend(args);
-        (wt.to_path_buf(), wt_args)
-    } else {
-        (direct_program.clone(), args)
-    };
-    let owner_names = terminal_owner_exe_names(terminal);
-    let policy = terminal_foreground_policy(terminal);
-
-    Ok(LaunchRequest {
-        action: LaunchAction::Executable {
-            program,
-            args: final_args,
-            current_dir: Some(current_dir),
-            target_executable: Some(direct_program),
-            additional_owner_exe_names: owner_names,
-            escape_wt_semicolon: terminal.is_some(),
-            preserve_electron_isolation: true,
-        },
-        foreground_policy: policy,
-        title_hint: Some(spec.window_title.clone()),
-    })
+    Ok(build_windows_terminal_launch_request(
+        target,
+        local_home.to_path_buf(),
+        spec.window_title.clone(),
+        terminal,
+    ))
 }
 
 /// 用户主动在「设置 → 会话实例 → 接入方式」点击登录按钮时，在本机打开可见终端执行对应实例原生 CLI 登录命令。
@@ -2741,24 +2668,17 @@ pub(super) async fn launch_instance_login(
         let terminal = crate::terminal_launch::find_windows_terminal();
         // 优先使用 state_dir/login-signals；同时校验盘符绝对路径（剥离 `\\?\`）与真实可写性，
         // 若目录只读或路径含不兼容字符则自动回退到系统临时目录。
-        let pick_signal_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
-            let normalized = elves_core::strip_verbatim_prefix(&candidate, false);
-            let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
-            let usable = if environment.distribution.trim().is_empty() {
-                safe_windows_signal_path(&probe).is_some()
-            } else {
-                windows_path_to_wsl_mnt(&probe).is_some()
-            };
-            if !usable {
-                return None;
-            }
-            std::fs::create_dir_all(&normalized).ok()?;
-            std::fs::write(&probe, b"").ok()?;
-            let _ = std::fs::remove_file(&probe);
-            Some(normalized)
-        };
-        let signal_dir = pick_signal_dir(state.controller.state_dir.join("login-signals"))
-            .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-login-signals")));
+        let is_local = environment.distribution.trim().is_empty();
+        let signal_dir = crate::terminal_launch::pick_windows_signal_dir(
+            state.controller.state_dir.join("login-signals"),
+            is_local,
+        )
+        .or_else(|| {
+            crate::terminal_launch::pick_windows_signal_dir(
+                std::env::temp_dir().join("elves-login-signals"),
+                is_local,
+            )
+        });
         if let Some(ref dir) = signal_dir {
             crate::open_in::windows::cleanup_stale_signal_files(dir);
         }
@@ -3206,20 +3126,38 @@ mod login_launch_tests {
 
         // 路径规范化与非法字符边界校验（含 \\?\ Verbatim 前缀与 UNC 拦截）
         assert_eq!(
-            windows_path_to_wsl_mnt(Path::new(r"\\?\C:\Users\First Last\.elves\login-1.sh"))
-                .as_deref(),
+            crate::terminal_launch::windows_path_to_wsl_mnt(Path::new(
+                r"\\?\C:\Users\First Last\.elves\login-1.sh"
+            ))
+            .as_deref(),
             Some("/mnt/c/Users/First Last/.elves/login-1.sh")
         );
         assert_eq!(
-            safe_windows_signal_path(Path::new(r"\\?\C:\Users\中文\.elves\login-1.cmd")).as_deref(),
+            crate::terminal_launch::safe_windows_shell_signal_path(Path::new(
+                r"\\?\C:\Users\中文\.elves\login-1.cmd"
+            ))
+            .as_deref(),
             Some(r"C:\Users\中文\.elves\login-1.cmd")
         );
-        assert!(safe_windows_signal_path(Path::new(r"\\server\share\login-1.cmd")).is_none());
         assert!(
-            safe_windows_signal_path(Path::new(r"relative\login-1.cmd")).is_none(),
+            crate::terminal_launch::safe_windows_shell_signal_path(Path::new(
+                r"\\server\share\login-1.cmd"
+            ))
+            .is_none()
+        );
+        assert!(
+            crate::terminal_launch::safe_windows_shell_signal_path(Path::new(
+                r"relative\login-1.cmd"
+            ))
+            .is_none(),
             "相对路径不得用作登录信号/脚本路径"
         );
-        assert!(windows_path_to_wsl_mnt(Path::new(r"C:\Users\bad'name\login-1.sh")).is_none());
+        assert!(
+            crate::terminal_launch::windows_path_to_wsl_mnt(Path::new(
+                r"C:\Users\bad'name\login-1.sh"
+            ))
+            .is_none()
+        );
 
         let req = build_windows_login_launch_request(
             &agy_wsl,

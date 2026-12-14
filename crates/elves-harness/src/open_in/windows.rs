@@ -225,6 +225,17 @@ pub(super) fn file_manager_executable() -> Option<PathBuf> {
     executable(PathBuf::from(std::env::var_os("WINDIR")?).join("explorer.exe"))
 }
 
+fn find_jetbrains_toolbox_executable(toolbox_app_dir: &str, relative_exe: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(toolbox_app_dir);
+    children(&root, "").into_iter().find_map(|channel| {
+        executable(channel.join(relative_exe)).or_else(|| {
+            children(&channel, "")
+                .into_iter()
+                .find_map(|version| executable(version.join(relative_exe)))
+        })
+    })
+}
+
 fn find_application_uncached(target: &str) -> Option<PathBuf> {
     match target {
         "vscode" => app_path("Code.exe")
@@ -270,15 +281,7 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                 })
             })
             .or_else(|| {
-                let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-                    .join(r"JetBrains\Toolbox\apps\IDEA");
-                children(&root, "").into_iter().find_map(|channel| {
-                    executable(channel.join(r"bin\idea64.exe")).or_else(|| {
-                        children(&channel, "")
-                            .into_iter()
-                            .find_map(|version| executable(version.join(r"bin\idea64.exe")))
-                    })
-                })
+                find_jetbrains_toolbox_executable(r"JetBrains\Toolbox\apps\IDEA", r"bin\idea64.exe")
             })
             .or_else(|| registered_open_with("idea64.exe"))
             .or_else(|| registered_open_with("idea.exe")),
@@ -346,15 +349,10 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                 })
             })
             .or_else(|| {
-                let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-                    .join(r"JetBrains\Toolbox\apps\Rider");
-                children(&root, "").into_iter().find_map(|channel| {
-                    executable(channel.join(r"bin\rider64.exe")).or_else(|| {
-                        children(&channel, "")
-                            .into_iter()
-                            .find_map(|version| executable(version.join(r"bin\rider64.exe")))
-                    })
-                })
+                find_jetbrains_toolbox_executable(
+                    r"JetBrains\Toolbox\apps\Rider",
+                    r"bin\rider64.exe",
+                )
             })
             .or_else(|| registered_open_with("rider64.exe"))
             .or_else(|| registered_open_with("rider.exe")),
@@ -903,35 +901,6 @@ pub(super) fn start_default_file(
     })
 }
 
-fn safe_windows_onboarding_path(path: &Path) -> Option<String> {
-    let raw = strip_verbatim_prefix(path, false)
-        .to_string_lossy()
-        .into_owned();
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || (bytes[2] != b'\\' && bytes[2] != b'/')
-        || trimmed.chars().any(|ch| {
-            matches!(
-                ch,
-                '"' | '\'' | '&' | '|' | '<' | '>' | '^' | '%' | '$' | '`' | ';' | '\r' | '\n'
-            ) || ch.is_control()
-        })
-    {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> {
-    let raw = safe_windows_onboarding_path(path)?;
-    let drive = (raw.as_bytes()[0] as char).to_ascii_lowercase();
-    let rest = raw[3..].replace('\\', "/");
-    Some(format!("/mnt/{drive}/{rest}"))
-}
-
 /// 使用 6 小时阈值清理 Windows 终端登录/引导退出信号目录下的过期临时脚本与信号文件，
 /// 避免长时间停留的终端（尤其是逐行重读 `.cmd` 的窗口）被后续操作误删。
 pub(crate) fn cleanup_stale_signal_files(dir: &Path) {
@@ -1017,7 +986,8 @@ pub(crate) fn build_wsl_terminal_script_args<S: AsRef<str>>(
     if executable.chars().any(|ch| ch == '"' || ch.is_control()) {
         return Err(ApiError::new(400, "实例可执行文件路径包含不支持的字符"));
     }
-    if let Some(script_mnt) = script_path.and_then(windows_path_to_wsl_mnt) {
+    if let Some(script_mnt) = script_path.and_then(crate::terminal_launch::windows_path_to_wsl_mnt)
+    {
         Ok(build_wsl_login_exec_args(
             dist,
             wsl_user,
@@ -1043,9 +1013,7 @@ fn render_windows_agy_onboarding_batch(
     executable: &str,
     signal_file: Option<&Path>,
 ) -> Result<String, ApiError> {
-    if executable.chars().any(|ch| {
-        matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '\r' | '\n') || ch.is_control()
-    }) {
+    if crate::terminal_launch::has_unsafe_cmd_chars(executable, false) {
         return Err(ApiError::new(
             400,
             "Antigravity 可执行文件路径包含不支持的字符",
@@ -1066,7 +1034,8 @@ fn render_windows_agy_onboarding_batch(
         format!("call \"{executable}\""),
         "set \"ELVES_EXIT=%ERRORLEVEL%\"".to_owned(),
     ];
-    if let Some(sig) = signal_file.and_then(safe_windows_onboarding_path) {
+    if let Some(sig) = signal_file.and_then(crate::terminal_launch::safe_windows_shell_signal_path)
+    {
         let tmp = format!("{sig}.tmp");
         lines.push(format!(">\"{tmp}\" echo done"));
         lines.push(format!("move /y \"{tmp}\" \"{sig}\" >nul 2>nul"));
@@ -1079,7 +1048,7 @@ fn render_windows_agy_onboarding_batch(
 }
 
 fn render_wsl_agy_onboarding_shell(signal_file: Option<&Path>) -> String {
-    let signal_mnt = signal_file.and_then(windows_path_to_wsl_mnt);
+    let signal_mnt = signal_file.and_then(crate::terminal_launch::windows_path_to_wsl_mnt);
     let mut lines = vec![format!(
         "export {}={}",
         crate::antigravity::agy_update::AGY_DISABLE_AUTO_UPDATE_ENV,
@@ -1118,8 +1087,8 @@ pub(super) async fn launch_agy_onboarding(
         AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE,
     };
     use crate::terminal_launch::{
-        BASH_RUN_ARGS_ZERO_DQ, find_windows_terminal, terminal_foreground_policy,
-        terminal_owner_exe_names, windows_cmd_exe, windows_wsl_exe, wt_new_tab_prefix,
+        BASH_RUN_ARGS_ZERO_DQ, WindowsTerminalTarget, build_windows_terminal_launch_request,
+        find_windows_terminal, pick_windows_signal_dir,
     };
 
     let is_local = config.is_local();
@@ -1150,24 +1119,13 @@ pub(super) async fn launch_agy_onboarding(
         .filter(|path| path.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     let terminal = find_windows_terminal();
-    let pick_signal_dir = |candidate: PathBuf| -> Option<PathBuf> {
-        let normalized = strip_verbatim_prefix(&candidate, false);
-        let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
-        let usable = if is_local {
-            safe_windows_onboarding_path(&probe).is_some()
-        } else {
-            windows_path_to_wsl_mnt(&probe).is_some()
-        };
-        if !usable {
-            return None;
-        }
-        std::fs::create_dir_all(&normalized).ok()?;
-        std::fs::write(&probe, b"").ok()?;
-        let _ = std::fs::remove_file(&probe);
-        Some(normalized)
-    };
-    let signal_dir = pick_signal_dir(state_dir.join("onboarding-signals"))
-        .or_else(|| pick_signal_dir(std::env::temp_dir().join("elves-onboarding-signals")));
+    let signal_dir = pick_windows_signal_dir(state_dir.join("onboarding-signals"), is_local)
+        .or_else(|| {
+            pick_windows_signal_dir(
+                std::env::temp_dir().join("elves-onboarding-signals"),
+                is_local,
+            )
+        });
     if let Some(ref dir) = signal_dir {
         cleanup_stale_signal_files(dir);
     }
@@ -1192,24 +1150,17 @@ pub(super) async fn launch_agy_onboarding(
         None
     };
 
-    let mut args: Vec<OsString> = Vec::new();
-    let (direct_program, current_dir) = if is_local {
+    let target = if is_local {
         let Some(ref batch) = script_path else {
             return Err(ApiError::new(
                 500,
                 "无法准备 Antigravity 引导终端脚本，已取消启动以避免触发自更新弹窗",
             ));
         };
-        if terminal.is_some() {
-            args.push(OsString::from("/c"));
-            args.push(batch.as_os_str().to_os_string());
-            (windows_cmd_exe(), local_home.clone())
-        } else {
-            (batch.clone(), local_home.clone())
-        }
+        WindowsTerminalTarget::LocalBatch(batch)
     } else {
         let empty_extra: &[&str] = &[];
-        args = build_wsl_terminal_script_args(
+        let args = build_wsl_terminal_script_args(
             &config.distribution,
             &config.user,
             exe,
@@ -1226,29 +1177,14 @@ pub(super) async fn launch_agy_onboarding(
                 let _ = std::fs::remove_file(script);
             }
         })?;
-        (windows_wsl_exe(), local_home.clone())
+        WindowsTerminalTarget::Wsl { args }
     };
-
-    let (program, final_args) = if let Some(ref wt) = terminal {
-        let mut wt_args = wt_new_tab_prefix(&current_dir, &window_title, &direct_program);
-        wt_args.extend(args);
-        (wt.clone(), wt_args)
-    } else {
-        (direct_program.clone(), args)
-    };
-    let request = LaunchRequest {
-        action: LaunchAction::Executable {
-            program,
-            args: final_args,
-            current_dir: Some(current_dir),
-            target_executable: Some(direct_program),
-            additional_owner_exe_names: terminal_owner_exe_names(terminal.as_deref()),
-            escape_wt_semicolon: terminal.is_some(),
-            preserve_electron_isolation: true,
-        },
-        foreground_policy: terminal_foreground_policy(terminal.as_deref()),
-        title_hint: Some(window_title),
-    };
+    let request = build_windows_terminal_launch_request(
+        target,
+        local_home,
+        window_title,
+        terminal.as_deref(),
+    );
 
     let lease = crate::antigravity::agy_update::lease_helper(config);
     let pending = match tokio::task::spawn_blocking(move || start_visible_app(&request))

@@ -1,4 +1,4 @@
-# ARCH-R44：Windows 终端登录/引导信号清理、WSL 退出信号 trap 构造与 WSL 终端脚本参数构造唯一实现位于 crates/elves-harness/src/open_in/windows.rs。
+# ARCH-R44：Windows 终端登录/引导信号清理、WSL 退出信号 trap 构造、WSL 终端脚本参数构造与 JetBrains Toolbox 可执行文件探测唯一实现位于 crates/elves-harness/src/open_in/windows.rs。
 id: rust-lock-open-in-windows
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(cleanup_stale_signal_files|cleanup_stale_login_signals|cleanup_stale_onboarding_signals|push_wsl_exit_signal_trap_lines|build_wsl_terminal_script_args)$
+    regex: ^(cleanup_stale_signal_files|cleanup_stale_login_signals|cleanup_stale_onboarding_signals|push_wsl_exit_signal_trap_lines|build_wsl_terminal_script_args|find_jetbrains_toolbox_executable)$

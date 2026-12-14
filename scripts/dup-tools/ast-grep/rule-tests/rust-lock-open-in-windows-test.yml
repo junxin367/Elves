@@ -10,3 +10,4 @@ invalid:
   - 'fn cleanup_stale_onboarding_signals(dir: &Path) {}'
   - 'fn push_wsl_exit_signal_trap_lines() {}'
   - 'pub(crate) fn build_wsl_terminal_script_args() {}'
+  - 'fn find_jetbrains_toolbox_executable(dir: &str, exe: &str) -> Option<PathBuf> { None }'
