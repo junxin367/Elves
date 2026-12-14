@@ -1,4 +1,5 @@
 import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
+import { encodeBase64Bytes } from "./format.js";
 import { sha256Hex } from "./sha256.js";
 import {
   copyLocalInput,
@@ -1367,12 +1368,6 @@ function countFileAttachmentEntries(list, extraInputs = []) {
   // 排队恢复的远端文件/文件夹不含子目录详情，按保守下限计入（每项自身+内容至少 2 项），避免前端放行后被后端 400 拒绝。
   const entryCount = localEntries + queuedFiles.length * 2;
   return { localFiles, rootCount, entryCount };
-}
-
-function encodeBase64Bytes(bytes) {
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  return btoa(binary);
 }
 
 export function attachmentsFromRemoteImages(value) {

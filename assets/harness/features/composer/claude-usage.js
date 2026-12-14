@@ -11,7 +11,14 @@ import { createSegmented } from "../../ui/segmented.js";
 import { closeComposerMenus } from "../../core/actions.js";
 import { getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getPageLeaving, session, getSidebar } from "../../core/state.js";
-import { formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount } from "../../format.js";
+import {
+  formatDateTime,
+  formatExactTokenCount,
+  formatQuotaResetCompact,
+  formatQuotaResetDetailed,
+  formatTokenCount,
+  isValidNonNegativeNumber,
+} from "../../format.js";
 import { api } from "../api.js";
 import { composerMetricNumber, fitComposerMetrics } from "./metrics.js";
 import { modelDefaults } from "./options-state.js";
@@ -305,11 +312,8 @@ function claudeUsageResetTitle(value, resetAt, now = Date.now()) {
     return "";
   }
 }
-function claudeUsageNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
-}
 function claudeUsagePositiveNumber(value) {
-  return claudeUsageNumber(value) && value > 0;
+  return isValidNonNegativeNumber(value) && value > 0;
 }
 function claudeUsageSubscriptionChanged(previous, next) {
   const prev = claudeUsageSubscription(previous).type?.toLowerCase() || "";
@@ -319,7 +323,7 @@ function claudeUsageSubscriptionChanged(previous, next) {
 function claudeUsageCompact(value, money = false) {
   // Token 数量统一复用 formatTokenCount（k / M / B，至多 1 位小数去尾零）；金额仍保持两位小数。
   if (!money) return formatTokenCount(value);
-  if (!claudeUsageNumber(value)) return "—";
+  if (!isValidNonNegativeNumber(value)) return "—";
   const unit = [
     [999_995_000_000, 1e12, "T"],
     [999_995_000, 1e9, "B"],
@@ -331,15 +335,15 @@ function claudeUsageCompact(value, money = false) {
 }
 function claudeUsageEstimatedTotal(used, usedPercentage) {
   // 用户要求预估整个窗口的总额度：已消耗 ÷ 原生已用比例；0% 或未知时不推测，不按经过时间外推。
-  if (!claudeUsageNumber(used) || !claudeUsageNumber(usedPercentage) || usedPercentage <= 0 || usedPercentage > 100) return null;
+  if (!isValidNonNegativeNumber(used) || !isValidNonNegativeNumber(usedPercentage) || usedPercentage <= 0 || usedPercentage > 100) return null;
   const total = used / (usedPercentage / 100);
-  return claudeUsageNumber(total) ? total : null;
+  return isValidNonNegativeNumber(total) ? total : null;
 }
 function claudeUsageMetricsMatch(metrics, window, now = Date.now()) {
   const duration = window.key === "fiveHour" ? 18000000 : 604800000;
   return (
     ["claude-wsl-local-journal", "claude-local-journal", "antigravity-local-journal"].includes(metrics?.source) &&
-    claudeUsageNumber(metrics.observedAtMs) &&
+    isValidNonNegativeNumber(metrics.observedAtMs) &&
     metrics.observedAtMs > 0 &&
     metrics.observedAtMs <= now + 30000 &&
     window.resetAt != null &&
@@ -360,7 +364,7 @@ function claudeUsageMetrics(window, now = Date.now(), state = claudeUsageState) 
 }
 function claudeUsageMetricValue(metrics, key, timeKey, now = Date.now()) {
   const at = metrics?.[timeKey] ?? metrics?.observedAtMs;
-  return claudeUsageNumber(metrics?.[key]) && claudeUsageNumber(at) && at > 0 && at <= now + 30000 ? metrics[key] : null;
+  return isValidNonNegativeNumber(metrics?.[key]) && isValidNonNegativeNumber(at) && at > 0 && at <= now + 30000 ? metrics[key] : null;
 }
 function claudeUsageSignature(windows) {
   return JSON.stringify(windows.map(window => [window.detailKey || window.key, window.resetAt]));
@@ -398,11 +402,11 @@ function rememberClaudeUsageDetails(state, usage, windows) {
         const incomingAt = incoming?.[timeKey] ?? incoming?.observedAtMs;
         if (
           usable &&
-          claudeUsageNumber(incoming[key]) &&
-          claudeUsageNumber(incomingAt) &&
+          isValidNonNegativeNumber(incoming[key]) &&
+          isValidNonNegativeNumber(incomingAt) &&
           incomingAt > 0 &&
           incomingAt <= Date.now() + 30000 &&
-          (!claudeUsageNumber(old) || incomingAt > oldAt)
+          (!isValidNonNegativeNumber(old) || incomingAt > oldAt)
         ) {
           metrics[key] = incoming[key];
           metrics[timeKey] = incomingAt;
@@ -410,7 +414,7 @@ function rememberClaudeUsageDetails(state, usage, windows) {
           received = true;
         } else {
           metrics[key] = old;
-          metrics[timeKey] = claudeUsageNumber(old) ? oldAt : null;
+          metrics[timeKey] = isValidNonNegativeNumber(old) ? oldAt : null;
           metrics[basis] = retained?.[basis];
         }
       }
@@ -445,13 +449,14 @@ function rememberClaudeUsageForecasts(state, usage, windows) {
     const entry = {
       source: expectedSource,
       costUsd: claudeUsagePositiveNumber(previous?.costUsd) ? previous.costUsd : null,
-      costObservedAtMs: claudeUsagePositiveNumber(previous?.costUsd) && claudeUsageNumber(previous?.costObservedAtMs) ? previous.costObservedAtMs : null,
+      costObservedAtMs: claudeUsagePositiveNumber(previous?.costUsd) && isValidNonNegativeNumber(previous?.costObservedAtMs) ? previous.costObservedAtMs : null,
       tokens: claudeUsagePositiveNumber(previous?.tokens) ? previous.tokens : null,
-      tokensObservedAtMs: claudeUsagePositiveNumber(previous?.tokens) && claudeUsageNumber(previous?.tokensObservedAtMs) ? previous.tokensObservedAtMs : null,
+      tokensObservedAtMs:
+        claudeUsagePositiveNumber(previous?.tokens) && isValidNonNegativeNumber(previous?.tokensObservedAtMs) ? previous.tokensObservedAtMs : null,
       observedAtMs: 0,
     };
     const absorb = (field, timeKey, value, at) => {
-      if (!claudeUsagePositiveNumber(value) || !claudeUsageNumber(at) || at <= 0 || at > now + 30000) return;
+      if (!claudeUsagePositiveNumber(value) || !isValidNonNegativeNumber(at) || at <= 0 || at > now + 30000) return;
       if (!claudeUsagePositiveNumber(entry[field]) || at > (entry[timeKey] || 0)) {
         entry[field] = value;
         entry[timeKey] = at;
@@ -512,11 +517,11 @@ function claudeUsageWindowStats(window, now = Date.now(), state = claudeUsageSta
         }
       : null;
   if (!forecast) return null;
-  const hasCurrentConsumed = claudeUsageNumber(metrics?.usedCostUsd) || claudeUsageNumber(metrics?.usedTokens);
+  const hasCurrentConsumed = isValidNonNegativeNumber(metrics?.usedCostUsd) || isValidNonNegativeNumber(metrics?.usedTokens);
   const consumed = hasCurrentConsumed
     ? {
-        cost: claudeUsageNumber(metrics.usedCostUsd) ? metrics.usedCostUsd : null,
-        tokens: claudeUsageNumber(metrics.usedTokens) ? metrics.usedTokens : null,
+        cost: isValidNonNegativeNumber(metrics.usedCostUsd) ? metrics.usedCostUsd : null,
+        tokens: isValidNonNegativeNumber(metrics.usedTokens) ? metrics.usedTokens : null,
         pending: false,
       }
     : {
@@ -549,8 +554,8 @@ function claudeUsageRollingNumber(container, key, value, format) {
 }
 function syncClaudeUsageMetricItem(tip, view, slot, data, estimated, localLabel, usedKeys) {
   const prefix = `${view.detailKey}:${slot}`;
-  const hasCost = claudeUsageNumber(data.cost);
-  const hasTokens = claudeUsageNumber(data.tokens);
+  const hasCost = isValidNonNegativeNumber(data.cost);
+  const hasTokens = isValidNonNegativeNumber(data.tokens);
   const costText = hasCost ? claudeUsageCompact(data.cost, true) : null;
   const tokenText = hasTokens ? claudeUsageCompact(data.tokens) : null;
   const parts = [costText, tokenText].filter(x => x != null);
@@ -990,7 +995,7 @@ function scheduleClaudeUsageUpdate() {
       ? Object.values(state.details?.value || {}).flatMap(metrics => [metrics?.observedAtMs, metrics?.costObservedAtMs, metrics?.tokensObservedAtMs])
       : []),
   ]
-    .filter(claudeUsageNumber)
+    .filter(isValidNonNegativeNumber)
     .map(at => at + claudeUsageMaxAgeMs)
     .filter(at => at > now);
   // 刷新和 72 小时数据失效分别计时；失败退避不能延长真实数据寿命，窗口到期也不能继续显示旧额度。

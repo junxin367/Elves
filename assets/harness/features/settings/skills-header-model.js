@@ -14,7 +14,6 @@ import {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
-  nativePngIconData,
   shouldApplySnapshotSeq,
 } from "./extension-matrix-model.js";
 
@@ -32,7 +31,6 @@ export {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
-  nativePngIconData,
   shouldApplySnapshotSeq,
 };
 

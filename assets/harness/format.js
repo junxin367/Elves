@@ -84,11 +84,52 @@ export function duration(ms) {
 }
 
 /**
+ * 判断值是否为非负有限安全数字（0 <= value <= Number.MAX_SAFE_INTEGER）。
+ *
  * @param {unknown} value
  * @returns {value is number}
  */
-function isValidNonNegativeNumber(value) {
+export function isValidNonNegativeNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+}
+
+// 用户要求 MCP 与 Skills 分组里的 WSL 企鹅图标与 Open in 的原生 WSL 图标统一；
+// 仅接受后端返回的安全 PNG data URL（与 open-in.js 口径一致），缺失或非法时回退内置矢量图标。
+/**
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function nativePngIconData(value) {
+  return typeof value === "string" && value.length <= 200000 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
+}
+
+/**
+ * 统计目标字符在字符串中出现的次数。
+ *
+ * @param {string} text
+ * @param {string} target
+ * @returns {number}
+ */
+export function countChar(text, target) {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === target) count++;
+  }
+  return count;
+}
+
+/**
+ * 按 32768 字节分块将 Uint8Array 编码为 Base64 字符串，避免大数组展开触发调用栈溢出。
+ *
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+export function encodeBase64Bytes(bytes) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
 }
 
 /**

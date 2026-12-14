@@ -5,6 +5,7 @@
 //    同消息最短唯一展示名消歧、草稿条目规整（含后端严格 4 键序列化）以及 Codex 原生 Mention 去重判定。
 
 import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../../file-reference.js";
+import { countChar } from "../../format.js";
 import { matchesWorkspaceRelativeMentionPath, normalizeMentionPathForCompare } from "../quotes/model.js";
 
 export const MAX_FILE_MENTIONS = 32;
@@ -136,14 +137,6 @@ function findInlineCodeClose(source, startAfterOpen, tickCount) {
     i++;
   }
   return -1;
-}
-
-function countChar(text, target) {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === target) count++;
-  }
-  return count;
 }
 
 function stripTrailingMentionPunctuation(token) {

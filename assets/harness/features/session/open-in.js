@@ -8,6 +8,7 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { getNativeConnectionVersion, getPageLeaving, session, getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { validateRemoteReceipt } from "../../channels.js";
+import { nativePngIconData } from "../../format.js";
 import { reloadThread } from "../../core/actions.js";
 import { api } from "../api.js";
 import { privateInputScope, threadReadOnlyApartFromOwnership } from "./capabilities.js";
@@ -137,7 +138,7 @@ export function applicationIcon(target) {
   };
   // 用户要求所有入口优先使用实际程序原图；项目和文件一级菜单没有目标列表，从当前本机授权取同一 Explorer 图标。
   const installedIcon =
-    nativeIconData(target?.icon) || (id === "fileManager" && workspaceOpenInAvailable() ? nativeIconData(session.openInExplorerIcon) : null);
+    nativePngIconData(target?.icon) || (id === "fileManager" && workspaceOpenInAvailable() ? nativePngIconData(session.openInExplorerIcon) : null);
   if (installedIcon) {
     const image = element("img");
     image.alt = "";
@@ -175,16 +176,12 @@ function normalizeTargets(result, context) {
         seen.add(target.target),
     )
     .map(({ target, label, icon, occupancy }) => {
-      const installedIcon = nativeIconData(icon);
+      const installedIcon = nativePngIconData(icon);
       // 仅实例 CLI 会话入口带会话占用状态；纯 WSL 入口只进入系统终端，不参与会话占用锁定。
       const held = isSessionCliTarget(target) && ["free", "harnessIdle", "harnessBusy", "external"].includes(occupancy) ? occupancy : null;
       return { target, label, ...(installedIcon ? { icon: installedIcon } : {}), ...(held ? { occupancy: held } : {}) };
     });
   return { root: result.root, targets };
-}
-
-function nativeIconData(value) {
-  return typeof value === "string" && value.length <= 200000 && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
 }
 
 function preferenceKey(context, root) {

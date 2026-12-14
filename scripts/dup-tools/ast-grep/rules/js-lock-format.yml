@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39：根层格式化与类型判断工具，唯一实现位于 assets/harness/format.js。
+# ARCH-R26 / ARCH-R39 / ARCH-R45：根层格式化、校验与编码基础工具，唯一实现位于 assets/harness/format.js。
 id: js-lock-format
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(duration|finiteTime|isPlainObject|nonempty|pad2)$
+        regex: ^(bytesToBase64|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|isPlainObject|isValidNonNegativeNumber|nativeIconData|nativePngIconData|nonempty|pad2)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(duration|finiteTime|isPlainObject|nonempty|pad2)$
+        regex: ^(bytesToBase64|claudeUsageNumber|composerMetricsNumber|countChar|countCharInString|duration|encodeBase64Bytes|finiteTime|isPlainObject|isValidNonNegativeNumber|nativeIconData|nativePngIconData|nonempty|pad2)$

@@ -13,6 +13,7 @@ import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards
 import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
+import { isValidNonNegativeNumber } from "../../format.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
 import { closeDateTimePicker } from "../../ui/datetime.js";
@@ -64,7 +65,6 @@ import {
   composerMetricsCompact,
   composerMetricsDetail,
   composerMetricsHasTurn,
-  composerMetricsNumber,
   composerMetricsTimingSummary,
   composerMetricsTurnDuration,
   composerMetricsTurnTimings,
@@ -954,12 +954,12 @@ export function createSessionAuxController({
     const labels = [],
       round = [];
     const speed = value.tokensPerSecond;
-    if (composerMetricsNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
-    if (composerMetricsNumber(value.steps)) round.push(`${value.steps}步`);
-    if (composerMetricsNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
+    if (isValidNonNegativeNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
+    if (isValidNonNegativeNumber(value.steps)) round.push(`${value.steps}步`);
+    if (isValidNonNegativeNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
     if (round.length) labels.push(`本轮 ${round.join(" ")}`);
-    if (composerMetricsNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
-    const cache = composerMetricsNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
+    if (isValidNonNegativeNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
+    const cache = isValidNonNegativeNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
     if (cache) labels.push(cache.label);
     metricsNode.hidden = !labels.length;
     if (metricsNode.hidden) {
@@ -975,7 +975,7 @@ export function createSessionAuxController({
         used.add(k);
         return composerMetricNumber(metricsState, k, amount, fmt);
       };
-      if (composerMetricsNumber(speed)) {
+      if (isValidNonNegativeNumber(speed)) {
         const g = element("span", "composer-metric-group");
         g.append(
           num("speed", speed, v => String(Math.round(v))),
@@ -985,14 +985,14 @@ export function createSessionAuxController({
       }
       if (round.length) {
         const g = element("span", "composer-metric-group", "本轮 ");
-        if (composerMetricsNumber(value.steps)) g.append(num("steps", value.steps), element("span", "", "步"));
-        if (composerMetricsNumber(value.turnTokens)) {
-          if (composerMetricsNumber(value.steps)) g.append(element("span", "", " "));
+        if (isValidNonNegativeNumber(value.steps)) g.append(num("steps", value.steps), element("span", "", "步"));
+        if (isValidNonNegativeNumber(value.turnTokens)) {
+          if (isValidNonNegativeNumber(value.steps)) g.append(element("span", "", " "));
           g.append(num("turnTokens", value.turnTokens, composerMetricsCompact));
         }
         groups.push(g);
       }
-      if (composerMetricsNumber(value.totalTokens)) {
+      if (isValidNonNegativeNumber(value.totalTokens)) {
         const g = element("span", "composer-metric-group", "总 ");
         g.append(num("totalTokens", value.totalTokens, composerMetricsCompact));
         groups.push(g);

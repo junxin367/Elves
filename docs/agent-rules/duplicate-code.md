@@ -61,7 +61,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
 | UI 组件 DOM 辅助 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（同时锁定已删除旧名 `createNode` 防复活） |
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
-| 格式化与类型判断 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2` |
+| 格式化、类型判断、PNG 图标校验、字符计数与 Base64 编码 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
 | UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
 | 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |

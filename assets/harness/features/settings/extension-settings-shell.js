@@ -27,6 +27,7 @@ import { createSegmented } from "../../ui/segmented.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { installRichHoverTooltip } from "../../ui/tooltip.js";
 import { getConnected, session } from "../../core/state.js";
+import { nativePngIconData } from "../../format.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import {
@@ -42,7 +43,6 @@ import {
   instanceColumnWidth,
   instanceDisplayLabel,
   isIconOnlyHeader,
-  nativePngIconData,
   shouldApplySnapshotSeq,
 } from "./extension-matrix-model.js";
 import { subscribeSharedSettings } from "./shared-state.js";

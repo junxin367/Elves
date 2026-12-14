@@ -4,7 +4,7 @@ import { $, element } from "../../ui/dom.js";
 import { HOVER_POPUP_DELAY_MS, composerTooltips, sideTooltipPoint } from "../../ui/tooltip.js";
 import { closePopup } from "../../ui/popup.js";
 import { closeComposerMenus } from "../../core/actions.js";
-import { formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount } from "../../format.js";
+import { formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount, isValidNonNegativeNumber } from "../../format.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, getNativeConnectionVersion, getPageLeaving, session } from "../../core/state.js";
 import { compactionLocked } from "../conversation/compaction.js";
@@ -18,11 +18,8 @@ export let composerMetricsState = null;
 export function setComposerMetricsState(value) {
   return (composerMetricsState = value);
 }
-export function composerMetricsNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
-}
 export function composerMetricsHasTurn(value) {
-  return ["tokensPerSecond", "steps", "turnTokens"].some(key => composerMetricsNumber(value?.[key]));
+  return ["tokensPerSecond", "steps", "turnTokens"].some(key => isValidNonNegativeNumber(value?.[key]));
 }
 // 用户要求（2026-12-09）：「模型耗时」卡片只显示纯耗时数值，不附带括号内的计步或来源说明，避免撑宽卡片或折行。
 export function composerRequestDuration(metrics) {
@@ -48,7 +45,7 @@ function normalizeComposerBilling(value) {
   for (const row of value.rows) {
     if (!kinds.includes(row?.kind) || seen.has(row.kind) || !Number.isSafeInteger(row.tokens) || row.tokens < 0) return null;
     seen.add(row.kind);
-    rows.push({ kind: row.kind, tokens: row.tokens, costUsd: composerMetricsNumber(row.costUsd) ? row.costUsd : null });
+    rows.push({ kind: row.kind, tokens: row.tokens, costUsd: isValidNonNegativeNumber(row.costUsd) ? row.costUsd : null });
   }
   const totalTokens = Number.isSafeInteger(value.totalTokens) && value.totalTokens >= 0 ? value.totalTokens : null;
   const complete = totalTokens != null && rows.reduce((sum, row) => sum + row.tokens, 0) === totalTokens && rows.every(row => row.costUsd != null);
@@ -58,8 +55,8 @@ function normalizeComposerBilling(value) {
       : [],
     rows,
     totalTokens,
-    totalCostUsd: complete && composerMetricsNumber(value.totalCostUsd) ? value.totalCostUsd : null,
-    sessionTotalCostUsd: composerMetricsNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null,
+    totalCostUsd: complete && isValidNonNegativeNumber(value.totalCostUsd) ? value.totalCostUsd : null,
+    sessionTotalCostUsd: isValidNonNegativeNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null,
   };
 }
 export function normalizeComposerMetrics(value, previous = null) {
@@ -90,7 +87,7 @@ export function normalizeComposerMetrics(value, previous = null) {
     "cacheObservedAtMs",
     "cacheTtlMs",
   ])
-    result[key] = composerMetricsNumber(value[key]) && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
+    result[key] = isValidNonNegativeNumber(value[key]) && (key === "requestDurationMs" || Number.isSafeInteger(value[key])) ? value[key] : null;
   // 只恢复能对账的请求速度；旧缓存即使有 tokensPerSecond，也可能来自不完整的可见输出区间。
   const isCodex = result.source === "codex-rollout" || result.source === "codex-side";
   // 代理耗时一直来自上游；旧客户端缓存可能含超时后积压的钩子，只有带往返确认的 v3 才可恢复。
@@ -102,7 +99,7 @@ export function normalizeComposerMetrics(value, previous = null) {
     result.timedRequests > 0 &&
     result.timedOutputTokens != null &&
     (!isCodex || validSource) &&
-    composerMetricsNumber(rate)
+    isValidNonNegativeNumber(rate)
       ? rate
       : null;
   if (result.tokensPerSecond != null && isCodex) {
@@ -115,7 +112,7 @@ export function normalizeComposerMetrics(value, previous = null) {
   // 用户要求（2026-12-10）：保留后端按会话内各有效轮次输出速度算术平均计算出的平均速度与参与轮数（单轮有效时同样显示；排除 0 速度）。
   const avgSpeedTurns = Number.isSafeInteger(value.avgSpeedTurns) && value.avgSpeedTurns > 0 ? value.avgSpeedTurns : null;
   result.avgTokensPerSecond =
-    avgSpeedTurns != null && composerMetricsNumber(value.avgTokensPerSecond) && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
+    avgSpeedTurns != null && isValidNonNegativeNumber(value.avgTokensPerSecond) && value.avgTokensPerSecond > 0 ? value.avgTokensPerSecond : null;
   result.avgSpeedTurns = result.avgTokensPerSecond != null ? avgSpeedTurns : null;
   // 后端瞬态读库失败（如 WAL/SHM 切换瞬间、跨提交放弃或 WSL 探针超时）不等于“已确认无计时”：
   // 仅当后端显式标记 requestTimingUnavailable、同来源同轮次且未发生步数/用量回退时，沿用上次已确认的速度与耗时，
@@ -128,7 +125,7 @@ export function normalizeComposerMetrics(value, previous = null) {
     if (noTurnRewind) {
       if (
         result.tokensPerSecond == null &&
-        composerMetricsNumber(previous.tokensPerSecond) &&
+        isValidNonNegativeNumber(previous.tokensPerSecond) &&
         previous.requestDurationMs > 0 &&
         previous.timedRequests > 0 &&
         previous.timedOutputTokens != null
@@ -137,7 +134,7 @@ export function normalizeComposerMetrics(value, previous = null) {
         result.requestDurationMs = previous.requestDurationMs;
         result.timedRequests = previous.timedRequests;
         result.timedOutputTokens = previous.timedOutputTokens;
-        if (composerMetricsNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
+        if (isValidNonNegativeNumber(previous.avgFirstTokenMs)) result.avgFirstTokenMs = previous.avgFirstTokenMs;
         if (isCodex && previous.requestTimingSource) {
           result.requestTimingSource = previous.requestTimingSource;
           if (previous.requestTimingVersion === 3) result.requestTimingVersion = 3;
@@ -146,7 +143,7 @@ export function normalizeComposerMetrics(value, previous = null) {
       if (
         result.avgTokensPerSecond == null &&
         result.totalIncomplete !== true &&
-        composerMetricsNumber(previous.avgTokensPerSecond) &&
+        isValidNonNegativeNumber(previous.avgTokensPerSecond) &&
         previous.avgTokensPerSecond > 0 &&
         Number.isSafeInteger(previous.avgSpeedTurns) &&
         previous.avgSpeedTurns > 0 &&
@@ -159,7 +156,7 @@ export function normalizeComposerMetrics(value, previous = null) {
       }
     }
   }
-  result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
+  result.cacheHitRate = isValidNonNegativeNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
   // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。
   if (result.billing && (result.totalIncomplete === true || !Number.isSafeInteger(result.totalTokens))) {
@@ -173,7 +170,7 @@ export function normalizeComposerMetrics(value, previous = null) {
     result.billing.sessionTotalCostUsd == null &&
     result.totalIncomplete !== true &&
     previous?.source === result.source &&
-    composerMetricsNumber(previous.billing?.sessionTotalCostUsd) &&
+    isValidNonNegativeNumber(previous.billing?.sessionTotalCostUsd) &&
     Number.isSafeInteger(result.totalTokens) &&
     Number.isSafeInteger(previous.totalTokens) &&
     result.totalTokens >= previous.totalTokens
@@ -199,7 +196,7 @@ export function normalizeComposerMetrics(value, previous = null) {
   }
   // 用户要求（2026-12-09）：尚无数据时不显示统计底栏；仅凭 turnId 不能视为已有数据，
   // 只有实际返回的可展示底栏数值（速度/步数/本轮或累计用量）或明确缺口标记才返回快照。
-  return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
+  return composerMetricsHasTurn(result) || isValidNonNegativeNumber(result.totalTokens) || result.totalIncomplete ? result : null;
 }
 // 用户要求底栏、Token 详情与上下文用量共用统一 Token 简写（k / M / B，至多 1 位小数去尾零，边界自动进位）。
 export function composerMetricsCompact(value) {
@@ -534,10 +531,10 @@ export function composerMetricsTurnDuration(turn, metrics, { running = false, pa
   if (live) {
     const started = passiveRunning ? ts(passiveStartedAtMs, true) : (ts(turn.turnStartedAtMs, true) ?? ts(turn.startedAt));
     if (started != null) return { durationMs: Math.max(now - started, 0), live: true };
-    if (composerMetricsNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+    if (isValidNonNegativeNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
     return null;
   }
-  if (composerMetricsNumber(turn?.durationMs)) return { durationMs: turn.durationMs, live: false };
+  if (isValidNonNegativeNumber(turn?.durationMs)) return { durationMs: turn.durationMs, live: false };
   // 与正文 activityPresentation 一致：终态或已开始输出 final_answer 时优先取精确毫秒起止，
   // 防止 Codex 流式输出 final_answer 期间回跳到滞后的 metrics.durationMs。
   const exactStart = turn ? ts(turn.turnStartedAtMs, true) : null;
@@ -545,7 +542,7 @@ export function composerMetricsTurnDuration(turn, metrics, { running = false, pa
   if (exactStart != null && exactEnd != null && exactEnd >= exactStart) {
     return { durationMs: exactEnd - exactStart, live: false };
   }
-  if (composerMetricsNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+  if (isValidNonNegativeNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
   if (turn) {
     const started = exactStart ?? ts(turn.startedAt);
     const completed = completedAt ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true);
@@ -562,7 +559,7 @@ const composerMetricsUsd = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 function composerMetricsFee(value) {
-  if (!composerMetricsNumber(value)) return "—";
+  if (!isValidNonNegativeNumber(value)) return "—";
   return value > 0 && value < 0.005 ? "<$0.01" : composerMetricsUsd.format(value);
 }
 export function composerMetricsDetail(metrics, timings) {
@@ -588,7 +585,7 @@ export function composerMetricsDetail(metrics, timings) {
   const write = writes.length
     ? {
         tokens: writes.reduce((sum, row) => sum + row.tokens, 0),
-        costUsd: writes.every(row => composerMetricsNumber(row.costUsd)) ? writes.reduce((sum, row) => sum + row.costUsd, 0) : null,
+        costUsd: writes.every(row => isValidNonNegativeNumber(row.costUsd)) ? writes.reduce((sum, row) => sum + row.costUsd, 0) : null,
       }
     : null;
   const read = byKind.get("cacheRead") ?? (metrics.cachedInputTokens === 0 ? { tokens: 0, costUsd: 0 } : null);
@@ -694,17 +691,17 @@ export function composerMetricsTimingSummary(value, { showSnapshot = false, turn
     details = [];
   const detailSpeed = showSnapshot ? value?.tokensPerSecond : null;
   const avgSpeed = showSnapshot ? value?.avgTokensPerSecond : null;
-  const avgSpeedText = composerMetricsNumber(avgSpeed) && avgSpeed > 0 ? `${Math.round(avgSpeed)}tk/s` : null;
+  const avgSpeedText = isValidNonNegativeNumber(avgSpeed) && avgSpeed > 0 ? `${Math.round(avgSpeed)}tk/s` : null;
   // 平均首字优先采用同批已结算多步请求的均值（avgFirstTokenMs），缺失逐笔拆分时回退本轮首字耗时（firstTokenMs）。
-  const avgFirstTokenMs = showSnapshot ? (composerMetricsNumber(value?.avgFirstTokenMs) ? value.avgFirstTokenMs : value?.firstTokenMs) : null;
-  if (composerMetricsNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
-  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
-  if (composerMetricsNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
+  const avgFirstTokenMs = showSnapshot ? (isValidNonNegativeNumber(value?.avgFirstTokenMs) ? value.avgFirstTokenMs : value?.firstTokenMs) : null;
+  if (isValidNonNegativeNumber(avgFirstTokenMs)) timingData.push(["平均首字", formatDurationMs(avgFirstTokenMs)]);
+  if (showSnapshot && isValidNonNegativeNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
+  if (showSnapshot && isValidNonNegativeNumber(value?.cacheHitRate)) timingData.push(["缓存命中", `${Number((value.cacheHitRate * 100).toFixed(1))}%`]);
+  if (isValidNonNegativeNumber(detailSpeed)) timingData.push(["输出速度", `${Math.round(detailSpeed)}tk/s`]);
   if (avgSpeedText) timingData.push(["平均速度", avgSpeedText]);
   // 模型耗时为本轮已配对模型请求的完整耗时总和（含首字，直接作为输出速度分母）；卡片只显示纯耗时数值。
-  const modelDuration = composerMetricsNumber(detailSpeed) && composerRequestDuration(value);
-  const modelDurationDetail = composerMetricsNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
+  const modelDuration = isValidNonNegativeNumber(detailSpeed) && composerRequestDuration(value);
+  const modelDurationDetail = isValidNonNegativeNumber(detailSpeed) ? composerRequestDurationDetail(value) : null;
   if (modelDuration) timingData.push(["模型耗时", modelDuration]);
   if (avgSpeedText) {
     details.push(
@@ -713,9 +710,9 @@ export function composerMetricsTimingSummary(value, { showSnapshot = false, turn
         : `平均速度 ${avgSpeedText}`,
     );
   }
-  if (composerMetricsNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
-  if (showSnapshot && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
-  if (showSnapshot && composerMetricsNumber(value?.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
+  if (isValidNonNegativeNumber(avgFirstTokenMs)) details.push(`平均首字 ${composerMetricsDuration(avgFirstTokenMs)}`);
+  if (showSnapshot && isValidNonNegativeNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
+  if (showSnapshot && isValidNonNegativeNumber(value?.cacheHitRate)) details.push(`缓存命中率 ${Number((value.cacheHitRate * 100).toFixed(1))}%`);
   if (timings?.tool != null) {
     const basis = value?.source === "claude-native" ? "（调用至结果）" : timings.toolObserved ? "（按事件计时）" : "";
     const formatted = formatDurationMs(timings.tool);
@@ -756,12 +753,12 @@ export function renderComposerMetrics() {
     round = [];
   // 未提供的单项不放“—”占位；已有实测值继续完整显示，直到收到可展示的新轮次统计后一并替换。
   const speed = metrics.tokensPerSecond;
-  if (composerMetricsNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
-  if (composerMetricsNumber(metrics.steps)) round.push(`${metrics.steps}步`);
-  if (composerMetricsNumber(metrics.turnTokens)) round.push(composerMetricsCompact(metrics.turnTokens));
+  if (isValidNonNegativeNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
+  if (isValidNonNegativeNumber(metrics.steps)) round.push(`${metrics.steps}步`);
+  if (isValidNonNegativeNumber(metrics.turnTokens)) round.push(composerMetricsCompact(metrics.turnTokens));
   if (round.length) labels.push(`本轮 ${round.join(" ")}`);
-  if (composerMetricsNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
-  const cache = composerMetricsNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
+  if (isValidNonNegativeNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
+  const cache = isValidNonNegativeNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
   if (cache) labels.push(cache.label);
   node.hidden = !labels.length;
   if (node.hidden) {
@@ -778,7 +775,7 @@ export function renderComposerMetrics() {
       used.add(key);
       return composerMetricNumber(state, key, amount, format);
     };
-    if (composerMetricsNumber(speed)) {
+    if (isValidNonNegativeNumber(speed)) {
       const group = element("span", "composer-metric-group");
       group.append(
         number("speed", speed, value => String(Math.round(value))),
@@ -788,14 +785,14 @@ export function renderComposerMetrics() {
     }
     if (round.length) {
       const group = element("span", "composer-metric-group", "本轮 ");
-      if (composerMetricsNumber(metrics.steps)) group.append(number("steps", metrics.steps), element("span", "", "步"));
-      if (composerMetricsNumber(metrics.turnTokens)) {
-        if (composerMetricsNumber(metrics.steps)) group.append(element("span", "", " "));
+      if (isValidNonNegativeNumber(metrics.steps)) group.append(number("steps", metrics.steps), element("span", "", "步"));
+      if (isValidNonNegativeNumber(metrics.turnTokens)) {
+        if (isValidNonNegativeNumber(metrics.steps)) group.append(element("span", "", " "));
         group.append(number("turnTokens", metrics.turnTokens, composerMetricsCompact));
       }
       groups.push(group);
     }
-    if (composerMetricsNumber(value.totalTokens)) {
+    if (isValidNonNegativeNumber(value.totalTokens)) {
       const group = element("span", "composer-metric-group", "总 ");
       group.append(number("totalTokens", value.totalTokens, composerMetricsCompact));
       groups.push(group);

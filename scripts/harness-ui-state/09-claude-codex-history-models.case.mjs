@@ -546,7 +546,6 @@ function createMetricsMock(overrides = {}) {
     composerMetricNumber: v => v || 0,
     composerMetricsCompact: () => null,
     composerMetricsDetail: () => "",
-    composerMetricsNumber: v => v || 0,
     composerMetricsTurnDuration: () => "",
     composerRequestDuration: () => "",
     composerRequestDurationDetail: () => "",

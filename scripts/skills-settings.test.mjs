@@ -17,6 +17,7 @@ import {
   toggleCellCheckbox,
 } from "./extension-settings-test-helper.mjs";
 
+import { nativePngIconData } from "../assets/harness/format.js";
 import {
   SKILL_ICON_ONLY_THRESHOLD,
   bulkToggleTargetInstances,
@@ -31,7 +32,6 @@ import {
   groupInstancesByEnv,
   instanceColumnWidth,
   isIconOnlyHeader,
-  nativePngIconData,
   shouldApplySnapshotSeq,
   validateSkillDraft,
 } from "../assets/harness/features/settings/skills-header-model.js";

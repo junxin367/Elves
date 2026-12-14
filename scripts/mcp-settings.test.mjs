@@ -15,6 +15,7 @@ import {
   toggleCellCheckbox,
 } from "./extension-settings-test-helper.mjs";
 
+import { nativePngIconData } from "../assets/harness/format.js";
 import {
   MCP_ICON_ONLY_THRESHOLD,
   bulkToggleTargetInstances,
@@ -30,7 +31,6 @@ import {
   instanceColumnWidth,
   isIconOnlyHeader,
   maskUrlQuery,
-  nativePngIconData,
   parseArgsText,
   shouldApplySnapshotSeq,
   validateMcpDraft,

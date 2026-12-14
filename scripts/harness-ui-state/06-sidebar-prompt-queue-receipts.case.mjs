@@ -5277,7 +5277,6 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
         composerMetricsCompact: String,
         composerMetricsDetail: () => null,
         composerMetricsHasTurn: () => false,
-        composerMetricsNumber: () => false,
         composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
         composerMetricsTurnDuration: () => null,
         composerMetricsTurnTimings: () => null,

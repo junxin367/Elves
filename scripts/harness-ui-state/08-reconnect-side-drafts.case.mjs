@@ -390,7 +390,6 @@ const PARTIAL_MOCK_DEFAULTS = {
   }),
   instances: () => ({ enabledInstanceIds: () => ["codex:local"], migrateSessionInstances: p => p }),
   metrics: () => ({
-    composerMetricsNumber: () => null,
     composerMetricNumber: () => null,
     tokenCount: v => String(v ?? ""),
   }),

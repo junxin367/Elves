@@ -1,5 +1,6 @@
 import { videoPreviewMarkup } from "./attachments.js";
 import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "./file-reference.js";
+import { countChar } from "./format.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
@@ -280,14 +281,6 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return { path: "", isDirHint: false, isAbsolute: false };
   };
 
-  const countCharInString = (text, target) => {
-    let count = 0;
-    for (let idx = 0; idx < text.length; idx++) {
-      if (text[idx] === target) count++;
-    }
-    return count;
-  };
-
   // 剥离无引号 @path 末尾句末标点与不配对闭合括号，并精确计算消费长度以保留原文标点不丢失。
   const stripTrailingFileMentionPunctuation = rawToken => {
     let result = rawToken;
@@ -306,19 +299,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         continue;
       }
       const last = result[result.length - 1];
-      if (last === ")" && countCharInString(result, ")") > countCharInString(result, "(")) {
+      if (last === ")" && countChar(result, ")") > countChar(result, "(")) {
         result = result.slice(0, -1);
         sawTrailingSlash = false;
         consumedLen = result.length;
         continue;
       }
-      if (last === "]" && countCharInString(result, "]") > countCharInString(result, "[")) {
+      if (last === "]" && countChar(result, "]") > countChar(result, "[")) {
         result = result.slice(0, -1);
         sawTrailingSlash = false;
         consumedLen = result.length;
         continue;
       }
-      if (last === "}" && countCharInString(result, "}") > countCharInString(result, "{")) {
+      if (last === "}" && countChar(result, "}") > countChar(result, "{")) {
         result = result.slice(0, -1);
         sawTrailingSlash = false;
         consumedLen = result.length;

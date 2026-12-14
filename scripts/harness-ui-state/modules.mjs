@@ -462,7 +462,6 @@ const modules = {
       composerMetricNumber: (_s, _k, v, fmt = String) => fmt(v),
       fitContextUsageTip: noop,
       composerMetricsDetail: () => null,
-      composerMetricsNumber: () => false,
       composerMetricsHasTurn: () => false,
       composerMetricsCacheCountdown: () => "",
       composerMetricsTurnTimings: () => null,

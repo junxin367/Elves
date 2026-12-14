@@ -2,6 +2,7 @@
 // 后续在对应端发送时按普通发送流程直接发送或继续排队。
 
 import { attachmentsFromQueuedMessage } from "../../attachments.js";
+import { encodeBase64Bytes } from "../../format.js";
 import { isLocalInput } from "../../local-inputs.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
@@ -90,14 +91,6 @@ function isFileAttachmentEntry(entry) {
 
 function isImageAttachmentEntry(entry) {
   return entry?.kind === "inline" || entry?.kind === "staged-image" || entry?.kind === "remote";
-}
-
-function bytesToBase64(bytes) {
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  }
-  return btoa(binary);
 }
 
 function dataUrlByteSize(dataUrl) {
@@ -228,7 +221,7 @@ async function fallbackOrdinaryDraftFromMessage(message) {
       if (!SUPPORTED_FALLBACK_IMAGE_MIMES.has(mime)) {
         throw notSubmittedError("原排队图片格式不支持本地内联取回，请更新服务后重试");
       }
-      const dataUrl = `data:${mime};base64,${bytesToBase64(new Uint8Array(buffer))}`;
+      const dataUrl = `data:${mime};base64,${encodeBase64Bytes(new Uint8Array(buffer))}`;
       attachments.push({
         kind: "inline",
         name: entry.name || "image.png",

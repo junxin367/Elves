@@ -1,4 +1,5 @@
 // 用户要求图片、文件和文件夹可拖入/粘贴到编辑框；这里只读取浏览器在该次用户操作中授予的对象，不解析文字路径。
+import { encodeBase64Bytes } from "./format.js";
 import { validateLocalInputs } from "./local-inputs.js";
 
 const MAX_ROOTS = 16,
@@ -31,12 +32,6 @@ export function captureTransferInputs(transfer) {
     }
     return result;
   });
-}
-
-function base64(bytes) {
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 32768) binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-  return btoa(binary);
 }
 
 export async function readTransferInputs(captured, { isImageFile = () => false, isCurrent = () => true, forDesktop = false, forStaged = forDesktop } = {}) {
@@ -96,7 +91,7 @@ export async function readTransferInputs(captured, { isImageFile = () => false, 
     if (bytes.length !== file.size || total + bytes.length > MAX_BYTES) throw new Error("附件内容已变化或文件和文件夹总大小超过 12 MiB");
     total += bytes.length;
     input.size += bytes.length;
-    input.files.push({ path, data: base64(bytes) });
+    input.files.push({ path, data: encodeBase64Bytes(bytes) });
   }
   function relative(parent, name) {
     const path = parent ? `${parent}/${component(name)}` : component(name);

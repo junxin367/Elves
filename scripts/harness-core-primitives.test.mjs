@@ -3695,3 +3695,64 @@ test("[ARCH-R26] 前端统一小工具单源语义契约（format / ui/dom / ui/
   assert.equal(capsMod.utf8ByteLength(null), 0);
   assert.equal(transcriptMod.textFromParts([{ type: "text", text: "a" }, { type: "image" }, { type: "text", text: "b" }]), "a\nb");
 });
+
+test("[ARCH-R45] format.js 唯一实现直接单测（isValidNonNegativeNumber / nativePngIconData / countChar / encodeBase64Bytes）", async () => {
+  const { isValidNonNegativeNumber, nativePngIconData, countChar, encodeBase64Bytes } = await import("../assets/harness/format.js");
+
+  // 1. isValidNonNegativeNumber：0、正整数、小数与 MAX_SAFE_INTEGER 为合法；负数、非有限数、超安全整数与非数字类型均拒绝
+  for (const valid of [0, -0, 1, 0.5, 123456.789, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(isValidNonNegativeNumber(valid), true, `expected valid: ${String(valid)}`);
+  }
+  for (const invalid of [
+    -0.0001,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    "0",
+    "1",
+    true,
+    false,
+    null,
+    undefined,
+    {},
+    [],
+  ]) {
+    assert.equal(isValidNonNegativeNumber(invalid), false, `expected invalid: ${String(invalid)}`);
+  }
+
+  // 2. nativePngIconData：合法 PNG base64 data URL 返回原值；长度超过 200000、非 PNG MIME、非法字符或非字符串返回 null
+  const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB=";
+  assert.equal(nativePngIconData(validPng), validPng);
+  const boundaryPng = `data:image/png;base64,${"A".repeat(200000 - "data:image/png;base64,".length)}`;
+  assert.equal(boundaryPng.length, 200000);
+  assert.equal(nativePngIconData(boundaryPng), boundaryPng);
+  assert.equal(nativePngIconData(`${boundaryPng}A`), null);
+  for (const invalid of [
+    "",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+    "data:image/jpeg;base64,AAAA",
+    "data:image/png;base64,invalid!char",
+    "data:image/png;base64,AAA===",
+    "javascript:alert(1)",
+    null,
+    undefined,
+    123,
+  ]) {
+    assert.equal(nativePngIconData(invalid), null);
+  }
+
+  // 3. countChar：空串、单字符命中、多处命中与未命中
+  assert.equal(countChar("", ")"), 0);
+  assert.equal(countChar("src/(a)/(b))", ")"), 3);
+  assert.equal(countChar("src/(a)/(b))", "("), 2);
+  assert.equal(countChar("hello", "z"), 0);
+
+  // 4. encodeBase64Bytes：空字节、常规 ASCII/二进制以及跨 32768 字节分块的大数组编码
+  assert.equal(encodeBase64Bytes(new Uint8Array(0)), "");
+  assert.equal(encodeBase64Bytes(new TextEncoder().encode("Elves-R45")), Buffer.from("Elves-R45").toString("base64"));
+  const multiChunk = new Uint8Array(0x8000 * 2 + 17);
+  for (let i = 0; i < multiChunk.length; i++) multiChunk[i] = i & 0xff;
+  assert.equal(encodeBase64Bytes(multiChunk), Buffer.from(multiChunk).toString("base64"));
+});
