@@ -1,0 +1,15 @@
+id: js-lock-ui-file-icons
+valid:
+  - 'import { workspaceFileIconKind } from "./ui/file-icons.js";'
+  - 'const kind = workspaceFileIconKind("src/main.rs");'
+  - 'function workspaceFileIconKindLabel(kind) { return kind; }'
+  - 'export { workspaceFileIconKindLabel } from "./other.js";'
+invalid:
+  - 'function workspaceFileIconKind(path) { return path; }'
+  - 'export const workspaceFileIconKind = path => path;'
+  - 'const fileIconKind = path => path;'
+  - 'function fileIconKind(path) { return path; }'
+  - 'export { workspaceFileIconKind } from "./ui/file-icons.js";'
+  - 'export { resolveKind as workspaceFileIconKind };'
+  - 'export { resolveKind as fileIconKind };'
+  - 'export { resolveKind as workspaceFileIconKind } from "./ui/file-icons.js";'

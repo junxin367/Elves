@@ -1,7 +1,7 @@
 // 后台任务详情和新标签页。只接受所属标签的会话身份；页面关闭或隐藏只取消读取，不停止任务。
 import { createButton, setButtonLabel, setButtonLoading } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
-import { element, button } from "./ui/dom.js";
+import { element, button, createSkeletonBox } from "./ui/dom.js";
 import { copyText } from "./ui/clipboard.js";
 import {
   acquireWorkspaceInertLock,
@@ -76,15 +76,6 @@ function makeTaskSkelLine(kind, width) {
   node.setAttribute("aria-hidden", "true");
   return node;
 }
-function makeTaskSkelBox(width, height, extra = "") {
-  const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
-  if (node.style) {
-    node.style.width = width;
-    if (height) node.style.height = height;
-  }
-  node.setAttribute("aria-hidden", "true");
-  return node;
-}
 function createTaskDetailSkeleton() {
   // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次读取任务详情使用整行整块纯骨架，不显示重复的“正在读取…”文字；
   // 骨架节点全部使用独立 task-detail-skeleton-* 类名，不复用正式详情语义类名以免影响查询与状态判定。
@@ -96,18 +87,18 @@ function createTaskDetailSkeleton() {
   name.append(makeTaskSkelLine("h2", "76%"));
   const meta = element("div", "task-detail-skeleton-meta");
   const factsWrap = element("div", "task-detail-skeleton-facts");
-  factsWrap.append(makeTaskSkelBox("52px", "13px"), makeTaskSkelBox("36px", "13px"), makeTaskSkelBox("104px", "13px"));
+  factsWrap.append(createSkeletonBox("52px", "13px"), createSkeletonBox("36px", "13px"), createSkeletonBox("104px", "13px"));
   const actWrap = element("div", "task-detail-skeleton-action");
-  actWrap.append(makeTaskSkelBox("94px", "", "ui-skel--ctrl"));
+  actWrap.append(createSkeletonBox("94px", "", "ui-skel--ctrl"));
   meta.append(factsWrap, actWrap);
   sum.append(name, meta);
   const viewer = element("div", "task-detail-skeleton-viewer");
   const toolbar = element("div", "task-detail-skeleton-toolbar");
   const tabs = element("div", "task-detail-skeleton-tabs");
-  tabs.append(makeTaskSkelBox("36px", "13px"), makeTaskSkelBox("36px", "13px"));
-  toolbar.append(tabs, makeTaskSkelBox("48px", "20px"));
+  tabs.append(createSkeletonBox("36px", "13px"), createSkeletonBox("36px", "13px"));
+  toolbar.append(tabs, createSkeletonBox("48px", "20px"));
   const pre = element("div", "task-detail-skeleton-pre");
-  for (const w of ["82%", "64%", "91%", "54%"]) pre.append(makeTaskSkelBox(w, "12px"));
+  for (const w of ["82%", "64%", "91%", "54%"]) pre.append(createSkeletonBox(w, "12px"));
   viewer.append(toolbar, pre);
   root.append(sum, viewer);
   return root;
@@ -545,9 +536,9 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
       const card = element("div", "task-record-skeleton");
       card.setAttribute("aria-hidden", "true");
       const titleLine = element("div", "task-record-skeleton-title");
-      titleLine.append(makeTaskSkelBox("14px", "14px"), makeTaskSkelBox(width, "13px"));
+      titleLine.append(createSkeletonBox("14px", "14px"), createSkeletonBox(width, "13px"));
       const factsLine = element("div", "task-record-skeleton-facts");
-      factsLine.append(makeTaskSkelBox("42px", "11px"), makeTaskSkelBox("28px", "11px"), makeTaskSkelBox("58px", "11px"));
+      factsLine.append(createSkeletonBox("42px", "11px"), createSkeletonBox("28px", "11px"), createSkeletonBox("58px", "11px"));
       card.append(titleLine, factsLine);
       body.append(card);
     }

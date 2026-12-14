@@ -6,7 +6,7 @@
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { createCheckbox } from "../../ui/checkbox.js";
-import { button, element } from "../../ui/dom.js";
+import { button, createSkeletonBox, element } from "../../ui/dom.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { createActionInput, createTextInput } from "../../ui/input.js";
@@ -394,16 +394,6 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
     node.setAttribute("aria-hidden", "true");
     return node;
   };
-  const makeSkelCtrl = (width = "100%", height = "") => {
-    const node = element("span", "ui-skel ui-skel--ctrl");
-    if (node.style) {
-      node.style.width = width;
-      node.style.display = "block";
-      if (height) node.style.height = height;
-    }
-    node.setAttribute("aria-hidden", "true");
-    return node;
-  };
   const skeletonForm = element("div", "instance-api-skeleton-form");
   skeletonForm.setAttribute("aria-hidden", "true");
   const skelName = element("div", "instance-api-field");
@@ -411,7 +401,7 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
   skelNameLabel.append(makeSkelLine("40px"));
   const skelNameErr = element("p", "instance-api-field-error is-reserved");
   skelNameErr.hidden = true;
-  skelName.append(skelNameLabel, makeSkelCtrl(), skelNameErr);
+  skelName.append(skelNameLabel, createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }), skelNameErr);
   const skelConn = element("div", "instance-api-connection-grid");
   for (const w of ["82px", "56px"]) {
     const col = element("div", "instance-api-field");
@@ -419,12 +409,12 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
     rowLabel.append(makeSkelLine(w));
     const colErr = element("p", "instance-api-field-error is-reserved");
     colErr.hidden = true;
-    col.append(rowLabel, makeSkelCtrl(), colErr);
+    col.append(rowLabel, createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }), colErr);
     skelConn.append(col);
   }
   const skelModelSection = element("section", "instance-api-model-section");
   const skelModelHead = element("div", "instance-api-heading-skeleton");
-  skelModelHead.append(makeSkelLine("64px"), makeSkelCtrl("76px", "36px"));
+  skelModelHead.append(makeSkelLine("64px"), createSkeletonBox("76px", "36px", "ui-skel--ctrl", { display: "block" }));
   const skelTable = element("div", "instance-api-skeleton-table");
   const skelHeaderRow = element("div", "instance-api-skeleton-row");
   for (const w of ["66px", "76px", "62px"]) skelHeaderRow.append(makeSkelLine(w));
@@ -432,7 +422,11 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
   const skeletonRowCount = isClaude ? 4 : 3;
   for (let i = 0; i < skeletonRowCount; i++) {
     const r = element("div", "instance-api-skeleton-row");
-    r.append(makeSkelCtrl(), makeSkelCtrl(), makeSkelCtrl());
+    r.append(
+      createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }),
+      createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }),
+      createSkeletonBox("100%", "", "ui-skel--ctrl", { display: "block" }),
+    );
     skelTable.append(r);
   }
   const skelModelErr = element("p", "instance-api-field-error is-reserved");

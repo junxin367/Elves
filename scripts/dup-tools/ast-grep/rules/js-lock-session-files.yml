@@ -1,4 +1,4 @@
-# ARCH-R45：工作区文件列表合法性校验与列表行右键/长按菜单手势绑定，唯一实现位于 assets/harness/session-files.js。
+# ARCH-R45：工作区文件列表合法性校验、列表行右键/长按菜单手势绑定与语法高亮块注释扫描，唯一实现位于 assets/harness/session-files.js。
 id: js-lock-session-files
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(isValidWorkspaceFileList|bindWorkspaceContextMenuGesture)$
+        regex: ^(isValidWorkspaceFileList|bindWorkspaceContextMenuGesture|scanBlockCommentSegment)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(isValidWorkspaceFileList|bindWorkspaceContextMenuGesture)$
+        regex: ^(isValidWorkspaceFileList|bindWorkspaceContextMenuGesture|scanBlockCommentSegment)$

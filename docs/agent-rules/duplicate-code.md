@@ -102,7 +102,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | MCP 与 Skills 设置页外壳 | `js-lock-extension-settings-shell` | `assets/harness/features/settings/extension-settings-shell.js`：`bumpHotCacheEpoch`、`clearHotCache`、`createExtensionHotCacheStore`、`currentScopeKey`、`ensureModuleCacheSubscription`、`formatSyncReportSuffix`、`isPauseWriteError`、`mountExtensionMatrixSettings`、`readHotCache`、`renderEnvGroupIcon`、`startOrJoinSharedRead`、`writeHotCache` |
 | MCP 与 Skills 弹窗公共组件与字段工具 | `js-lock-extension-modals-common` | `assets/harness/features/settings/extension-modals-common.js`：`bindInputValue`、`clearFieldError`、`createDynamicError`、`createExtensionAsyncDetailModal`、`createExtensionFormModal`、`createExtensionImportModal`、`createFieldSlot`、`createImportSelectionCheckbox`、`createInstanceSourceChips`、`createReservedError`、`createTargetInstancesField`、`initialEnabledInstanceSet`、`normalizeReturnFocus`、`serializeDraftSignature`、`setDynamicError` |
 | 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
-| UI 组件 DOM 辅助与元素 CSS 像素值读取 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`readCssPx`、`setAttr`（同时锁定已删除旧名 `createNode`、`readWorkspaceCssPx` 防复活） |
+| UI 组件 DOM 辅助、骨架块构造与元素 CSS 像素值读取 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`createSkeletonBox`、`element`、`mergeClassList`、`normalizeSize`、`readCssPx`、`setAttr`（同时锁定已删除旧名 `createNode`、`makeSkelBox`、`makeSkelCtrl`、`makeSkeletonBox`、`makeTaskSkelBox`、`readWorkspaceCssPx`、`skelBox` 防复活） |
 | 弹出层坐标、键盘右键判定与菜单选项基础展示签名 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`buildPopupChoiceBaseSignature`、`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
 | 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
@@ -152,7 +152,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 实例 API 模型映射行 1m 后缀剥离与归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow` |
 | 会话面板回底实时流委托、不支持降级返回与队列回执收口 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`、`applyQueueReceiptSettlement`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
 | 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
-| 工作区文件列表结构校验与列表行右键/长按菜单手势绑定 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList`、`bindWorkspaceContextMenuGesture`（`cancelPress` 因 `assets/harness/session-menu.js` 仍有不同语义的同名函数暂不纳入全仓禁用正则） |
+| 工作区文件列表结构校验、列表行右键/长按菜单手势绑定与语法高亮块注释扫描 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList`、`bindWorkspaceContextMenuGesture`、`scanBlockCommentSegment`（`cancelPress` 因 `assets/harness/session-menu.js` 仍有不同语义的同名函数暂不纳入全仓禁用正则） |
 | 审批面板提问提交按钮定位、步进提交与索引激活 | `js-lock-approval-deck-render` | `assets/harness/features/approval-deck-render.js`：`activateApprovalRequestIndex`、`commitApprovalQuestionStep`、`findQuestionSubmitButton`（同时锁定已删除旧名 `getCardSubmitButton` 防复活） |
 | 定时任务加载失败状态渲染 | `js-lock-scheduled-tasks` | `assets/harness/features/scheduled-tasks.js`：`renderScheduledTasksLoadError` |
 | 活跃面板实时流存储初始化确保 | `js-lock-live-ingest` | `assets/harness/features/conversation/live-ingest.js`：`ensureActivePaneLiveStore` |
@@ -171,6 +171,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 会话前台读取请求上下文、连接代次与授权一致性校验 | `js-lock-session-reader` | `assets/harness/features/conversation/session-reader.js`：`isForegroundReadCurrent`（旧局部名 `isCurrent` / `stillValid` 因表外模块存在不同语义同名定义暂不纳入全仓禁用正则） |
 | Antigravity 备选通道降级状态构造与 stderr 凭据脱敏边界扫描 | `rust-lock-antigravity-usage` | `crates/elves-harness/src/antigravity/usage.rs`：`record_secondary_channel_degraded`、`scan_redaction_bare_value_end`、`scan_spaced_secret_token_end` |
 | Claude 用量账号标识哈希映射 | `rust-lock-claude-usage` | `crates/elves-harness/src/claude_usage.rs`：`account_scope_from_value` |
+| 工作区文件图标类型推导 | `js-lock-ui-file-icons` | `assets/harness/ui/file-icons.js`：`workspaceFileIconKind`（同时锁定已删除旧名 `fileIconKind` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

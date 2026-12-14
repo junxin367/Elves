@@ -15,6 +15,7 @@ import {
 } from "../../assets/harness/features/conversation/session-model.js";
 import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
 import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../../assets/harness/ui/dom.js";
+import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 import {
   blockF5Shortcut,
   installInputModalityAndF5Guards,
@@ -2282,17 +2283,30 @@ const modules = {
   ],
   dom: [
     "ui/dom.js",
-    () => ({
-      $: () => null,
-      element: () => ({}),
-      button: noop,
-      mergeClassList,
-      setAttr,
-      normalizeSize,
-      readCssPx,
-    }),
+    () => {
+      const api = {
+        $: () => null,
+        element: () => ({}),
+        button: noop,
+        mergeClassList,
+        setAttr,
+        normalizeSize,
+        readCssPx,
+        createSkeletonBox(width = "", height = "", extraClass = "", { display = "" } = {}) {
+          const node = api.element("span", extraClass ? `ui-skel ${extraClass}` : "ui-skel");
+          if (node?.style) {
+            if (width) node.style.width = width;
+            if (height) node.style.height = height;
+            if (display) node.style.display = display;
+          }
+          if (typeof node?.setAttribute === "function") node.setAttribute("aria-hidden", "true");
+          return node;
+        },
+      };
+      return api;
+    },
   ],
-  fileIcons: ["ui/file-icons.js", () => ({ applyWorkspaceFileIcon: noop })],
+  fileIcons: ["ui/file-icons.js", () => ({ applyWorkspaceFileIcon: noop, workspaceFileIconKind })],
   icons: [
     "ui/icons.js",
     () => ({

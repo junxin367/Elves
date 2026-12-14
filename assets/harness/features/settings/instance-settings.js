@@ -4,7 +4,7 @@
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
-import { button, element } from "../../ui/dom.js";
+import { button, createSkeletonBox, element } from "../../ui/dom.js";
 import { confirmAction, createModalDialog, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { applyTextInput, createSearchInput, createUnitInput } from "../../ui/input.js";
@@ -438,15 +438,6 @@ export function mountInstanceSettingsPage({
     node.setAttribute("aria-hidden", "true");
     return node;
   }
-  function skelBox(width, height, extra = "") {
-    const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
-    if (node.style) {
-      node.style.width = width;
-      if (height) node.style.height = height;
-    }
-    node.setAttribute("aria-hidden", "true");
-    return node;
-  }
 
   // 主视图容器与本机独立 API 设置页容器互斥显示，避免破坏外层设置页滚动与页签结构。
   const mainView = element("div", "instance-settings-main-view");
@@ -806,7 +797,7 @@ export function mountInstanceSettingsPage({
       if (!record && (loading || detecting) && !message) {
         identityRow.hidden = false;
         identityLabel.replaceChildren(skelLine("title", "60px"));
-        identityValue.replaceChildren(skelBox("138px", "14px"), skelBox("42px", "20px", "ui-skel--pill"));
+        identityValue.replaceChildren(createSkeletonBox("138px", "14px"), createSkeletonBox("42px", "20px", "ui-skel--pill"));
         return;
       }
       identityRow.hidden = true;
@@ -2199,26 +2190,26 @@ export function mountInstanceSettingsPage({
         if (spec.sub) copy.append(skelLine("sub", spec.sub));
         const right =
           spec.kind === "switch"
-            ? skelBox("34px", "20px", "ui-skel--switch")
+            ? createSkeletonBox("34px", "20px", "ui-skel--switch")
             : spec.kind === "version"
               ? (() => {
                   const wrap = element("span", "instance-version-control");
-                  wrap.append(skelBox("62px", "14px"), skelBox("78px", "28px"));
+                  wrap.append(createSkeletonBox("62px", "14px"), createSkeletonBox("78px", "28px"));
                   return wrap;
                 })()
               : spec.kind === "path"
                 ? (() => {
                     const wrap = element("span", "instance-path-control");
-                    wrap.append(skelBox("200px", "28px"), skelBox("32px", "32px"));
+                    wrap.append(createSkeletonBox("200px", "28px"), createSkeletonBox("32px", "32px"));
                     return wrap;
                   })()
                 : spec.kind === "readonly"
                   ? (() => {
                       const wrap = element("span", "instance-setting-readonly-value");
-                      wrap.append(skelBox(spec.ctrl || "48px", "14px"));
+                      wrap.append(createSkeletonBox(spec.ctrl || "48px", "14px"));
                       return wrap;
                     })()
-                  : skelBox(spec.ctrl || "120px", "", "ui-skel--ctrl");
+                  : createSkeletonBox(spec.ctrl || "120px", "", "ui-skel--ctrl");
         row.append(copy, right);
         card.append(row);
       }
@@ -2242,7 +2233,7 @@ export function mountInstanceSettingsPage({
     if (["skills", "mcp"].includes(name)) {
       const searchSkel = element("div", "instance-settings-search-skeleton");
       searchSkel.setAttribute("aria-hidden", "true");
-      searchSkel.append(skelBox("240px", "", "ui-skel--ctrl"));
+      searchSkel.append(createSkeletonBox("240px", "", "ui-skel--ctrl"));
       content.append(searchSkel);
     }
     appendSkeletonCard(["skills", "mcp"].includes(name) ? "" : "76px", [

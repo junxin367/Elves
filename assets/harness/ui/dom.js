@@ -41,3 +41,13 @@ export function readCssPx(node, prop, fallback) {
   const computedNum = Number.parseFloat(computedRaw);
   return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
 }
+export function createSkeletonBox(width = "", height = "", extraClass = "", { display = "" } = {}) {
+  const node = element("span", extraClass ? `ui-skel ${extraClass}` : "ui-skel");
+  if (node.style) {
+    if (width) node.style.width = width;
+    if (height) node.style.height = height;
+    if (display) node.style.display = display;
+  }
+  node.setAttribute("aria-hidden", "true");
+  return node;
+}

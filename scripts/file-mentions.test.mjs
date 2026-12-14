@@ -1640,6 +1640,71 @@ test("[ARCH-R45 单元测试] session-files.js::isValidWorkspaceFileList 覆盖�
   );
 });
 
+test("[ARCH-R45 单元测试] session-files.js::scanBlockCommentSegment 覆盖续行/新起、偏移与状态更新边界", async () => {
+  const dom = createMiniDom();
+  const globals = createMiniDomGlobals(dom);
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { scanBlockCommentSegment } = await loader.importModule("session-files.js");
+      const cases = [
+        {
+          name: "续行未闭合保持 blockComment=true",
+          source: "still comment",
+          index: 0,
+          searchFrom: 0,
+          initial: true,
+          expected: { text: "still comment", nextIndex: 13, closed: false },
+          afterState: true,
+        },
+        {
+          name: "续行首字符即 */ 立即闭合",
+          source: "*/ const x = 1;",
+          index: 0,
+          searchFrom: 0,
+          initial: true,
+          expected: { text: "*/", nextIndex: 2, closed: true },
+          afterState: false,
+        },
+        {
+          name: "新起 /*/ 因 searchFrom=index+2 不误判闭合",
+          source: "/*/ still open",
+          index: 0,
+          searchFrom: 2,
+          initial: false,
+          expected: { text: "/*/ still open", nextIndex: 14, closed: false },
+          afterState: true,
+        },
+        {
+          name: "新起单行闭合 /**/ 与行中偏移",
+          source: "x + /* mid */ + y",
+          index: 4,
+          searchFrom: 6,
+          initial: false,
+          expected: { text: "/* mid */", nextIndex: 13, closed: true },
+          afterState: false,
+        },
+        {
+          name: "新起最短空块注释 /**/",
+          source: "/**/z",
+          index: 0,
+          searchFrom: 2,
+          initial: false,
+          expected: { text: "/**/", nextIndex: 4, closed: true },
+          afterState: false,
+        },
+      ];
+      for (const item of cases) {
+        const state = { blockComment: item.initial };
+        const result = scanBlockCommentSegment(item.source, item.index, item.searchFrom, state);
+        assert.deepEqual(result, item.expected, item.name);
+        assert.equal(state.blockComment, item.afterState, item.name);
+      }
+    },
+    { globals },
+  );
+});
+
 test("[ARCH-R45 单元测试] approval-deck-render.js::findQuestionSubmitButton / commitApprovalQuestionStep / activateApprovalRequestIndex", async () => {
   const { activateApprovalRequestIndex, commitApprovalQuestionStep, findQuestionSubmitButton } = await import(
     "../assets/harness/features/approval-deck-render.js"

@@ -2,7 +2,7 @@
 // 只接受所属主会话身份；页面关闭、切换或隐藏只取消读取，绝不借用新会话身份，也不修改现有只读子智能体详情页。
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
-import { element } from "./ui/dom.js";
+import { createSkeletonBox, element } from "./ui/dom.js";
 import { prefersReducedMotion } from "./ui/motion.js";
 import {
   MOBILE_SCREEN_ENTER_FALLBACK_MS,
@@ -76,16 +76,6 @@ function reconcileChildren(parent, desired) {
     const current = parent.children[index] || null;
     if (current !== next) parent.insertBefore(next, current);
   }
-}
-
-function makeSkeletonBox(width, height) {
-  const node = element("span", "ui-skel");
-  if (node.style) {
-    node.style.width = width;
-    node.style.height = height;
-  }
-  node.setAttribute("aria-hidden", "true");
-  return node;
 }
 
 export function mountSubagentsView(
@@ -218,9 +208,9 @@ export function mountSubagentsView(
     list.setAttribute("aria-hidden", "true");
     for (const width of ["62%", "48%", "70%", "54%"]) {
       const row = element("div", "subagents-skeleton-row");
-      const statusBox = makeSkeletonBox("54px", "11px");
+      const statusBox = createSkeletonBox("54px", "11px");
       if (statusBox.style) statusBox.style.marginInlineStart = "auto";
-      row.append(makeSkeletonBox("16px", "16px"), makeSkeletonBox(width, "13px"), statusBox);
+      row.append(createSkeletonBox("16px", "16px"), createSkeletonBox(width, "13px"), statusBox);
       list.append(row);
     }
     body.replaceChildren(list);

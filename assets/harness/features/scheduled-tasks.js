@@ -7,7 +7,7 @@ import { createBadge, setBadgeVariant } from "../ui/badge.js";
 import { createButton, setButtonLoading } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeInvalid, setDateTimePresets, setDateTimeValue } from "../ui/datetime.js";
 import { confirmAction } from "../ui/dialog.js";
-import { button, element } from "../ui/dom.js";
+import { button, createSkeletonBox, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createSearchInput, createTextarea, createTextInput } from "../ui/input.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
@@ -2094,28 +2094,19 @@ export function mountScheduledTasksPage(root) {
       node.setAttribute("aria-hidden", "true");
       return node;
     };
-    const makeSkelBox = (width, height, extra = "") => {
-      const node = element("span", `ui-skel${extra ? ` ${extra}` : ""}`);
-      if (node.style) {
-        node.style.width = width;
-        node.style.height = height;
-      }
-      node.setAttribute("aria-hidden", "true");
-      return node;
-    };
     taskNodes.clear();
     const rows = ["42%", "36%", "46%"].map(titleWidth => {
       const row = element("article", "scheduled-row scheduled-row-skeleton");
       row.setAttribute("aria-hidden", "true");
       const head = element("div", "scheduled-row-head");
       const rowTitle = element("div", "scheduled-row-title");
-      rowTitle.append(makeSkelBox("24px", "24px"), makeSkelLine("title", titleWidth), makeSkelBox("56px", "22px", "ui-skel--pill"));
+      rowTitle.append(createSkeletonBox("24px", "24px"), makeSkelLine("title", titleWidth), createSkeletonBox("56px", "22px", "ui-skel--pill"));
       const controls = element("div", "scheduled-row-actions");
       controls.append(
-        makeSkelBox("60px", "32px"),
-        makeSkelBox("34px", "20px", "ui-skel--switch"),
-        makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
-        makeSkelBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
+        createSkeletonBox("60px", "32px"),
+        createSkeletonBox("34px", "20px", "ui-skel--switch"),
+        createSkeletonBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
+        createSkeletonBox("var(--control-icon-size, 32px)", "var(--control-icon-size, 32px)"),
       );
       head.append(rowTitle, controls);
       const body = element("div", "scheduled-row-body");

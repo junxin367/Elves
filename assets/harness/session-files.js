@@ -4,7 +4,7 @@ import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
 import { createSearchInput } from "./ui/input.js";
 import { icon } from "./ui/icons.js";
-import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
+import { applyWorkspaceFileIcon, workspaceFileIconKind } from "./ui/file-icons.js";
 import { activePopup, cancelPendingPopup, closePopup, pendingPopup } from "./ui/popup.js";
 import {
   acquireWorkspaceInertLock,
@@ -685,34 +685,6 @@ const sortedFiles = files => [...(files || [])].sort(fileSort);
 // OPT-018：统一识别标签页/独立预览窗/移动端共享的 Markdown 文件扩展名，供默认预览、切换按钮、语言归类与行号回退共用。
 const markdownFilePattern = /\.(?:md|mdx|markdown|mdown|mkd)$/iu;
 export const isMarkdownFilePath = path => markdownFilePattern.test(String(path ?? ""));
-// 旧分类继续用于语法高亮；文件图标使用 ui/file-icons.js，避免新增媒体类型改变语言识别。
-const fileIconKind = path => {
-  const name = fileName(path).toLowerCase(),
-    lower = path.toLowerCase();
-  if (name === "package.json" || name === "tsconfig.json" || name === "cargo.toml") return "package";
-  if (name === "package-lock.json" || name === "pnpm-lock.yaml" || name === "yarn.lock" || name === "cargo.lock") return "lock";
-  if (name === "dockerfile" || name.startsWith(".dockerfile")) return "docker";
-  if (name === ".gitignore" || name === ".gitattributes" || name === ".editorconfig") return "git";
-  if (isMarkdownFilePath(lower) || /\.(?:rst|txt|log|docx?|odt|pdf)$/u.test(lower)) return "document";
-  if (/\.(?:xlsx?|xlsm|xltx|ods|csv|tsv)$/u.test(lower)) return "spreadsheet";
-  if (/\.(?:pptx?)$/u.test(lower)) return "presentation";
-  if (/\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/u.test(lower)) return "image";
-  if (/\.(?:css|scss|sass|less|styl)$/u.test(lower)) return "style";
-  if (/\.(?:html?|xhtml)$/u.test(lower)) return "html";
-  if (/\.(?:js|jsx|mjs|cjs)$/u.test(lower)) return "javascript";
-  if (/\.(?:ts|tsx)$/u.test(lower)) return "typescript";
-  if (/\.(?:vue|svelte|astro)$/u.test(lower)) return "component";
-  if (/\.json$/u.test(lower)) return "json";
-  if (/\.(?:ya?ml|toml|ini|conf|config|properties|env)$/u.test(lower)) return "config";
-  if (/\.(?:rs)$/u.test(lower)) return "rust";
-  if (/\.(?:py)$/u.test(lower)) return "python";
-  if (/\.(?:java|kt|kts)$/u.test(lower)) return "java";
-  if (/\.(?:go)$/u.test(lower)) return "go";
-  if (/\.(?:c|h|cc|cpp|hpp|cs|swift)$/u.test(lower)) return "native";
-  if (/\.(?:sh|bash|zsh|ps1|bat|cmd)$/u.test(lower)) return "shell";
-  if (/\.(?:sql|graphql|gql|proto)$/u.test(lower)) return "data";
-  return "file";
-};
 const syntaxKeywords = {
   java: "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while record sealed permits var yield".split(
     " ",
@@ -760,8 +732,12 @@ const syntaxTypes = {
 const syntaxLiterals = new Set(["true", "false", "null", "undefined", "None", "True", "False", "nil", "Some", "Ok", "Err"]);
 const syntaxHashCommentLanguages = new Set(["python", "shell"]);
 function syntaxLanguage(path) {
-  const kind = fileIconKind(path);
-  return kind === "component" ? "javascript" : kind;
+  // 复用 ui/file-icons.js::workspaceFileIconKind 作为唯一扩展名分类真源；
+  // 仅保留语法高亮特有映射（component → javascript、普通 .json → json），不改变媒体图标分类与语言识别。
+  const kind = workspaceFileIconKind(path);
+  if (kind === "component") return "javascript";
+  if (kind === "config" && /\.json$/iu.test(String(path ?? ""))) return "json";
+  return kind;
 }
 function syntaxSet(language, table) {
   return new Set(table[language] || []);
@@ -775,6 +751,15 @@ function syntaxQuoteEnd(source, start, quote) {
     if (source.startsWith(quote, index)) return index + quote.length;
   }
   return -1;
+}
+export function scanBlockCommentSegment(source, index, searchFrom, state) {
+  const end = source.indexOf("*/", searchFrom);
+  if (end < 0) {
+    state.blockComment = true;
+    return { text: source.slice(index), nextIndex: source.length, closed: false };
+  }
+  state.blockComment = false;
+  return { text: source.slice(index, end + 2), nextIndex: end + 2, closed: true };
 }
 function highlightSourceLine(source, language, state) {
   const fragment = document.createDocumentFragment();
@@ -795,14 +780,10 @@ function highlightSourceLine(source, language, state) {
   };
   while (index < source.length) {
     if (state.blockComment) {
-      const end = source.indexOf("*/", index);
-      if (end < 0) {
-        appendToken("comment", source.slice(index));
-        return fragment;
-      }
-      appendToken("comment", source.slice(index, end + 2));
-      state.blockComment = false;
-      index = end + 2;
+      const segment = scanBlockCommentSegment(source, index, index, state);
+      appendToken("comment", segment.text);
+      if (!segment.closed) return fragment;
+      index = segment.nextIndex;
       continue;
     }
     if (state.quote) {
@@ -817,14 +798,10 @@ function highlightSourceLine(source, language, state) {
       continue;
     }
     if (source.startsWith("/*", index)) {
-      const end = source.indexOf("*/", index + 2);
-      if (end < 0) {
-        state.blockComment = true;
-        appendToken("comment", source.slice(index));
-        return fragment;
-      }
-      appendToken("comment", source.slice(index, end + 2));
-      index = end + 2;
+      const segment = scanBlockCommentSegment(source, index, index + 2, state);
+      appendToken("comment", segment.text);
+      if (!segment.closed) return fragment;
+      index = segment.nextIndex;
       continue;
     }
     if (source.startsWith("//", index) || source.startsWith("<!--", index) || (syntaxHashCommentLanguages.has(language) && source[index] === "#")) {
