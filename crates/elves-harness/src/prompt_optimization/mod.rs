@@ -149,14 +149,6 @@ fn target_transport_label(target: &Target) -> &'static str {
     }
 }
 
-fn valid_instance_id_format(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 160
-        && id.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b":_-".contains(&byte)
-        })
-}
-
 pub(crate) fn validate_settings(
     value: &Value,
     require_model: bool,
@@ -169,7 +161,7 @@ pub(crate) fn validate_settings(
     settings.style = settings.style.trim().to_owned();
 
     // 用户要求仅开放 Codex 与 Claude 两个支持独立修改系统提示词的实例，明确拒绝 Antigravity 及其他实例。
-    if !valid_instance_id_format(&settings.instance_id)
+    if !elves_core::is_ascii_token(&settings.instance_id, 160, true, b":-_")
         || (settings.instance_id != DEFAULT_INSTANCE_ID
             && !settings.instance_id.starts_with("claude:"))
     {

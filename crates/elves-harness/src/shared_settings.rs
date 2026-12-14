@@ -65,14 +65,6 @@ pub(super) fn defaults() -> Value {
     })
 }
 
-fn valid_shared_setting_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 160
-        && id.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b":-_".contains(&byte)
-        })
-}
-
 fn valid_text(value: &Value, limit: usize) -> bool {
     value
         .as_str()
@@ -120,9 +112,9 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         }
         if !value[key].as_object().is_some_and(|entries| {
             entries.len() <= 128
-                && entries
-                    .iter()
-                    .all(|(id, value)| valid_shared_setting_id(id) && value.is_boolean())
+                && entries.iter().all(|(id, value)| {
+                    elves_core::is_ascii_token(id, 160, true, b":-_") && value.is_boolean()
+                })
         }) {
             return Err(invalid());
         }
@@ -134,9 +126,10 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         && !filter.as_array().is_some_and(|ids| {
             !ids.is_empty()
                 && ids.len() <= 128
-                && ids
-                    .iter()
-                    .all(|id| id.as_str().is_some_and(valid_shared_setting_id))
+                && ids.iter().all(|id| {
+                    id.as_str()
+                        .is_some_and(|id| elves_core::is_ascii_token(id, 160, true, b":-_"))
+                })
         })
     {
         return Err(invalid());
@@ -172,7 +165,7 @@ fn validate(value: &Value) -> Result<(), ApiError> {
     if !value["newChat"].as_object().is_some_and(|instances| {
         instances.len() <= 128
             && instances.iter().all(|(id, choice)| {
-                valid_shared_setting_id(id)
+                elves_core::is_ascii_token(id, 160, true, b":-_")
                     && choice.as_object().is_some_and(|fields| {
                         fields.len() <= 3
                             && fields.iter().all(|(key, value)| match key.as_str() {

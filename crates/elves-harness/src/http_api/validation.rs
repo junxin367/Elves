@@ -3,13 +3,9 @@ use super::*;
 pub(crate) const MAX_NOTIFICATION_SEQUENCE: u64 = 9_007_199_254_740_991;
 
 pub(crate) fn notification_epoch(value: &Value) -> Option<&str> {
-    value.as_str().filter(|epoch| {
-        !epoch.is_empty()
-            && epoch.len() <= 120
-            && epoch
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    })
+    value
+        .as_str()
+        .filter(|epoch| elves_core::is_ascii_token(epoch, 120, false, b"_-"))
 }
 
 pub(crate) fn notification_sequence(value: &Value) -> Option<u64> {
@@ -19,13 +15,9 @@ pub(crate) fn notification_sequence(value: &Value) -> Option<u64> {
 }
 
 pub(crate) fn notification_thread_id(value: &Value) -> Option<&str> {
-    value.as_str().filter(|id| {
-        !id.is_empty()
-            && id.len() <= 120
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    })
+    value
+        .as_str()
+        .filter(|id| elves_core::is_ascii_token(id, 120, false, b"_-"))
 }
 
 pub(crate) fn parse_enabled_instance_ids(payload: &Value) -> Result<Option<Vec<String>>, ApiError> {
@@ -266,12 +258,7 @@ pub(crate) fn prompt_optimization_request_id(
     device_id: &str,
     request_id: &str,
 ) -> Result<String, ApiError> {
-    if request_id.is_empty()
-        || request_id.len() > 100
-        || !request_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
+    if !elves_core::is_ascii_token(request_id, 100, false, b"-") {
         return Err(ApiError::new(400, "提示词优化请求 ID 无效"));
     }
     Ok(elves_core::sha256_hex(format!(
@@ -390,13 +377,8 @@ pub(crate) fn validate_fast_payload(action: &str, payload: &Value) -> Result<(),
     }
     // 新建页只读取模型能力，不伪造会话 ID；写入必须使用原生会话身份，和 native requiredId 保持一致。
     if object.get("threadId").is_some_and(|id| {
-        id.as_str().is_none_or(|id| {
-            id.is_empty()
-                || id.len() > 120
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        })
+        id.as_str()
+            .is_none_or(|id| !elves_core::is_ascii_token(id, 120, false, b"_-"))
     }) || action == "setFast" && !object.contains_key("threadId")
     {
         return Err(ApiError::new(400, "Fast 会话 ID 无效"));
@@ -461,26 +443,19 @@ pub(crate) fn validate_goal_composer_payload(
     }) {
         return Err(ApiError::new(400, "目标提交包含不支持的字段"));
     }
-    let valid_id = |value: &str| {
-        !value.is_empty()
-            && value.len() <= 120
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    };
     if action == "setGoal" {
         if object
             .get("threadId")
             .and_then(Value::as_str)
-            .is_none_or(|id| !valid_id(id))
+            .is_none_or(|id| !elves_core::is_ascii_token(id, 120, false, b"_-"))
         {
             return Err(ApiError::new(400, "会话 ID 无效"));
         }
     } else if object.get("projectId").is_some_and(|value| {
         !value.is_null()
-            && value
-                .as_str()
-                .is_none_or(|id| !id.is_empty() && !valid_id(id))
+            && value.as_str().is_none_or(|id| {
+                !id.is_empty() && !elves_core::is_ascii_token(id, 120, false, b"_-")
+            })
     }) {
         return Err(ApiError::new(400, "项目 ID 无效"));
     }
@@ -565,12 +540,7 @@ pub(crate) fn validate_goal_update_payload(payload: &Value) -> Result<(), ApiErr
         .get("threadId")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::new(400, "会话 ID 无效"))?;
-    if thread_id.is_empty()
-        || thread_id.len() > 120
-        || !thread_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+    if !elves_core::is_ascii_token(thread_id, 120, false, b"_-") {
         return Err(ApiError::new(400, "会话 ID 无效"));
     }
     let objective = object
@@ -871,12 +841,7 @@ pub(crate) fn validate_queued_action_payload(
             .get(*field)
             .and_then(Value::as_str)
             .ok_or_else(|| ApiError::new(400, "队列消息身份无效"))?;
-        if id.is_empty()
-            || id.len() > 120
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+        if !elves_core::is_ascii_token(id, 120, false, b"_-") {
             return Err(ApiError::new(400, "队列消息身份无效"));
         }
     }
@@ -901,11 +866,7 @@ pub(crate) fn validate_queued_action_payload(
                 let id = value
                     .as_str()
                     .ok_or_else(|| ApiError::new(400, "队列消息身份无效"))?;
-                if id.is_empty()
-                    || id.len() > 120
-                    || !id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                if !elves_core::is_ascii_token(id, 120, false, b"_-")
                     || !seen.insert(id.to_string())
                 {
                     return Err(ApiError::new(400, "队列消息身份无效"));

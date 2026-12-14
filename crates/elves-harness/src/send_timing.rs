@@ -887,13 +887,7 @@ fn truncate_token(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-fn valid_timing_token(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'@' | b'/')
-        })
-}
+const TIMING_TOKEN_EXTRA: &[u8] = b"-_:.@/";
 
 fn bounded_u64(value: &Value, max: u64) -> Option<u64> {
     value.as_u64().filter(|v| *v <= max)
@@ -910,7 +904,7 @@ fn sanitize_client_report(
     let request_id = obj
         .get("requestId")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 100))
+        .filter(|s| elves_core::is_ascii_token(s, 100, false, TIMING_TOKEN_EXTRA))
         .ok_or_else(|| ApiError::new(400, "缺少有效的 requestId"))?;
     let action = obj
         .get("action")
@@ -951,21 +945,21 @@ fn sanitize_client_report(
     if let Some(instance_id) = obj
         .get("instanceId")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 160))
+        .filter(|s| elves_core::is_ascii_token(s, 160, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("instanceId".into(), json!(instance_id));
     }
     if let Some(thread_id) = obj
         .get("threadId")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 160))
+        .filter(|s| elves_core::is_ascii_token(s, 160, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("threadId".into(), json!(thread_id));
     }
     if let Some(turn_id) = obj
         .get("turnId")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 160))
+        .filter(|s| elves_core::is_ascii_token(s, 160, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("turnId".into(), json!(turn_id));
     }
@@ -973,7 +967,7 @@ fn sanitize_client_report(
         if let Some(value) = obj
             .get(field)
             .and_then(Value::as_str)
-            .filter(|s| valid_timing_token(s, 160))
+            .filter(|s| elves_core::is_ascii_token(s, 160, false, TIMING_TOKEN_EXTRA))
         {
             detail.insert(field.into(), json!(value));
         }
@@ -995,21 +989,21 @@ fn sanitize_client_report(
     if let Some(model) = obj
         .get("model")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 128))
+        .filter(|s| elves_core::is_ascii_token(s, 128, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("model".into(), json!(model));
     }
     if let Some(effort) = obj
         .get("reasoningEffort")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 64))
+        .filter(|s| elves_core::is_ascii_token(s, 64, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("reasoningEffort".into(), json!(effort));
     }
     if let Some(mode) = obj
         .get("permissionMode")
         .and_then(Value::as_str)
-        .filter(|s| valid_timing_token(s, 64))
+        .filter(|s| elves_core::is_ascii_token(s, 64, false, TIMING_TOKEN_EXTRA))
     {
         detail.insert("permissionMode".into(), json!(mode));
     }

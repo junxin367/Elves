@@ -456,7 +456,10 @@ pub(crate) fn build_wsl_graceful_command(
     config.validate()?;
     anyhow::ensure!(!config.is_local(), "仅 WSL 实例使用 WSL 优雅退出包装命令");
     anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-    anyhow::ensure!(valid_env_value(token), "WSL 命令跟踪标记无效");
+    anyhow::ensure!(
+        elves_core::is_ascii_token(token, 128, false, b"-_."),
+        "WSL 命令跟踪标记无效"
+    );
     let wrapper = match home_mode {
         CliHomeMode::UserHome => WSL_GRACEFUL_WRAPPER_SCRIPT,
         CliHomeMode::IsolatedNoMcp => WSL_ISOLATED_GRACEFUL_WRAPPER_SCRIPT,
@@ -487,14 +490,6 @@ fn valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn valid_env_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 /// 构造按唯一环境变量在目标 WSL 内精准执行 `SIGTERM -> SIGKILL` 清理的轻量命令。
 pub(crate) fn build_wsl_env_cleanup_command(
     distribution: &str,
@@ -507,7 +502,7 @@ pub(crate) fn build_wsl_env_cleanup_command(
         !distribution.is_empty()
             && !user.is_empty()
             && valid_env_key(env_key)
-            && valid_env_value(env_value),
+            && elves_core::is_ascii_token(env_value, 128, false, b"-_."),
         "WSL 进程清理参数无效"
     );
     let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
@@ -822,7 +817,11 @@ impl WslCommandDropGuard {
 
 /// Tokio 运行时关闭或无运行时环境下的同步快速 Linux 侧 token 清理兜底（严格无窗口、有界等待不阻塞退出）。
 fn run_wsl_token_cleanup_sync(distribution: &str, user: &str, token: &str) {
-    if !cfg!(windows) || distribution.is_empty() || user.is_empty() || !valid_env_value(token) {
+    if !cfg!(windows)
+        || distribution.is_empty()
+        || user.is_empty()
+        || !elves_core::is_ascii_token(token, 128, false, b"-_.")
+    {
         return;
     }
     let mut cmd = crate::process::hidden_command("wsl.exe");

@@ -612,12 +612,7 @@ impl ConnectionDiagnosticContext {
             .map(|item| item.split_once('=').unwrap_or((item, "")))
             .filter_map(|(name, value)| (name == "diag").then_some(value));
         let request_id = values.next()?;
-        if values.next().is_some()
-            || !(1..=80).contains(&request_id.len())
-            || !request_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+        if values.next().is_some() || !elves_core::is_ascii_token(request_id, 80, false, b"_-") {
             return None;
         }
         Some(Self {

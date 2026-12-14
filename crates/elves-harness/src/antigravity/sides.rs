@@ -664,14 +664,6 @@ pub(super) fn extract_user_item_text(item: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn validate_view_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 120
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 impl Antigravity {
     /// 实时扫描目标实例与工作区最新本地 Skills，拼装侧边系统边界与最新技能清单提示词（不阻塞异步运行时）。
     pub(super) async fn resolve_side_system_prompt(
@@ -1754,7 +1746,7 @@ impl Antigravity {
             .ok_or_else(|| error(400, "缺少侧边会话 ID"))?;
         let view_id = payload["viewId"]
             .as_str()
-            .filter(|s| validate_view_id(s))
+            .filter(|s| elves_core::is_ascii_token(s, 120, false, b"_-"))
             .ok_or_else(|| error(400, "侧边查看视图标识无效"))?;
         let sequence = payload["sequence"]
             .as_u64()

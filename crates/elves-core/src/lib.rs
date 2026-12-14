@@ -276,6 +276,21 @@ pub fn is_hex_len(value: &str, len: usize, lowercase_only: bool) -> bool {
         }
 }
 
+/// 判断字符串是否为非空、字节长度不超过 `max_len` 的 ASCII 令牌：
+/// - `lowercase_only` 为 `true` 时仅允许 `a..=z`、`0..=9` 及 `extra` 中的字节；
+/// - `lowercase_only` 为 `false` 时允许 `a..=z`、`A..=Z`、`0..=9` 及 `extra` 中的字节。
+pub fn is_ascii_token(value: &str, max_len: usize, lowercase_only: bool, extra: &[u8]) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value.bytes().all(|b| {
+            if lowercase_only {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || extra.contains(&b)
+            } else {
+                b.is_ascii_alphanumeric() || extra.contains(&b)
+            }
+        })
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -300,7 +315,7 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
-        is_canonical_uuid, is_file_locked_error, is_hex_len, is_link_metadata,
+        is_ascii_token, is_canonical_uuid, is_file_locked_error, is_hex_len, is_link_metadata,
         metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64,
         read_non_link_metadata, rfc3339_field_ms, sha256_hex, strip_verbatim_prefix,
         truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
@@ -1109,6 +1124,87 @@ mod common_util_tests {
             assert!(!is_hex_len("0123456789abcdeg", 16, lowercase_only));
             assert!(!is_hex_len("0123456789abcdeG", 16, lowercase_only));
             assert!(!is_hex_len("0123456789abcde-", 16, lowercase_only));
+        }
+    }
+
+    #[test]
+    fn is_ascii_token_checks_length_case_mode_extra_bytes_and_rejects_invalid() {
+        // 空串与 max_len == 0 始终拒绝
+        for lowercase_only in [true, false] {
+            assert!(!is_ascii_token("", 0, lowercase_only, b"_-"));
+            assert!(!is_ascii_token("", 120, lowercase_only, b"_-"));
+            assert!(!is_ascii_token("a", 0, lowercase_only, b"_-"));
+        }
+
+        // 长度边界：恰好 max_len 接受，max_len + 1 拒绝
+        let len_64 = "a".repeat(64);
+        let len_65 = "a".repeat(65);
+        let len_120 = "a".repeat(120);
+        let len_121 = "a".repeat(121);
+        let len_160 = "a".repeat(160);
+        let len_161 = "a".repeat(161);
+        for lowercase_only in [true, false] {
+            assert!(is_ascii_token(&len_64, 64, lowercase_only, b"_-"));
+            assert!(!is_ascii_token(&len_65, 64, lowercase_only, b"_-"));
+            assert!(is_ascii_token(&len_120, 120, lowercase_only, b"_-"));
+            assert!(!is_ascii_token(&len_121, 120, lowercase_only, b"_-"));
+            assert!(is_ascii_token(&len_160, 160, lowercase_only, b":-_"));
+            assert!(!is_ascii_token(&len_161, 160, lowercase_only, b":-_"));
+        }
+
+        // lowercase_only 区分大小写：纯小写与数字双模式通过，大写仅 lowercase_only == false 通过
+        assert!(is_ascii_token("abc019_-", 32, true, b"_-"));
+        assert!(is_ascii_token("abc019_-", 32, false, b"_-"));
+        assert!(!is_ascii_token("Abc019_-", 32, true, b"_-"));
+        assert!(is_ascii_token("Abc019_-", 32, false, b"_-"));
+        assert!(!is_ascii_token("Z", 32, true, b""));
+        assert!(is_ascii_token("Z", 32, false, b""));
+
+        // extra 字节集命中与拒绝（覆盖全部调用方字符集）
+        assert!(is_ascii_token("plain123", 32, false, b""));
+        assert!(!is_ascii_token("plain-123", 32, false, b""));
+        assert!(is_ascii_token("req-123", 100, false, b"-"));
+        assert!(!is_ascii_token("req_123", 100, false, b"-"));
+        assert!(is_ascii_token("thread_123-abc", 120, false, b"_-"));
+        assert!(!is_ascii_token("thread.123", 120, false, b"_-"));
+        assert!(is_ascii_token("v1.2_3-rc", 128, false, b"-_."));
+        assert!(!is_ascii_token("v1:2", 128, false, b"-_."));
+        assert!(is_ascii_token("claude:wsl-ubuntu_1", 160, true, b":-_"));
+        assert!(!is_ascii_token("Claude:wsl-ubuntu_1", 160, true, b":-_"));
+        assert!(!is_ascii_token("claude:wsl.ubuntu", 160, true, b":-_"));
+        assert!(is_ascii_token(
+            "model/v1.2@prod:run_1-a",
+            160,
+            false,
+            b"-_:.@/"
+        ));
+        assert!(!is_ascii_token("model/v1.2?x=1", 160, false, b"-_:.@/"));
+
+        // 非 ASCII、控制字符、空白字符均拒绝（即使总字节长度小于 max_len）
+        for invalid in [
+            "token with space",
+            " leading",
+            "trailing ",
+            "line\nbreak",
+            "line\rbreak",
+            "tab\tchar",
+            "null\0byte",
+            "ctrl\x1fchar",
+            "del\x7fchar",
+            "中文token",
+            "emoji😀id",
+            "café",
+            "a\\b",
+            "a;b",
+        ] {
+            assert!(
+                !is_ascii_token(invalid, 160, false, b"-_:.@/"),
+                "expected {invalid:?} to be rejected (lowercase_only=false)"
+            );
+            assert!(
+                !is_ascii_token(invalid, 160, true, b"-_:.@/"),
+                "expected {invalid:?} to be rejected (lowercase_only=true)"
+            );
         }
     }
 }

@@ -7,21 +7,15 @@ use serde_json::{Value, json};
 // ID 最长 13（前缀）+36（主会话 UUID）+1（分隔符）+64（原生 ID）=114 字符，
 // 保持在网页关联会话的 120 字符限制内；修改时须同步核对 app.js 的 claudeThreadId 和 Python valid_id。
 const PREFIX: &str = "claude-agent-";
-
-pub(super) fn valid_native_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+const MAX_NATIVE_ID_LEN: usize = 64;
 
 pub(super) fn parse_id(id: &str) -> Option<(String, &str)> {
     let value = id.strip_prefix(PREFIX)?;
     let (parent, agent) = value.split_at_checked(36)?;
     let agent = agent.strip_prefix('-')?;
-    (uuid::Uuid::parse_str(parent).is_ok() && valid_native_id(agent))
-        .then(|| (format!("claude-{parent}"), agent))
+    (uuid::Uuid::parse_str(parent).is_ok()
+        && elves_core::is_ascii_token(agent, MAX_NATIVE_ID_LEN, false, b"_-"))
+    .then(|| (format!("claude-{parent}"), agent))
 }
 
 pub(super) fn id(parent: &str, agent: &str) -> String {
@@ -36,7 +30,7 @@ pub(super) fn decorate_turns(parent: &str, turns: &mut [Value]) {
         for item in turn["items"].as_array_mut().into_iter().flatten() {
             if let Some(agent) = elves_protocol_types::ItemRef::new(item)
                 .claude_agent_id()
-                .filter(|id| valid_native_id(id))
+                .filter(|id| elves_core::is_ascii_token(id, MAX_NATIVE_ID_LEN, false, b"_-"))
             {
                 item["agentThreadId"] = json!(id(parent, agent));
             }
@@ -50,7 +44,10 @@ pub(super) fn observe_result(turn: &mut Value, frame: &Value) {
     let Some(items) = turn["items"].as_array_mut() else {
         return;
     };
-    if let Some(agent) = result["agentId"].as_str().filter(|id| valid_native_id(id)) {
+    if let Some(agent) = result["agentId"]
+        .as_str()
+        .filter(|id| elves_core::is_ascii_token(id, MAX_NATIVE_ID_LEN, false, b"_-"))
+    {
         for block in frame["message"]["content"].as_array().into_iter().flatten() {
             if block["type"] != "tool_result" {
                 continue;
@@ -80,7 +77,7 @@ pub(super) fn observe_notification(turns: &mut [Value], frame: &Value) -> bool {
     let notification = &frame["nativeAgentNotification"];
     let Some(agent) = notification["agentId"]
         .as_str()
-        .filter(|id| valid_native_id(id))
+        .filter(|id| elves_core::is_ascii_token(id, MAX_NATIVE_ID_LEN, false, b"_-"))
     else {
         return false;
     };
@@ -143,7 +140,7 @@ impl Claude {
         {
             let agent = raw["nativeId"]
                 .as_str()
-                .filter(|id| valid_native_id(id))
+                .filter(|id| elves_core::is_ascii_token(id, MAX_NATIVE_ID_LEN, false, b"_-"))
                 .context("Claude 原生子代理身份无效")?;
             let mut item = raw.clone();
             item["id"] = json!(id(parent, agent));
@@ -176,7 +173,9 @@ impl Claude {
             .await?;
         let agent = &result["agent"];
         anyhow::ensure!(
-            agent["nativeId"].as_str().is_some_and(valid_native_id),
+            agent["nativeId"]
+                .as_str()
+                .is_some_and(|id| elves_core::is_ascii_token(id, MAX_NATIVE_ID_LEN, false, b"_-")),
             "Claude 子代理详情格式无效"
         );
         let subagent_active = agent["status"] == "active";
