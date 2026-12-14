@@ -5087,3 +5087,115 @@ test("Claude 压缩已受理后不按等待时长提示，真实未知仍可重�
     { globals: { Date: FakeDate } },
   );
 });
+
+test("[ARCH-R45 r45-23-1] metrics.js::renderMetricsIntoNode 表驱动校验主/侧边渲染参数与空态/计时器边界", async () => {
+  const timers = new Map();
+  let nextTimer = 1;
+  let tooltipOpen = true;
+  let cleared = 0;
+  const makeNode = (tag, cls = "", txt = "") => {
+    const attrs = new Map();
+    const el = {
+      tag,
+      className: cls,
+      textContent: txt,
+      hidden: false,
+      isConnected: true,
+      dataset: {},
+      children: [],
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      append(...items) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items) {
+        this.children = [...items];
+      },
+    };
+    return el;
+  };
+  const tooltipOverride = {
+    HOVER_POPUP_DELAY_MS: 300,
+    sideTooltipPoint: () => null,
+    composerTooltips: {
+      clearContent: () => {
+        cleared += 1;
+      },
+      setHooks: noop,
+      update: noop,
+      isOpen: () => tooltipOpen,
+      reposition: noop,
+    },
+  };
+  await withHarnessMocks(
+    mockModules(["popup", "coreActions", "paneRegistry", "coreState", "compaction", "capabilities", "instances", "threadCache"], {
+      dom: { element: makeNode },
+      tooltip: tooltipOverride,
+    }),
+    async loader => {
+      const { renderMetricsIntoNode } = await loader.importModule("features/composer/metrics.js");
+      const now = Date.now();
+      const turn = { id: "t-1", status: "inProgress", turnStartedAtMs: now - 3000, items: [] };
+      const sampleValue = {
+        source: "codex-rollout",
+        turnId: "t-1",
+        tokensPerSecond: 36,
+        steps: 2,
+        turnTokens: 800,
+        totalTokens: 2400,
+        cacheExpiresAtMs: now + 90_000,
+        cacheExpirySource: "response",
+      };
+      const cases = [
+        { name: "空态清空主面板 overflow 并隐藏", value: null, initOverflow: true, withMsgVer: false, online: true, expectHidden: true, expectTimer: false },
+        { name: "主面板在线带版本缓存与回调", value: sampleValue, initOverflow: false, withMsgVer: true, online: true, expectHidden: false, expectTimer: true },
+        {
+          name: "侧边离线无版本缓存不启定时器",
+          value: sampleValue,
+          initOverflow: false,
+          withMsgVer: false,
+          online: false,
+          expectHidden: false,
+          expectTimer: false,
+        },
+      ];
+      for (const entry of cases) {
+        const node = makeNode("div");
+        if (entry.initOverflow) node.dataset.overflow = "true";
+        const state = { key: "k-1", value: entry.value };
+        let afterCalls = 0;
+        renderMetricsIntoNode(node, state, {
+          getLatestTurn: () => turn,
+          getTurnById: id => (id === "t-1" ? turn : null),
+          ...(entry.withMsgVer ? { getMessageVersion: () => 7, onAfterRender: () => (afterCalls += 1) } : {}),
+          getThread: () => ({ id: "th-1" }),
+          isRunning: () => true,
+          isCompactionLocked: () => false,
+          isStateActive: current => current === state,
+          isOnline: () => entry.online,
+          canLiveTick: () => true,
+          getContextKey: () => "k-1",
+        });
+        assert.equal(node.hidden, entry.expectHidden, entry.name);
+        if (entry.initOverflow) assert.equal(Object.hasOwn(node.dataset, "overflow"), false, entry.name);
+        assert.equal(state.durationTimer != null, entry.expectTimer, entry.name);
+        assert.equal(state.cacheTimer != null, entry.expectTimer, entry.name);
+        assert.equal(afterCalls, entry.withMsgVer ? 1 : 0, entry.name);
+        assert.equal(state.timingMessageVersion, entry.withMsgVer ? 7 : undefined, entry.name);
+        if (!entry.expectHidden) assert.match(node.children[3].getAttribute("aria-label") || "", /按响应缓存明细估算/, entry.name);
+      }
+      assert.equal(cleared, 1);
+    },
+    {
+      globals: {
+        matchMedia: () => ({ matches: true }),
+        setTimeout: (fn, ms) => {
+          const id = nextTimer++;
+          timers.set(id, { fn, ms });
+          return id;
+        },
+        clearTimeout: id => timers.delete(id),
+      },
+    },
+  );
+});

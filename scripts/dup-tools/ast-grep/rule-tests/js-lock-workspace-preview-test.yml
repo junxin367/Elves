@@ -1,0 +1,14 @@
+id: js-lock-workspace-preview
+valid:
+  - 'import { openImagePreviewDialog } from "../../workspace-preview.js";'
+  - 'openImagePreviewDialog({ trigger: link, image, src: source });'
+  - 'const helper = { previewImage() {} };'
+  - 'function openImagePreviewDialogState() {}'
+  - 'export { openImagePreviewDialogState } from "./other.js";'
+invalid:
+  - 'function openImagePreviewDialog(options) {}'
+  - 'function previewImage(link, image) {}'
+  - 'export const openImagePreviewDialog = options => null;'
+  - 'export { openImagePreviewDialog } from "./workspace-preview.js";'
+  - 'export { showPreview as openImagePreviewDialog };'
+  - 'export { showPreview as previewImage } from "./other.js";'

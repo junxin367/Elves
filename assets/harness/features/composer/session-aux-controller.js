@@ -13,11 +13,10 @@ import { ACTION_GUARD_CODES, canScheduleMessage } from "../../core/action-guards
 import { getConnected, getNativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
-import { isValidNonNegativeNumber, parseDateTimeLocalInputMs } from "../../format.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
 import { closeDateTimePicker } from "../../ui/datetime.js";
-import { confirmAction, createModalDialog } from "../../ui/dialog.js";
+import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
@@ -39,7 +38,7 @@ import { antigravityThreadId, backendConnected, claudeThreadId, conversationBack
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
-import { buildSchedulePresets, fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs, minScheduledAtMs } from "./composer-rules.js";
+import { fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs, minScheduledAtMs } from "./composer-rules.js";
 import { creationProject } from "./creation-state.js";
 import { recoverFailedInput } from "./draft-restore.js";
 import {
@@ -52,19 +51,10 @@ import {
   recoveryGeneration,
   storeDraft,
 } from "./drafts.js";
-import {
-  composerMetricNumber,
-  composerMetricsCacheCountdown,
-  composerMetricsCompact,
-  composerMetricsDetail,
-  composerMetricsHasTurn,
-  composerMetricsTimingSummary,
-  composerMetricsTurnDuration,
-  composerMetricsTurnTimings,
-  normalizeComposerMetrics,
-} from "./metrics.js";
+import { composerMetricsHasTurn, normalizeComposerMetrics, renderMetricsIntoNode } from "./metrics.js";
 import { ensureScheduledPromptSpacing, focusPromptEditor, promptPlainText, promptSelection, writePromptContent } from "./prompt-editor.js";
 import {
+  createScheduledMessageDialog,
   getScheduledMessageDialog,
   openScheduledMessagePicker as openFullSchedulePicker,
   reloadScheduledMessages,
@@ -174,108 +164,6 @@ export function createSessionAuxController({
     return sessionDateTimeModulePromise;
   }
 
-  function ensureSessionScheduleDialog(dt) {
-    if (scheduleDialog?.isConnected) return scheduleDialog;
-    const { createDateTimePicker, setDateTimeInvalid } = dt;
-    let pickerInput = null;
-    const errorEl = element("p", "scheduled-send-error");
-    errorEl.setAttribute("role", "status");
-    errorEl.setAttribute("aria-live", "polite");
-    const modal = createModalDialog({
-      title: "定时发送",
-      className: "scheduled-send-dialog",
-      headClassName: "scheduled-send-heading",
-      bodyClassName: "scheduled-send-body",
-      footClassName: "scheduled-send-actions",
-      closeLabel: "关闭定时发送设置",
-      closeOnBackdrop: false,
-      removeOnClose: false,
-      closeMenusOnOpen: false,
-      onRequestClose: () => closeSessionScheduleDialog(),
-      onClose: () => {
-        closeDateTimePicker({ restoreFocus: false, revert: false });
-        errorEl.textContent = "";
-        if (pickerInput) setDateTimeInvalid(pickerInput, false);
-        const restore = scheduleDialogRestorePrompt ? scheduleDialogPromptSelection : null;
-        scheduleDialogPromptSelection = null;
-        scheduleDialogRestorePrompt = false;
-        // 确认保存定时发送时主动展开编辑区（user-edit）并还原选区；取消关闭走 passive-restore，不抢审批紧凑框焦点
-        focusPromptEditor(prompt, {
-          intent: restore ? "user-edit" : "passive-restore",
-          selection: restore,
-          canTakeFocus,
-        });
-        return true;
-      },
-    });
-    const { dialog, body, foot } = modal;
-    const field = element("div", "scheduled-send-field");
-    field.append(element("span", "scheduled-send-label", "发送时间"));
-    pickerInput = createDateTimePicker({
-      label: "发送时间",
-      mode: "datetime",
-      size: "md",
-      className: "scheduled-send-input",
-      presets: buildSchedulePresets(),
-      onChange: () => {
-        errorEl.textContent = "";
-        setDateTimeInvalid(pickerInput, false);
-      },
-    });
-    field.append(pickerInput);
-    const hint = element("p", "scheduled-send-hint", "可设置当前时间起未来 24 小时内的时间");
-    const cancelBtn = createButton({
-      label: "取消",
-      accessibleLabel: "取消定时发送设置",
-      variant: "text",
-      onClick: () => closeSessionScheduleDialog(),
-    });
-    const confirmBtn = createButton({
-      label: "确定",
-      accessibleLabel: "确认定时发送时间",
-      variant: "primary",
-      onClick: () => {
-        if (!isScopeValid() || !evaluateScheduleGuard({ scheduledAtMs: null }).allowed) {
-          closeSessionScheduleDialog();
-          return;
-        }
-        const value = parseDateTimeLocalInputMs(pickerInput.value);
-        const timeGuard = evaluateScheduleGuard({
-          scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
-          nowMs: Date.now(),
-        });
-        if (!timeGuard.allowed) {
-          errorEl.textContent = timeGuard.reason || "请选择未来 24 小时内的时间";
-          setDateTimeInvalid(pickerInput, true);
-          return;
-        }
-        setDateTimeInvalid(pickerInput, false);
-        closeDateTimePicker({ restoreFocus: false, revert: false });
-        state.selectedGoal = null;
-        state.selectedScheduledAt = value;
-        writePromptContent(prompt, promptPlainText(prompt));
-        const shift = ensureScheduledPromptSpacing(prompt);
-        if (shift && scheduleDialogPromptSelection) {
-          scheduleDialogPromptSelection = {
-            ...scheduleDialogPromptSelection,
-            start: scheduleDialogPromptSelection.start + shift,
-            end: scheduleDialogPromptSelection.end + shift,
-          };
-        }
-        rememberDraft();
-        updateComposer();
-        scheduleDialogRestorePrompt = true;
-        dialog.close();
-      },
-    });
-    foot.append(cancelBtn, confirmBtn);
-    body.append(field, hint, errorEl);
-    dialog._sessionScheduleFields = { pickerInput, errorEl, open: modal.open };
-    document.body.append(dialog);
-    scheduleDialog = dialog;
-    return dialog;
-  }
-
   async function openSchedulePicker() {
     if (capabilities.fullScheduledControls === true) {
       await openFullSchedulePicker();
@@ -296,10 +184,44 @@ export function createSessionAuxController({
     const dt = await loadSessionDateTimeModule();
     if (!isScopeValid() || !evaluateScheduleGuard({ scheduledAtMs: null }).allowed) return;
     const { setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } = dt;
-    const dialog = ensureSessionScheduleDialog(dt);
+    const dialog = scheduleDialog?.isConnected
+      ? scheduleDialog
+      : (scheduleDialog = createScheduledMessageDialog({
+          closePickerOptions: { restoreFocus: false, revert: false },
+          dateTime: { ...dt, closeDateTimePicker },
+          isScopeValid,
+          evaluateGuard: evaluateScheduleGuard,
+          onConfirm: value => {
+            state.selectedGoal = null;
+            state.selectedScheduledAt = value;
+            writePromptContent(prompt, promptPlainText(prompt));
+            const shift = ensureScheduledPromptSpacing(prompt);
+            if (shift && scheduleDialogPromptSelection) {
+              scheduleDialogPromptSelection = {
+                ...scheduleDialogPromptSelection,
+                start: scheduleDialogPromptSelection.start + shift,
+                end: scheduleDialogPromptSelection.end + shift,
+              };
+            }
+            rememberDraft();
+            updateComposer();
+            scheduleDialogRestorePrompt = true;
+          },
+          onAfterClose: () => {
+            const restore = scheduleDialogRestorePrompt ? scheduleDialogPromptSelection : null;
+            scheduleDialogPromptSelection = null;
+            scheduleDialogRestorePrompt = false;
+            // 确认保存定时发送时主动展开编辑区（user-edit）并还原选区；取消关闭走 passive-restore，不抢审批紧凑框焦点
+            focusPromptEditor(prompt, {
+              intent: restore ? "user-edit" : "passive-restore",
+              selection: restore,
+              canTakeFocus,
+            });
+          },
+        }));
     scheduleDialogPromptSelection = selection;
     scheduleDialogRestorePrompt = false;
-    const { pickerInput, errorEl, open } = dialog._sessionScheduleFields;
+    const { input: pickerInput, error: errorEl, open } = dialog.scheduleFields;
     errorEl.textContent = "";
     setDateTimeInvalid(pickerInput, false);
     const min = minScheduledAtMs(),
@@ -926,160 +848,6 @@ export function createSessionAuxController({
     };
   }
 
-  function renderMetrics() {
-    if (metricsState) {
-      clearTimeout(metricsState.cacheTimer);
-      metricsState.cacheTimer = null;
-      clearTimeout(metricsState.durationTimer);
-      metricsState.durationTimer = null;
-    }
-    // 与主面板 metrics.js 一致（2026-12-09）：
-    // 1. 底部统计在数据尚未生成前保持隐藏，只有已有数据时才显示；
-    // 2. 底部绝不显示“—tk/s”占位；新轮首个有效数据尚未生成前继续完整显示上一轮已有数据（含速度），待新数据生成后一并替换。
-    const latest = [...pane.state.turns.values()].at(-1);
-    const value = metricsState?.value;
-    metricsNode.hidden = !value;
-    if (!value) {
-      composerTooltips?.clearContent?.(metricsNode);
-      return;
-    }
-    const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
-    const labels = [],
-      round = [];
-    const speed = value.tokensPerSecond;
-    if (isValidNonNegativeNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
-    if (isValidNonNegativeNumber(value.steps)) round.push(`${value.steps}步`);
-    if (isValidNonNegativeNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
-    if (round.length) labels.push(`本轮 ${round.join(" ")}`);
-    if (isValidNonNegativeNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
-    const cache = isValidNonNegativeNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
-    if (cache) labels.push(cache.label);
-    metricsNode.hidden = !labels.length;
-    if (metricsNode.hidden) {
-      composerTooltips?.clearContent?.(metricsNode);
-      return;
-    }
-    const signature = JSON.stringify([labels, cache ? value.cacheExpirySource : null]);
-    if (metricsNode.dataset.metrics !== signature) {
-      metricsNode.dataset.metrics = signature;
-      const groups = [],
-        used = new Set();
-      const num = (k, amount, fmt) => {
-        used.add(k);
-        return composerMetricNumber(metricsState, k, amount, fmt);
-      };
-      if (isValidNonNegativeNumber(speed)) {
-        const g = element("span", "composer-metric-group");
-        g.append(
-          num("speed", speed, v => String(Math.round(v))),
-          element("span", "", "tk/s"),
-        );
-        groups.push(g);
-      }
-      if (round.length) {
-        const g = element("span", "composer-metric-group", "本轮 ");
-        if (isValidNonNegativeNumber(value.steps)) g.append(num("steps", value.steps), element("span", "", "步"));
-        if (isValidNonNegativeNumber(value.turnTokens)) {
-          if (isValidNonNegativeNumber(value.steps)) g.append(element("span", "", " "));
-          g.append(num("turnTokens", value.turnTokens, composerMetricsCompact));
-        }
-        groups.push(g);
-      }
-      if (isValidNonNegativeNumber(value.totalTokens)) {
-        const g = element("span", "composer-metric-group", "总 ");
-        g.append(num("totalTokens", value.totalTokens, composerMetricsCompact));
-        groups.push(g);
-      }
-      if (cache) {
-        const g = element("span", "composer-metric-group", "缓存 ");
-        g.append(num(`cache-${cache.unit}`, cache.amount), element("span", "", cache.unit));
-        groups.push(g);
-      }
-      for (const [k, rec] of metricsState.metricNumbers || []) {
-        if (!used.has(k)) {
-          rec.dispose?.();
-          metricsState.metricNumbers.delete(k);
-        }
-      }
-      metricsNode.replaceChildren(...groups);
-    }
-    // 与主面板 metrics.js 一致（2026-12-09）：新一轮已发起但新轮 Token 数据尚未返回时，
-    // 弹窗继续可正常打开并展示上一轮已有数据（冻结上一轮耗时），待新轮数据更新后再自动刷新。
-    const hasMetricsSnapshot = Boolean(metricsState?.value);
-    const showSnapshot = sameTurn || hasMetricsSnapshot;
-    const currentThread = activeThread();
-    const sourceTurn = value.turnId ? (pane.state.turns.get(value.turnId) ?? null) : null;
-    const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : hasMetricsSnapshot ? sourceTurn : null;
-    const passiveActive = Boolean(sameTurn && matchedTurn?.id && currentThread?.passiveActiveTurnId === matchedTurn.id && !compactionLocked(currentThreadId()));
-    const passiveStartedAtMs = passiveActive ? (currentThread.passiveStartedAtMs ?? null) : null;
-    const turnDuration = showSnapshot
-      ? composerMetricsTurnDuration(matchedTurn, value, {
-          running: sameTurn && pane.isActiveThread(),
-          passiveActive,
-          passiveStartedAtMs,
-        })
-      : null;
-    // 与主面板 metrics.js 共用弹窗下半区指标拼接（8 项：输出速度、平均速度、平均首字、缓存命中、本轮耗时、模型耗时、工具耗时、压缩耗时）。
-    const turnTimings = metricsState?.value && sourceTurn ? composerMetricsTurnTimings(sourceTurn, value.source) : null;
-    const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(value, {
-      showSnapshot,
-      turnDuration,
-      timings: turnTimings,
-    });
-    const description = details.join(" · ");
-    const content = showSnapshot ? composerMetricsDetail(value, timingData) : null;
-    metricsNode.setAttribute("role", "button");
-    metricsNode.setAttribute("aria-haspopup", "dialog");
-    metricsNode.setAttribute("aria-label", [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"));
-    const stateRef = metricsState;
-    composerTooltips?.setHooks?.(metricsNode, {
-      beforeOpen() {
-        if (!isDisposed() && metricsState === stateRef && metricsNode.isConnected) renderMetrics();
-      },
-      onOpen() {
-        if (!isDisposed() && metricsState === stateRef && metricsNode.isConnected) renderMetrics();
-      },
-      onClose() {
-        if (metricsState === stateRef) {
-          clearTimeout(stateRef.durationTimer);
-          stateRef.durationTimer = null;
-        }
-      },
-    });
-    composerTooltips?.update?.(metricsNode, description, content);
-    const paneOnline = () => (pane.primaryMain ? getConnected() : backendConnected(activePaneBackend()));
-    if (
-      !isDisposed() &&
-      paneOnline() &&
-      pane.visible &&
-      !document.hidden &&
-      metricsNode.isConnected &&
-      turnDuration?.live &&
-      composerTooltips?.isOpen?.(metricsNode)
-    ) {
-      const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
-      metricsState.durationTimer = setTimeout(() => {
-        if (
-          !isDisposed() &&
-          paneOnline() &&
-          metricsState === stateRef &&
-          resolveMetricsContext()?.key === stateRef.key &&
-          metricsNode.isConnected &&
-          composerTooltips?.isOpen?.(metricsNode)
-        ) {
-          renderMetrics();
-        }
-      }, nextTickMs);
-    }
-    if (paneOnline() && cache?.nextUpdateMs) {
-      metricsState.cacheTimer = setTimeout(() => {
-        if (!isDisposed() && paneOnline() && metricsState && resolveMetricsContext()?.key === metricsState.key && metricsNode.isConnected) {
-          renderMetrics();
-        }
-      }, cache.nextUpdateMs);
-    }
-  }
-
   function syncMetricsPolling() {
     if (capabilities.recordDiagnostics === true && typeof syncMainMetrics === "function") {
       syncMainMetrics();
@@ -1108,7 +876,19 @@ export function createSessionAuxController({
     // 与主面板 composer.js 对齐：每次同步都无条件刷新视图，确保轮次切换保留上一轮详情并在新轮到达后无缝更新、
     // 被动唤醒/转活跃立即启表、轮次结束立即冻结以及离线立即停表。
     const paneOnline = () => (pane.primaryMain ? getConnected() : backendConnected(activePaneBackend()));
-    renderMetrics();
+    const stateRef = metricsState;
+    const metricsRenderOptions = {
+      getLatestTurn: () => [...pane.state.turns.values()].at(-1),
+      getTurnById: turnId => pane.state.turns.get(turnId) ?? null,
+      getThread: activeThread,
+      isRunning: () => pane.isActiveThread(),
+      isCompactionLocked: () => compactionLocked(currentThreadId()),
+      isStateActive: current => !isDisposed() && metricsState === current,
+      isOnline: paneOnline,
+      canLiveTick: () => !isDisposed() && pane.visible && !document.hidden,
+      getContextKey: () => resolveMetricsContext()?.key,
+    };
+    renderMetricsIntoNode(metricsNode, stateRef, metricsRenderOptions);
     if (!paneOnline()) {
       clearTimeout(metricsState.timer);
       metricsState.timer = null;
@@ -1130,7 +910,6 @@ export function createSessionAuxController({
       }
     }
     if (metricsState.inFlight || metricsState.timer != null) return;
-    const stateRef = metricsState;
     const run = async () => {
       if (isDisposed() || metricsState !== stateRef || !paneOnline() || !pane.visible || document.hidden) return;
       stateRef.inFlight = true;
@@ -1164,7 +943,7 @@ export function createSessionAuxController({
             stateRef.timingRetry = true;
           }
           pane.applySessionMetrics?.(normalized, { threadId: ctx.payload.threadId });
-          renderMetrics();
+          renderMetricsIntoNode(metricsNode, stateRef, metricsRenderOptions);
         }
       } catch {
       } finally {

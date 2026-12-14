@@ -103,20 +103,38 @@ function minScheduledAt() {
 function maxScheduledAt() {
   return maxScheduledAtMs();
 }
-function scheduledMessagePresets() {
-  return buildSchedulePresets();
-}
 
-function ensureDialog() {
-  if (scheduledDialog?.isConnected) return scheduledDialog;
+// 主会话与侧边会话共用的定时发送时间选择弹窗构造器（统一外观、日期时间组件、校验与关闭清理）。
+export function createScheduledMessageDialog({
+  id = "",
+  titleId = "",
+  inputId = "",
+  closePickerOptions,
+  dateTime = null,
+  isScopeValid,
+  evaluateGuard,
+  onConfirm,
+  onAfterClose = null,
+} = {}) {
+  const {
+    createDateTimePicker: makePicker = createDateTimePicker,
+    setDateTimeInvalid: markInvalid = setDateTimeInvalid,
+    closeDateTimePicker: closePicker = closeDateTimePicker,
+  } = dateTime || {};
+  const closeDatePicker = () => (closePickerOptions ? closePicker(closePickerOptions) : closePicker());
   let input = null;
+  let dialog = null;
+  const requestClose = () => {
+    closeDatePicker();
+    if (dialog?.open) dialog.close();
+  };
   const error = element("p", "scheduled-send-error");
   error.setAttribute("role", "status");
   error.setAttribute("aria-live", "polite");
   const modal = createModalDialog({
-    id: "scheduled-send-dialog",
+    ...(id ? { id } : {}),
     title: "定时发送",
-    titleId: "scheduled-send-title",
+    ...(titleId ? { titleId } : {}),
     className: "scheduled-send-dialog",
     headClassName: "scheduled-send-heading",
     bodyClassName: "scheduled-send-body",
@@ -125,54 +143,31 @@ function ensureDialog() {
     closeOnBackdrop: false,
     removeOnClose: false,
     closeMenusOnOpen: false,
-    onRequestClose: () => {
-      void closeScheduledDialog();
-    },
+    onRequestClose: requestClose,
     onClose: () => {
-      closeDateTimePicker();
-      const sameScope = dialogScope === scheduledScope();
-      const restore = dialogRestorePrompt ? dialogPromptSelection : null;
-      dialogScope = null;
+      closeDatePicker();
       error.textContent = "";
-      if (input) setDateTimeInvalid(input, false);
-      dialogPromptSelection = null;
-      dialogRestorePrompt = false;
-      if (!sameScope) return true;
-      const mainPrompt = getMainPaneRef("prompt");
-      if (restore?.prompt && restore.prompt === mainPrompt) {
-        // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；经单一焦点门面按 user-edit 展开审批紧凑态并还原选区。
-        focusPromptEditor(restore.prompt, {
-          intent: "user-edit",
-          selection: restore.selection,
-        });
-      } else if (
-        dialogTrigger?.isConnected &&
-        dialogTrigger !== mainPrompt &&
-        canMainPaneTakeFocus(mainPrompt) &&
-        !mainPrompt?.closest?.(".composer.is-compact-for-approval")
-      ) {
-        dialogTrigger.focus({ preventScroll: true });
-      } else if (mainPrompt) {
-        focusPromptEditor(mainPrompt, { intent: "passive-restore" });
-      }
+      if (input) markInvalid(input, false);
+      onAfterClose?.();
       return true;
     },
   });
-  const { dialog, title, closeButton: close, body, foot: actions } = modal;
+  dialog = modal.dialog;
+  const { title, closeButton: close, body, foot: actions } = modal;
   // 用户要求触发器顶部的标题不触发日期时间组件（不通过 <label> 转发点击或聚焦）；无障碍名称由 trigger 的 aria-label 提供。
   const field = element("div", "scheduled-send-field");
   field.append(element("span", "scheduled-send-label", "发送时间"));
   // 用户要求替换原生 datetime-local 为统一公共日期时间组件 ui/datetime.js（左侧无标题快捷栏 + 右侧日历 + 底部双自定义 Select 与确定同行）。
-  input = createDateTimePicker({
-    id: "scheduled-send-input",
+  input = makePicker({
+    ...(inputId ? { id: inputId } : {}),
     label: "发送时间",
     mode: "datetime",
     size: "md",
     className: "scheduled-send-input",
-    presets: scheduledMessagePresets(),
+    presets: buildSchedulePresets(),
     onChange: () => {
       error.textContent = "";
-      setDateTimeInvalid(input, false);
+      markInvalid(input, false);
     },
   });
   field.append(input);
@@ -181,41 +176,31 @@ function ensureDialog() {
     label: "取消",
     accessibleLabel: "取消定时发送设置",
     variant: "text",
-    onClick: () => void closeScheduledDialog(),
+    onClick: requestClose,
   });
   const confirm = createButton({
     label: "确定",
     accessibleLabel: "确认定时发送时间",
     variant: "primary",
     onClick: () => {
-      const openGuard = evaluateMainScheduleGuard({ scheduledAtMs: null });
-      if (dialogScope !== scheduledScope() || !openGuard.allowed) {
-        closeDateTimePicker();
-        return dialog.close();
+      const openGuard = evaluateGuard?.({ scheduledAtMs: null });
+      if (!isScopeValid?.() || !openGuard?.allowed) {
+        requestClose();
+        return;
       }
       const value = parseDateTimeLocalInputMs(input.value);
-      const timeGuard = evaluateMainScheduleGuard({
+      const timeGuard = evaluateGuard?.({
         scheduledAtMs: Number.isFinite(value) && value > 0 ? value : 0,
         nowMs: Date.now(),
       });
-      if (!timeGuard.allowed) {
-        error.textContent = timeGuard.reason || "请选择未来 24 小时内的时间";
-        setDateTimeInvalid(input, true);
+      if (!timeGuard?.allowed) {
+        error.textContent = timeGuard?.reason || "请选择未来 24 小时内的时间";
+        markInvalid(input, true);
         return;
       }
-      setDateTimeInvalid(input, false);
-      closeDateTimePicker();
-      setSelectedScheduledAt(value);
-      // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
-      renderSelectedSkills();
-      const shift = ensureScheduledPromptSpacing();
-      if (shift && dialogPromptSelection) {
-        const selection = dialogPromptSelection.selection;
-        dialogPromptSelection.selection = { ...selection, start: selection.start + shift, end: selection.end + shift };
-      }
-      rememberDraft();
-      updateComposer();
-      dialogRestorePrompt = true;
+      markInvalid(input, false);
+      closeDatePicker();
+      onConfirm?.(value);
       dialog.close();
     },
   });
@@ -223,7 +208,6 @@ function ensureDialog() {
   body.append(field, hint, error);
   dialog.scheduleFields = { title, input, error, close, cancel, confirm, open: modal.open };
   document.body.append(dialog);
-  scheduledDialog = dialog;
   return dialog;
 }
 
@@ -247,7 +231,53 @@ export function openScheduledMessagePicker() {
   closeComposerMenus();
   closePopup();
   closeDateTimePicker();
-  const dialog = ensureDialog();
+  const dialog = scheduledDialog?.isConnected
+    ? scheduledDialog
+    : (scheduledDialog = createScheduledMessageDialog({
+        id: "scheduled-send-dialog",
+        titleId: "scheduled-send-title",
+        inputId: "scheduled-send-input",
+        isScopeValid: () => dialogScope === scheduledScope(),
+        evaluateGuard: evaluateMainScheduleGuard,
+        onConfirm: value => {
+          setSelectedScheduledAt(value);
+          // 必须先画出编辑框标记再记录草稿：草稿快照以编辑框里的实际标记为准，没画出来时刚选的时间会被清掉。
+          renderSelectedSkills();
+          const shift = ensureScheduledPromptSpacing();
+          if (shift && dialogPromptSelection) {
+            const currentSelection = dialogPromptSelection.selection;
+            dialogPromptSelection.selection = { ...currentSelection, start: currentSelection.start + shift, end: currentSelection.end + shift };
+          }
+          rememberDraft();
+          updateComposer();
+          dialogRestorePrompt = true;
+        },
+        onAfterClose: () => {
+          const sameScope = dialogScope === scheduledScope();
+          const restore = dialogRestorePrompt ? dialogPromptSelection : null;
+          dialogScope = null;
+          dialogPromptSelection = null;
+          dialogRestorePrompt = false;
+          if (!sameScope) return;
+          const mainPrompt = getMainPaneRef("prompt");
+          if (restore?.prompt && restore.prompt === mainPrompt) {
+            // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；经单一焦点门面按 user-edit 展开审批紧凑态并还原选区。
+            focusPromptEditor(restore.prompt, {
+              intent: "user-edit",
+              selection: restore.selection,
+            });
+          } else if (
+            dialogTrigger?.isConnected &&
+            dialogTrigger !== mainPrompt &&
+            canMainPaneTakeFocus(mainPrompt) &&
+            !mainPrompt?.closest?.(".composer.is-compact-for-approval")
+          ) {
+            dialogTrigger.focus({ preventScroll: true });
+          } else if (mainPrompt) {
+            focusPromptEditor(mainPrompt, { intent: "passive-restore" });
+          }
+        },
+      }));
   dialogScope = scheduledScope();
   dialogTrigger = document.activeElement;
   dialogPromptSelection = prompt ? { prompt, selection } : null;
@@ -298,11 +328,6 @@ export async function openScheduledMessageEditor(message) {
     updateComposer();
     if (scope === scheduledScope()) void reloadScheduledMessages(message.threadId);
   }
-}
-
-function closeScheduledDialog() {
-  closeDateTimePicker();
-  scheduledDialog?.close();
 }
 
 function validScheduledWithdrawal(payload, result) {

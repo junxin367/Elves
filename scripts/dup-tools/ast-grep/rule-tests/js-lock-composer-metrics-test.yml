@@ -1,0 +1,14 @@
+id: js-lock-composer-metrics
+valid:
+  - 'import { renderMetricsIntoNode } from "./metrics.js";'
+  - 'renderMetricsIntoNode(metricsNode, metricsState, options);'
+  - 'const controller = { renderMetricsIntoNode() {} };'
+  - 'function renderMetricsSummary() {}'
+  - 'export { renderMetricsSummary } from "./other.js";'
+invalid:
+  - 'function renderMetricsIntoNode(node, state) {}'
+  - 'function renderMetrics() {}'
+  - 'export const renderMetricsIntoNode = (node, state) => {};'
+  - 'export { renderMetricsIntoNode } from "./metrics.js";'
+  - 'export { paintMetrics as renderMetricsIntoNode };'
+  - 'export { paintMetrics as renderMetrics } from "./other.js";'

@@ -726,9 +726,24 @@ export function composerMetricsTimingSummary(value, { showSnapshot = false, turn
   }
   return { timingData, details, modelDurationDetail };
 }
-export function renderComposerMetrics() {
-  const node = getMainPaneRef("metricsNode"),
-    state = composerMetricsState;
+// 主面板与侧边面板共用的底栏 Token 指标渲染器（含数字滚动动画、缓存倒计时、点击详情弹窗与实时读秒定时器）。
+export function renderMetricsIntoNode(
+  node,
+  state,
+  {
+    getLatestTurn,
+    getTurnById,
+    getMessageVersion = null,
+    getThread,
+    isRunning,
+    isCompactionLocked,
+    isStateActive,
+    isOnline,
+    canLiveTick,
+    getContextKey,
+    onAfterRender = null,
+  } = {},
+) {
   if (state) {
     clearTimeout(state.cacheTimer);
     state.cacheTimer = null;
@@ -739,30 +754,29 @@ export function renderComposerMetrics() {
   // 用户要求（2026-12-09）：
   // 1. 底部统计在数据尚未生成前保持隐藏，只有已有数据时才显示；
   // 2. 底部绝不显示“—tk/s”占位；新轮首个有效数据尚未生成前继续完整显示上一轮已有数据（含速度），待新数据生成后一并替换。
-  const latest = state ? composerMetricsLatestTurn(state) : null;
+  const latest = typeof getLatestTurn === "function" ? getLatestTurn(state) : null;
   const value = state?.value;
   node.hidden = !value;
   if (!value) {
-    delete node.dataset.overflow;
+    if (node.dataset && Object.hasOwn(node.dataset, "overflow")) delete node.dataset.overflow;
     composerTooltips?.clearContent?.(node);
     return;
   }
   const sameTurn = Boolean(latest?.id && latest.id === value.turnId);
-  const metrics = value,
-    labels = [],
+  const labels = [],
     round = [];
   // 未提供的单项不放“—”占位；已有实测值继续完整显示，直到收到可展示的新轮次统计后一并替换。
-  const speed = metrics.tokensPerSecond;
+  const speed = value.tokensPerSecond;
   if (isValidNonNegativeNumber(speed)) labels.push(`${Math.round(speed)}tk/s`);
-  if (isValidNonNegativeNumber(metrics.steps)) round.push(`${metrics.steps}步`);
-  if (isValidNonNegativeNumber(metrics.turnTokens)) round.push(composerMetricsCompact(metrics.turnTokens));
+  if (isValidNonNegativeNumber(value.steps)) round.push(`${value.steps}步`);
+  if (isValidNonNegativeNumber(value.turnTokens)) round.push(composerMetricsCompact(value.turnTokens));
   if (round.length) labels.push(`本轮 ${round.join(" ")}`);
   if (isValidNonNegativeNumber(value.totalTokens)) labels.push(`总 ${composerMetricsCompact(value.totalTokens)}`);
   const cache = isValidNonNegativeNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
   if (cache) labels.push(cache.label);
   node.hidden = !labels.length;
   if (node.hidden) {
-    delete node.dataset.overflow;
+    if (node.dataset && Object.hasOwn(node.dataset, "overflow")) delete node.dataset.overflow;
     composerTooltips?.clearContent?.(node);
     return;
   }
@@ -778,17 +792,17 @@ export function renderComposerMetrics() {
     if (isValidNonNegativeNumber(speed)) {
       const group = element("span", "composer-metric-group");
       group.append(
-        number("speed", speed, value => String(Math.round(value))),
+        number("speed", speed, amount => String(Math.round(amount))),
         element("span", "", "tk/s"),
       );
       groups.push(group);
     }
     if (round.length) {
       const group = element("span", "composer-metric-group", "本轮 ");
-      if (isValidNonNegativeNumber(metrics.steps)) group.append(number("steps", metrics.steps), element("span", "", "步"));
-      if (isValidNonNegativeNumber(metrics.turnTokens)) {
-        if (isValidNonNegativeNumber(metrics.steps)) group.append(element("span", "", " "));
-        group.append(number("turnTokens", metrics.turnTokens, composerMetricsCompact));
+      if (isValidNonNegativeNumber(value.steps)) group.append(number("steps", value.steps), element("span", "", "步"));
+      if (isValidNonNegativeNumber(value.turnTokens)) {
+        if (isValidNonNegativeNumber(value.steps)) group.append(element("span", "", " "));
+        group.append(number("turnTokens", value.turnTokens, composerMetricsCompact));
       }
       groups.push(group);
     }
@@ -820,16 +834,14 @@ export function renderComposerMetrics() {
   // 弹窗与纯文本摘要共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
   const hasMetricsSnapshot = Boolean(state?.value);
   const showSnapshot = sameTurn || hasMetricsSnapshot;
-  const activeThreadDisplay = currentThreadDisplay();
-  const sourceTurn = value.turnId ? (readMainSessionState().turns.get(value.turnId) ?? null) : null;
+  const thread = typeof getThread === "function" ? getThread() : null;
+  const sourceTurn = value.turnId && typeof getTurnById === "function" ? (getTurnById(value.turnId) ?? null) : null;
   const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : hasMetricsSnapshot ? sourceTurn : null;
-  const passiveActive = Boolean(sameTurn && matchedTurn?.id && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id && !compactionLocked());
-  const passiveStartedAtMs = passiveActive ? (activeThreadDisplay.passiveStartedAtMs ?? null) : null;
-  const mainPane = getMainConversationPane();
-  // 优先读取主面板权威 isActiveThread（覆盖 AGY 被动唤醒 waiting 审批态），与正文及侧边面板同口径。
-  const running = typeof mainPane?.isActiveThread === "function" ? mainPane.isActiveThread() : isActiveThread();
+  const passiveActive = Boolean(sameTurn && matchedTurn?.id && thread?.passiveActiveTurnId === matchedTurn.id && !isCompactionLocked?.());
+  const passiveStartedAtMs = passiveActive ? (thread.passiveStartedAtMs ?? null) : null;
+  const running = Boolean(isRunning?.());
   const turnDuration = showSnapshot
-    ? composerMetricsTurnDuration(matchedTurn, metrics, {
+    ? composerMetricsTurnDuration(matchedTurn, value, {
         // 仅当展示当前轮数据时才随运行态实时读秒；过渡期展示上一轮数据时保持上一轮冻结终态耗时。
         running: sameTurn && running,
         passiveActive,
@@ -838,12 +850,17 @@ export function renderComposerMetrics() {
     : null;
   let turnTimings = null;
   if (state?.value && sourceTurn) {
-    if (state.timingTurn !== sourceTurn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
-      state.timingTurn = sourceTurn;
-      state.timingMessageVersion = readMainSessionState().messageVersion;
-      state.timings = composerMetricsTurnTimings(sourceTurn, value.source);
+    if (typeof getMessageVersion === "function") {
+      const messageVersion = getMessageVersion();
+      if (state.timingTurn !== sourceTurn || state.timingMessageVersion !== messageVersion) {
+        state.timingTurn = sourceTurn;
+        state.timingMessageVersion = messageVersion;
+        state.timings = composerMetricsTurnTimings(sourceTurn, value.source);
+      }
+      turnTimings = state.timings;
+    } else {
+      turnTimings = composerMetricsTurnTimings(sourceTurn, value.source);
     }
-    turnTimings = state.timings;
   }
   const { timingData, details, modelDurationDetail } = composerMetricsTimingSummary(value, {
     showSnapshot,
@@ -857,41 +874,67 @@ export function renderComposerMetrics() {
   node.setAttribute("role", "button");
   node.setAttribute("aria-haspopup", "dialog");
   node.setAttribute("aria-label", [labels.join("，"), content?.label, modelDurationDetail, description].filter(Boolean).join("。"));
+  const rerender = () =>
+    renderMetricsIntoNode(node, state, {
+      getLatestTurn,
+      getTurnById,
+      getMessageVersion,
+      getThread,
+      isRunning,
+      isCompactionLocked,
+      isStateActive,
+      isOnline,
+      canLiveTick,
+      getContextKey,
+      onAfterRender,
+    });
   composerTooltips?.setHooks?.(node, {
     beforeOpen() {
-      if (composerMetricsState === state && node.isConnected) renderComposerMetrics();
+      if (isStateActive?.(state) && node.isConnected) rerender();
     },
     onOpen() {
-      if (composerMetricsState === state && node.isConnected) renderComposerMetrics();
+      if (isStateActive?.(state) && node.isConnected) rerender();
     },
     onClose() {
-      if (composerMetricsState === state) {
+      if (isStateActive?.(state)) {
         clearTimeout(state.durationTimer);
         state.durationTimer = null;
       }
     },
   });
   composerTooltips?.update?.(node, description, content);
-  fitComposerMetrics();
-  if (getConnected() && !document.hidden && !getPageLeaving() && node.isConnected && turnDuration?.live && composerTooltips?.isOpen?.(node)) {
+  onAfterRender?.();
+  if (isOnline?.() && canLiveTick?.() && node.isConnected && turnDuration?.live && composerTooltips?.isOpen?.(node)) {
     // 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求。
     const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
     state.durationTimer = setTimeout(() => {
-      if (
-        getConnected() &&
-        composerMetricsState === state &&
-        composerMetricsContext()?.key === state.key &&
-        node.isConnected &&
-        composerTooltips?.isOpen?.(node)
-      )
-        renderComposerMetrics();
+      if (isOnline?.() && isStateActive?.(state) && getContextKey?.() === state.key && node.isConnected && composerTooltips?.isOpen?.(node)) rerender();
     }, nextTickMs);
   }
-  if (getConnected() && cache?.nextUpdateMs) {
+  if (isOnline?.() && cache?.nextUpdateMs) {
     state.cacheTimer = setTimeout(() => {
-      if (getConnected() && composerMetricsState === state && composerMetricsContext()?.key === state.key && node.isConnected) renderComposerMetrics();
+      if (isOnline?.() && isStateActive?.(state) && getContextKey?.() === state.key && node.isConnected) rerender();
     }, cache.nextUpdateMs);
   }
+}
+export function renderComposerMetrics() {
+  const node = getMainPaneRef("metricsNode"),
+    state = composerMetricsState;
+  const mainPane = getMainConversationPane();
+  renderMetricsIntoNode(node, state, {
+    getLatestTurn: current => (current ? composerMetricsLatestTurn(current) : null),
+    getTurnById: turnId => readMainSessionState().turns.get(turnId) ?? null,
+    getMessageVersion: () => readMainSessionState().messageVersion,
+    getThread: currentThreadDisplay,
+    // 优先读取主面板权威 isActiveThread（覆盖 AGY 被动唤醒 waiting 审批态），与正文及侧边面板同口径。
+    isRunning: () => (typeof mainPane?.isActiveThread === "function" ? mainPane.isActiveThread() : isActiveThread()),
+    isCompactionLocked: () => compactionLocked(),
+    isStateActive: current => composerMetricsState === current,
+    isOnline: getConnected,
+    canLiveTick: () => !document.hidden && !getPageLeaving(),
+    getContextKey: () => composerMetricsContext()?.key,
+    onAfterRender: fitComposerMetrics,
+  });
 }
 export function tokenCount(value) {
   return formatTokenCount(value);

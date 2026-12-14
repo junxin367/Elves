@@ -9,6 +9,7 @@ import {
 } from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
 import { createButton } from "./ui/button.js";
+import { element } from "./ui/dom.js";
 import { icon } from "./ui/icons.js";
 import { enableImagePreviewZoom } from "./ui/image-zoom.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
@@ -140,67 +141,107 @@ function applyAppearance() {
   }
 }
 
-function previewImage(link, image) {
-  const raw = link?.getAttribute?.("href") || image?.originalImageSource || image?.getAttribute?.("src") || image?.src || "";
-  const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(raw);
-  const source = workspaceSource ? raw : safeInlineImageSource(raw, { allowSvg: true });
-  if (!source) return;
+// 主工作区与独立文件预览窗共用的图片灯箱预览器（加载态、15 秒超时守卫、错误缺省态、缩放查看与关闭清理）。
+export function openImagePreviewDialog({
+  trigger = null,
+  image = null,
+  src,
+  originalSource = src,
+  crossOrigin = "",
+  loadingDelayMs = 0,
+  onBeforeOpen = null,
+  onDialogCreated = null,
+  onOpen = null,
+  onClose = null,
+} = {}) {
+  if (!src) return;
   const isDiagram = image?.isDiagram === true || image?.classList?.contains?.("mermaid-diagram") === true;
+  // 用户要求图片、视频与流程图查看共用同一个顶层媒体预览容器（PC 同文档侧边标签与独立预览窗直接复用），
+  // 打开新预览前按 [open] 互斥关闭全部在途媒体弹窗并收起旧弹层。
   if (activePopup) closePopup();
   closeActiveMediaPreviews();
-  const dialog = document.createElement("dialog");
-  dialog.className = "image-preview-dialog";
+  onBeforeOpen?.();
+  const useLoadingState = loadingDelayMs > 0;
+  const dialog = element("dialog", useLoadingState ? "image-preview-dialog media-preview-loading" : "image-preview-dialog");
+  onDialogCreated?.(dialog);
   dialog.id = "image-preview-dialog";
   dialog.setAttribute("aria-label", image?.alt || "图片预览");
-  const panel = document.createElement("figure");
-  panel.className = "image-preview-panel";
-  const close = document.createElement("button");
+  if (useLoadingState) dialog.setAttribute("aria-busy", "true");
+  const panel = element("figure", "image-preview-panel");
+  const close = element("button", "image-preview-close");
   close.type = "button";
-  close.className = "image-preview-close";
   close.append(icon("close"));
   close.setAttribute("aria-label", "关闭图片预览");
   close.onclick = () => dialog.close();
+  let loading = null;
+  if (useLoadingState) {
+    loading = element("div", "media-preview-loading-indicator");
+    loading.hidden = true;
+    const loadingStatus = element("span", "media-preview-loading-label", "正在加载图片…");
+    loadingStatus.setAttribute("role", "status");
+    const loadingSpinner = element("span", "spinner");
+    loadingSpinner.setAttribute("aria-hidden", "true");
+    loadingSpinner.append(icon("sessionActive"));
+    loadingStatus.prepend(loadingSpinner);
+    // 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭弹窗能力）；
+    // 若长时间读取不到图片，由下方 15 秒超时计时器切入超时说明，避免无限转圈。
+    loading.append(loadingStatus);
+  }
   // 独立文件预览窗与主页面共用 .image-preview-viewport 与 enableImagePreviewZoom，完整适配整个窗口可视区并支持缩放查看。
-  const viewport = document.createElement("div");
-  viewport.className = "image-preview-viewport";
+  const viewport = element("div", "image-preview-viewport");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "group");
-  // 独立预览窗同步不设原生 title，防止悬停遮挡画面，操作说明保留在 aria-label。
+  // 放大预览视口与独立预览窗均不设原生 title，防止鼠标悬停遮挡画面，缩放说明保留在 aria-label。
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
-  const picture = document.createElement("img");
-  picture.className = isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image";
+  const picture = element("img", isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image");
   picture.alt = image?.alt || "图片预览";
   if (isDiagram) {
+    // 固化打开时刻的主题背景底色，避免弹窗打开期间系统自动切主题导致已渲染静态 SVG 前景与背景失配。
     const surfaceBg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
     if (surfaceBg) picture.style.backgroundColor = surfaceBg;
   }
   picture.draggable = false;
   picture.decoding = "async";
-  picture.originalImageSource = source;
-  const caption = document.createElement("figcaption");
-  caption.className = "image-preview-caption";
-  caption.textContent = image?.alt || "图片";
+  if (crossOrigin) picture.crossOrigin = crossOrigin;
+  picture.originalImageSource = originalSource;
+  const caption = element("figcaption", "image-preview-caption", image?.alt || "图片");
+  // 模态 dialog 会把外部节点置为 inert，右键弹层不能挂到 document.body；留空 host 由 popup.js 挂入当前 dialog 并走 popover top-layer，兼顾可点击与不被裁剪。
   bindImageContextMenu(picture, picture);
   viewport.append(picture);
   panel.append(close, viewport, caption);
-  dialog.append(panel);
+  if (loading) dialog.append(panel, loading);
+  else dialog.append(panel);
   document.body.append(dialog);
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   const disposeDismiss = bindMediaPreviewDismiss(dialog, picture, viewport);
   const loadTimeoutMs = 15_000;
   let disposeZoom = null,
     presenting = false,
+    loadingTimer = null,
     loadTimeoutTimer = null;
-  const clearLoadTimeout = () => {
+  const clearLoadTimers = () => {
+    clearTimeout(loadingTimer);
+    loadingTimer = null;
     clearTimeout(loadTimeoutTimer);
     loadTimeoutTimer = null;
+  };
+  const finishLoading = () => {
+    clearLoadTimers();
+    if (!useLoadingState) return;
+    dialog.classList.remove("media-preview-loading");
+    dialog.classList.add("image-preview-presented");
+    dialog.removeAttribute("aria-busy");
+    const focusedDialog = document.activeElement?.closest("dialog");
+    if (!focusedDialog || focusedDialog === dialog) close.focus({ preventScroll: true });
+    loading?.remove();
   };
   const showUnavailable = ({ message = "图片不可用，请关闭后重试", captionPrefix = "图片不可用" } = {}) => {
     if (presenting || !dialog.open) return;
     presenting = true;
-    clearLoadTimeout();
+    clearLoadTimers();
     disposeZoom?.();
     disposeZoom = null;
+    // 中断迟到的事件回调并卸除仍在挂起的地址，防止超时提示后再被延迟到达的 onload/onerror 覆盖。
     picture.onload = null;
     picture.onerror = null;
     try {
@@ -209,16 +250,17 @@ function previewImage(link, image) {
     viewport.textContent = message;
     viewport.classList.add("image-preview-unavailable");
     caption.textContent = `${captionPrefix}：${image?.alt || "附件"}`;
+    finishLoading();
   };
   const present = async ({ fromLoad = false } = {}) => {
     if (presenting || !dialog.open || !picture.complete) return;
     if (!picture.naturalWidth || !picture.naturalHeight) {
-      // 无自然尺寸的图片（如无显式宽高且无 viewBox 的 SVG）加载后进入错误态，避免弹窗长期空白。
+      // 无自然尺寸的图片（如无显式宽高且无 viewBox 的 SVG）加载后进入不可预览错误态，避免弹窗永久空白或卡在加载中。
       if (fromLoad) showUnavailable();
       return;
     }
     presenting = true;
-    clearLoadTimeout();
+    clearLoadTimers();
     try {
       await picture.decode();
     } catch {}
@@ -233,6 +275,7 @@ function previewImage(link, image) {
       disposeZoom = enableImagePreviewZoom(viewport, picture, mediaPreviewContainsPoint);
       picture.classList.add("image-preview-ready");
     }
+    finishLoading();
   };
   picture.onload = () => void present({ fromLoad: true });
   picture.onerror = () => showUnavailable();
@@ -242,18 +285,30 @@ function previewImage(link, image) {
   };
   dialog.onclose = () => {
     if (activePopup && (activePopup.trigger === picture || dialog.contains(activePopup.node))) closePopup();
-    clearLoadTimeout();
+    clearLoadTimers();
     disposeDismiss();
     layout.dispose();
     disposeZoom?.();
     dialog.remove();
-    if (link?.isConnected && (!document.activeElement || document.activeElement === document.body) && !document.querySelector("dialog[open]"))
-      link.focus({ preventScroll: true });
+    const hasOpenDialog = !!document.querySelector("dialog[open]");
+    onClose?.(hasOpenDialog);
+    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog) trigger.focus({ preventScroll: true });
   };
-  picture.src = source;
+  picture.src = src;
+  onOpen?.();
   dialog.showModal();
   layout.resize();
-  close.focus({ preventScroll: true });
+  if (useLoadingState) {
+    // 缓存命中时跳过短暂的 loading；慢速加载仅展示状态文案（点击空白遮罩或按 Esc 可随时关闭）。
+    loadingTimer = setTimeout(() => {
+      loadingTimer = null;
+      if (!dialog.open || !dialog.classList.contains("media-preview-loading")) return;
+      loading.hidden = false;
+    }, loadingDelayMs);
+  } else {
+    close.focus({ preventScroll: true });
+  }
+  // 与视频加载 15 秒超时保持一致，超时仍未读取到图片时自动切入超时描述并展示关闭按钮。
   loadTimeoutTimer = setTimeout(() => {
     loadTimeoutTimer = null;
     if (!dialog.open || presenting) return;
@@ -375,7 +430,13 @@ function startPreviewPage() {
         {
           workspace: host,
           getContext: () => context,
-          openImagePreview: previewImage,
+          openImagePreview: (link, image) => {
+            const raw = link?.getAttribute?.("href") || image?.originalImageSource || image?.getAttribute?.("src") || image?.src || "";
+            const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(raw);
+            const source = workspaceSource ? raw : safeInlineImageSource(raw, { allowSvg: true });
+            if (!source) return;
+            return openImagePreviewDialog({ trigger: link, image, src: source, originalSource: source });
+          },
           openVideoPreview: (trigger, source, poster, name, fileAccess = null) => openVideoPreview(trigger, source, poster, name, () => {}, fileAccess),
           onUnauthorized: () => showError("访问授权已失效，请在原会话窗口重新登录后重试。"),
           copyText: copyPreviewText,

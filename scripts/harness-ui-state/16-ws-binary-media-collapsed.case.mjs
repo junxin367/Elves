@@ -3462,3 +3462,56 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
     { globals: { localStorage: freshDisk, matchMedia: () => ({ matches: false }) } },
   );
 });
+
+test("[ARCH-R45 r45-23-3] workspace-preview.js::openImagePreviewDialog 表驱动校验独立窗与主页面参数及超时清理", async () => {
+  const dom = createMiniDom();
+  const timers = new Map();
+  let nextTimer = 1;
+  const validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  await withHarnessMocks(
+    createWorkspacePreviewMocks16(dom, { safeInlineImageSource: s => s, onOpenImagePreview: noop }),
+    async loader => {
+      const { openImagePreviewDialog } = await loader.importModule("workspace-preview.js");
+      const cases = [
+        { name: "独立预览窗模式无 loading 仅设超时", loadingDelayMs: 0, crossOrigin: "", expectLoading: false, expectTimers: 1 },
+        { name: "主页面模式启用 150ms loading 与跨源钩子", loadingDelayMs: 150, crossOrigin: "anonymous", expectLoading: true, expectTimers: 2 },
+      ];
+      for (const entry of cases) {
+        timers.clear();
+        const hooks = [];
+        const handle = openImagePreviewDialog({
+          image: { alt: "示例图" },
+          src: validPng,
+          crossOrigin: entry.crossOrigin,
+          loadingDelayMs: entry.loadingDelayMs,
+          onBeforeOpen: () => hooks.push("before"),
+          onDialogCreated: () => hooks.push("created"),
+          onOpen: () => hooks.push("open"),
+          onClose: () => hooks.push("close"),
+        });
+        const dialog = dom.document.querySelector("#image-preview-dialog");
+        assert.equal(dialog.classList.contains("media-preview-loading"), entry.expectLoading, entry.name);
+        assert.equal(Boolean(dialog.querySelector(".media-preview-loading-indicator")), entry.expectLoading, entry.name);
+        assert.equal(dialog.querySelector("img").crossOrigin || "", entry.crossOrigin, entry.name);
+        assert.equal(timers.size, entry.expectTimers, entry.name);
+        handle.close();
+        assert.equal(timers.size, 0, `${entry.name} 关闭应清理全部定时器`);
+        assert.deepEqual(hooks, ["before", "created", "open", "close"], entry.name);
+      }
+    },
+    {
+      globals: {
+        document: dom.document,
+        window: dom.window,
+        location: { origin: "http://127.0.0.1:45223", pathname: "/" },
+        getComputedStyle: dom.window.getComputedStyle,
+        setTimeout: (fn, ms) => {
+          const id = nextTimer++;
+          timers.set(id, { fn, ms });
+          return id;
+        },
+        clearTimeout: id => timers.delete(id),
+      },
+    },
+  );
+});

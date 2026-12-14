@@ -172,6 +172,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Antigravity 备选通道降级状态构造与 stderr 凭据脱敏边界扫描 | `rust-lock-antigravity-usage` | `crates/elves-harness/src/antigravity/usage.rs`：`record_secondary_channel_degraded`、`scan_redaction_bare_value_end`、`scan_spaced_secret_token_end` |
 | Claude 用量账号标识哈希映射 | `rust-lock-claude-usage` | `crates/elves-harness/src/claude_usage.rs`：`account_scope_from_value` |
 | 工作区文件图标类型推导 | `js-lock-ui-file-icons` | `assets/harness/ui/file-icons.js`：`workspaceFileIconKind`（同时锁定已删除旧名 `fileIconKind` 防复活） |
+| 输入区底栏 Token 指标 DOM 渲染、数字滚动动画、缓存倒计时与点击详情弹窗同步 | `js-lock-composer-metrics` | `assets/harness/features/composer/metrics.js`：`renderMetricsIntoNode`（同时锁定已删除旧名 `renderMetrics` 防复活） |
+| 主会话与侧边会话共用定时发送时间选择弹窗构造器 | `js-lock-scheduled-message` | `assets/harness/features/composer/scheduled-message.js`：`createScheduledMessageDialog`（同时锁定已删除旧名 `ensureDialog`、`ensureSessionScheduleDialog` 防复活） |
+| 主工作区与独立文件预览窗共用图片灯箱预览器（加载态、15 秒超时守卫、错误缺省态、缩放与关闭清理） | `js-lock-workspace-preview` | `assets/harness/workspace-preview.js`：`openImagePreviewDialog`（同时锁定已删除旧名 `previewImage` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

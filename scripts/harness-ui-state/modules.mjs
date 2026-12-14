@@ -543,6 +543,7 @@ const modules = {
       composerMetricsContext: () => null,
       composerMetricsLatestTurn: () => null,
       renderComposerMetrics: noop,
+      renderMetricsIntoNode: noop,
       mountContextUsage: noop,
     }),
   ],
@@ -798,6 +799,28 @@ const modules = {
       submitScheduledMessage: asyncNoop,
       applyScheduledMessageWithdrawal: asyncNoop,
       getScheduledMessageDialog: () => null,
+      createScheduledMessageDialog: ({ onAfterClose = null } = {}) => {
+        const dialog = {
+          open: false,
+          isConnected: true,
+          close() {
+            if (!dialog.open) return;
+            dialog.open = false;
+            onAfterClose?.();
+          },
+          remove() {
+            dialog.isConnected = false;
+          },
+        };
+        dialog.scheduleFields = {
+          input: { value: "", disabled: false, focus: noop },
+          error: { textContent: "" },
+          open() {
+            dialog.open = true;
+          },
+        };
+        return dialog;
+      },
       openScheduledMessagePicker: noop,
       renderScheduledMessages: noop,
       scheduledMessagesSupported: () => false,
@@ -2442,7 +2465,10 @@ const modules = {
   mermaidEsm: ["vendor/mermaid.esm.js"],
   prosemirrorEsm: ["vendor/prosemirror.esm.js", () => ({ closeHistory: noop })],
   workspacePreviewLink: ["workspace-preview-link.js"],
-  workspacePreview: ["workspace-preview.js", () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value })],
+  workspacePreview: [
+    "workspace-preview.js",
+    () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value, openImagePreviewDialog: () => ({ close: noop }) }),
+  ],
   bootstrap: ["core/bootstrap.js"],
   globalInput: ["features/global-input.js"],
   pageLifecycle: ["features/session/page-lifecycle.js"],
