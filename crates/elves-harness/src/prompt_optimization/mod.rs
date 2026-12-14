@@ -311,16 +311,6 @@ fn strip_outer_markdown_fence(input: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-fn compact_text(input: &str, max_chars: usize) -> String {
-    input
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
-}
-
 pub(crate) async fn resolve_target_engine(
     controller: &HarnessController,
     instance_id: &str,
@@ -669,7 +659,10 @@ impl RemotePromptOptimization {
                     }
                 }
                 Ok(Err((error, isolation_mode))) => {
-                    let compact_err = compact_text(&error.to_string(), MAX_ERROR_CHARS);
+                    let compact_err = crate::conversation_naming::compact_title_preview(
+                        &error.to_string(),
+                        MAX_ERROR_CHARS,
+                    );
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "prompt_optimize.failed",
                         json!({

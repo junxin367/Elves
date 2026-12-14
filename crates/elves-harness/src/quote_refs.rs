@@ -1919,17 +1919,11 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
     if title.is_empty() || raw_first.is_empty() {
         return false;
     }
-    let clip = |s: &str| -> String {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(max_chars)
-            .collect()
-    };
     // 先剥离尾端 `input_files` 桥接附件列表（与 `attach_item` 一致），避免「引用 + 上传文件 + 短提问」误判为自定义标题。
     let raw_without_files = strip_trailing_input_files(raw_first);
-    if title == clip(raw_first) || title == clip(&raw_without_files) {
+    if title == crate::conversation_naming::compact_title_preview(raw_first, max_chars)
+        || title == crate::conversation_naming::compact_title_preview(&raw_without_files, max_chars)
+    {
         return true;
     }
     let mut normalized = normalize_for_hash(&raw_without_files);
@@ -1940,7 +1934,8 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
     {
         let stripped_head = head.trim();
         if !stripped_head.is_empty() {
-            if title == clip(stripped_head) {
+            if title == crate::conversation_naming::compact_title_preview(stripped_head, max_chars)
+            {
                 return true;
             }
             normalized = stripped_head.to_owned();
@@ -1978,12 +1973,16 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
         }
         if idx < lines.len() {
             let remaining = lines[idx..].join("\n");
-            if !remaining.trim().is_empty() && title == clip(&remaining) {
+            if !remaining.trim().is_empty()
+                && title == crate::conversation_naming::compact_title_preview(&remaining, max_chars)
+            {
                 return true;
             }
         }
         for candidate in first_quote_candidates {
-            if !candidate.is_empty() && title == clip(&candidate) {
+            if !candidate.is_empty()
+                && title == crate::conversation_naming::compact_title_preview(&candidate, max_chars)
+            {
                 return true;
             }
         }
@@ -2024,7 +2023,10 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
             heads
         };
         let direct_heads = collect_slash_heads(&normalized);
-        if direct_heads.iter().any(|head| title == clip(head)) {
+        if direct_heads
+            .iter()
+            .any(|head| title == crate::conversation_naming::compact_title_preview(head, max_chars))
+        {
             return true;
         }
         // 当直接形态未命中默认标题时：
@@ -2038,9 +2040,9 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
             });
         if should_try_expand
             && let Some(expanded) = expand_claude_collapsed_slash_skill(&normalized)
-            && collect_slash_heads(&expanded)
-                .iter()
-                .any(|head| title == clip(head))
+            && collect_slash_heads(&expanded).iter().any(|head| {
+                title == crate::conversation_naming::compact_title_preview(head, max_chars)
+            })
         {
             return true;
         }
