@@ -282,7 +282,6 @@ const PARTIAL_MOCK_DEFAULTS = {
   queueState: () => ({
     queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
     sameQueueOrder: (l, r) => l.length === r.length && l.every((id, i) => id === r[i]),
-    queueMessageIdentity: m => m?.id || "",
   }),
   skillCatalog: () => ({
     catalogCacheMs: 600000,

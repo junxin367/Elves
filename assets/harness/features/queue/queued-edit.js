@@ -45,6 +45,7 @@ import {
   editingQueuedPanesForEdit,
   getPaneEditingQueuedMessage,
   hasQueuedActionBusyForThread,
+  isQueuePaneBusy,
   queuedActionBusy,
   queuedEditById,
   queuedEdits,
@@ -532,7 +533,6 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const messageId = message?.id;
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
   const activeReceipt = () => (isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending);
-  const isPaneBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy());
   const isPaneStopping = () => (isSide ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping)) : getStopping());
   const activeEditingMsg = () => (isSide ? null : editingMessage);
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
@@ -553,7 +553,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     (message.submission?.status && message.submission.status !== "queued") ||
     threadReadOnly(threadId) ||
     !paneOnline() ||
-    isPaneBusy() ||
+    isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread }) ||
     isPaneStopping() ||
     activeReceipt() ||
     threadQueuedBusy() ||
@@ -619,7 +619,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     if (session?.capabilities?.queuedWithdrawDraft !== true) {
       fallbackDraft = await fallbackOrdinaryDraftFromMessage(message);
     }
-    // 此处已由上方 beginReceiptActivity(payload) 持有当前线程写活动锁，禁止再读聚合态 isPaneBusy()（会 100% 命中自身锁而静默返回）；
+    // 此处已由上方 beginReceiptActivity(payload) 持有当前线程写活动锁，禁止再读聚合态 isQueuePaneBusy(...)（会 100% 命中自身锁而静默返回）；
     // 仅检查外部并发写活动（hasOtherBusy）与面板发送态、停止态、回执、删除锁及实例可用性。
     const hasOtherBusy = Boolean(
       (isSide ? pane.composer?.state?.sending : readMainComposerState()?.sending === true) || finishActivity?.hasOtherBusy?.() === true,

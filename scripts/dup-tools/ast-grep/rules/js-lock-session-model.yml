@@ -1,4 +1,4 @@
-# ARCH-R45：会话模型队列快照版本号判定、快照应用与重读调度、触达版本递增与可见排队消息键提取，唯一实现位于 assets/harness/features/conversation/session-model.js（防复活旧名 queueSnapshotIsVersioned）。
+# ARCH-R45：会话模型队列快照版本号判定、快照应用与重读调度、触达版本递增与可见排队消息键提取，唯一实现位于 assets/harness/features/conversation/session-model.js（防复活旧名 queueSnapshotIsVersioned、queueMessageIdentity）。
 id: js-lock-session-model
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey)$
+        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey|queueMessageIdentity)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey)$
+        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey|queueMessageIdentity)$

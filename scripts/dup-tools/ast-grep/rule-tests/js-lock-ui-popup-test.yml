@@ -1,6 +1,7 @@
 id: js-lock-ui-popup
 valid:
-  - 'import { isKeyboardContextMenuEvent, resolveContextMenuPopupOptions } from "./ui/popup.js";'
+  - 'import { createPopupArrowOpenKeyHandler, isKeyboardContextMenuEvent, resolveContextMenuPopupOptions } from "./ui/popup.js";'
+  - 'menu.onkeydown = createPopupArrowOpenKeyHandler(menu);'
   - 'const isKeyboard = isKeyboardContextMenuEvent(event);'
   - 'const helper = { isKeyboardContextMenuEvent() { return false; } };'
   - 'function isKeyboardContextMenuEventLike(event) { return Boolean(event); }'
@@ -16,3 +17,7 @@ invalid:
   - 'function buildPopupChoiceBaseSignature(option) { return [option.label]; }'
   - 'export { buildPopupChoiceBaseSignature } from "./ui/popup.js";'
   - 'export { helper as buildPopupChoiceBaseSignature };'
+  - 'function createPopupArrowOpenKeyHandler(target) { return () => {}; }'
+  - 'const createPopupArrowOpenKeyHandler = target => () => {};'
+  - 'export { createPopupArrowOpenKeyHandler } from "./ui/popup.js";'
+  - 'export { onArrow as createPopupArrowOpenKeyHandler };'

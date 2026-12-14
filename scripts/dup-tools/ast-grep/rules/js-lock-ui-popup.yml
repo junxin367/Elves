@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39 / ARCH-R45：弹出层坐标、键盘右键判定与菜单选项基础展示签名，唯一实现位于 assets/harness/ui/popup.js（保留防复活旧名 isKeyboardContextMenu）。
+# ARCH-R26 / ARCH-R39 / ARCH-R45：弹出层坐标、键盘右键判定、方向键展开监听与菜单选项基础展示签名，唯一实现位于 assets/harness/ui/popup.js（保留防复活旧名 isKeyboardContextMenu）。
 id: js-lock-ui-popup
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(buildPopupChoiceBaseSignature|contextMenuPointerPosition|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
+        regex: ^(buildPopupChoiceBaseSignature|contextMenuPointerPosition|createPopupArrowOpenKeyHandler|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(buildPopupChoiceBaseSignature|contextMenuPointerPosition|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
+        regex: ^(buildPopupChoiceBaseSignature|contextMenuPointerPosition|createPopupArrowOpenKeyHandler|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$

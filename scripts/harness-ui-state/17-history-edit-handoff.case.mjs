@@ -515,7 +515,6 @@ async function createEditHandoffHarness({
       },
       queueState: {
         queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit"]),
-        queueMessageIdentity: m => m?.clientUserMessageId || m?.id,
         queueMessageQuotes: m => m?.quotes || [],
         setPendingSteer: v => v,
         syncEditableMessageMetadata() {},

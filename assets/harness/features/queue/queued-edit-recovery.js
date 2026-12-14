@@ -19,6 +19,7 @@ import { completeQueuedEditAction, finishQueuedMessageEdit } from "./queued-edit
 import {
   editingQueuedMessage,
   getPaneEditingQueuedMessage,
+  isQueuePaneBusy,
   queuedEditActions,
   queuedEditById,
   queuedEditCheckVersion,
@@ -183,7 +184,6 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
         const beforeCheck = check;
         const beforeReceipt = receiptForPayload({ threadId });
         const activeThreadId = () => (isSide ? pane?.threadId || "" : readMainSessionState().selectedId);
-        const liveBusy = () => (isSide ? Boolean(pane?.composer?.state?.sending || receiptActivityForThread(threadId)?.busy) : getBusy());
         const body = beforeCheck.notFound
           ? "未找到该会话或编辑记录（可能已被其他端删除或服务已重启）。解除锁定不会修改队列或重发消息，需要保留的文字请先复制。"
           : "核对队列编辑状态失败。请先检查当前会话与队列状态，确认后再解除锁定；解除锁定不会修改队列或重发消息。";
@@ -196,7 +196,7 @@ export function renderQueuedEditRecoveryControls(root, threadId, editId, pane = 
           session?.device?.id !== deviceId ||
           afterScope !== scope ||
           afterGeneration !== generation ||
-          liveBusy() ||
+          isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread }) ||
           threadReadOnly(threadId) ||
           queuedEditChecks.get(editId) !== beforeCheck
         )
@@ -242,7 +242,6 @@ async function resumePendingQueuedMessageEdit(threadId, editId, pane = null) {
   const deviceId = session?.device.id;
   const activeEdit = () => (isSide ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage);
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
-  const isBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || receiptActivityForThread(threadId)?.busy) : getBusy());
   if (
     !queuedEditActions.has(current?.action) ||
     current.deviceId !== deviceId ||
@@ -250,7 +249,7 @@ async function resumePendingQueuedMessageEdit(threadId, editId, pane = null) {
     current.payload.editId !== editId ||
     activeEdit()?.editId !== editId ||
     activeThreadId() !== threadId ||
-    isBusy() ||
+    isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread }) ||
     threadReadOnly(threadId)
   )
     return;
@@ -274,7 +273,7 @@ async function resumePendingQueuedMessageEdit(threadId, editId, pane = null) {
     !result?.canResume ||
     !targetOnline ||
     threadReadOnly(threadId) ||
-    isBusy()
+    isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread })
   )
     return;
   savePending(null, current);
@@ -287,11 +286,17 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   const deviceId = session?.device.id,
     check = queuedEditChecks.get(editId);
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
-  const isBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || receiptActivityForThread(threadId)?.busy) : getBusy());
   const activeReceipt = () => (isSide ? receiptForPayload({ threadId }) : pending);
   const currentThread = resolveQueuePaneThread(pane, threadId);
   const targetOnline = backendConnected(currentThread || threadId);
-  if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy() || activeThreadId() !== threadId || currentThread?.id !== threadId)
+  if (
+    !check?.result?.canDismiss ||
+    !targetOnline ||
+    threadReadOnly(threadId) ||
+    isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread }) ||
+    activeThreadId() !== threadId ||
+    currentThread?.id !== threadId
+  )
     return;
   const cur = activeReceipt();
   if (cur && (!queuedEditActions.has(cur.action) || cur.payload.editId !== editId || cur.payload.threadId !== threadId || cur.deviceId !== deviceId)) return;
@@ -302,7 +307,14 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
     return;
   const curAfter = activeReceipt();
   const onlineAfter = backendConnected(resolveQueuePaneThread(pane, threadId) || threadId);
-  if (session?.device.id !== deviceId || activeThreadId() !== threadId || !onlineAfter || threadReadOnly(threadId) || isBusy()) return;
+  if (
+    session?.device.id !== deviceId ||
+    activeThreadId() !== threadId ||
+    !onlineAfter ||
+    threadReadOnly(threadId) ||
+    isQueuePaneBusy({ isSide, pane, threadId, getBusy, receiptActivityForThread })
+  )
+    return;
   if (
     curAfter &&
     (!queuedEditActions.has(curAfter.action) || curAfter.payload.editId !== editId || curAfter.payload.threadId !== threadId || curAfter.deviceId !== deviceId)

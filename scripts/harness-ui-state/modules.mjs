@@ -1,7 +1,13 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import { canonicalImageMime } from "../../assets/harness/attachments.js";
 import { normalizeBackgroundTaskKind } from "../../assets/harness/background-tasks.js";
-import { abortError, notifyStreamOnlineIfNotGuarded, pausePollingState, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
+import {
+  abortError,
+  notifyStreamOnlineIfNotGuarded,
+  pausePollingState,
+  readJsonOverWsOrFallback,
+  serializeViewContextKey,
+} from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
 import { awaitWithAbort } from "../../assets/harness/core/util.js";
@@ -80,6 +86,7 @@ const modules = {
         abortError,
         notifyStreamOnlineIfNotGuarded,
         pausePollingState,
+        serializeViewContextKey,
         requestRemote: asyncNoop,
         prepareRemoteTunnelAccess: noop,
         handleRemoteChannelEvent: () => false,
@@ -1016,6 +1023,15 @@ const modules = {
       markLiveThreadStale: noop,
       takeLiveThreadView: () => null,
       liveThreadMatchesFingerprint: () => false,
+      preserveExistingThreadQueueState: (nextThread, existingThread, existingQueueVersion) => {
+        if (!nextThread || existingThread?.id !== nextThread.id) return;
+        if (Array.isArray(existingThread.queuedMessages)) nextThread.queuedMessages = existingThread.queuedMessages;
+        if (Array.isArray(existingThread.queuedEdits)) nextThread.queuedEdits = existingThread.queuedEdits;
+        if (existingQueueVersion) {
+          nextThread.queueEpoch = existingQueueVersion.queueEpoch;
+          nextThread.queueRevision = existingQueueVersion.queueRevision;
+        }
+      },
       preserveUnchangedHistoryItems: (_p, items) => items,
       pruneLiveThreadStores: noop,
       currentLiveThreadLimit: () => 4,
@@ -1462,7 +1478,6 @@ const modules = {
       queueDrag: null,
       sanitizeQueuedEdit: value => value,
       queuedEditById: () => null,
-      queueMessageIdentity: item => item?.clientUserMessageId || item?.id || "",
       queueSnapshotRemovedMessage: () => false,
       queueMessageText: m => m?.text || "",
       queueMessageQuotes: () => [],
@@ -1492,6 +1507,8 @@ const modules = {
       refreshQueuePaneComposer: noop,
       resolveQueuePaneThread: (pane = null, threadId = null) =>
         pane && !pane.primaryMain ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : null,
+      isQueuePaneBusy: ({ isSide = false, pane = null, threadId = "", getBusy, receiptActivityForThread } = {}) =>
+        isSide ? Boolean(pane?.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy(),
       sameQueueOrder: () => true,
     }),
   ],
@@ -2417,26 +2434,37 @@ const modules = {
   overlayManager: ["ui/overlay-manager.js"],
   popup: [
     "ui/popup.js",
-    () => ({
-      closePopup: noop,
-      activePopup: null,
-      openPopup: noop,
-      togglePopup: noop,
-      renderPopup: noop,
-      cancelPendingPopup: noop,
-      fitPopup: noop,
-      pendingPopup: null,
-      openDeferredPopup: noop,
-      hasPendingPopup: () => false,
-      registerSelectCommitter: noop,
-      closeAppMenus: noop,
-      setActivePopup: noop,
-      buildPopupChoiceBaseSignature: option => [option?.value ?? option?.label ?? ""],
-      contextMenuPointerPosition: () => ({ x: 0, y: 0 }),
-      isKeyboardContextMenuEvent: () => false,
-      registerAppMenuCloser: noop,
-      resolveContextMenuPopupOptions: () => ({}),
-    }),
+    () => {
+      const stubObj = {
+        closePopup: noop,
+        activePopup: null,
+        openPopup: noop,
+        togglePopup: noop,
+        renderPopup: noop,
+        cancelPendingPopup: noop,
+        fitPopup: noop,
+        pendingPopup: null,
+        openDeferredPopup: noop,
+        hasPendingPopup: () => false,
+        registerSelectCommitter: noop,
+        closeAppMenus: noop,
+        setActivePopup: noop,
+        buildPopupChoiceBaseSignature: option => [option?.value ?? option?.label ?? ""],
+        contextMenuPointerPosition: () => ({ x: 0, y: 0 }),
+        createPopupArrowOpenKeyHandler:
+          (target, openFn = stubObj.openPopup) =>
+          event => {
+            if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+              event.preventDefault();
+              openFn(target, { edge: event.key === "ArrowUp" ? "last" : "first" });
+            }
+          },
+        isKeyboardContextMenuEvent: () => false,
+        registerAppMenuCloser: noop,
+        resolveContextMenuPopupOptions: () => ({}),
+      };
+      return stubObj;
+    },
   ],
   position: ["ui/position.js", () => ({ menuHorizontalLeft: () => 0 })],
   scrollFollow: [

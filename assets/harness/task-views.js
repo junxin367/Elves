@@ -14,7 +14,7 @@ import {
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
 import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "./format.js";
-import { pausePollingState } from "./channels.js";
+import { pausePollingState, serializeViewContextKey } from "./channels.js";
 
 const states = { running: "执行中", completed: "已完成", failed: "失败", stopped: "已停止", cancelled: "已取消", unknown: "状态待核对" };
 const ended = s => ["completed", "failed", "stopped", "cancelled"].includes(s);
@@ -473,10 +473,6 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     readReason = "",
     stopFailure = "";
   const recordNodes = new Map();
-  const scope = () => {
-    const c = getContext();
-    return JSON.stringify([c.deviceId, c.cacheScope, c.threadId, c.connectionVersion]);
-  };
   function owned() {
     return !disposed && visible && !document.hidden && getContext().threadId === id;
   }
@@ -488,7 +484,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     const taskEnv = {
       readOnly: Boolean(c.readOnly),
       connected: c.connected === true,
-      sessionAvailable: owned() && scope() === lastIdentity,
+      sessionAvailable: owned() && serializeViewContextKey(c) === lastIdentity,
       readFailed: Boolean(readFailed || readReason),
       readReason,
       supportsStop: typeof stop === "function",
@@ -673,7 +669,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
       return;
     }
     const seq = ++polling.epoch,
-      identity = scope();
+      identity = serializeViewContextKey(getContext());
     const abort = (polling.controller = new AbortController());
     polling.inFlight = true;
     // 用户要求：首次无数据读取使用等高纯骨架（不再在顶部插入“正在读取…”顶推列表）；已有列表静默同步仅展示标题栏右侧微旋转环。
@@ -690,7 +686,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     }
     try {
       const r = await read(isDetail ? "backgroundTaskDetail" : "backgroundTaskRecords", { threadId: id, ...(task ? { taskId: task } : {}) }, abort.signal);
-      if (!owned() || polling.epoch !== seq || scope() !== identity) return;
+      if (!owned() || polling.epoch !== seq || serializeViewContextKey(getContext()) !== identity) return;
       if (
         r?.ok !== true ||
         r.threadId !== id ||
@@ -765,7 +761,7 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     if (!writable() || !stop || pending.has(key())) return;
     const k = key(),
       token = latest.token,
-      identity = scope(),
+      identity = serializeViewContextKey(getContext()),
       marker = { label: "正在请求停止" };
     pending.set(k, marker);
     stopFailure = "";
@@ -774,11 +770,11 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
     try {
       const r = await stop({ threadId: id, taskId: task, token });
       // 自然结束、身份变化或另一视图已核对终态后，迟到停止回执不能重建按钮或污染新会话。
-      if (scope() !== identity || pending.get(k) !== marker) return;
+      if (serializeViewContextKey(getContext()) !== identity || pending.get(k) !== marker) return;
       if (r?.ok !== true || r.threadId !== id || r.taskId !== task || r.status !== "requested") throw Error("停止结果待核对");
       marker.label = "已请求停止";
     } catch (e) {
-      if (scope() !== identity || pending.get(k) !== marker) return;
+      if (serializeViewContextKey(getContext()) !== identity || pending.get(k) !== marker) return;
       if (e.notSubmitted === true || (!e.outcomeUnknown && (e.operationState === "failed" || [400, 403, 404, 409].includes(e.code)))) {
         pending.delete(k);
         stopFailure = e.message || "停止请求失败";
@@ -787,15 +783,15 @@ export function mountTaskView(host, { item, getContext, read, stop, pending, ope
         marker.error = e.message || "停止结果待核对";
       }
     }
-    if (owned() && scope() === identity && latest?.token === token) {
+    if (owned() && serializeViewContextKey(getContext()) === identity && latest?.token === token) {
       signature = null;
       paint(latest);
       void refresh();
     }
   }
   function updateContext() {
-    const s = scope(),
-      c = getContext();
+    const c = getContext(),
+      s = serializeViewContextKey(c);
     // 记录列表为纯只读视图，不依赖 c.readOnly；同一会话与连接代次切回可见或重连恢复时保留签名和既有行节点，
     // 避免反复清空 signature 引发“正在读取…”闪现与整批重建。切换会话或连接代次时仍彻底清理旧数据。
     const next = isDetail ? JSON.stringify([s, c.connected, c.readOnly]) : JSON.stringify([s, c.connected]);

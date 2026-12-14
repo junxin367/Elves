@@ -19,7 +19,14 @@ import { threadDeleted } from "../sidebar/deletion-state.js";
 import { checkPendingCompactionReceipt, compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction } from "./compaction.js";
 import { clearThreadInlineError, legacySentDisplayTurn, visibleMessageAnchor } from "./history-state.js";
 import * as historyMod from "./history.js";
-import { cloneTurnsMap, getLiveThreadStore, liveThreadMatchesFingerprint, putLiveThreadStore, removeLiveThreadStore } from "./live-store.js";
+import {
+  cloneTurnsMap,
+  getLiveThreadStore,
+  liveThreadMatchesFingerprint,
+  preserveExistingThreadQueueState,
+  putLiveThreadStore,
+  removeLiveThreadStore,
+} from "./live-store.js";
 import {
   applySideIdleReleasedToThread,
   bumpStateTouchedVersions,
@@ -689,13 +696,8 @@ export function createSessionDataController({
     const queueSync = syncQueueVersionFromStore(liveStore, { replace: false });
     if (liveStore.thread?.id === threadId) {
       const nextThread = { ...liveStore.thread };
-      if (!queueSync.adoptQueue && prevThread) {
-        if (Array.isArray(prevThread.queuedMessages)) nextThread.queuedMessages = prevThread.queuedMessages;
-        if (Array.isArray(prevThread.queuedEdits)) nextThread.queuedEdits = prevThread.queuedEdits;
-        if (state.queueSnapshotVersion) {
-          nextThread.queueEpoch = state.queueSnapshotVersion.queueEpoch;
-          nextThread.queueRevision = state.queueSnapshotVersion.queueRevision;
-        }
+      if (!queueSync.adoptQueue) {
+        preserveExistingThreadQueueState(nextThread, prevThread, state.queueSnapshotVersion);
       }
       syncAuthoritativeRequests(nextThread, threadId);
       if (

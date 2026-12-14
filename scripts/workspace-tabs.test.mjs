@@ -1,7 +1,7 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
-import { pausePollingState } from "../assets/harness/channels.js";
+import { pausePollingState, serializeViewContextKey } from "../assets/harness/channels.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS, computePanelExitDurationMs } from "../assets/harness/ui/motion.js";
 import { planWorkspacePushTransition } from "../assets/harness/ui/panel-push-motion.js";
@@ -11544,5 +11544,44 @@ test("[ARCH-R45 单元测试] channels.js::pausePollingState 覆盖 onAfterPause
     }
   } finally {
     globalThis.clearTimeout = prevClearTimeout;
+  }
+});
+
+test("[ARCH-R45 单元测试] channels.js::serializeViewContextKey 覆盖 includeConnectionVersion 开关与空值防御", () => {
+  const cases = [
+    {
+      name: "默认含 connectionVersion（完整字段）",
+      context: { deviceId: "dev-1", cacheScope: "scope-a", threadId: "t-1", connectionVersion: 3 },
+      options: undefined,
+      expected: JSON.stringify(["dev-1", "scope-a", "t-1", 3]),
+    },
+    {
+      name: "显式 includeConnectionVersion: false（忽略 connectionVersion）",
+      context: { deviceId: "dev-1", cacheScope: "scope-a", threadId: "t-1", connectionVersion: 3 },
+      options: { includeConnectionVersion: false },
+      expected: JSON.stringify(["dev-1", "scope-a", "t-1"]),
+    },
+    {
+      name: "context 为 null 且默认含 connectionVersion（空串与 0 兜底）",
+      context: null,
+      options: undefined,
+      expected: JSON.stringify(["", "", "", 0]),
+    },
+    {
+      name: "context 为 undefined 且 includeConnectionVersion: false",
+      context: undefined,
+      options: { includeConnectionVersion: false },
+      expected: JSON.stringify(["", "", ""]),
+    },
+    {
+      name: "connectionVersion 为 0 与缺失字段保持 0 / 空串",
+      context: { threadId: "t-2", connectionVersion: 0 },
+      options: { includeConnectionVersion: true },
+      expected: JSON.stringify(["", "", "t-2", 0]),
+    },
+  ];
+  for (const row of cases) {
+    const actual = row.options === undefined ? serializeViewContextKey(row.context) : serializeViewContextKey(row.context, row.options);
+    assert.equal(actual, row.expected, row.name);
   }
 });

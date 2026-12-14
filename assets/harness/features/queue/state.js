@@ -7,6 +7,7 @@ import { getMainConversationPane, readMainSessionState, scheduleInitializedMainP
 import { validFileMentionSelection } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
+import { visibleQueueMessageKey } from "../conversation/session-model.js";
 import { validOptionalInlineQuotes } from "../quotes/model.js";
 
 export let editingQueuedMessage = null;
@@ -48,6 +49,9 @@ export function resolveQueuePaneThread(pane = null, threadId = null) {
     return pane.state?.thread?.id === threadId ? pane.state.thread : null;
   }
   return readMainSessionState().thread;
+}
+export function isQueuePaneBusy({ isSide = false, pane = null, threadId = "", getBusy, receiptActivityForThread } = {}) {
+  return isSide ? Boolean(pane?.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy();
 }
 export function editingQueuedPanesForEdit(edit) {
   const panes = [];
@@ -240,13 +244,10 @@ export function scrollQueueDrag(drag) {
     }
   });
 }
-export function queueMessageIdentity(message) {
-  return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId ?? (!message?.serverQueuedMessageId ? message?.id : null);
-}
 export function queueSnapshotRemovedMessage(previous, next) {
-  const nextIds = new Set((next || []).map(queueMessageIdentity).filter(Boolean));
+  const nextIds = new Set((next || []).map(visibleQueueMessageKey).filter(Boolean));
   return (previous || []).some(message => {
-    const id = queueMessageIdentity(message);
+    const id = visibleQueueMessageKey(message);
     return id && !nextIds.has(id);
   });
 }

@@ -5,7 +5,7 @@ import { createModalDialog } from "../../ui/dialog.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } from "../../ui/datetime.js";
 import { button, element, reconcileDomChildren } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, createPopupArrowOpenKeyHandler, renderPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
 import * as actionGuards from "../../core/action-guards.js";
@@ -675,12 +675,7 @@ export function renderScheduledMessages(rootOverride = null) {
       menu.popupWidth = 112;
       menu.popupAutoWidth = true;
       menu.popupMaxWidth = 280;
-      menu.onkeydown = event => {
-        if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-          event.preventDefault();
-          openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
-        }
-      };
+      menu.onkeydown = createPopupArrowOpenKeyHandler(menu);
       row.append(glyph, copy, menu);
       entry = { row, copy, heading, titleNode, quoteNode, statusNode, textNode, reasonNode, menu, message };
       if (canReuse) rowsCache.set(key, entry);

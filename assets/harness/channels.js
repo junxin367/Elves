@@ -1292,6 +1292,16 @@ export function pausePollingState(state, { setHeadingSync = null, onAfterPause =
   onAfterPause?.();
 }
 
+// ARCH-R45：统一侧栏只读轮询视图（subagent-views.js / task-views.js）的会话上下文作用域键序列化。
+// 区分“会话/授权身份”（includeConnectionVersion = false）与“连接代次”（includeConnectionVersion = true）：
+// 断线/重连递增 connectionVersion 时仅中止在途请求并重新核对，不得误判为会话切换而清空已展示列表或闪现骨架。
+export function serializeViewContextKey(context, { includeConnectionVersion = true } = {}) {
+  const current = context || {};
+  const fields = [current.deviceId || "", current.cacheScope || "", current.threadId || ""];
+  if (includeConnectionVersion) fields.push(current.connectionVersion ?? 0);
+  return JSON.stringify(fields);
+}
+
 export function createChannelEventStream() {
   const sockets = new Map();
   const retries = new Map();

@@ -6,7 +6,7 @@ import { performAndroidHapticFeedback } from "../../platform.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, createPopupArrowOpenKeyHandler, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, mutate, reloadThread, renderMessages, renderSidebar } from "../../core/actions.js";
 import { getConversationPanesForThread, getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { getBusy, getConnected, session, getStopping } from "../../core/state.js";
@@ -18,7 +18,7 @@ import { beginSendTiming, observeSendTimingQueue } from "../composer/send-timing
 import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleReload } from "../conversation/event-sync.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
-import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
+import { isVersionedQueueSnapshot, visibleQueueMessageKey } from "../conversation/session-model.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { clearThreadUnreadAfterSend } from "../sidebar/list-state.js";
 import { beginQueuedMessageEdit, finishQueuedMessageEdit } from "./queued-edit.js";
@@ -40,7 +40,6 @@ import {
   pendingSteer,
   queueDrag,
   queueMessageDisplayPrompt,
-  queueMessageIdentity,
   queueMessageQuotes,
   queuedActionBusy,
   queuedEditActions,
@@ -508,7 +507,7 @@ export function confirmQueuedSteerDisplay(id, messageId, result) {
       record = rememberSendDisplay(
         {
           threadId: id,
-          clientUserMessageId: queueMessageIdentity(message) || messageId,
+          clientUserMessageId: visibleQueueMessageKey(message) || messageId,
           prompt,
           images: message.context?.imageAttachments || message.images || [],
           files: message.context?.fileAttachments || message.files || [],
@@ -769,12 +768,7 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
         action: () => void removeQueuedMessage(threadId, messageId, pane),
       },
     ];
-    menu.onkeydown = event => {
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault();
-        openPopup(menu, { edge: event.key === "ArrowUp" ? "last" : "first" });
-      }
-    };
+    menu.onkeydown = createPopupArrowOpenKeyHandler(menu);
     row.oncontextmenu = event => {
       event.preventDefault();
       event.stopPropagation?.();

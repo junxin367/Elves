@@ -1,6 +1,7 @@
 id: js-lock-channels
 valid:
-  - 'import { abortError, measurementsExcludingOrigin, notifyStreamOnlineIfNotGuarded, readJsonOverWsOrFallback } from "../channels.js";'
+  - 'import { abortError, measurementsExcludingOrigin, notifyStreamOnlineIfNotGuarded, readJsonOverWsOrFallback, serializeViewContextKey } from "../channels.js";'
+  - 'const key = serializeViewContextKey(getContext(), { includeConnectionVersion: false });'
   - 'const next = measurementsExcludingOrigin(origin, latest);'
   - 'throw abortError(reason);'
   - 'notifyStreamOnlineIfNotGuarded({ inactive: false, stream });'
@@ -31,3 +32,7 @@ invalid:
   - 'export const pausePollingState = state => { ++state.epoch; };'
   - 'export { pausePollingState } from "../channels.js";'
   - 'export { stopPolling as pausePollingState };'
+  - 'function serializeViewContextKey(ctx) { return JSON.stringify([ctx?.threadId || ""]); }'
+  - 'const serializeViewContextKey = ctx => JSON.stringify([ctx?.threadId || ""]);'
+  - 'export { serializeViewContextKey } from "./channels.js";'
+  - 'export { scopeKey as serializeViewContextKey };'

@@ -4,7 +4,7 @@ import { $, button, element, reconcileDomChildren } from "../../ui/dom.js";
 import { copyText } from "../../ui/clipboard.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { activePopup, closePopup, fitPopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, createPopupArrowOpenKeyHandler, fitPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, reloadThread, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
@@ -1954,12 +1954,7 @@ export function renderSidebar() {
       options.popupWidth = 176;
       options.popupAutoWidth = true;
       options.popupClassName = "priority-options-popup";
-      options.onkeydown = event => {
-        if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-          event.preventDefault();
-          openPopup(options, { edge: event.key === "ArrowUp" ? "last" : "first" });
-        }
-      };
+      options.onkeydown = createPopupArrowOpenKeyHandler(options);
       domCache.priorityControls = { actions, clear, options };
     }
     const { actions, clear, options } = domCache.priorityControls;

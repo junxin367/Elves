@@ -1112,3 +1112,12 @@ function fitPopupSubmenu() {
   submenu.node.style.left = `${Math.max(left + padding, Math.min(x, left + width - menuWidth - padding))}px`;
   submenu.node.style.top = `${Math.max(top + padding, Math.min(source.top - 4, top + height - menuHeight - padding))}px`;
 }
+
+export function createPopupArrowOpenKeyHandler(target, openFn = openPopup) {
+  return event => {
+    if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      openFn(target, { edge: event.key === "ArrowUp" ? "last" : "first" });
+    }
+  };
+}

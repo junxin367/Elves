@@ -3486,7 +3486,6 @@ function createSelectionSwitchFixture() {
       queueState: {
         queuedEditActions: new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]),
         setQueuedEditCheckVersion: v => v,
-        queueMessageIdentity: () => "",
         queueMessageText: () => "",
         queueMessageDisplayPrompt: () => "",
       },

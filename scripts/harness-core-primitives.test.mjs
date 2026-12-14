@@ -5345,3 +5345,73 @@ test("[ARCH-R45] background-tasks.js::normalizeBackgroundTaskKind 表驱动参�
     assert.equal(options === undefined ? normalizeBackgroundTaskKind(input) : normalizeBackgroundTaskKind(input, options), expected);
   }
 });
+
+test("[ARCH-R45] queue/state.js::isQueuePaneBusy 表驱动覆盖 isSide 布尔、闭包调用与空值防御", async () => {
+  await withHarnessMocks(mockModules(["platform", "coreActions", "paneRegistry", "fileMentions", "promptEditor", "pendingState", "model"]), async loader => {
+    const { isQueuePaneBusy } = await loader.importModule("features/queue/state.js");
+    const cases = [
+      {
+        name: "主窗格 isSide=false 走 getBusy() 为 true 且不查 receiptActivity",
+        input: { isSide: false, pane: { composer: { state: { sending: false } } }, threadId: "t-1" },
+        busyVal: true,
+        activity: { busy: false },
+        expected: true,
+        expectReceiptCalls: 0,
+      },
+      {
+        name: "主窗格 isSide=false 走 getBusy() 为 false（忽略侧栏 sending/activity）",
+        input: { isSide: false, pane: { composer: { state: { sending: true } } }, threadId: "t-1" },
+        busyVal: false,
+        activity: { busy: true },
+        expected: false,
+        expectReceiptCalls: 0,
+      },
+      {
+        name: "侧栏发送中 sending=true 短路返回 true",
+        input: { isSide: true, pane: { composer: { state: { sending: true } } }, threadId: "t-1" },
+        busyVal: false,
+        activity: { busy: false },
+        expected: true,
+        expectReceiptCalls: 0,
+      },
+      {
+        name: "侧栏未发送但 threadId 存在活动回执 busy=true 返回 true",
+        input: { isSide: true, pane: { composer: { state: { sending: false } } }, threadId: "t-2" },
+        busyVal: false,
+        activity: { busy: true },
+        expected: true,
+        expectReceiptCalls: 1,
+      },
+      {
+        name: "侧栏 pane 为 null 且 threadId 为空时不触发 receiptActivityForThread",
+        input: { isSide: true, pane: null, threadId: "" },
+        busyVal: true,
+        activity: { busy: true },
+        expected: false,
+        expectReceiptCalls: 0,
+      },
+      {
+        name: "侧栏无发送且无活动回执返回 false",
+        input: { isSide: true, pane: null, threadId: "t-3" },
+        busyVal: true,
+        activity: null,
+        expected: false,
+        expectReceiptCalls: 1,
+      },
+    ];
+    for (const row of cases) {
+      let receiptCalls = 0;
+      const actual = isQueuePaneBusy({
+        ...row.input,
+        getBusy: () => row.busyVal,
+        receiptActivityForThread: tid => {
+          receiptCalls++;
+          assert.equal(tid, row.input.threadId);
+          return row.activity;
+        },
+      });
+      assert.equal(actual, row.expected, row.name);
+      assert.equal(receiptCalls, row.expectReceiptCalls, `${row.name}（receiptActivity 调用次数）`);
+    }
+  });
+});

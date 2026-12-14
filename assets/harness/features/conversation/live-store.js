@@ -264,13 +264,15 @@ function createTouchTracker(store, previous = null) {
   store.touchedFields = wrap(fieldSeq, previous?.touchedFields);
 }
 
-// 滞后或未读到队列版本的快照/空壳面板回写 liveStore 时，不得擦除已有队列版本与待发队列内容。
-function preserveExistingThreadQueueState(nextThread, existingThread, existingQueueVersion) {
-  if (!nextThread || !existingQueueVersion || existingThread?.id !== nextThread.id) return;
+// 滞后或未读到队列版本的快照/空壳面板回写 liveStore 或从 liveStore 同步至面板状态时，不得擦除已有队列版本与待发队列内容。
+export function preserveExistingThreadQueueState(nextThread, existingThread, existingQueueVersion) {
+  if (!nextThread || existingThread?.id !== nextThread.id) return;
   if (Array.isArray(existingThread.queuedMessages)) nextThread.queuedMessages = existingThread.queuedMessages;
   if (Array.isArray(existingThread.queuedEdits)) nextThread.queuedEdits = existingThread.queuedEdits;
-  nextThread.queueEpoch = existingQueueVersion.queueEpoch;
-  nextThread.queueRevision = existingQueueVersion.queueRevision;
+  if (existingQueueVersion) {
+    nextThread.queueEpoch = existingQueueVersion.queueEpoch;
+    nextThread.queueRevision = existingQueueVersion.queueRevision;
+  }
 }
 
 export function putLiveThreadStore(

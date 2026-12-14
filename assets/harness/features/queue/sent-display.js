@@ -3,7 +3,8 @@
 import { dispatchToSubscribedPanes, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { stagedImageUrl } from "../../local-inputs.js";
-import { queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes } from "./state.js";
+import { visibleQueueMessageKey } from "../conversation/session-model.js";
+import { queueMessageDisplayPrompt, queueMessageQuotes } from "./state.js";
 import { normalizeQuoteInput } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 
@@ -173,7 +174,7 @@ export function reconcileSentMessageDisplays(id, messages) {
       sentMessageDisplayFor(message, id) ||
       rememberSendDisplay({
         threadId: id,
-        clientUserMessageId: queueMessageIdentity(message) || message.id,
+        clientUserMessageId: visibleQueueMessageKey(message) || message.id,
         prompt,
         images: message.context?.imageAttachments || message.images || [],
         files: message.context?.fileAttachments || message.files || [],

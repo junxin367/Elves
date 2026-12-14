@@ -24,3 +24,7 @@ invalid:
   - 'const applyPaneQueueSnapshotOrReload = (target, threadId, result) => false;'
   - 'export { applyPaneQueueSnapshotOrReload } from "../conversation/session-model.js";'
   - 'export { applyQueue as applyPaneQueueSnapshotOrReload };'
+  - 'export function queueMessageIdentity(message) { return message?.id ?? null; }'
+  - 'const queueMessageIdentity = message => message?.id;'
+  - 'export { queueMessageIdentity } from "./state.js";'
+  - 'export { visibleQueueMessageKey as queueMessageIdentity } from "../conversation/session-model.js";'

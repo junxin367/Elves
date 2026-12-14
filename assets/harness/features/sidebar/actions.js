@@ -9,7 +9,7 @@ import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
-import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
+import { closePopup, createPopupArrowOpenKeyHandler, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, session, getSidebar } from "../../core/state.js";
@@ -149,12 +149,7 @@ export function rowMenu(id, label, options) {
   node.setAttribute("aria-haspopup", "menu");
   node.setAttribute("aria-expanded", "false");
   node.disabled = sidebarBusy || !getConnected();
-  node.onkeydown = event => {
-    if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-      event.preventDefault();
-      openPopup(node, { edge: event.key === "ArrowUp" ? "last" : "first" });
-    }
-  };
+  node.onkeydown = createPopupArrowOpenKeyHandler(node);
   return node;
 }
 function prefetchRowSubmenus(menu) {

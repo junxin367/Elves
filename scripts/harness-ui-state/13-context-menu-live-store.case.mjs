@@ -5389,7 +5389,6 @@ async function verifySelectionBackoffAndTranscriptAudit() {
       localInputs: { stagedImageUrl: img => img.url },
       queueState: {
         queueMessageDisplayPrompt: m => m.prompt || "",
-        queueMessageIdentity: m => m.id,
         queueMessageText: m => m.text || "",
       },
       capabilities: { privateInputScope: s => s.scope },

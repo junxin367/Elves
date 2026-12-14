@@ -16,7 +16,7 @@ import {
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
 import { duration, finiteTime, nonempty } from "./format.js";
-import { pausePollingState } from "./channels.js";
+import { pausePollingState, serializeViewContextKey } from "./channels.js";
 
 function normalizeSnapshot(value, threadId) {
   const validItem = item => item && nonempty(item.id);
@@ -115,16 +115,6 @@ export function mountSubagentsView(
   let completedCountNode = null;
   let completedListNode = null;
 
-  // 区分“会话/授权身份”与“连接代次”：断线/重连递增 connectionVersion 时仅中止在途请求并重新核对，
-  // 不得误判为会话切换而清空已展示列表或闪现骨架。
-  const identity = () => {
-    const c = getContext() || {};
-    return JSON.stringify([c.deviceId || "", c.cacheScope || "", c.threadId || ""]);
-  };
-  const scope = () => {
-    const c = getContext() || {};
-    return JSON.stringify([c.deviceId || "", c.cacheScope || "", c.threadId || "", c.connectionVersion ?? 0]);
-  };
   const ancestorHidden = () => Boolean(section.closest?.("[hidden],[inert]"));
   const owned = () => !disposed && visible && !document.hidden && !ancestorHidden() && (getContext()?.threadId || "") === threadId;
 
@@ -461,7 +451,7 @@ export function mountSubagentsView(
       return;
     }
     const seq = ++polling.epoch;
-    const identity = scope();
+    const identity = serializeViewContextKey(getContext());
     const abort = typeof AbortController === "function" ? new AbortController() : null;
     polling.controller = abort;
     polling.inFlight = true;
@@ -480,7 +470,7 @@ export function mountSubagentsView(
     attempted = true;
     try {
       const result = await read(threadId, abort?.signal);
-      if (!owned() || seq !== polling.epoch || scope() !== identity) return;
+      if (!owned() || seq !== polling.epoch || serializeViewContextKey(getContext()) !== identity) return;
       const normalized = normalizeSnapshot(result, threadId);
       const merged = mergeWithPrevious(normalized, Date.now());
       readReason = "";
@@ -551,8 +541,9 @@ export function mountSubagentsView(
       pausePollingState(polling, { setHeadingSync, onAfterPause: stopTicker });
       return;
     }
-    const id = identity();
-    const s = scope();
+    // 区分“会话/授权身份”（不含 connectionVersion）与“连接代次”：断线重连递增 connectionVersion 不清空已展示列表。
+    const id = serializeViewContextKey(c, { includeConnectionVersion: false });
+    const s = serializeViewContextKey(c);
     const next = JSON.stringify([s, c.connected !== false, c.subagentsEnabled !== false, c.subagentsPending === true, c.subagentsCapabilityUnknown === true]);
     if (lastScope !== next) {
       const identityChanged = lastIdentity !== null && lastIdentity !== id;
