@@ -251,7 +251,7 @@ pub(crate) async fn desktop_test_auth(
     name: &str,
     token_hash: &str,
     scope: &str,
-) -> crate::RequestAuthorization {
+) -> crate::HarnessAuthorization {
     let controller = crate::HarnessController::new(state_dir).unwrap();
     controller.auth.set_desktop_running_for_test(true);
     let device = crate::Device {

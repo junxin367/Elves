@@ -1585,17 +1585,21 @@ async fn close_wsl_child_process_respects_cleanup_flag_and_timeout_fallback() {
     }
 }
 
+async fn spawn_node_jsonrpc_line_handler(handler_body: &str) -> Arc<AcpClient> {
+    let script = format!(
+        "const rl = require('readline').createInterface({{ input: process.stdin }});\n\
+         rl.on('line', (line) => {{\n\
+         let q; try {{ q = JSON.parse(line); }} catch {{ return; }}\n\
+         {handler_body}\n\
+         }});\n"
+    );
+    spawn_node_multiplexed_script(&script).await
+}
+
 #[tokio::test]
 async fn session_open_dispatches_load_and_resume_methods() {
-    let client = spawn_node_multiplexed_script(
-        r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
-  if (q.id === undefined) return;
-  console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { method: q.method, params: q.params } }));
-});
-"#,
+    let client = spawn_node_jsonrpc_line_handler(
+        "if (q.id === undefined) return; console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { method: q.method, params: q.params } }));",
     )
     .await;
 
