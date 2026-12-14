@@ -527,3 +527,28 @@ pub(crate) fn summarize_toggle_batch_outcomes<S>(
         patch_snapshots,
     }
 }
+
+/// 按导入项指定的 `source_id` 查找在线源快照：
+/// 仅当 `source_id` 为空时才自动回退首个包含目标条目的在线实例；
+/// 指定 `source_id` 时严格按用户审阅确认的实例匹配，源失效时返回 `None`，绝不静默换源。
+pub(crate) fn find_import_source_snapshot<'a, S, AvailFn, HasEntryFn>(
+    snapshots: &'a [S],
+    source_id: &str,
+    is_available: AvailFn,
+    has_entry: HasEntryFn,
+) -> Option<&'a S>
+where
+    S: InstanceSnapshotId,
+    AvailFn: Fn(&S) -> bool,
+    HasEntryFn: Fn(&S) -> bool,
+{
+    if source_id.is_empty() {
+        snapshots
+            .iter()
+            .find(|snap| is_available(snap) && has_entry(snap))
+    } else {
+        snapshots
+            .iter()
+            .find(|snap| is_available(snap) && snap.instance_id() == source_id && has_entry(snap))
+    }
+}

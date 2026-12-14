@@ -1,0 +1,6 @@
+id: rust-lock-mcp-reconcile
+valid:
+  - 'use super::reconcile::preflight_mcp_target_snapshot;'
+  - 'fn plan() { let _ = preflight_mcp_target_snapshot(snap, srv, revs, "保存", skipped, None, |_| true); }'
+invalid:
+  - 'pub(crate) fn preflight_mcp_target_snapshot() {}'

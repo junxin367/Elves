@@ -2,7 +2,6 @@
 use std::collections::{BTreeMap, HashSet};
 
 use axum::response::Response;
-use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
@@ -13,16 +12,15 @@ use crate::extension_store::http::{
     parse_expected_instance_revisions, require_registry_revision,
 };
 
-use super::driver;
 use super::model::{
-    McpError, McpServer, McpTransport, NativeInstanceSnapshot, parse_server_input,
-    validate_server_id,
+    McpError, McpServer, NativeInstanceSnapshot, parse_server_input, validate_server_id,
 };
+use super::reconcile::preflight_mcp_target_snapshot;
 use super::registry;
-use super::transport::write_instance_entry;
+use super::transport::write_instance_entries_batch;
 use super::{
-    McpEndpoint, build_matrix_json, load_live_state, load_live_state_for_write, mcp_store,
-    merge_missing_backend_extras, notify_mcp_mutated, post_commit_read_error,
+    McpEndpoint, build_matrix_json, load_live_state, mcp_store, merge_missing_backend_extras,
+    notify_mcp_mutated, post_commit_read_error,
 };
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
@@ -65,93 +63,55 @@ fn plan_upsert_targets(
                 let Some(snap) = snapshots.iter().find(|s| s.target.id == inst_id) else {
                     continue;
                 };
-                if !snap.available {
-                    skipped_offline.push(offline_skip_item(
-                        &snap.target.id,
-                        &snap.target.label,
-                        snap.error.as_deref(),
-                    ));
-                    continue;
-                }
-                check_instance_revision_conflict::<McpError>(
-                    &snap.target.id,
-                    &snap.target.label,
-                    &snap.revision,
+                if preflight_mcp_target_snapshot(
+                    snap,
+                    server,
                     expected_instance_revs,
-                    "配置文件",
                     "保存",
-                )?;
-                if snap.target.is_wsl && server.transport == McpTransport::Stdio {
-                    let _ = driver::project_stdio_for_target(server, true)?;
+                    &mut skipped_offline,
+                    None,
+                    |_| true,
+                )? {
+                    online_targets.push(snap.clone());
                 }
-                online_targets.push(snap.clone());
             }
         }
         _ => {
             for snap in snapshots {
-                if !snap.available {
-                    skipped_offline.push(offline_skip_item(
-                        &snap.target.id,
-                        &snap.target.label,
-                        snap.error.as_deref(),
-                    ));
-                    continue;
-                }
-                if !snap
-                    .entries
-                    .get(&server.id)
-                    .is_some_and(|entry| entry.enabled)
-                {
-                    continue;
-                }
-                check_instance_revision_conflict::<McpError>(
-                    &snap.target.id,
-                    &snap.target.label,
-                    &snap.revision,
+                if preflight_mcp_target_snapshot(
+                    snap,
+                    server,
                     expected_instance_revs,
-                    "配置文件",
                     "保存",
-                )?;
-                if snap.target.is_wsl && server.transport == McpTransport::Stdio {
-                    let _ = driver::project_stdio_for_target(server, true)?;
+                    &mut skipped_offline,
+                    None,
+                    |s| s.entries.get(&server.id).is_some_and(|entry| entry.enabled),
+                )? {
+                    online_targets.push(snap.clone());
                 }
-                online_targets.push(snap.clone());
             }
         }
     }
     Ok((online_targets, skipped_offline))
 }
 
-async fn sync_upsert_instances(
-    server: &McpServer,
-    online_targets: &[NativeInstanceSnapshot],
+async fn run_manage_instance_writes<'a>(
+    snapshots: impl IntoIterator<Item = &'a NativeInstanceSnapshot>,
+    id: &str,
+    server: Option<&McpServer>,
     authorization: &HarnessAuthorization,
 ) -> (Vec<String>, Vec<Value>) {
-    // 并发同步更新全部在线目标实例，避免多实例/WSL 逐个串行等待。
-    let sync_results = join_all(online_targets.iter().map(|snap| async move {
-        let res = write_instance_entry(
-            &snap.target,
-            &server.id,
-            Some(server),
-            &snap.revision,
-            authorization,
-        )
-        .await;
-        (snap.target.id.clone(), snap.target.label.clone(), res)
-    }))
-    .await;
-
-    let mut synced_instances = Vec::new();
-    let mut failed_instances = Vec::new();
-    for (inst_id, label, res) in sync_results {
+    // 外层已持统一仓库写锁，并发写入各在线目标实例（不额外加单实例锁）。
+    let results = write_instance_entries_batch(snapshots, id, server, false, authorization).await;
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    for (inst_id, label, res) in results {
         match res {
-            Ok(_) => synced_instances.push(inst_id),
-            Err(err) => {
-                failed_instances.push(failed_instance_item(inst_id, label, err.message.clone()))
-            }
+            Ok(_) => succeeded.push(inst_id),
+            Err(err) => failed.push(failed_instance_item(inst_id, label, err.message.clone())),
         }
     }
-    (synced_instances, failed_instances)
+    (succeeded, failed)
 }
 
 async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
@@ -191,7 +151,7 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         .await
         .map_err(super::super::authorization_error)?;
 
-    let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
+    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
     if existing_rev != expected_registry_rev {
         return Err(McpError::revision_conflict(
             None,
@@ -241,11 +201,12 @@ async fn handle_upsert(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     .await?;
 
     let (synced_instances, failed_instances) =
-        sync_upsert_instances(&server, &online_targets, &authorization).await;
+        run_manage_instance_writes(&online_targets, &server.id, Some(&server), &authorization)
+            .await;
 
     notify_mcp_mutated(&state, true);
 
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
         .await
         .map_err(post_commit_read_error)?;
     let mut body = build_matrix_json(
@@ -298,29 +259,6 @@ fn plan_delete_targets<'a>(
     Ok((to_clean, skipped_offline))
 }
 
-async fn clean_delete_instances(
-    id: &str,
-    to_clean: Vec<&NativeInstanceSnapshot>,
-    authorization: &HarnessAuthorization,
-) -> (Vec<String>, Vec<Value>) {
-    // 并发清理各在线目标实例原生配置。
-    let clean_results = join_all(to_clean.into_iter().map(|snap| async move {
-        let res = write_instance_entry(&snap.target, id, None, &snap.revision, authorization).await;
-        (snap.target.id.clone(), snap.target.label.clone(), res)
-    }))
-    .await;
-
-    let mut cleaned = Vec::new();
-    let mut failed = Vec::new();
-    for (inst_id, label, res) in clean_results {
-        match res {
-            Ok(_) => cleaned.push(inst_id),
-            Err(err) => failed.push(failed_instance_item(inst_id, label, err.message.clone())),
-        }
-    }
-    (cleaned, failed)
-}
-
 async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
     let ExtensionRequestCtx {
         state,
@@ -343,7 +281,7 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         .await
         .map_err(super::super::authorization_error)?;
 
-    let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
+    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
     if existing_rev != expected_registry_rev {
         return Err(McpError::revision_conflict(
             None,
@@ -370,11 +308,11 @@ async fn handle_delete(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
     )
     .await?;
 
-    let (cleaned, failed) = clean_delete_instances(id, to_clean, &authorization).await;
+    let (cleaned, failed) = run_manage_instance_writes(to_clean, id, None, &authorization).await;
 
     notify_mcp_mutated(&state, true);
 
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
         .await
         .map_err(post_commit_read_error)?;
     let mut body = build_matrix_json(

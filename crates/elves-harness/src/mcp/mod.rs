@@ -87,9 +87,13 @@ async fn load_live_state_uncached(
     ))
 }
 
+/// 实时加载统一 MCP 仓库与全部实例快照：
+/// - `store_cache = true`：提交后回读，按代次条件回写短期读缓存；
+/// - `store_cache = false`：写操作前置基线读取，绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照。
 async fn load_live_state(
     state: &WebState,
     force_env: bool,
+    store_cache: bool,
 ) -> Result<
     (
         model::RegistryDocument,
@@ -99,28 +103,13 @@ async fn load_live_state(
     ),
     McpError,
 > {
-    let (live, _, seq) = load_live_state_uncached(state, force_env, true).await?;
+    let (live, _, seq) = load_live_state_uncached(state, force_env, store_cache).await?;
     Ok((
         live.doc.clone(),
         live.rev.clone(),
         live.snapshots.clone(),
         seq,
     ))
-}
-
-/// 写操作前置基线读取：绝不回写读缓存，防止并发只读在多步写盘窗口期内命中变更前快照。
-async fn load_live_state_for_write(
-    state: &WebState,
-) -> Result<
-    (
-        model::RegistryDocument,
-        String,
-        Vec<model::NativeInstanceSnapshot>,
-    ),
-    McpError,
-> {
-    let (live, _, _) = load_live_state_uncached(state, false, false).await?;
-    Ok((live.doc.clone(), live.rev.clone(), live.snapshots.clone()))
 }
 
 /// 面向只读查询的短期热缓存 + 单飞合并：

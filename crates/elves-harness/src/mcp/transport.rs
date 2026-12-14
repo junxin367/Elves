@@ -16,8 +16,8 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use super::driver::{
-    JsonMcpCodec, NativeBackendKind, apply_antigravity_json, apply_claude_json, apply_codex_toml,
-    build_json_mcp_entry, parse_codex_toml, parse_json_mcp_servers, parse_native_servers_map,
+    JsonMcpCodec, NativeBackendKind, apply_codex_toml, apply_json_mcp, build_json_mcp_entry,
+    parse_codex_toml, parse_json_mcp_servers, parse_native_servers_map,
 };
 use super::model::{
     InstanceTarget, McpError, McpServer, McpTargetMeta, NativeInstanceSnapshot, NativeServerEntry,
@@ -332,13 +332,42 @@ pub(crate) async fn write_instance_entry(
                 "Antigravity 配置文件（mcp_config.json）",
                 expected_revision,
                 authorization,
-                |text| apply_antigravity_json(text, id, server, target.is_wsl),
+                |text| apply_json_mcp(text, id, server, target.is_wsl, JsonMcpCodec::Antigravity),
                 |text| parse_json_mcp_servers(text, JsonMcpCodec::Antigravity),
             )
             .await
         }
         _ => Err(McpError::new(400, "不支持的实例类型")),
     }
+}
+
+/// 并发向一批在线目标实例写入或移除单条 MCP 配置（`Some(server)` 启用/覆盖，`None` 移除）。
+///
+/// - `lock_per_instance == true`：外层仅持仓库读锁时（如 `sync`），各实例先独立获取单实例互斥锁再写入；
+/// - `lock_per_instance == false`：外层已持仓库写锁时（如 `upsert`/`delete`），直接并发写入不加单实例锁。
+pub(crate) async fn write_instance_entries_batch<'a>(
+    snapshots: impl IntoIterator<Item = &'a NativeInstanceSnapshot>,
+    id: &str,
+    server: Option<&McpServer>,
+    lock_per_instance: bool,
+    authorization: &HarnessAuthorization,
+) -> Vec<(
+    String,
+    String,
+    Result<WrittenInstanceSnapshot<NativeInstanceSnapshot>, McpError>,
+)> {
+    join_all(snapshots.into_iter().map(|snap| async move {
+        let _inst_guard = if lock_per_instance {
+            let inst_lock = super::mcp_store().instance_lock(&snap.target.id);
+            Some(inst_lock.lock_owned().await)
+        } else {
+            None
+        };
+        let res =
+            write_instance_entry(&snap.target, id, server, &snap.revision, authorization).await;
+        (snap.target.id.clone(), snap.target.label.clone(), res)
+    }))
+    .await
 }
 
 struct ClaudeDirLock(PathBuf);
@@ -432,7 +461,7 @@ async fn save_local_claude_json_async(
             "Claude .claude.json 为只读，未修改原文件",
         ));
     }
-    let updated = apply_claude_json(&text, id, server, is_wsl)?;
+    let updated = apply_json_mcp(&text, id, server, is_wsl, JsonMcpCodec::Claude)?;
     if updated.len() as u64 > CLAUDE_MAX_BYTES {
         return Err(McpError::new(413, "Claude .claude.json 超过 16 MiB 上限"));
     }

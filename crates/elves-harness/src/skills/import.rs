@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::find_import_source_snapshot;
 use crate::extension_store::http::{
     ExtensionImportHandler, ExtensionRequestCtx, desktop_management_allowed, no_store,
     require_registry_revision,
@@ -78,15 +79,12 @@ fn collect_import_export_jobs<'a>(
             .map(str::trim)
             .unwrap_or_default();
         // 严格按用户审阅确认的 sourceInstanceId 导出，源失效时返回 409，绝不静默换源。
-        let source_snap = if source_id.is_empty() {
-            live.snapshots
-                .iter()
-                .find(|s| s.available && s.entries.contains_key(id))
-        } else {
-            live.snapshots
-                .iter()
-                .find(|s| s.available && s.target.id == source_id && s.entries.contains_key(id))
-        }
+        let source_snap = find_import_source_snapshot(
+            &live.snapshots,
+            source_id,
+            |s| s.available,
+            |s| s.entries.contains_key(id),
+        )
         .ok_or_else(|| {
             SkillError::revision_conflict(
                 (!source_id.is_empty()).then(|| source_id.to_owned()),

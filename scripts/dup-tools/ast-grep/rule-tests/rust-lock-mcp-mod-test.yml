@@ -1,0 +1,7 @@
+id: rust-lock-mcp-mod
+valid:
+  - 'use super::load_live_state;'
+  - 'async fn run(state: &WebState) { let _ = load_live_state(state, false, false).await; }'
+invalid:
+  - 'async fn load_live_state() {}'
+  - 'async fn load_live_state_for_write() {}'

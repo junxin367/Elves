@@ -2,23 +2,20 @@
 use std::collections::BTreeMap;
 
 use axum::response::Response;
-use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
-use super::driver;
-use super::model::{McpError, McpServer, McpTransport, NativeInstanceSnapshot, validate_server_id};
-use super::reconcile::entry_drifted_from_registry;
-use super::transport::write_instance_entry;
+use super::model::{McpError, McpServer, NativeInstanceSnapshot, validate_server_id};
+use super::reconcile::{entry_drifted_from_registry, preflight_mcp_target_snapshot};
+use super::transport::write_instance_entries_batch;
 use super::{
-    build_matrix_json, finalize_mutated_matrix_response, load_live_state,
-    load_live_state_for_write, mcp_store, post_commit_read_error,
+    build_matrix_json, finalize_mutated_matrix_response, load_live_state, mcp_store,
+    post_commit_read_error,
 };
 use crate::extension_store::http::{
-    ExtensionRequestCtx, check_instance_revision_conflict, desktop_management_allowed,
-    enabled_sidebar_ids, failed_instance_item, no_store, offline_skip_item,
-    parse_expected_instance_revisions, require_registry_revision,
+    ExtensionRequestCtx, desktop_management_allowed, enabled_sidebar_ids, failed_instance_item,
+    no_store, parse_expected_instance_revisions, require_registry_revision,
 };
 use crate::extension_store::sorted_sidebar_key;
 
@@ -38,40 +35,27 @@ fn plan_sync_targets(
     let mut online_targets = Vec::new();
     let mut skipped_offline = Vec::new();
     for snap in snapshots {
-        if !snap.available {
-            skipped_offline.push(offline_skip_item(
-                &snap.target.id,
-                &snap.target.label,
-                snap.error.as_deref(),
-            ));
-            continue;
-        }
-        let Some(native) = snap.entries.get(&server.id) else {
-            continue;
-        };
-        if !native.enabled {
-            continue;
-        }
-        if !entry_drifted_from_registry(
+        if preflight_mcp_target_snapshot(
+            snap,
             server,
-            &native.server,
-            &snap.target.backend,
-            snap.target.is_wsl,
-        ) {
-            continue;
-        }
-        check_instance_revision_conflict::<McpError>(
-            &snap.target.id,
-            &snap.target.label,
-            &snap.revision,
             expected_instance_revs,
-            "配置文件",
             "同步",
-        )?;
-        if snap.target.is_wsl && server.transport == McpTransport::Stdio {
-            let _ = driver::project_stdio_for_target(server, true)?;
+            &mut skipped_offline,
+            None,
+            |s| {
+                s.entries.get(&server.id).is_some_and(|native| {
+                    native.enabled
+                        && entry_drifted_from_registry(
+                            server,
+                            &native.server,
+                            &s.target.backend,
+                            s.target.is_wsl,
+                        )
+                })
+            },
+        )? {
+            online_targets.push(snap.clone());
         }
-        online_targets.push(snap.clone());
     }
     Ok((online_targets, skipped_offline))
 }
@@ -82,19 +66,13 @@ async fn execute_sync_writes(
     authorization: &HarnessAuthorization,
 ) -> SyncWriteSummary {
     // 并发覆盖写入全部存在差异的在线目标实例（各实例独立加单实例锁）。
-    let sync_outcomes = join_all(online_targets.iter().map(|snap| async move {
-        let inst_lock = mcp_store().instance_lock(&snap.target.id);
-        let _inst_guard = inst_lock.lock().await;
-        let res = write_instance_entry(
-            &snap.target,
-            &server.id,
-            Some(server),
-            &snap.revision,
-            authorization,
-        )
-        .await;
-        (snap.target.id.clone(), snap.target.label.clone(), res)
-    }))
+    let sync_outcomes = write_instance_entries_batch(
+        online_targets,
+        &server.id,
+        Some(server),
+        true,
+        authorization,
+    )
     .await;
 
     let mut synced_instances = Vec::new();
@@ -171,7 +149,7 @@ pub(super) async fn handle_sync(
         .await
         .map_err(super::super::authorization_error)?;
 
-    let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
+    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
     if existing_rev != expected_registry_rev {
         return Err(McpError::revision_conflict(
             None,
@@ -217,7 +195,7 @@ pub(super) async fn handle_sync(
         )
         .await?
     } else {
-        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
             .await
             .map_err(post_commit_read_error)?;
         build_matrix_json(

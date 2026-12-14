@@ -63,18 +63,22 @@ pub(crate) fn invalidate_skill_dir_cache(dir: &Path) {
     }
 }
 
+pub(super) fn resolve_skill_link_target(dir: &Path) -> Result<PathBuf, SkillError> {
+    let target =
+        read_link_target(dir).ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
+    let canonical = fs::canonicalize(&target)
+        .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
+    let target_meta =
+        fs::metadata(&canonical).map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
+    if !target_meta.is_dir() {
+        return Err(SkillError::new(403, "Skill 链接目标不是目录"));
+    }
+    Ok(canonical)
+}
+
 fn resolve_skill_dir_allow_root_link(dir: &Path) -> Result<PathBuf, SkillError> {
     if is_link_or_reparse(dir) {
-        let target = read_link_target(dir)
-            .ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
-        let canonical = fs::canonicalize(&target)
-            .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
-        let target_meta =
-            fs::metadata(&canonical).map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
-        if !target_meta.is_dir() {
-            return Err(SkillError::new(403, "Skill 链接目标不是目录"));
-        }
-        Ok(canonical)
+        resolve_skill_link_target(dir)
     } else {
         let meta = fs::symlink_metadata(dir)
             .map_err(|_| SkillError::new(404, "未找到指定的 Skill 目录"))?;
@@ -85,12 +89,20 @@ fn resolve_skill_dir_allow_root_link(dir: &Path) -> Result<PathBuf, SkillError> 
     }
 }
 
-fn walk_fingerprint_dir(
+/// 递归遍历 Skill 目录并执行安全与上限校验（过滤忽略文件与 `.git`、排序、拒绝内部符号链接/重解析点、
+/// 校验相对路径、文件数与总大小上限），单文件处理由 `read_entry` 闭包参数化：
+/// - 指纹摘要路径仅读取元数据、不读文件内容，保留零正文读取性能边界；
+/// - 目录包读取路径通过 `fs::read` 读入正文并按实际字节数累加总大小。
+pub(super) fn walk_skill_dir_entries<T, F>(
     current: &Path,
     prefix: &str,
-    files: &mut BTreeMap<String, (PathBuf, u64, u128)>,
+    files: &mut BTreeMap<String, T>,
     total_bytes: &mut u64,
-) -> Result<(), SkillError> {
+    read_entry: &mut F,
+) -> Result<(), SkillError>
+where
+    F: FnMut(&str, &Path, &fs::Metadata) -> Result<(T, u64), SkillError>,
+{
     let entries =
         fs::read_dir(current).map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
     let mut children: Vec<(String, PathBuf)> = Vec::new();
@@ -118,7 +130,7 @@ fn walk_fingerprint_dir(
             format!("{prefix}/{name}")
         };
         if meta.is_dir() {
-            walk_fingerprint_dir(&path, &rel, files, total_bytes)?;
+            walk_skill_dir_entries(&path, &rel, files, total_bytes, read_entry)?;
         } else if meta.is_file() {
             validate_relative_file_path(&rel)?;
             if files.len() >= MAX_BUNDLE_FILES {
@@ -127,15 +139,15 @@ fn walk_fingerprint_dir(
                     format!("单个 Skill 文件数超过 {MAX_BUNDLE_FILES} 个上限"),
                 ));
             }
-            let size = meta.len();
-            if size as usize > MAX_BUNDLE_BYTES {
+            if meta.len() > MAX_BUNDLE_BYTES as u64 {
                 return Err(SkillError::new(413, "单个 Skill 文件超出 10 MiB 大小上限"));
             }
+            let (value, size) = read_entry(&rel, &path, &meta)?;
             *total_bytes = total_bytes.saturating_add(size);
-            if *total_bytes as usize > MAX_BUNDLE_BYTES {
+            if *total_bytes > MAX_BUNDLE_BYTES as u64 {
                 return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
             }
-            files.insert(rel, (path, size, elves_core::metadata_mtime_nanos(&meta)));
+            files.insert(rel, value);
         }
     }
     Ok(())
@@ -149,7 +161,23 @@ pub(crate) fn summarize_dir_allow_root_link(
     let resolved = resolve_skill_dir_allow_root_link(dir)?;
     let mut files = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-    walk_fingerprint_dir(&resolved, "", &mut files, &mut total_bytes)?;
+    walk_skill_dir_entries(
+        &resolved,
+        "",
+        &mut files,
+        &mut total_bytes,
+        &mut |_, path, meta| {
+            let size = meta.len();
+            Ok((
+                (
+                    path.to_path_buf(),
+                    size,
+                    elves_core::metadata_mtime_nanos(meta),
+                ),
+                size,
+            ))
+        },
+    )?;
 
     let Some((skill_md_size, skill_md_mtime_ns)) = files
         .get("SKILL.md")
@@ -544,8 +572,19 @@ pub(crate) fn read_dir_bundle(dir: &Path) -> Result<SkillBundle, SkillError> {
         ));
     }
     let mut files = BTreeMap::new();
-    let mut total_bytes: usize = 0;
-    walk_bundle_dir(dir, "", &mut files, &mut total_bytes)?;
+    let mut total_bytes: u64 = 0;
+    walk_skill_dir_entries(
+        dir,
+        "",
+        &mut files,
+        &mut total_bytes,
+        &mut |rel, path, _| {
+            let bytes = fs::read(path)
+                .map_err(|_| SkillError::new(503, format!("无法读取 Skill 文件 {rel}")))?;
+            let size = bytes.len() as u64;
+            Ok((bytes, size))
+        },
+    )?;
     let bundle = SkillBundle { files };
     validate_bundle(&bundle)?;
     Ok(bundle)
@@ -555,16 +594,7 @@ pub(crate) fn read_dir_bundle(dir: &Path) -> Result<SkillBundle, SkillError> {
 /// 进入真实目录内部后仍拒绝嵌套符号链接以防范循环链接或越界读取。
 pub(crate) fn read_dir_bundle_allow_root_link(dir: &Path) -> Result<SkillBundle, SkillError> {
     let resolved = if is_link_or_reparse(dir) {
-        let target = read_link_target(dir)
-            .ok_or_else(|| SkillError::new(404, "Skill 链接目标无效或已失效"))?;
-        let canonical = fs::canonicalize(&target)
-            .map_err(|_| SkillError::new(404, "Skill 链接目标目录不存在（断链）"))?;
-        let target_meta =
-            fs::metadata(&canonical).map_err(|_| SkillError::new(404, "Skill 链接目标不可访问"))?;
-        if !target_meta.is_dir() {
-            return Err(SkillError::new(403, "Skill 链接目标不是目录"));
-        }
-        canonical
+        resolve_skill_link_target(dir)?
     } else {
         let meta = fs::symlink_metadata(dir)
             .map_err(|_| SkillError::new(404, "未找到指定的 Skill 目录"))?;
@@ -574,68 +604,22 @@ pub(crate) fn read_dir_bundle_allow_root_link(dir: &Path) -> Result<SkillBundle,
         dir.to_path_buf()
     };
     let mut files = BTreeMap::new();
-    let mut total_bytes: usize = 0;
-    walk_bundle_dir(&resolved, "", &mut files, &mut total_bytes)?;
+    let mut total_bytes: u64 = 0;
+    walk_skill_dir_entries(
+        &resolved,
+        "",
+        &mut files,
+        &mut total_bytes,
+        &mut |rel, path, _| {
+            let bytes = fs::read(path)
+                .map_err(|_| SkillError::new(503, format!("无法读取 Skill 文件 {rel}")))?;
+            let size = bytes.len() as u64;
+            Ok((bytes, size))
+        },
+    )?;
     let bundle = SkillBundle { files };
     validate_bundle(&bundle)?;
     Ok(bundle)
-}
-
-fn walk_bundle_dir(
-    current: &Path,
-    prefix: &str,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    total_bytes: &mut usize,
-) -> Result<(), SkillError> {
-    let entries =
-        fs::read_dir(current).map_err(|_| SkillError::new(503, "无法枚举 Skill 目录内容"))?;
-    let mut children: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_ignored_os_file(&name) || name == ".git" {
-            continue;
-        }
-        children.push((name, entry.path()));
-    }
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, path) in children {
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|_| SkillError::new(503, "无法读取 Skill 内部文件属性"))?;
-        if is_link_or_reparse(&path) {
-            return Err(SkillError::new(
-                403,
-                format!("Skill 内包含符号链接或重解析点（{name}），已拒绝读取"),
-            ));
-        }
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if meta.is_dir() {
-            walk_bundle_dir(&path, &rel, files, total_bytes)?;
-        } else if meta.is_file() {
-            validate_relative_file_path(&rel)?;
-            if files.len() >= MAX_BUNDLE_FILES {
-                return Err(SkillError::new(
-                    413,
-                    format!("单个 Skill 文件数超过 {MAX_BUNDLE_FILES} 个上限"),
-                ));
-            }
-            if meta.len() as usize > MAX_BUNDLE_BYTES {
-                return Err(SkillError::new(413, "单个 Skill 文件超出 10 MiB 大小上限"));
-            }
-            let bytes = fs::read(&path)
-                .map_err(|_| SkillError::new(503, format!("无法读取 Skill 文件 {rel}")))?;
-            *total_bytes = total_bytes.saturating_add(bytes.len());
-            if *total_bytes > MAX_BUNDLE_BYTES {
-                return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
-            }
-            files.insert(rel, bytes);
-        }
-    }
-    Ok(())
 }
 
 /// 将完整 Skill 包原子写入目标父目录下的 `<id>` 子目录（先写临时目录再安全替换，绝不覆写符号链接）。

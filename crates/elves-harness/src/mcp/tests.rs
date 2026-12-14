@@ -3,16 +3,18 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::driver::{
-    JsonMcpCodec, apply_antigravity_json, apply_claude_json, apply_codex_toml, parse_codex_toml,
-    parse_json_mcp_servers, project_stdio_for_target, project_stdio_spec, render_native_previews,
+    JsonMcpCodec, apply_codex_toml, apply_json_mcp, parse_codex_toml, parse_json_mcp_servers,
+    project_stdio_for_target, project_stdio_spec, render_native_previews,
 };
 use super::model::{
     BackendExtras, InstanceTarget, McpServer, McpTransport, NativeInstanceSnapshot, RemoteSpec,
     StdioSpec, mask_url_preview,
 };
-use super::reconcile::{build_matrix_response, entry_drifted_from_registry};
+use super::reconcile::{
+    build_matrix_response, entry_drifted_from_registry, preflight_mcp_target_snapshot,
+};
 use super::registry;
-use super::transport::resolve_targets;
+use super::transport::{resolve_targets, write_instance_entries_batch};
 use crate::preferences::Environment;
 
 fn sample_stdio(id: &str, cmd: &str, args: &[&str]) -> McpServer {
@@ -92,7 +94,14 @@ fn claude_json_preserves_unrelated_keys_and_roundtrips() {
 }
 "#;
     let srv = sample_stdio("context7", "npx", &["-y", "@upstash/context7-mcp"]);
-    let updated = apply_claude_json(original, "context7", Some(&srv), false).expect("add claude");
+    let updated = apply_json_mcp(
+        original,
+        "context7",
+        Some(&srv),
+        false,
+        JsonMcpCodec::Claude,
+    )
+    .expect("add claude");
     let doc: Value = serde_json::from_str(&updated).unwrap();
     assert_eq!(doc["oauthAccount"]["emailAddress"], "dev@example.com");
     assert_eq!(
@@ -115,7 +124,8 @@ fn claude_json_preserves_unrelated_keys_and_roundtrips() {
     assert!(parsed.contains_key("context7"));
     assert!(parsed["context7"].enabled);
 
-    let removed = apply_claude_json(&updated, "context7", None, false).expect("remove claude");
+    let removed = apply_json_mcp(&updated, "context7", None, false, JsonMcpCodec::Claude)
+        .expect("remove claude");
     let doc2: Value = serde_json::from_str(&removed).unwrap();
     assert!(doc2["mcpServers"].get("context7").is_none());
     assert!(doc2["mcpServers"].get("existing").is_some());
@@ -146,8 +156,14 @@ fn antigravity_json_uses_server_url_without_type_and_preserves_timeout() {
         Some(&json!(45))
     );
 
-    let enabled_text =
-        apply_antigravity_json(original, "figma", Some(&parsed["figma"].server), false).unwrap();
+    let enabled_text = apply_json_mcp(
+        original,
+        "figma",
+        Some(&parsed["figma"].server),
+        false,
+        JsonMcpCodec::Antigravity,
+    )
+    .unwrap();
     let doc: Value = serde_json::from_str(&enabled_text).unwrap();
     let entry = doc["mcpServers"]["figma"].as_object().unwrap();
     assert_eq!(
@@ -226,7 +242,8 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
         Some("/mnt/e/code/junes/github/pal-mcp-server")
     );
     // 落盘后反解析与漂移检测严格一致（零假漂移）
-    let wsl_pal_json = apply_claude_json("", "pal", Some(&win_exe), true).unwrap();
+    let wsl_pal_json =
+        apply_json_mcp("", "pal", Some(&win_exe), true, JsonMcpCodec::Claude).unwrap();
     let reparsed_pal = parse_json_mcp_servers(&wsl_pal_json, JsonMcpCodec::Claude).unwrap();
     assert!(!entry_drifted_from_registry(
         &win_exe,
@@ -255,8 +272,14 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
         ]
     );
     // 反向投影回 Windows 时自动解包还原为原生 .cmd 路径
-    let wsl_wechat_json =
-        apply_antigravity_json("", "wechat-devtools", Some(&win_cmd_shim), true).unwrap();
+    let wsl_wechat_json = apply_json_mcp(
+        "",
+        "wechat-devtools",
+        Some(&win_cmd_shim),
+        true,
+        JsonMcpCodec::Antigravity,
+    )
+    .unwrap();
     let parsed_wsl_wechat =
         parse_json_mcp_servers(&wsl_wechat_json, JsonMcpCodec::Antigravity).unwrap();
     let restored_win =
@@ -310,7 +333,14 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
     // 7. Windows 盘符 cwd 在 WSL 自动转为 /mnt/<drive>/...，纯 UNC 路径省略，且不误判漂移
     let mut with_win_cwd = sample_stdio("cwd-demo", "uvx", &["mcp-server-fetch"]);
     with_win_cwd.stdio.as_mut().unwrap().cwd = Some("E:\\Projects\\mcp".into());
-    let wsl_json = apply_claude_json("", "cwd-demo", Some(&with_win_cwd), true).unwrap();
+    let wsl_json = apply_json_mcp(
+        "",
+        "cwd-demo",
+        Some(&with_win_cwd),
+        true,
+        JsonMcpCodec::Claude,
+    )
+    .unwrap();
     let wsl_doc: Value = serde_json::from_str(&wsl_json).unwrap();
     assert_eq!(
         wsl_doc["mcpServers"]["cwd-demo"]["cwd"],
@@ -325,7 +355,14 @@ fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_comman
     ));
     let mut with_unc_cwd = sample_stdio("unc-demo", "uvx", &["mcp-server-fetch"]);
     with_unc_cwd.stdio.as_mut().unwrap().cwd = Some("\\\\server\\share\\mcp".into());
-    let unc_json = apply_claude_json("", "unc-demo", Some(&with_unc_cwd), true).unwrap();
+    let unc_json = apply_json_mcp(
+        "",
+        "unc-demo",
+        Some(&with_unc_cwd),
+        true,
+        JsonMcpCodec::Claude,
+    )
+    .unwrap();
     let unc_doc: Value = serde_json::from_str(&unc_json).unwrap();
     assert!(unc_doc["mcpServers"]["unc-demo"].get("cwd").is_none());
 
@@ -359,15 +396,21 @@ fn native_preview_matches_real_codecs() {
     );
     assert_eq!(
         previews["claudeJson"].as_str().unwrap(),
-        apply_claude_json("", "exa-search", Some(&srv), false)
+        apply_json_mcp("", "exa-search", Some(&srv), false, JsonMcpCodec::Claude)
             .unwrap()
             .trim_end()
     );
     assert_eq!(
         previews["antigravityJson"].as_str().unwrap(),
-        apply_antigravity_json("", "exa-search", Some(&srv), false)
-            .unwrap()
-            .trim_end()
+        apply_json_mcp(
+            "",
+            "exa-search",
+            Some(&srv),
+            false,
+            JsonMcpCodec::Antigravity
+        )
+        .unwrap()
+        .trim_end()
     );
     assert!(
         previews["antigravityJson"]
@@ -891,4 +934,285 @@ fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selectio
         "等价的 WSLENV 与 /mnt 盘符工作目录不得生成假凭据版本标签"
     );
     assert_eq!(exe_tool["sourceOptions"][1]["variantLabel"], "");
+}
+
+#[test]
+fn apply_json_mcp_handles_claude_and_antigravity_codecs_and_errors() {
+    let srv = sample_http("exa", "https://mcp.exa.ai/mcp");
+    let cases = [
+        (
+            "claude",
+            JsonMcpCodec::Claude,
+            "url",
+            true,
+            "Claude .claude.json",
+        ),
+        (
+            "antigravity",
+            JsonMcpCodec::Antigravity,
+            "serverUrl",
+            false,
+            "Antigravity mcp_config.json",
+        ),
+    ];
+    for (label, codec, url_key, has_type, err_label) in cases {
+        let added = apply_json_mcp("", "exa", Some(&srv), false, codec).expect(label);
+        let doc: Value = serde_json::from_str(&added).unwrap();
+        assert_eq!(doc["mcpServers"]["exa"][url_key], "https://mcp.exa.ai/mcp");
+        assert_eq!(doc["mcpServers"]["exa"].get("type").is_some(), has_type);
+
+        let removed = apply_json_mcp(&added, "exa", None, false, codec).expect(label);
+        let doc2: Value = serde_json::from_str(&removed).unwrap();
+        assert!(doc2["mcpServers"].get("exa").is_none(), "{label}");
+
+        let err = apply_json_mcp("{invalid", "exa", Some(&srv), false, codec).unwrap_err();
+        assert_eq!(err.status_code(), 422, "{label}");
+        assert!(err.message.contains(err_label), "{label}: {}", err.message);
+    }
+}
+
+#[test]
+fn preflight_mcp_target_snapshot_covers_offline_dedup_filter_conflict_and_wsl_stdio() {
+    use std::collections::HashSet;
+
+    let srv = sample_stdio("demo", "npx", &["-y", "demo-mcp"]);
+    let bad_stdio = McpServer {
+        id: "bad".into(),
+        transport: McpTransport::Stdio,
+        stdio: None,
+        remote: None,
+        backend_extras: BackendExtras::default(),
+        updated_at: 1000,
+    };
+    let make_snap = |id: &str, available: bool, is_wsl: bool, rev: &str| NativeInstanceSnapshot {
+        target: InstanceTarget {
+            id: id.into(),
+            name: id.into(),
+            backend: "claude".into(),
+            label: id.into(),
+            environment_id: if is_wsl {
+                "wsl:u".into()
+            } else {
+                "local".into()
+            },
+            distribution: if is_wsl { "u".into() } else { String::new() },
+            user: String::new(),
+            is_wsl,
+            hidden_in_sidebar: false,
+            extra: super::model::McpTargetMeta {
+                config_path_display: "/tmp/.claude.json".into(),
+                local_path: std::path::PathBuf::from("/tmp/.claude.json"),
+                claude_config_dir_override: None,
+            },
+        },
+        available,
+        error: (!available).then(|| "离线原因".into()),
+        revision: rev.into(),
+        entries: BTreeMap::new(),
+    };
+
+    let offline_snap = make_snap("claude:wsl:u", false, true, "");
+    let online_local = make_snap("claude:local", true, false, "rev-1");
+    let online_wsl = make_snap("claude:wsl:u", true, true, "rev-2");
+    let revs = BTreeMap::from([
+        ("claude:local".into(), "rev-1".into()),
+        ("claude:wsl:u".into(), "rev-expected".into()),
+    ]);
+
+    // 1. 离线跳过：不传 seen_offline 每次追加，传入 seen_offline 跨服务去重
+    let mut skipped_no_dedup = Vec::new();
+    assert!(
+        !preflight_mcp_target_snapshot(
+            &offline_snap,
+            &srv,
+            &revs,
+            "保存",
+            &mut skipped_no_dedup,
+            None,
+            |_| true,
+        )
+        .unwrap()
+    );
+    assert!(
+        !preflight_mcp_target_snapshot(
+            &offline_snap,
+            &srv,
+            &revs,
+            "同步",
+            &mut skipped_no_dedup,
+            None,
+            |_| true,
+        )
+        .unwrap()
+    );
+    assert_eq!(skipped_no_dedup.len(), 2);
+
+    let mut skipped_dedup = Vec::new();
+    let mut seen_offline = HashSet::new();
+    for _ in 0..2 {
+        assert!(
+            !preflight_mcp_target_snapshot(
+                &offline_snap,
+                &srv,
+                &revs,
+                "导入",
+                &mut skipped_dedup,
+                Some(&mut seen_offline),
+                |_| true,
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(skipped_dedup.len(), 1);
+    assert_eq!(skipped_dedup[0]["reason"], "离线原因");
+
+    // 2. 条件跳过、正常通过、冲突动作词与 WSL stdio 投影失败
+    let mut skipped = Vec::new();
+    assert!(
+        !preflight_mcp_target_snapshot(
+            &online_local,
+            &srv,
+            &revs,
+            "保存",
+            &mut skipped,
+            None,
+            |_| false,
+        )
+        .unwrap()
+    );
+    assert!(
+        preflight_mcp_target_snapshot(
+            &online_local,
+            &srv,
+            &revs,
+            "保存",
+            &mut skipped,
+            None,
+            |_| true,
+        )
+        .unwrap()
+    );
+
+    for action in ["保存", "同步", "导入"] {
+        let err = preflight_mcp_target_snapshot(
+            &online_wsl,
+            &srv,
+            &revs,
+            action,
+            &mut skipped,
+            None,
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(err.status_code(), 409);
+        assert!(err.message.contains(action), "应包含动作词 {action}");
+    }
+
+    let empty_revs = BTreeMap::new();
+    let wsl_err = preflight_mcp_target_snapshot(
+        &online_wsl,
+        &bad_stdio,
+        &empty_revs,
+        "导入",
+        &mut skipped,
+        None,
+        |_| true,
+    )
+    .unwrap_err();
+    assert_eq!(wsl_err.status_code(), 400);
+}
+
+#[tokio::test]
+async fn write_instance_entries_batch_respects_server_option_and_lock_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let cfg_path = dir.path().join("mcp_config.json");
+    let initial = "{\n  \"mcpServers\": {}\n}\n";
+    std::fs::write(&cfg_path, initial).unwrap();
+    let rev0 = registry::compute_revision(true, initial.as_bytes());
+
+    let controller = crate::HarnessController::new(state_dir).unwrap();
+    controller.auth.set_desktop_running_for_test(true);
+    let device = crate::Device {
+        id: "test-mcp-batch".into(),
+        name: "Test MCP Batch".into(),
+        token_hash: "tok".into(),
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        last_seen_at_ms: 1,
+        key_id: crate::desktop::DEVICE_KEY_ID.into(),
+        public_origin: None,
+        client_id_hash: String::new(),
+    };
+    controller
+        .auth
+        .set_desktop_device_for_test(Some(device.clone()))
+        .await;
+    let auth = controller.authorization(device, Some("mcpSettings"));
+
+    let inst_id = format!("antigravity:test-batch-{}", uuid::Uuid::new_v4());
+    let target = InstanceTarget {
+        id: inst_id.clone(),
+        name: "Antigravity".into(),
+        backend: "antigravity".into(),
+        label: "Antigravity".into(),
+        environment_id: "local".into(),
+        distribution: String::new(),
+        user: String::new(),
+        is_wsl: false,
+        hidden_in_sidebar: false,
+        extra: super::model::McpTargetMeta {
+            config_path_display: cfg_path.display().to_string(),
+            local_path: cfg_path.clone(),
+            claude_config_dir_override: None,
+        },
+    };
+    let srv = sample_http("demo", "https://mcp.example/mcp");
+
+    // 1. lock_per_instance = false：即使外部持有单实例锁，upsert 写入也能直接完成
+    let held_lock = super::mcp_store().instance_lock(&inst_id);
+    let held_guard = held_lock.lock_owned().await;
+    let snap0 = NativeInstanceSnapshot {
+        target: target.clone(),
+        available: true,
+        error: None,
+        revision: rev0,
+        entries: BTreeMap::new(),
+    };
+    let res_write = write_instance_entries_batch(&[snap0], "demo", Some(&srv), false, &auth).await;
+    assert_eq!(res_write.len(), 1);
+    let written = res_write[0].2.as_ref().expect("upsert write ok");
+    let rev1 = written.revision.clone();
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("https://mcp.example/mcp")
+    );
+
+    // 2. lock_per_instance = true：必须等待外部单实例锁释放后才能执行写入
+    let snap1 = NativeInstanceSnapshot {
+        target: target.clone(),
+        available: true,
+        error: None,
+        revision: rev1,
+        entries: BTreeMap::new(),
+    };
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        drop(held_guard);
+    });
+    let started = std::time::Instant::now();
+    let res_locked = write_instance_entries_batch(&[snap1], "demo", None, true, &auth).await;
+    let elapsed = started.elapsed();
+    release_task.await.unwrap();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(45),
+        "lock_per_instance=true 应等待单实例锁释放，实际仅耗时 {elapsed:?}"
+    );
+    assert!(res_locked[0].2.is_ok(), "delete write ok");
+    assert!(
+        !std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("https://mcp.example/mcp")
+    );
 }

@@ -9,3 +9,4 @@ invalid:
   - 'fn dedup_toggle_batch_targets() {}'
   - 'fn batch_failure_item() {}'
   - 'fn summarize_toggle_batch_outcomes() {}'
+  - 'fn find_import_source_snapshot() {}'

@@ -697,19 +697,6 @@ fn json_to_toml_item(value: &Value) -> Option<toml_edit::Item> {
 
 const CLAUDE_MANAGED_KEYS: &[&str] = &["type", "command", "args", "env", "cwd", "url", "headers"];
 
-pub(crate) fn apply_claude_json(
-    text: &str,
-    id: &str,
-    server: Option<&McpServer>,
-    is_wsl: bool,
-) -> Result<String, McpError> {
-    let entry = match server {
-        Some(srv) => Some(build_json_mcp_entry(srv, is_wsl, JsonMcpCodec::Claude)?),
-        None => None,
-    };
-    apply_json_mcp_servers(text, id, entry, JsonMcpCodec::Claude.file_label())
-}
-
 /* ============================================================================
 3. Antigravity JSON Codec（~/.gemini/config/mcp_config.json）
 ============================================================================ */
@@ -727,21 +714,18 @@ const ANTIGRAVITY_MANAGED_KEYS: &[&str] = &[
     "type",
 ];
 
-pub(crate) fn apply_antigravity_json(
+pub(crate) fn apply_json_mcp(
     text: &str,
     id: &str,
     server: Option<&McpServer>,
     is_wsl: bool,
+    codec: JsonMcpCodec,
 ) -> Result<String, McpError> {
     let entry = match server {
-        Some(srv) => Some(build_json_mcp_entry(
-            srv,
-            is_wsl,
-            JsonMcpCodec::Antigravity,
-        )?),
+        Some(srv) => Some(build_json_mcp_entry(srv, is_wsl, codec)?),
         None => None,
     };
-    apply_json_mcp_servers(text, id, entry, JsonMcpCodec::Antigravity.file_label())
+    apply_json_mcp_servers(text, id, entry, codec.file_label())
 }
 
 /* ============================================================================
@@ -836,10 +820,22 @@ fn extract_string_map(value: Option<&Value>) -> BTreeMap<String, String> {
 pub(crate) fn render_native_previews(server: &McpServer, is_wsl_preview: bool) -> Value {
     let codex = apply_codex_toml("", &server.id, Some(server))
         .unwrap_or_else(|e| format!("# {}", e.message));
-    let claude = apply_claude_json("", &server.id, Some(server), is_wsl_preview)
-        .unwrap_or_else(|e| format!("// {}", e.message));
-    let antigravity = apply_antigravity_json("", &server.id, Some(server), is_wsl_preview)
-        .unwrap_or_else(|e| format!("// {}", e.message));
+    let claude = apply_json_mcp(
+        "",
+        &server.id,
+        Some(server),
+        is_wsl_preview,
+        JsonMcpCodec::Claude,
+    )
+    .unwrap_or_else(|e| format!("// {}", e.message));
+    let antigravity = apply_json_mcp(
+        "",
+        &server.id,
+        Some(server),
+        is_wsl_preview,
+        JsonMcpCodec::Antigravity,
+    )
+    .unwrap_or_else(|e| format!("// {}", e.message));
     json!({
         "codexToml": codex.trim_end(),
         "claudeJson": claude.trim_end(),

@@ -452,6 +452,31 @@ fn expand_codex_candidate_paths(raw_path: &str) -> Vec<String> {
     out
 }
 
+pub(super) fn codex_config_entry_matches_disabled(
+    tbl: &dyn toml_edit::TableLike,
+    targets: &HashSet<String>,
+    names: &HashSet<&str>,
+) -> bool {
+    tbl.get("enabled").and_then(toml_edit::Item::as_bool) == Some(false)
+        && (tbl
+            .get("path")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(|p| targets.contains(&normalized_path_key(p)))
+            || tbl
+                .get("name")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|n| names.contains(n.trim())))
+}
+
+pub(super) fn codex_config_entry_matches_paths(
+    tbl: &dyn toml_edit::TableLike,
+    pending_norms: &HashSet<&str>,
+) -> bool {
+    tbl.get("path")
+        .and_then(toml_edit::Item::as_str)
+        .is_some_and(|p| pending_norms.contains(normalized_path_key(p).as_str()))
+}
+
 pub(crate) fn clear_codex_disabled_override_toml(
     config_text: &str,
     skill_entry_paths: &[String],
@@ -482,17 +507,9 @@ pub(crate) fn clear_codex_disabled_override_toml(
         if let Some(aot) = config_item.as_array_of_tables_mut() {
             let mut idx = 0;
             while idx < aot.len() {
-                let matches = aot.get(idx).is_some_and(|tbl| {
-                    tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                        && (tbl
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|p| targets.contains(&normalized_path_key(p)))
-                            || tbl
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|n| names.contains(n.trim())))
-                });
+                let matches = aot
+                    .get(idx)
+                    .is_some_and(|tbl| codex_config_entry_matches_disabled(tbl, &targets, &names));
                 if matches {
                     aot.remove(idx);
                     changed = true;
@@ -506,17 +523,7 @@ pub(crate) fn clear_codex_disabled_override_toml(
                 let matches = arr
                     .get(idx)
                     .and_then(|v| v.as_inline_table())
-                    .is_some_and(|tbl| {
-                        tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                            && (tbl
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|p| targets.contains(&normalized_path_key(p)))
-                                || tbl
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|n| names.contains(n.trim())))
-                    });
+                    .is_some_and(|tbl| codex_config_entry_matches_disabled(tbl, &targets, &names));
                 if matches {
                     arr.remove(idx);
                     changed = true;
@@ -609,11 +616,9 @@ pub(crate) fn set_codex_disabled_overrides_toml(
         // 先移除同一路径的旧记录（含旧 `enabled = true` 或前置被覆盖的 `enabled = false`），再在末尾写入唯一 `enabled = false`。
         let mut idx = 0;
         while idx < aot.len() {
-            let same_path = aot.get(idx).is_some_and(|tbl| {
-                tbl.get("path")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|p| pending_norms.contains(normalized_path_key(p).as_str()))
-            });
+            let same_path = aot
+                .get(idx)
+                .is_some_and(|tbl| codex_config_entry_matches_paths(tbl, &pending_norms));
             if same_path {
                 aot.remove(idx);
             } else {
@@ -632,11 +637,7 @@ pub(crate) fn set_codex_disabled_overrides_toml(
             let same_path = arr
                 .get(idx)
                 .and_then(|v| v.as_inline_table())
-                .is_some_and(|tbl| {
-                    tbl.get("path")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|p| pending_norms.contains(normalized_path_key(p).as_str()))
-                });
+                .is_some_and(|tbl| codex_config_entry_matches_paths(tbl, &pending_norms));
             if same_path {
                 arr.remove(idx);
             } else {

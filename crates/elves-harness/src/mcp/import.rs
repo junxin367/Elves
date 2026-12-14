@@ -7,23 +7,22 @@ use serde_json::{Value, json};
 
 use crate::HarnessAuthorization;
 
+use crate::extension_store::find_import_source_snapshot;
 use crate::extension_store::http::{
     ExtensionImportHandler, ExtensionRequestCtx, check_instance_revision_conflict,
-    desktop_management_allowed, failed_instance_item, no_store, offline_skip_item,
-    parse_expected_instance_revisions, require_registry_revision,
+    desktop_management_allowed, failed_instance_item, no_store, parse_expected_instance_revisions,
+    require_registry_revision,
 };
 
-use super::driver;
 use super::model::{
-    self, McpError, McpServer, McpTransport, NativeInstanceSnapshot, RegistryDocument,
-    validate_server_id,
+    self, McpError, McpServer, NativeInstanceSnapshot, RegistryDocument, validate_server_id,
 };
-use super::reconcile::entry_drifted_from_registry;
+use super::reconcile::{entry_drifted_from_registry, preflight_mcp_target_snapshot};
 use super::registry;
 use super::transport::write_instance_entry;
 use super::{
-    McpEndpoint, build_matrix_json, load_live_state, load_live_state_for_write, mcp_store,
-    merge_missing_backend_extras, notify_mcp_mutated, post_commit_read_error,
+    McpEndpoint, build_matrix_json, load_live_state, mcp_store, merge_missing_backend_extras,
+    notify_mcp_mutated, post_commit_read_error,
 };
 
 const MISSING_REGISTRY_REV_MSG: &str = "缺少统一 MCP 仓库版本号，请重新读取后重试";
@@ -56,15 +55,12 @@ fn collect_imported_servers(
             .map(str::trim)
             .unwrap_or_default();
         // 仅当调用方未指定 sourceInstanceId 时才自动回退任意在线实例；指定源失效时必须报 409，绝不悄悄换源。
-        let source_snap = if source_id.is_empty() {
-            snapshots
-                .iter()
-                .find(|s| s.available && s.entries.contains_key(id))
-        } else {
-            snapshots
-                .iter()
-                .find(|s| s.available && s.target.id == source_id && s.entries.contains_key(id))
-        }
+        let source_snap = find_import_source_snapshot(
+            snapshots,
+            source_id,
+            |s| s.available,
+            |s| s.entries.contains_key(id),
+        )
         .ok_or_else(|| {
             McpError::revision_conflict(
                 (!source_id.is_empty()).then(|| source_id.to_owned()),
@@ -112,42 +108,27 @@ fn plan_import_sync_tasks(
     let mut seen_offline: HashSet<String> = HashSet::new();
     for (srv_idx, srv) in imported.iter().enumerate() {
         for (snap_idx, snap) in snapshots.iter().enumerate() {
-            if !snap.available {
-                if seen_offline.insert(snap.target.id.clone()) {
-                    skipped_offline.push(offline_skip_item(
-                        &snap.target.id,
-                        &snap.target.label,
-                        snap.error.as_deref(),
-                    ));
-                }
-                continue;
-            }
-            let Some(native) = snap.entries.get(&srv.id) else {
-                continue;
-            };
-            if !native.enabled {
-                continue;
-            }
-            if !entry_drifted_from_registry(
+            if preflight_mcp_target_snapshot(
+                snap,
                 srv,
-                &native.server,
-                &snap.target.backend,
-                snap.target.is_wsl,
-            ) {
-                continue;
-            }
-            check_instance_revision_conflict::<McpError>(
-                &snap.target.id,
-                &snap.target.label,
-                &snap.revision,
                 expected_instance_revs,
-                "配置文件",
                 "导入",
-            )?;
-            if snap.target.is_wsl && srv.transport == McpTransport::Stdio {
-                let _ = driver::project_stdio_for_target(srv, true)?;
+                &mut skipped_offline,
+                Some(&mut seen_offline),
+                |s| {
+                    s.entries.get(&srv.id).is_some_and(|native| {
+                        native.enabled
+                            && entry_drifted_from_registry(
+                                srv,
+                                &native.server,
+                                &s.target.backend,
+                                s.target.is_wsl,
+                            )
+                    })
+                },
+            )? {
+                sync_tasks.push((srv_idx, snap_idx));
             }
-            sync_tasks.push((srv_idx, snap_idx));
         }
     }
     Ok((sync_tasks, skipped_offline))
@@ -249,7 +230,7 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
         .await
         .map_err(super::super::authorization_error)?;
 
-    let (existing_doc, existing_rev, snapshots) = load_live_state_for_write(&state).await?;
+    let (existing_doc, existing_rev, snapshots, _) = load_live_state(&state, false, false).await?;
     if existing_rev != expected_registry_rev {
         return Err(McpError::revision_conflict(
             None,
@@ -284,7 +265,7 @@ async fn handle_import(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Resp
 
     notify_mcp_mutated(&state, true);
 
-    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+    let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
         .await
         .map_err(post_commit_read_error)?;
     let mut body = build_matrix_json(

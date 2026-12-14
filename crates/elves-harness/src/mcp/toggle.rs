@@ -263,7 +263,7 @@ async fn handle_toggle_batch(
     } else {
         // 全部失败时先失效缓存并实时重扫，避免 revisionConflict / outcomeUnknown 返回陈旧缓存。
         mcp_store().invalidate(&state.controller.state_dir);
-        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false)
+        let (doc_after, rev_after, snapshots_after, seq) = load_live_state(&state, false, true)
             .await
             .map_err(post_commit_read_error)?;
         build_matrix_json(

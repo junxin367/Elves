@@ -1,11 +1,13 @@
 //! 统一 MCP 矩阵对账、未纳管发现、多来源差异标注与远程硬脱敏投影（纯函数，零 I/O）。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use super::driver::project_stdio_spec;
+use crate::extension_store::http::{check_instance_revision_conflict, offline_skip_item};
+
+use super::driver::{project_stdio_for_target, project_stdio_spec};
 use super::model::{
-    McpServer, McpTransport, NativeInstanceSnapshot, RegistryDocument,
+    McpError, McpServer, McpTransport, NativeInstanceSnapshot, RegistryDocument,
     canonical_windows_portable_command, mask_url_preview, validate_server,
     windows_drive_path_to_wsl, wsl_mnt_path_to_windows,
 };
@@ -163,6 +165,50 @@ pub(crate) fn entry_drifted_from_registry(
     is_wsl: bool,
 ) -> bool {
     !describe_entry_diffs(managed, native, backend, is_wsl).is_empty()
+}
+
+/// 对单个 MCP 目标实例快照执行统一写前预检：
+/// 1. 离线实例记入 `skipped_offline`（提供 `seen_offline` 时跨服务去重）并返回 `Ok(false)`；
+/// 2. 在线实例由 `should_include` 判定是否纳入同步目标（不满足返回 `Ok(false)`）；
+/// 3. 按 `action_label` 校验实例配置修订号 CAS 冲突，并在 WSL `stdio` 场景预检跨系统命令投影兼容性。
+pub(crate) fn preflight_mcp_target_snapshot(
+    snap: &NativeInstanceSnapshot,
+    server: &McpServer,
+    expected_instance_revs: &BTreeMap<String, String>,
+    action_label: &str,
+    skipped_offline: &mut Vec<Value>,
+    seen_offline: Option<&mut HashSet<String>>,
+    should_include: impl FnOnce(&NativeInstanceSnapshot) -> bool,
+) -> Result<bool, McpError> {
+    if !snap.available {
+        let should_record = match seen_offline {
+            Some(seen) => seen.insert(snap.target.id.clone()),
+            None => true,
+        };
+        if should_record {
+            skipped_offline.push(offline_skip_item(
+                &snap.target.id,
+                &snap.target.label,
+                snap.error.as_deref(),
+            ));
+        }
+        return Ok(false);
+    }
+    if !should_include(snap) {
+        return Ok(false);
+    }
+    check_instance_revision_conflict::<McpError>(
+        &snap.target.id,
+        &snap.target.label,
+        &snap.revision,
+        expected_instance_revs,
+        "配置文件",
+        action_label,
+    )?;
+    if snap.target.is_wsl && server.transport == McpTransport::Stdio {
+        let _ = project_stdio_for_target(server, true)?;
+    }
+    Ok(true)
 }
 
 /// 比较两个未纳管来源实例上的同名原生配置是否等价：

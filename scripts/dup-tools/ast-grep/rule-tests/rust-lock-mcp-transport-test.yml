@@ -1,0 +1,6 @@
+id: rust-lock-mcp-transport
+valid:
+  - 'use super::transport::write_instance_entries_batch;'
+  - 'async fn run() { let _ = write_instance_entries_batch(&snaps, id, None, false, auth).await; }'
+invalid:
+  - 'async fn write_instance_entries_batch() {}'
