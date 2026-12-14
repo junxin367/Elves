@@ -871,7 +871,9 @@ fn queue_supports_enqueue_reorder_edit_and_pause() {
     assert_eq!(m2.id, "m2");
     q.reorder(&["m2".into(), "m1".into()]).unwrap();
     assert_eq!(q.messages[0].id, "m2");
-    q.begin_edit(
+    crate::queue_edit::begin_edit(
+        &mut q,
+        "",
         "m2",
         "edit-1",
         &json!({"originalText":"second","clientUserMessageId":"m2","createdAt":20}),
@@ -886,12 +888,17 @@ fn queue_supports_enqueue_reorder_edit_and_pause() {
     );
     assert_eq!(q.next_ready().unwrap().id, "m1", "取回草稿不能阻塞其他消息");
     q.reorder(&["m1".into()]).unwrap();
-    q.commit_edit("edit-1", &json!({ "prompt": "second edited" }))
+    crate::queue_edit::commit_edit(&mut q, "", "edit-1", &json!({ "prompt": "second edited" }))
         .unwrap();
     assert_eq!(q.messages[0].payload["prompt"], "second edited");
     assert!(
-        q.commit_edit("edit-1", &json!({"prompt":"second edited","skills":[]}))
-            .is_err(),
+        crate::queue_edit::commit_edit(
+            &mut q,
+            "",
+            "edit-1",
+            &json!({"prompt":"second edited","skills":[]})
+        )
+        .is_err(),
         "完成后的不同输入不得当作同一次提交"
     );
     let next = q.next_ready().unwrap();
@@ -908,13 +915,14 @@ fn queue_supports_enqueue_reorder_edit_and_pause() {
     let view = compact_item.view(false);
     assert_eq!(view["action"], "compact");
     assert_eq!(view["text"], "压缩上下文");
-    let err = cq
-        .begin_edit(
-            &compact_item.id,
-            "edit-compact",
-            &json!({"originalText":null,"clientUserMessageId":null,"createdAt":30}),
-        )
-        .unwrap_err();
+    let err = crate::queue_edit::begin_edit(
+        &mut cq,
+        "",
+        &compact_item.id,
+        "edit-compact",
+        &json!({"originalText":null,"clientUserMessageId":null,"createdAt":30}),
+    )
+    .unwrap_err();
     assert_eq!(err.status_code(), 400);
 }
 
@@ -1191,6 +1199,157 @@ async fn command_queue_edit_actions_characterization_via_entry() {
             .status_code(),
         409
     );
+
+    rt.client.close().await;
+}
+
+#[tokio::test]
+async fn command_remove_queued_return_draft_preflight_unified_r33_q32() {
+    let (_dir, ag, auth, rt) = audit_fixture(AUDIT_ACCEPT, true, false).await;
+    let tid = AUDIT_THREAD_ID;
+    {
+        let mut saved = ag.saved.lock().await;
+        let conv = saved.conversations.get_mut(tid).unwrap();
+        let legacy = conv.remote_queue.enqueue(
+            json!({"prompt": "旧空状态草稿", "clientUserMessageId": "rd-empty"}),
+            100,
+        );
+        conv.remote_queue
+            .messages
+            .iter_mut()
+            .find(|m| m.id == legacy.id)
+            .unwrap()
+            .state
+            .clear();
+        let _tail = conv.remote_queue.enqueue(
+            json!({"prompt": "后续排队项", "clientUserMessageId": "rd-tail"}),
+            200,
+        );
+        let sending = conv.remote_queue.enqueue(
+            json!({"prompt": "发送中项", "clientUserMessageId": "rd-sending"}),
+            300,
+        );
+        let _compact = conv.remote_queue.enqueue_compact(
+            json!({"prompt": "", "clientUserMessageId": "rd-compact"}),
+            400,
+        );
+        let _direct = conv
+            .remote_queue
+            .enqueue_direct(
+                json!({"prompt": "直发保护项", "clientUserMessageId": "rd-direct"}),
+                500,
+            )
+            .unwrap();
+        conv.remote_queue.mark_sending(&sending.id).unwrap();
+        ag.persist_locked(&mut saved, Some(tid)).await.unwrap();
+    }
+
+    // 1) 空 messageId 返 400
+    let empty_id_err = ag
+        .command(
+            "removeQueued",
+            &json!({"threadId": tid, "messageId": "", "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        empty_id_err
+            .downcast_ref::<ApiError>()
+            .unwrap()
+            .status_code(),
+        400
+    );
+
+    // 2) 不存在与 direct 隐藏项统一返 409 "队列消息已变化"
+    for target in ["no-such", "rd-direct"] {
+        let missing_err = ag
+            .command(
+                "removeQueued",
+                &json!({"threadId": tid, "messageId": target, "returnDraft": true}),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        let api_err = missing_err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api_err.status_code(), 409);
+        assert_eq!(api_err.message, "队列消息已变化");
+    }
+
+    // 3) sending 状态返 409 "消息正在编辑、发送或等待核对"
+    let busy_err = ag
+        .command(
+            "removeQueued",
+            &json!({"threadId": tid, "messageId": "rd-sending", "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let busy_api = busy_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(busy_api.status_code(), 409);
+    assert_eq!(busy_api.message, "消息正在编辑、发送或等待核对");
+
+    // 4) 压缩项返 400 "排队压缩不能编辑，只能删除或调整顺序"
+    let compact_id = {
+        let saved = ag.saved.lock().await;
+        saved.conversations[tid]
+            .remote_queue
+            .messages
+            .iter()
+            .find(|m| m.compact)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let compact_err = ag
+        .command(
+            "removeQueued",
+            &json!({"threadId": tid, "messageId": compact_id, "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let compact_api = compact_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(compact_api.status_code(), 400);
+    assert_eq!(compact_api.message, "排队压缩不能编辑，只能删除或调整顺序");
+
+    // 5) expectedCreatedAt / expectedClientUserMessageId 冲突返 409
+    let conflict_err = ag
+        .command(
+            "removeQueued",
+            &json!({
+                "threadId": tid,
+                "messageId": "rd-empty",
+                "returnDraft": true,
+                "expectedCreatedAt": 999
+            }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let conflict_api = conflict_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(conflict_api.status_code(), 409);
+    assert_eq!(conflict_api.message, "队列消息的内容或身份已变化");
+
+    // 6) 旧空串状态 state=="" 放行并原子返回 draft 与后续可见锚点 queueInsertBeforeIds
+    let returned = ag
+        .command(
+            "removeQueued",
+            &json!({
+                "threadId": tid,
+                "messageId": "rd-empty",
+                "returnDraft": true,
+                "expectedClientUserMessageId": "rd-empty",
+                "expectedCreatedAt": 100
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(returned["messageId"], "rd-empty");
+    assert_eq!(returned["draft"]["prompt"], "旧空状态草稿");
+    let before_ids = returned["queueInsertBeforeIds"].as_array().unwrap();
+    assert!(before_ids.iter().any(|id| id == "rd-tail"));
 
     rt.client.close().await;
 }

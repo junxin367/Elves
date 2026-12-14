@@ -554,6 +554,26 @@ pub(crate) fn validate_return_draft_commit<M: QueuedEditMessage>(
     Ok(())
 }
 
+/// 取回普通草稿的异步附件暂存与二次鉴权收尾：二次鉴权失败时立即清理本次生成的孤儿附件。
+pub(crate) async fn restage_return_draft(
+    directory: std::path::PathBuf,
+    authorization: &crate::HarnessAuthorization,
+    target_payload: Value,
+    expected_created_at: u64,
+) -> anyhow::Result<(crate::input_files::RestagedDraft, u64, Value)> {
+    let restaged = crate::input_files::restage_queued_draft_async(
+        directory,
+        authorization.device.id.clone(),
+        target_payload.clone(),
+    )
+    .await?;
+    if let Err(err) = authorization.check().await {
+        restaged.cleanup_orphans();
+        return Err(err);
+    }
+    Ok((restaged, expected_created_at, target_payload))
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
@@ -1467,8 +1487,43 @@ mod tests {
         assert_eq!(commit_compact.status_code(), 400);
         assert_eq!(commit_compact.message, ERR_COMPACT_NOT_EDITABLE);
 
+        // 旧存档空状态 "" 在预检与提交二次校验中均放行（R33-Q32）
+        let mut legacy_empty = msg.clone();
+        legacy_empty.state.clear();
+        assert!(validate_return_draft_preflight(&legacy_empty, &json!({})).is_ok());
+        assert!(validate_return_draft_commit(&legacy_empty, 777, legacy_empty.payload()).is_ok());
+
         let commit_busy = validate_return_draft_commit(&busy, 777, busy.payload()).unwrap_err();
         assert_eq!(commit_busy.status_code(), 409);
         assert_eq!(commit_busy.message, ERR_QUEUE_MESSAGE_BUSY);
+    }
+
+    #[tokio::test]
+    async fn restage_return_draft_succeeds_and_cleans_up_on_auth_failure() {
+        let (dir, auth) = crate::tests::service_dispatch_fixture().await;
+        let payload = json!({
+            "prompt": "带附件取回草稿",
+            "clientUserMessageId": "cid-restage",
+            "images": [sample_inline_png("draft.png", 42)],
+        });
+        let (restaged, created_at, returned_payload) =
+            restage_return_draft(dir.path().to_path_buf(), &auth, payload.clone(), 999)
+                .await
+                .unwrap();
+        assert_eq!(created_at, 999);
+        assert_eq!(returned_payload, payload);
+        assert_eq!(restaged.draft["prompt"], "带附件取回草稿");
+        let staged_images = restaged.draft["images"].as_array().unwrap();
+        assert_eq!(staged_images.len(), 1);
+        restaged.cleanup_orphans();
+
+        // 撤销当前设备授权后再次暂存：必须失败并自动清理本次生成的孤儿文件
+        auth.controller
+            .auth
+            .revoke_device(&auth.controller.state_dir, &auth.device.id)
+            .await
+            .unwrap();
+        let failed = restage_return_draft(dir.path().to_path_buf(), &auth, payload, 999).await;
+        assert!(failed.is_err());
     }
 }

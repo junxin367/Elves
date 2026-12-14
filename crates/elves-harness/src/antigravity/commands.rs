@@ -446,7 +446,10 @@ impl Antigravity {
         let payload = ctx.payload;
         match action {
             QueueAction::Remove => {
-                let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
+                let message_id = payload["messageId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| error(400, "缺少 messageId"))?;
                 let confirmed = payload["confirmed"] == true;
                 let return_draft = payload["returnDraft"] == true;
                 let prepared_draft = if return_draft {
@@ -456,35 +459,24 @@ impl Antigravity {
                             .conversations
                             .get(id)
                             .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                        let ready = conv.remote_queue.ready_by_id(message_id)?;
-                        if ready.compact {
-                            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-                        }
-                        if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
-                            && !expected_cid.is_null()
-                            && expected_cid != &ready.payload["clientUserMessageId"]
-                        {
-                            return Err(error(409, "队列消息的内容或身份已变化"));
-                        }
-                        if let Some(expected_at) = payload.get("expectedCreatedAt")
-                            && !expected_at.is_null()
-                            && expected_at != &json!(ready.created_at)
-                        {
-                            return Err(error(409, "队列消息的内容或身份已变化"));
-                        }
-                        (ready.payload, ready.created_at)
+                        let msg = conv
+                            .remote_queue
+                            .messages
+                            .iter()
+                            .find(|m| !m.direct && m.id == message_id)
+                            .ok_or_else(|| error(409, "队列消息已变化"))?;
+                        crate::queue_edit::validate_return_draft_preflight(msg, payload)?;
+                        (msg.payload.clone(), msg.created_at)
                     };
-                    let restaged = crate::input_files::restage_queued_draft_async(
-                        self.directory.clone(),
-                        ctx.authorization.device.id.clone(),
-                        target_payload.clone(),
+                    Some(
+                        crate::queue_edit::restage_return_draft(
+                            self.directory.clone(),
+                            ctx.authorization,
+                            target_payload,
+                            expected_at,
+                        )
+                        .await?,
                     )
-                    .await?;
-                    if let Err(err) = ctx.authorization.check().await {
-                        restaged.cleanup_orphans();
-                        return Err(err);
-                    }
-                    Some((restaged, expected_at, target_payload))
                 } else {
                     None
                 };
@@ -496,13 +488,17 @@ impl Antigravity {
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                     let mut after_ids = Vec::new();
                     if let Some((_, expected_at, expected_payload)) = &prepared_draft {
-                        let ready = conv.remote_queue.ready_by_id(message_id)?;
-                        if ready.compact {
-                            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-                        }
-                        if ready.created_at != *expected_at || ready.payload != *expected_payload {
-                            return Err(error(409, "队列消息的内容或身份已变化"));
-                        }
+                        let msg = conv
+                            .remote_queue
+                            .messages
+                            .iter()
+                            .find(|m| !m.direct && m.id == message_id)
+                            .ok_or_else(|| error(409, "队列消息已变化"))?;
+                        crate::queue_edit::validate_return_draft_commit(
+                            msg,
+                            *expected_at,
+                            expected_payload,
+                        )?;
                         // 用户要求（2026-12-10）：取回为普通草稿时原子记录后续可见排队项 ID，供重新入队插回原位。
                         after_ids = conv.remote_queue.visible_ids_after(message_id);
                         conv.remote_queue.remove(message_id)?;
@@ -568,7 +564,13 @@ impl Antigravity {
                 let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
                 let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
                 self.apply_queue_edit_op(id, Some(message_id), |conv| {
-                    Ok(conv.remote_queue.begin_edit(message_id, edit_id, payload)?)
+                    Ok(crate::queue_edit::begin_edit(
+                        &mut conv.remote_queue,
+                        "",
+                        message_id,
+                        edit_id,
+                        payload,
+                    )?)
                 })
                 .await
             }
@@ -586,24 +588,32 @@ impl Antigravity {
                 }
                 let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
                 self.apply_queue_edit_op(id, None, |conv| {
-                    conv.remote_queue.commit_edit(edit_id, payload)
+                    crate::queue_edit::commit_edit(&mut conv.remote_queue, "", edit_id, payload)
                 })
                 .await
             }
             QueueAction::CancelEdit => {
                 let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
                 self.apply_queue_edit_op(id, None, |conv| {
-                    Ok(conv.remote_queue.cancel_edit(edit_id, payload)?)
+                    Ok(crate::queue_edit::cancel_edit(
+                        &mut conv.remote_queue,
+                        "",
+                        edit_id,
+                        payload,
+                    )?)
                 })
                 .await
             }
             QueueAction::DismissEdit => {
                 let edit_id = payload["editId"].as_str().context("缺少编辑 ID")?;
+                let confirmed = payload["confirmed"] == true;
                 self.apply_queue_edit_op(id, None, |conv| {
-                    if payload["confirmed"] != true {
-                        return Err(error(409, "编辑尚未结束，不能清除取回草稿"));
-                    }
-                    Ok(conv.remote_queue.dismiss_edit(edit_id)?)
+                    Ok(crate::queue_edit::dismiss_edit(
+                        &mut conv.remote_queue,
+                        "",
+                        edit_id,
+                        confirmed,
+                    )?)
                 })
                 .await
             }
@@ -617,17 +627,18 @@ impl Antigravity {
         op: F,
     ) -> anyhow::Result<Value>
     where
-        F: FnOnce(&mut Conversation) -> anyhow::Result<Value>,
+        F: FnOnce(&mut Conversation) -> anyhow::Result<crate::queue_edit::QueueEditOutcome>,
     {
-        let result = {
+        let (result, mutated) = {
             let mut saved = self.saved.lock().await;
             let conv = saved
                 .conversations
                 .get_mut(id)
                 .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-            let res = op(conv)?;
+            let outcome = op(conv)?;
             let mut response = conv.remote_queue.snapshot(id, &self.epoch);
-            if let (Some(dst), Some(src)) = (response.as_object_mut(), res.as_object()) {
+            if let (Some(dst), Some(src)) = (response.as_object_mut(), outcome.response.as_object())
+            {
                 for (k, v) in src {
                     dst.insert(k.clone(), v.clone());
                 }
@@ -635,10 +646,14 @@ impl Antigravity {
             if let Some(mid) = message_id {
                 response["messageId"] = json!(mid);
             }
-            self.persist_locked(&mut saved, None).await?;
-            response
+            if outcome.mutated {
+                self.persist_locked(&mut saved, None).await?;
+            }
+            (response, outcome.mutated)
         };
-        self.queue_changed(id).await;
+        if mutated {
+            self.queue_changed(id).await;
+        }
         Ok(result)
     }
 

@@ -827,7 +827,12 @@ impl Claude {
         let _guard = lock.lock().await;
         let mut c = self.conversation(id).await?;
         let queued = !c.remote_queue.messages(&c.queued_messages).is_empty()
-            || !c.remote_queue.edits().is_empty();
+            || !crate::queue_edit::build_queued_edits_snapshot(
+                c.remote_queue.edit_refs(&c.id),
+                &c.id,
+                c.remote_queue.paused,
+            )
+            .is_empty();
         if queued || c.active() && !c.shared {
             // 用户要求执行中允许选择权限且不影响会话；旧 stdio 会话保留下一轮生效，
             // 共享 CLI 则交给连接端安全切换，遇到审批、草稿等交互时记录待生效，不停止任务。

@@ -1,5 +1,4 @@
-# ARCH-R42（R33-Q30 Step 1）：三后端共用排队编辑状态机、快照/只读视图、历史裁剪与取回草稿校验，唯一实现位于 crates/elves-harness/src/queue_edit.rs。
-# 注：begin_edit / commit_edit / cancel_edit / dismiss_edit 待 Step 2 删除 antigravity/queue.rs 副本后追加进本规则 regex。
+# ARCH-R42（R33-Q30 Step 1 + Step 2）：三后端共用排队编辑状态机、快照/只读视图、历史裁剪与取回草稿校验/暂存，唯一实现位于 crates/elves-harness/src/queue_edit.rs。
 id: rust-lock-queue-edit
 language: Rust
 severity: error
@@ -16,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(build_queued_edits_snapshot|build_queue_edit_state_view|compact_edits_map|validate_return_draft_preflight|validate_return_draft_commit)$
+    regex: ^(begin_edit|commit_edit|cancel_edit|dismiss_edit|compact_edits|build_queued_edits_snapshot|build_queue_edit_state_view|compact_edits_map|validate_return_draft_preflight|validate_return_draft_commit|restage_return_draft)$

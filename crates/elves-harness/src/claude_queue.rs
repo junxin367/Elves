@@ -88,7 +88,7 @@ pub(super) struct RemoteQueue {
     // 旧版按等待时长结束的记录不具有“未送达”证据，保留落盘字段但不再用于失败判定或自动重发。
     abandoned: BTreeMap<String, u64>,
     revision: u64,
-    paused: bool,
+    pub(super) paused: bool,
     // 记录最近一次已触发自动暂停的失败轮次 ID：避免同一失败轮次在用户人工解除后反复重新暂停，
     // 同时确保任何新的失败轮次（即使非本队列启动）都立即暂停后续排队消息。
     #[serde(default)]
@@ -101,7 +101,7 @@ pub(super) struct RemoteQueue {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Message {
+pub(super) struct Message {
     id: String,
     payload: Value,
     #[serde(default)]
@@ -168,14 +168,6 @@ fn fingerprint(payload: &Value) -> String {
     elves_core::sha256_hex(&serde_json::to_string(payload).unwrap_or_default())
 }
 
-fn image_source(image: &Value) -> String {
-    crate::queue_input::image_source(image)
-}
-
-fn edit_fingerprint(action: &str, payload: &Value) -> String {
-    crate::queue_input::operation_fingerprint(action, payload)
-}
-
 fn required<'a>(payload: &'a Value, key: &str) -> anyhow::Result<&'a str> {
     payload[key]
         .as_str()
@@ -216,6 +208,156 @@ impl Message {
                 "composerDraft":self.payload["composerDraft"],"completeInput":true},
             "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
                 "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})
+    }
+}
+
+impl crate::queue_edit::QueuedEditMessage for Message {
+    fn message_id(&self) -> &str {
+        &self.id
+    }
+
+    fn payload(&self) -> &Value {
+        &self.payload
+    }
+
+    fn is_compact(&self) -> bool {
+        self.compact
+    }
+
+    fn created_at(&self) -> u64 {
+        self.created_at
+    }
+
+    fn state(&self) -> &str {
+        &self.state
+    }
+
+    fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    fn apply_committed_payload(&mut self, payload: Value) {
+        self.payload = payload;
+        self.state = "queued".into();
+        self.reason.clear();
+        self.manual_paused = false;
+    }
+
+    fn render_view(&self, queue_paused: bool) -> Value {
+        self.view(queue_paused)
+    }
+}
+
+impl crate::queue_edit::QueuedEditStore for RemoteQueue {
+    type Message = Message;
+
+    fn is_queue_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn native_paths(&self) -> bool {
+        true
+    }
+
+    fn find_message(&self, _thread_id: &str, message_id: &str) -> Option<&Self::Message> {
+        self.messages.iter().find(|m| m.id == message_id)
+    }
+
+    fn mark_message_editing(&mut self, _thread_id: &str, message_id: &str) -> Result<(), ApiError> {
+        let slot = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id)
+            .ok_or_else(|| ApiError::new(409, "队列消息已变化"))?;
+        slot.state = crate::queue_edit::EDIT_STATE_EDITING.into();
+        Ok(())
+    }
+
+    fn replace_editing_message(
+        &mut self,
+        _thread_id: &str,
+        message_id: &str,
+        replacement: Self::Message,
+    ) -> Result<(), ApiError> {
+        let slot = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id && m.state == crate::queue_edit::EDIT_STATE_EDITING)
+            .ok_or_else(|| ApiError::new(409, "编辑中的消息已变化"))?;
+        *slot = replacement;
+        Ok(())
+    }
+
+    fn get_edit(
+        &self,
+        edit_id: &str,
+    ) -> Option<crate::queue_edit::QueuedEditRecord<Self::Message>> {
+        let edit = self.edits.get(edit_id)?;
+        Some(crate::queue_edit::QueuedEditRecord {
+            thread_id: String::new(),
+            message_id: edit.original.id.clone(),
+            state: edit.state.clone(),
+            original: edit.original.clone(),
+            result: edit.result.clone(),
+            fingerprint: edit.fingerprint.clone(),
+        })
+    }
+
+    fn put_edit(
+        &mut self,
+        edit_id: &str,
+        record: crate::queue_edit::QueuedEditRecord<Self::Message>,
+    ) {
+        self.edits.insert(
+            edit_id.to_owned(),
+            Edit {
+                original: record.original,
+                state: record.state,
+                fingerprint: record.fingerprint,
+                result: record.result,
+            },
+        );
+    }
+
+    fn remove_edit(&mut self, edit_id: &str) -> bool {
+        self.edits.remove(edit_id).is_some()
+    }
+
+    fn validate_committed_payload(&self, edited_payload: &Value) -> anyhow::Result<()> {
+        validate_input_content(edited_payload)
+    }
+
+    fn on_edit_committed(&mut self, _thread_id: &str, committed_message_id: &str) {
+        if self.paused {
+            // 用户再次发送只授权这条编辑稿；原任务失败/停止留下的其他消息与其余并发编辑继续保持暂停。
+            self.freeze_other_queued_if_paused(committed_message_id);
+            self.paused = false;
+        }
+    }
+
+    fn normalize_canceled_message(&self, _thread_id: &str, message: &mut Self::Message) {
+        // 取消编辑必须保留原暂停状态；若编辑期间队列转为系统暂停，还原后的待发项（含原手动暂停项）须同步升级为系统暂停。
+        if self.paused
+            && !message.direct
+            && (message.state.is_empty()
+                || message.state == "queued"
+                || (message.state == "paused" && message.manual_paused))
+        {
+            let was_manual = message.manual_paused;
+            message.state = "paused".into();
+            message.manual_paused = false;
+            if was_manual || message.reason.is_empty() {
+                message.reason = "原队列已暂停，请手动重试".into();
+            }
+        }
+    }
+
+    fn compact_completed_edits(&mut self) {
+        crate::queue_edit::compact_edits_map(
+            &mut self.edits,
+            |edit| edit.state.as_str(),
+            |edit| edit.original.payload = Value::Null,
+        );
     }
 }
 
@@ -584,19 +726,12 @@ impl RemoteQueue {
     }
 
     fn compact(&mut self) {
-        // 编辑结束只保留结果和指纹；图片不在编辑回执中重复保存，最多保留 256 个已结束编辑。
-        let ended: Vec<_> = self
-            .edits
-            .iter_mut()
-            .filter(|(_, e)| e.state != "editing")
-            .map(|(id, e)| {
-                e.original.payload = Value::Null;
-                id.clone()
-            })
-            .collect();
-        for id in ended.iter().take(ended.len().saturating_sub(256)) {
-            self.edits.remove(id);
-        }
+        // 编辑结束只保留结果和指纹；图片不在编辑回执中重复保存，最多保留 MAX_COMPLETED_QUEUE_EDITS 个已结束编辑。
+        crate::queue_edit::compact_edits_map(
+            &mut self.edits,
+            |edit| edit.state.as_str(),
+            |edit| edit.original.payload = Value::Null,
+        );
         while self.accepted.len() > 4096 {
             self.accepted.pop_first();
         }
@@ -817,25 +952,39 @@ impl RemoteQueue {
         messages
     }
 
-    pub(super) fn edits(&self) -> Vec<Value> {
+    pub(super) fn edit_refs<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> impl Iterator<Item = crate::queue_edit::QueuedEditRef<'a, Message>> + 'a {
         self.edits
             .iter()
-            .filter(|(_, e)| e.state == "editing")
-            .map(|(id, e)| {
-                json!({"editId":id,"messageId":e.original.id,"state":e.state,
-                "originalText":crate::queue_input::prompt(&e.original.payload),"createdAt":e.original.created_at,
-                "message":e.original.view(self.paused)})
+            .map(move |(edit_id, edit)| crate::queue_edit::QueuedEditRef {
+                edit_id: edit_id.as_str(),
+                thread_id,
+                message_id: edit.original.id.as_str(),
+                state: edit.state.as_str(),
+                original: &edit.original,
+                result: &edit.result,
+                fingerprint: edit.fingerprint.as_deref(),
             })
-            .collect()
     }
 }
 
 impl Conversation {
     pub(super) fn queue_snapshot(&self, epoch: &str) -> Value {
-        json!({"ok":true,"threadId":self.id,"queueEpoch":epoch,
-            "queueRevision":self.remote_queue.revision,
-            "queuedMessages":self.remote_queue.messages(&self.queued_messages),
-            "queuedEdits":self.remote_queue.edits(),"queuePaused":self.remote_queue.paused})
+        json!({
+            "ok": true,
+            "threadId": self.id,
+            "queueEpoch": epoch,
+            "queueRevision": self.remote_queue.revision,
+            "queuedMessages": self.remote_queue.messages(&self.queued_messages),
+            "queuedEdits": crate::queue_edit::build_queued_edits_snapshot(
+                self.remote_queue.edit_refs(&self.id),
+                &self.id,
+                self.remote_queue.paused,
+            ),
+            "queuePaused": self.remote_queue.paused,
+        })
     }
 
     fn version_recovery_blocks_auto_send(&self) -> bool {
@@ -979,20 +1128,26 @@ impl Claude {
         let id = required(payload, "threadId")?;
         let edit_id = required(payload, "editId")?;
         let c = self.conversation(id).await?;
-        let edit = c.remote_queue.edits.get(edit_id);
-        let mut result = c.queue_snapshot(&self.epoch);
-        result["editId"] = json!(edit_id);
-        result["editState"] = json!(edit.map(|e| e.state.as_str()).unwrap_or("missing"));
-        result["canResume"] = json!(edit.is_some_and(|e| e.state == "editing"));
-        result["canDismiss"] = json!(edit.is_none_or(|e| e.state != "editing"));
-        result["operationPending"] = json!(false);
-        result["operationFingerprint"] = edit.and_then(|e| e.fingerprint.clone()).into();
-        result["result"] = edit.map(|e| e.result.clone()).unwrap_or(Value::Null);
-        result["message"] = edit
-            .filter(|e| e.state == "editing")
-            .map(|e| e.original.view(c.remote_queue.paused))
-            .unwrap_or(Value::Null);
-        Ok(result)
+        let edit = c
+            .remote_queue
+            .edits
+            .get(edit_id)
+            .map(|e| crate::queue_edit::QueuedEditRef {
+                edit_id,
+                thread_id: id,
+                message_id: e.original.id.as_str(),
+                state: e.state.as_str(),
+                original: &e.original,
+                result: &e.result,
+                fingerprint: e.fingerprint.as_deref(),
+            });
+        Ok(crate::queue_edit::build_queue_edit_state_view(
+            c.queue_snapshot(&self.epoch),
+            id,
+            edit_id,
+            edit,
+            c.remote_queue.paused,
+        )?)
     }
 
     pub(super) async fn enqueue_shared(
@@ -1740,38 +1895,19 @@ impl Claude {
                     .messages
                     .iter()
                     .find(|m| !m.direct && m.id == message_id)
-                    .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
-                if !matches!(msg.state.as_str(), "queued" | "paused") {
-                    return Err(error(409, "消息正在编辑、发送或等待核对"));
-                }
-                if msg.compact {
-                    return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-                }
-                if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
-                    && !expected_cid.is_null()
-                    && expected_cid != &msg.payload["clientUserMessageId"]
-                {
-                    return Err(error(409, "队列消息的内容或身份已变化"));
-                }
-                if let Some(expected_created) = payload.get("expectedCreatedAt")
-                    && !expected_created.is_null()
-                    && expected_created != &json!(msg.created_at)
-                {
-                    return Err(error(409, "队列消息的内容或身份已变化"));
-                }
+                    .ok_or_else(|| error(409, "队列消息已变化"))?;
+                crate::queue_edit::validate_return_draft_preflight(msg, payload)?;
                 (msg.payload.clone(), msg.created_at)
             };
-            let restaged = crate::input_files::restage_queued_draft_async(
-                self.directory.clone(),
-                authorization.device.id.clone(),
-                target_payload.clone(),
+            Some(
+                crate::queue_edit::restage_return_draft(
+                    self.directory.clone(),
+                    authorization,
+                    target_payload,
+                    expected_at,
+                )
+                .await?,
             )
-            .await?;
-            if let Err(err) = authorization.check().await {
-                restaged.cleanup_orphans();
-                return Err(err);
-            }
-            Some((restaged, expected_at, target_payload))
         } else {
             None
         };
@@ -1789,16 +1925,12 @@ impl Claude {
                         .messages
                         .iter()
                         .find(|m| !m.direct && m.id == message_id)
-                        .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
-                    if !matches!(msg.state.as_str(), "queued" | "paused") {
-                        return Err(error(409, "消息正在编辑、发送或等待核对"));
-                    }
-                    if msg.compact {
-                        return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-                    }
-                    if msg.created_at != *expected_at || msg.payload != *expected_payload {
-                        return Err(error(409, "队列消息的内容或身份已变化"));
-                    }
+                        .ok_or_else(|| error(409, "队列消息已变化"))?;
+                    crate::queue_edit::validate_return_draft_commit(
+                        msg,
+                        *expected_at,
+                        expected_payload,
+                    )?;
                     let _ = restaged;
                 }
                 let (mut result, changed) =
@@ -1986,123 +2118,30 @@ impl RemoteQueue {
             }
             return Ok((response, true));
         }
-        if matches!(
-            action,
-            "editQueued" | "cancelQueuedEdit" | "dismissQueuedEdit"
-        ) {
+        if action == "beginQueuedEdit" {
+            let message_id = required(payload, "messageId")?;
             let edit_id = required(payload, "editId")?;
-            if action == "dismissQueuedEdit" {
-                if payload["confirmed"] != true {
-                    return Err(error(409, "编辑尚未结束"));
-                }
-                if let Some(edit) = self.edits.get(edit_id) {
-                    if edit.state == "editing" {
-                        return Err(error(409, "编辑尚未结束"));
-                    }
-                    self.edits.remove(edit_id);
-                }
-                // 服务端已无该编辑记录（与 /api/read/queueEdit 的 editState: missing / canDismiss: true 对齐），幂等返回。
-                return Ok((
-                    json!({"ok":true,"editId":edit_id,"editState":"missing"}),
-                    true,
-                ));
-            }
-            let edit = self
-                .edits
-                .get(edit_id)
-                .cloned()
-                .ok_or_else(|| error(409, "队列编辑已失效"))?;
-            let operation = edit_fingerprint(action, payload);
-            if edit.state != "editing" {
-                if edit.fingerprint.as_deref() != Some(&operation) {
-                    return Err(error(409, "此次编辑已按其他内容完成"));
-                }
-                return Ok((edit.result, true));
-            }
-            let message = self
-                .messages
-                .iter_mut()
-                .find(|m| m.id == edit.original.id && m.state == "editing")
-                .ok_or_else(|| error(409, "编辑中的消息已变化"))?;
-            if action == "cancelQueuedEdit" {
-                *message = edit.original.clone();
-                // 取消编辑必须保留原暂停状态；若编辑期间队列转为系统暂停，还原后的待发项（含原手动暂停项）须同步升级为系统暂停。
-                if self.paused
-                    && !message.direct
-                    && (message.state == "queued"
-                        || (message.state == "paused" && message.manual_paused))
-                {
-                    let was_manual = message.manual_paused;
-                    message.state = "paused".into();
-                    message.manual_paused = false;
-                    if was_manual || message.reason.is_empty() {
-                        message.reason = "原队列已暂停，请手动重试".into();
-                    }
-                }
-            } else {
-                let mut edited = crate::queue_input::edit_content(&message.payload, payload, true)?;
-                let original: Vec<_> = edit.original.payload["images"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                let retained = payload["retainedImageSources"].as_array();
-                // 用户要求最多 8 张原图完整编辑；每张只解码并计算一次摘要，校验与筛选复用，保留原图片顺序。
-                let sources: Vec<_> = if retained.is_some() {
-                    original
-                        .iter()
-                        .map(|image| json!(image_source(image)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if let Some(retained) = retained {
-                    if !(retained.iter().all(|source| sources.contains(source))
-                        && retained.iter().collect::<HashSet<_>>().len() == retained.len())
-                    {
-                        return Err(error(409, "保留图片的来源已变化"));
-                    }
-                }
-                let mut images: Vec<_> = original
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(index, _)| {
-                        retained.is_none_or(|values| values.contains(&sources[*index]))
-                    })
-                    .map(|(_, image)| image.clone())
-                    .collect();
-                images.extend(payload["images"].as_array().into_iter().flatten().cloned());
-                edited["images"] = json!(images);
-                // 用户要求保留+新增仍共用 8 张、12 MiB 内联总量上限；暂存原图（localPath）不计入内联额度。
-                super::super::validate_merged_input_images(&edited)?;
-                validate_input_content(&edited)?;
-                message.payload = edited;
-                message.state = "queued".into();
-                message.reason.clear();
-                message.manual_paused = false;
-            }
-            let state = if action == "editQueued" {
-                "committed"
-            } else {
-                "canceled"
-            };
-            response = json!({"ok":true,"editId":edit_id,"messageId":message.id,"editState":state});
-            self.edits.insert(
-                edit_id.into(),
-                Edit {
-                    original: edit.original,
-                    state: state.into(),
-                    fingerprint: Some(operation),
-                    result: response.clone(),
-                },
-            );
-            if action == "editQueued" && self.paused {
-                // 用户再次发送只授权这条编辑稿；原任务失败/停止留下的其他消息与其余并发编辑继续保持暂停。
-                let committed_id = response["messageId"].as_str().unwrap_or("");
-                self.freeze_other_queued_if_paused(committed_id);
-                self.paused = false;
-            }
-            return Ok((response, true));
+            let outcome = crate::queue_edit::begin_edit(self, "", message_id, edit_id, payload)?;
+            return Ok((outcome.response, outcome.mutated));
+        }
+        if action == "editQueued" {
+            let edit_id = required(payload, "editId")?;
+            let outcome = crate::queue_edit::commit_edit(self, "", edit_id, payload)?;
+            return Ok((outcome.response, outcome.mutated));
+        }
+        if action == "cancelQueuedEdit" {
+            let edit_id = required(payload, "editId")?;
+            let outcome = crate::queue_edit::cancel_edit(self, "", edit_id, payload)?;
+            return Ok((outcome.response, outcome.mutated));
+        }
+        if action == "dismissQueuedEdit" {
+            let edit_id = required(payload, "editId")?;
+            let confirmed = payload["confirmed"] == true;
+            let outcome = crate::queue_edit::dismiss_edit(self, "", edit_id, confirmed)?;
+            return Ok((outcome.response, outcome.mutated));
+        }
+        if !matches!(action, "removeQueued" | "pauseQueued" | "resumeQueued") {
+            return Err(error(400, "不支持的队列操作"));
         }
         let message_id = required(payload, "messageId")?;
         let index = self
@@ -2110,7 +2149,10 @@ impl RemoteQueue {
             .iter()
             .position(|m| !m.direct && m.id == message_id)
             .ok_or_else(|| error(409, "此消息已交给 Claude，或队列已经变化"))?;
-        if !matches!(self.messages[index].state.as_str(), "queued" | "paused") {
+        if !matches!(
+            self.messages[index].state.as_str(),
+            "" | "queued" | "paused"
+        ) {
             return Err(error(409, "消息正在编辑、发送或等待核对"));
         }
         if action == "removeQueued" {
@@ -2141,71 +2183,25 @@ impl RemoteQueue {
             response["messageId"] = json!(message_id);
             return Ok((response, changed));
         }
-        if action == "resumeQueued" {
-            // 用户要求点击“重试”后仅恢复当前单条手动暂停消息为正常排队状态：
-            // 绝不清整队级 self.paused 或误冻结其他兄弟项；系统/重启/出错暂停项走既有 steerQueued 链路。
-            if self.messages[index].state == "paused" && !self.messages[index].manual_paused {
-                return Err(error(409, "该消息因异常或重启已暂停，请直接重试或引导"));
+        // action == "resumeQueued"
+        // 用户要求点击“重试”后仅恢复当前单条手动暂停消息为正常排队状态：
+        // 绝不清整队级 self.paused 或误冻结其他兄弟项；系统/重启/出错暂停项走既有 steerQueued 链路。
+        if self.messages[index].state == "paused" && !self.messages[index].manual_paused {
+            return Err(error(409, "该消息因异常或重启已暂停，请直接重试或引导"));
+        }
+        let mut changed = false;
+        if self.messages[index].state == "paused" && self.messages[index].manual_paused {
+            self.messages[index].state = "queued".into();
+            self.messages[index].manual_paused = false;
+            self.messages[index].reason.clear();
+            if let Some(auth) = authorization {
+                self.messages[index].device_id = auth.device.id.clone();
+                self.messages[index].key_id = auth.device.key_id.clone();
             }
-            let mut changed = false;
-            if self.messages[index].state == "paused" && self.messages[index].manual_paused {
-                self.messages[index].state = "queued".into();
-                self.messages[index].manual_paused = false;
-                self.messages[index].reason.clear();
-                if let Some(auth) = authorization {
-                    self.messages[index].device_id = auth.device.id.clone();
-                    self.messages[index].key_id = auth.device.key_id.clone();
-                }
-                changed = true;
-            }
-            response["messageId"] = json!(message_id);
-            return Ok((response, changed));
+            changed = true;
         }
-        if self.messages[index].compact {
-            return Err(error(400, "排队压缩不能编辑，只能删除或调整顺序"));
-        }
-        if &payload["originalText"] != crate::queue_input::prompt(&self.messages[index].payload)
-            || payload["clientUserMessageId"] != self.messages[index].payload["clientUserMessageId"]
-            || payload["createdAt"] != self.messages[index].created_at
-        {
-            return Err(error(409, "队列消息的内容或身份已变化"));
-        }
-        if action != "beginQueuedEdit" {
-            return Err(error(400, "不支持的队列操作"));
-        }
-        let edit_id = required(payload, "editId")?;
-        if self.edits.contains_key(edit_id) {
-            return Err(error(409, "编辑标识已使用"));
-        }
-        // 用户要求参考 Codex App 的队列编辑逻辑：允许编辑某条排队消息时继续取回编辑其他排队消息，
-        // 不再按会话互斥阻断；各条通过独立 editId 保留各自原位槽位与原始附件快照。
-        if let Some(expected) = payload["expectedImageSources"].as_array() {
-            let images: Vec<_> = self.messages[index].payload["images"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|i| json!(image_source(i)))
-                .collect();
-            if expected != &images {
-                return Err(error(409, "队列图片已变化"));
-            }
-        }
-        let original = self.messages[index].clone();
-        self.messages[index].state = "editing".into();
-        self.edits.insert(
-            edit_id.into(),
-            Edit {
-                original,
-                state: "editing".into(),
-                fingerprint: None,
-                result: Value::Null,
-            },
-        );
-        Ok((
-            json!({"ok":true,"editId":edit_id,"messageId":message_id,"editState":"editing",
-            "message":self.edits[edit_id].original.view(self.paused)}),
-            true,
-        ))
+        response["messageId"] = json!(message_id);
+        Ok((response, changed))
     }
 }
 

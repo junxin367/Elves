@@ -595,7 +595,11 @@ impl Conversation {
                 && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting"
                 && !self.remote_queue.delivery_pending(),
             "queuedMessages":self.remote_queue.messages(&self.queued_messages),
-            "queuedEdits":self.remote_queue.edits(),"goal":self.native_control["goal"],"tokenUsage":self.token_usage,
+            "queuedEdits":crate::queue_edit::build_queued_edits_snapshot(
+                self.remote_queue.edit_refs(&self.id),
+                &self.id,
+                self.remote_queue.paused,
+            ),"goal":self.native_control["goal"],"tokenUsage":self.token_usage,
             "compaction":self.native_control["compaction"],
             "nativeCommands":self.native_control["commands"],
             "goalNotice":self.native_control["goalNotice"],

@@ -744,7 +744,7 @@ fn queue_image_edit_preserves_selected_original_and_rejects_foreign_sources() {
         ..Default::default()
     };
     queue.edit("beginQueuedEdit", &json!({"messageId":"images","editId":"edit-images","clientUserMessageId":"images",
-        "originalText":"原图","createdAt":1,"expectedImageSources":[image_source(&images[0]),image_source(&images[1])]})).unwrap();
+        "originalText":"原图","createdAt":1,"expectedImageSources":[crate::queue_input::image_source(&images[0]),crate::queue_input::image_source(&images[1])]})).unwrap();
     assert!(
         queue
             .edit(
@@ -759,7 +759,7 @@ fn queue_image_edit_preserves_selected_original_and_rejects_foreign_sources() {
         .edit(
             "editQueued",
             &json!({"editId":"edit-images","prompt":"修改",
-        "retainedImageSources":[image_source(&images[1])],"images":[images[2]],
+        "retainedImageSources":[crate::queue_input::image_source(&images[1])],"images":[images[2]],
         "skills":[],"files":[{"kind":"file","name":"new.txt","path":"/tmp/new.txt","size":1}],"retainedFileSources":[]}),
         )
         .unwrap();
@@ -856,7 +856,10 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
     queue
         .edit("beginQueuedEdit", &json!({"messageId":"m2","editId":"e2","originalText":"第二条","clientUserMessageId":"m2","createdAt":2}))
         .unwrap();
-    assert_eq!(queue.edits().len(), 2);
+    assert_eq!(
+        crate::queue_edit::build_queued_edits_snapshot(queue.edit_refs(""), "", queue.paused).len(),
+        2
+    );
     let visible = queue.messages(&[]);
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0]["id"], "m3");
@@ -867,7 +870,10 @@ fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_comm
     queue
         .edit("cancelQueuedEdit", &json!({"editId":"e1"}))
         .unwrap();
-    assert_eq!(queue.edits().len(), 0);
+    assert_eq!(
+        crate::queue_edit::build_queued_edits_snapshot(queue.edit_refs(""), "", queue.paused).len(),
+        0
+    );
     let after = queue.messages(&[]);
     let ids: Vec<_> = after
         .iter()
@@ -1845,7 +1851,7 @@ async fn remote_queue_edit_draft_does_not_block_and_resend_preserves_position() 
 async fn remote_queue_edit_reorder_delete_and_recovery_preserve_position_and_images() {
     let (directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
     let image = solid_png_attachment("test.png");
-    let source = image_source(&image);
+    let source = crate::queue_input::image_source(&image);
     for id in ["B", "C", "D"] {
         let mut input = payload(&c, id);
         if id == "B" {
@@ -2647,4 +2653,215 @@ async fn restricted_steer_error_code_rolls_back_normal_steer_but_pauses_compact(
         assert_eq!(current.remote_queue.messages[0].state, "paused");
         assert_eq!(current.remote_queue.messages[1].state, "paused");
     }
+}
+
+#[test]
+fn dismiss_queued_edit_enforces_r33_q31_contract_and_begin_edit_idempotency() {
+    let mut queue = RemoteQueue {
+        messages: vec![
+            queued_message("m1", "第一条", 10),
+            queued_message("m2", "第二条", 20),
+        ],
+        ..Default::default()
+    };
+    let begin_payload = json!({
+        "messageId": "m1",
+        "editId": "e1",
+        "originalText": "第一条",
+        "clientUserMessageId": "m1",
+        "createdAt": 10
+    });
+    let (first, first_changed) = queue
+        .edit_with_auth("beginQueuedEdit", &begin_payload, None)
+        .unwrap();
+    assert!(first_changed);
+    assert_eq!(first["editState"], "editing");
+
+    // R33-Q30：同会话同消息重复 beginQueuedEdit 幂等返回 200 且 mutated == false
+    let (replay, replay_changed) = queue
+        .edit_with_auth("beginQueuedEdit", &begin_payload, None)
+        .unwrap();
+    assert!(!replay_changed);
+    assert_eq!(replay["editState"], "editing");
+    assert_eq!(replay["messageId"], "m1");
+
+    // 异消息复用 editId 返回 409 "编辑标识已使用"
+    let reuse_err = queue
+        .edit_with_auth(
+            "beginQueuedEdit",
+            &json!({
+                "messageId": "m2",
+                "editId": "e1",
+                "originalText": "第二条",
+                "clientUserMessageId": "m2",
+                "createdAt": 20
+            }),
+            None,
+        )
+        .unwrap_err();
+    let reuse_api = reuse_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(reuse_api.status_code(), 409);
+    assert_eq!(reuse_api.message, "编辑标识已使用");
+
+    // R33-Q31：!confirmed 与仍在 editing 均返回 409 "编辑尚未结束，不能清除取回草稿"
+    for payload in [
+        json!({"editId": "e1"}),
+        json!({"editId": "e1", "confirmed": true}),
+    ] {
+        let err = queue
+            .edit_with_auth("dismissQueuedEdit", &payload, None)
+            .unwrap_err();
+        let api_err = err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api_err.status_code(), 409);
+        assert_eq!(api_err.message, "编辑尚未结束，不能清除取回草稿");
+    }
+
+    // 提交编辑：即时响应包含 message，持久化 edit.result 精简不含 message
+    let (committed, committed_changed) = queue
+        .edit_with_auth(
+            "editQueued",
+            &json!({"editId": "e1", "prompt": "修改后第一条"}),
+            None,
+        )
+        .unwrap();
+    assert!(committed_changed);
+    assert_eq!(committed["editState"], "committed");
+    assert_eq!(committed["message"]["text"], "修改后第一条");
+    assert!(queue.edits["e1"].result.get("message").is_none());
+
+    // 已结束后 confirmed=true 清除并返回 editState="missing"，再次清除幂等返回 mutated=false
+    let (dismissed, dismissed_changed) = queue
+        .edit_with_auth(
+            "dismissQueuedEdit",
+            &json!({"editId": "e1", "confirmed": true}),
+            None,
+        )
+        .unwrap();
+    assert!(dismissed_changed);
+    assert_eq!(dismissed["editState"], "missing");
+    assert!(!queue.edits.contains_key("e1"));
+
+    let (missing, missing_changed) = queue
+        .edit_with_auth(
+            "dismissQueuedEdit",
+            &json!({"editId": "e1", "confirmed": true}),
+            None,
+        )
+        .unwrap();
+    assert!(!missing_changed);
+    assert_eq!(missing["editState"], "missing");
+}
+
+#[tokio::test]
+async fn remove_queued_return_draft_preflight_unified_r33_q32() {
+    let (_directory, _auth_directory, service, c, auth, _calls, _replies) = fixture().await;
+    mutate_conversation(&service, &c.id, |conv| {
+        let mut legacy = queued_message("rd-empty", "旧空状态草稿", 100);
+        legacy.state.clear();
+        let tail = queued_message("rd-tail", "后续排队项", 200);
+        let mut sending = queued_message("rd-sending", "发送中项", 300);
+        sending.state = "sending".into();
+        let mut compact = queued_message("rd-compact", "", 400);
+        compact.compact = true;
+        let mut direct = queued_message("rd-direct", "直发保护项", 500);
+        direct.direct = true;
+        conv.remote_queue.messages = vec![legacy, tail, sending, compact, direct];
+    })
+    .await;
+
+    // 1) 空 messageId 返 400
+    let empty_id_err = service
+        .command(
+            "removeQueued",
+            &json!({"threadId": c.id, "messageId": "", "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        empty_id_err
+            .downcast_ref::<ApiError>()
+            .unwrap()
+            .status_code(),
+        400
+    );
+
+    // 2) 不存在与 direct 隐藏项统一返 409 "队列消息已变化"
+    for target in ["no-such", "rd-direct"] {
+        let missing_err = service
+            .command(
+                "removeQueued",
+                &json!({"threadId": c.id, "messageId": target, "returnDraft": true}),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        let api_err = missing_err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api_err.status_code(), 409);
+        assert_eq!(api_err.message, "队列消息已变化");
+    }
+
+    // 3) sending 状态返 409 "消息正在编辑、发送或等待核对"
+    let busy_err = service
+        .command(
+            "removeQueued",
+            &json!({"threadId": c.id, "messageId": "rd-sending", "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let busy_api = busy_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(busy_api.status_code(), 409);
+    assert_eq!(busy_api.message, "消息正在编辑、发送或等待核对");
+
+    // 4) 压缩项返 400 "排队压缩不能编辑，只能删除或调整顺序"
+    let compact_err = service
+        .command(
+            "removeQueued",
+            &json!({"threadId": c.id, "messageId": "rd-compact", "returnDraft": true}),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let compact_api = compact_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(compact_api.status_code(), 400);
+    assert_eq!(compact_api.message, "排队压缩不能编辑，只能删除或调整顺序");
+
+    // 5) expectedCreatedAt / expectedClientUserMessageId 冲突返 409
+    let conflict_err = service
+        .command(
+            "removeQueued",
+            &json!({
+                "threadId": c.id,
+                "messageId": "rd-empty",
+                "returnDraft": true,
+                "expectedCreatedAt": 999
+            }),
+            &auth,
+        )
+        .await
+        .unwrap_err();
+    let conflict_api = conflict_err.downcast_ref::<ApiError>().unwrap();
+    assert_eq!(conflict_api.status_code(), 409);
+    assert_eq!(conflict_api.message, "队列消息的内容或身份已变化");
+
+    // 6) 旧空串状态 state=="" 放行并原子返回 draft 与后续可见锚点 queueInsertBeforeIds
+    let returned = service
+        .command(
+            "removeQueued",
+            &json!({
+                "threadId": c.id,
+                "messageId": "rd-empty",
+                "returnDraft": true,
+                "expectedClientUserMessageId": "rd-empty",
+                "expectedCreatedAt": 100
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(returned["messageId"], "rd-empty");
+    assert_eq!(returned["draft"]["prompt"], "旧空状态草稿");
+    let before_ids = returned["queueInsertBeforeIds"].as_array().unwrap();
+    assert!(before_ids.iter().any(|id| id == "rd-tail"));
 }

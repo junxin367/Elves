@@ -1745,14 +1745,14 @@ async fn editable_last_message_allows_native_cancelled_last_turn() {
         json!({ "prompt": "待取回", "clientUserMessageId": "q-edit" }),
         1000,
     );
-    editing_draft_conv
-        .remote_queue
-        .begin_edit(
-            "q-edit",
-            "edit-1",
-            &json!({ "originalText": "待取回", "clientUserMessageId": "q-edit", "createdAt": 1000 }),
-        )
-        .unwrap();
+    crate::queue_edit::begin_edit(
+        &mut editing_draft_conv.remote_queue,
+        "",
+        "q-edit",
+        "edit-1",
+        &json!({ "originalText": "待取回", "clientUserMessageId": "q-edit", "createdAt": 1000 }),
+    )
+    .unwrap();
     assert_eq!(
         editing_draft_conv.view(false, "audit", None, None)["messageEditReady"],
         true
