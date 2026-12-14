@@ -504,11 +504,8 @@ pub(crate) fn compact_edits_map<E>(
     }
 }
 
-/// 预检 `removeQueued(returnDraft=true)` 目标消息状态、压缩标记与客户端期望身份。
-pub(crate) fn validate_return_draft_preflight<M: QueuedEditMessage>(
-    msg: &M,
-    payload: &Value,
-) -> Result<(), ApiError> {
+/// 校验 `removeQueued(returnDraft=true)` 目标消息当前允许取回编辑（非直发隐藏项、处于可编辑状态且非压缩项）。
+fn validate_return_draft_editable<M: QueuedEditMessage>(msg: &M) -> Result<(), ApiError> {
     if msg.is_direct() {
         return Err(ApiError::new(409, ERR_QUEUE_MESSAGE_CHANGED));
     }
@@ -518,6 +515,15 @@ pub(crate) fn validate_return_draft_preflight<M: QueuedEditMessage>(
     if msg.is_compact() {
         return Err(ApiError::new(400, ERR_COMPACT_NOT_EDITABLE));
     }
+    Ok(())
+}
+
+/// 预检 `removeQueued(returnDraft=true)` 目标消息状态、压缩标记与客户端期望身份。
+pub(crate) fn validate_return_draft_preflight<M: QueuedEditMessage>(
+    msg: &M,
+    payload: &Value,
+) -> Result<(), ApiError> {
+    validate_return_draft_editable(msg)?;
     if let Some(expected_cid) = payload.get("expectedClientUserMessageId")
         && !expected_cid.is_null()
         && expected_cid != &msg.payload()["clientUserMessageId"]
@@ -539,15 +545,7 @@ pub(crate) fn validate_return_draft_commit<M: QueuedEditMessage>(
     expected_created_at: u64,
     expected_payload: &Value,
 ) -> Result<(), ApiError> {
-    if msg.is_direct() {
-        return Err(ApiError::new(409, ERR_QUEUE_MESSAGE_CHANGED));
-    }
-    if !is_editable_queue_state(msg.state()) {
-        return Err(ApiError::new(409, ERR_QUEUE_MESSAGE_BUSY));
-    }
-    if msg.is_compact() {
-        return Err(ApiError::new(400, ERR_COMPACT_NOT_EDITABLE));
-    }
+    validate_return_draft_editable(msg)?;
     if msg.created_at() != expected_created_at || msg.payload() != expected_payload {
         return Err(ApiError::new(409, ERR_QUEUE_CONTENT_CHANGED));
     }
