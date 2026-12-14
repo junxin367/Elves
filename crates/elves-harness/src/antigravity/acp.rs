@@ -2346,12 +2346,9 @@ fn extract_acp_upstream_http_code(code: i64, data: Option<&Value>) -> Option<u16
         "/error/status",
         "/error/code",
     ] {
-        if let Some(parsed) = data.pointer(pointer).and_then(|value| {
-            value
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .or_else(|| value.as_str()?.trim().parse::<u16>().ok())
-        }) && (400..=599).contains(&parsed)
+        if let Some(parsed) = data
+            .pointer(pointer)
+            .and_then(crate::service_history::parse_http_status_value)
         {
             return Some(parsed);
         }

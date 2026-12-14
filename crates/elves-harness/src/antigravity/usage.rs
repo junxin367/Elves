@@ -329,7 +329,16 @@ impl Antigravity {
                 .get(&instance)
                 .filter(|entry| entry.config == config && entry.scope == current.scope)
                 .map(|entry| {
-                    let retry = (!refreshing).then(|| quota_retry_after_ms(entry)).flatten();
+                    let retry = (!refreshing)
+                        .then(|| {
+                            entry.checked.and_then(|checked| {
+                                crate::cache::retry_after_ms(
+                                    checked,
+                                    quota_cache_cooldown(entry, false),
+                                )
+                            })
+                        })
+                        .flatten();
                     (entry.failure.clone(), retry)
                 })
                 .unwrap_or((Value::Null, None))
@@ -3705,11 +3714,6 @@ fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Dura
     } else {
         FAILURE_RETRY
     }
-}
-
-fn quota_retry_after_ms(cached: &CachedQuotaUsage) -> Option<u64> {
-    let checked = cached.checked?;
-    crate::cache::retry_after_ms(checked, quota_cache_cooldown(cached, false))
 }
 
 fn cached_quota_usage(

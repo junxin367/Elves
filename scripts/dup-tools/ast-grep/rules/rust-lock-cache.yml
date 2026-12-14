@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(retry_after_ms|claude_retry_after_ms)$
+    regex: ^(retry_after_ms|claude_retry_after_ms|quota_retry_after_ms)$

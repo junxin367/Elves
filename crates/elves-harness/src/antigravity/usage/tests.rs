@@ -1108,7 +1108,15 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
         cached_quota_usage(Some(&healthy), &cfg, "s1", true).0,
         "健康缓存不受手动点击影响"
     );
-    assert!(quota_retry_after_ms(&healthy).is_some_and(|ms| ms > 30_000 && ms <= 41_000));
+    assert!(
+        healthy
+            .checked
+            .and_then(|checked| crate::cache::retry_after_ms(
+                checked,
+                quota_cache_cooldown(&healthy, false)
+            ))
+            .is_some_and(|ms| ms > 30_000 && ms <= 41_000)
+    );
 
     let transient = entry(
         Duration::from_secs(8),
@@ -1122,7 +1130,15 @@ fn quota_cooldown_distinguishes_normal_transient_failure_manual_retry_and_unauth
         !cached_quota_usage(Some(&transient), &cfg, "s1", true).0,
         "瞬时失败超过 5 秒后手动点击允许立即重试"
     );
-    assert!(quota_retry_after_ms(&transient).is_some_and(|ms| ms > 0 && ms <= 8_000));
+    assert!(
+        transient
+            .checked
+            .and_then(|checked| crate::cache::retry_after_ms(
+                checked,
+                quota_cache_cooldown(&transient, false)
+            ))
+            .is_some_and(|ms| ms > 0 && ms <= 8_000)
+    );
 
     let transient_expired = entry(
         Duration::from_secs(16),

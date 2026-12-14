@@ -50,7 +50,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Antigravity 与 Claude 写命令前导门控、锁序与外部占用探测 | `rust-lock-session-command-guard` | `crates/elves-harness/src/session_command_guard.rs`：`enter_command_gate`、`probe_external_occupancy_and_reload`、`reject_mismatched_payload_backend` |
 | 终端打开命令构造、释放校验与图标辅助 | `rust-lock-open-in` | `crates/elves-harness/src/open_in.rs`：`build_local_or_wsl_cli_launch`、`ensure_terminal_release_allowed`、`explorer_icon`、`format_cli_window_title`、`open_agy_onboarding`、`wsl_icon` |
 | 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL） | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path` |
-| 缓存冷却剩余重试毫秒计算 | `rust-lock-cache` | `crates/elves-harness/src/cache.rs`：`retry_after_ms`（同时锁定已删除旧名 `claude_retry_after_ms` 防复活；`antigravity/usage.rs::quota_retry_after_ms` 因承担 `Option<Instant>` 解包与业务冷却时长组合保留，暂不锁定） |
+| 缓存冷却剩余重试毫秒计算 | `rust-lock-cache` | `crates/elves-harness/src/cache.rs`：`retry_after_ms`（同时锁定已删除旧名 `claude_retry_after_ms`、`quota_retry_after_ms` 防复活） |
 | CLI / ACP 严格三段 SemVer 版本号提取 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`（同时锁定已删除旧名 `parse_cli_semver` 防复活） |
 | HTTP 4xx/5xx 状态码 JSON 值解析（数字与去空白字符串转 `u16`） | `rust-lock-service-history` | `crates/elves-harness/src/service_history.rs`：`parse_http_status_value` |
 | 按键分片异步互斥锁获取（`Mutex<HashMap<String, Arc<Mutex<()>>>>` 按键复用） | `rust-lock-keyed-locks` | `crates/elves-harness/src/keyed_locks.rs`：`keyed_lock`（同时锁定已删除旧名 `thread_lock`、`rename_lock` 防复活；`lock` 名称过短且 `antigravity/mod.rs` 等处存在表外同名方法，暂不纳入正则） |
