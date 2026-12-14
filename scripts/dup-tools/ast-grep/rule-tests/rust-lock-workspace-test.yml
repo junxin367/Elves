@@ -1,0 +1,9 @@
+id: rust-lock-workspace
+valid:
+  - 'use crate::workspace::is_valid_requested_path;'
+  - 'fn check(path: &str) -> bool { crate::workspace::is_valid_requested_path(path) }'
+  - 'fn is_valid_requested_path_for_test() {}'
+invalid:
+  - 'fn is_valid_requested_path(path: &str) -> bool { !path.is_empty() }'
+  - 'pub(crate) fn is_valid_requested_path(path: &str) -> bool { !path.is_empty() }'
+  - 'fn outer() { fn is_valid_requested_path(path: &str) -> bool { false } }'

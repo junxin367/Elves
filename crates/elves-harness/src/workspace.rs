@@ -39,6 +39,7 @@ use fs_policy::{
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 2_000;
 const MAX_PATHS_EXIST_BATCH: usize = 64;
+const MAX_REQUESTED_PATH_BYTES: usize = 16 * 1024;
 const PATHS_EXIST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -713,7 +714,7 @@ pub(super) async fn open_browser(
     let requested = payload
         .get("path")
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty() && path.len() <= 16 * 1024)
+        .filter(|path| is_valid_requested_path(path))
         .ok_or_else(|| ApiError::new(400, "文件路径无效"))?
         .to_owned();
     let path_base = parse_path_base(&payload)?;
@@ -941,7 +942,7 @@ pub(super) async fn file_capabilities_value(
     let requested = obj
         .get("path")
         .and_then(Value::as_str)
-        .filter(|path| !path.trim().is_empty() && path.len() <= 16 * 1024 && !path.contains('\0'))
+        .filter(|path| is_valid_requested_path(path))
         .ok_or_else(|| ApiError::new(400, "文件路径无效"))?
         .to_owned();
     let mut identity = serde_json::Map::new();
@@ -1308,9 +1309,7 @@ pub(super) async fn paths_exist_value(
     for item in raw_paths {
         let path = item
             .as_str()
-            .filter(|value| {
-                !value.trim().is_empty() && value.len() <= 16 * 1024 && !value.contains('\0')
-            })
+            .filter(|value| is_valid_requested_path(value))
             .ok_or_else(|| ApiError::new(400, "待校验路径包含无效项"))?;
         if seen.insert(path.to_owned()) {
             unique_paths.push(path.to_owned());
@@ -1644,6 +1643,11 @@ fn workspace_root_matches(cwd: &Path, root: &Path) -> bool {
 pub(super) enum PathBase {
     WorkspaceRoot,
     SessionCwd,
+}
+
+/// 校验工作区接口传入的请求路径：非空白、字节长度不超过 16 KiB 且不含 NUL（`\0`）字符。
+pub(crate) fn is_valid_requested_path(path: &str) -> bool {
+    !path.trim().is_empty() && path.len() <= MAX_REQUESTED_PATH_BYTES && !path.contains('\0')
 }
 
 pub(in crate::workspace) fn parse_path_base(payload: &Value) -> Result<PathBase, ApiError> {

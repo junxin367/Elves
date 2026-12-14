@@ -302,9 +302,7 @@ fn requested_file(payload: &Value) -> Result<Option<&str>, ApiError> {
         None => Ok(None),
         Some(value) => value
             .as_str()
-            .filter(|path| {
-                !path.trim().is_empty() && path.len() <= 16 * 1024 && !path.contains('\0')
-            })
+            .filter(|path| crate::workspace::is_valid_requested_path(path))
             .map(Some)
             .ok_or_else(|| ApiError::new(400, "文件路径无效")),
     }
