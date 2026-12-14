@@ -1,0 +1,9 @@
+id: rust-lock-antigravity-conversation
+valid:
+  - 'fn run(c: &Conversation) { let _ = c.transcript_origin(true, 0); }'
+  - 'fn transcript_origin_helper() {}'
+invalid:
+  - 'fn transcript_origin(&self) {}'
+  - 'pub(super) fn transcript_origin(&self) {}'
+  - 'fn transcript_origin_for_dispatch(&self) {}'
+  - 'fn transcript_origin_for_steering(&self) {}'

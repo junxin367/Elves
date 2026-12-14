@@ -632,7 +632,7 @@ impl Antigravity {
             } else {
                 blocks
             };
-            let transcript_origin = c.transcript_origin_for_dispatch();
+            let transcript_origin = c.transcript_origin(true, 0);
             let expected = runtime
                 .receipt_source
                 .as_ref()
@@ -856,17 +856,15 @@ impl Antigravity {
         // 遵循产品规范“等待时长本身不触发回执提示”：15 秒仅限制本地转录快速核对预算，
         // 超预算后继续等待原 ACP 首段输出、审批/问答、完成或真正断线（由外层回执 40 秒窗口返回 pending），
         // 不再把存活连接上的慢首包提前转为 outcome_unknown。
-        let verify = async {
-            let matched = input_receipt::verify(proof, write_observed, dispatched_at, false).await;
-            matched
-                && runtime.client.is_live()
-                && self
-                    .runtimes
-                    .lock()
-                    .await
-                    .get(thread_id)
-                    .is_some_and(|rt| Arc::ptr_eq(rt, runtime))
-        };
+        let verify = input_receipt::verify_if_runtime_alive(
+            proof,
+            Some(write_observed),
+            dispatched_at,
+            false,
+            &self.runtimes,
+            thread_id,
+            runtime,
+        );
         let outcome = {
             let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
             tokio::select! {
@@ -1120,7 +1118,7 @@ impl Antigravity {
             }));
         }
         let needs_post_turn_subagent_bind =
-            subagents::turns_have_unbound_subagent_cards(std::slice::from_ref(&final_turn));
+            subagents::turns_have_unbound_subagent_cards(std::slice::from_ref(&final_turn), None);
         if needs_post_turn_subagent_bind {
             self.spawn_live_subagent_bind(thread_id);
         }
@@ -2012,6 +2010,26 @@ impl Antigravity {
         Ok(steered_resp)
     }
 
+    /// 会话进入活跃态时将正在派发的队列消息退回排队、落盘、置延迟标志并返回 409。
+    async fn defer_message_while_active(
+        &self,
+        id: &str,
+        msg: &queue::QueuedMessage,
+        flags: &mut DeliverOutcomeFlags,
+    ) -> anyhow::Error {
+        let mut saved = self.saved.lock().await;
+        if let Some(conv) = saved.conversations.get_mut(id) {
+            conv.remote_queue.requeue_sending(&msg.id);
+            let _ = self.persist_locked(&mut saved, None).await;
+        }
+        flags.deferred_for_active = true;
+        flags.direct_restricted_fallback = msg.direct;
+        error(
+            409,
+            "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束",
+        )
+    }
+
     /// 空闲会话的队列出队派发路径：同步转录、应用模型/权限选项、派发新轮并在 pre-commit 409 时原子回滚。
     async fn deliver_queued_idle_turn(
         self: &Arc<Self>,
@@ -2029,17 +2047,7 @@ impl Antigravity {
             return Err(error(409, reason));
         }
         if current.active() {
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(id) {
-                conv.remote_queue.requeue_sending(&msg.id);
-                let _ = self.persist_locked(&mut saved, None).await;
-            }
-            flags.deferred_for_active = true;
-            flags.direct_restricted_fallback = msg.direct;
-            return Err(error(
-                409,
-                "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束",
-            ));
+            return Err(self.defer_message_while_active(id, msg, flags).await);
         }
         let queued_goal = match parse_antigravity_goal_prompt(&msg.payload) {
             Some(AgyGoalCommand::UnsupportedControl) => {
@@ -2075,17 +2083,7 @@ impl Antigravity {
         }
         let (runtime, _) = self.ensure_runtime(&current, false).await?;
         if self.conversation(id).await?.active() {
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(id) {
-                conv.remote_queue.requeue_sending(&msg.id);
-                let _ = self.persist_locked(&mut saved, None).await;
-            }
-            flags.deferred_for_active = true;
-            flags.direct_restricted_fallback = msg.direct;
-            return Err(error(
-                409,
-                "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束",
-            ));
+            return Err(self.defer_message_while_active(id, msg, flags).await);
         }
         if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
             if acp::is_session_not_found(&err) {
@@ -3451,4 +3449,107 @@ struct BuiltForkedConversation {
     setup_model: String,
     setup_effort: String,
     confirmed_side_support: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn defer_message_while_active_requeues_persists_sets_flags_and_returns_409() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::open_for_test(dir.path()).unwrap();
+        let thread_id = "antigravity-defer-active";
+        let mut conv = Conversation {
+            backend: antigravity_backend(),
+            id: thread_id.into(),
+            native_id: "native-defer".into(),
+            history_loaded: true,
+            ..Default::default()
+        };
+        let q1 = conv
+            .remote_queue
+            .enqueue_checked_unpausing(json!({"prompt": "排队消息 1"}), 1)
+            .unwrap();
+        let mut q2 = conv
+            .remote_queue
+            .enqueue_checked_unpausing(json!({"prompt": "直发消息 2"}), 2)
+            .unwrap();
+        q2.direct = true;
+        if let Some(m) = conv
+            .remote_queue
+            .messages
+            .iter_mut()
+            .find(|m| m.id == q2.id)
+        {
+            m.direct = true;
+        }
+        conv.remote_queue.mark_sending(&q1.id).unwrap();
+        conv.remote_queue.mark_sending(&q2.id).unwrap();
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(thread_id.into(), conv);
+
+        // 1) 普通队列消息（direct = false）
+        let mut flags_normal = DeliverOutcomeFlags::default();
+        let err_normal = ag
+            .defer_message_while_active(thread_id, &q1, &mut flags_normal)
+            .await;
+        let api_normal = err_normal.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api_normal.status_code(), 409);
+        assert_eq!(
+            api_normal.to_string(),
+            "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"
+        );
+        assert!(flags_normal.deferred_for_active);
+        assert!(!flags_normal.direct_restricted_fallback);
+        let after_q1 = ag.conversation(thread_id).await.unwrap();
+        assert_eq!(
+            after_q1
+                .remote_queue
+                .messages
+                .iter()
+                .find(|m| m.id == q1.id)
+                .unwrap()
+                .state,
+            "queued"
+        );
+
+        // 2) 直发消息（direct = true）：置 direct_restricted_fallback = true 且退回 queued
+        let mut flags_direct = DeliverOutcomeFlags::default();
+        let err_direct = ag
+            .defer_message_while_active(thread_id, &q2, &mut flags_direct)
+            .await;
+        let api_direct = err_direct.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api_direct.status_code(), 409);
+        assert!(flags_direct.deferred_for_active);
+        assert!(flags_direct.direct_restricted_fallback);
+        let after_q2 = ag.conversation(thread_id).await.unwrap();
+        assert_eq!(
+            after_q2
+                .remote_queue
+                .messages
+                .iter()
+                .find(|m| m.id == q2.id)
+                .unwrap()
+                .state,
+            "queued"
+        );
+
+        // 重开存档校验普通队列消息 q1 已持久化落盘（未晋升直发占位项按重启恢复规则清理）
+        let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+        let persisted = reopened.conversation(thread_id).await.unwrap();
+        assert_eq!(
+            persisted
+                .remote_queue
+                .messages
+                .iter()
+                .find(|m| m.id == q1.id)
+                .unwrap()
+                .state,
+            "queued"
+        );
+    }
 }

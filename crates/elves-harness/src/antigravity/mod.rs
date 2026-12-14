@@ -3041,10 +3041,7 @@ impl Antigravity {
         self.sync_local_transcript_if_available(id).await;
         let mut c = self.conversation(id).await?;
         // 详情接口同样先按需静默回填已受理但未绑 ID 的托管子代理卡片，使 historyFingerprint 反映真实 agentThreadId 与终态。
-        if subagents::turns_have_completed_unbound_subagent_cards(
-            &c.turns,
-            c.effective_active_turn_id(),
-        ) {
+        if subagents::turns_have_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(id, None, false, false)
                 .await;
@@ -3220,10 +3217,7 @@ impl Antigravity {
         // ARCH-R02 阶段 A / ARCH-R12：走唯一 SQLite 读路径，会话为冷会话时绝不在此处解引用 `c.turns` 唤醒缓存槽，
         // 改由 SQLite 读出本页后按需检测本页是否存在未绑定子代理卡片再回填。
         let should_prefill_subagents = c.turns.loaded_arc().is_some_and(|loaded| {
-            subagents::turns_have_completed_unbound_subagent_cards(
-                &loaded,
-                c.effective_active_turn_id(),
-            )
+            subagents::turns_have_unbound_subagent_cards(&loaded, c.effective_active_turn_id())
         });
         if should_prefill_subagents {
             let _ = self
@@ -3433,13 +3427,11 @@ impl Antigravity {
         payload: &Value,
         allow_edit: bool,
     ) -> anyhow::Result<Option<Value>> {
-        if subagents::turns_have_completed_unbound_subagent_cards(
-            turns,
-            c.effective_active_turn_id(),
-        ) && self
-            .backfill_unbound_subagents_from_transcript(id, None, false, false)
-            .await
-            > 0
+        if subagents::turns_have_unbound_subagent_cards(turns, c.effective_active_turn_id())
+            && self
+                .backfill_unbound_subagents_from_transcript(id, None, false, false)
+                .await
+                > 0
         {
             if let Ok(refreshed) = self.conversation(id).await {
                 *c = refreshed;

@@ -4,6 +4,12 @@ use elves_protocol_types::{ItemRef, TurnMut, TurnRef};
 
 use super::*;
 
+struct SubagentCardMutation<R> {
+    changed: bool,
+    emit_positions: Vec<(usize, usize)>,
+    output: R,
+}
+
 impl Antigravity {
     #[cfg(test)]
     pub(super) fn spawn_runtime_pumps(
@@ -1259,10 +1265,7 @@ impl Antigravity {
         };
         if !c.can_accept_runtime_write()
             || !local_store::valid_native_id(&c.native_id)
-            || !subagents::turns_have_completed_unbound_subagent_cards(
-                &c.turns,
-                c.effective_active_turn_id(),
-            )
+            || !subagents::turns_have_unbound_subagent_cards(&c.turns, c.effective_active_turn_id())
         {
             return 0;
         }
@@ -1340,55 +1343,37 @@ impl Antigravity {
         // 只读回填可能受 rpcCancel 中止：将持锁落盘段连同扫描缓存更新与 item/updated 广播放入同一不可取消任务，
         // 避免落盘完成后外层取消导致子代理卡片事件永久丢失。
         tokio::spawn(async move {
-            let (mut events, bound_count, next_unbound_sig, matched) = {
-                let mut events = Vec::new();
-                let mut saved = service.saved.lock().await;
-                if let Some(conv) = saved.conversations.get_mut(&thread_id_owned).filter(|conv| {
-                    conv.can_accept_runtime_write()
-                        && conv.native_id == expected_native_id
-                        && conv.edit_history_head == expected_edit_head
-                        && conv.rewound_transcript_len == expected_rewound_len
-                }) {
-                    let active_turn_id = conv.effective_active_turn_id().map(str::to_owned);
-                    let bound = subagents::bind_managed_turn_subagents(
-                        &conv.native_id,
-                        conv.turns.tracked_arcs_mut(),
-                        &candidates,
-                        active_turn_id.as_deref(),
-                    );
-                    if !bound.is_empty() {
-                        if emit_item_updates {
-                            for &(t_idx, i_idx) in &bound {
-                                if let Some(turn) = conv.turns.get(t_idx)
-                                    && let Some(item) =
-                                        turn["items"].as_array().and_then(|arr| arr.get(i_idx))
-                                {
-                                    let clean =
-                                        decorate_emitted_item(&thread_id_owned, &conv.native_id, item.clone());
-                                    events.push(json!({
-                                        "method": "item/updated",
-                                        "params": { "threadId": thread_id_owned, "turnId": turn["id"], "item": clean }
-                                    }));
-                                }
-                            }
+            let (mut events, result) = service
+                .apply_subagent_card_updates_and_persist(
+                    &thread_id_owned,
+                    &expected_native_id,
+                    &expected_edit_head,
+                    emit_item_updates,
+                    |conv| conv.rewound_transcript_len == expected_rewound_len,
+                    |conv| {
+                        let active_turn_id = conv.effective_active_turn_id().map(str::to_owned);
+                        let bound = subagents::bind_managed_turn_subagents(
+                            &conv.native_id,
+                            conv.turns.tracked_arcs_mut(),
+                            &candidates,
+                            active_turn_id.as_deref(),
+                        );
+                        let next_sig = subagents::unbound_subagent_cards_signature(
+                            &conv.turns,
+                            conv.effective_active_turn_id(),
+                        );
+                        let bound_len = bound.len();
+                        SubagentCardMutation {
+                            changed: bound_len > 0,
+                            emit_positions: bound,
+                            output: (bound_len, next_sig),
                         }
-                    }
-                    let next_sig = subagents::unbound_subagent_cards_signature(
-                        &conv.turns,
-                        conv.effective_active_turn_id(),
-                    );
-                    let should_persist = !bound.is_empty() && !conv.active();
-                    let bound_len = bound.len();
-                    if should_persist
-                        && service.is_accepting()
-                        && let Ok(_gate) = service.lifecycle_gate.try_read()
-                    {
-                        let _ = service.persist_locked(&mut saved, Some(&thread_id_owned)).await;
-                    }
-                    (events, bound_len, next_sig, true)
-                } else {
-                    (events, 0, unbound_sig, false)
-                }
+                    },
+                )
+                .await;
+            let (bound_count, next_unbound_sig, matched) = match result {
+                Some((bound_len, next_sig)) => (bound_len, next_sig, true),
+                None => (0, unbound_sig, false),
             };
             // 仅在会话通过 TOCTOU 校验且实际完成绑定扫描时才写入负缓存，防止并发修改跳过绑定却固化负缓存。
             if use_scan_cache && matched {
@@ -1402,7 +1387,11 @@ impl Antigravity {
                 );
             }
             if bound_count > 0 {
-                service.subagent_discovery_cache.lock().await.remove(&thread_id_owned);
+                service
+                    .subagent_discovery_cache
+                    .lock()
+                    .await
+                    .remove(&thread_id_owned);
                 if emit_related_changed {
                     events.push(json!({
                         "method": "remote/relatedThreadsChanged",
@@ -1417,6 +1406,52 @@ impl Antigravity {
         })
         .await
         .unwrap_or(0)
+    }
+
+    /// 持 `saved` 写锁校验会话版本后执行子代理卡片更新、按需构造 `item/updated` 广播事件，
+    /// 并在会话非活跃且通过生命周期门控时落盘；前置额外校验与具体更新逻辑由调用方闭包注入。
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_subagent_card_updates_and_persist<R>(
+        &self,
+        thread_id: &str,
+        expected_native_id: &str,
+        expected_edit_head: &str,
+        emit_item_updates: bool,
+        extra_guard: impl FnOnce(&Conversation) -> bool,
+        apply_updates: impl FnOnce(&mut Conversation) -> SubagentCardMutation<R>,
+    ) -> (Vec<Value>, Option<R>) {
+        let mut events = Vec::new();
+        let mut saved = self.saved.lock().await;
+        let Some(conv) = saved.conversations.get_mut(thread_id).filter(|conv| {
+            conv.can_accept_runtime_write()
+                && conv.native_id == expected_native_id
+                && conv.edit_history_head == expected_edit_head
+                && extra_guard(conv)
+        }) else {
+            return (events, None);
+        };
+        let mutation = apply_updates(conv);
+        if mutation.changed && emit_item_updates {
+            for (t_idx, i_idx) in mutation.emit_positions {
+                if let Some(turn) = conv.turns.get(t_idx)
+                    && let Some(item) = turn["items"].as_array().and_then(|arr| arr.get(i_idx))
+                {
+                    let clean = decorate_emitted_item(thread_id, &conv.native_id, item.clone());
+                    events.push(json!({
+                        "method": "item/updated",
+                        "params": { "threadId": thread_id, "turnId": turn["id"], "item": clean }
+                    }));
+                }
+            }
+        }
+        if mutation.changed
+            && !conv.active()
+            && self.is_accepting()
+            && let Ok(_gate) = self.lifecycle_gate.try_read()
+        {
+            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+        }
+        (events, Some(mutation.output))
     }
 
     /// 将完整核对后的子代理真实状态（已完成/失败/已中断/执行中）同步写回托管轮次卡片并推送 `item/updated`，
@@ -1443,48 +1478,33 @@ impl Antigravity {
         // 只读子代理状态回填可能受 rpcCancel 中止：把持锁落盘段连同发现缓存签名更新与 item/updated 广播
         // 放入同一独立不可取消任务中原子收尾，防止取消后其他端卡片永久卡在旧状态。
         let _ = tokio::spawn(async move {
-            let (events, updated_sig) = {
-                let mut events = Vec::new();
-                let mut updated_sig = None;
-                let mut saved = service.saved.lock().await;
-                if let Some(conv) = saved.conversations.get_mut(&thread_id_owned).filter(|conv| {
-                    conv.can_accept_runtime_write()
-                        && conv.native_id == expected_native_owned
-                        && conv.edit_history_head == expected_head_owned
-                        && conv.active() == expected_active
-                        && subagents::turns_subagent_signature(&conv.turns) == expected_sig
-                }) {
-                    let outcome = subagents::reconcile_turn_subagent_cards_with_changes(
-                        conv.turns.tracked_arcs_mut(),
-                        &resolved_owned,
-                    );
-                    if outcome.persisted_any {
-                        for &(t_idx, i_idx) in &outcome.visible_changes {
-                            if let Some(turn) = conv.turns.get(t_idx)
-                                && let Some(item) =
-                                    turn["items"].as_array().and_then(|arr| arr.get(i_idx))
-                            {
-                                let clean =
-                                    decorate_emitted_item(&thread_id_owned, &conv.native_id, item.clone());
-                                events.push(json!({
-                                    "method": "item/updated",
-                                    "params": { "threadId": thread_id_owned, "turnId": turn["id"], "item": clean }
-                                }));
-                            }
+            let (events, updated_sig) = service
+                .apply_subagent_card_updates_and_persist(
+                    &thread_id_owned,
+                    &expected_native_owned,
+                    &expected_head_owned,
+                    true,
+                    |conv| {
+                        conv.active() == expected_active
+                            && subagents::turns_subagent_signature(&conv.turns) == expected_sig
+                    },
+                    |conv| {
+                        let outcome = subagents::reconcile_turn_subagent_cards_with_changes(
+                            conv.turns.tracked_arcs_mut(),
+                            &resolved_owned,
+                        );
+                        let next_sig = outcome
+                            .persisted_any
+                            .then(|| subagents::turns_subagent_signature(&conv.turns));
+                        SubagentCardMutation {
+                            changed: outcome.persisted_any,
+                            emit_positions: outcome.visible_changes,
+                            output: next_sig,
                         }
-                        updated_sig = Some(subagents::turns_subagent_signature(&conv.turns));
-                        if !conv.active()
-                            && service.is_accepting()
-                            && let Ok(_gate) = service.lifecycle_gate.try_read()
-                        {
-                            let _ = service
-                                .persist_locked(&mut saved, Some(&thread_id_owned))
-                                .await;
-                        }
-                    }
-                }
-                (events, updated_sig)
-            };
+                    },
+                )
+                .await;
+            let updated_sig = updated_sig.flatten();
             if let Some(next_sig) = updated_sig {
                 if let Some(entry) = service
                     .subagent_discovery_cache
@@ -1548,7 +1568,7 @@ impl Antigravity {
                         break;
                     }
                     let has_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
-                        subagents::turns_have_completed_unbound_subagent_cards(
+                        subagents::turns_have_unbound_subagent_cards(
                             &c.turns,
                             c.effective_active_turn_id(),
                         )
@@ -1563,7 +1583,7 @@ impl Antigravity {
                         .backfill_unbound_subagents_from_transcript(&tid, None, true, true)
                         .await;
                     let still_pending = service.conversation(&tid).await.ok().is_some_and(|c| {
-                        subagents::turns_have_completed_unbound_subagent_cards(
+                        subagents::turns_have_unbound_subagent_cards(
                             &c.turns,
                             c.effective_active_turn_id(),
                         )
@@ -2066,5 +2086,176 @@ impl Antigravity {
                 "params": snapshot,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn_cache::TurnMut;
+
+    fn sample_subagent_conv(thread_id: &str, active_turn_id: Option<&str>) -> Conversation {
+        Conversation {
+            backend: antigravity_backend(),
+            id: thread_id.into(),
+            native_id: "native-parent-1".into(),
+            edit_history_head: "head-1".into(),
+            history_loaded: true,
+            active_turn_id: active_turn_id.map(str::to_owned),
+            turns: vec![json!({
+                "id": "turn-1",
+                "status": if active_turn_id.is_some() { "inProgress" } else { "completed" },
+                "items": [{
+                    "id": "card-1",
+                    "type": "collabAgentToolCall",
+                    "status": "inProgress",
+                    "displayStatus": "active",
+                    "displayName": "Explorer"
+                }]
+            })]
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_subagent_card_updates_and_persist_honors_guard_emit_flag_and_active_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::open_for_test(dir.path()).unwrap();
+        let thread_id = "antigravity-subagent-update";
+        ag.saved
+            .lock()
+            .await
+            .conversations
+            .insert(thread_id.into(), sample_subagent_conv(thread_id, None));
+
+        // 1) 前置校验失败（extra_guard = false）：不调用更新、不产生事件、返回 None
+        let mut called = false;
+        let (events, out) = ag
+            .apply_subagent_card_updates_and_persist(
+                thread_id,
+                "native-parent-1",
+                "head-1",
+                true,
+                |_| false,
+                |_| {
+                    called = true;
+                    SubagentCardMutation {
+                        changed: true,
+                        emit_positions: vec![(0, 0)],
+                        output: 1usize,
+                    }
+                },
+            )
+            .await;
+        assert!(!called);
+        assert!(events.is_empty());
+        assert_eq!(out, None);
+
+        // 2) changed = false：不产生事件、不落盘，但返回 Some(output)
+        let (events, out) = ag
+            .apply_subagent_card_updates_and_persist(
+                thread_id,
+                "native-parent-1",
+                "head-1",
+                true,
+                |_| true,
+                |_| SubagentCardMutation {
+                    changed: false,
+                    emit_positions: vec![(0, 0)],
+                    output: "unchanged",
+                },
+            )
+            .await;
+        assert!(events.is_empty());
+        assert_eq!(out, Some("unchanged"));
+
+        // 3) emit_item_updates = false 且空闲有改动：静默不发事件，但实际落盘
+        let (events, out) = ag
+            .apply_subagent_card_updates_and_persist(
+                thread_id,
+                "native-parent-1",
+                "head-1",
+                false,
+                |_| true,
+                |conv| {
+                    conv.turns.tracked_arcs_mut()[0].as_value_mut()["items"][0]["displayStatus"] =
+                        json!("completed");
+                    SubagentCardMutation {
+                        changed: true,
+                        emit_positions: vec![(0, 0)],
+                        output: 1usize,
+                    }
+                },
+            )
+            .await;
+        assert!(events.is_empty());
+        assert_eq!(out, Some(1));
+        let reopened = Antigravity::open_for_test(dir.path()).unwrap();
+        let persisted = reopened.conversation(thread_id).await.unwrap();
+        assert_eq!(persisted.turns[0]["items"][0]["displayStatus"], "completed");
+
+        // 4) emit_item_updates = true 且空闲有改动：构造 item/updated 事件并落盘
+        let (events, out) = ag
+            .apply_subagent_card_updates_and_persist(
+                thread_id,
+                "native-parent-1",
+                "head-1",
+                true,
+                |_| true,
+                |conv| {
+                    conv.turns.tracked_arcs_mut()[0].as_value_mut()["items"][0]["status"] =
+                        json!("completed");
+                    SubagentCardMutation {
+                        changed: true,
+                        emit_positions: vec![(0, 0)],
+                        output: "emitted",
+                    }
+                },
+            )
+            .await;
+        assert_eq!(out, Some("emitted"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["method"], "item/updated");
+        assert_eq!(events[0]["params"]["threadId"], thread_id);
+        assert_eq!(events[0]["params"]["turnId"], "turn-1");
+        assert_eq!(events[0]["params"]["item"]["status"], "completed");
+
+        // 5) 会话活跃时有改动：仍可构造 item/updated 事件并返回 output，但不落盘
+        {
+            let mut saved = ag.saved.lock().await;
+            saved
+                .conversations
+                .get_mut(thread_id)
+                .unwrap()
+                .active_turn_id = Some("turn-1".into());
+        }
+        let (events, out) = ag
+            .apply_subagent_card_updates_and_persist(
+                thread_id,
+                "native-parent-1",
+                "head-1",
+                true,
+                |conv| conv.active(),
+                |conv| {
+                    conv.turns.tracked_arcs_mut()[0].as_value_mut()["items"][0]["displayStatus"] =
+                        json!("failed");
+                    SubagentCardMutation {
+                        changed: true,
+                        emit_positions: vec![(0, 0)],
+                        output: "active-only",
+                    }
+                },
+            )
+            .await;
+        assert_eq!(out, Some("active-only"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["params"]["item"]["displayStatus"], "failed");
+        let reopened_after_active = Antigravity::open_for_test(dir.path()).unwrap();
+        let persisted_after_active = reopened_after_active.conversation(thread_id).await.unwrap();
+        assert_eq!(
+            persisted_after_active.turns[0]["items"][0]["displayStatus"], "completed",
+            "活跃态不应落盘覆盖此前空闲态持久化结果"
+        );
     }
 }

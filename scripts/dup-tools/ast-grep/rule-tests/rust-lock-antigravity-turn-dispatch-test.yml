@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-turn-dispatch
+valid:
+  - 'async fn run(&self, id: &str, msg: &queue::QueuedMessage, flags: &mut DeliverOutcomeFlags) { let _ = self.defer_message_while_active(id, msg, flags).await; }'
+  - 'async fn defer_message_while_active_helper() {}'
+invalid:
+  - 'async fn defer_message_while_active() {}'
+  - 'pub(super) async fn defer_message_while_active() {}'

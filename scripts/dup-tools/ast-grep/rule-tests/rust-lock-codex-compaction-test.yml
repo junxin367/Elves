@@ -1,0 +1,7 @@
+id: rust-lock-codex-compaction
+valid:
+  - 'fn run(data: &mut Data, msg: Queued) { let _ = enqueue_compaction_item(data, "t1", msg, None, true); }'
+  - 'fn enqueue_compaction_item_helper() {}'
+invalid:
+  - 'fn enqueue_compaction_item() {}'
+  - 'pub(super) fn enqueue_compaction_item() {}'

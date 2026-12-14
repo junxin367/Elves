@@ -1091,30 +1091,18 @@ fn is_unbound_managed_subagent_card(item: &Value) -> bool {
 }
 
 /// 判断非继承轮次中是否存在尚未绑定子代理原生 ID 的 `collabAgentToolCall` 卡片。
+/// 当传入 `active_turn_id = Some(aid)` 时，对活跃轮次仅统计已受理完成（`_agySpawnAccepted`/历史 `completedAtMs`）的卡片，
+/// 避免在同批兄弟子代理尚未创建完毕时抢绑或无效等待；传入 `None` 时统计所有未绑定卡片。
 pub(crate) fn turns_have_unbound_subagent_cards<T: std::borrow::Borrow<Value>>(
-    turns: &[T],
-) -> bool {
-    turns.iter().any(|turn_item| {
-        let turn = turn_item.borrow();
-        !TurnRef::new(turn).agy_inherited_history()
-            && TurnRef::new(turn)
-                .items()
-                .any(|item| is_unbound_managed_subagent_card(item.as_value()))
-    })
-}
-
-/// 判断非继承轮次中是否存在已受理完成（`_agySpawnAccepted`/历史 `completedAtMs` 或所属轮次已非执行中）
-/// 但仍缺子代理原生 ID 的卡片，避免在同批兄弟子代理尚未创建完毕时抢绑或无效等待。
-pub(crate) fn turns_have_completed_unbound_subagent_cards<T: std::borrow::Borrow<Value>>(
     turns: &[T],
     active_turn_id: Option<&str>,
 ) -> bool {
     turns.iter().any(|turn_item| {
         let turn = turn_item.borrow();
-        if TurnRef::new(turn).agy_inherited_history() {
+        let turn_ref = TurnRef::new(turn);
+        if turn_ref.agy_inherited_history() {
             return false;
         }
-        let turn_ref = TurnRef::new(turn);
         let is_active_turn = active_turn_id.is_some_and(|aid| turn_ref.id() == Some(aid));
         turn_ref.items().any(|item| {
             let raw = item.as_value();
@@ -1251,6 +1239,84 @@ pub(crate) fn candidates_from_parsed_turns(
     out
 }
 
+struct SubagentCardMeta {
+    turn_idx: usize,
+    item_idx: usize,
+    display_name: String,
+    role: String,
+    type_name: String,
+    requested_model: String,
+    prompt: String,
+    user_texts: Vec<String>,
+    turn_started_at_ms: u64,
+    item_spawn_completed_at_ms: u64,
+}
+
+/// 按调用方传入的阶段谓词为未分配卡片挑选时间差最小的兼容候选，并同步更新三张占用表。
+fn bind_matching_subagent_candidates(
+    unbound: &[SubagentCardMeta],
+    candidates: &[SubagentSpawnCandidate],
+    used_candidates: &mut [bool],
+    used_native_ids: &mut HashSet<String>,
+    assigned: &mut [Option<usize>],
+    predicate: impl Fn(&SubagentCardMeta, &SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool,
+) {
+    for (ui, card) in unbound.iter().enumerate() {
+        if assigned[ui].is_some() {
+            continue;
+        }
+        let mut best: Option<(u64, usize)> = None;
+        for (ci, cand) in candidates.iter().enumerate() {
+            if used_candidates[ci] || used_native_ids.contains(&cand.native_id) {
+                continue;
+            }
+            if card.display_name != cand.display_name {
+                continue;
+            }
+            if !card.role.is_empty() && !cand.role.is_empty() && card.role != cand.role {
+                continue;
+            }
+            if !card.type_name.is_empty()
+                && !cand.type_name.is_empty()
+                && card.type_name != cand.type_name
+            {
+                continue;
+            }
+            if !card.requested_model.is_empty()
+                && !cand.requested_model.is_empty()
+                && card.requested_model != cand.requested_model
+            {
+                continue;
+            }
+            let pm = prompt_match_kind(&card.prompt, &cand.prompt_raw);
+            if matches!(pm, PromptMatch::Mismatch | PromptMatch::TooShort) {
+                continue;
+            }
+            let dist = if let Some(cand_done) = cand.completed_at_ms.filter(|&v| v > 0)
+                && card.item_spawn_completed_at_ms > 0
+            {
+                Some(card.item_spawn_completed_at_ms.abs_diff(cand_done))
+            } else if card.turn_started_at_ms > 0 && cand.turn_started_at_ms > 0 {
+                Some(card.turn_started_at_ms.abs_diff(cand.turn_started_at_ms))
+            } else {
+                None
+            };
+            if !predicate(card, cand, pm, dist) {
+                continue;
+            }
+            let rank = dist.unwrap_or(u64::MAX);
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, ci));
+            }
+        }
+        if let Some((_, ci)) = best {
+            used_candidates[ci] = true;
+            used_native_ids.insert(candidates[ci].native_id.clone());
+            assigned[ui] = Some(ci);
+        }
+    }
+}
+
 /// 用户要求 Antigravity 正文子代理卡片在实时执行与历史回看时均可点击进入并同步状态：
 /// 原生 `agy acp` 对 `kind: "other"` 工具（含 `invoke_subagent`）成功完成时不回传 `rawOutput`/`content`，
 /// 这里按角色、类型、模型、提示词（兼容紧凑转录截断前缀）、轮次用户输入与时间窗口严格匹配，
@@ -1296,20 +1362,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
         }
     }
 
-    struct CardMeta {
-        turn_idx: usize,
-        item_idx: usize,
-        display_name: String,
-        role: String,
-        type_name: String,
-        requested_model: String,
-        prompt: String,
-        user_texts: Vec<String>,
-        turn_started_at_ms: u64,
-        item_spawn_completed_at_ms: u64,
-    }
-
-    let mut unbound: Vec<CardMeta> = Vec::new();
+    let mut unbound: Vec<SubagentCardMeta> = Vec::new();
     for (turn_idx, turn_slot) in saved_turns.iter().enumerate() {
         let turn = turn_slot.as_value();
         if TurnRef::new(turn).agy_inherited_history() {
@@ -1354,7 +1407,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
                 .agy_spawn_completed_at_ms()
                 .or_else(|| item["completedAtMs"].as_u64())
                 .unwrap_or(0);
-            unbound.push(CardMeta {
+            unbound.push(SubagentCardMeta {
                 turn_idx,
                 item_idx,
                 display_name,
@@ -1372,34 +1425,7 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
         return Vec::new();
     }
 
-    let basic_compatible =
-        |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<PromptMatch> {
-            if card.display_name != cand.display_name {
-                return None;
-            }
-            if !card.role.is_empty() && !cand.role.is_empty() && card.role != cand.role {
-                return None;
-            }
-            if !card.type_name.is_empty()
-                && !cand.type_name.is_empty()
-                && card.type_name != cand.type_name
-            {
-                return None;
-            }
-            if !card.requested_model.is_empty()
-                && !cand.requested_model.is_empty()
-                && card.requested_model != cand.requested_model
-            {
-                return None;
-            }
-            let pm = prompt_match_kind(&card.prompt, &cand.prompt_raw);
-            if matches!(pm, PromptMatch::Mismatch | PromptMatch::TooShort) {
-                return None;
-            }
-            Some(pm)
-        };
-
-    let turn_text_matches = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> bool {
+    let turn_text_matches = |card: &SubagentCardMeta, cand: &SubagentSpawnCandidate| -> bool {
         !card.user_texts.is_empty()
             && !cand.turn_user_texts.is_empty()
             && card
@@ -1408,122 +1434,62 @@ pub(crate) fn bind_managed_turn_subagents<T: crate::turn_cache::TurnMut>(
                 .any(|u| cand.turn_user_texts.iter().any(|cu| cu == u))
     };
 
-    let time_distance = |card: &CardMeta, cand: &SubagentSpawnCandidate| -> Option<u64> {
-        if let Some(cand_done) = cand.completed_at_ms.filter(|&v| v > 0)
-            && card.item_spawn_completed_at_ms > 0
-        {
-            return Some(card.item_spawn_completed_at_ms.abs_diff(cand_done));
-        }
-        if card.turn_started_at_ms > 0 && cand.turn_started_at_ms > 0 {
-            return Some(card.turn_started_at_ms.abs_diff(cand.turn_started_at_ms));
-        }
-        None
-    };
-
-    let pick_nearest =
-        |candidates: &[SubagentSpawnCandidate],
-         used: &[bool],
-         used_ids: &HashSet<String>,
-         card: &CardMeta,
-         predicate: &dyn Fn(&SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool|
-         -> Option<usize> {
-            let mut best: Option<(u64, usize)> = None;
-            for (ci, cand) in candidates.iter().enumerate() {
-                if used[ci] || used_ids.contains(&cand.native_id) {
-                    continue;
-                }
-                let Some(pm) = basic_compatible(card, cand) else {
-                    continue;
-                };
-                let dist = time_distance(card, cand);
-                if !predicate(cand, pm, dist) {
-                    continue;
-                }
-                let rank = dist.unwrap_or(u64::MAX);
-                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
-                    best = Some((rank, ci));
-                }
-            }
-            best.map(|(_, ci)| ci)
-        };
-
     let mut assigned: Vec<Option<usize>> = vec![None; unbound.len()];
 
     // 第一轮：最高置信度匹配（Prompt 精确/截断前缀一致 + 同轮用户输入一致 + 时间窗口 <= 120s），按最小时间差配对。
-    for (ui, card) in unbound.iter().enumerate() {
-        if let Some(ci) = pick_nearest(
-            candidates,
-            &used_candidates,
-            &used_native_ids,
-            card,
-            &|cand, pm, dist| {
-                matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
-                    && turn_text_matches(card, cand)
-                    && dist.is_some_and(|d| d <= TIME_WINDOW_MS)
-            },
-        ) {
-            used_candidates[ci] = true;
-            used_native_ids.insert(candidates[ci].native_id.clone());
-            assigned[ui] = Some(ci);
-        }
-    }
+    bind_matching_subagent_candidates(
+        &unbound,
+        candidates,
+        &mut used_candidates,
+        &mut used_native_ids,
+        &mut assigned,
+        |card, cand, pm, dist| {
+            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                && turn_text_matches(card, cand)
+                && dist.is_some_and(|d| d <= TIME_WINDOW_MS)
+        },
+    );
 
     // 第二轮：高置信度匹配（Prompt 精确/截断前缀一致 + 同轮用户输入或时间窗口吻合，且无跨长时段冲突 <= 600s），
     // 防止同模板截断前缀在实时尚未落盘时被更早轮次的历史子代理抢绑。
-    for (ui, card) in unbound.iter().enumerate() {
-        if assigned[ui].is_some() {
-            continue;
-        }
-        if let Some(ci) = pick_nearest(
-            candidates,
-            &used_candidates,
-            &used_native_ids,
-            card,
-            &|cand, pm, dist| {
-                let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
-                let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
-                matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
-                    && !time_conflict
-                    && (turn_text_matches(card, cand) || time_close)
-            },
-        ) {
-            used_candidates[ci] = true;
-            used_native_ids.insert(candidates[ci].native_id.clone());
-            assigned[ui] = Some(ci);
-        }
-    }
+    bind_matching_subagent_candidates(
+        &unbound,
+        candidates,
+        &mut used_candidates,
+        &mut used_native_ids,
+        &mut assigned,
+        |card, cand, pm, dist| {
+            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                && !time_conflict
+                && (turn_text_matches(card, cand) || time_close)
+        },
+    );
 
     // 第三轮：受控兜底：
     // - Exact Prompt + 同轮用户输入一致（兼容 WSL2 时钟漂移与 session/load 回放，仅在无歧义或按最近时间差匹配）；
     // - Exact/TruncatedPrefix + 无时间冲突（兼容纯图片/技能包装导致的用户文本差异）；
     // - Missing Prompt（精简夹具）仅在无时间冲突且用户输入或时间窗口吻合时承接；
     // - TooShort / Mismatch 严禁绑定。
-    for (ui, card) in unbound.iter().enumerate() {
-        if assigned[ui].is_some() {
-            continue;
-        }
-        if let Some(ci) = pick_nearest(
-            candidates,
-            &used_candidates,
-            &used_native_ids,
-            card,
-            &|cand, pm, dist| {
-                let text_ok = turn_text_matches(card, cand);
-                let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
-                let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
-                match pm {
-                    PromptMatch::Exact => text_ok || !time_conflict,
-                    PromptMatch::TruncatedPrefix => !time_conflict,
-                    PromptMatch::Missing => (text_ok && !time_conflict) || time_close,
-                    PromptMatch::TooShort | PromptMatch::Mismatch => false,
-                }
-            },
-        ) {
-            used_candidates[ci] = true;
-            used_native_ids.insert(candidates[ci].native_id.clone());
-            assigned[ui] = Some(ci);
-        }
-    }
+    bind_matching_subagent_candidates(
+        &unbound,
+        candidates,
+        &mut used_candidates,
+        &mut used_native_ids,
+        &mut assigned,
+        |card, cand, pm, dist| {
+            let text_ok = turn_text_matches(card, cand);
+            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+            match pm {
+                PromptMatch::Exact => text_ok || !time_conflict,
+                PromptMatch::TruncatedPrefix => !time_conflict,
+                PromptMatch::Missing => (text_ok && !time_conflict) || time_close,
+                PromptMatch::TooShort | PromptMatch::Mismatch => false,
+            }
+        },
+    );
 
     let mut bound_positions = Vec::new();
     for (ui, maybe_ci) in assigned.into_iter().enumerate() {
@@ -1579,7 +1545,7 @@ pub(crate) fn sync_managed_turns_from_transcript<
     transcript_spawns: &[SubagentSpawnCandidate],
     active_turn_id: Option<&str>,
 ) -> bool {
-    if !turns_have_unbound_subagent_cards(saved_turns) {
+    if !turns_have_unbound_subagent_cards(saved_turns, None) {
         return false;
     }
     let fallback;
@@ -2988,7 +2954,7 @@ impl Antigravity {
         }
         // 会话菜单刷新时若主会话仍有未绑定 ID 的托管子代理卡片，顺手从同源本地转录补齐并推给前端；
         // emit_related_changed=false 避免菜单自身刷新触发多余的二次刷新。
-        if turns_have_completed_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
+        if turns_have_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
             let _ = self
                 .backfill_unbound_subagents_from_transcript(
                     id,
@@ -3401,3 +3367,160 @@ async fn scan_parent_subagents_blocking(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn sample_unbound_card(accepted: bool) -> Value {
+        let mut item = json!({
+            "id": "tool-1",
+            "type": "collabAgentToolCall",
+            "source": "antigravity",
+            "status": "inProgress",
+            "displayName": "Explorer",
+            "arguments": { "Prompt": "check codebase layout" }
+        });
+        if accepted {
+            item["_agySpawnAccepted"] = json!(true);
+        }
+        item
+    }
+
+    #[test]
+    fn turns_have_unbound_subagent_cards_respects_active_turn_filter_and_inheritance() {
+        let active_unaccepted = json!({
+            "id": "turn-active",
+            "status": "inProgress",
+            "items": [sample_unbound_card(false)]
+        });
+        let active_accepted = json!({
+            "id": "turn-active",
+            "status": "inProgress",
+            "items": [sample_unbound_card(true)]
+        });
+        let inherited = json!({
+            "id": "turn-inherited",
+            "_agyInheritedHistory": true,
+            "items": [sample_unbound_card(true)]
+        });
+
+        // 1) active_turn_id = None：即使处于活跃轮且尚未受理也命中
+        assert!(turns_have_unbound_subagent_cards(
+            &[active_unaccepted.clone()],
+            None
+        ));
+        // 2) active_turn_id = Some("turn-active")：未受理的活跃卡片跳过，已受理的命中，非活跃轮次命中
+        assert!(!turns_have_unbound_subagent_cards(
+            &[active_unaccepted.clone()],
+            Some("turn-active")
+        ));
+        assert!(turns_have_unbound_subagent_cards(
+            &[active_unaccepted],
+            Some("turn-other")
+        ));
+        assert!(turns_have_unbound_subagent_cards(
+            &[active_accepted],
+            Some("turn-active")
+        ));
+        // 3) 继承历史轮次始终忽略
+        assert!(!turns_have_unbound_subagent_cards(
+            &[inherited.clone()],
+            None
+        ));
+        assert!(!turns_have_unbound_subagent_cards(
+            &[inherited],
+            Some("turn-inherited")
+        ));
+    }
+
+    #[test]
+    fn bind_matching_subagent_candidates_picks_nearest_and_updates_occupancy_across_passes() {
+        let card_a = SubagentCardMeta {
+            turn_idx: 0,
+            item_idx: 0,
+            display_name: "Explorer".into(),
+            role: "explorer".into(),
+            type_name: "agent".into(),
+            requested_model: String::new(),
+            prompt: "inspect subagent lifecycle carefully".into(),
+            user_texts: vec!["排查子代理".into()],
+            turn_started_at_ms: 1_000,
+            item_spawn_completed_at_ms: 10_000,
+        };
+        let card_b = SubagentCardMeta {
+            turn_idx: 0,
+            item_idx: 1,
+            display_name: "Explorer".into(),
+            role: "explorer".into(),
+            type_name: "agent".into(),
+            requested_model: String::new(),
+            prompt: "inspect subagent lifecycle carefully".into(),
+            user_texts: vec!["不同轮次文本".into()],
+            turn_started_at_ms: 1_000,
+            item_spawn_completed_at_ms: 10_000,
+        };
+        let candidates = vec![
+            SubagentSpawnCandidate {
+                native_id: "sub-far".into(),
+                display_name: "Explorer".into(),
+                role: "explorer".into(),
+                type_name: "agent".into(),
+                requested_model: String::new(),
+                prompt_raw: "inspect subagent lifecycle carefully".into(),
+                turn_user_texts: vec!["排查子代理".into()],
+                turn_started_at_ms: 1_000,
+                completed_at_ms: Some(15_000),
+                display_status: "completed".into(),
+            },
+            SubagentSpawnCandidate {
+                native_id: "sub-near".into(),
+                display_name: "Explorer".into(),
+                role: "explorer".into(),
+                type_name: "agent".into(),
+                requested_model: String::new(),
+                prompt_raw: "inspect subagent lifecycle carefully".into(),
+                turn_user_texts: vec!["排查子代理".into()],
+                turn_started_at_ms: 1_000,
+                completed_at_ms: Some(10_200),
+                display_status: "completed".into(),
+            },
+        ];
+        let unbound = vec![card_a, card_b];
+        let mut used_candidates = vec![false; candidates.len()];
+        let mut used_native_ids = HashSet::new();
+        let mut assigned = vec![None; unbound.len()];
+
+        // 第一阶段：严格要求用户输入一致，card_a 命中更近的 sub-near（idx 1），card_b 暂不命中
+        bind_matching_subagent_candidates(
+            &unbound,
+            &candidates,
+            &mut used_candidates,
+            &mut used_native_ids,
+            &mut assigned,
+            |card, cand, pm, dist| {
+                matches!(pm, PromptMatch::Exact)
+                    && card.user_texts == cand.turn_user_texts
+                    && dist.is_some_and(|d| d <= 120_000)
+            },
+        );
+        assert_eq!(assigned, vec![Some(1), None]);
+        assert_eq!(used_candidates, vec![false, true]);
+        assert!(used_native_ids.contains("sub-near"));
+
+        // 第二阶段：放宽文本条件，已分配的 card_a 保持 idx 1，card_b 跳过已占用的 sub-near 并绑定 sub-far（idx 0）
+        bind_matching_subagent_candidates(
+            &unbound,
+            &candidates,
+            &mut used_candidates,
+            &mut used_native_ids,
+            &mut assigned,
+            |_card, _cand, pm, dist| {
+                matches!(pm, PromptMatch::Exact) && dist.is_some_and(|d| d <= 120_000)
+            },
+        );
+        assert_eq!(assigned, vec![Some(1), Some(0)]);
+        assert_eq!(used_candidates, vec![true, true]);
+        assert!(used_native_ids.contains("sub-far"));
+    }
+}

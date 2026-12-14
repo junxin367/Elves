@@ -940,26 +940,60 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
         conv.forked_from = Some(json!({ "threadId": "parent-1" }));
         conv.superseded_native_ids.clear();
         assert_eq!(
-            conv.transcript_origin_for_dispatch(),
+            conv.transcript_origin(true, 0),
             input_receipt::TranscriptOrigin::ForkedFromParent
         );
         assert_eq!(
-            conv.transcript_origin_for_steering(),
+            conv.transcript_origin(false, 1),
             input_receipt::TranscriptOrigin::ForkedFromParent
         );
         conv.superseded_native_ids.push("old-native".into());
         assert_eq!(
-            conv.transcript_origin_for_dispatch(),
+            conv.transcript_origin(true, 0),
             input_receipt::TranscriptOrigin::FreshNew
         );
         assert_eq!(
-            conv.transcript_origin_for_steering(),
+            conv.transcript_origin(false, 1),
             input_receipt::TranscriptOrigin::FreshNew
         );
         conv.rewound_transcript_len = Some(128);
         assert_eq!(
-            conv.transcript_origin_for_dispatch(),
+            conv.transcript_origin(true, 0),
             input_receipt::TranscriptOrigin::RewoundInPlace
+        );
+        assert_eq!(
+            conv.transcript_origin(false, 1),
+            input_receipt::TranscriptOrigin::FreshNew
+        );
+        // 派发要求非继承轮次 == 0 才判首轮；引导允许 <= 1（首轮尚未建盘），>= 2 时均为 Existing。
+        conv.rewound_transcript_len = None;
+        conv.turns = vec![json!({"id": "inherited-1", "_agyInheritedHistory": true})].into();
+        conv.superseded_native_ids.clear();
+        assert_eq!(
+            conv.transcript_origin(true, 0),
+            input_receipt::TranscriptOrigin::ForkedFromParent
+        );
+        assert_eq!(
+            conv.transcript_origin(false, 1),
+            input_receipt::TranscriptOrigin::ForkedFromParent
+        );
+        conv.turns = vec![json!({"id": "own-1"})].into();
+        assert_eq!(
+            conv.transcript_origin(true, 0),
+            input_receipt::TranscriptOrigin::Existing
+        );
+        assert_eq!(
+            conv.transcript_origin(false, 1),
+            input_receipt::TranscriptOrigin::ForkedFromParent
+        );
+        conv.turns = vec![json!({"id": "own-1"}), json!({"id": "own-2"})].into();
+        assert_eq!(
+            conv.transcript_origin(true, 0),
+            input_receipt::TranscriptOrigin::Existing
+        );
+        assert_eq!(
+            conv.transcript_origin(false, 1),
+            input_receipt::TranscriptOrigin::Existing
         );
     }
 
@@ -1021,6 +1055,125 @@ async fn steering_confirm_preserves_fifo_order_over_earlier_pending_and_dedup_du
     assert!(
         items[1].get("pendingSteering").is_none(),
         "前序 pendingSteering 应一并转正以守住尾部不变量"
+    );
+    runtime.client.close().await;
+}
+
+#[test]
+fn matches_writable_active_runtime_filters_write_native_and_active_turn() {
+    let mut conv = Conversation {
+        backend: antigravity_backend(),
+        id: THREAD_ID.into(),
+        native_id: "audit".into(),
+        active_turn_id: Some("turn-1".into()),
+        ..Default::default()
+    };
+    assert!(super::matches_writable_active_runtime(
+        &conv, "audit", "turn-1"
+    ));
+    assert!(!super::matches_writable_active_runtime(
+        &conv, "other", "turn-1"
+    ));
+    assert!(!super::matches_writable_active_runtime(
+        &conv, "audit", "turn-2"
+    ));
+    conv.active_turn_id = None;
+    assert!(!super::matches_writable_active_runtime(
+        &conv, "audit", "turn-1"
+    ));
+    conv.active_turn_id = Some("turn-1".into());
+    conv.deleted = true;
+    assert!(!super::matches_writable_active_runtime(
+        &conv, "audit", "turn-1"
+    ));
+}
+
+#[tokio::test]
+async fn verify_if_runtime_alive_checks_receipt_and_runtime_identity() {
+    let (dir, service, _auth, runtime) = audit_fixture(SCRIPT, true, true).await;
+    let path = audit_transcript_full_path(dir.path());
+    let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
+    std::fs::write(&path, base).unwrap();
+    let source =
+        input_receipt::Source::new(dir.path().to_owned(), "antigravity-cli", "audit", false)
+            .unwrap();
+
+    // 1) written = None + steering = true 且 runtime 存活并仍在表内 -> true
+    let cursor_steer = source
+        .clone()
+        .baseline(input_receipt::TranscriptOrigin::Existing)
+        .await
+        .unwrap();
+    let since_steer = now_ms();
+    let steer_line = json!({
+        "step_index": 6,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "content": "<USER_REQUEST>\n实时引导核验\n</USER_REQUEST>"
+    });
+    std::fs::write(&path, format!("{base}{steer_line}\n")).unwrap();
+    assert!(
+        input_receipt::verify_if_runtime_alive(
+            Some((
+                cursor_steer,
+                input_receipt::ExpectedInput {
+                    text: "实时引导核验".into(),
+                    media_count: 0,
+                }
+            )),
+            None,
+            since_steer,
+            true,
+            &service.runtimes,
+            THREAD_ID,
+            &runtime,
+        )
+        .await
+    );
+
+    // 2) written = Some(ok) + steering = false 且 runtime 已从表内移除 -> false
+    let cursor_dispatch = source
+        .baseline(input_receipt::TranscriptOrigin::Existing)
+        .await
+        .unwrap();
+    let since_dispatch = now_ms();
+    let dispatch_line = json!({
+        "step_index": 7,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "content": "<USER_REQUEST>\n派发核验\n</USER_REQUEST>"
+    });
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{dispatch_line}").unwrap();
+    }
+    service.runtimes.lock().await.remove(THREAD_ID);
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(());
+    assert!(
+        !input_receipt::verify_if_runtime_alive(
+            Some((
+                cursor_dispatch,
+                input_receipt::ExpectedInput {
+                    text: "派发核验".into(),
+                    media_count: 0,
+                }
+            )),
+            Some(rx),
+            since_dispatch,
+            false,
+            &service.runtimes,
+            THREAD_ID,
+            &runtime,
+        )
+        .await
     );
     runtime.client.close().await;
 }

@@ -773,25 +773,19 @@ impl Conversation {
                 || self.turns.iter().any(is_inherited_turn))
     }
 
-    /// 单一真源计算普通派发时的原生转录基线来源（替代分散布尔组合）。
-    pub(super) fn transcript_origin_for_dispatch(&self) -> input_receipt::TranscriptOrigin {
-        if self.rewound_transcript_len.is_some() {
+    /// 单一真源计算原生转录基线来源（替代分散布尔组合）：
+    /// - `check_rewound = true` 时，原位回退水位优先返回 `RewoundInPlace`（普通派发场景）；
+    /// - 非继承轮次数 `<= max_own_turns_for_first` 视为首轮（派发为 `0`，运行中引导首轮尚未建盘时为 `1`，同样允许 `offset=0` 启动后台晋升）。
+    pub(super) fn transcript_origin(
+        &self,
+        check_rewound: bool,
+        max_own_turns_for_first: usize,
+    ) -> input_receipt::TranscriptOrigin {
+        if check_rewound && self.rewound_transcript_len.is_some() {
             return input_receipt::TranscriptOrigin::RewoundInPlace;
         }
-        let first = !self.turns.iter().any(|t| !is_inherited_turn(t));
-        if !first {
-            return input_receipt::TranscriptOrigin::Existing;
-        }
-        if self.is_forked_native_session() {
-            input_receipt::TranscriptOrigin::ForkedFromParent
-        } else {
-            input_receipt::TranscriptOrigin::FreshNew
-        }
-    }
-
-    /// 单一真源计算运行中引导时的原生转录基线来源（首轮尚未建盘时同样允许 `offset=0` 启动后台晋升）。
-    pub(super) fn transcript_origin_for_steering(&self) -> input_receipt::TranscriptOrigin {
-        let is_first_own_turn = self.turns.iter().filter(|t| !is_inherited_turn(t)).count() <= 1;
+        let is_first_own_turn =
+            self.turns.iter().filter(|t| !is_inherited_turn(t)).count() <= max_own_turns_for_first;
         if !is_first_own_turn {
             return input_receipt::TranscriptOrigin::Existing;
         }

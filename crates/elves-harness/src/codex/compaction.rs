@@ -3,11 +3,27 @@ use std::sync::Weak;
 
 use serde_json::{Value, json};
 
-use super::store::{CompactionModelRestore, Queued};
+use super::store::{CompactionModelRestore, Data, Queued};
 use super::{CodexHarness, error};
 use crate::HarnessAuthorization;
 use crate::codex_service::ServiceDispatchGuard;
 use crate::codex_service::normalize_session_response;
+
+fn enqueue_compaction_item(
+    data: &mut Data,
+    id: &str,
+    message: Queued,
+    anchor_turn: Option<String>,
+    compacting: bool,
+) -> anyhow::Result<()> {
+    let queue = data.queues.entry(id.to_owned()).or_default();
+    if queue.len() >= 100 {
+        return Err(error(429, "此会话的待执行操作已达上限"));
+    }
+    queue.push(message);
+    data.wait_queue(id, anchor_turn, compacting);
+    Ok(())
+}
 
 impl CodexHarness {
     pub(super) async fn compact(
@@ -58,13 +74,7 @@ impl CodexHarness {
         let permit = authorization.prepare_dispatch().await?;
         permit.commit(|| {
             store.commit(|data| {
-                let queue = data.queues.entry(id.to_owned()).or_default();
-                if queue.len() >= 100 {
-                    return Err(error(429, "此会话的待执行操作已达上限"));
-                }
-                queue.push(message.clone());
-                data.wait_queue(id, anchor.0, anchor.1);
-                Ok(())
+                enqueue_compaction_item(data, id, message.clone(), anchor.0, anchor.1)
             })
         })?;
         drop(store);
@@ -104,13 +114,7 @@ impl CodexHarness {
         // 执行状态与队列准入共用投影锁，不能漏掉恰好发生在点击压缩期间的侧边完成事件。
         permit.commit(|| {
             side.change_queue(|data| {
-                let queue = data.queues.entry(id.to_owned()).or_default();
-                if queue.len() >= 100 {
-                    return Err(error(429, "此会话的待执行操作已达上限"));
-                }
-                queue.push(message.clone());
-                data.wait_queue(id, anchor, compacting);
-                Ok(())
+                enqueue_compaction_item(data, id, message.clone(), anchor, compacting)
             })
         })?;
         projection.side_changed(id);
@@ -484,5 +488,75 @@ impl CodexHarness {
             self.remember_queue_wait(id, turn, true).await?;
         }
         Ok(json!({"ok":true,"threadId":id,"compaction":compaction}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ApiError;
+
+    fn sample_queued(id: &str, compact: bool) -> Queued {
+        Queued {
+            id: id.into(),
+            payload: json!({"threadId": "thread-1"}),
+            compact,
+            created_at: 1,
+            device_id: "dev-1".into(),
+            key_id: "key-1".into(),
+            state: "queued".into(),
+            manual_paused: false,
+            request_id: None,
+        }
+    }
+
+    #[test]
+    fn enqueue_compaction_item_pushes_and_records_wait_queue() {
+        let mut data = Data::default();
+        let message = sample_queued("compact-1", true);
+
+        enqueue_compaction_item(
+            &mut data,
+            "thread-1",
+            message.clone(),
+            Some("turn-9".into()),
+            true,
+        )
+        .unwrap();
+
+        let queue = data.queues.get("thread-1").unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, "compact-1");
+        assert!(queue[0].compact);
+        let gate = data.queue_gates.get("thread-1").unwrap();
+        assert_eq!(gate.phase, "waiting");
+        assert_eq!(gate.turn_id.as_deref(), Some("turn-9"));
+        assert_eq!(gate.kind, "compaction");
+    }
+
+    #[test]
+    fn enqueue_compaction_item_rejects_when_queue_reaches_100_limit() {
+        let mut data = Data::default();
+        data.queues.insert(
+            "thread-1".into(),
+            (0..100)
+                .map(|idx| sample_queued(&format!("q-{idx}"), false))
+                .collect(),
+        );
+
+        let err = enqueue_compaction_item(
+            &mut data,
+            "thread-1",
+            sample_queued("compact-overflow", true),
+            Some("turn-1".into()),
+            false,
+        )
+        .unwrap_err();
+
+        let api = err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(api.status_code(), 429);
+        assert_eq!(api.to_string(), "此会话的待执行操作已达上限");
+        assert_eq!(data.queues.get("thread-1").unwrap().len(), 100);
+        assert!(!data.queue_gates.contains_key("thread-1"));
     }
 }

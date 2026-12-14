@@ -1,0 +1,9 @@
+id: rust-lock-antigravity-subagents
+valid:
+  - 'fn check(turns: &[Value]) -> bool { subagents::turns_have_unbound_subagent_cards(turns, None) }'
+  - 'fn turns_have_unbound_subagent_cards_helper() -> bool { false }'
+invalid:
+  - 'fn turns_have_unbound_subagent_cards() -> bool { false }'
+  - 'pub(crate) fn turns_have_unbound_subagent_cards() -> bool { false }'
+  - 'fn turns_have_completed_unbound_subagent_cards() -> bool { false }'
+  - 'fn bind_matching_subagent_candidates() {}'

@@ -3,6 +3,12 @@ use elves_protocol_types::{TurnMut, TurnRef};
 
 use super::*;
 
+fn matches_writable_active_runtime(c: &Conversation, native_id: &str, turn_id: &str) -> bool {
+    c.can_accept_runtime_write()
+        && c.native_id == native_id
+        && c.active_turn_id.as_deref() == Some(turn_id)
+}
+
 /// 前序 `session/prompt` 正常让位返回 `end_turn` 后的防误判稳定观察窗（25ms）：
 /// 正常 `FinishSteer` 时本条引导已写入上游并阻塞等待整轮；若恰逢旧轮自然结束且本条引导被原生立即拒绝，
 /// 外层 `biased select!` 会在该窗口内优先捕获 `prompt` 错误，绝不误判为接单。
@@ -279,9 +285,9 @@ impl Antigravity {
             });
         let promotion_matcher =
             input_receipt::promotion_matcher_for_blocks(blocks, exact_expected.as_ref());
-        // 由 Conversation::transcript_origin_for_steering 单一真源决定转录基线来源：
+        // 由 Conversation::transcript_origin 单一真源决定转录基线来源（不判原位回退、非继承轮次 <= 1 视为首轮）：
         // 首轮尚未建盘时允许拿 offset=0 游标供后台晋升，但空游标绝不参与直认 `verify_proof`。
-        let origin = c.transcript_origin_for_steering();
+        let origin = c.transcript_origin(false, 1);
         let mut cursor = match runtime
             .receipt_source
             .clone()
@@ -362,11 +368,7 @@ impl Antigravity {
         saved
             .conversations
             .get(id)
-            .filter(|c| {
-                c.can_accept_runtime_write()
-                    && c.native_id == runtime.native_session_id
-                    && c.active_turn_id.as_deref() == Some(turn_id)
-            })
+            .filter(|c| matches_writable_active_runtime(c, &runtime.native_session_id, turn_id))
             .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
             .is_some_and(|turn| {
                 let tr = TurnRef::new(turn);
@@ -451,11 +453,7 @@ impl Antigravity {
                 saved
                     .conversations
                     .get(&promoter.thread_id)
-                    .filter(|c| {
-                        c.can_accept_runtime_write()
-                            && c.native_id == promoter.native_id
-                            && c.active_turn_id.as_deref() == Some(turn_id)
-                    })
+                    .filter(|c| matches_writable_active_runtime(c, &promoter.native_id, turn_id))
                     .and_then(|c| c.turns.iter().find(|t| t["id"] == turn_id))
                     .map(|turn| {
                         turn["items"]
@@ -697,11 +695,11 @@ impl Antigravity {
             return;
         }
         let mut saved = self.saved.lock().await;
-        let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| {
-            c.can_accept_runtime_write()
-                && c.native_id == native_id
-                && c.active_turn_id.as_deref() == Some(turn_id)
-        }) else {
+        let Some(c) = saved
+            .conversations
+            .get_mut(thread_id)
+            .filter(|c| matches_writable_active_runtime(c, native_id, turn_id))
+        else {
             return;
         };
         let Some(turn) = c.turns.find_mut(|t| t["id"] == turn_id) else {
@@ -825,18 +823,15 @@ impl Antigravity {
                     );
                     return EarlySteeringAck::None;
                 }
-                let verify_fut = async {
-                    let matched =
-                        input_receipt::verify_after_write(verify_proof, dispatched_at, true).await;
-                    matched
-                        && runtime.client.is_live()
-                        && service
-                            .runtimes
-                            .lock()
-                            .await
-                            .get(&id)
-                            .is_some_and(|current| Arc::ptr_eq(current, &runtime))
-                };
+                let verify_fut = input_receipt::verify_if_runtime_alive(
+                    verify_proof,
+                    None,
+                    dispatched_at,
+                    true,
+                    &service.runtimes,
+                    &id,
+                    &runtime,
+                );
                 let settle_delay = service.steering_superseded_settle_delay();
                 let superseded_fut = wait_superseded_after_settle(
                     &mut superseded_rx,

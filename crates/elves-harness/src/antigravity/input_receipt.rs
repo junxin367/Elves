@@ -1,8 +1,10 @@
 //! 在官方 CLI 的本地会话转录中核对刚投递的用户输入。不把文件变大或管道写入当成送达。
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -988,9 +990,10 @@ impl Cursor {
 }
 
 /// 发送与引导共用观察预算，日志仅说明证据路径，不把超时或写入管道视为送达。
+/// 当调用方已经观测到 stdin 写入完成时传入 `written = None`（供运行中引导与前序让位信号并行竞速使用）。
 pub(super) async fn verify(
     proof: Option<(Cursor, ExpectedInput)>,
-    written: tokio::sync::oneshot::Receiver<()>,
+    written: Option<tokio::sync::oneshot::Receiver<()>>,
     since: u64,
     steering: bool,
 ) -> bool {
@@ -1000,7 +1003,9 @@ pub(super) async fn verify(
     };
     let _stage = send_timing::stage("agyTranscriptWaitMs");
     let result = tokio::time::timeout(Duration::from_secs(15), async {
-        if written.await.is_err() {
+        if let Some(written) = written
+            && written.await.is_err()
+        {
             send_timing::checkpoint(
                 "agy_transcript_rejected",
                 json!({"reason":"write_not_observed"}),
@@ -1023,38 +1028,32 @@ pub(super) async fn verify(
     result.unwrap_or(false)
 }
 
-/// 在调用方已经观测到 stdin 写入完成后进入转录核对（供运行中引导与前序让位信号并行竞速使用）。
-pub(super) async fn verify_after_write(
+/// 核对本地转录回执，并在命中后确认所属会话运行时仍存活且未被替换。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_if_runtime_alive(
     proof: Option<(Cursor, ExpectedInput)>,
+    written: Option<tokio::sync::oneshot::Receiver<()>>,
     since: u64,
     steering: bool,
+    runtimes: &tokio::sync::Mutex<HashMap<String, Arc<super::ActiveRuntime>>>,
+    thread_id: &str,
+    runtime: &Arc<super::ActiveRuntime>,
 ) -> bool {
-    let Some((cursor, expected)) = proof else {
-        send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":"no_baseline"}));
-        return false;
-    };
-    let _stage = send_timing::stage("agyTranscriptWaitMs");
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        if steering {
-            cursor.observe_steering(expected, since).await
-        } else {
-            cursor.observe(expected, since).await
-        }
-    })
-    .await;
-    let reason = match &result {
-        Ok(true) => "matched",
-        Ok(false) => "unverified",
-        Err(_) => "budget_exhausted",
-    };
-    send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":reason}));
-    result.unwrap_or(false)
+    let matched = verify(proof, written, since, steering).await;
+    matched
+        && runtime.client.is_live()
+        && runtimes
+            .lock()
+            .await
+            .get(thread_id)
+            .is_some_and(|current| Arc::ptr_eq(current, runtime))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write;
 
     fn text_input(text: &str) -> ExpectedInput {
         ExpectedInput {
@@ -1902,5 +1901,92 @@ mod tests {
             PromotionScan::Matched(vec!["steer-side-img-1".into()])
         );
         assert_eq!(side_img_cursor.step, Some(41));
+    }
+
+    #[tokio::test]
+    async fn verify_supports_optional_written_signal_and_steering_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let source =
+            Source::new(dir.path().into(), "antigravity-cli", "verify-opt", false).unwrap();
+        let path = dir.path().join(&source.relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\"}\n";
+        fs::write(&path, base).unwrap();
+
+        // 1) 无基线直接返回 false
+        assert!(!verify(None, None, elves_core::now_ms(), false).await);
+
+        // 2) written = Some(dropped) 立即拒绝，不等待转录
+        let cursor_drop = source
+            .clone()
+            .baseline(TranscriptOrigin::Existing)
+            .await
+            .unwrap();
+        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
+        drop(tx_drop);
+        assert!(
+            !verify(
+                Some((cursor_drop, text_input("普通派发"))),
+                Some(rx_drop),
+                elves_core::now_ms(),
+                false
+            )
+            .await
+        );
+
+        // 3) written = Some(sent) + steering = false：走普通派发核对
+        let cursor_dispatch = source
+            .clone()
+            .baseline(TranscriptOrigin::Existing)
+            .await
+            .unwrap();
+        let now = elves_core::now_ms();
+        let dispatch_input = json!({
+            "step_index": 6,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n普通派发\n</USER_REQUEST>"
+        });
+        fs::write(&path, format!("{base}{dispatch_input}\n")).unwrap();
+        let (tx_ok, rx_ok) = tokio::sync::oneshot::channel();
+        let _ = tx_ok.send(());
+        assert!(
+            verify(
+                Some((cursor_dispatch, text_input("普通派发"))),
+                Some(rx_ok),
+                now,
+                false
+            )
+            .await
+        );
+
+        // 4) written = None + steering = true：跳过写信号等待，直接允许模型步骤插队后命中引导输入
+        let cursor_steer = source.baseline(TranscriptOrigin::Existing).await.unwrap();
+        let now_steer = elves_core::now_ms();
+        let model = json!({"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE"});
+        let steer_input = json!({
+            "step_index": 8,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": "<USER_REQUEST>\n运行中引导\n</USER_REQUEST>"
+        });
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{model}").unwrap();
+            writeln!(f, "{steer_input}").unwrap();
+        }
+        assert!(
+            verify(
+                Some((cursor_steer, text_input("运行中引导"))),
+                None,
+                now_steer,
+                true
+            )
+            .await
+        );
     }
 }

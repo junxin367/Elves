@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-runtime-events
+valid:
+  - 'async fn run(&self) { let _ = self.apply_subagent_card_updates_and_persist("t1", "n1", "h1", true, |_| true, |_| todo!()).await; }'
+  - 'async fn apply_subagent_card_updates_and_persist_helper() {}'
+invalid:
+  - 'async fn apply_subagent_card_updates_and_persist() {}'
+  - 'pub(super) async fn apply_subagent_card_updates_and_persist() {}'
