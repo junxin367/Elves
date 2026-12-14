@@ -2040,34 +2040,25 @@ impl AcpClient {
         .await
     }
 
-    pub(crate) async fn respond_result(&self, id: Value, result: Value) -> anyhow::Result<()> {
-        // 不跨 write_frame().await 持有路由锁；写失败或写完前 id 仍保留在集合中，不放宽表单门禁。
-        self.write_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }))
-        .await?;
-        self.router
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_elicitation(&id.to_string());
-        Ok(())
-    }
-
-    pub(crate) async fn respond_error(
+    pub(crate) async fn respond(
         &self,
         id: Value,
-        code: i64,
-        message: &str,
+        outcome: Result<Value, (i64, &str)>,
     ) -> anyhow::Result<()> {
         // 不跨 write_frame().await 持有路由锁；写失败或写完前 id 仍保留在集合中，不放宽表单门禁。
-        self.write_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": message },
-        }))
-        .await?;
+        let frame = match outcome {
+            Ok(result) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }),
+            Err((code, message)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message },
+            }),
+        };
+        self.write_frame(&frame).await?;
         self.router
             .lock()
             .unwrap_or_else(|e| e.into_inner())

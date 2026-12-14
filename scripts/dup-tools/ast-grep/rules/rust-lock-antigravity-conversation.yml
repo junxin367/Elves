@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(transcript_origin|transcript_origin_for_dispatch|transcript_origin_for_steering|settle_tail_cursor)$
+    regex: ^(needs_wait_receipt_refresh|transcript_origin|transcript_origin_for_dispatch|transcript_origin_for_steering|settle_tail_cursor)$

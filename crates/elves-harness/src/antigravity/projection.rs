@@ -1488,6 +1488,33 @@ pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
     closed
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PromptOkOutcome {
+    pub(super) status: &'static str,
+    pub(super) failed: bool,
+    pub(super) interrupted: bool,
+    pub(super) usage: Option<Value>,
+}
+
+/// 解析 ACP `session/prompt` 正常返回载荷的终止状态与 `usage` 对象。
+/// 停止通知写入成功也不等于轮次已取消；仅原生 `stopReason` 为 `cancelled` / `canceled` 时判为 `interrupted`，
+/// 其余情况保留原生完成结果。
+pub(super) fn parse_prompt_ok_outcome(value: &Value) -> PromptOkOutcome {
+    let stop = value["stopReason"].as_str().unwrap_or("end_turn");
+    let interrupted = matches!(stop, "cancelled" | "canceled");
+    let usage = value.get("usage").filter(|u| u.is_object()).cloned();
+    PromptOkOutcome {
+        status: if interrupted {
+            "interrupted"
+        } else {
+            "completed"
+        },
+        failed: false,
+        interrupted,
+        usage,
+    }
+}
+
 pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: bool, now_ms: u64) {
     crate::generation_metrics::update_turn(turn, |timing| timing.finish());
     let skip_timestamps = TurnRef::new(turn).agy_replayed_without_timestamps();
@@ -4681,6 +4708,66 @@ mod multimodal_tests {
                 (names, supports_goal)
             });
             assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_prompt_ok_outcome_cases() {
+        let cases = [
+            (
+                "end_turn_with_usage_object",
+                json!({"stopReason": "end_turn", "usage": {"used": 120, "size": 1000}}),
+                PromptOkOutcome {
+                    status: "completed",
+                    failed: false,
+                    interrupted: false,
+                    usage: Some(json!({"used": 120, "size": 1000})),
+                },
+            ),
+            (
+                "cancelled_uk_spelling",
+                json!({"stopReason": "cancelled", "usage": {"used": 50}}),
+                PromptOkOutcome {
+                    status: "interrupted",
+                    failed: false,
+                    interrupted: true,
+                    usage: Some(json!({"used": 50})),
+                },
+            ),
+            (
+                "canceled_us_spelling_without_usage",
+                json!({"stopReason": "canceled"}),
+                PromptOkOutcome {
+                    status: "interrupted",
+                    failed: false,
+                    interrupted: true,
+                    usage: None,
+                },
+            ),
+            (
+                "missing_stop_reason_and_non_object_usage",
+                json!({"usage": [1, 2, 3]}),
+                PromptOkOutcome {
+                    status: "completed",
+                    failed: false,
+                    interrupted: false,
+                    usage: None,
+                },
+            ),
+            (
+                "non_string_stop_reason_defaults_to_completed",
+                json!({"stopReason": 42, "usage": null}),
+                PromptOkOutcome {
+                    status: "completed",
+                    failed: false,
+                    interrupted: false,
+                    usage: None,
+                },
+            ),
+        ];
+
+        for (name, payload, expected) in cases {
+            assert_eq!(parse_prompt_ok_outcome(&payload), expected, "{name}");
         }
     }
 }

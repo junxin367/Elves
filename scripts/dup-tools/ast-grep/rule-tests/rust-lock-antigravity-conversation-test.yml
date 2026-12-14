@@ -8,3 +8,4 @@ invalid:
   - 'fn transcript_origin_for_dispatch(&self) {}'
   - 'fn transcript_origin_for_steering(&self) {}'
   - 'pub(super) fn settle_tail_cursor(&mut self, cursor: TranscriptTailCursor) {}'
+  - 'pub(super) fn needs_wait_receipt_refresh(&self, include_pending_native_wait: bool) -> bool { false }'

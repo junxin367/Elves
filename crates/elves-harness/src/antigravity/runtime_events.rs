@@ -1208,13 +1208,7 @@ impl Antigravity {
             .read_snapshot()
             .conversations
             .get(thread_id)
-            .is_some_and(|c| {
-                !c.active()
-                    && (c.has_pending_native_wait()
-                        || c.turns
-                            .last()
-                            .is_some_and(task_notices::may_have_wait_receipts))
-            })
+            .is_some_and(|c| c.needs_wait_receipt_refresh(true))
         {
             return;
         }
@@ -1620,10 +1614,12 @@ impl Antigravity {
         ) {
             let _ = runtime
                 .client
-                .respond_error(
+                .respond(
                     req.id,
-                    -32601,
-                    &format!("Elves ACP client does not support {}", req.method),
+                    Err((
+                        -32601,
+                        &format!("Elves ACP client does not support {}", req.method),
+                    )),
                 )
                 .await;
             return;
@@ -1640,7 +1636,7 @@ impl Antigravity {
                 Err(failure) => {
                     let _ = runtime
                         .client
-                        .respond_error(req.id, -32602, &failure.message)
+                        .respond(req.id, Err((-32602, &failure.message)))
                         .await;
                     return;
                 }
@@ -1908,7 +1904,7 @@ impl Antigravity {
         pending
             .runtime
             .client
-            .respond_result(pending.rpc_id.clone(), pending.cancelled_response())
+            .respond(pending.rpc_id.clone(), Ok(pending.cancelled_response()))
             .await?;
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
         // 若 Agent 经 `$/cancel_request` 主动取消被动唤醒中的待处理请求（非用户手动停止），

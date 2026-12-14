@@ -1581,7 +1581,7 @@ impl Antigravity {
         };
         // 连接/写入失败保留原请求；只有原生管道接收答复后才移除，避免提问凭空消失。
         rt.client
-            .respond_result(pending.rpc_id.clone(), reply)
+            .respond(pending.rpc_id.clone(), Ok(reply))
             .await
             .map_err(|failure| map_dispatch_api_error("Antigravity 答复未确认", failure))?;
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：

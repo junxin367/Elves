@@ -228,6 +228,22 @@ pub(super) async fn try_update(config: &EnvConfig, trigger: Trigger) -> Option<U
     update_with(&config.instance_id(), trigger, run_update(config)).await
 }
 
+fn finish_update_state(instance_id: &str, outcome: &UpdateOutcome) {
+    with_state(instance_id, |state| {
+        let retry_after = if matches!(outcome, UpdateOutcome::Failed(_)) {
+            state.failures += 1;
+            retry_delay(state.failures)
+        } else {
+            state.failures = 0;
+            RECHECK_INTERVAL
+        };
+        state.updating = false;
+        state.next_attempt = Some(Instant::now() + retry_after);
+        state.blocked_since = None;
+        state.blocked_logged = false;
+    });
+}
+
 async fn update_with(
     instance_id: &str,
     trigger: Trigger,
@@ -248,19 +264,7 @@ async fn update_with(
         finished: false,
     };
     let outcome = run.await;
-    with_state(instance_id, |state| {
-        let retry_after = if matches!(outcome, UpdateOutcome::Failed(_)) {
-            state.failures += 1;
-            retry_delay(state.failures)
-        } else {
-            state.failures = 0;
-            RECHECK_INTERVAL
-        };
-        state.updating = false;
-        state.next_attempt = Some(Instant::now() + retry_after);
-        state.blocked_since = None;
-        state.blocked_logged = false;
-    });
+    finish_update_state(instance_id, &outcome);
     guard.finished = true;
     let (result, message) = match &outcome {
         UpdateOutcome::UpToDate => ("upToDate", String::new()),
@@ -569,19 +573,7 @@ pub(crate) async fn run_manual_update(
             (UpdateOutcome::Failed(msg.clone()), msg)
         }
     };
-    with_state(&instance_id, |state| {
-        let retry_after = if matches!(outcome, UpdateOutcome::Failed(_)) {
-            state.failures += 1;
-            retry_delay(state.failures)
-        } else {
-            state.failures = 0;
-            RECHECK_INTERVAL
-        };
-        state.updating = false;
-        state.next_attempt = Some(Instant::now() + retry_after);
-        state.blocked_since = None;
-        state.blocked_logged = false;
-    });
+    finish_update_state(&instance_id, &outcome);
     guard.finished = true;
     let (result, message) = match &outcome {
         UpdateOutcome::UpToDate => ("upToDate", String::new()),

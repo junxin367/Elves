@@ -1093,7 +1093,7 @@ rl.on('line', (line) => {
         "外层取消后 pending 表不得残留幽灵条目锁死宿主回收"
     );
 
-    // 2) respond_result 必须刷新所属会话的 last_activity_ms 并清除待答表单。
+    // 2) respond 必须刷新所属会话的 last_activity_ms 并清除待答表单。
     client
         .request_with_timeout(
             "fixture/elicit",
@@ -1109,7 +1109,10 @@ rl.on('line', (line) => {
     assert!(client.session_has_pending_elicitation("s-1"));
     s1.last_activity_ms.store(1_000, Ordering::Release);
     client
-        .respond_result(json!("e-1"), json!({ "action": "accept", "content": {} }))
+        .respond(
+            json!("e-1"),
+            Ok(json!({ "action": "accept", "content": {} })),
+        )
         .await
         .unwrap();
     assert!(!client.session_has_pending_elicitation("s-1"));
@@ -1642,5 +1645,114 @@ async fn session_open_dispatches_load_and_resume_methods() {
             }
         }
     }
+    client.close().await;
+}
+
+#[tokio::test]
+async fn acp_respond_writes_result_and_error_frames_and_clears_elicitation() {
+    let client = spawn_node_multiplexed_script(
+        r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+let lastReply = null;
+rl.on('line', (line) => {
+  let q; try { q = JSON.parse(line); } catch { return; }
+  if (!q.method) {
+    lastReply = q;
+    return;
+  }
+  if (q.method === 'fixture/elicit') {
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: q.params.rpcId,
+      method: 'elicitation/create',
+      params: { sessionId: q.params.sessionId, mode: 'form', message: 'q', requestedSchema: { type: 'object', properties: {} } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
+    return;
+  }
+  if (q.method === 'fixture/last_reply') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: lastReply }));
+    return;
+  }
+  console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
+});
+"#,
+    )
+    .await;
+    let mut s1 = client.attach_session("s-1");
+    let cases = [
+        (
+            "result_frame",
+            json!("e-ok"),
+            Ok(json!({ "action": "accept", "content": { "k": "v" } })),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "e-ok",
+                "result": { "action": "accept", "content": { "k": "v" } }
+            }),
+        ),
+        (
+            "error_frame",
+            json!("e-err"),
+            Err((-32602, "invalid form payload")),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "e-err",
+                "error": { "code": -32602, "message": "invalid form payload" }
+            }),
+        ),
+    ];
+    for (name, rpc_id, outcome, expected_frame) in cases {
+        client
+            .request_with_timeout(
+                "fixture/elicit",
+                json!({ "sessionId": "s-1", "rpcId": rpc_id }),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let _req = tokio::time::timeout(Duration::from_secs(2), s1.channels.requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(client.session_has_pending_elicitation("s-1"), "{name}");
+        client.respond(rpc_id, outcome).await.unwrap();
+        assert!(!client.session_has_pending_elicitation("s-1"), "{name}");
+        let observed = client
+            .request_with_timeout(
+                "fixture/last_reply",
+                json!({}),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observed, expected_frame, "{name}");
+    }
+
+    // 写入失败时必须保留待答表单门禁，不得提前清除 elicitation。
+    client
+        .request_with_timeout(
+            "fixture/elicit",
+            json!({ "sessionId": "s-1", "rpcId": "e-closed" }),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+    let _req = tokio::time::timeout(Duration::from_secs(2), s1.channels.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(client.session_has_pending_elicitation("s-1"));
+    client.mark_writer_broken();
+    assert!(
+        client
+            .respond(json!("e-closed"), Err((-32601, "closed")))
+            .await
+            .is_err()
+    );
+    assert!(
+        client.session_has_pending_elicitation("s-1"),
+        "写帧失败时不得清除 pending elicitation"
+    );
     client.close().await;
 }

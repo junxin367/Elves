@@ -682,6 +682,15 @@ impl Conversation {
             .any(|turn| task_notices::has_pending_wait(turn, &self.native_id, now))
     }
 
+    pub(super) fn needs_wait_receipt_refresh(&self, include_pending_native_wait: bool) -> bool {
+        !self.active()
+            && ((include_pending_native_wait && self.has_pending_native_wait())
+                || self
+                    .turns
+                    .last()
+                    .is_some_and(task_notices::may_have_wait_receipts))
+    }
+
     /// 原子收尾已关闭的临时侧边会话状态：将所有残留 `inProgress` 轮次及条目收敛为 `interrupted`，
     /// 清空活跃游标、被动唤醒、压缩、目标与远程队列，保证即使后续原生删盘因共享宿主/占用暂缓，
     /// 也不会永久残留活跃态而阻塞父会话删除或升级。

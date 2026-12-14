@@ -450,37 +450,9 @@ impl Antigravity {
         if abort_compaction_due_to_active {
             // 与 finish_compaction 对齐：必须先切回原模型/思考深度并确认成功（或连接已断开重连后会重设）再清除 compaction_model_restore。
             if let Some(restore) = switched_restore {
-                let mut restored_cleanly =
-                    restore.original_model.is_empty() || !runtime.client.is_live();
-                if !restore.original_model.is_empty() && runtime.client.is_live() {
-                    if let Ok(updated) = runtime
-                        .client
-                        .session_set_config_option(
-                            &runtime.native_session_id,
-                            "model",
-                            &restore.original_model,
-                        )
-                        .await
-                    {
-                        let supports_thought =
-                            updated["configOptions"].as_array().is_some_and(|opts| {
-                                opts.iter().any(|o| {
-                                    o["id"] == "thought_level" || o["category"] == "thought_level"
-                                })
-                            });
-                        if supports_thought && !restore.original_effort.is_empty() {
-                            let _ = runtime
-                                .client
-                                .session_set_config_option(
-                                    &runtime.native_session_id,
-                                    "thought_level",
-                                    &restore.original_effort,
-                                )
-                                .await;
-                        }
-                        restored_cleanly = true;
-                    }
-                }
+                let restored_cleanly = restore.original_model.is_empty()
+                    || !runtime.client.is_live()
+                    || Self::restore_compaction_model_options(&runtime, &restore, None).await;
                 if restored_cleanly {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(thread_id)
@@ -541,6 +513,48 @@ impl Antigravity {
         }))
     }
 
+    pub(super) async fn restore_compaction_model_options(
+        runtime: &ActiveRuntime,
+        restore: &CompactionModelRestore,
+        log_failure_thread_id: Option<&str>,
+    ) -> bool {
+        if restore.original_model.is_empty() || !runtime.client.is_live() {
+            return false;
+        }
+        match runtime
+            .client
+            .session_set_config_option(&runtime.native_session_id, "model", &restore.original_model)
+            .await
+        {
+            Ok(updated) => {
+                let supports_thought = updated["configOptions"].as_array().is_some_and(|opts| {
+                    opts.iter()
+                        .any(|o| o["id"] == "thought_level" || o["category"] == "thought_level")
+                });
+                if supports_thought && !restore.original_effort.is_empty() {
+                    let _ = runtime
+                        .client
+                        .session_set_config_option(
+                            &runtime.native_session_id,
+                            "thought_level",
+                            &restore.original_effort,
+                        )
+                        .await;
+                }
+                true
+            }
+            Err(failure) => {
+                if let Some(thread_id) = log_failure_thread_id {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "remote_access.antigravity_compaction_model_restore_failed",
+                        json!({"threadId": thread_id, "model": restore.original_model, "error": format!("{failure:#}")}),
+                    );
+                }
+                false
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_compaction(
         &self,
@@ -565,56 +579,23 @@ impl Antigravity {
             })
             .and_then(crate::compaction_facts::model)
             .map(str::to_owned);
-        let mut restored_cleanly = restore.is_none();
-        if let Some(restore) = &restore {
-            if !restore.original_model.is_empty() && runtime.client.is_live() {
-                match runtime
-                    .client
-                    .session_set_config_option(
-                        &runtime.native_session_id,
-                        "model",
-                        &restore.original_model,
-                    )
-                    .await
-                {
-                    Ok(updated) => {
-                        let supports_thought =
-                            updated["configOptions"].as_array().is_some_and(|opts| {
-                                opts.iter().any(|o| {
-                                    o["id"] == "thought_level" || o["category"] == "thought_level"
-                                })
-                            });
-                        if supports_thought && !restore.original_effort.is_empty() {
-                            let _ = runtime
-                                .client
-                                .session_set_config_option(
-                                    &runtime.native_session_id,
-                                    "thought_level",
-                                    &restore.original_effort,
-                                )
-                                .await;
-                        }
-                        restored_cleanly = true;
-                    }
-                    Err(failure) => {
-                        let _ = crate::diagnostic_log::append_diagnostic_log(
-                            "remote_access.antigravity_compaction_model_restore_failed",
-                            json!({"threadId": thread_id, "model": restore.original_model, "error": format!("{failure:#}")}),
-                        );
-                    }
-                }
+        let restored_cleanly = match &restore {
+            None => true,
+            Some(restore) => {
+                Self::restore_compaction_model_options(runtime, restore, Some(thread_id)).await
             }
-        }
+        };
 
         let (status, error_obj, failed, interrupted, prompt_usage) = match result {
             Ok(value) => {
-                let stop = value["stopReason"].as_str().unwrap_or("end_turn");
-                let usage = value.get("usage").filter(|u| u.is_object()).cloned();
-                if matches!(stop, "cancelled" | "canceled") {
-                    ("interrupted", Value::Null, false, true, usage)
-                } else {
-                    ("completed", Value::Null, false, false, usage)
-                }
+                let outcome = projection::parse_prompt_ok_outcome(&value);
+                (
+                    outcome.status,
+                    Value::Null,
+                    outcome.failed,
+                    outcome.interrupted,
+                    outcome.usage,
+                )
             }
             Err(err) => (
                 "failed",

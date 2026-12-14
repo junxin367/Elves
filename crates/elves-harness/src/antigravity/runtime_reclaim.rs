@@ -434,12 +434,7 @@ impl Antigravity {
                 .read_snapshot()
                 .conversations
                 .get(id)
-                .is_some_and(|c| {
-                    !c.active()
-                        && c.turns
-                            .last()
-                            .is_some_and(super::task_notices::may_have_wait_receipts)
-                })
+                .is_some_and(|c| c.needs_wait_receipt_refresh(false))
         {
             self.sync_local_transcript_if_available(id).await;
         }

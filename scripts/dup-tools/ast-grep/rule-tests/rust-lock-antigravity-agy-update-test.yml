@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-agy-update
+valid:
+  - 'fn done(id: &str, outcome: &UpdateOutcome) { finish_update_state(id, outcome); }'
+  - 'fn finish_update_state_for_test() {}'
+invalid:
+  - 'fn finish_update_state(instance_id: &str, outcome: &UpdateOutcome) {}'
+  - 'pub(super) fn finish_update_state(instance_id: &str, outcome: &UpdateOutcome) {}'

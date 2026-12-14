@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(append_projected_text_chunk|extract_available_commands_update|extract_question_titles|extract_question_titles_from_answers|raw_output_matches_settled_text|settle_item_terminal_status|try_close_in_progress_text_item)$
+    regex: ^(append_projected_text_chunk|extract_available_commands_update|extract_question_titles|extract_question_titles_from_answers|parse_prompt_ok_outcome|raw_output_matches_settled_text|settle_item_terminal_status|try_close_in_progress_text_item)$

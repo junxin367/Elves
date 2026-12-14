@@ -1288,15 +1288,15 @@ impl Antigravity {
         };
         let (status, error_obj, interrupted, failed, prompt_usage) = match result {
             Ok(value) => {
-                let stop = value["stopReason"].as_str().unwrap_or("end_turn");
                 // 停止通知写入成功也不等于轮次已取消；与停止同时自然结束时保留原生完成结果。
-                let was_cancelled = matches!(stop, "cancelled" | "canceled");
-                let usage = value.get("usage").filter(|u| u.is_object()).cloned();
-                if was_cancelled {
-                    ("interrupted", Value::Null, true, false, usage)
-                } else {
-                    ("completed", Value::Null, false, false, usage)
-                }
+                let outcome = projection::parse_prompt_ok_outcome(&value);
+                (
+                    outcome.status,
+                    Value::Null,
+                    outcome.interrupted,
+                    outcome.failed,
+                    outcome.usage,
+                )
             }
             Err(error_obj) => ("failed", error_obj, false, true, None),
         };

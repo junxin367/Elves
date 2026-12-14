@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-compaction
+valid:
+  - 'async fn run(rt: &ActiveRuntime, restore: &CompactionModelRestore) { let _ = Antigravity::restore_compaction_model_options(rt, restore, None).await; }'
+  - 'fn restore_compaction_model_options_for_test() {}'
+invalid:
+  - 'async fn restore_compaction_model_options() -> bool { false }'
+  - 'impl Antigravity { pub(super) async fn restore_compaction_model_options(runtime: &ActiveRuntime, restore: &CompactionModelRestore, log_failure_thread_id: Option<&str>) -> bool { false } }'
