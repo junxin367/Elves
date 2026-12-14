@@ -349,16 +349,15 @@ fn owned_attachment_location(
     if parts.len() != 5 || !matches!(parts[0], STAGED_ROOT | "remote-input-files") {
         return None;
     }
-    let hex = |value: &str| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
     let index: usize = parts[3].parse().ok()?;
-    if !hex(parts[1])
+    if !elves_core::is_hex_len(parts[1], 64, false)
         || index >= MAX_ROOTS
         || parts[3] != index.to_string()
         || !safe_component(parts[4])
         || if parts[0] == STAGED_ROOT {
             !elves_core::is_canonical_uuid(parts[2])
         } else {
-            !hex(parts[2])
+            !elves_core::is_hex_len(parts[2], 64, false)
         }
     {
         return None;
@@ -649,13 +648,6 @@ fn checked_file(path: &Path) -> Result<std::fs::Metadata, ApiError> {
     Ok(metadata)
 }
 
-fn valid_owner_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 fn staged_slot(
     directory: &Path,
     device: &str,
@@ -671,7 +663,10 @@ fn staged_slot_by_owner_hash(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, StagedInput), ApiError> {
-    if !valid_owner_hash(owner_hash) || !elves_core::is_canonical_uuid(id) || index >= MAX_ROOTS {
+    if !elves_core::is_hex_len(owner_hash, 64, true)
+        || !elves_core::is_canonical_uuid(id)
+        || index >= MAX_ROOTS
+    {
         return Err(invalid("暂存附件引用无效，请重新添加"));
     }
     // 不接收客户端路径。只解析指定设备哈希下已完整发布、并与服务端清单相符的引用。
@@ -782,7 +777,7 @@ pub(super) fn any_staged_file_identity<'a>(
     let index_str = parts.next()?.to_str()?;
     let index: usize = index_str.parse().ok()?;
     let name = parts.next()?.to_str()?;
-    (valid_owner_hash(owner_hash)
+    (elves_core::is_hex_len(owner_hash, 64, true)
         && elves_core::is_canonical_uuid(id)
         && index < MAX_ROOTS
         && index_str == index.to_string()

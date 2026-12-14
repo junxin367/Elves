@@ -305,7 +305,7 @@ fn project_claude_message_timestamps(turn: &mut Value) {
 fn shared_preview_basis(frame: &Value) -> Option<&str> {
     frame["preview_basis"]
         .as_str()
-        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|value| elves_core::is_hex_len(value, 64, false))
 }
 
 fn claude_backend() -> String {

@@ -262,6 +262,20 @@ pub fn rfc3339_field_ms(entry: &serde_json::Value, field: &str) -> Option<u64> {
         .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
 }
 
+/// 判断字符串是否为指定字节长度 `len` 的 ASCII 十六进制串：
+/// - `lowercase_only` 为 `true` 时仅接受 `0..=9` 与小写 `a..=f`；
+/// - `lowercase_only` 为 `false` 时同时接受 `0..=9`、`a..=f` 与大写 `A..=F`。
+pub fn is_hex_len(value: &str, len: usize, lowercase_only: bool) -> bool {
+    value.len() == len
+        && if lowercase_only {
+            value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        } else {
+            value.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -286,10 +300,10 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
-        is_canonical_uuid, is_file_locked_error, is_link_metadata, metadata_mtime_nanos,
-        normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata,
-        rfc3339_field_ms, sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
-        unix_now_seconds, valid_safe_int,
+        is_canonical_uuid, is_file_locked_error, is_hex_len, is_link_metadata,
+        metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64,
+        read_non_link_metadata, rfc3339_field_ms, sha256_hex, strip_verbatim_prefix,
+        truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -1028,6 +1042,73 @@ mod common_util_tests {
                 None,
                 "expected invalid timestamp {invalid:?} to return None"
             );
+        }
+    }
+
+    #[test]
+    fn is_hex_len_checks_exact_length_case_mode_and_rejects_invalid_chars() {
+        let lower_64 = "0123456789abcdef".repeat(4);
+        let upper_64 = "0123456789ABCDEF".repeat(4);
+        let mixed_64 = format!("{}F", "a".repeat(63));
+        let lower_16 = "0123456789abcdef";
+        let upper_16 = "0123456789ABCDEF";
+        let mixed_16 = "0123456789abcdeF";
+
+        // len = 64：纯小写两种模式均通过；含大写仅 lowercase_only = false 通过
+        assert!(is_hex_len(&lower_64, 64, true));
+        assert!(is_hex_len(&lower_64, 64, false));
+        assert!(!is_hex_len(&upper_64, 64, true));
+        assert!(is_hex_len(&upper_64, 64, false));
+        assert!(!is_hex_len(&mixed_64, 64, true));
+        assert!(is_hex_len(&mixed_64, 64, false));
+
+        // len = 16：纯小写两种模式均通过；含大写仅 lowercase_only = false 通过
+        assert!(is_hex_len(lower_16, 16, true));
+        assert!(is_hex_len(lower_16, 16, false));
+        assert!(!is_hex_len(upper_16, 16, true));
+        assert!(is_hex_len(upper_16, 16, false));
+        assert!(!is_hex_len(mixed_16, 16, true));
+        assert!(is_hex_len(mixed_16, 16, false));
+
+        // len = 0：仅空串通过，非空串拒绝
+        assert!(is_hex_len("", 0, true));
+        assert!(is_hex_len("", 0, false));
+        assert!(!is_hex_len("0", 0, true));
+        assert!(!is_hex_len("0", 0, false));
+        assert!(!is_hex_len("", 64, true));
+        assert!(!is_hex_len("", 64, false));
+
+        // 长度不足或超出（63 / 65 / 15 / 17）
+        let short_63 = "a".repeat(63);
+        let long_65 = "a".repeat(65);
+        for lowercase_only in [true, false] {
+            assert!(!is_hex_len(&short_63, 64, lowercase_only));
+            assert!(!is_hex_len(&long_65, 64, lowercase_only));
+            assert!(!is_hex_len("0123456789abcde", 16, lowercase_only));
+            assert!(!is_hex_len("0123456789abcdef0", 16, lowercase_only));
+        }
+
+        // 非法字符：'g'、'G'、'-'、空格、非 ASCII 中文（即使总字节长度恰好等于 64 或 16）
+        let with_g = format!("{}g", "a".repeat(63));
+        let with_upper_g = format!("{}G", "a".repeat(63));
+        let with_dash = format!("{}-", "a".repeat(63));
+        let with_space = format!("{} ", "a".repeat(63));
+        // '中' 占 3 字节，61 + 3 = 64 字节；13 + 3 = 16 字节
+        let with_cjk_64 = format!("{}中", "a".repeat(61));
+        let with_cjk_16 = format!("{}中", "a".repeat(13));
+        assert_eq!(with_cjk_64.len(), 64);
+        assert_eq!(with_cjk_16.len(), 16);
+
+        for lowercase_only in [true, false] {
+            assert!(!is_hex_len(&with_g, 64, lowercase_only));
+            assert!(!is_hex_len(&with_upper_g, 64, lowercase_only));
+            assert!(!is_hex_len(&with_dash, 64, lowercase_only));
+            assert!(!is_hex_len(&with_space, 64, lowercase_only));
+            assert!(!is_hex_len(&with_cjk_64, 64, lowercase_only));
+            assert!(!is_hex_len(&with_cjk_16, 16, lowercase_only));
+            assert!(!is_hex_len("0123456789abcdeg", 16, lowercase_only));
+            assert!(!is_hex_len("0123456789abcdeG", 16, lowercase_only));
+            assert!(!is_hex_len("0123456789abcde-", 16, lowercase_only));
         }
     }
 }

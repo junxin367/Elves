@@ -47,6 +47,9 @@ valid:
   - 'fn parse_created(entry: &serde_json::Value) -> Option<u64> { elves_core::rfc3339_field_ms(entry, "created_at") }'
   - 'use elves_core::rfc3339_field_ms;'
   - 'fn rfc3339_field_ms_label() -> Option<u64> { None }'
+  - 'fn check_sha256(value: &str) -> bool { elves_core::is_hex_len(value, 64, true) }'
+  - 'use elves_core::is_hex_len;'
+  - 'fn is_hex_len_label() -> bool { false }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -99,3 +102,7 @@ invalid:
   - 'pub fn rfc3339_field_ms(entry: &serde_json::Value, field: &str) -> Option<u64> { None }'
   - 'fn entry_created_at_ms(entry: &serde_json::Value) -> u64 { 0 }'
   - 'fn entry_updated_ms(entry: &serde_json::Value) -> i64 { 0 }'
+  - 'fn is_hex_len(value: &str, len: usize, lowercase_only: bool) -> bool { false }'
+  - 'pub fn is_hex_len(value: &str, len: usize, lowercase_only: bool) -> bool { false }'
+  - 'fn valid_hash(value: &str) -> bool { false }'
+  - 'fn valid_owner_hash(value: &str) -> bool { false }'

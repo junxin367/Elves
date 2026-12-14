@@ -330,7 +330,7 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
             values.len() > 16
                 || values.iter().any(|s| {
                     s.as_str()
-                        .is_none_or(|s| s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit()))
+                        .is_none_or(|s| !elves_core::is_hex_len(s, 64, false))
                 })
                 || values
                     .iter()

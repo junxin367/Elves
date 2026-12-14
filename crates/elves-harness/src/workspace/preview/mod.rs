@@ -693,7 +693,7 @@ pub(crate) async fn read_value(
             && (w.representation.is_some() || w.page.is_some() || w.sheet.is_some())
         || w.version
             .as_ref()
-            .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .is_some_and(|s| !elves_core::is_hex_len(s, 64, false))
         || (w.direction.is_some()
             || w.offset.is_some()
             || w.page.is_some()

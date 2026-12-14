@@ -1615,12 +1615,9 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::new(400, "只能通过会话或项目标识读取变更"));
     }
     if let Some(revision) = object.get("ifRevision")
-        && !revision.as_str().is_some_and(|value| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+        && !revision
+            .as_str()
+            .is_some_and(|value| elves_core::is_hex_len(value, 64, true))
     {
         return Err(ApiError::new(400, "变更缓存版本无效"));
     }

@@ -309,7 +309,7 @@ pub(crate) fn is_cargo_test_executable(path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .and_then(|name| name.rsplit_once('-'))
         .map(|(_, hash)| hash)
-        .filter(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|hash| crate::is_hex_len(hash, 16, false))
     else {
         return false;
     };

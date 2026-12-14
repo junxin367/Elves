@@ -44,12 +44,6 @@ pub struct Resource {
 fn hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn valid_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
 fn valid_path(path: &str) -> bool {
     path == "/"
         || path.starts_with('/')
@@ -95,7 +89,9 @@ impl Manifest {
             "网页资源协议不兼容，请更新客户端"
         );
         ensure!(
-            valid_hash(&self.version) && !self.files.is_empty() && self.files.len() <= 512,
+            elves_core::is_hex_len(&self.version, 64, true)
+                && !self.files.is_empty()
+                && self.files.len() <= 512,
             "网页资源清单版本或数量无效"
         );
         let mut previous = "";
@@ -104,7 +100,7 @@ impl Manifest {
             ensure!(
                 valid_path(&file.path)
                     && file.path.as_str() > previous
-                    && valid_hash(&file.sha256)
+                    && elves_core::is_hex_len(&file.sha256, 64, true)
                     && file.size <= MAX_FILE as u64
                     && matches!(
                         file.content_type.as_str(),
@@ -489,7 +485,10 @@ fn valid_headers(headers: &str) -> bool {
 }
 
 fn remove_version(root: &Path, version: &str) -> anyhow::Result<()> {
-    ensure!(valid_hash(version), "缓存清理目标无效");
+    ensure!(
+        elves_core::is_hex_len(version, 64, true),
+        "缓存清理目标无效"
+    );
     let target = root.join(version);
     let info = std::fs::symlink_metadata(&target)?;
     ensure!(!info.file_type().is_symlink(), "缓存目录不能是链接");
@@ -569,11 +568,11 @@ impl ResourceCache {
         (value.schema == 1
             && value.origin == origin
             && valid_headers(&value.headers)
-            && (value.active == BUILTIN || valid_hash(&value.active))
+            && (value.active == BUILTIN || elves_core::is_hex_len(&value.active, 64, true))
             && value
                 .previous
                 .as_deref()
-                .is_none_or(|id| id == BUILTIN || valid_hash(id)))
+                .is_none_or(|id| id == BUILTIN || elves_core::is_hex_len(id, 64, true)))
         .then_some(value)
     }
     #[cfg(test)]
@@ -590,7 +589,10 @@ impl ResourceCache {
         if version == BUILTIN || version == self.builtin.manifest.version {
             return Ok(self.builtin.with_headers(headers));
         }
-        ensure!(valid_hash(version), "网页缓存版本无效");
+        ensure!(
+            elves_core::is_hex_len(version, 64, true),
+            "网页缓存版本无效"
+        );
         let root = self.origin_root(origin).join(version);
         let manifest = Manifest::parse(&read_limited(&root.join("manifest.json"), MAX_MANIFEST)?)?;
         ensure!(manifest.version == version, "网页缓存清单身份不匹配");
@@ -865,7 +867,9 @@ impl ResourceCache {
         // 只保留当前和上一份完整服务资源；内置包留在 EXE 中，更新失败仍可回退。
         for entry in std::fs::read_dir(&root)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if valid_hash(&name) && name != index.active && index.previous.as_deref() != Some(&name)
+            if elves_core::is_hex_len(&name, 64, true)
+                && name != index.active
+                && index.previous.as_deref() != Some(&name)
             {
                 let _ = remove_version(&root, &name);
             }
