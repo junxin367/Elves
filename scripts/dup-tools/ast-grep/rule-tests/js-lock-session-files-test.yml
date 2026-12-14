@@ -1,0 +1,13 @@
+id: js-lock-session-files
+valid:
+  - 'import { isValidWorkspaceFileList } from "./session-files.js";'
+  - 'isValidWorkspaceFileList(value.files);'
+  - 'const helper = { isValidWorkspaceFileList(files) { return Array.isArray(files); } };'
+  - 'function isValidWorkspaceFileListItem(file) { return Boolean(file); }'
+  - 'export { isValidWorkspaceFileListItem } from "./other.js";'
+invalid:
+  - 'function isValidWorkspaceFileList(files) { return Array.isArray(files); }'
+  - 'export const isValidWorkspaceFileList = files => Array.isArray(files);'
+  - 'export { isValidWorkspaceFileList } from "./session-files.js";'
+  - 'export { checkFiles as isValidWorkspaceFileList };'
+  - 'export { checkFiles as isValidWorkspaceFileList } from "./session-files.js";'

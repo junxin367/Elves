@@ -512,11 +512,26 @@ function isElementHiddenOrInert(node) {
   return false;
 }
 
-function getCardSubmitButton(card) {
-  const actions = card?.querySelector?.(".question-actions");
+export function findQuestionSubmitButton(actions, existingNext = actions?.querySelector?.(".approval-step-next-btn") || null) {
   if (!actions?.children) return null;
-  const existingNext = actions.querySelector?.(".approval-step-next-btn");
   return [...actions.children].find(node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary"))) || null;
+}
+
+export function commitApprovalQuestionStep(state, stepMeta, rawNextStep, rerenderActive) {
+  clearQuestionAutoAdvance(state);
+  const next = Math.max(0, Math.min(stepMeta.stepTotal - 1, rawNextStep));
+  state.questionSteps.set(state.activeRequestKey, next);
+  rerenderActive();
+  return next;
+}
+
+export function activateApprovalRequestIndex(state, requestCards, rawNextIndex, rerenderActive) {
+  clearQuestionAutoAdvance(state);
+  const next = Math.max(0, Math.min(requestCards.length - 1, rawNextIndex));
+  state.activeRequestIndex = next;
+  state.activeRequestKey = stableCardKey(requestCards[next], next);
+  rerenderActive();
+  return next;
 }
 
 function hasActiveModalOverlay() {
@@ -571,7 +586,7 @@ function syncQuestionProgressAndStatus(card, state, requestKey, request) {
   if (activeReqPill) {
     activeReqPill.classList?.toggle?.("is-done", isRequestCardCompleted(card));
   }
-  const submitBtn = getCardSubmitButton(card);
+  const submitBtn = findQuestionSubmitButton(card?.querySelector?.(".question-actions"));
   const submitting = isQuestionCardSubmitting(card, request, submitBtn);
   syncQuestionFooterUnansweredHint(card, fields, stepIndex, {
     isLast: stepTotal > 1 && stepIndex >= stepTotal - 1,
@@ -634,7 +649,7 @@ function scheduleQuestionAutoAdvance(card, ctx, stepIndex) {
     const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
     const curStep = state.questionSteps.get(expectedKey) ?? 0;
     if (curStep !== expectedStep || curStep >= fields.length - 1) return;
-    if (isQuestionCardSubmitting(card, null, getCardSubmitButton(card))) return;
+    if (isQuestionCardSubmitting(card, null, findQuestionSubmitButton(card?.querySelector?.(".question-actions")))) return;
     const activeField = fields[curStep];
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     if (activeEl && isTextInputControl(activeEl) && activeField?.contains?.(activeEl)) return;
@@ -704,7 +719,7 @@ function bindQuestionAutoAdvance(card) {
     if (fields.length <= 1) return;
     const curStep = state.questionSteps.get(requestKey) ?? 0;
     if (curStep < 0 || curStep >= fields.length - 1) return;
-    if (isQuestionCardSubmitting(card, null, getCardSubmitButton(card))) {
+    if (isQuestionCardSubmitting(card, null, findQuestionSubmitButton(card?.querySelector?.(".question-actions")))) {
       clearQuestionAutoAdvance(state);
       return;
     }
@@ -790,7 +805,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
   const actions = card.querySelector(".question-actions");
   if (actions) {
     const existingNext = actions.querySelector(".approval-step-next-btn");
-    const submitBtn = [...actions.children].find(node => node !== existingNext && (node.type === "submit" || node.classList?.contains("ui-button--primary")));
+    const submitBtn = findQuestionSubmitButton(actions, existingNext);
     const submitting = isQuestionCardSubmitting(card, request, submitBtn);
     const isLast = stepIndex >= stepTotal - 1;
     if (isLast || submitting) {
@@ -1120,7 +1135,7 @@ export function renderCompactApprovalDeck(root, state, requestCards, list, { onF
       state.autoAdvanceStepIndex === stepMeta.stepIndex &&
       stepMeta.stepTotal > 1 &&
       stepMeta.stepIndex < stepMeta.stepTotal - 1 &&
-      !isQuestionCardSubmitting(activeCard, activeRequest, getCardSubmitButton(activeCard));
+      !isQuestionCardSubmitting(activeCard, activeRequest, findQuestionSubmitButton(activeCard?.querySelector?.(".question-actions")));
     if (!stillValid) clearQuestionAutoAdvance(state);
   }
 
@@ -1136,35 +1151,13 @@ export function renderCompactApprovalDeck(root, state, requestCards, list, { onF
     isQuestion,
     stepIndex: stepMeta.stepIndex,
     stepTotal: stepMeta.stepTotal,
-    onStep: delta => {
-      clearQuestionAutoAdvance(state);
-      const next = Math.max(0, Math.min(stepMeta.stepTotal - 1, stepMeta.stepIndex + delta));
-      state.questionSteps.set(state.activeRequestKey, next);
-      rerenderActive();
-    },
-    onStepJump: targetStep => {
-      clearQuestionAutoAdvance(state);
-      const next = Math.max(0, Math.min(stepMeta.stepTotal - 1, Number(targetStep) || 0));
-      state.questionSteps.set(state.activeRequestKey, next);
-      rerenderActive();
-    },
+    onStep: delta => commitApprovalQuestionStep(state, stepMeta, stepMeta.stepIndex + delta, rerenderActive),
+    onStepJump: targetStep => commitApprovalQuestionStep(state, stepMeta, Number(targetStep) || 0, rerenderActive),
     requestIndex: activeIndex,
     requestTotal: requestCards.length,
     requestCards,
-    onRequestNav: delta => {
-      clearQuestionAutoAdvance(state);
-      const next = Math.max(0, Math.min(requestCards.length - 1, activeIndex + delta));
-      state.activeRequestIndex = next;
-      state.activeRequestKey = stableCardKey(requestCards[next], next);
-      rerenderActive();
-    },
-    onRequestJump: targetReq => {
-      clearQuestionAutoAdvance(state);
-      const next = Math.max(0, Math.min(requestCards.length - 1, Number(targetReq) || 0));
-      state.activeRequestIndex = next;
-      state.activeRequestKey = stableCardKey(requestCards[next], next);
-      rerenderActive();
-    },
+    onRequestNav: delta => activateApprovalRequestIndex(state, requestCards, activeIndex + delta, rerenderActive),
+    onRequestJump: targetReq => activateApprovalRequestIndex(state, requestCards, Number(targetReq) || 0, rerenderActive),
   });
 
   if (state.expandedInner.firstElementChild !== activeCard || state.expandedInner.childElementCount !== 1) {

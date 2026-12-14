@@ -1,7 +1,9 @@
 id: js-lock-messages-media
 valid:
-  - 'import { bindGuardedClick } from "./media.js";'
+  - 'import { applySettledPendingFileReferences, bindGuardedClick, runWithStableMessageLayout } from "./media.js";'
   - 'bindGuardedClick(node, () => {});'
+  - 'runWithStableMessageLayout(root, pane, change);'
+  - 'applySettledPendingFileReferences(work, { allowDetached: true });'
   - 'const helper = { bindGuardedClick(el, fn) {} };'
   - 'function bindGuardedClickOnce(el, fn) {}'
   - 'export { bindGuardedClickOnce } from "./other.js";'
@@ -11,3 +13,7 @@ invalid:
   - 'export { bindGuardedClick } from "./media.js";'
   - 'export { bindClick as bindGuardedClick };'
   - 'export { bindClick as bindGuardedClick } from "./media.js";'
+  - 'function runWithStableMessageLayout(root, pane, change) {}'
+  - 'export const applySettledPendingFileReferences = (work, opts) => {};'
+  - 'export { runWithStableMessageLayout } from "./media.js";'
+  - 'export { settleAll as applySettledPendingFileReferences };'

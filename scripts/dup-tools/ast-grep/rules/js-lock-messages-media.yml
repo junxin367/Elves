@@ -1,4 +1,4 @@
-# ARCH-R45：带 6px 位移与非折叠选区防误触守卫的点击事件绑定辅助，唯一实现位于 assets/harness/features/messages/media.js。
+# ARCH-R45：消息媒体与待定引用公共辅助（防误触点击守卫、稳定布局包裹与批量定态），唯一实现位于 assets/harness/features/messages/media.js。
 id: js-lock-messages-media
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^bindGuardedClick$
+        regex: ^(applySettledPendingFileReferences|bindGuardedClick|runWithStableMessageLayout)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^bindGuardedClick$
+        regex: ^(applySettledPendingFileReferences|bindGuardedClick|runWithStableMessageLayout)$

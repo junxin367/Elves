@@ -141,6 +141,21 @@ async function refreshMessageImageAsset(owner) {
       ?.remoteImages?.find(asset => asset.source === owner.source) || null
   );
 }
+export function runWithStableMessageLayout(scrollRoot, pane, change) {
+  withStableMessageLayout(scrollRoot, change, {
+    follow: pane ? pane.state.followMessages && !pane.composerScroll?.collapsed : readMainSessionState().followMessages && !composerScroll?.collapsed,
+    // 图片落定或待定引用升级改写 .messages.scrollTop / 收缩缓冲时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
+    onScrollChange: (node, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta),
+  });
+  if (pane) {
+    pane.setHistoryScrollTop?.(scrollRoot.scrollTop);
+    pane.updateScrollControl?.();
+  } else {
+    getMainConversationPane()?.setHistoryScrollTop?.(scrollRoot.scrollTop);
+    updateScrollControl();
+  }
+}
+
 function bindMessageImages(node, mediaVersion = 0) {
   for (const image of node.querySelectorAll(".message-image")) {
     if (mediaVersion > (image.messageImageMediaVersion || 0)) image.messageImageMediaVersion = mediaVersion;
@@ -153,18 +168,7 @@ function bindMessageImages(node, mediaVersion = 0) {
       const root = pane ? pane.refs?.messages : $("#messages");
       const visibleRoot = !!(root?.isConnected && image.isConnected && root.contains(image) && (!pane || pane.visible) && root.clientHeight > 0);
       if (visibleRoot) {
-        withStableMessageLayout(root, change, {
-          follow: pane ? pane.state.followMessages && !pane.composerScroll?.collapsed : readMainSessionState().followMessages && !composerScroll?.collapsed,
-          // 图片落定改写 .messages.scrollTop 或收缩缓冲时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
-          onScrollChange: (node, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta),
-        });
-        if (pane) {
-          pane.setHistoryScrollTop?.(root.scrollTop);
-          pane.updateScrollControl?.();
-        } else {
-          getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-          updateScrollControl();
-        }
+        runWithStableMessageLayout(root, pane, change);
       } else change();
     };
     image.onload = () => updateLayout(() => settleMessageImage(image));
@@ -461,6 +465,22 @@ function isPositiveSettledVerdict(verdict) {
   return verdict === true || (verdict !== null && typeof verdict === "object" && verdict.exists === true);
 }
 
+export function applySettledPendingFileReferences(work, { allowDetached = false } = {}) {
+  const mentionContainers = new Set();
+  for (const entry of work) {
+    const mentionParent = entry.el.dataset?.pendingFileMention === "true" ? entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode : null;
+    const settled = settlePendingFileReference(entry.el, entry.verdict, {
+      ...entry.fileActions,
+      ...(allowDetached ? { allowDetached: true } : {}),
+      onUnresolvedFileMention: bindUnresolvedFileMentionNode,
+    });
+    if (settled && mentionParent) mentionContainers.add(mentionParent);
+  }
+  for (const container of mentionContainers) {
+    enhanceMessageFileMentions(container);
+  }
+}
+
 function flushScheduledPendingSettles(scrollKey) {
   const bucket = scheduledPendingSettles.get(scrollKey);
   if (!bucket) return;
@@ -476,20 +496,7 @@ function flushScheduledPendingSettles(scrollKey) {
     work.push(entry);
   }
   if (!work.length) return;
-  const apply = () => {
-    const mentionContainers = new Set();
-    for (const entry of work) {
-      const mentionParent = entry.el.dataset?.pendingFileMention === "true" ? entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode : null;
-      const settled = settlePendingFileReference(entry.el, entry.verdict, {
-        ...entry.fileActions,
-        onUnresolvedFileMention: bindUnresolvedFileMentionNode,
-      });
-      if (settled && mentionParent) mentionContainers.add(mentionParent);
-    }
-    for (const container of mentionContainers) {
-      enhanceMessageFileMentions(container);
-    }
-  };
+  const apply = () => applySettledPendingFileReferences(work, { allowDetached: false });
   const hasScrollUpgrade = !!(
     scrollRoot?.isConnected &&
     (!pane || pane.visible) &&
@@ -497,17 +504,7 @@ function flushScheduledPendingSettles(scrollKey) {
     work.some(entry => isPositiveSettledVerdict(entry.verdict) && scrollRoot.contains(entry.el))
   );
   if (hasScrollUpgrade) {
-    withStableMessageLayout(scrollRoot, apply, {
-      follow: pane ? pane.state.followMessages && !pane.composerScroll?.collapsed : readMainSessionState().followMessages && !composerScroll?.collapsed,
-      onScrollChange: (root, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop, meta),
-    });
-    if (pane) {
-      pane.setHistoryScrollTop?.(scrollRoot.scrollTop);
-      pane.updateScrollControl?.();
-    } else {
-      getMainConversationPane()?.setHistoryScrollTop?.(scrollRoot.scrollTop);
-      updateScrollControl();
-    }
+    runWithStableMessageLayout(scrollRoot, pane, apply);
   } else {
     apply();
   }
@@ -526,19 +523,7 @@ function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = 
   if (!work.length) return;
   if (immediate) {
     // 同步命中缓存分支（含尚未挂载进 document 的新块/气泡）：直接就地定态，避免先落 pending 再异步闪烁。
-    const mentionContainers = new Set();
-    for (const entry of work) {
-      const mentionParent = entry.el.dataset?.pendingFileMention === "true" ? entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode : null;
-      const settled = settlePendingFileReference(entry.el, entry.verdict, {
-        ...entry.fileActions,
-        allowDetached: true,
-        onUnresolvedFileMention: bindUnresolvedFileMentionNode,
-      });
-      if (settled && mentionParent) mentionContainers.add(mentionParent);
-    }
-    for (const container of mentionContainers) {
-      enhanceMessageFileMentions(container);
-    }
+    applySettledPendingFileReferences(work, { allowDetached: true });
     return;
   }
   for (const entry of work) {

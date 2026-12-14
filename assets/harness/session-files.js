@@ -91,6 +91,15 @@ export function createWorkspaceLocation(initialPath = "") {
 const parentPath = path => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const fileName = path => path.replaceAll("\\", "/").split("/").at(-1) || "文件";
 const revisionValid = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+export function isValidWorkspaceFileList(files) {
+  return (
+    Array.isArray(files) &&
+    files.length <= 2000 &&
+    files.every(
+      file => Boolean(file) && typeof file.name === "string" && typeof file.path === "string" && ["directory", "file", "unsupported"].includes(file.kind),
+    )
+  );
+}
 // 用户要求文件与变更预览支持 ICO 图标；允许后端返回的 image/x-icon data URL。
 const imageValid = value =>
   typeof value === "string" && /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=]+$/u.test(value);
@@ -1406,12 +1415,7 @@ export function mountSessionFiles({
       if (
         typeof value.path !== "string" ||
         typeof value.truncated !== "boolean" ||
-        (kind === "files" &&
-          (!Array.isArray(value.files) ||
-            value.files.length > 2000 ||
-            value.files.some(
-              file => !file || typeof file.name !== "string" || typeof file.path !== "string" || !["directory", "file", "unsupported"].includes(file.kind),
-            ))) ||
+        (kind === "files" && !isValidWorkspaceFileList(value.files)) ||
         (kind === "file" &&
           (!(
             ["text", "image", "binary", "unsupported", "spreadsheet", "document", "directory"].includes(value.kind) ||
@@ -1429,12 +1433,7 @@ export function mountSessionFiles({
                 !Array.isArray(value.paging.names) ||
                 value.paging.names.length > 20 ||
                 value.paging.names.some(n => typeof n !== "string" || n.length > 512))) ||
-            (value.kind === "directory" &&
-              (!Array.isArray(value.files) ||
-                value.files.length > 2000 ||
-                value.files.some(
-                  file => !file || typeof file.name !== "string" || typeof file.path !== "string" || !["directory", "file", "unsupported"].includes(file.kind),
-                ))) ||
+            (value.kind === "directory" && !isValidWorkspaceFileList(value.files)) ||
             (value.kind === "text" && (typeof value.text !== "string" || value.text.length > 4 * 1024 * 1024)) ||
             (["spreadsheet", "document"].includes(value.kind) && !validRichFilePreview(value)) ||
             (value.kind === "image" && !imageValid(value.dataUrl))))

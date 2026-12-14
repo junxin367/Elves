@@ -1602,3 +1602,287 @@ test("[ARCH-R45 单元测试] validFileMentionSelection 边界与非法输入", 
   assert.equal(validFileMentionSelection(atLimit), true);
   assert.equal(validFileMentionSelection([...atLimit, { path: "src/extra.js" }]), false);
 });
+
+test("[ARCH-R45 单元测试] session-files.js::isValidWorkspaceFileList 覆盖类型、长度上限与条目字段校验", async () => {
+  const dom = createMiniDom();
+  const globals = createMiniDomGlobals(dom);
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { isValidWorkspaceFileList } = await loader.importModule("session-files.js");
+      assert.equal(isValidWorkspaceFileList(null), false);
+      assert.equal(isValidWorkspaceFileList(undefined), false);
+      assert.equal(isValidWorkspaceFileList({}), false);
+      assert.equal(isValidWorkspaceFileList("files"), false);
+      assert.equal(isValidWorkspaceFileList([]), true);
+      assert.equal(
+        isValidWorkspaceFileList([
+          { name: "src", path: "src", kind: "directory" },
+          { name: "app.js", path: "src/app.js", kind: "file" },
+          { name: "link", path: "src/link", kind: "unsupported" },
+        ]),
+        true,
+      );
+
+      // 长度边界：2000 放行，2001 拒绝
+      const exactLimit = Array.from({ length: 2000 }, (_, idx) => ({ name: `f${idx}`, path: `f${idx}`, kind: "file" }));
+      assert.equal(isValidWorkspaceFileList(exactLimit), true);
+      assert.equal(isValidWorkspaceFileList([...exactLimit, { name: "extra", path: "extra", kind: "file" }]), false);
+
+      // 非法条目与缺失字段拒绝
+      assert.equal(isValidWorkspaceFileList([null]), false);
+      assert.equal(isValidWorkspaceFileList([{ name: 123, path: "a", kind: "file" }]), false);
+      assert.equal(isValidWorkspaceFileList([{ name: "a", path: null, kind: "file" }]), false);
+      assert.equal(isValidWorkspaceFileList([{ name: "a", path: "a", kind: "symlink" }]), false);
+    },
+    { globals },
+  );
+});
+
+test("[ARCH-R45 单元测试] approval-deck-render.js::findQuestionSubmitButton / commitApprovalQuestionStep / activateApprovalRequestIndex", async () => {
+  const { activateApprovalRequestIndex, commitApprovalQuestionStep, findQuestionSubmitButton } = await import(
+    "../assets/harness/features/approval-deck-render.js"
+  );
+
+  // 1) findQuestionSubmitButton：跳过 .approval-step-next-btn，命中 submit 或 primary 按钮
+  assert.equal(findQuestionSubmitButton(null), null);
+  assert.equal(findQuestionSubmitButton({}), null);
+  const nextBtn = { type: "button", classList: new Set(["ui-button--primary", "approval-step-next-btn"]) };
+  nextBtn.classList.contains = cls => nextBtn.classList.has(cls);
+  const submitBtn = { type: "submit", classList: new Set(["ui-button"]) };
+  submitBtn.classList.contains = cls => submitBtn.classList.has(cls);
+  const primaryBtn = { type: "button", classList: new Set(["ui-button--primary"]) };
+  primaryBtn.classList.contains = cls => primaryBtn.classList.has(cls);
+  const plainBtn = { type: "button", classList: new Set(["ui-button"]) };
+  plainBtn.classList.contains = cls => plainBtn.classList.has(cls);
+
+  const actionsWithSubmit = {
+    children: [nextBtn, plainBtn, submitBtn],
+    querySelector: sel => (sel === ".approval-step-next-btn" ? nextBtn : null),
+  };
+  assert.equal(findQuestionSubmitButton(actionsWithSubmit), submitBtn);
+  assert.equal(findQuestionSubmitButton(actionsWithSubmit, nextBtn), submitBtn);
+  assert.equal(findQuestionSubmitButton({ children: [nextBtn, primaryBtn], querySelector: () => nextBtn }), primaryBtn);
+  assert.equal(findQuestionSubmitButton({ children: [nextBtn, plainBtn], querySelector: () => nextBtn }), null);
+
+  // 2) commitApprovalQuestionStep：清理自动跳题计时器、钳位步骤索引、写入 state.questionSteps 并重渲染
+  let rerenderCount = 0;
+  let cleanupCalled = 0;
+  const stepState = {
+    activeRequestKey: "req-1",
+    questionSteps: new Map([["req-1", 1]]),
+    autoAdvanceTimer: setTimeout(() => {}, 60_000),
+    autoAdvanceRaf: null,
+    autoAdvanceRequestKey: "req-1",
+    autoAdvanceStepIndex: 1,
+    autoAdvanceCard: null,
+    autoAdvanceDeadline: Date.now() + 3000,
+    autoAdvanceCleanup: () => {
+      cleanupCalled += 1;
+    },
+  };
+  assert.equal(
+    commitApprovalQuestionStep(stepState, { stepIndex: 1, stepTotal: 3 }, 9, () => {
+      rerenderCount += 1;
+    }),
+    2,
+  );
+  assert.equal(stepState.autoAdvanceTimer, null);
+  assert.equal(cleanupCalled, 1);
+  assert.equal(stepState.questionSteps.get("req-1"), 2);
+  assert.equal(rerenderCount, 1);
+  assert.equal(
+    commitApprovalQuestionStep(stepState, { stepIndex: 2, stepTotal: 3 }, -4, () => {
+      rerenderCount += 1;
+    }),
+    0,
+  );
+  assert.equal(stepState.questionSteps.get("req-1"), 0);
+  assert.equal(rerenderCount, 2);
+
+  // 3) activateApprovalRequestIndex：清理自动跳题计时器、钳位请求索引、同步 activeRequestKey 并重渲染
+  const cards = [{ remoteRequestKey: "remote-a" }, { remoteRequestKey: "remote-b" }, { dataset: {} }];
+  const reqState = {
+    activeRequestIndex: 0,
+    activeRequestKey: "remote-a",
+    autoAdvanceTimer: setTimeout(() => {}, 60_000),
+    autoAdvanceRaf: null,
+    autoAdvanceRequestKey: "remote-a",
+    autoAdvanceStepIndex: 0,
+    autoAdvanceCard: null,
+    autoAdvanceDeadline: 0,
+    autoAdvanceCleanup: null,
+  };
+  let reqRerenders = 0;
+  assert.equal(
+    activateApprovalRequestIndex(reqState, cards, 1, () => {
+      reqRerenders += 1;
+    }),
+    1,
+  );
+  assert.equal(reqState.autoAdvanceTimer, null);
+  assert.equal(reqState.activeRequestIndex, 1);
+  assert.equal(reqState.activeRequestKey, "remote-b");
+  assert.equal(reqRerenders, 1);
+  assert.equal(
+    activateApprovalRequestIndex(reqState, cards, 99, () => {
+      reqRerenders += 1;
+    }),
+    2,
+  );
+  assert.equal(reqState.activeRequestIndex, 2);
+  assert.equal(reqState.activeRequestKey, "2");
+  assert.equal(
+    activateApprovalRequestIndex(reqState, cards, -5, () => {
+      reqRerenders += 1;
+    }),
+    0,
+  );
+  assert.equal(reqState.activeRequestIndex, 0);
+  assert.equal(reqState.activeRequestKey, "remote-a");
+  assert.equal(reqRerenders, 3);
+});
+
+test("[ARCH-R45 单元测试] messages/media.js::runWithStableMessageLayout 与 applySettledPendingFileReferences", async () => {
+  const dom = createMiniDom();
+  const rawCreateTextNode = dom.document.createTextNode.bind(dom.document);
+  dom.document.createTextNode = text => {
+    const node = rawCreateTextNode(text);
+    node.classList = { contains: () => false };
+    return node;
+  };
+  dom.document.createTreeWalker = () => ({ nextNode: () => null });
+  const globals = { ...createMiniDomGlobals(dom), Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, NodeFilter: { SHOW_TEXT: 4 } };
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { applySettledPendingFileReferences, runWithStableMessageLayout } = await loader.importModule("features/messages/media.js");
+
+      // 1) runWithStableMessageLayout：pane 分支校验 follow、锚点回调与历史滚动同步
+      const scrollRoot = dom.makeEl("div", "messages");
+      scrollRoot.scrollHeight = 500;
+      scrollRoot.clientHeight = 200;
+      scrollRoot.scrollTop = 300;
+      dom.document.body.append(scrollRoot);
+
+      const anchorEvents = [];
+      const historyTops = [];
+      let scrollCtrlSyncs = 0;
+      const pane = {
+        state: { followMessages: true },
+        composerScroll: { collapsed: false },
+        widthAnchor: {
+          noteProgrammaticScroll(node, beforeTop, meta) {
+            anchorEvents.push({ node, beforeTop, meta });
+          },
+        },
+        setHistoryScrollTop(top) {
+          historyTops.push(top);
+        },
+        updateScrollControl() {
+          scrollCtrlSyncs += 1;
+        },
+      };
+      runWithStableMessageLayout(scrollRoot, pane, () => {
+        scrollRoot.scrollHeight = 620;
+      });
+      assert.equal(scrollRoot.scrollTop, 620, "贴底态下内容增高应跟随滚到底部");
+      assert.equal(anchorEvents.length, 1);
+      assert.equal(anchorEvents[0].beforeTop, 300);
+      assert.deepEqual(historyTops, [620]);
+      assert.equal(scrollCtrlSyncs, 1);
+
+      // composerScroll.collapsed=true 时不贴底跟随
+      pane.composerScroll.collapsed = true;
+      scrollRoot.scrollTop = 100;
+      runWithStableMessageLayout(scrollRoot, pane, () => {
+        scrollRoot.scrollHeight = 700;
+      });
+      assert.equal(scrollRoot.scrollTop, 100);
+      assert.equal(historyTops.at(-1), 100);
+      assert.equal(scrollCtrlSyncs, 2);
+
+      // pane=null 主面板分支正常执行 change
+      let mainChanged = false;
+      runWithStableMessageLayout(scrollRoot, null, () => {
+        mainChanged = true;
+      });
+      assert.equal(mainChanged, true);
+
+      // 2) applySettledPendingFileReferences：allowDetached=false 仅定态已挂载节点；allowDetached=true 支持未挂载节点
+      const connectedContainer = dom.makeEl("div", "markdown");
+      const connectedPending = dom.makeEl("span", "inline-file message-file-mention");
+      connectedPending.setAttribute("data-pending-file-path", "src/app.js");
+      connectedPending.setAttribute("data-pending-file-mention", "true");
+      connectedPending.setAttribute("data-file-mention-path", "src/app.js");
+      connectedContainer.append(connectedPending);
+      dom.document.body.append(connectedContainer);
+
+      const detachedContainer = dom.makeEl("div", "markdown");
+      const detachedPending = dom.makeEl("span", "inline-file message-file-mention");
+      detachedPending.setAttribute("data-pending-file-path", "src/missing.js");
+      detachedPending.setAttribute("data-pending-file-mention", "true");
+      detachedPending.setAttribute("data-file-mention-path", "src/missing.js");
+      detachedContainer.append(detachedPending);
+      detachedPending.isConnected = false;
+
+      applySettledPendingFileReferences(
+        [
+          { el: connectedPending, verdict: { exists: true, kind: "file" }, fileActions: { openFile: noop } },
+          { el: detachedPending, verdict: { exists: false }, fileActions: { openFile: noop } },
+        ],
+        { allowDetached: false },
+      );
+      const upgradedLink = connectedContainer.querySelector("a.message-file-mention");
+      assert.ok(upgradedLink, "已挂载待定提及节点在 allowDetached=false 下应升级为可点击链接");
+      assert.ok(upgradedLink.querySelector(".inline-file-icon"), "应由 enhanceMessageFileMentions 注入文件图标");
+      assert.ok(upgradedLink.querySelector(".inline-file-name"), "应由 enhanceMessageFileMentions 注入文件名");
+      assert.equal(detachedPending.hasAttribute("data-pending-file-path"), true, "未挂载节点在 allowDetached=false 下不得定态");
+
+      applySettledPendingFileReferences([{ el: detachedPending, verdict: { exists: false }, fileActions: { openFile: noop } }], { allowDetached: true });
+      assert.equal(detachedPending.hasAttribute("data-pending-file-path"), false, "未挂载节点在 allowDetached=true 下应就地定态");
+      assert.equal(detachedPending.dataset.fileMentionUnresolved, "true");
+      assert.equal(detachedPending.dataset.unresolvedFileMentionBound, "true");
+    },
+    { globals },
+  );
+});
+
+test("[ARCH-R45 单元测试] scheduled-tasks.js::renderScheduledTasksLoadError 清空节点、切换空舞台并绑定重试回调", async () => {
+  const dom = createMiniDom();
+  const globals = createMiniDomGlobals(dom);
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { renderScheduledTasksLoadError } = await loader.importModule("features/scheduled-tasks.js");
+      const taskNodes = new Map([["task-1", dom.makeEl("div")]]);
+      const emptyStages = [];
+      const list = dom.makeEl("section", "scheduled-list");
+      list.append(dom.makeEl("div", "stale-row"));
+      let retryCalls = 0;
+
+      renderScheduledTasksLoadError({
+        taskNodes,
+        setListEmptyStage: flag => emptyStages.push(flag),
+        list,
+        error: new Error("网络断开"),
+        onRetry: () => {
+          retryCalls += 1;
+        },
+      });
+
+      assert.equal(taskNodes.size, 0);
+      assert.deepEqual(emptyStages, [true]);
+      const block = list.querySelector(".scheduled-error");
+      assert.ok(block, "应渲染 scheduled-error 状态块");
+      assert.ok(block.textContent.includes("无法读取定时任务"));
+      assert.ok(block.textContent.includes("网络断开"));
+      const retryBtn = block.querySelector("button");
+      assert.ok(retryBtn, "错误状态块应包含重试按钮");
+      assert.equal(retryBtn.textContent.trim(), "重试");
+      retryBtn.dispatchEvent({ type: "click", preventDefault: noop, stopPropagation: noop });
+      assert.equal(retryCalls, 1);
+    },
+    { globals },
+  );
+});

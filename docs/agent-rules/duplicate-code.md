@@ -101,7 +101,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 输入区目标前缀剥离偏移量条目批量前移 | `js-lock-composer-view-model` | `assets/harness/features/composer/composer-view-model.js`：`shiftOffsetItems` |
 | 目标编辑弹窗输入框微任务聚焦与确认解除目标操作锁定 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput`、`confirmUnlockGoalEditPending` |
 | HTTP 辅助并发槽位释放与队列唤醒 | `js-lock-request-scheduler` | `assets/harness/core/request-scheduler.js`：`releaseAuxSlot` |
-| 行内标签指针 6px 位移与非折叠选区防误触点击守卫 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`bindGuardedClick` |
+| 行内标签指针 6px 位移防误触点击守卫、稳定消息布局执行器与待定文件引用批量定态 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`applySettledPendingFileReferences`、`bindGuardedClick`、`runWithStableMessageLayout` |
 | 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
 | 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
@@ -132,6 +132,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 实例 API 模型映射行 1m 后缀剥离与归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow` |
 | 会话面板回底实时流委托与不支持降级返回 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
 | 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
+| 工作区文件列表结构校验 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList` |
+| 审批面板提问提交按钮定位、步进提交与索引激活 | `js-lock-approval-deck-render` | `assets/harness/features/approval-deck-render.js`：`activateApprovalRequestIndex`、`commitApprovalQuestionStep`、`findQuestionSubmitButton`（同时锁定已删除旧名 `getCardSubmitButton` 防复活） |
+| 定时任务加载失败状态渲染 | `js-lock-scheduled-tasks` | `assets/harness/features/scheduled-tasks.js`：`renderScheduledTasksLoadError` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

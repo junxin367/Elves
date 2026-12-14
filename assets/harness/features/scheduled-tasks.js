@@ -422,6 +422,21 @@ function scheduledSelectTriggerContent(selected, fallbackLabel) {
   return [...(selected?.icon ? [icon(selected.icon)] : []), element("span", "select-label", selected?.label || fallbackLabel), icon("chevron")];
 }
 
+export function renderScheduledTasksLoadError({ taskNodes, setListEmptyStage, list, error, onRetry }) {
+  taskNodes.clear();
+  setListEmptyStage(true);
+  list.replaceChildren(
+    createStateBlock({
+      kind: "error",
+      density: "default",
+      title: "无法读取定时任务",
+      description: error.message,
+      actions: [{ label: "重试", variant: "primary", onClick: () => void onRetry() }],
+      className: "scheduled-error",
+    }).root,
+  );
+}
+
 export function mountScheduledTasksPage(root) {
   let disposed = false;
   let tasks = [];
@@ -2155,18 +2170,7 @@ export function mountScheduledTasksPage(root) {
     } catch (error) {
       if (disposed || epoch !== refreshEpoch) return;
       if (!silent && !hasLoaded) {
-        taskNodes.clear();
-        setListEmptyStage(true);
-        list.replaceChildren(
-          createStateBlock({
-            kind: "error",
-            density: "default",
-            title: "无法读取定时任务",
-            description: error.message,
-            actions: [{ label: "重试", variant: "primary", onClick: () => void refreshTasks() }],
-            className: "scheduled-error",
-          }).root,
-        );
+        renderScheduledTasksLoadError({ taskNodes, setListEmptyStage, list, error, onRetry: refreshTasks });
       } else {
         notice(error.message, true);
       }
@@ -2260,18 +2264,7 @@ export function mountScheduledTasksPage(root) {
         if (hasLoaded) {
           notice(error.message, true);
         } else {
-          taskNodes.clear();
-          setListEmptyStage(true);
-          list.replaceChildren(
-            createStateBlock({
-              kind: "error",
-              density: "default",
-              title: "无法读取定时任务",
-              description: error.message,
-              actions: [{ label: "重试", variant: "primary", onClick: () => void initialize() }],
-              className: "scheduled-error",
-            }).root,
-          );
+          renderScheduledTasksLoadError({ taskNodes, setListEmptyStage, list, error, onRetry: initialize });
         }
       }
     }
