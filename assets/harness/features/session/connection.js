@@ -37,6 +37,7 @@ import {
   connectionReconnecting,
   connectionRouteSignature,
   connectionRtt,
+  isCurrentConnectionContext,
   isNetworkOnline,
   networkAuthority,
   noteHttpNetworkReachable,
@@ -186,18 +187,14 @@ export function readConnectionSession(signal, recoveryObservation = undefined, {
   return request.promise;
 }
 export async function syncConnectionState(source = stream, { recoveryProbe = false, preserveGrace = false, reason = "route-change" } = {}) {
-  const deviceId = session?.device.id;
-  const nativeVersion = getNativeConnectionVersion(),
-    connectionVersion = connectionCycleVersion;
-  const pollVersion = connectionPollVersion;
+  const connectionContext = {
+    source,
+    deviceId: session?.device.id,
+    nativeVersion: getNativeConnectionVersion(),
+    connectionVersion: connectionCycleVersion,
+    pollVersion: connectionPollVersion,
+  };
   const requestNetworkGen = typeof networkAuthority === "object" && networkAuthority ? networkAuthority.generation : undefined;
-  const isCurrent = () =>
-    !getPageLeaving() &&
-    stream === source &&
-    session?.device.id === deviceId &&
-    nativeVersion === getNativeConnectionVersion() &&
-    connectionVersion === connectionCycleVersion &&
-    pollVersion === connectionPollVersion;
   let latest;
   try {
     latest = await readConnectionSession(undefined, undefined, { recoveryProbe });
@@ -207,7 +204,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
     const networkGenChanged =
       requestNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority && requestNetworkGen !== networkAuthority.generation;
     const abortedOrOfflineAfterGenChange = networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
-    if (!isCurrent() || abortedOrOfflineAfterGenChange) return false;
+    if (!isCurrentConnectionContext(connectionContext) || abortedOrOfflineAfterGenChange) return false;
     // 在线态切网（Wi-Fi↔5G 无 offline 事件）或已在宽限期内遇到单次探测失败时，
     // 先进入/维持软重连宽限态（由快探或到期统一判定），绝不直接打入硬离线。
     if (preserveGrace && getConnected() && typeof beginConnectionGrace === "function") {
@@ -220,7 +217,7 @@ export async function syncConnectionState(source = stream, { recoveryProbe = fal
     }
     throw error;
   }
-  if (!isCurrent()) return false;
+  if (!isCurrentConnectionContext(connectionContext)) return false;
   const effectiveNetworkGen =
     (typeof sessionRecoveryReads !== "undefined" ? sessionRecoveryReads.get(latest)?.networkGeneration : undefined) ?? requestNetworkGen;
   // 若本次 HTTP 请求真实发起后网络权威代次已切入离线（浏览器 window.offline 或原生断网），

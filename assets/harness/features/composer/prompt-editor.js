@@ -22,6 +22,7 @@ import { setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { formatFileMentionToken, normalizeFileMentionPath } from "./file-mentions.js";
+import { compareInlineAtoms } from "./composer-rules.js";
 import { formatInlineQuoteToken, isInlineQuoteCandidate } from "../quotes/model.js";
 import {
   buildDocFromParts,
@@ -702,16 +703,7 @@ export function composerPrompt(
       offset: Math.min(body.length, Math.max(0, Number.isFinite(quote?._offset) ? quote._offset : 0)),
     });
   }
-  ordered.sort((left, right) => {
-    if (left.offset !== right.offset) return left.offset - right.offset;
-    if (left.order != null && right.order != null) {
-      if (left.order !== right.order) return left.order - right.order;
-    } else if (left.kindOrder !== right.kindOrder) {
-      return left.kindOrder - right.kindOrder;
-    }
-    if (left.kindOrder !== right.kindOrder) return left.kindOrder - right.kindOrder;
-    return left.index - right.index;
-  });
+  ordered.sort(compareInlineAtoms);
   const countCodePoints = value => [...String(value || "")].length;
   let result = "",
     cursor = 0,

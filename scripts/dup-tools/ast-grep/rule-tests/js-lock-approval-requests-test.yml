@@ -1,0 +1,13 @@
+id: js-lock-approval-requests
+valid:
+  - 'import { refreshApprovalRequestView } from "./approval-requests.js";'
+  - 'refreshApprovalRequestView(threadId, onRefresh);'
+  - 'const helper = { refreshApprovalRequestView(id) {} };'
+  - 'function refreshApprovalRequestViews(ids) {}'
+  - 'export { refreshApprovalRequestViews } from "./other.js";'
+invalid:
+  - 'function refreshApprovalRequestView(id, onRefresh) {}'
+  - 'const refreshApprovalRequestView = (id, onRefresh) => {};'
+  - 'export { refreshApprovalRequestView } from "./approval-requests.js";'
+  - 'export { refreshApprovalRequestView };'
+  - 'export { refresh as refreshApprovalRequestView } from "./approval-requests.js";'

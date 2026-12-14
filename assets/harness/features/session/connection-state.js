@@ -449,3 +449,13 @@ export function recordRuntimeDiagnostic(name, fields = {}) {
     ...fields,
   });
 }
+export function isCurrentConnectionContext({ source, deviceId, nativeVersion, connectionVersion, pollVersion }) {
+  return (
+    !getPageLeaving() &&
+    stream === source &&
+    session?.device.id === deviceId &&
+    nativeVersion === getNativeConnectionVersion() &&
+    connectionVersion === connectionCycleVersion &&
+    pollVersion === connectionPollVersion
+  );
+}

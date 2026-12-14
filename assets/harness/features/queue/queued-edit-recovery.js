@@ -26,6 +26,7 @@ import {
   queuedEditFingerprint,
   queuedEdits,
   refreshQueuePaneComposer,
+  resolveQueuePaneThread,
   setQueuedEditCheckVersion,
 } from "./state.js";
 import { backendConnected, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
@@ -286,11 +287,11 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   const deviceId = session?.device.id,
     check = queuedEditChecks.get(editId);
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
-  const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
   const isBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || receiptActivityForThread(threadId)?.busy) : getBusy());
   const activeReceipt = () => (isSide ? receiptForPayload({ threadId }) : pending);
-  const targetOnline = backendConnected(activeThread() || threadId);
-  if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy() || activeThreadId() !== threadId || activeThread()?.id !== threadId)
+  const currentThread = resolveQueuePaneThread(pane, threadId);
+  const targetOnline = backendConnected(currentThread || threadId);
+  if (!check?.result?.canDismiss || !targetOnline || threadReadOnly(threadId) || isBusy() || activeThreadId() !== threadId || currentThread?.id !== threadId)
     return;
   const cur = activeReceipt();
   if (cur && (!queuedEditActions.has(cur.action) || cur.payload.editId !== editId || cur.payload.threadId !== threadId || cur.deviceId !== deviceId)) return;
@@ -300,7 +301,7 @@ async function dismissQueuedMessageEdit(threadId, editId, pane = null) {
   )
     return;
   const curAfter = activeReceipt();
-  const onlineAfter = backendConnected(activeThread() || threadId);
+  const onlineAfter = backendConnected(resolveQueuePaneThread(pane, threadId) || threadId);
   if (session?.device.id !== deviceId || activeThreadId() !== threadId || !onlineAfter || threadReadOnly(threadId) || isBusy()) return;
   if (
     curAfter &&

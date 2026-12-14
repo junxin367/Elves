@@ -41,7 +41,7 @@ import {
 } from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { sanitizeDisplayName } from "./composer-rules.js";
+import { compareInlineAtoms, sanitizeDisplayName } from "./composer-rules.js";
 import { goalComposerIcon } from "./skill-catalog.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
@@ -174,17 +174,6 @@ function createInlineAtomRecord(kind, kindOrder, item, index, sourceLength, rawS
     order: Number.isFinite(rawSource?._order) ? rawSource._order : null,
     offset: Math.min(sourceLength, Math.max(0, Number.isFinite(rawSource?._offset) ? rawSource._offset : 0)),
   };
-}
-
-function compareInlineAtoms(a, b) {
-  if (a.offset !== b.offset) return a.offset - b.offset;
-  if (a.order != null && b.order != null) {
-    if (a.order !== b.order) return a.order - b.order;
-  } else if (a.kindOrder !== b.kindOrder) {
-    return a.kindOrder - b.kindOrder;
-  }
-  if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
-  return a.index - b.index;
 }
 
 function createFileMentionIconElement(isDir) {
@@ -321,10 +310,7 @@ export const promptSchema = new Schema({
         backend: { default: "" },
       },
       leafText(node) {
-        if ((isCommandSkillPath(node.attrs.path) || node.attrs.backend === "claude" || node.attrs.backend === "antigravity") && node.attrs.name) {
-          return `/${node.attrs.name}`;
-        }
-        return pmSkillVisibleName(node.attrs);
+        return degradedSkillText(node.attrs);
       },
       parseDOM: [
         {
@@ -1059,7 +1045,7 @@ function skillNodeAllowed(node, skillsAllowed, backend) {
   }
   return skillPathAllowedForBackend(rawPath, backend);
 }
-function degradedSkillText(attrs) {
+export function degradedSkillText(attrs) {
   if ((isCommandSkillPath(attrs?.path) || attrs?.backend === "claude" || attrs?.backend === "antigravity") && attrs?.name) {
     return `/${attrs.name}`;
   }
@@ -1313,30 +1299,22 @@ function createDecorationPlugin(getPlaceholder) {
 }
 
 // 原子节点整块删除与 Home/End 行首尾边界导航插件（对齐 Codex App FoiH + NoA4 水平原子删除）。
-function deleteAtomicBeforeCaret(state, dispatch) {
-  const { selection } = state;
-  if (!selection.empty) return false;
-  const { $from } = selection;
-  const before = $from.nodeBefore;
-  if (!isAtomNode(before)) return false;
-  if (dispatch) {
-    const tr = closeHistory(state.tr).delete($from.pos - before.nodeSize, $from.pos);
-    dispatch(tr);
-  }
-  return true;
-}
-
-function deleteAtomicAfterCaret(state, dispatch) {
-  const { selection } = state;
-  if (!selection.empty) return false;
-  const { $from } = selection;
-  const after = $from.nodeAfter;
-  if (!isAtomNode(after)) return false;
-  if (dispatch) {
-    const tr = closeHistory(state.tr).delete($from.pos, $from.pos + after.nodeSize);
-    dispatch(tr);
-  }
-  return true;
+export function deleteAtomicNearCaret(direction) {
+  const after = direction === "after";
+  return (state, dispatch) => {
+    const { selection } = state;
+    if (!selection.empty) return false;
+    const { $from } = selection;
+    const target = after ? $from.nodeAfter : $from.nodeBefore;
+    if (!isAtomNode(target)) return false;
+    if (dispatch) {
+      const from = after ? $from.pos : $from.pos - target.nodeSize;
+      const to = after ? $from.pos + target.nodeSize : $from.pos;
+      const tr = closeHistory(state.tr).delete(from, to);
+      dispatch(tr);
+    }
+    return true;
+  };
 }
 
 function moveLineBoundary(toEnd, extend) {
@@ -1423,8 +1401,8 @@ function buildPlugins(hooks) {
     createDecorationPlugin(() => hooks.getPlaceholder()),
     createFileMentionDisambiguationPlugin(hooks),
     keymap({
-      Backspace: chainCommands(deleteSelection, deleteAtomicBeforeCaret, joinBackward),
-      Delete: chainCommands(deleteSelection, deleteAtomicAfterCaret, joinForward),
+      Backspace: chainCommands(deleteSelection, deleteAtomicNearCaret("before"), joinBackward),
+      Delete: chainCommands(deleteSelection, deleteAtomicNearCaret("after"), joinForward),
       Home: moveLineBoundary(false, false),
       "Shift-Home": moveLineBoundary(false, true),
       End: moveLineBoundary(true, false),

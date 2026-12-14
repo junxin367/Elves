@@ -338,3 +338,9 @@ export function completedItem(item) {
     ["completed", "failed", "interrupted"].includes(item?.status)
   );
 }
+export function clearPendingSteeringFlag(entry) {
+  if (entry?.pendingSteering !== true) return entry;
+  const settled = { ...entry };
+  delete settled.pendingSteering;
+  return settled;
+}

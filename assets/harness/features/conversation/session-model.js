@@ -1145,7 +1145,7 @@ export function isQueueMessageUnconfirmed(message) {
  * @param {QueueMessageRecord | null | undefined} message
  * @returns {string | null}
  */
-function visibleQueueMessageKey(message) {
+export function visibleQueueMessageKey(message) {
   return message?.clientUserMessageId ?? message?.submissionOptions?.clientUserMessageId ?? (!message?.serverQueuedMessageId ? (message?.id ?? null) : null);
 }
 
@@ -1427,4 +1427,21 @@ export function createPaneThreadUnreadControls({ state, isDisposed, currentThrea
     markThreadReadLocally: (options = {}) => setThreadUnreadLocally(false, options),
     markThreadUnreadLocally: (options = {}) => setThreadUnreadLocally(true, options),
   };
+}
+
+/**
+ * @param {{ messageVersion: number, claudeOrderVersion: number, turnVersions: Map<string, number>, itemVersions: Map<string, number>, turnFieldVersions: Map<string, number> }} state
+ * @param {{ touchedTurns?: Set<string> | null, touchedItems?: Set<string> | null, touchedFields?: Set<string> | null }} [touched]
+ * @returns {boolean}
+ */
+export function bumpStateTouchedVersions(state, { touchedTurns = null, touchedItems = null, touchedFields = null } = {}) {
+  if (!touchedTurns?.size && !touchedItems?.size && !touchedFields?.size) return false;
+  const nextVer = ++state.messageVersion;
+  for (const id of touchedTurns || []) state.turnVersions.set(id, nextVer);
+  for (const key of touchedItems || []) state.itemVersions.set(key, nextVer);
+  for (const key of touchedFields || []) {
+    state.turnFieldVersions.set(key, nextVer);
+    if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
+  }
+  return true;
 }

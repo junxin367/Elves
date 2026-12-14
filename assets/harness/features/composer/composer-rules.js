@@ -1818,3 +1818,14 @@ export function shouldResetComposerModelChoice(payload, choice, { allowModelRese
   if (choice.version !== currentVersion) return false;
   return backend === "claude" || backend === "antigravity";
 }
+
+export function compareInlineAtoms(a, b) {
+  if (a.offset !== b.offset) return a.offset - b.offset;
+  if (a.order != null && b.order != null) {
+    if (a.order !== b.order) return a.order - b.order;
+  } else if (a.kindOrder !== b.kindOrder) {
+    return a.kindOrder - b.kindOrder;
+  }
+  if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+  return a.index - b.index;
+}

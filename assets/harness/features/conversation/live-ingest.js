@@ -4,7 +4,7 @@
 
 import { isActiveStatusType, statusTypeOf } from "../../session-status.js";
 import { blockingRequestState } from "../approval-state.js";
-import { completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
+import { clearPendingSteeringFlag, completedItem, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage } from "./history-state.js";
 import { getLiveThreadStore, isLiveStoreActive, pruneLiveThreadStores, putLiveThreadStore, touchLiveThreadStore } from "./live-store.js";
 import {
   applySideIdleReleasedToThread,
@@ -626,12 +626,7 @@ export function ingestBackgroundThreadEvent(
     Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
     if (method === "turn/completed") {
       // 轮次结束时统一清除任何残留待生效引导标记，保证历史终态轮次不再保留底部待生效态。
-      turn.items = (turn.items || []).map(entry => {
-        if (entry?.pendingSteering !== true) return entry;
-        const settled = { ...entry };
-        delete settled.pendingSteering;
-        return settled;
-      });
+      turn.items = (turn.items || []).map(clearPendingSteeringFlag);
     }
     if (preservedTerminalError) {
       turn.error = preservedTerminalError;

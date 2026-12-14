@@ -1,4 +1,4 @@
-# ARCH-R45：队列面板输入框刷新辅助，唯一实现位于 assets/harness/features/queue/state.js（防复活旧名 refreshPane）。
+# ARCH-R45：队列面板输入框刷新与当前线程读取辅助，唯一实现位于 assets/harness/features/queue/state.js（防复活旧名 refreshPane）。
 id: js-lock-queue-state
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(refreshQueuePaneComposer|refreshPane)$
+        regex: ^(refreshQueuePaneComposer|refreshPane|resolveQueuePaneThread)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(refreshQueuePaneComposer|refreshPane)$
+        regex: ^(refreshQueuePaneComposer|refreshPane|resolveQueuePaneThread)$

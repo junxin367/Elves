@@ -1,8 +1,8 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
-import { sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
-import { applyThreadSettingsUpdate } from "../../assets/harness/features/conversation/session-model.js";
+import { compareInlineAtoms, sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
+import { applyThreadSettingsUpdate, bumpStateTouchedVersions, visibleQueueMessageKey } from "../../assets/harness/features/conversation/session-model.js";
 import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import {
@@ -266,6 +266,7 @@ const modules = {
       submitAsyncQuestion: asyncNoop,
       applyBlockingRequestsSnapshot: noop,
       invalidateBlockingRequests: noop,
+      refreshApprovalRequestView: noop,
       submitBlockingRequest: asyncNoop,
     }),
   ],
@@ -339,6 +340,7 @@ const modules = {
       supportsSessionGoalComposer: () => false,
       isMacShortcutPlatform: () => false,
       normalizeSessionSendMode: v => v || "queue",
+      compareInlineAtoms,
       sanitizeDisplayName,
       scoreSlashCandidate: () => 0,
     }),
@@ -590,7 +592,10 @@ const modules = {
       updateComposerPermissions: noop,
     }),
   ],
-  promptEditHistory: ["features/composer/prompt-edit-history.js", () => ({ configurePromptEditor: noop })],
+  promptEditHistory: [
+    "features/composer/prompt-edit-history.js",
+    () => ({ configurePromptEditor: noop, resetPromptHistoryForScope: (_prompt, _cur, next) => next }),
+  ],
   promptEditor: [
     "features/composer/prompt-editor.js",
     () => ({
@@ -696,6 +701,8 @@ const modules = {
       createFileMentionChipElement: noop,
       createInlineQuoteChipElement: noop,
       createSkillChipElement: noop,
+      degradedSkillText: () => "",
+      deleteAtomicNearCaret: () => () => false,
       destroyProseMirrorPrompt: noop,
       docToPlainText: () => "",
       docTokenPlacements: () => [],
@@ -873,6 +880,12 @@ const modules = {
   historyState: [
     "features/conversation/history-state.js",
     () => ({
+      clearPendingSteeringFlag: entry => {
+        if (entry?.pendingSteering !== true) return entry;
+        const settled = { ...entry };
+        delete settled.pendingSteering;
+        return settled;
+      },
       clearThreadInlineError: noop,
       setRecentHistoryPage: noop,
       visibleMessageAnchor: () => null,
@@ -1007,10 +1020,12 @@ const modules = {
     () => ({
       createPaneThreadUnreadControls: () => ({ markThreadReadLocally: () => false, markThreadUnreadLocally: () => false }),
       applyThreadSettingsUpdate,
+      bumpStateTouchedVersions,
       isVersionedQueueSnapshot: () => false,
       isSessionMissing: () => false,
       resolveSessionComposerMode: () => ({ mode: "idle" }),
       evaluateQueueSnapshot: () => null,
+      visibleQueueMessageKey,
     }),
   ],
   streamPacer: [
@@ -1378,6 +1393,8 @@ const modules = {
       queuedEditContainsMessage: () => false,
       queuedEditAttachmentKeys: () => [],
       refreshQueuePaneComposer: noop,
+      resolveQueuePaneThread: (pane = null, threadId = null) =>
+        pane && !pane.primaryMain ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : null,
       sameQueueOrder: () => true,
     }),
   ],
@@ -1503,6 +1520,7 @@ const modules = {
       connectionReconnecting: false,
       setConnectionWasReconnectingBeforeHide: noop,
       networkAuthority: null,
+      isCurrentConnectionContext: () => true,
       isNetworkOnline: () => true,
       setStreamRetry: noop,
       connectionErrorMessage: "",

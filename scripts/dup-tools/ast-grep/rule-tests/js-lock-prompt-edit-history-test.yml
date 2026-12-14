@@ -1,0 +1,13 @@
+id: js-lock-prompt-edit-history
+valid:
+  - 'import { resetPromptHistoryForScope } from "./prompt-edit-history.js";'
+  - 'owner = resetPromptHistoryForScope(prompt, owner, next, { force: true });'
+  - 'const helper = { resetPromptHistoryForScope() { return ""; } };'
+  - 'function resetPromptHistoryForScopes(list) { return list; }'
+  - 'export { resetPromptHistoryForScopes } from "./other.js";'
+invalid:
+  - 'function resetPromptHistoryForScope(prompt, cur, next) { return next; }'
+  - 'const resetPromptHistoryForScope = (prompt, cur, next) => next;'
+  - 'export { resetPromptHistoryForScope } from "./prompt-edit-history.js";'
+  - 'export { resetPromptHistoryForScope };'
+  - 'export { reset as resetPromptHistoryForScope } from "./prompt-edit-history.js";'

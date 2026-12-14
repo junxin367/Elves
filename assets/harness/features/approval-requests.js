@@ -189,6 +189,14 @@ export function invalidateBlockingRequests(id, requestId, resolved = false, pane
   else renderSidebar();
   notifySidePanesApprovalChanged(id);
 }
+export function refreshApprovalRequestView(requestThreadId, onRefresh = null) {
+  if (onRefresh) onRefresh();
+  else {
+    setApprovalSignature(null);
+    renderApprovals();
+  }
+  notifySidePanesApprovalChanged(requestThreadId);
+}
 export async function submitBlockingRequest(
   requestThreadId,
   request,
@@ -217,18 +225,10 @@ export async function submitBlockingRequest(
     time: Date.now(),
   };
   const notice = (message, error = false) => receiptNotice({ deviceId, payload: { threadId: requestThreadId } }, message, error);
-  const refreshView = () => {
-    if (options?.onRefresh) options.onRefresh();
-    else {
-      setApprovalSignature(null);
-      renderApprovals();
-    }
-    notifySidePanesApprovalChanged(requestThreadId);
-  };
   const reloadView = () =>
     options?.onReload ? options.onReload() : readMainSessionState().selectedId === requestThreadId ? reloadThread() : Promise.resolve();
   approvalReplies.set(key, record);
-  refreshView();
+  refreshApprovalRequestView(requestThreadId, options?.onRefresh);
   try {
     const result = await mutate(action, { threadId: requestThreadId, requestId: request.id, method: request.method, ...value });
     if (session?.device.id !== deviceId || blockingRequestState(requestThreadId).sourceVersion !== sourceVersion) return;
@@ -252,7 +252,7 @@ export async function submitBlockingRequest(
     void reloadView().catch(() => {});
   } finally {
     if (session?.device.id === deviceId && blockingRequestState(requestThreadId).sourceVersion === sourceVersion) {
-      refreshView();
+      refreshApprovalRequestView(requestThreadId, options?.onRefresh);
     }
   }
 }
@@ -383,15 +383,7 @@ export async function submitAsyncQuestion(
     notice(error.message, true);
     return;
   }
-  const refreshView = () => {
-    if (onRefresh) onRefresh();
-    else {
-      setApprovalSignature(null);
-      renderApprovals();
-    }
-    notifySidePanesApprovalChanged(requestThreadId);
-  };
-  refreshView();
+  refreshApprovalRequestView(requestThreadId, onRefresh);
   try {
     const receipt = await api(
       "/api/action/answer",
@@ -416,7 +408,7 @@ export async function submitAsyncQuestion(
       else if (readMainSessionState().selectedId === requestThreadId) void reloadThread().catch(() => {});
     }
   } finally {
-    refreshView();
+    refreshApprovalRequestView(requestThreadId, onRefresh);
     void recoverQuestionReceipts();
   }
 }

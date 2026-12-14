@@ -17,7 +17,14 @@ import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { sending } from "../composer/send-state.js";
 import { pendingOpenReadVersion, pendingPassiveReadThreadId, scheduleReload, setPendingOpenReadVersion, setPendingPassiveReadThreadId } from "./event-sync.js";
-import { completedItem, mergeLiveText, normalizeDisplayedTurnItems, orderClaudeHistoryTurns, setRecentHistoryPage } from "./history-state.js";
+import {
+  clearPendingSteeringFlag,
+  completedItem,
+  mergeLiveText,
+  normalizeDisplayedTurnItems,
+  orderClaudeHistoryTurns,
+  setRecentHistoryPage,
+} from "./history-state.js";
 import { WINDOW_MODES, reconcileLiveTailTurns } from "./windowed-transcript.js";
 import { syncThreadHash } from "./selection-state.js";
 import { preserveUnchangedHistoryItems, removeLiveThreadStore } from "./live-store.js";
@@ -750,12 +757,7 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     ...(newer ? { status: current.status, error: current.error } : {}),
   });
   if (withImg.status !== "inProgress" && Array.isArray(withImg.items) && withImg.items.some(entry => entry?.pendingSteering === true)) {
-    withImg.items = withImg.items.map(entry => {
-      if (entry?.pendingSteering !== true) return entry;
-      const settled = { ...entry };
-      delete settled.pendingSteering;
-      return settled;
-    });
+    withImg.items = withImg.items.map(clearPendingSteeringFlag);
   }
   const stableItems = preserveUnchangedHistoryItems(originalItems, withImg.items);
   const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);

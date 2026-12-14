@@ -1,7 +1,9 @@
 id: js-lock-session-model
 valid:
-  - 'import { isVersionedQueueSnapshot } from "../conversation/session-model.js";'
+  - 'import { bumpStateTouchedVersions, isVersionedQueueSnapshot, visibleQueueMessageKey } from "../conversation/session-model.js";'
   - 'const versioned = isVersionedQueueSnapshot(snapshot);'
+  - 'bumpStateTouchedVersions(state, liveStore);'
+  - 'const key = visibleQueueMessageKey(message);'
   - 'const helper = { isVersionedQueueSnapshot() { return false; } };'
   - 'function isVersionedQueueSnapshotLike(snapshot) { return Boolean(snapshot); }'
   - 'export { isVersionedQueueSnapshotLike } from "./other.js";'
@@ -13,3 +15,7 @@ invalid:
   - 'export { queueSnapshotIsVersioned };'
   - 'export { check as isVersionedQueueSnapshot };'
   - 'export { check as queueSnapshotIsVersioned } from "./state.js";'
+  - 'function bumpStateTouchedVersions(state, touched) { return false; }'
+  - 'const visibleQueueMessageKey = msg => msg?.id ?? null;'
+  - 'export { bumpStateTouchedVersions, visibleQueueMessageKey } from "./session-model.js";'
+  - 'export { keyOf as visibleQueueMessageKey };'

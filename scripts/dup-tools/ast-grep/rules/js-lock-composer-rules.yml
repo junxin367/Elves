@@ -1,4 +1,4 @@
-# ARCH-R45：输入区展示名控制字符清理与 256 字符截断，唯一实现位于 assets/harness/features/composer/composer-rules.js。
+# ARCH-R45：输入区展示名控制字符清理截断与内联原子排序比较器，唯一实现位于 assets/harness/features/composer/composer-rules.js。
 id: js-lock-composer-rules
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(sanitizeDisplayName|sanitizePastedDisplayName)$
+        regex: ^(sanitizeDisplayName|sanitizePastedDisplayName|compareInlineAtoms)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(sanitizeDisplayName|sanitizePastedDisplayName)$
+        regex: ^(sanitizeDisplayName|sanitizePastedDisplayName|compareInlineAtoms)$

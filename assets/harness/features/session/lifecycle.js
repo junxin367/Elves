@@ -83,6 +83,7 @@ import {
   foregroundReadGeneration,
   foregroundReadsRetired,
   initialAuthenticationRequired,
+  isCurrentConnectionContext,
   isNetworkOnline,
   networkAuthority,
   noteHttpNetworkReachable,
@@ -403,16 +404,13 @@ export function startConnectionPoll(deviceId) {
     ) {
       return;
     }
-    const source = stream,
-      nativeVersion = getNativeConnectionVersion(),
-      connectionVersion = connectionCycleVersion;
-    const isCurrent = () =>
-      !getPageLeaving() &&
-      version === connectionPollVersion &&
-      stream === source &&
-      session?.device.id === deviceId &&
-      nativeVersion === getNativeConnectionVersion() &&
-      connectionVersion === connectionCycleVersion;
+    const connectionContext = {
+      source: stream,
+      deviceId,
+      nativeVersion: getNativeConnectionVersion(),
+      connectionVersion: connectionCycleVersion,
+      pollVersion: version,
+    };
     const request = { version };
     setConnectionPollPending(request);
     ensureStream();
@@ -428,7 +426,7 @@ export function startConnectionPoll(deviceId) {
           requestNetworkGen !== undefined && typeof networkAuthority === "object" && networkAuthority && requestNetworkGen !== networkAuthority.generation;
         const abortedOrOfflineAfterGenChange =
           networkGenChanged && (error?.connectionProbeAborted === true || error?.name === "AbortError" || !isNetworkOnline());
-        if (isCurrent() && !abortedOrOfflineAfterGenChange) {
+        if (isCurrentConnectionContext(connectionContext) && !abortedOrOfflineAfterGenChange) {
           // 后台 15s 轮询单次失败时不立刻将在线界面打成硬离线：先入波动宽限态并主动校验 WS 与快速复探。
           const graced =
             getConnected() &&
@@ -445,7 +443,7 @@ export function startConnectionPoll(deviceId) {
         }
         return;
       }
-      if (!isCurrent()) return;
+      if (!isCurrentConnectionContext(connectionContext)) return;
       const effectiveNetworkGen =
         (typeof sessionRecoveryReads !== "undefined" ? sessionRecoveryReads.get(current)?.networkGeneration : undefined) ?? requestNetworkGen;
       // 轮询请求真实发起后若网络代次已切入离线，此迟到响应属于断网前在途请求，直接丢弃，绝不闪回在线或强建 WS。

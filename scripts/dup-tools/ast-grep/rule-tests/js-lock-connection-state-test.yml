@@ -1,0 +1,13 @@
+id: js-lock-connection-state
+valid:
+  - 'import { isCurrentConnectionContext } from "./connection-state.js";'
+  - 'if (!isCurrentConnectionContext(ctx)) return false;'
+  - 'const helper = { isCurrentConnectionContext(ctx) { return true; } };'
+  - 'function isCurrentConnectionContextValid(ctx) { return true; }'
+  - 'export { isCurrentConnectionContextValid } from "./other.js";'
+invalid:
+  - 'function isCurrentConnectionContext(ctx) { return true; }'
+  - 'const isCurrentConnectionContext = ctx => true;'
+  - 'export { isCurrentConnectionContext } from "./connection-state.js";'
+  - 'export { isCurrentConnectionContext };'
+  - 'export { check as isCurrentConnectionContext } from "./connection-state.js";'

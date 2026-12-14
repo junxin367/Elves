@@ -4592,3 +4592,211 @@ test("ARCH-R45 pack-07：composer-rules / stream-pacer / item-presentation / rec
   assert.equal(await taskA3, "ok-A3");
   assert.deepEqual(order, ["A1:start", "B1:independent", "A1:end", "A2:throw", "A3:after-error"]);
 });
+
+test("ARCH-R45 pack-08：prosemirror-prompt / composer-rules / queue-state / history-state / connection-state / approval-requests / prompt-edit-history 唯一实现覆盖", async () => {
+  // 1. r45-ef-6 (4dd4dac09285)：compareInlineAtoms 排序优先级（offset -> order -> kindOrder -> index）
+  const { compareInlineAtoms } = await import("../assets/harness/features/composer/composer-rules.js");
+  const sortedAtoms = [
+    { offset: 10, order: 2, kindOrder: 0, index: 1, tag: "off10-ord2" },
+    { offset: 5, order: 2, kindOrder: 1, index: 0, tag: "off5-ord2-k1" },
+    { offset: 5, order: 1, kindOrder: 2, index: 0, tag: "off5-ord1-k2" },
+    { offset: 5, order: 2, kindOrder: 0, index: 1, tag: "off5-ord2-k0-i1" },
+    { offset: 5, order: 2, kindOrder: 0, index: 0, tag: "off5-ord2-k0-i0" },
+    { offset: 0, order: null, kindOrder: 1, index: 0, tag: "off0-noord-k1" },
+    { offset: 0, order: 0, kindOrder: 0, index: 0, tag: "off0-ord0-k0" },
+  ].sort(compareInlineAtoms);
+  assert.deepEqual(
+    sortedAtoms.map(item => item.tag),
+    ["off0-ord0-k0", "off0-noord-k1", "off5-ord1-k2", "off5-ord2-k0-i0", "off5-ord2-k0-i1", "off5-ord2-k1", "off10-ord2"],
+  );
+
+  // 2. r45-ef-6 (e289917aa418 + ea884c682ae2)：degradedSkillText、skillMention leafText 一致性与 deleteAtomicNearCaret("before"|"after")
+  await withHarnessMocks(mockModules(["dom", "icons", "skillCatalog", "scheduledState"]), async loader => {
+    const { EditorState, TextSelection } = await loader.importModule("vendor/prosemirror.esm.js");
+    const { buildDocFromParts, degradedSkillText, deleteAtomicNearCaret, docToPlainText } = await loader.importModule(
+      "features/composer/prosemirror-prompt.js",
+    );
+    assert.equal(degradedSkillText({ name: "review", path: "claude://command/review", backend: "claude" }), "/review");
+    assert.equal(degradedSkillText({ name: "deploy", path: "", backend: "antigravity" }), "/deploy");
+    assert.equal(degradedSkillText({ name: "lint", path: "/skills/lint/SKILL.md", displayName: "代码检查", backend: "codex" }), "代码检查");
+    assert.equal(degradedSkillText({ name: "code-lint", path: "/skills/code-lint/SKILL.md", backend: "codex" }), "Code Lint");
+    const docWithSkill = buildDocFromParts("ab", [{ name: "review", path: "claude://command/review", backend: "claude", _offset: 1 }]);
+    const skillNode = docWithSkill.firstChild.child(1);
+    assert.equal(skillNode.type.spec.leafText(skillNode), degradedSkillText(skillNode.attrs));
+
+    // doc 布局：paragraph(pos 1): "a"(1..2), skillMention(2..3), "b"(3..4)
+    const beforeAtomState = EditorState.create({
+      doc: docWithSkill,
+      selection: TextSelection.create(docWithSkill, 2),
+    });
+    const afterAtomState = EditorState.create({
+      doc: docWithSkill,
+      selection: TextSelection.create(docWithSkill, 3),
+    });
+    const rangedState = EditorState.create({
+      doc: docWithSkill,
+      selection: TextSelection.create(docWithSkill, 2, 3),
+    });
+    assert.equal(deleteAtomicNearCaret("before")(rangedState), false, "非空选区不得执行原子删除");
+    assert.equal(deleteAtomicNearCaret("after")(rangedState), false, "非空选区不得执行原子删除");
+    assert.equal(deleteAtomicNearCaret("before")(beforeAtomState), false, "光标前为普通文本时返回 false");
+    assert.equal(deleteAtomicNearCaret("after")(afterAtomState), false, "光标后为普通文本时返回 false");
+    assert.equal(deleteAtomicNearCaret("before")(afterAtomState), true, "缺省 dispatch 时探测返回 true");
+
+    let nextBeforeState = afterAtomState;
+    assert.equal(
+      deleteAtomicNearCaret("before")(afterAtomState, tr => {
+        nextBeforeState = afterAtomState.apply(tr);
+      }),
+      true,
+    );
+    assert.equal(docToPlainText(nextBeforeState.doc), "ab");
+    assert.equal(nextBeforeState.doc.firstChild.childCount, 1);
+
+    let nextAfterState = beforeAtomState;
+    assert.equal(
+      deleteAtomicNearCaret("after")(beforeAtomState, tr => {
+        nextAfterState = beforeAtomState.apply(tr);
+      }),
+      true,
+    );
+    assert.equal(docToPlainText(nextAfterState.doc), "ab");
+    assert.equal(nextAfterState.doc.firstChild.childCount, 1);
+  });
+
+  // 3. r45-g-1 (11e18d4aba6b)：resolveQueuePaneThread 侧边匹配/不匹配与主面板读取
+  const mainThread = { id: "t-main", queuedMessages: [] };
+  const sideThread = { id: "t-side", queuedMessages: [] };
+  await withHarnessMocks(
+    mockModules(["platform", "coreActions", "fileMentions", "promptEditor", "pendingState", "model"], {
+      paneRegistry: { readMainSessionState: () => ({ thread: mainThread }) },
+    }),
+    async loader => {
+      const { resolveQueuePaneThread } = await loader.importModule("features/queue/state.js");
+      const sidePane = { primaryMain: false, state: { thread: sideThread } };
+      const mainPane = { primaryMain: true, state: { thread: sideThread } };
+      assert.equal(resolveQueuePaneThread(sidePane, "t-side"), sideThread);
+      assert.equal(resolveQueuePaneThread(sidePane, "t-other"), null);
+      assert.equal(resolveQueuePaneThread(null, "t-side"), mainThread);
+      assert.equal(resolveQueuePaneThread(mainPane, "t-side"), mainThread);
+    },
+  );
+
+  // 4. r45-g-2 (10e5e0e98f6e)：clearPendingSteeringFlag 浅拷贝剥离与非待生效条目原样返回
+  await withHarnessMocks(mockModules(["dom", "icons", "scrollFollow", "paneRegistry", "coreState", "capabilities"]), async loader => {
+    const { clearPendingSteeringFlag } = await loader.importModule("features/conversation/history-state.js");
+    const pendingEntry = { id: "u-1", type: "userMessage", pendingSteering: true, text: "hi" };
+    const settled = clearPendingSteeringFlag(pendingEntry);
+    assert.notEqual(settled, pendingEntry);
+    assert.equal(Object.hasOwn(settled, "pendingSteering"), false);
+    assert.equal(pendingEntry.pendingSteering, true, "不得原地修改输入对象");
+    assert.equal(settled.text, "hi");
+
+    const normalEntry = { id: "u-2", type: "userMessage", pendingSteering: false };
+    assert.equal(clearPendingSteeringFlag(normalEntry), normalEntry);
+    assert.equal(clearPendingSteeringFlag(null), null);
+    assert.equal(clearPendingSteeringFlag(undefined), undefined);
+  });
+
+  // 5. r45-g-3 (dff1171e6135)：isCurrentConnectionContext 6 条件逐一校验
+  await withHarnessMocks(
+    mockModules(["channels", "diagnostics", "format", "dom", "coreActions", "paneRegistry", "capabilities", "mainNavigation"]),
+    async loader => {
+      const coreState = await loader.importModule("core/state.js");
+      const connState = await loader.importModule("features/session/connection-state.js");
+      const streamA = { id: "s-a" };
+      const streamB = { id: "s-b" };
+      coreState.setPageLeaving(false);
+      coreState.setSession({ device: { id: "dev-1" } });
+      coreState.setNativeConnectionVersion(10);
+      connState.setStream(streamA);
+      connState.setConnectionCycleVersion(3);
+      connState.setConnectionPollVersion(7);
+
+      const baseCtx = {
+        source: streamA,
+        deviceId: "dev-1",
+        nativeVersion: 10,
+        connectionVersion: 3,
+        pollVersion: 7,
+      };
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), true);
+
+      coreState.setPageLeaving(true);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "pageLeaving=true 必须失效");
+      coreState.setPageLeaving(false);
+
+      connState.setStream(streamB);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "stream 变更必须失效");
+      connState.setStream(streamA);
+
+      coreState.setSession({ device: { id: "dev-2" } });
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "deviceId 变更必须失效");
+      coreState.setSession({ device: { id: "dev-1" } });
+
+      coreState.setNativeConnectionVersion(11);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "nativeVersion 变更必须失效");
+      coreState.setNativeConnectionVersion(10);
+
+      connState.setConnectionCycleVersion(4);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "connectionVersion 变更必须失效");
+      connState.setConnectionCycleVersion(3);
+
+      connState.setConnectionPollVersion(8);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), false, "pollVersion 变更必须失效");
+      connState.setConnectionPollVersion(7);
+      assert.equal(connState.isCurrentConnectionContext(baseCtx), true);
+    },
+  );
+
+  // 6. r45-h-3 (c82dbca1e0b6)：refreshApprovalRequestView 自定义刷新回调与默认主视图刷新分支
+  const approvalCalls = [];
+  await withHarnessMocks(
+    mockModules(["notice", "coreState", "util", "api", "receiptContext", "capabilities"], {
+      coreActions: { renderApprovals: () => approvalCalls.push("renderApprovals") },
+      approvalState: { setApprovalSignature: v => approvalCalls.push(["setApprovalSignature", v]) },
+      paneRegistry: { notifySidePanesApprovalChanged: id => approvalCalls.push(["notifySide", id]) },
+    }),
+    async loader => {
+      const { refreshApprovalRequestView } = await loader.importModule("features/approval-requests.js");
+      refreshApprovalRequestView("t-custom", () => approvalCalls.push("customRefresh"));
+      assert.deepEqual(approvalCalls, ["customRefresh", ["notifySide", "t-custom"]]);
+
+      approvalCalls.length = 0;
+      refreshApprovalRequestView("t-default");
+      assert.deepEqual(approvalCalls, [["setApprovalSignature", null], "renderApprovals", ["notifySide", "t-default"]]);
+    },
+  );
+
+  // 7. r45-h-3 (b283cc3b119e)：resetPromptHistoryForScope 同作用域早退、跨作用域重置、force=true 强重置与已销毁视图安全跳过
+  let resetCalls = [];
+  let activeCtrl = {
+    view: { isDestroyed: false, state: { doc: "doc-1" } },
+    resetState: (doc, opts) => resetCalls.push({ doc, opts }),
+  };
+  await withHarnessMocks(
+    mockModules(["coreState", "drafts", "goalState", "scheduledState", "queueState", "capabilities"], {
+      promptEditor: { getPromptPmView: () => activeCtrl },
+    }),
+    async loader => {
+      const { resetPromptHistoryForScope } = await loader.importModule("features/composer/prompt-edit-history.js");
+      assert.equal(resetPromptHistoryForScope({}, "scope-a", "scope-a"), "scope-a");
+      assert.equal(resetCalls.length, 0, "同作用域且 force=false 必须早退不重置");
+
+      assert.equal(resetPromptHistoryForScope({}, "scope-a", "scope-b"), "scope-b");
+      assert.deepEqual(resetCalls, [{ doc: "doc-1", opts: { silent: true } }]);
+
+      resetCalls = [];
+      assert.equal(resetPromptHistoryForScope({}, "scope-b", "scope-b", { force: true }), "scope-b");
+      assert.deepEqual(resetCalls, [{ doc: "doc-1", opts: { silent: true } }]);
+
+      resetCalls = [];
+      activeCtrl = { view: { isDestroyed: true, state: { doc: "doc-2" } }, resetState: () => resetCalls.push("bad") };
+      assert.equal(resetPromptHistoryForScope({}, "scope-b", "scope-c"), "scope-c");
+      assert.equal(resetCalls.length, 0, "已销毁视图不得调用 resetState");
+
+      activeCtrl = null;
+      assert.equal(resetPromptHistoryForScope({}, "scope-c", "scope-d", { force: true }), "scope-d");
+    },
+  );
+});

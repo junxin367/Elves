@@ -61,6 +61,7 @@ import { cloneTurnsMap, getLiveThreadStore, pruneLiveThreadStores, removeLiveThr
 import { beginReceiptActivity, syncReceiptNotices } from "./receipt-context.js";
 import {
   acquireSessionLease,
+  bumpStateTouchedVersions,
   createPaneThreadUnreadControls,
   createSessionLifecycleState,
   getSessionLeaseCount,
@@ -2257,15 +2258,7 @@ export function createSessionPanel({
     if (partialItems) {
       for (const key of partialItems) state.partialItems.add(key);
     }
-    if (touchedTurns?.size || touchedItems?.size || touchedFields?.size) {
-      const nextVer = ++state.messageVersion;
-      for (const id of touchedTurns || []) state.turnVersions.set(id, nextVer);
-      for (const key of touchedItems || []) state.itemVersions.set(key, nextVer);
-      for (const key of touchedFields || []) {
-        state.turnFieldVersions.set(key, nextVer);
-        if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
-      }
-    }
+    bumpStateTouchedVersions(state, { touchedTurns, touchedItems, touchedFields });
     if (liveStore) {
       dataController.syncLiveWatermark(liveStore);
       state.queueSnapshotVersion = liveStore.queueSnapshotVersion ? { ...liveStore.queueSnapshotVersion } : null;

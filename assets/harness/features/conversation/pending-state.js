@@ -7,6 +7,7 @@ import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { receiptNotice } from "./receipt-context.js";
+import { visibleQueueMessageKey } from "./session-model.js";
 
 // 跨项目切换时新建草稿中的项目级 $skill 允许灰态降级为 path === "" 并在切回原项目后自动恢复；
 // 因此默认放行空串 path（仅要求合法字符串长度），在途发送回执载荷等强要求非空路径场景传 allowUnresolved: false。
@@ -113,12 +114,7 @@ export async function confirmPendingSend(current, result = {}) {
         : null;
     }
     const queue = await api("/api/read/queue", { threadId });
-    const queued =
-      queue.threadId === threadId &&
-      (queue.queuedMessages || []).find(
-        message =>
-          (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId ?? (!message.serverQueuedMessageId ? message.id : null)) === clientId,
-      );
+    const queued = queue.threadId === threadId && (queue.queuedMessages || []).find(message => visibleQueueMessageKey(message) === clientId);
     if (queued && !historicalEdit) return { ...queue, ok: true, confirmed: true, deliveryState: "queued", clientUserMessageId: clientId, messageId: queued.id };
     const history = await api("/api/read/history", { threadId, cursor: null });
     const delivered =

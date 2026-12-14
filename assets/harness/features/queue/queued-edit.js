@@ -19,6 +19,7 @@ import { getBusy, getConnected, session, getStopping } from "../../core/state.js
 import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { restoreDraft } from "../composer/draft-restore.js";
+import { compareInlineAtoms } from "../composer/composer-rules.js";
 import { MAX_FILE_MENTIONS } from "../composer/file-mentions.js";
 import { queuedMessageInputDraft } from "../composer/input-content.js";
 import {
@@ -47,6 +48,7 @@ import {
   queuedEditById,
   queuedEdits,
   refreshQueuePaneComposer,
+  resolveQueuePaneThread,
   setEditingQueuedMessage,
   setPaneEditingQueuedMessage,
   validQueuedMessageEdit,
@@ -318,16 +320,7 @@ function reindexedInlineGroups({ skills = [], fileMentions = [], inlineQuotes = 
   pushGroup(outQuotes, 2);
   // 与 prosemirror-prompt.js 一致：同偏移下有 _order 的按 _order，缺失 _order 的按 kindOrder，
   // 重编为连续 _order，避免合并后部分项无 _order 导致前后草稿内联顺序翻转。
-  entries.sort((a, b) => {
-    if (a.offset !== b.offset) return a.offset - b.offset;
-    if (a.order != null && b.order != null) {
-      if (a.order !== b.order) return a.order - b.order;
-    } else if (a.kindOrder !== b.kindOrder) {
-      return a.kindOrder - b.kindOrder;
-    }
-    if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
-    return a.index - b.index;
-  });
+  entries.sort(compareInlineAtoms);
   for (let i = 0; i < entries.length; i++) {
     entries[i].item._order = Math.min(100_000, startOrder + i);
   }
@@ -557,7 +550,6 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
   const messageId = message?.id;
   const activeThreadId = () => (isSide ? pane.threadId || "" : readMainSessionState().selectedId);
-  const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
   const activeReceipt = () => (isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending);
   const isPaneBusy = () => (isSide ? Boolean(pane.composer?.state?.sending || (threadId && receiptActivityForThread(threadId)?.busy)) : getBusy());
   const isPaneStopping = () => (isSide ? Boolean(pane.composer?.state?.stopping || (threadId && receiptActivityForThread(threadId)?.stopping)) : getStopping());
@@ -565,14 +557,15 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
   const att = () => (isSide ? pane.composer?.attachments : getMainPaneAttachments());
   const threadQueuedBusy = () => hasQueuedActionBusyForThread(threadId);
-  const paneOnline = () => (isSide ? backendConnected(activeThread() || threadId) : getConnected());
-  const instanceId = isSide ? conversationInstanceId(activeThread()) || activeInstanceId() : activeInstanceId();
+  const paneOnline = () => (isSide ? backendConnected(resolveQueuePaneThread(pane, threadId) || threadId) : getConnected());
+  const initialThread = resolveQueuePaneThread(pane, threadId);
+  const instanceId = isSide ? conversationInstanceId(initialThread) || activeInstanceId() : activeInstanceId();
 
   if (
     !threadId ||
     !messageId ||
     activeThreadId() !== threadId ||
-    activeThread()?.id !== threadId ||
+    initialThread?.id !== threadId ||
     message.action === "compact" ||
     message.remoteDeliveryState === "accepted" ||
     confirmedSendDisplayFor(message, threadId) ||
@@ -655,7 +648,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
       (isSide && pane.disposed) ||
       currentVersion !== version ||
       activeThreadId() !== threadId ||
-      activeThread()?.id !== threadId ||
+      resolveQueuePaneThread(pane, threadId)?.id !== threadId ||
       session?.device?.id !== deviceId ||
       (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation) ||
       activeEditingMsg() ||
@@ -669,7 +662,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     )
       return false;
 
-    const fallbackQueueInsertBeforeIds = collectQueueInsertBeforeIds(activeThread(), messageId);
+    const fallbackQueueInsertBeforeIds = collectQueueInsertBeforeIds(resolveQueuePaneThread(pane, threadId), messageId);
     const recoveryFallback = fallbackDraft
       ? {
           ...fallbackDraft,
@@ -788,7 +781,7 @@ export async function undoQueuedMessageEdit() {
 export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
   const isSide = Boolean(pane && !pane.primaryMain);
   const threadId = isSide ? pane.threadId || "" : readMainSessionState().selectedId;
-  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const thread = resolveQueuePaneThread(pane, threadId);
   const creating = isSide ? false : readMainSessionState().creating;
   const activeEdit = isSide ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
   const activeReceipt = isSide ? (threadId ? receiptForPayload({ threadId }) : null) : pending;

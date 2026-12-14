@@ -52,6 +52,12 @@ export function refreshQueuePaneComposer(pane = null) {
   }
   updateComposer();
 }
+export function resolveQueuePaneThread(pane = null, threadId = null) {
+  if (pane && !pane.primaryMain) {
+    return pane.state?.thread?.id === threadId ? pane.state.thread : null;
+  }
+  return readMainSessionState().thread;
+}
 export function editingQueuedPanesForEdit(edit) {
   const panes = [];
   if (!edit) return panes;

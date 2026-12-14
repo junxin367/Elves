@@ -1,0 +1,13 @@
+id: js-lock-history-state
+valid:
+  - 'import { clearPendingSteeringFlag } from "./history-state.js";'
+  - 'const items = list.map(clearPendingSteeringFlag);'
+  - 'const helper = { clearPendingSteeringFlag(e) { return e; } };'
+  - 'function clearPendingSteeringFlags(list) { return list; }'
+  - 'export { clearPendingSteeringFlags } from "./other.js";'
+invalid:
+  - 'function clearPendingSteeringFlag(entry) { return entry; }'
+  - 'const clearPendingSteeringFlag = entry => entry;'
+  - 'export { clearPendingSteeringFlag } from "./history-state.js";'
+  - 'export { clearPendingSteeringFlag };'
+  - 'export { fn as clearPendingSteeringFlag } from "./history-state.js";'

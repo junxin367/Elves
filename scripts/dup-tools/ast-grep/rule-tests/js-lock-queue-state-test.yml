@@ -1,7 +1,8 @@
 id: js-lock-queue-state
 valid:
-  - 'import { refreshQueuePaneComposer } from "./state.js";'
+  - 'import { refreshQueuePaneComposer, resolveQueuePaneThread } from "./state.js";'
   - 'refreshQueuePaneComposer(pane);'
+  - 'const thread = resolveQueuePaneThread(pane, threadId);'
   - 'const helper = { refreshQueuePaneComposer() {}, refreshPane() {} };'
   - 'function refreshQueuePaneComposers(panes) { return panes; }'
   - 'export { refreshQueuePaneComposers } from "./other.js";'
@@ -13,3 +14,7 @@ invalid:
   - 'export { refreshQueuePaneComposer } from "./state.js";'
   - 'export { update as refreshQueuePaneComposer };'
   - 'export { refreshQueuePaneComposer as refreshPane } from "./state.js";'
+  - 'function resolveQueuePaneThread(pane, threadId) { return null; }'
+  - 'const resolveQueuePaneThread = (pane, threadId) => null;'
+  - 'export { resolveQueuePaneThread } from "./state.js";'
+  - 'export { readThread as resolveQueuePaneThread };'

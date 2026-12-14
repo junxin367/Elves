@@ -1,0 +1,18 @@
+id: js-lock-prosemirror-prompt
+valid:
+  - 'import { degradedSkillText, deleteAtomicNearCaret } from "./prosemirror-prompt.js";'
+  - 'const text = degradedSkillText(attrs);'
+  - 'const cmd = deleteAtomicNearCaret("before");'
+  - 'const helper = { degradedSkillText(a) { return a; } };'
+  - 'function degradedSkillTextLabel(a) { return a; }'
+  - 'export { degradedSkillTextLabel } from "./other.js";'
+invalid:
+  - 'function degradedSkillText(attrs) { return ""; }'
+  - 'const degradedSkillText = attrs => "";'
+  - 'function deleteAtomicNearCaret(dir) { return () => false; }'
+  - 'function deleteAtomicBeforeCaret(state, dispatch) { return false; }'
+  - 'const deleteAtomicAfterCaret = (state, dispatch) => false;'
+  - 'export { degradedSkillText } from "./prosemirror-prompt.js";'
+  - 'export { deleteAtomicNearCaret };'
+  - 'export { fn as deleteAtomicBeforeCaret } from "./prosemirror-prompt.js";'
+  - 'export { fn as deleteAtomicAfterCaret };'

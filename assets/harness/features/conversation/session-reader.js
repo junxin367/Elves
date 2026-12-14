@@ -22,6 +22,7 @@ import * as historyMod from "./history.js";
 import { cloneTurnsMap, getLiveThreadStore, liveThreadMatchesFingerprint, putLiveThreadStore, removeLiveThreadStore } from "./live-store.js";
 import {
   applySideIdleReleasedToThread,
+  bumpStateTouchedVersions,
   canSessionAcceptEvents,
   canSessionReadHistory,
   evaluateQueueSnapshot,
@@ -648,15 +649,7 @@ export function createSessionDataController({
     }
     syncedLiveStoreRef = liveStore;
     syncedLiveTouchRevision = liveStore.touchRevision || 0;
-    if (liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size) {
-      const nextVer = ++state.messageVersion;
-      for (const id of liveStore.touchedTurns || []) state.turnVersions.set(id, nextVer);
-      for (const key of liveStore.touchedItems || []) state.itemVersions.set(key, nextVer);
-      for (const key of liveStore.touchedFields || []) {
-        state.turnFieldVersions.set(key, nextVer);
-        if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
-      }
-    }
+    bumpStateTouchedVersions(state, liveStore);
     windowController.setOlderCursor(liveStore.olderCursor ?? null);
     state.knownTurnCount = liveStore.knownTurnCount ?? null;
     state.sideHistoryVersion = liveStore.sideHistoryVersion ?? null;

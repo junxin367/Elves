@@ -84,9 +84,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
 | 工作区相对路径提及归属匹配 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath` |
 | 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
-| 排队快照版本号有效性判定 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
+| 排队快照版本号判定、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
 | 排除指定故障源的通道测量快照构造 | `js-lock-channels` | `assets/harness/channels.js`：`measurementsExcludingOrigin` |
-| 队列面板输入框刷新辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`（同时锁定已删除旧名 `refreshPane` 防复活） |
+| 队列面板输入框刷新与当前线程读取辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`、`resolveQueuePaneThread`（同时锁定已删除旧名 `refreshPane` 防复活） |
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
 | 只读快照在途写入叠加层按 opId 安全清理与实例独立串行 Promise 队列工厂 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue` |
 | 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
@@ -98,8 +98,13 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
 | 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
 | 输入草稿变更判定与行内条目排序键归一化 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`（同时锁定已删除旧名 `orderKey` 防复活） |
-| 输入区展示名控制字符清理与 256 字符截断 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`（同时锁定已删除旧名 `sanitizePastedDisplayName` 防复活） |
+| 输入区展示名控制字符清理截断与内联原子排序比较器 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`、`compareInlineAtoms`（同时锁定已删除旧名 `sanitizePastedDisplayName` 防复活） |
 | 工具参数 80 码点空白折叠截断与路径末段文件名提取 | `js-lock-item-presentation` | `assets/harness/features/messages/item-presentation.js`：`clipToolParamText`、`clipToolFileName` |
+| ProseMirror 技能降级纯文本与光标邻近原子删除命令 | `js-lock-prosemirror-prompt` | `assets/harness/features/composer/prosemirror-prompt.js`：`degradedSkillText`、`deleteAtomicNearCaret`（同时锁定已删除旧名 `deleteAtomicBeforeCaret`、`deleteAtomicAfterCaret` 防复活） |
+| 终态轮次条目待生效引导标记清除 | `js-lock-history-state` | `assets/harness/features/conversation/history-state.js`：`clearPendingSteeringFlag` |
+| 6 条件连接代次与上下文一致性校验 | `js-lock-connection-state` | `assets/harness/features/session/connection-state.js`：`isCurrentConnectionContext` |
+| 审批与问答视图刷新辅助 | `js-lock-approval-requests` | `assets/harness/features/approval-requests.js`：`refreshApprovalRequestView` |
+| ProseMirror 历史作用域切换重置辅助 | `js-lock-prompt-edit-history` | `assets/harness/features/composer/prompt-edit-history.js`：`resetPromptHistoryForScope` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

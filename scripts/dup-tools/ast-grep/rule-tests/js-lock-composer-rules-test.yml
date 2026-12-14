@@ -1,7 +1,8 @@
 id: js-lock-composer-rules
 valid:
-  - 'import { sanitizeDisplayName } from "./composer-rules.js";'
+  - 'import { compareInlineAtoms, sanitizeDisplayName } from "./composer-rules.js";'
   - 'const label = sanitizeDisplayName(value);'
+  - 'items.sort(compareInlineAtoms);'
   - 'const helper = { sanitizeDisplayName(v) { return v; } };'
   - 'function sanitizeDisplayNameForTooltip(v) { return v; }'
   - 'export { sanitizeDisplayNameForTooltip } from "./other.js";'
@@ -13,3 +14,7 @@ invalid:
   - 'export { sanitizeDisplayName } from "./composer-rules.js";'
   - 'export { sanitizePastedDisplayName };'
   - 'export { fn as sanitizeDisplayName } from "./composer-rules.js";'
+  - 'function compareInlineAtoms(a, b) { return a.offset - b.offset; }'
+  - 'const compareInlineAtoms = (a, b) => a.offset - b.offset;'
+  - 'export { compareInlineAtoms } from "./composer-rules.js";'
+  - 'export { cmp as compareInlineAtoms };'

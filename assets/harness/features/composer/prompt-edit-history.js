@@ -19,43 +19,41 @@ import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
+export function resetPromptHistoryForScope(prompt, currentOwner, nextOwner, { force = false } = {}) {
+  if (!force && currentOwner === nextOwner) return currentOwner;
+  const ctrl = getPromptPmView(prompt);
+  if (ctrl && !ctrl.view.isDestroyed) {
+    ctrl.resetState(ctrl.view.state.doc, { silent: true });
+  }
+  return nextOwner;
+}
+
 function createProseMirrorHistoryBridge(prompt, getScope) {
   let owner = getScope();
-  const ensureScope = () => {
-    const next = getScope();
-    if (owner === next) return;
-    owner = next;
-    const ctrl = getPromptPmView(prompt);
-    if (ctrl && !ctrl.view.isDestroyed) {
-      ctrl.resetState(ctrl.view.state.doc, { silent: true });
-    }
-  };
   return {
     begin(_type = "replace", _scheduleCommit = true) {
-      ensureScope();
+      owner = resetPromptHistoryForScope(prompt, owner, getScope());
     },
     commit() {
-      ensureScope();
+      owner = resetPromptHistoryForScope(prompt, owner, getScope());
       const ctrl = getPromptPmView(prompt);
       if (ctrl && !ctrl.view.isDestroyed) ctrl.closeHistoryGroup();
     },
     reset() {
-      owner = getScope();
-      const ctrl = getPromptPmView(prompt);
-      if (ctrl && !ctrl.view.isDestroyed) ctrl.resetState(ctrl.view.state.doc, { silent: true });
+      owner = resetPromptHistoryForScope(prompt, owner, getScope(), { force: true });
     },
     undo() {
-      ensureScope();
+      owner = resetPromptHistoryForScope(prompt, owner, getScope());
       const ctrl = getPromptPmView(prompt);
       return ctrl ? ctrl.undo() : false;
     },
     redo() {
-      ensureScope();
+      owner = resetPromptHistoryForScope(prompt, owner, getScope());
       const ctrl = getPromptPmView(prompt);
       return ctrl ? ctrl.redo() : false;
     },
     startComposition() {
-      ensureScope();
+      owner = resetPromptHistoryForScope(prompt, owner, getScope());
       const ctrl = getPromptPmView(prompt);
       if (ctrl) ctrl.setComposing(true);
     },

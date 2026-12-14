@@ -20,6 +20,7 @@ import { scheduleSidebarRefresh } from "./event-sync.js";
 import { clearThreadInlineError, normalizeDisplayedTurnItems, normalizeDisplayedUserMessage, setRecentHistoryPage } from "./history-state.js";
 import { applyAnchoredCompactionsToLiveStore, ingestBackgroundThreadEvent, pruneLiveStoreBranch } from "./live-ingest.js";
 import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
+import { visibleQueueMessageKey } from "./session-model.js";
 import { flushStreamPacer } from "./stream-pacer.js";
 import { WINDOW_MODES } from "./windowed-transcript.js";
 import { acceptedSendItem } from "./pending-state.js";
@@ -757,11 +758,7 @@ export function receive(event) {
       pending?.action === "send" &&
       params.threadId === pending.payload?.threadId &&
       typeof pendingClientId === "string" &&
-      (params.queuedMessages || []).some(
-        message =>
-          (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId ?? (!message.serverQueuedMessageId ? message.id : null)) ===
-          pendingClientId,
-      )
+      (params.queuedMessages || []).some(message => visibleQueueMessageKey(message) === pendingClientId)
     )
       void resolvePending(pending, true);
     return;
