@@ -1,0 +1,9 @@
+id: rust-lock-scheduled-tasks
+valid:
+  - 'async fn done(svc: &ScheduledTasks) { svc.finish_run("id", run_id, None, "manual", outcome).await; }'
+  - 'fn finish_run_helper() {}'
+invalid:
+  - 'fn save_task_replacement_locked(path: &Path) {}'
+  - 'impl ScheduledTasks { async fn finish_run(&self) {} }'
+  - 'impl ScheduledTasks { async fn finish_success(&self) {} }'
+  - 'impl ScheduledTasks { async fn finish_error_with_thread(&self) {} }'

@@ -375,12 +375,14 @@ impl ScheduledTasks {
                 let device = controller.auth.desktop_device_snapshot().await;
                 let Some(device) = device else {
                     service
-                        .finish_error_with_thread(
+                        .finish_run(
                             &task.id,
                             run_id,
-                            "Elves 本机授权尚未就绪",
                             None,
                             "scheduled",
+                            TaskRunOutcome::Error {
+                                message: "Elves 本机授权尚未就绪",
+                            },
                         )
                         .await;
                     controller.publish_event(json!({
@@ -501,15 +503,7 @@ impl ScheduledTasks {
         }
         let now = elves_core::now_ms();
         let updated = task_from_payload(task_payload, Some(&existing), now)?;
-        save_locked(&self.path, &mut state, |stored| {
-            let current = stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == task_id)
-                .context("定时任务不存在")?;
-            *current = updated.clone();
-            Ok(())
-        })?;
+        save_task_replacement_locked(&self.path, &mut state, task_id, &updated)?;
         Ok(updated)
     }
 
@@ -559,15 +553,7 @@ impl ScheduledTasks {
         task.prior_status = Some(prior_status);
         task.status = "running".into();
         task.updated_at_ms = now;
-        save_locked(&self.path, &mut state, |stored| {
-            let current = stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == id)
-                .context("定时任务不存在")?;
-            *current = task.clone();
-            Ok(())
-        })?;
+        save_task_replacement_locked(&self.path, &mut state, id, &task)?;
         let run_id = Uuid::new_v4();
         state.active_runs.insert(id.to_owned(), run_id);
         Ok((task, run_id))
@@ -613,15 +599,7 @@ impl ScheduledTasks {
             .map_err(|error| ApiError::new(400, error.to_string()))?
             .flatten();
         updated.updated_at_ms = now;
-        save_locked(&self.path, &mut state, |stored| {
-            let current = stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == id)
-                .context("定时任务不存在")?;
-            *current = updated.clone();
-            Ok(())
-        })?;
+        save_task_replacement_locked(&self.path, &mut state, id, &updated)?;
         Ok(updated)
     }
 
@@ -680,8 +658,15 @@ impl ScheduledTasks {
         source: &str,
     ) -> anyhow::Result<Value> {
         if let Err(error) = authorization.check().await {
-            self.finish_error_with_thread(&task.id, run_id, &error.to_string(), None, source)
-                .await;
+            let message = error.to_string();
+            self.finish_run(
+                &task.id,
+                run_id,
+                None,
+                source,
+                TaskRunOutcome::Error { message: &message },
+            )
+            .await;
             return Err(error);
         }
         let mut payload = json!({
@@ -702,8 +687,15 @@ impl ScheduledTasks {
         {
             Ok(result) => result,
             Err(error) => {
-                self.finish_error_with_thread(&task.id, run_id, &error.to_string(), None, source)
-                    .await;
+                let message = error.to_string();
+                self.finish_run(
+                    &task.id,
+                    run_id,
+                    None,
+                    source,
+                    TaskRunOutcome::Error { message: &message },
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -720,8 +712,14 @@ impl ScheduledTasks {
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or("会话已创建，但首条定时提示派发结果未确认");
-            self.finish_error_with_thread(&task.id, run_id, message, thread_id.clone(), source)
-                .await;
+            self.finish_run(
+                &task.id,
+                run_id,
+                thread_id.clone(),
+                source,
+                TaskRunOutcome::Error { message },
+            )
+            .await;
             if outcome_unknown {
                 return Ok(json!({
                     "ok": false,
@@ -734,115 +732,24 @@ impl ScheduledTasks {
             return Err(ApiError::new(409, message).into());
         }
         let now = elves_core::now_ms();
-        self.finish_success(&task, run_id, now, thread_id, source)
-            .await;
+        self.finish_run(
+            &task.id,
+            run_id,
+            thread_id,
+            source,
+            TaskRunOutcome::Success { now },
+        )
+        .await;
         Ok(result)
     }
 
-    async fn finish_success(
-        &self,
-        task: &ScheduledTask,
-        run_id: Uuid,
-        now: u64,
-        thread_id: Option<String>,
-        source: &str,
-    ) {
-        let mut state = self.state.lock().await;
-        if state.load_failed {
-            state.active_runs.remove(&task.id);
-            return;
-        }
-        if state.active_runs.get(&task.id) != Some(&run_id) {
-            return;
-        }
-        state.active_runs.remove(&task.id);
-        let Some(mut updated) = state
-            .stored
-            .tasks
-            .iter()
-            .find(|current| current.id == task.id)
-            .cloned()
-        else {
-            return;
-        };
-        let prior_status = updated.prior_status.take().unwrap_or_default();
-        updated.last_run_at_ms = Some(now);
-        updated.last_run_status = Some("success".into());
-        updated.last_error = None;
-        if thread_id.is_some() {
-            updated.last_thread_id = thread_id.clone();
-        }
-        push_recent_run(
-            &mut updated,
-            ScheduledTaskRunRecord {
-                at_ms: now,
-                source: source.to_owned(),
-                status: "success".into(),
-                thread_id,
-                error: None,
-            },
-        );
-        updated.updated_at_ms = now;
-        if updated.schedule.kind == "once" {
-            // 用户确认：手动「立即运行」仅记录本次试跑结果，不取消尚在未来的原定一次性计划；
-            // 到期自动触发、过期失败重试成功或计划时刻已过时，仍标记 completed 并停用。
-            let keep_future_once = source == "manual"
-                && updated.enabled
-                && updated.schedule.start_at_ms.is_some_and(|at| at > now);
-            if keep_future_once {
-                updated.status = "active".into();
-                updated.next_run_at_ms = updated.schedule.start_at_ms;
-            } else if source == "manual" && !updated.enabled {
-                let expired = updated.schedule.start_at_ms.is_none_or(|at| at <= now);
-                updated.status =
-                    if prior_status == "completed" || (prior_status == "error" && expired) {
-                        "completed"
-                    } else {
-                        "paused"
-                    }
-                    .into();
-                updated.next_run_at_ms = None;
-            } else {
-                updated.enabled = false;
-                updated.status = "completed".into();
-                updated.next_run_at_ms = None;
-            }
-        } else if updated.enabled {
-            updated.status = "active".into();
-            updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
-        } else {
-            updated.status = "paused".into();
-            updated.next_run_at_ms = None;
-        }
-        if let Err(error) = save_locked(&self.path, &mut state, |stored| {
-            let current = stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == task.id)
-                .context("定时任务不存在")?;
-            *current = updated.clone();
-            Ok(())
-        }) {
-            Self::log_failure(&anyhow::anyhow!("{error}"));
-            // 会话已真实创建，若落盘遇瞬时错误仍更新内存终态，避免任务永久卡死在 running 且不丢失 threadId。
-            if let Some(current) = state
-                .stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == task.id)
-            {
-                *current = updated;
-            }
-        }
-    }
-
-    async fn finish_error_with_thread(
+    async fn finish_run(
         &self,
         id: &str,
         run_id: Uuid,
-        message: &str,
         thread_id: Option<String>,
         source: &str,
+        outcome: TaskRunOutcome<'_>,
     ) {
         let mut state = self.state.lock().await;
         if state.load_failed {
@@ -853,77 +760,123 @@ impl ScheduledTasks {
             return;
         }
         state.active_runs.remove(id);
-        let now = elves_core::now_ms();
+        let now = match outcome {
+            TaskRunOutcome::Success { now } => now,
+            TaskRunOutcome::Error { .. } => elves_core::now_ms(),
+        };
         let Some(mut updated) = state
             .stored
             .tasks
             .iter()
-            .find(|task| task.id == id)
+            .find(|current| current.id == id)
             .cloned()
         else {
             return;
         };
-        if updated.status != "running" {
+        if matches!(outcome, TaskRunOutcome::Error { .. }) && updated.status != "running" {
             return;
         }
         let prior_status = updated.prior_status.take().unwrap_or_default();
-        let truncated: String = message.chars().take(512).collect();
         updated.last_run_at_ms = Some(now);
-        updated.last_run_status = Some("failed".into());
-        updated.last_error = Some(truncated.clone());
         if thread_id.is_some() {
             updated.last_thread_id = thread_id.clone();
         }
-        push_recent_run(
-            &mut updated,
-            ScheduledTaskRunRecord {
-                at_ms: now,
-                source: source.to_owned(),
-                status: "failed".into(),
-                thread_id,
-                error: Some(truncated),
-            },
-        );
         updated.updated_at_ms = now;
-        if updated.schedule.kind == "once" {
-            let keep_future_once = source == "manual"
-                && updated.enabled
-                && updated.schedule.start_at_ms.is_some_and(|at| at > now);
-            if keep_future_once {
-                updated.status = "error".into();
-                updated.next_run_at_ms = updated.schedule.start_at_ms;
-            } else if updated.enabled {
-                updated.enabled = false;
-                updated.status = "error".into();
-                updated.next_run_at_ms = None;
-            } else {
-                // 过期一次性任务失败态（enabled=false, status=error）手动重试再失败时保留 error 语义。
-                updated.status = match prior_status.as_str() {
-                    "error" => "error",
-                    "completed" => "completed",
-                    _ => "paused",
+        match outcome {
+            TaskRunOutcome::Success { .. } => {
+                updated.last_run_status = Some("success".into());
+                updated.last_error = None;
+                push_recent_run(
+                    &mut updated,
+                    ScheduledTaskRunRecord {
+                        at_ms: now,
+                        source: source.to_owned(),
+                        status: "success".into(),
+                        thread_id,
+                        error: None,
+                    },
+                );
+                if updated.schedule.kind == "once" {
+                    // 用户确认：手动「立即运行」仅记录本次试跑结果，不取消尚在未来的原定一次性计划；
+                    // 到期自动触发、过期失败重试成功或计划时刻已过时，仍标记 completed 并停用。
+                    let keep_future_once = source == "manual"
+                        && updated.enabled
+                        && updated.schedule.start_at_ms.is_some_and(|at| at > now);
+                    if keep_future_once {
+                        updated.status = "active".into();
+                        updated.next_run_at_ms = updated.schedule.start_at_ms;
+                    } else if source == "manual" && !updated.enabled {
+                        let expired = updated.schedule.start_at_ms.is_none_or(|at| at <= now);
+                        updated.status = if prior_status == "completed"
+                            || (prior_status == "error" && expired)
+                        {
+                            "completed"
+                        } else {
+                            "paused"
+                        }
+                        .into();
+                        updated.next_run_at_ms = None;
+                    } else {
+                        updated.enabled = false;
+                        updated.status = "completed".into();
+                        updated.next_run_at_ms = None;
+                    }
+                } else if updated.enabled {
+                    updated.status = "active".into();
+                    updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
+                } else {
+                    updated.status = "paused".into();
+                    updated.next_run_at_ms = None;
                 }
-                .into();
-                updated.next_run_at_ms = None;
             }
-        } else {
-            updated.status = if updated.enabled { "error" } else { "paused" }.into();
-            if updated.enabled {
-                updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
-            } else {
-                updated.next_run_at_ms = None;
+            TaskRunOutcome::Error { message } => {
+                let truncated: String = message.chars().take(512).collect();
+                updated.last_run_status = Some("failed".into());
+                updated.last_error = Some(truncated.clone());
+                push_recent_run(
+                    &mut updated,
+                    ScheduledTaskRunRecord {
+                        at_ms: now,
+                        source: source.to_owned(),
+                        status: "failed".into(),
+                        thread_id,
+                        error: Some(truncated),
+                    },
+                );
+                if updated.schedule.kind == "once" {
+                    let keep_future_once = source == "manual"
+                        && updated.enabled
+                        && updated.schedule.start_at_ms.is_some_and(|at| at > now);
+                    if keep_future_once {
+                        updated.status = "error".into();
+                        updated.next_run_at_ms = updated.schedule.start_at_ms;
+                    } else if updated.enabled {
+                        updated.enabled = false;
+                        updated.status = "error".into();
+                        updated.next_run_at_ms = None;
+                    } else {
+                        // 过期一次性任务失败态（enabled=false, status=error）手动重试再失败时保留 error 语义。
+                        updated.status = match prior_status.as_str() {
+                            "error" => "error",
+                            "completed" => "completed",
+                            _ => "paused",
+                        }
+                        .into();
+                        updated.next_run_at_ms = None;
+                    }
+                } else {
+                    updated.status = if updated.enabled { "error" } else { "paused" }.into();
+                    if updated.enabled {
+                        updated.next_run_at_ms = next_run_at(&updated.schedule, now).ok().flatten();
+                    } else {
+                        updated.next_run_at_ms = None;
+                    }
+                }
             }
         }
-        if let Err(error) = save_locked(&self.path, &mut state, |stored| {
-            let current = stored
-                .tasks
-                .iter_mut()
-                .find(|current| current.id == id)
-                .context("定时任务不存在")?;
-            *current = updated.clone();
-            Ok(())
-        }) {
+        if let Err(error) = save_task_replacement_locked(&self.path, &mut state, id, &updated) {
             Self::log_failure(&anyhow::anyhow!("{error}"));
+            // 会话已真实创建，若落盘遇瞬时错误仍更新内存终态，避免任务永久卡死在 running 且不丢失 threadId。
             if let Some(current) = state
                 .stored
                 .tasks
@@ -934,6 +887,11 @@ impl ScheduledTasks {
             }
         }
     }
+}
+
+enum TaskRunOutcome<'a> {
+    Success { now: u64 },
+    Error { message: &'a str },
 }
 
 fn push_recent_run(task: &mut ScheduledTask, record: ScheduledTaskRunRecord) {
@@ -1005,6 +963,23 @@ fn save_locked(
         .map_err(|error| ApiError::new(503, format!("无法保存定时任务：{error}")))?;
     state.stored = next;
     Ok(())
+}
+
+fn save_task_replacement_locked(
+    path: &Path,
+    state: &mut State,
+    id: &str,
+    replacement: &ScheduledTask,
+) -> Result<(), ApiError> {
+    save_locked(path, state, |stored| {
+        let current = stored
+            .tasks
+            .iter_mut()
+            .find(|current| current.id == id)
+            .context("定时任务不存在")?;
+        *current = replacement.clone();
+        Ok(())
+    })
 }
 
 fn sorted_tasks(tasks: &[ScheduledTask]) -> Vec<ScheduledTask> {
@@ -1785,7 +1760,15 @@ mod tests {
 
         // 错误结束后重新启用应清理 last_error。
         service
-            .finish_error_with_thread(&updated.id, run_id, "临时失败", None, "manual")
+            .finish_run(
+                &updated.id,
+                run_id,
+                None,
+                "manual",
+                TaskRunOutcome::Error {
+                    message: "临时失败",
+                },
+            )
             .await;
         let re_enabled = service.toggle(&updated.id, true, now + 3).await.unwrap();
         assert_eq!(re_enabled.status, "active");
@@ -1817,12 +1800,12 @@ mod tests {
             let run_at = now + 1_000 + index * 1_000;
             let (claimed, run_id) = service.begin_manual(&inserted.id, run_at).await.unwrap();
             service
-                .finish_success(
-                    &claimed,
+                .finish_run(
+                    &claimed.id,
                     run_id,
-                    run_at + 100,
                     Some(format!("thread-{index}")),
                     "manual",
+                    TaskRunOutcome::Success { now: run_at + 100 },
                 )
                 .await;
         }
@@ -1842,7 +1825,15 @@ mod tests {
         let due = service.claim_due(future + 10).await;
         assert_eq!(due.len(), 1);
         service
-            .finish_error_with_thread(&due[0].0.id, due[0].1, "接口超时", None, "scheduled")
+            .finish_run(
+                &due[0].0.id,
+                due[0].1,
+                None,
+                "scheduled",
+                TaskRunOutcome::Error {
+                    message: "接口超时",
+                },
+            )
             .await;
         let failed = &service.snapshot().await.unwrap()["tasks"][0];
         assert_eq!(failed["enabled"], false);
@@ -1854,7 +1845,15 @@ mod tests {
             .await
             .unwrap();
         service
-            .finish_error_with_thread(&retry1.id, run_id1, "再次超时", None, "manual")
+            .finish_run(
+                &retry1.id,
+                run_id1,
+                None,
+                "manual",
+                TaskRunOutcome::Error {
+                    message: "再次超时",
+                },
+            )
             .await;
         assert_eq!(
             service.snapshot().await.unwrap()["tasks"][0]["status"],
@@ -1867,7 +1866,15 @@ mod tests {
             .await
             .unwrap();
         service
-            .finish_error_with_thread(&retry2.id, run_id1, "陈旧令牌误杀", None, "manual")
+            .finish_run(
+                &retry2.id,
+                run_id1,
+                None,
+                "manual",
+                TaskRunOutcome::Error {
+                    message: "陈旧令牌误杀",
+                },
+            )
             .await;
         assert_eq!(
             service.snapshot().await.unwrap()["tasks"][0]["status"],
@@ -1876,12 +1883,12 @@ mod tests {
 
         // 手动重试成功 -> 转为 completed 并保持停用。
         service
-            .finish_success(
-                &retry2,
+            .finish_run(
+                &retry2.id,
                 run_id2,
-                future + 40,
                 Some("thread-retry-ok".into()),
                 "manual",
+                TaskRunOutcome::Success { now: future + 40 },
             )
             .await;
         let completed = &service.snapshot().await.unwrap()["tasks"][0];
@@ -2063,5 +2070,186 @@ mod tests {
                 "Antigravity 定时任务应放行 {allowed}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn finish_run_covers_success_and_error_state_transitions_and_guards() {
+        let now = 1_800_000_000_000u64;
+        let future = now + 3_600_000;
+        let long_error = "错".repeat(600);
+        let truncated_expected: String = long_error.chars().take(512).collect();
+
+        // 表驱动：覆盖 Success / Error 在 once 未来手动试跑、周期启用/暂停及 Error 512 字符截断与非 running 守卫。
+        for (
+            label,
+            schedule,
+            enabled,
+            source,
+            is_success,
+            expect_status,
+            expect_enabled,
+            expect_has_next,
+        ) in [
+            (
+                "once_future_manual_error",
+                json!({"kind": "once", "startAtMs": future}),
+                true,
+                "manual",
+                false,
+                "error",
+                true,
+                true,
+            ),
+            (
+                "once_scheduled_success",
+                json!({"kind": "once", "startAtMs": now + 10_000}),
+                true,
+                "scheduled",
+                true,
+                "completed",
+                false,
+                false,
+            ),
+            (
+                "interval_enabled_success",
+                json!({"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}),
+                true,
+                "manual",
+                true,
+                "active",
+                true,
+                true,
+            ),
+            (
+                "interval_paused_error",
+                json!({"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}),
+                false,
+                "manual",
+                false,
+                "paused",
+                false,
+                false,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let service = ScheduledTasks::new(directory.path()).unwrap();
+            let mut created = task_from_payload(
+                &json!({
+                    "name": label,
+                    "prompt": "巡检",
+                    "instanceId": "codex:local",
+                    "model": "gpt-6.1-sol",
+                    "schedule": schedule
+                }),
+                None,
+                now,
+            )
+            .unwrap();
+            if !enabled {
+                created.enabled = false;
+                created.status = "paused".into();
+                created.next_run_at_ms = None;
+            }
+            let inserted = service.insert(created).await.unwrap();
+            let (_claimed, run_id) = service
+                .begin_manual(&inserted.id, now + 1_000)
+                .await
+                .unwrap();
+            if is_success {
+                service
+                    .finish_run(
+                        &inserted.id,
+                        run_id,
+                        Some("thread-ok".into()),
+                        source,
+                        TaskRunOutcome::Success { now: now + 2_000 },
+                    )
+                    .await;
+            } else {
+                service
+                    .finish_run(
+                        &inserted.id,
+                        run_id,
+                        Some("thread-err".into()),
+                        source,
+                        TaskRunOutcome::Error {
+                            message: &long_error,
+                        },
+                    )
+                    .await;
+            }
+            let snapshot = service.snapshot().await.unwrap();
+            let task = &snapshot["tasks"][0];
+            assert_eq!(task["status"], expect_status, "case={label}");
+            assert_eq!(task["enabled"], expect_enabled, "case={label}");
+            assert_eq!(
+                task["nextRunAtMs"].is_u64(),
+                expect_has_next,
+                "case={label}"
+            );
+            if is_success {
+                assert_eq!(task["lastRunStatus"], "success", "case={label}");
+                assert!(task["lastError"].is_null(), "case={label}");
+                assert_eq!(task["lastThreadId"], "thread-ok", "case={label}");
+            } else {
+                assert_eq!(task["lastRunStatus"], "failed", "case={label}");
+                assert_eq!(task["lastError"], truncated_expected, "case={label}");
+                assert_eq!(task["lastThreadId"], "thread-err", "case={label}");
+            }
+        }
+
+        // 差异核验：仅 Error 分支在 status != "running" 时直接返回，Success 分支不拦截。
+        let directory = tempfile::tempdir().unwrap();
+        let service = ScheduledTasks::new(directory.path()).unwrap();
+        let created = task_from_payload(
+            &json!({
+                "name": "非 running 守卫",
+                "prompt": "巡检",
+                "instanceId": "codex:local",
+                "model": "gpt-6.1-sol",
+                "schedule": {"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}
+            }),
+            None,
+            now,
+        )
+        .unwrap();
+        let inserted = service.insert(created).await.unwrap();
+        let err_run_id = Uuid::new_v4();
+        {
+            let mut state = service.state.lock().await;
+            state.active_runs.insert(inserted.id.clone(), err_run_id);
+        }
+        service
+            .finish_run(
+                &inserted.id,
+                err_run_id,
+                None,
+                "manual",
+                TaskRunOutcome::Error {
+                    message: "应被跳过",
+                },
+            )
+            .await;
+        let after_err = &service.snapshot().await.unwrap()["tasks"][0];
+        assert!(after_err["lastError"].is_null());
+        assert_eq!(after_err["status"], "active");
+
+        let ok_run_id = Uuid::new_v4();
+        {
+            let mut state = service.state.lock().await;
+            state.active_runs.insert(inserted.id.clone(), ok_run_id);
+        }
+        service
+            .finish_run(
+                &inserted.id,
+                ok_run_id,
+                Some("thread-non-running".into()),
+                "manual",
+                TaskRunOutcome::Success { now: now + 5_000 },
+            )
+            .await;
+        let after_ok = &service.snapshot().await.unwrap()["tasks"][0];
+        assert_eq!(after_ok["lastRunStatus"], "success");
+        assert_eq!(after_ok["lastThreadId"], "thread-non-running");
     }
 }

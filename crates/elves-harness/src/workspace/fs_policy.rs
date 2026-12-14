@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use elves_core::paths::safe_relative_path;
 use elves_core::strip_verbatim_prefix;
 
-use super::{ApiError, is_allowed_local_or_same_wsl};
+use super::{ApiError, is_allowed_local_or_same_wsl, path_has_git_component};
 
 /// 工作区路径解析结果：同时保留逻辑路径与物理规范路径，避免下游混淆或反向泄露 canonical 路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,12 +79,7 @@ pub(super) enum EntryTarget {
 // 用户要求放开符号链接与 Windows 重解析点预览限制，允许目标指向本机或同 WSL 内的真实文件/目录；
 // 仍始终拦截 .git 内部路径以及 SMB/网络路径与跨 WSL 发行版路径。
 pub(super) fn canonical_target_allowed(anchor: &Path, candidate: &Path) -> bool {
-    if candidate.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(".git"))
-    }) {
+    if path_has_git_component(candidate) {
         return false;
     }
     let actual = PathBuf::from(
@@ -306,12 +301,7 @@ pub(super) fn probe_strict_workspace_kind(
         return None;
     }
     let rel = canonical_target.strip_prefix(canonical_root).ok()?;
-    if rel.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(".git"))
-    }) {
+    if path_has_git_component(rel) {
         return None;
     }
     let metadata = std::fs::metadata(&canonical_target).ok()?;

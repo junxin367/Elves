@@ -50,6 +50,48 @@ pub(super) fn verify_cached_workspace_root(
     Some(entry.root.clone())
 }
 
+pub(super) fn cached_workspace_root_entry(
+    keys: &[&Path],
+    require_git_repo: bool,
+) -> Option<WorkspaceRootCacheEntry> {
+    let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    keys.iter()
+        .find_map(|key| guard.get(*key))
+        .filter(|entry| {
+            (!require_git_repo || entry.is_git_repo)
+                && entry.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL
+        })
+        .cloned()
+}
+
+pub(super) fn insert_workspace_root_cache_entry(key: PathBuf, entry: WorkspaceRootCacheEntry) {
+    let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
+    if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES
+        && !guard.contains_key(&key)
+        && let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, value)| value.loaded_at)
+            .map(|(key, _)| key.clone())
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(key, entry);
+}
+
+pub(super) fn decode_git_toplevel_path(bytes: Vec<u8>) -> Result<PathBuf, ApiError> {
+    let root =
+        String::from_utf8(bytes).map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
+    let root = root.strip_suffix('\n').unwrap_or(&root);
+    Ok(PathBuf::from(root.strip_suffix('\r').unwrap_or(root)))
+}
+
 pub(crate) async fn resolve_workspace_root(
     cwd: PathBuf,
     authorization: &HarnessAuthorization,
@@ -58,16 +100,7 @@ pub(crate) async fn resolve_workspace_root(
         .check()
         .await
         .map_err(crate::authorization_error)?;
-    let cached_entry = {
-        let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(&cwd)
-            .filter(|entry| entry.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL)
-            .cloned()
-    };
+    let cached_entry = cached_workspace_root_entry(&[cwd.as_path()], false);
     if let Some(entry) = cached_entry {
         let cwd_check = cwd.clone();
         if let Ok(Some(verified_root)) =
@@ -90,10 +123,7 @@ pub(crate) async fn resolve_workspace_root(
     }
     let is_git_repo = output.success;
     let root = if output.success {
-        let root = String::from_utf8(output.bytes)
-            .map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
-        let root = root.strip_suffix('\n').unwrap_or(&root);
-        PathBuf::from(root.strip_suffix('\r').unwrap_or(root))
+        decode_git_toplevel_path(output.bytes)?
     } else {
         // 非 Git 的多仓库容器以会话工作目录为边界，不要求容器自身有 .git。
         cwd.clone()
@@ -127,21 +157,7 @@ pub(crate) async fn resolve_workspace_root(
     if let Some(entry) = cache_entry
         && (!entry.is_git_repo || entry.git_marker.is_some())
     {
-        let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
-        if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES
-            && !guard.contains_key(&cwd_for_cache)
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, value)| value.loaded_at)
-                .map(|(key, _)| key.clone())
-        {
-            guard.remove(&oldest_key);
-        }
-        guard.insert(cwd_for_cache, entry);
+        insert_workspace_root_cache_entry(cwd_for_cache, entry);
     }
 
     Ok(verified_root)
@@ -383,6 +399,39 @@ impl WorkspaceRepositories {
     }
 }
 
+pub(super) enum ModifiedContentDiff {
+    /// `staged` 分区中内容未发生变更（仅模式变化等）的路径集合。
+    StagedContentless {
+        paths: HashSet<String>,
+        truncated: bool,
+    },
+    /// `unstaged` 分区中内容实际变更的路径集合；输出截断时为 `None`（保留未知条目）。
+    UnstagedChanged {
+        paths: Option<HashSet<String>>,
+        truncated: bool,
+    },
+}
+
+impl ModifiedContentDiff {
+    pub(super) fn truncated(&self) -> bool {
+        match self {
+            Self::StagedContentless { truncated, .. } | Self::UnstagedChanged { truncated, .. } => {
+                *truncated
+            }
+        }
+    }
+
+    pub(super) fn entry_has_content_change(&self, path: &str) -> bool {
+        match self {
+            Self::StagedContentless { paths, .. } => !paths.contains(path),
+            Self::UnstagedChanged {
+                paths: Some(paths), ..
+            } => paths.contains(path),
+            Self::UnstagedChanged { paths: None, .. } => true,
+        }
+    }
+}
+
 impl Repository {
     pub(super) async fn discover(
         cwd: PathBuf,
@@ -401,19 +450,8 @@ impl Repository {
         .map_err(|_| ApiError::new(503, "无法读取当前会话的工作目录"))??;
         // 优先复用 WORKSPACE_ROOT_CACHE 已核验的 Git 仓库根，省去每次变更右键重复拉起 git rev-parse --show-toplevel；
         // 后续 rev-parse --verify HEAD 仍会继续执行 dubious ownership 与最新 HEAD 校验。
-        let cached_git_entry = {
-            let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-            let guard = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&raw_cwd)
-                .or_else(|| guard.get(&cwd))
-                .filter(|entry| {
-                    entry.is_git_repo && entry.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL
-                })
-                .cloned()
-        };
+        let cached_git_entry =
+            cached_workspace_root_entry(&[raw_cwd.as_path(), cwd.as_path()], true);
         let cached_root = if let Some(entry) = cached_git_entry {
             let cwd_check = cwd.clone();
             tokio::task::spawn_blocking(move || verify_cached_workspace_root(&cwd_check, &entry))
@@ -442,11 +480,7 @@ impl Repository {
             if !result.success || result.truncated {
                 return Err(ApiError::new(422, "当前会话的工作目录不在 Git 仓库中"));
             }
-            let root = String::from_utf8(result.bytes)
-                .map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
-            let root = root.strip_suffix('\n').unwrap_or(&root);
-            let root = root.strip_suffix('\r').unwrap_or(root);
-            let root = PathBuf::from(root);
+            let root = decode_git_toplevel_path(result.bytes)?;
             let cwd_for_entry = cwd.clone();
             let (root, marker) = tokio::task::spawn_blocking(move || {
                 let canonical = std::fs::canonicalize(root)?;
@@ -464,22 +498,7 @@ impl Repository {
                     git_marker: marker,
                     loaded_at: Instant::now(),
                 };
-                let cache =
-                    WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-                let mut guard = cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
-                if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES
-                    && !guard.contains_key(&cwd_for_entry)
-                    && let Some(oldest_key) = guard
-                        .iter()
-                        .min_by_key(|(_, value)| value.loaded_at)
-                        .map(|(key, _)| key.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
-                guard.insert(cwd_for_entry, entry);
+                insert_workspace_root_cache_entry(cwd_for_entry, entry);
             }
             root
         };
@@ -512,6 +531,75 @@ impl Repository {
         })
     }
 
+    pub(super) async fn diff_modified_content(
+        &self,
+        section: &str,
+        path: Option<&str>,
+    ) -> Result<ModifiedContentDiff, ApiError> {
+        let mut args = vec![
+            "diff",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "--diff-filter=M",
+        ];
+        if section == "staged" {
+            args.extend(["--raw", "--no-abbrev", "--cached"]);
+            if let Some(head) = self.head.as_deref() {
+                args.push(head);
+            }
+        } else {
+            args.push("--name-only");
+        }
+        args.push("--");
+        if let Some(path) = path {
+            args.push(path);
+        }
+        // 只在本次工作区查询中忽略执行权限；不修改仓库配置，也不影响已暂存内容。
+        let config = if section == "unstaged" {
+            &["core.filemode=false"][..]
+        } else {
+            &[][..]
+        };
+        let output = git_configured(
+            &self.root,
+            &args,
+            MAX_STATUS_BYTES,
+            Some(&self.authorization),
+            config,
+        )
+        .await?;
+        if !output.success && !output.truncated {
+            return Err(ApiError::new(503, "无法核对 Git 文件内容变化"));
+        }
+        if section == "staged" {
+            Ok(ModifiedContentDiff::StagedContentless {
+                paths: contentless_index_paths(&output.bytes),
+                truncated: output.truncated,
+            })
+        } else if !output.truncated {
+            // 只有完整结果才能用“未出现”判定内容未变，截断时保留未知条目。
+            let changed: HashSet<String> = output
+                .bytes
+                .split(|byte| *byte == 0)
+                .filter_map(|item| std::str::from_utf8(item).ok())
+                .map(str::to_owned)
+                .collect();
+            Ok(ModifiedContentDiff::UnstagedChanged {
+                paths: Some(changed),
+                truncated: false,
+            })
+        } else {
+            Ok(ModifiedContentDiff::UnstagedChanged {
+                paths: None,
+                truncated: true,
+            })
+        }
+    }
+
     pub(super) async fn snapshot(&self) -> Result<Snapshot, ApiError> {
         let output = git(
             &self.root,
@@ -540,64 +628,13 @@ impl Repository {
             {
                 continue;
             }
-            let mut args = vec![
-                "diff",
-                "-z",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--ignore-submodules=all",
-                "--no-renames",
-                "--diff-filter=M",
-            ];
-            if section == "staged" {
-                args.extend(["--raw", "--no-abbrev"]);
-                args.push("--cached");
-                if let Some(head) = self.head.as_deref() {
-                    args.push(head);
-                }
-            } else {
-                args.push("--name-only");
-            }
-            args.push("--");
-            // 只在本次工作区查询中忽略执行权限；不修改仓库配置，也不影响已暂存内容。
-            let config = if section == "unstaged" {
-                &["core.filemode=false"][..]
-            } else {
-                &[][..]
-            };
-            let output = git_configured(
-                &self.root,
-                &args,
-                MAX_STATUS_BYTES,
-                Some(&self.authorization),
-                config,
-            )
-            .await?;
-            if !output.success && !output.truncated {
-                return Err(ApiError::new(503, "无法核对 Git 文件内容变化"));
-            }
-            snapshot.truncated |= output.truncated;
-            if section == "staged" {
-                let contentless = contentless_index_paths(&output.bytes);
-                snapshot.files.retain(|entry| {
-                    entry.section != section
-                        || entry.status != "M"
-                        || !contentless.contains(&entry.path)
-                });
-            } else if !output.truncated {
-                // 只有完整结果才能用“未出现”判定内容未变，截断时保留未知条目。
-                let changed: HashSet<_> = output
-                    .bytes
-                    .split(|byte| *byte == 0)
-                    .filter_map(|path| std::str::from_utf8(path).ok())
-                    .collect();
-                snapshot.files.retain(|entry| {
-                    entry.section != section
-                        || entry.status != "M"
-                        || changed.contains(entry.path.as_str())
-                });
-            }
+            let diff = self.diff_modified_content(section, None).await?;
+            snapshot.truncated |= diff.truncated();
+            snapshot.files.retain(|entry| {
+                entry.section != section
+                    || entry.status != "M"
+                    || diff.entry_has_content_change(&entry.path)
+            });
         }
         Ok(snapshot)
     }
@@ -875,56 +912,9 @@ impl Repository {
                 .find(|item| item.path == path && item.section == section));
         }
         if entry.status == "M" && matches!(section, "staged" | "unstaged") {
-            let mut args = vec![
-                "diff",
-                "-z",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--ignore-submodules=all",
-                "--no-renames",
-                "--diff-filter=M",
-            ];
-            if section == "staged" {
-                args.extend(["--raw", "--no-abbrev", "--cached"]);
-                if let Some(head) = self.head.as_deref() {
-                    args.push(head);
-                }
-            } else {
-                args.push("--name-only");
-            }
-            args.push("--");
-            args.push(path);
-            let config = if section == "unstaged" {
-                &["core.filemode=false"][..]
-            } else {
-                &[][..]
-            };
-            let diff_output = git_configured(
-                &self.root,
-                &args,
-                MAX_STATUS_BYTES,
-                Some(&self.authorization),
-                config,
-            )
-            .await?;
-            if !diff_output.success && !diff_output.truncated {
-                return Err(ApiError::new(503, "无法核对 Git 文件内容变化"));
-            }
-            if section == "staged" {
-                let contentless = contentless_index_paths(&diff_output.bytes);
-                if contentless.contains(&entry.path) {
-                    return Ok(None);
-                }
-            } else if !diff_output.truncated {
-                let changed = diff_output
-                    .bytes
-                    .split(|byte| *byte == 0)
-                    .filter_map(|item| std::str::from_utf8(item).ok())
-                    .any(|item| item == entry.path);
-                if !changed {
-                    return Ok(None);
-                }
+            let diff = self.diff_modified_content(section, Some(path)).await?;
+            if !diff.entry_has_content_change(&entry.path) {
+                return Ok(None);
             }
         }
         Ok(Some(entry))

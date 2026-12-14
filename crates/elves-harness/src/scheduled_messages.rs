@@ -299,38 +299,9 @@ impl ScheduledMessages {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> Result<Value, ApiError> {
-        validate_withdraw(payload)?;
-        let thread_id = thread_id(payload)?;
-        let id = message_id(payload)?;
-        let state = self.state.lock().await;
-        if state.load_failed {
-            return Err(ApiError::new(
-                503,
-                "定时消息存储暂不可用，请重启 Harness 后重试",
-            ));
-        }
-        let message = state
-            .stored
-            .messages
-            .iter()
-            .find(|message| message.id == id && message.thread_id == thread_id)
-            .ok_or_else(|| ApiError::new(404, "定时消息不存在"))?;
-        if let Some(reason) = edit_block(message) {
-            return Err(ApiError::new(409, reason));
-        }
-        if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
-            return Err(ApiError::new(409, "定时消息已变化，请刷新后重新取回"));
-        }
-        let desktop = authorization.device.key_id == super::desktop::DEVICE_KEY_ID;
-        super::input_files::validate_for_device(&message.payload, desktop)?;
-        let has_staged = super::input_files::has_staged_refs(&message.payload)
-            || super::desktop_images::has_refs(&message.payload);
-        if has_staged && message.device_id != authorization.device.id {
-            return Err(ApiError::new(
-                403,
-                "含暂存附件的定时消息只能由原创建设备取回编辑",
-            ));
-        }
+        let (_state, message) = self
+            .find_withdrawable_message(payload, authorization)
+            .await?;
         // 撤回前让页面可靠保存完整原输入；即使撤回后的回执落盘中断，也不会只剩任务摘要。
         Ok(
             json!({"ok":true,"threadId":message.thread_id,"messageId":message.id,
@@ -722,15 +693,15 @@ impl ScheduledMessages {
         Ok(next)
     }
 
-    async fn withdraw(
+    async fn find_withdrawable_message(
         &self,
         payload: &Value,
         authorization: &HarnessAuthorization,
-    ) -> Result<ScheduledMessage, ApiError> {
+    ) -> Result<(tokio::sync::MutexGuard<'_, State>, ScheduledMessage), ApiError> {
         validate_withdraw(payload)?;
         let thread_id = thread_id(payload)?;
         let id = message_id(payload)?;
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         if state.load_failed {
             return Err(ApiError::new(
                 503,
@@ -762,8 +733,19 @@ impl ScheduledMessages {
             ));
         }
         let message = message.clone();
+        Ok((state, message))
+    }
+
+    async fn withdraw(
+        &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<ScheduledMessage, ApiError> {
+        let (mut state, message) = self
+            .find_withdrawable_message(payload, authorization)
+            .await?;
         save_locked(&self.path, &mut state, |stored| {
-            stored.messages.retain(|entry| entry.id != id);
+            stored.messages.retain(|entry| entry.id != message.id);
             Ok(())
         })?;
         Ok(message)

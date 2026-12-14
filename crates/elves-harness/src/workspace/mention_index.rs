@@ -126,11 +126,7 @@ pub(super) fn canonical_within_workspace_no_git(
     canonical_target
         .strip_prefix(canonical_root)
         .ok()
-        .is_some_and(|rel| {
-            !rel.components().any(|comp| {
-                matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
-            })
-        })
+        .is_some_and(|rel| !path_has_git_component(rel))
 }
 
 pub(super) fn make_mention_entry(path: String, is_dir: bool) -> MentionIndexEntry {
@@ -662,6 +658,20 @@ pub(super) fn score_mention_entry(
     Some(base_score + if changed { 25 } else { 0 })
 }
 
+fn build_mention_search_item(
+    entry: &MentionIndexEntry,
+    changes: &MentionChangeSet,
+) -> MentionSearchItem {
+    let status = changes.status_for(&entry.path).map(str::to_owned);
+    MentionSearchItem {
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        kind: if entry.is_dir { "directory" } else { "file" },
+        changed: status.is_some(),
+        change_status: status,
+    }
+}
+
 pub(super) fn select_mention_items(
     entries: &[MentionIndexEntry],
     changes: &MentionChangeSet,
@@ -707,17 +717,7 @@ pub(super) fn select_mention_items(
         ranked.sort_by(cmp);
         let items = ranked
             .into_iter()
-            .map(|(_, _, _, idx)| {
-                let entry = &entries[idx];
-                let status = changes.status_for(&entry.path).map(str::to_owned);
-                MentionSearchItem {
-                    path: entry.path.clone(),
-                    name: entry.name.clone(),
-                    kind: if entry.is_dir { "directory" } else { "file" },
-                    changed: status.is_some(),
-                    change_status: status,
-                }
-            })
+            .map(|(_, _, _, idx)| build_mention_search_item(&entries[idx], changes))
             .collect();
         return (items, total > limit);
     }
@@ -744,17 +744,7 @@ pub(super) fn select_mention_items(
     scored.sort_by(cmp);
     let items = scored
         .into_iter()
-        .map(|(_, _, _, idx)| {
-            let entry = &entries[idx];
-            let status = changes.status_for(&entry.path).map(str::to_owned);
-            MentionSearchItem {
-                path: entry.path.clone(),
-                name: entry.name.clone(),
-                kind: if entry.is_dir { "directory" } else { "file" },
-                changed: status.is_some(),
-                change_status: status,
-            }
-        })
+        .map(|(_, _, _, idx)| build_mention_search_item(&entries[idx], changes))
         .collect();
     (items, total > limit)
 }

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, HarnessAuthorization, PathBase, REQUEST_TIMEOUT, WebState,
-    apply_no_store_safe_headers, browser_file_mime, no_store, read_local,
+    apply_no_store_safe_headers, browser_file_mime, no_store, path_has_git_component, read_local,
     resolve_file_target_with_registered_projects,
 };
 
@@ -276,12 +276,7 @@ fn ensure_strict_root_containment(root: &Path, relative: &str) -> Result<(), Api
         }
         Err(_) => return Err(ApiError::new(403, "无法解析 HTML 预览资源路径")),
     };
-    if canonical_target.components().any(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|value| value.eq_ignore_ascii_case(".git"))
-    }) {
+    if path_has_git_component(&canonical_target) {
         return Err(ApiError::new(403, "不允许在 HTML 预览中访问 Git 内部文件"));
     }
     let norm_root = PathBuf::from(

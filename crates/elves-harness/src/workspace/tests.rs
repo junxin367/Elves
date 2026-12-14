@@ -6406,3 +6406,156 @@ fn is_valid_requested_path_enforces_non_blank_length_and_nul_limits() {
         assert_eq!(is_valid_requested_path(path), expected, "path={path:?}");
     }
 }
+
+#[test]
+fn path_has_git_component_detects_ascii_case_insensitive_git_segments() {
+    for (path, expected) in [
+        (".git", true),
+        (".GIT", true),
+        ("sub/.Git/config", true),
+        ("../.git/HEAD", true),
+        (".gitignore", false),
+        ("sub/.git-hooks/pre-commit", false),
+        ("foo/.git2/index", false),
+        ("src/main.rs", false),
+    ] {
+        assert_eq!(
+            path_has_git_component(Path::new(path)),
+            expected,
+            "path={path:?}"
+        );
+    }
+}
+
+#[test]
+fn decode_git_toplevel_path_trims_crlf_and_rejects_invalid_utf8() {
+    for (bytes, expected_ok) in [
+        (b"/repo/root\n".to_vec(), Some("/repo/root")),
+        (b"C:\\repo\\root\r\n".to_vec(), Some("C:\\repo\\root")),
+        (b"/repo/no-newline".to_vec(), Some("/repo/no-newline")),
+        (vec![0xff, 0xfe], None),
+    ] {
+        let result = decode_git_toplevel_path(bytes);
+        match expected_ok {
+            Some(expected) => assert_eq!(result.unwrap(), PathBuf::from(expected)),
+            None => {
+                let err = result.unwrap_err();
+                assert_eq!(err.status_code(), 422);
+                assert_eq!(err.message, "Git 仓库路径编码无法识别");
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_workspace_root_entry_respects_git_requirement_key_order_and_ttl() {
+    let token = uuid::Uuid::new_v4().to_string();
+    let git_key = PathBuf::from(format!("__test_ws_cache_git_{token}"));
+    let non_git_key = PathBuf::from(format!("__test_ws_cache_nongit_{token}"));
+    let expired_key = PathBuf::from(format!("__test_ws_cache_expired_{token}"));
+    let missing_key = PathBuf::from(format!("__test_ws_cache_missing_{token}"));
+
+    let now = Instant::now();
+    let git_entry = WorkspaceRootCacheEntry {
+        root: PathBuf::from(format!("root_git_{token}")),
+        canonical_cwd: git_key.clone(),
+        is_git_repo: true,
+        git_marker: Some(GitMarkerFingerprint {
+            is_dir: true,
+            len: 0,
+            modified: None,
+        }),
+        loaded_at: now,
+    };
+    let non_git_entry = WorkspaceRootCacheEntry {
+        root: PathBuf::from(format!("root_nongit_{token}")),
+        canonical_cwd: non_git_key.clone(),
+        is_git_repo: false,
+        git_marker: None,
+        loaded_at: now,
+    };
+    let expired_entry = WorkspaceRootCacheEntry {
+        root: PathBuf::from(format!("root_expired_{token}")),
+        canonical_cwd: expired_key.clone(),
+        is_git_repo: true,
+        git_marker: None,
+        loaded_at: now - WORKSPACE_ROOT_CACHE_TTL - Duration::from_secs(1),
+    };
+
+    {
+        let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(git_key.clone(), git_entry.clone());
+        guard.insert(non_git_key.clone(), non_git_entry.clone());
+        guard.insert(expired_key.clone(), expired_entry);
+    }
+
+    for (keys, require_git_repo, expected_root) in [
+        (
+            vec![non_git_key.as_path()],
+            false,
+            Some(non_git_entry.root.as_path()),
+        ),
+        (vec![non_git_key.as_path()], true, None),
+        (vec![non_git_key.as_path(), git_key.as_path()], true, None),
+        (
+            vec![missing_key.as_path(), git_key.as_path()],
+            true,
+            Some(git_entry.root.as_path()),
+        ),
+        (vec![expired_key.as_path()], false, None),
+    ] {
+        let got = cached_workspace_root_entry(&keys, require_git_repo);
+        assert_eq!(
+            got.as_ref().map(|entry| entry.root.as_path()),
+            expected_root,
+            "keys={keys:?}, require_git_repo={require_git_repo}"
+        );
+    }
+
+    let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&git_key);
+    guard.remove(&non_git_key);
+    guard.remove(&expired_key);
+}
+
+#[tokio::test]
+async fn diff_modified_content_covers_staged_and_unstaged_repo_and_single_path() {
+    let (_fixture, _state, repo) = fixture_repo().await;
+    let root = &repo.root;
+    std::fs::write(root.join("staged.txt"), "v1\n").unwrap();
+    std::fs::write(root.join("unstaged.txt"), "v1\n").unwrap();
+    std::fs::write(root.join("clean.txt"), "v1\n").unwrap();
+    git_commit_all(root, "init").await;
+
+    std::fs::write(root.join("staged.txt"), "v2\n").unwrap();
+    assert!(
+        git_unchecked(root, &["add", "staged.txt"], 16 * 1024)
+            .await
+            .unwrap()
+            .success
+    );
+    std::fs::write(root.join("unstaged.txt"), "v2-worktree\n").unwrap();
+
+    for (section, path, check_path, expected_changed) in [
+        ("staged", None, "staged.txt", true),
+        ("staged", Some("staged.txt"), "staged.txt", true),
+        ("unstaged", None, "unstaged.txt", true),
+        ("unstaged", Some("unstaged.txt"), "unstaged.txt", true),
+        ("unstaged", None, "clean.txt", false),
+        ("unstaged", Some("clean.txt"), "clean.txt", false),
+    ] {
+        let diff = repo.diff_modified_content(section, path).await.unwrap();
+        assert!(!diff.truncated());
+        assert_eq!(
+            diff.entry_has_content_change(check_path),
+            expected_changed,
+            "section={section}, path={path:?}, check_path={check_path}"
+        );
+    }
+}

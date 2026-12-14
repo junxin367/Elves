@@ -52,7 +52,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 实例目录、历史会话已知运行环境实例回填与侧栏项目 ID 多键匹配 | `rust-lock-instances` | `crates/elves-harness/src/instances.rs`：`annotate_codex`、`append_known_backend_instances`、`filter_sidebar`、`find_sidebar_project_by_id` |
 | Antigravity 与 Claude 写命令前导门控、锁序与外部占用探测 | `rust-lock-session-command-guard` | `crates/elves-harness/src/session_command_guard.rs`：`enter_command_gate`、`probe_external_occupancy_and_reload`、`reject_mismatched_payload_backend` |
 | 终端打开命令构造、释放校验与图标辅助 | `rust-lock-open-in` | `crates/elves-harness/src/open_in.rs`：`build_local_or_wsl_cli_launch`、`ensure_terminal_release_allowed`、`explorer_icon`、`format_cli_window_title`、`open_agy_onboarding`、`wsl_icon` |
-| 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL）与相对路径防越界规范展开 | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path`、`expand_contained_relative_paths` |
+| 工作区接口请求路径合法性校验（非空白、≤16 KiB 且不含 NUL）、相对路径防越界规范展开与 `.git` 路径组件检测 | `rust-lock-workspace` | `crates/elves-harness/src/workspace.rs`：`is_valid_requested_path`、`expand_contained_relative_paths`、`path_has_git_component` |
 | 缓存冷却剩余重试毫秒计算、额度观测 72 小时保留期（含 30 秒时钟误差容忍）判定与按代次/TTL 保护的进程内占用缓存写入 | `rust-lock-cache` | `crates/elves-harness/src/cache.rs`：`retry_after_ms`、`within_quota_retention`、`insert_epoch_ttl_cache`（同时锁定已删除旧名 `claude_retry_after_ms`、`quota_retry_after_ms`、`within_retention` 防复活） |
 | CLI / ACP 严格三段 SemVer 版本号提取、非交互子进程限长读取及超时输出收集与本机 CLI 无窗口升级命令构造 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`、`read_limited_async`、`collect_child_output_with_timeout`、`build_local_cli_update_command`（附 `ChildOutputOutcome`、`ChildOutputError`；同时锁定已删除旧名 `parse_cli_semver` 防复活；旧名 `read_limited` 因表外 `apps/elves/src-tauri/src/resource_cache.rs` 仍有不同语义的同步文件读取函数暂未纳入正则） |
 | 安装器关闭桌面客户端与独立代理管理器进程（按需优雅等待、隐藏窗口与强杀收口） | `rust-lock-service` | `crates/elves-harness/src/service.rs`：`terminate_installer_target` |
@@ -227,6 +227,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | MCP 活态仓库与实例快照实时加载（可控缓存回写） | `rust-lock-mcp-mod` | `crates/elves-harness/src/mcp/mod.rs`：`load_live_state`（同时锁定已删除旧名 `load_live_state_for_write` 防复活；因表外 `crates/elves-harness/src/skills/mod.rs` 存在同名私有函数，规则作用域限定在 `crates/elves-harness/src/mcp/**/*.rs`） |
 | Claude / Antigravity JSON MCP 配置无损写入 | `rust-lock-mcp-driver` | `crates/elves-harness/src/mcp/driver.rs`：`apply_json_mcp`（同时锁定已删除旧名 `apply_claude_json`、`apply_antigravity_json` 防复活） |
 | MCP 目标实例写前统一预检（离线跳过/去重、修订号冲突与 WSL stdio 投影） | `rust-lock-mcp-reconcile` | `crates/elves-harness/src/mcp/reconcile.rs`：`preflight_mcp_target_snapshot` |
+| 工作区根缓存读写淘汰、Git toplevel 路径解码与 `M` 条目内容变更 `git diff` 核对 | `rust-lock-workspace-git` | `crates/elves-harness/src/workspace/git.rs`：`cached_workspace_root_entry`、`insert_workspace_root_cache_entry`、`decode_git_toplevel_path`、`diff_modified_content`（附 `ModifiedContentDiff`） |
+| 工作区 Mention 检索条目构造 | `rust-lock-workspace-mention-index` | `crates/elves-harness/src/workspace/mention_index.rs`：`build_mention_search_item` |
+| 定时任务持锁替换落盘与运行成功/失败终态收尾 | `rust-lock-scheduled-tasks` | `crates/elves-harness/src/scheduled_tasks.rs`：`save_task_replacement_locked`、`finish_run`（附 `TaskRunOutcome`；同时锁定已删除旧名 `finish_success`、`finish_error_with_thread` 防复活） |
+| 定时消息撤回与草稿快照前置校验、查找与设备附件隔离 | `rust-lock-scheduled-messages` | `crates/elves-harness/src/scheduled_messages.rs`：`find_withdrawable_message` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

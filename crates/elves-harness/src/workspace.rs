@@ -1670,6 +1670,16 @@ pub(crate) fn expand_contained_relative_paths(root: &Path, rels: &[String], out:
     }
 }
 
+/// 校验路径的任意规范组件是否为 `.git`（忽略 ASCII 大小写），用于阻断 `.git` 内部元数据访问。
+pub(crate) fn path_has_git_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git")
+        )
+    })
+}
+
 pub(in crate::workspace) fn parse_path_base(payload: &Value) -> Result<PathBase, ApiError> {
     parse_path_base_value(payload.get("pathBase"))
 }
@@ -2002,11 +2012,7 @@ fn resolve_strict_workspace_target_sync(
     if canonical_target
         .strip_prefix(canonical_root)
         .ok()
-        .is_none_or(|rel| {
-            rel.components().any(|comp| {
-                matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
-            })
-        })
+        .is_none_or(path_has_git_component)
     {
         return Err(ApiError::new(403, "不允许引用 .git 内部元数据路径"));
     }
