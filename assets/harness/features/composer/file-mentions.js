@@ -4,7 +4,7 @@
 // 2. 负责工作区相对路径规范化、Token 格式化、正文行内提取（跳过围栏代码块与行内反引号）、
 //    同消息最短唯一展示名消歧、草稿条目规整（含后端严格 4 键序列化）以及 Codex 原生 Mention 去重判定。
 
-import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../../file-reference.js";
+import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath, scanQuotedStringEnd } from "../../file-reference.js";
 import { countChar } from "../../format.js";
 import { matchesWorkspaceRelativeMentionPath, normalizeMentionPathForCompare } from "../quotes/model.js";
 
@@ -173,21 +173,8 @@ function stripTrailingMentionPunctuation(token) {
 // 扫描 `@"..."` 双引号提及路径；未闭合引号（遇到 `\n`/`\r` 或文本末尾）不吞掉同行或下一行合法提及，
 // 与后端 quote_refs::extract_inline_workspace_mentions 一致仅跳过当前 `@` 继续扫描。
 export function scanQuotedFileMention(source, atIndex) {
-  let j = atIndex + 2;
-  let value = "";
-  while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
-    if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
-      value += source[j + 1];
-      j += 2;
-      continue;
-    }
-    if (source[j] === '"') {
-      return { closed: true, value, nextIndex: j + 1 };
-    }
-    value += source[j];
-    j++;
-  }
-  return { closed: false, value: "", nextIndex: atIndex + 1 };
+  const quoted = scanQuotedStringEnd(source, atIndex + 2);
+  return quoted.closed ? quoted : { closed: false, value: "", nextIndex: atIndex + 1 };
 }
 
 /**

@@ -12,3 +12,7 @@ invalid:
   - 'export { normalizeWorkspaceRelativePath };'
   - 'export { helper as normalizeWorkspaceRelativePath };'
   - 'export { helper as normalizeWorkspaceMentionRelativePath } from "./file-reference.js";'
+  - 'function scanQuotedStringEnd(source, startIndex) { return { closed: false, value: "", nextIndex: startIndex }; }'
+  - 'export const scanQuotedStringEnd = (source, i) => ({ closed: false, value: "", nextIndex: i });'
+  - 'export { scanQuotedStringEnd } from "./file-reference.js";'
+  - 'export { scan as scanQuotedStringEnd };'

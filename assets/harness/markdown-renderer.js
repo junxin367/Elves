@@ -1,5 +1,5 @@
 import { videoPreviewMarkup } from "./attachments.js";
-import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "./file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath, scanQuotedStringEnd } from "./file-reference.js";
 import { countChar } from "./format.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
@@ -341,29 +341,13 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const prevOk = isAllowedFileMentionPrevText(prevRaw);
       if (!prevOk || src.length < 2) return;
       if (src[1] === '"') {
-        let j = 2;
-        let buf = "";
-        let closed = false;
-        while (j < src.length && src[j] !== "\n" && src[j] !== "\r") {
-          if (src[j] === "\\" && j + 1 < src.length && (src[j + 1] === '"' || src[j + 1] === "\\")) {
-            buf += src[j + 1];
-            j += 2;
-            continue;
-          }
-          if (src[j] === '"') {
-            closed = true;
-            j++;
-            break;
-          }
-          buf += src[j];
-          j++;
-        }
-        if (!closed) return;
-        const parsed = parseFileMentionCandidate(buf);
+        const quoted = scanQuotedStringEnd(src, 2);
+        if (!quoted.closed) return;
+        const parsed = parseFileMentionCandidate(quoted.value);
         if (!parsed.path) return;
         return {
           type: "inlineFileMention",
-          raw: src.slice(0, j),
+          raw: src.slice(0, quoted.nextIndex),
           path: parsed.path,
           isDirHint: parsed.isDirHint,
           isAbsolute: parsed.isAbsolute,
@@ -672,32 +656,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         }
 
         if (i + 1 < text.length && text[i + 1] === '"') {
-          let j = i + 2;
-          let buf = "";
-          let closed = false;
-          while (j < text.length && text[j] !== "\n" && text[j] !== "\r") {
-            if (text[j] === "\\" && j + 1 < text.length && (text[j + 1] === '"' || text[j + 1] === "\\")) {
-              buf += text[j + 1];
-              j += 2;
-              continue;
-            }
-            if (text[j] === '"') {
-              closed = true;
-              j++;
-              break;
-            }
-            buf += text[j];
-            j++;
-          }
-          if (closed) {
-            const parsed = parseFileMentionCandidate(buf);
+          const quoted = scanQuotedStringEnd(text, i + 2);
+          if (quoted.closed) {
+            const parsed = parseFileMentionCandidate(quoted.value);
             if (parsed.path) {
               result +=
                 renderPathsWithInlineQuotes(text.slice(start, i), start > 0 ? text[start - 1] : "") +
                 inlineFileMentionHtml(parsed.path, parsed.isDirHint, parsed.isAbsolute);
-              start = j;
+              start = quoted.nextIndex;
             }
-            i = j;
+            i = quoted.nextIndex;
           } else {
             // 未闭合引号不吞掉同行后续 @path，仅跳过当前 `@` 继续扫描。
             i = i + 1;

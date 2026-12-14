@@ -242,3 +242,23 @@ export function normalizeAbsoluteMentionPath(raw) {
   }
   return "";
 }
+
+// 扫描双引号行内文件提及内容（从开引号后首字符 `startIndex` 起至同行闭合 `"`，支持 `\"` 与 `\\` 转义，遇 `\n`/`\r`/EOF 视为未闭合），
+// 供根目录 markdown-renderer.js 与 features/composer/file-mentions.js 共用，确保正文渲染与输入扫描 100% 同构。
+export function scanQuotedStringEnd(source, startIndex) {
+  let j = startIndex;
+  let value = "";
+  while (j < source.length && source[j] !== "\n" && source[j] !== "\r") {
+    if (source[j] === "\\" && j + 1 < source.length && (source[j + 1] === '"' || source[j + 1] === "\\")) {
+      value += source[j + 1];
+      j += 2;
+      continue;
+    }
+    if (source[j] === '"') {
+      return { closed: true, value, nextIndex: j + 1 };
+    }
+    value += source[j];
+    j++;
+  }
+  return { closed: false, value: "", nextIndex: startIndex };
+}

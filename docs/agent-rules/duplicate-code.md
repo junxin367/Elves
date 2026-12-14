@@ -109,7 +109,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | UTF-8 字节长度计算、工作区目标复制类右键菜单项构造与消息发送时间戳提取 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`buildCopyPathMenuItem`、`resolveMessageSentAtMs`（同时锁定已删除旧名 `nativeMessageSentAtMs` 防复活） |
 | 后端标识归一化、会话未完成目标判定与提交前忙碌门禁 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend`、`hasThreadUnfinishedGoal`、`checkSubmissionBusyGuards`（同时锁定已删除旧名 `sessionHasUnfinishedGoal` 防复活） |
 | 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
-| 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
+| 工作区相对路径单源规范化与双引号行内提及扫描 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`、`scanQuotedStringEnd`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
 | 工作区相对路径提及归属匹配与引用胶囊栏签名元组投影 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath`、`quoteRenderSignatureTuple` |
 | 文件提及选择数组校验、引号文件提及扫描与行内文件提及主扫描循环 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`、`scanQuotedFileMention`、`scanInlineFileMentions`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 | 排队快照版本号判定、面板队列快照应用与兜底重拉、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`applyPaneQueueSnapshotOrReload`、`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
