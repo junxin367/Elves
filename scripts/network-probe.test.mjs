@@ -2942,3 +2942,117 @@ test("[ARCH-R45] page-lifecycle.js：beginOfflineConnectionGrace 直接单测（
     },
   );
 });
+
+test("[ARCH-R45 单元测试] channels.js::readJsonOverWsOrFallback 覆盖 2xx 校验、401 backendAuthRequired 保护、次通道故障与异常回落", async () => {
+  const { readJsonOverWsOrFallback } = await import("../assets/harness/channels.js");
+  const cases = [
+    {
+      name: "rpc 为 null 回落 HTTP",
+      rpc: () => null,
+      expect: { handled: false, failedOrigins: [] },
+    },
+    {
+      name: "2xx 无 isOkBody 接受 null 响应体（api.js 语义）",
+      rpc: () => ({ status: 200, body: null }),
+      expect: { handled: true, value: null, failedOrigins: [] },
+    },
+    {
+      name: "2xx isOkBody 拦截 ok===false（changes-store.js 语义）",
+      rpc: () => ({ status: 200, body: { ok: false }, secondaryChannel: true }),
+      isOkBody: body => body?.ok !== false,
+      buildError: (status, body) => Object.assign(new Error(body?.message || `请求失败（HTTP ${status}）`), { code: status }),
+      expectError: { message: "请求失败（HTTP 200）", code: 200, secondaryChannel: true },
+    },
+    {
+      name: "2xx isOkBody 要求 ok===true（session-files.js 语义）",
+      rpc: () => ({ status: 200, body: { files: [] } }),
+      isOkBody: body => body?.ok === true,
+      buildError: status => Object.assign(new Error(`读取失败（HTTP ${status}）`), { code: status }),
+      expectError: { message: "读取失败（HTTP 200）", code: 200 },
+    },
+    {
+      name: "afterRpc 抛 AbortError 直接重抛",
+      rpc: () => ({ status: 200, body: { ok: true } }),
+      afterRpc: () => {
+        throw Object.assign(new Error("请求已取消。"), { name: "AbortError" });
+      },
+      expectError: { name: "AbortError", message: "请求已取消。" },
+    },
+    {
+      name: "429 与 413 wsPayloadTooLarge 静默回落且不标脏",
+      rpc: () => ({ status: 413, body: { ok: false, wsPayloadTooLarge: true }, origin: "https://alt.example", secondaryChannel: true }),
+      expect: { handled: false, failedOrigins: [] },
+    },
+    {
+      name: "413 非 wsPayloadTooLarge 原样抛错",
+      rpc: () => ({ status: 413, body: { ok: false, message: "太大" } }),
+      expectError: { message: "太大", code: 413 },
+    },
+    {
+      name: "次通道 401 且非 backendAuthRequired 判定通道故障并回落",
+      rpc: () => ({ status: 401, body: { ok: false }, origin: "https://alt.example", secondaryChannel: true }),
+      expect: { handled: false, failedOrigins: ["https://alt.example"] },
+    },
+    {
+      name: "次通道 401 且 backendAuthRequired===true 原样抛错且不标脏",
+      rpc: () => ({ status: 401, body: { ok: false, backendAuthRequired: true, message: "需登录" }, origin: "https://alt.example", secondaryChannel: true }),
+      expectError: { message: "需登录", code: 401, secondaryChannel: true },
+      expectFailedOrigins: [],
+    },
+    {
+      name: "次通道非结构化 503 标脏并回落",
+      rpc: () => ({ status: 503, body: {}, origin: "https://alt.example", secondaryChannel: true }),
+      expect: { handled: false, failedOrigins: ["https://alt.example"] },
+    },
+    {
+      name: "次通道结构化 503(ok===false) 原样抛错且不标脏",
+      rpc: () => ({ status: 503, body: { ok: false, message: "后端忙" }, origin: "https://alt.example", secondaryChannel: true }),
+      expectError: { message: "后端忙", code: 503, secondaryChannel: true },
+      expectFailedOrigins: [],
+    },
+    {
+      name: "wsTransportUnavailable 且次通道标脏后回落",
+      rpc: () => {
+        throw Object.assign(new Error("断流"), { wsTransportUnavailable: true, secondaryChannel: true, origin: "https://alt.example" });
+      },
+      expect: { handled: false, failedOrigins: ["https://alt.example"] },
+    },
+    {
+      name: "wsTransportUnavailable 但 signal 已取消须直接重抛",
+      aborted: true,
+      rpc: () => {
+        throw Object.assign(new Error("断流"), { wsTransportUnavailable: true, secondaryChannel: true, origin: "https://alt.example" });
+      },
+      expectError: { message: "断流" },
+      expectFailedOrigins: [],
+    },
+  ];
+  for (const row of cases) {
+    const failedOrigins = [];
+    const ac = new AbortController();
+    if (row.aborted) ac.abort(new Error("cancelled"));
+    const call = () =>
+      readJsonOverWsOrFallback({
+        action: "workspace/files",
+        payload: { path: "" },
+        signal: ac.signal,
+        afterRpc: row.afterRpc || null,
+        isOkBody: row.isOkBody || null,
+        buildError: row.buildError || null,
+        onChannelFailure: origin => failedOrigins.push(origin),
+        readOverWs: async () => row.rpc(),
+      });
+    if (row.expectError) {
+      await assert.rejects(call, err => {
+        for (const [k, v] of Object.entries(row.expectError)) assert.equal(err[k], v, `${row.name}: err.${k}`);
+        return true;
+      });
+      if (row.expectFailedOrigins) assert.deepEqual(failedOrigins, row.expectFailedOrigins, row.name);
+    } else {
+      const res = await call();
+      assert.equal(res.handled, row.expect.handled, row.name);
+      if ("value" in row.expect) assert.deepEqual(res.value, row.expect.value, row.name);
+      assert.deepEqual(failedOrigins, row.expect.failedOrigins, row.name);
+    }
+  }
+});

@@ -5,7 +5,7 @@ import {
   activateRemoteChannels,
   measurementsExcludingOrigin,
   raceRemoteRead,
-  requestReadOverWs,
+  readJsonOverWsOrFallback,
   requestRemote,
   validateRemoteReceipt,
 } from "../channels.js";
@@ -172,31 +172,14 @@ export async function api(
       // 白名单只读 JSON 查询（/api/read/*、/api/workspace/* 及只读 /api/settings/*）优先走已连通的 /api/events/ws 快车道（不占用 HTTP/1.1 6 连接池）；
       // WS 未就绪、断连、429 并发满、413 超大载荷（改走 gzip HTTP）或第二通道鉴权/网关故障时自动回落 HTTP。
       if (wsReadEligible) {
-        try {
-          const rpc = await requestReadOverWs(wsReadAction, body, transportSignal);
-          if (rpc) {
-            if (rpc.status >= 200 && rpc.status < 300) return rpc.body;
-            const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
-            // 仅第二通道鉴权失效或非结构化网关 502/503/504 才判定通道故障；
-            // 后端经已连通 WS 返回的应用层结构化 502/503/504（body.ok === false）或单主通道错误必须原样抛出，避免误标脏唯一主通道锁死全站 HTTP。
-            const wsChannelFailure =
-              (rpc.status === 401 && rpc.secondaryChannel && rpc.body?.backendAuthRequired !== true) ||
-              ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
-            if (wsChannelFailure && rpc.origin) {
-              markWsOriginUnavailable(rpc.origin);
-            }
-            if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
-              const rpcError = buildRemoteError(rpc.status, rpc.body, "application/json");
-              if (rpc.secondaryChannel) rpcError.secondaryChannel = true;
-              throw rpcError;
-            }
-          }
-        } catch (wsError) {
-          if (!wsError?.wsTransportUnavailable || transportSignal?.aborted) throw wsError;
-          if (wsError.secondaryChannel && wsError.origin) {
-            markWsOriginUnavailable(wsError.origin);
-          }
-        }
+        const wsResult = await readJsonOverWsOrFallback({
+          action: wsReadAction,
+          payload: body,
+          signal: transportSignal,
+          buildError: (status, rpcBody) => buildRemoteError(status, rpcBody, "application/json"),
+          onChannelFailure: markWsOriginUnavailable,
+        });
+        if (wsResult.handled) return wsResult.value;
         // WS 未命中通道故障标脏而回落 HTTP（如断连/半开静默/null/429/413）时，刷新最新通道测量快照，避免沿用调用前旧 RTT 再撞已失效次通道。
         if (!wsMarkedUnavailable) {
           httpMeasurements = currentChannelMeasurements();

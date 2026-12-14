@@ -106,7 +106,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 工作区相对路径提及归属匹配与引用胶囊栏签名元组投影 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath`、`quoteRenderSignatureTuple` |
 | 文件提及选择数组校验、引号文件提及扫描与行内文件提及主扫描循环 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`、`scanQuotedFileMention`、`scanInlineFileMentions`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 | 排队快照版本号判定、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
-| 排除指定故障源的通道测量快照、统一 AbortError 构造与 1500ms 保护窗防抖联网通知 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`（同时锁定已删除旧名 `makeAbortError` 防复活） |
+| 排除指定故障源的通道测量快照、统一 AbortError 构造、1500ms 保护窗防抖联网通知与 WS 只读 JSON RPC 回退编排 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`、`readJsonOverWsOrFallback`（同时锁定已删除旧名 `makeAbortError` 防复活） |
 | 队列面板输入框刷新与当前线程读取辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`、`resolveQueuePaneThread`（同时锁定已删除旧名 `refreshPane` 防复活） |
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
 | 只读快照在途写入叠加层按 opId 安全清理、实例独立串行 Promise 队列工厂与所有权事务删除 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue`、`deleteOwnedReadCacheEntries` |
@@ -145,7 +145,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 实例 API 模型映射行 1m 后缀剥离与归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow` |
 | 会话面板回底实时流委托、不支持降级返回与队列回执收口 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`、`applyQueueReceiptSettlement`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
 | 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
-| 工作区文件列表结构校验 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList` |
+| 工作区文件列表结构校验与列表行右键/长按菜单手势绑定 | `js-lock-session-files` | `assets/harness/session-files.js`：`isValidWorkspaceFileList`、`bindWorkspaceContextMenuGesture`（`cancelPress` 因 `assets/harness/session-menu.js` 仍有不同语义的同名函数暂不纳入全仓禁用正则） |
 | 审批面板提问提交按钮定位、步进提交与索引激活 | `js-lock-approval-deck-render` | `assets/harness/features/approval-deck-render.js`：`activateApprovalRequestIndex`、`commitApprovalQuestionStep`、`findQuestionSubmitButton`（同时锁定已删除旧名 `getCardSubmitButton` 防复活） |
 | 定时任务加载失败状态渲染 | `js-lock-scheduled-tasks` | `assets/harness/features/scheduled-tasks.js`：`renderScheduledTasksLoadError` |
 | 活跃面板实时流存储初始化确保 | `js-lock-live-ingest` | `assets/harness/features/conversation/live-ingest.js`：`ensureActivePaneLiveStore` |

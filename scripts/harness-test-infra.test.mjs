@@ -113,6 +113,7 @@ test("harness-esm-loader：真实导入 features/sidebar/deletion-state.js 与 f
         activateRemoteChannels() {},
         measurementsExcludingOrigin: (_origin, base = []) => base,
         raceRemoteRead: async () => ({ status: 200, ok: true }),
+        readJsonOverWsOrFallback: async () => ({ handled: false, value: undefined }),
         requestReadOverWs: async () => null,
         requestRemote: async () => ({ status: 200, ok: true }),
         validateRemoteReceipt: () => true,

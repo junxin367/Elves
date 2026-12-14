@@ -1,5 +1,5 @@
 import { safeInlineImageSource } from "../attachments.js";
-import { createWorkspaceBranch, displayWorkspaceName, displayWorkspacePath, setWorkspaceBranch } from "../session-files.js";
+import { bindWorkspaceContextMenuGesture, createWorkspaceBranch, displayWorkspaceName, displayWorkspacePath, setWorkspaceBranch } from "../session-files.js";
 import { createButton } from "../ui/button.js";
 import {
   byteSize,
@@ -263,137 +263,27 @@ export function createChangesViews({ getContext, openImagePreview, onFileContext
             );
             // 用户要求“变更”右键/手机长按使用会话同款右键菜单，独立预览仍保留仓库及暂存分区，不把多仓库同名文件替换成工作区文件预览。
             if (typeof onFileContextMenu === "function") {
-              let press = null;
-              let lastLongPressOpenedAt = 0;
-              const cancelPress = (suppressClick = false) => {
-                if (!press) return;
-                clearTimeout(press.timer);
-                press.controller?.abort();
-                if (typeof activePressCleanups !== "undefined") activePressCleanups.delete(press.cleanup);
-                if ((suppressClick || press.opened) && button.dataset) {
-                  button.dataset.workspaceFileClickSuppressedUntil = String(Date.now() + 1200);
-                }
-                press = null;
-              };
-              const buildChangeMenuPayload = () => {
-                const currentFile = button._changeFile || file;
-                if (!store.ownsProject(p)) return null;
-                const repo = currentFile.repository || "";
-                const repoInfo = (p.list?.repositories || []).find(item => (item.path || "") === repo);
-                return {
-                  kind: "change",
-                  path: currentFile.path,
-                  status: currentFile.status || "",
-                  section: currentFile.section,
-                  repository: repo,
-                  root: p.list?.root || "",
-                  repositoryRoot: repoInfo?.root || "",
-                  open: openChangeItem,
-                };
-              };
-              let hoverPrefetchTimer = null;
-              const clearHoverPrefetch = () => {
-                if (hoverPrefetchTimer !== null) {
-                  clearTimeout(hoverPrefetchTimer);
-                  hoverPrefetchTimer = null;
-                }
-              };
-              const prefetchChangeMenu = () => {
-                if (typeof onFileContextMenu.prefetch !== "function" || !button.isConnected) return;
-                const payload = buildChangeMenuPayload();
-                if (payload) void onFileContextMenu.prefetch(payload, { ...getContext() });
-              };
-              const openChangeMenu = event => {
-                clearHoverPrefetch();
-                const payload = buildChangeMenuPayload();
-                if (!payload) return;
-                onFileContextMenu(event, payload, { ...getContext() });
-              };
-              // 与正文文件链接、文件树一致：鼠标短暂停留 60ms 防抖预热变更能力，pointerleave 立即取消。
-              button.addEventListener("pointerenter", event => {
-                if (event.pointerType !== "mouse" || typeof onFileContextMenu.prefetch !== "function") return;
-                clearHoverPrefetch();
-                hoverPrefetchTimer = setTimeout(() => {
-                  hoverPrefetchTimer = null;
-                  prefetchChangeMenu();
-                }, 60);
-              });
-              button.addEventListener("pointerleave", clearHoverPrefetch);
-              button.addEventListener("pointerdown", event => {
-                if (event.button === 2) {
-                  clearHoverPrefetch();
-                  prefetchChangeMenu();
-                  return;
-                }
-                if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
-                cancelPress(false);
-                if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
-                prefetchChangeMenu();
-                const controller = typeof AbortController === "function" ? new AbortController() : null;
-                const cleanup = () => cancelPress(false);
-                const current = (press = {
-                  pointerId: event.pointerId,
-                  x: event.clientX,
-                  y: event.clientY,
-                  opened: false,
-                  controller,
-                  cleanup,
-                  timer: setTimeout(() => {
-                    if (press !== current) return;
-                    if (!button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) {
-                      cancelPress(false);
-                      return;
-                    }
-                    current.opened = true;
-                    lastLongPressOpenedAt = Date.now();
-                    if (button.dataset) button.dataset.workspaceFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
-                    openChangeMenu({
-                      currentTarget: button,
-                      clientX: current.x,
-                      clientY: current.y,
-                      preventDefault() {},
-                      stopPropagation() {},
-                    });
-                  }, 500),
-                });
-                if (typeof activePressCleanups !== "undefined") activePressCleanups.add(cleanup);
-                if (controller && typeof window !== "undefined" && typeof window.addEventListener === "function") {
-                  window.addEventListener(
-                    "scroll",
-                    () => {
-                      if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelPress(false);
-                    },
-                    { capture: true, signal: controller.signal },
-                  );
-                }
-              });
-              button.addEventListener("pointermove", event => {
-                if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress(false);
-              });
-              button.addEventListener("pointerup", event => {
-                if (!press || event.pointerId !== press.pointerId) return;
-                if (press.opened) {
-                  event.preventDefault();
-                  event.stopImmediatePropagation?.();
-                }
-                cancelPress(press.opened);
-              });
-              button.addEventListener("pointercancel", () => cancelPress(false));
-              button.addEventListener("contextmenu", event => {
-                const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
-                cancelPress(alreadyOpened);
-                if (alreadyOpened) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  return;
-                }
-                openChangeMenu(event);
-              });
-              button.addEventListener("keydown", event => {
-                if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                  cancelPress(false);
-                  openChangeMenu(event);
-                }
+              bindWorkspaceContextMenuGesture({
+                button,
+                onFileContextMenu,
+                getContext,
+                activePressCleanups,
+                buildPayload: () => {
+                  const currentFile = button._changeFile || file;
+                  if (!store.ownsProject(p)) return null;
+                  const repo = currentFile.repository || "";
+                  const repoInfo = (p.list?.repositories || []).find(item => (item.path || "") === repo);
+                  return {
+                    kind: "change",
+                    path: currentFile.path,
+                    status: currentFile.status || "",
+                    section: currentFile.section,
+                    repository: repo,
+                    root: p.list?.root || "",
+                    repositoryRoot: repoInfo?.root || "",
+                    open: openChangeItem,
+                  };
+                },
               });
             }
           }

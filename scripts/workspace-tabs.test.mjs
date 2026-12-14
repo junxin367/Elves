@@ -11227,3 +11227,118 @@ test("ARCH-R17: lazy-session-tools 复用 loadDeferredModule 管理重试上限�
     tools.dispose();
   }
 });
+
+test("[ARCH-R45 单元测试] session-files.js::bindWorkspaceContextMenuGesture 覆盖悬停预热、长按防误触、空 payload 跳过与键盘触发", async () => {
+  let nextTimerId = 1;
+  const timers = new Map();
+  const winListeners = new Map();
+  const fakeWindow = {
+    addEventListener(type, fn, opts) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+      opts?.signal?.addEventListener("abort", () => winListeners.get(type)?.delete(fn), { once: true });
+    },
+    fire(type) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn({ type });
+    },
+  };
+  await withHarnessMocks(
+    mockModules(["markdown"]),
+    async loader => {
+      const { bindWorkspaceContextMenuGesture } = await loader.importModule("session-files.js");
+      const cases = [
+        {
+          name: "非空 payload 覆盖 60ms 悬停预热/取消、右键预热、500ms 长按抑制 click 与 800ms 重复 contextmenu 去重、Shift+F10",
+          payload: { kind: "file", path: "README.md" },
+          run: ({ btn, opened, prefetched, activePressCleanups }) => {
+            btn.fire({ type: "pointerenter", pointerType: "mouse" });
+            assert.equal(timers.size, 1);
+            assert.equal([...timers.values()][0].ms, 60);
+            btn.fire({ type: "pointerleave", pointerType: "mouse" });
+            assert.equal(timers.size, 0);
+            btn.fire({ type: "pointerdown", button: 2, pointerType: "mouse" });
+            assert.equal(prefetched.length, 1);
+            // 触屏长按 500ms 打开菜单，写 1200ms 点击抑制窗，并拦截后续 800ms 内原生 contextmenu
+            btn.fire({ type: "pointerdown", button: 0, isPrimary: true, pointerId: 7, pointerType: "touch", clientX: 20, clientY: 30 });
+            assert.equal(activePressCleanups.size, 1);
+            const pressTimer = [...timers.values()][0];
+            assert.equal(pressTimer.ms, 500);
+            timers.clear();
+            pressTimer.fn();
+            assert.equal(opened.length, 1);
+            assert.ok(Number(btn.dataset.workspaceFileClickSuppressedUntil) > Date.now());
+            let dupPrevented = false;
+            btn.fire({
+              type: "contextmenu",
+              preventDefault() {
+                dupPrevented = true;
+              },
+              stopPropagation() {},
+            });
+            assert.equal(dupPrevented, true);
+            assert.equal(opened.length, 1);
+            // 超过 10px 移动取消长按
+            btn.fire({ type: "pointerdown", button: 0, isPrimary: true, pointerId: 8, pointerType: "pen", clientX: 0, clientY: 0 });
+            btn.fire({ type: "pointermove", pointerId: 8, clientX: 12, clientY: 0 });
+            assert.equal(activePressCleanups.size, 0);
+            // Shift+F10 触发菜单
+            btn.fire({ type: "keydown", key: "F10", shiftKey: true });
+            assert.equal(opened.length, 2);
+          },
+        },
+        {
+          name: "buildPayload 返回 null 时（changes-views 失权场景）安全跳过预热与打开",
+          payload: null,
+          run: ({ btn, opened, prefetched }) => {
+            btn.fire({ type: "pointerdown", button: 2, pointerType: "mouse" });
+            btn.fire({ type: "contextmenu", preventDefault() {}, stopPropagation() {} });
+            btn.fire({ type: "keydown", key: "ContextMenu", shiftKey: false });
+            assert.equal(prefetched.length, 0);
+            assert.equal(opened.length, 0);
+          },
+        },
+      ];
+      for (const row of cases) {
+        timers.clear();
+        const listeners = new Map();
+        const btn = {
+          isConnected: true,
+          dataset: {},
+          closest: () => null,
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(fn);
+          },
+          fire(event) {
+            for (const fn of [...(listeners.get(event.type) || [])]) fn(event);
+          },
+        };
+        const opened = [];
+        const prefetched = [];
+        const activePressCleanups = new Set();
+        const onFileContextMenu = (ev, payload, ctx) => opened.push({ ev, payload, ctx });
+        onFileContextMenu.prefetch = (payload, ctx) => prefetched.push({ payload, ctx });
+        bindWorkspaceContextMenuGesture({
+          button: btn,
+          onFileContextMenu,
+          getContext: () => ({ threadId: "t-1" }),
+          buildPayload: () => row.payload,
+          activePressCleanups,
+        });
+        row.run({ btn, opened, prefetched, activePressCleanups });
+        for (const fn of [...activePressCleanups]) fn();
+      }
+    },
+    {
+      globals: {
+        window: fakeWindow,
+        setTimeout: (fn, ms) => {
+          const id = nextTimerId++;
+          timers.set(id, { fn, ms });
+          return id;
+        },
+        clearTimeout: id => timers.delete(id),
+      },
+    },
+  );
+});

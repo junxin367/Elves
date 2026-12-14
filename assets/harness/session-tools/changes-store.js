@@ -1,4 +1,4 @@
-import { isNetworkFailure, measurementsExcludingOrigin, requestReadOverWs, requestRemote } from "../channels.js";
+import { isNetworkFailure, measurementsExcludingOrigin, readJsonOverWsOrFallback, requestRemote } from "../channels.js";
 import {
   cacheSchema,
   detailKey,
@@ -339,34 +339,18 @@ export function createChangesStore({
       const wsAction = ["/api/workspace/changes", "/api/workspace/change"].includes(path) ? path.slice("/api/".length) : null;
       // 变更列表与差异读取（默认走 requestRemote 或经 shell.js 显式标记 readOverWs 时）优先复用 /api/events/ws 快车道，避免与聊天及媒体争抢 HTTP/1.1 连接池。
       if (wsAction && (transport === requestRemote || transport?.readOverWs === true)) {
-        try {
-          const rpc = await requestReadOverWs(wsAction, body, controller.signal);
-          ensureCurrent();
-          if (rpc) {
-            if (rpc.status >= 200 && rpc.status < 300) {
-              if (rpc.body?.ok === false) {
-                throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
-                  code: rpc.status,
-                  ...(rpc.secondaryChannel ? { secondaryChannel: true } : {}),
-                });
-              }
-              return rpc.body;
-            }
-            const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
-            const wsChannelFailure =
-              (rpc.status === 401 && rpc.secondaryChannel) || ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
-            if (wsChannelFailure && rpc.origin) wsFallbackOrigin = rpc.origin;
-            if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
-              throw Object.assign(new Error(rpc.body?.message || rpc.body?.error || `请求失败（HTTP ${rpc.status}）`), {
-                code: rpc.status,
-                ...(rpc.secondaryChannel ? { secondaryChannel: true } : {}),
-              });
-            }
-          }
-        } catch (wsError) {
-          if (!wsError?.wsTransportUnavailable || controller.signal.aborted) throw wsError;
-          if (wsError.secondaryChannel && wsError.origin) wsFallbackOrigin = wsError.origin;
-        }
+        const wsResult = await readJsonOverWsOrFallback({
+          action: wsAction,
+          payload: body,
+          signal: controller.signal,
+          afterRpc: ensureCurrent,
+          isOkBody: rpcBody => rpcBody?.ok !== false,
+          buildError: (status, rpcBody) => Object.assign(new Error(rpcBody?.message || rpcBody?.error || `请求失败（HTTP ${status}）`), { code: status }),
+          onChannelFailure: origin => {
+            wsFallbackOrigin = origin;
+          },
+        });
+        if (wsResult.handled) return wsResult.value;
       }
       // WS 断连或返回 null 回落 HTTP 前再次核对当前授权归属，防止切换授权瞬间沿旧上下文发起 HTTP 请求。
       ensureCurrent();

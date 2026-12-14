@@ -1216,6 +1216,55 @@ export function requestReadOverWs(action, payload, signal = null) {
   });
 }
 
+// 经已连通的 /api/events/ws 读通道执行只读 JSON RPC，遇 WS 未就绪、断连、429 并发满、
+// 413 超大载荷或第二通道非业务鉴权/网关故障时返回 `{ handled: false }` 交由调用方回落 HTTP。
+export async function readJsonOverWsOrFallback({
+  action,
+  payload,
+  signal = null,
+  afterRpc = null,
+  isOkBody = null,
+  buildError = null,
+  onChannelFailure = null,
+  readOverWs = requestReadOverWs,
+}) {
+  const createRpcError = rpc => {
+    const error = buildError
+      ? buildError(rpc.status, rpc.body)
+      : Object.assign(new Error(rpc.body?.message || rpc.body?.error || `HTTP ${rpc.status}`), { code: rpc.status });
+    if (rpc.secondaryChannel) error.secondaryChannel = true;
+    return error;
+  };
+  try {
+    const rpc = await readOverWs(action, payload, signal);
+    afterRpc?.();
+    if (rpc) {
+      if (rpc.status >= 200 && rpc.status < 300) {
+        if (isOkBody && !isOkBody(rpc.body)) throw createRpcError(rpc);
+        return { handled: true, value: rpc.body };
+      }
+      const wsLargePayload = rpc.status === 413 && rpc.body?.wsPayloadTooLarge === true;
+      // 仅第二通道非后端业务鉴权失效（backendAuthRequired !== true）或非结构化网关 502/503/504 才判定通道故障；
+      // 后端经已连通 WS 返回的应用层结构化 502/503/504（body.ok === false）或单主通道错误必须原样抛出，避免误标脏唯一主通道锁死全站 HTTP。
+      const wsChannelFailure =
+        (rpc.status === 401 && rpc.secondaryChannel && rpc.body?.backendAuthRequired !== true) ||
+        ([502, 503, 504].includes(rpc.status) && rpc.secondaryChannel && rpc.body?.ok !== false);
+      if (wsChannelFailure && rpc.origin) {
+        onChannelFailure?.(rpc.origin);
+      }
+      if (rpc.status !== 429 && !wsLargePayload && !wsChannelFailure) {
+        throw createRpcError(rpc);
+      }
+    }
+  } catch (wsError) {
+    if (!wsError?.wsTransportUnavailable || signal?.aborted) throw wsError;
+    if (wsError.secondaryChannel && wsError.origin) {
+      onChannelFailure?.(wsError.origin);
+    }
+  }
+  return { handled: false, value: undefined };
+}
+
 export function abortError(reason) {
   if (reason instanceof Error) return reason;
   if (typeof DOMException === "function") return new DOMException(String(reason || "请求已取消"), "AbortError");

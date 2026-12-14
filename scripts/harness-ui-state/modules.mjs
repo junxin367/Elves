@@ -1,6 +1,7 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import { canonicalImageMime } from "../../assets/harness/attachments.js";
-import { abortError, notifyStreamOnlineIfNotGuarded } from "../../assets/harness/channels.js";
+import { abortError, notifyStreamOnlineIfNotGuarded, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
+import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
@@ -60,31 +61,35 @@ const modules = {
   ],
   channels: [
     "channels.js",
-    () => ({
-      isNetworkFailure: error => error instanceof TypeError,
-      requestReadOverWs: async () => null,
-      validateRemoteReceipt: value => value,
-      measurementsExcludingOrigin: () => [],
-      abortError,
-      notifyStreamOnlineIfNotGuarded,
-      requestRemote: asyncNoop,
-      prepareRemoteTunnelAccess: noop,
-      handleRemoteChannelEvent: () => false,
-      activateRemoteChannels: noop,
-      remoteMediaCandidates: () => [],
-      remoteMediaUrl: value => value,
-      remoteChannelRoutes: () => [],
-      observeChannelConfiguration: () => noop,
-      setReadOverWsBridge: noop,
-      WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
-      clearRemoteChannels: noop,
-      raceRemoteRead: asyncNoop,
-      applyChannelConfiguration: noop,
-      createChannelEventStream: () => null,
-      decodeWsBinaryJsonFrame: async () => null,
-      setRemoteChannelMeasurements: noop,
-      WORKSPACE_READ_ENDPOINTS: [],
-    }),
+    () => {
+      const stubObj = {
+        isNetworkFailure: error => error instanceof TypeError,
+        requestReadOverWs: async () => null,
+        readJsonOverWsOrFallback: options => readJsonOverWsOrFallback({ ...options, readOverWs: stubObj.requestReadOverWs }),
+        validateRemoteReceipt: value => value,
+        measurementsExcludingOrigin: () => [],
+        abortError,
+        notifyStreamOnlineIfNotGuarded,
+        requestRemote: asyncNoop,
+        prepareRemoteTunnelAccess: noop,
+        handleRemoteChannelEvent: () => false,
+        activateRemoteChannels: noop,
+        remoteMediaCandidates: () => [],
+        remoteMediaUrl: value => value,
+        remoteChannelRoutes: () => [],
+        observeChannelConfiguration: () => noop,
+        setReadOverWsBridge: noop,
+        WORKSPACE_READ_ENDPOINT_BY_PATH: new Map(),
+        clearRemoteChannels: noop,
+        raceRemoteRead: asyncNoop,
+        applyChannelConfiguration: noop,
+        createChannelEventStream: () => null,
+        decodeWsBinaryJsonFrame: async () => null,
+        setRemoteChannelMeasurements: noop,
+        WORKSPACE_READ_ENDPOINTS: [],
+      };
+      return stubObj;
+    },
   ],
   actionGuards: [
     "core/action-guards.js",
@@ -2190,6 +2195,7 @@ const modules = {
   sessionFiles: [
     "session-files.js",
     () => ({
+      bindWorkspaceContextMenuGesture: realBindWorkspaceContextMenuGesture,
       displayWorkspacePath: v => String(v || ""),
       displayWorkspaceName: v => String(v || ""),
       setWorkspaceBranch: noop,
@@ -2511,3 +2517,7 @@ export function inactivePaneRegistry() {
     unregisterConversationPane: noop,
   };
 }
+
+const { bindWorkspaceContextMenuGesture: realBindWorkspaceContextMenuGesture } = await withHarnessMocks(mockModules(["markdown"]), loader =>
+  loader.importModule("session-files.js"),
+);
