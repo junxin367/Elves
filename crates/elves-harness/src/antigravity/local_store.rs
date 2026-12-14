@@ -332,13 +332,6 @@ pub(crate) struct DiscoveryOutcome {
     pub errors: Vec<String>,
 }
 
-fn entry_updated_ms(entry: &Value) -> i64 {
-    entry["updatedAt"]
-        .as_str()
-        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-        .map_or(0, |dt| dt.timestamp_millis())
-}
-
 /// 同一会话 ID 出现在多个摘要库（跨产品副本）时只保留一条：更新时间较新的优先，相同则保留先出现的。
 pub(crate) fn merge_discovery_entries(entries: Vec<Value>) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::with_capacity(entries.len());
@@ -349,7 +342,9 @@ pub(crate) fn merge_discovery_entries(entries: Vec<Value>) -> Vec<Value> {
         };
         match position.get(&id) {
             Some(&index) => {
-                if entry_updated_ms(&entry) > entry_updated_ms(&merged[index]) {
+                if elves_core::rfc3339_field_ms(&entry, "updatedAt").unwrap_or(0)
+                    > elves_core::rfc3339_field_ms(&merged[index], "updatedAt").unwrap_or(0)
+                {
                     merged[index] = entry;
                 }
             }

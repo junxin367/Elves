@@ -87,7 +87,7 @@ impl Origin {
                     .filter(|_| !text.is_empty())
                     .map(|step| NativeAnchor {
                         step,
-                        at: time(row),
+                        at: elves_core::rfc3339_field_ms(row, "created_at").unwrap_or(0),
                         user_hash: Some(elves_core::sha256_hex(text)),
                     });
             }
@@ -100,7 +100,7 @@ impl Origin {
             && row["step_index"].as_u64().is_some_and(|s| s > cp_step)
         {
             self.pending_duration = None;
-            let next_at = time(row);
+            let next_at = elves_core::rfc3339_field_ms(row, "created_at").unwrap_or(0);
             next_at
                 .checked_sub(cp_at)
                 .filter(|&ms| ms > 0 && ms <= MAX_CALCULATED_DURATION_MS)
@@ -154,7 +154,7 @@ impl Origin {
         {
             self.owner = Some(NativeAnchor {
                 step: 0,
-                at: time(row),
+                at: elves_core::rfc3339_field_ms(row, "created_at").unwrap_or(0),
                 user_hash: None,
             });
             return resolved_duration.map(|(step, ms)| {
@@ -199,14 +199,6 @@ impl Origin {
     }
 }
 
-fn time(row: &Value) -> u64 {
-    row["created_at"]
-        .as_str()
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
-        .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
-        .unwrap_or(0)
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Checkpoint {
     pub step: u64,
@@ -223,7 +215,7 @@ impl Checkpoint {
             return None;
         }
         let step = row["step_index"].as_u64()?;
-        let at = time(row);
+        let at = elves_core::rfc3339_field_ms(row, "created_at").unwrap_or(0);
         if step <= owner.step || owner.at == 0 || at < owner.at {
             return None;
         }

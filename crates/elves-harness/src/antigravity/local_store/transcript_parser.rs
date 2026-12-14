@@ -38,12 +38,6 @@ pub(crate) fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, V
 
 /// 与 `collect_active_transcript_rows` 同口径，同时保留被截掉的失效尾部，供 Harness 判定已保存轮次是否已被原生回退。
 pub(crate) fn collect_transcript_branches(text: &str) -> TranscriptBranches {
-    let parse_ts = |entry: &Value| {
-        entry["created_at"]
-            .as_str()
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-    };
     let mut rows: Vec<Option<(usize, Value)>> = Vec::new();
     let mut rewound: Vec<Vec<Option<(usize, Value)>>> = Vec::new();
     for (line_idx, raw) in text.lines().enumerate() {
@@ -63,8 +57,14 @@ pub(crate) fn collect_transcript_branches(text: &str) -> TranscriptBranches {
                     .is_some_and(|existing| existing >= step)
             })
         {
-            let existing_ts = rows[cut_idx].as_ref().and_then(|(_, e)| parse_ts(e));
-            if is_user_input_rewind(step, existing_ts, parse_ts(&entry)) {
+            let existing_ts = rows[cut_idx]
+                .as_ref()
+                .and_then(|(_, e)| elves_core::rfc3339_field_ms(e, "created_at"));
+            if is_user_input_rewind(
+                step,
+                existing_ts,
+                elves_core::rfc3339_field_ms(&entry, "created_at"),
+            ) {
                 rewound.push(rows.split_off(cut_idx));
             }
         }
@@ -276,11 +276,7 @@ impl<'a> TranscriptRowParser<'a> {
             return;
         };
         let step_index = entry["step_index"].as_u64().unwrap_or(line_idx as u64);
-        let ts_ms = entry["created_at"]
-            .as_str()
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-            .unwrap_or(0);
+        let ts_ms = elves_core::rfc3339_field_ms(&entry, "created_at").unwrap_or(0);
         let entry_type = entry["type"].as_str().unwrap_or("");
         let source = entry["source"].as_str().unwrap_or("");
         let entry_status = entry["status"].as_str().unwrap_or("");

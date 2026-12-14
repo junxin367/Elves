@@ -252,6 +252,16 @@ pub fn read_non_link_metadata(
     Ok(metadata)
 }
 
+/// 从 JSON 对象指定字段读取 RFC3339 时间戳并解析为自 `UNIX_EPOCH` 起的毫秒数（`u64`）；
+/// 当字段缺失、非字符串、格式非法或早于 1970 纪元（负时间戳）时返回 `None`。
+pub fn rfc3339_field_ms(entry: &serde_json::Value, field: &str) -> Option<u64> {
+    entry
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -278,8 +288,8 @@ mod common_util_tests {
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, file_modified_time,
         is_canonical_uuid, is_file_locked_error, is_link_metadata, metadata_mtime_nanos,
         normalize_path_key, normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata,
-        sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds,
-        valid_safe_int,
+        rfc3339_field_ms, sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
+        unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -893,6 +903,131 @@ mod common_util_tests {
                 read_non_link_metadata(&sock_path, true),
                 Err(NonLinkMetadataError::UnsupportedEntryType)
             ));
+        }
+    }
+
+    #[test]
+    fn rfc3339_field_ms_parses_valid_timestamps_and_rejects_invalid_or_pre_epoch() {
+        use serde_json::json;
+
+        // 1970 纪元 0（含 UTC Z、毫秒零值与 +08:00 等价时间）
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "1970-01-01T00:00:00Z" }),
+                "created_at"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "1970-01-01T00:00:00.000Z" }),
+                "created_at"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "1970-01-01T08:00:00+08:00" }),
+                "created_at"
+            ),
+            Some(0)
+        );
+
+        // UTC Z、带正负时区偏移、带毫秒及更精细小数、不同字段名
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "2024-01-01T00:00:00Z" }),
+                "created_at"
+            ),
+            Some(1_704_067_200_000)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "updatedAt": "2024-01-01T08:00:00+08:00" }),
+                "updatedAt"
+            ),
+            Some(1_704_067_200_000)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "2023-12-31T19:00:00-05:00" }),
+                "created_at"
+            ),
+            Some(1_704_067_200_000)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "created_at": "2024-01-01T00:00:00.123Z" }),
+                "created_at"
+            ),
+            Some(1_704_067_200_123)
+        );
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "updatedAt": "2024-01-01T08:00:00.456789+08:00" }),
+                "updatedAt"
+            ),
+            Some(1_704_067_200_456)
+        );
+
+        // 1970 年前负时间戳返回 None
+        for pre_epoch in [
+            "1969-12-31T23:59:59.999Z",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T07:59:59+08:00",
+            "1900-01-01T00:00:00Z",
+        ] {
+            assert_eq!(
+                rfc3339_field_ms(&json!({ "created_at": pre_epoch }), "created_at"),
+                None,
+                "expected pre-epoch timestamp {pre_epoch} to return None"
+            );
+        }
+
+        // 字段缺失与非对象 JSON 返回 None
+        assert_eq!(rfc3339_field_ms(&json!({}), "created_at"), None);
+        assert_eq!(
+            rfc3339_field_ms(
+                &json!({ "updatedAt": "2024-01-01T00:00:00Z" }),
+                "created_at"
+            ),
+            None
+        );
+        assert_eq!(rfc3339_field_ms(&json!(null), "created_at"), None);
+        assert_eq!(rfc3339_field_ms(&json!([]), "created_at"), None);
+        assert_eq!(
+            rfc3339_field_ms(&json!("2024-01-01T00:00:00Z"), "created_at"),
+            None
+        );
+
+        // 非字符串字段值返回 None
+        for non_str in [
+            json!(null),
+            json!(1_704_067_200_000_u64),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            assert_eq!(
+                rfc3339_field_ms(&json!({ "created_at": non_str }), "created_at"),
+                None
+            );
+        }
+
+        // 非法格式字符串返回 None
+        for invalid in [
+            "",
+            "   ",
+            "not-a-timestamp",
+            "2024-01-01 00:00:00",
+            "2024-13-01T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+        ] {
+            assert_eq!(
+                rfc3339_field_ms(&json!({ "created_at": invalid }), "created_at"),
+                None,
+                "expected invalid timestamp {invalid:?} to return None"
+            );
         }
     }
 }

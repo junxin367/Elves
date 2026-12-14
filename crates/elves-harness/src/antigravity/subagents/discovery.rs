@@ -282,14 +282,6 @@ struct SeedDiscovery {
     error: Option<String>,
 }
 
-fn entry_created_at_ms(entry: &Value) -> u64 {
-    entry["created_at"]
-        .as_str()
-        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-        .unwrap_or(0)
-}
-
 fn entry_has_run_workflow_call(entry: &Value) -> bool {
     entry["type"] == "PLANNER_RESPONSE"
         && entry["tool_calls"].as_array().is_some_and(|calls| {
@@ -326,7 +318,7 @@ fn observe_parent_transcript(root_parent_native_id: &str, text: &str, seed: &mut
             observer.interrupt();
             continue;
         };
-        let ts_ms = entry_created_at_ms(&entry);
+        let ts_ms = elves_core::rfc3339_field_ms(&entry, "created_at").unwrap_or(0);
         if entry_has_run_workflow_call(&entry) {
             seed.has_run_workflow = true;
             seed.workflow_events.push((ts_ms, true));
@@ -342,7 +334,7 @@ fn observe_parent_transcript(root_parent_native_id: &str, text: &str, seed: &mut
                 rewound_obs.interrupt();
                 continue;
             };
-            let ts_ms = entry_created_at_ms(&entry);
+            let ts_ms = elves_core::rfc3339_field_ms(&entry, "created_at").unwrap_or(0);
             if ts_ms > 0 {
                 branch_ts = if branch_ts == 0 {
                     ts_ms
