@@ -5,3 +5,6 @@ valid:
 invalid:
   - 'fn is_meaningful_user_content_part(part: &serde_json::Value) -> bool { false }'
   - 'pub(super) fn is_meaningful_user_content_part(part: &serde_json::Value) -> bool { false }'
+  - 'pub(super) fn parse_native_xml_command(row: &serde_json::Value, allowed: &[&str], strict: bool) -> Option<serde_json::Value> { None }'
+  - 'pub(super) fn native_setting_command(row: &serde_json::Value) -> Option<serde_json::Value> { None }'
+  - 'pub(super) fn native_control_command(row: &serde_json::Value) -> Option<serde_json::Value> { None }'

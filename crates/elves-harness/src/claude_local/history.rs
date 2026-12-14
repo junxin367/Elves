@@ -346,7 +346,15 @@ pub(super) fn native_setting_source(row: &Value) -> bool {
         && !obj.contains_key("permissionMode")
 }
 
-pub(super) fn native_setting_command(row: &Value) -> Option<Value> {
+/// 统一解析 Claude 原生 XML 命令行记录（`<command-name>` / `<command-message>` / `<command-args>`）：
+/// - `allowed_names` 限定允许的命令名白名单（不含前导 `/`）；
+/// - `strict_single_line_args == true` 用于设置类命令（如 `model`、`effort`），要求 `<command-args>` 后无多余文本且参数不含 `<`/`>`/`\r`/`\n`；
+/// - `strict_single_line_args == false` 用于控制类命令（如 `goal`、`compact`），使用尾标签匹配允许尖括号、换行或嵌套闭合标签。
+pub(super) fn parse_native_xml_command(
+    row: &Value,
+    allowed_names: &[&str],
+    strict_single_line_args: bool,
+) -> Option<Value> {
     if !native_setting_source(row) {
         return None;
     }
@@ -356,22 +364,27 @@ pub(super) fn native_setting_command(row: &Value) -> Option<Value> {
         .and_then(Value::as_str)?;
     let (name_raw, rest) = take_xml_tag(content, "command-name")?;
     let name = name_raw.strip_prefix('/')?;
-    if !matches!(name, "model" | "effort") {
+    if !allowed_names.contains(&name) {
         return None;
     }
     let (msg_raw, rest) = take_xml_tag(rest, "command-message")?;
     if msg_raw != name {
         return None;
     }
-    let (args_raw, rest) = take_xml_tag(rest, "command-args")?;
-    if !rest.trim().is_empty()
-        || args_raw.contains('<')
-        || args_raw.contains('>')
-        || args_raw.contains('\r')
-        || args_raw.contains('\n')
-    {
-        return None;
-    }
+    let args_raw = if strict_single_line_args {
+        let (args_raw, rest) = take_xml_tag(rest, "command-args")?;
+        if !rest.trim().is_empty()
+            || args_raw.contains('<')
+            || args_raw.contains('>')
+            || args_raw.contains('\r')
+            || args_raw.contains('\n')
+        {
+            return None;
+        }
+        args_raw
+    } else {
+        take_trailing_xml_tag(rest, "command-args")?
+    };
     Some(json!({
         "name": name,
         "value": args_raw.trim(),
@@ -572,30 +585,6 @@ pub(super) fn normalize_skill_records(
     changed
 }
 
-pub(super) fn native_control_command(row: &Value) -> Option<Value> {
-    if !native_setting_source(row) {
-        return None;
-    }
-    let content = row
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)?;
-    let (name_raw, rest) = take_xml_tag(content, "command-name")?;
-    let name = name_raw.strip_prefix('/')?;
-    if !matches!(name, "goal" | "compact") {
-        return None;
-    }
-    let (msg_raw, rest) = take_xml_tag(rest, "command-message")?;
-    if msg_raw != name {
-        return None;
-    }
-    let args_raw = take_trailing_xml_tag(rest, "command-args")?;
-    Some(json!({
-        "name": name,
-        "value": args_raw.trim(),
-    }))
-}
-
 fn extract_task_notification_xml(row: &Value) -> Option<String> {
     let content = row.get("message")?.get("content")?;
     let text = if let Some(s) = content.as_str() {
@@ -777,12 +766,13 @@ pub(super) fn native_local_command(row: &Value, parent: Option<&Value>) -> Optio
     }?;
 
     let (name, args) = match_local_command_xml(content)?;
-    // /goal 与 /compact 由 native_control_command 专门处理；
-    // /model 与 /effort 仅在命中合法单行 native_setting_command 时排除，
+    // /goal 与 /compact 由控制类原生 XML 命令（parse_native_xml_command(..., &["goal", "compact"], false)）专门处理；
+    // /model 与 /effort 仅在命中合法单行设置类原生 XML 命令时排除，
     // 附带多行引用或非法字符时落入 native_local_command 正常展示，避免被静默丢弃。
     // 同步核对：crates/elves-harness/src/claude_shared.py（native_local_command）。
     if matches!(name.as_str(), "goal" | "compact")
-        || (matches!(name.as_str(), "model" | "effort") && native_setting_command(row).is_some())
+        || (matches!(name.as_str(), "model" | "effort")
+            && parse_native_xml_command(row, &["model", "effort"], true).is_some())
     {
         return None;
     }
@@ -1025,7 +1015,7 @@ pub(super) fn real_user(row: &Value) -> bool {
         .get("nativeControlCommand")
         .filter(|v| v.is_object())
         .cloned()
-        .or_else(|| native_control_command(row));
+        .or_else(|| parse_native_xml_command(row, &["goal", "compact"], false));
     if let Some(cmd) = control {
         let name = cmd.get("name").and_then(Value::as_str).unwrap_or("");
         let val = cmd
@@ -1050,7 +1040,7 @@ pub(super) fn real_user(row: &Value) -> bool {
         || native_task_notification(row).is_some()
         || row.get("nativeLocalCommand").is_some_and(|v| !v.is_null())
         || row.get("nativeLocalOutput").is_some_and(|v| !v.is_null())
-        || native_setting_command(row).is_some()
+        || parse_native_xml_command(row, &["model", "effort"], true).is_some()
         || row.get("nativeControlOutput").is_some_and(|v| !v.is_null())
         || row
             .get("nativeSettingCommand")

@@ -1,6 +1,12 @@
 use super::*;
 use elves_protocol_types::{FrameRef, TurnMut as ProtoTurnMut, TurnRef};
 
+/// 判断轮次是否处于 `inProgress` 且满足可选进程代次约束（`None` 时不限定代次）。
+pub(super) fn is_in_progress_turn_for_generation(turn: &Value, generation: Option<&str>) -> bool {
+    turn["status"] == "inProgress"
+        && generation.is_none_or(|g| TurnRef::new(turn).process() == Some(g))
+}
+
 fn turn_has_visible_change(recent_old: &[&Value], turn: &Value) -> bool {
     let Some(old) = recent_old.iter().find(|old| old["id"] == turn["id"]) else {
         return true;
@@ -1000,13 +1006,7 @@ impl Claude {
         let view_content: Vec<_> = content
             .iter()
             .map(|part| {
-                if part["type"] == "image" {
-                    json!({"type":"image","url":format!("data:{};base64,{}",
-                    part["source"]["media_type"].as_str().unwrap_or(""),
-                    part["source"]["data"].as_str().unwrap_or(""))})
-                } else {
-                    part.clone()
-                }
+                projection::base64_image_part_to_data_url(part).unwrap_or_else(|| part.clone())
             })
             .collect();
         let started_at_ms = now_ms();
@@ -1093,6 +1093,33 @@ impl Claude {
         )
     }
 
+    /// 仅当当前运行进程代次与 `generation` 匹配时持久修改会话（先释放 `processes` 锁再进入 `self.change`）。
+    async fn change_if_generation_matches(
+        &self,
+        id: &str,
+        generation: &str,
+        mutate: impl FnOnce(&mut Conversation),
+    ) -> anyhow::Result<()> {
+        if self
+            .processes
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|p| p.channel.generation == generation)
+        {
+            self.change(|saved| {
+                let c = saved
+                    .conversations
+                    .get_mut(id)
+                    .context("Claude 会话不存在")?;
+                mutate(c);
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn ingest(
         &self,
         id: &str,
@@ -1125,44 +1152,17 @@ impl Claude {
             return Ok(());
         }
         if frame["type"] == "shared_native_command_intent" {
-            if self
-                .processes
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|p| p.channel.generation == generation)
-            {
-                self.change(|saved| {
-                    saved
-                        .conversations
-                        .get_mut(id)
-                        .context("Claude 会话不存在")?
-                        .native_control = frame["native_control"].clone();
-                    Ok(())
-                })
-                .await?;
-            }
+            self.change_if_generation_matches(id, generation, |c| {
+                c.native_control = frame["native_control"].clone();
+            })
+            .await?;
             return Ok(());
         }
         if frame["type"] == "shared_delivery_intent" {
-            if self
-                .processes
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|p| p.channel.generation == generation)
-            {
-                self.change(|saved| {
-                    saved
-                        .conversations
-                        .get_mut(id)
-                        .context("Claude 会话不存在")?
-                        .remote_queue
-                        .remember_intent(&frame["intent"]);
-                    Ok(())
-                })
-                .await?;
-            }
+            self.change_if_generation_matches(id, generation, |c| {
+                c.remote_queue.remember_intent(&frame["intent"]);
+            })
+            .await?;
             return Ok(());
         }
         // 每轮绑定实际进程代次；退出或重连中的旧进程不能修改新轮次、审批和正文。
@@ -1171,9 +1171,7 @@ impl Claude {
             .read_snapshot()
             .get(id)
             .and_then(|c| c.turns.last())
-            .is_some_and(|t| {
-                t["status"] == "inProgress" && TurnRef::new(t).process() == Some(generation)
-            })
+            .is_some_and(|t| is_in_progress_turn_for_generation(t, Some(generation)))
         {
             return Ok(());
         }
@@ -1797,12 +1795,11 @@ impl Claude {
                     return Ok(None);
                 };
                 let raw_turn = {
-                    let Some(turn) = c.turns.last_mut().filter(|t| {
-                        t["status"] == "inProgress"
-                            && generation.is_none_or(|generation| {
-                                TurnRef::new(t).process() == Some(generation)
-                            })
-                    }) else {
+                    let Some(turn) = c
+                        .turns
+                        .last_mut()
+                        .filter(|t| is_in_progress_turn_for_generation(t, generation))
+                    else {
                         return Ok(None);
                     };
                     let interrupted = interrupted || TurnRef::new(turn).stop_requested();

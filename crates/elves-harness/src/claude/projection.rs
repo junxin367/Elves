@@ -1057,10 +1057,8 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
             }
         }
         for part in content.as_array_mut().into_iter().flatten() {
-            if part["type"] == "image" && part["source"]["type"] == "base64" {
-                *part = json!({"type":"image","url":format!("data:{};base64,{}",
-                    part["source"]["media_type"].as_str().unwrap_or(""),
-                    part["source"]["data"].as_str().unwrap_or(""))});
+            if let Some(converted) = base64_image_part_to_data_url(part) {
+                *part = converted;
             }
         }
         let native_user = row["uuid"].as_str().unwrap_or("");
@@ -1332,6 +1330,47 @@ impl<'a, 'g> AnchoredHistoryProjector<'a, 'g> {
     }
 }
 
+/// 将 Claude base64 图片内容分片转换为带 `data:` URL 的展示分片；非 base64 图片分片返回 `None`。
+pub(super) fn base64_image_part_to_data_url(part: &Value) -> Option<Value> {
+    if part["type"] == "image" && part["source"]["type"] == "base64" {
+        Some(json!({
+            "type": "image",
+            "url": format!(
+                "data:{};base64,{}",
+                part["source"]["media_type"].as_str().unwrap_or(""),
+                part["source"]["data"].as_str().unwrap_or(""),
+            )
+        }))
+    } else {
+        None
+    }
+}
+
+/// 判定轮次身份是否命中 SDK 帧携带的非空 `userUuids` 列表：
+/// 始终比对 `native_user_id` 及其在 `frame["clients"]` 中的客户端映射，
+/// 仅当 `match_turn_id` 为 `true` 时额外允许直接匹配 `turn["id"]`。
+pub(super) fn turn_matches_sdk_user_uuids(
+    turn: &Value,
+    frame: &Value,
+    users: &[Value],
+    match_turn_id: bool,
+) -> bool {
+    let native_user = TurnRef::new(turn).native_user_id().unwrap_or("");
+    let mapped_client = (!native_user.is_empty())
+        .then(|| frame["clients"][native_user].as_str())
+        .flatten();
+    let turn_id = if match_turn_id {
+        turn["id"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
+    users.iter().filter_map(Value::as_str).any(|u| {
+        (!native_user.is_empty() && u == native_user)
+            || mapped_client.is_some_and(|client| u == client)
+            || (!turn_id.is_empty() && u == turn_id)
+    })
+}
+
 /// 兜底投影 SDK `result.is_error == true`（JSONL 尚未写入 isApiErrorMessage 时）。
 /// 严格核对用户轮次归属：禁止在 userUuids 为空时把旧的已完成正常回复误写成失败。
 fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
@@ -1342,18 +1381,8 @@ fn apply_sdk_turn_error_fallback(turn: &mut Value, frame: &Value) {
         return;
     }
     let sdk_err = &frame["sdk_turn_error"];
-    let native_user = TurnRef::new(turn).native_user_id().unwrap_or("");
-    let mapped_client = (!native_user.is_empty())
-        .then(|| frame["clients"][native_user].as_str())
-        .flatten();
-    let turn_id = turn["id"].as_str().unwrap_or("");
-    let users = sdk_err["userUuids"].as_array();
-    let matches_user = match users {
-        Some(users) if !users.is_empty() => users.iter().filter_map(Value::as_str).any(|u| {
-            (!native_user.is_empty() && u == native_user)
-                || mapped_client.is_some_and(|client| u == client)
-                || (!turn_id.is_empty() && u == turn_id)
-        }),
+    let matches_user = match sdk_err["userUuids"].as_array() {
+        Some(users) if !users.is_empty() => turn_matches_sdk_user_uuids(turn, frame, users, true),
         _ => {
             let has_reply = turn["items"].as_array().is_some_and(|items| {
                 items
@@ -1402,16 +1431,8 @@ fn apply_live_claude_api_retry(turn: &mut Value, frame: &Value, recorded_retry: 
             if !retry.is_object() {
                 return false;
             }
-            let native_user = TurnRef::new(turn).native_user_id().unwrap_or("");
-            let mapped_client = (!native_user.is_empty())
-                .then(|| frame["clients"][native_user].as_str())
-                .flatten();
             retry["userUuids"].as_array().is_none_or(|users| {
-                users.is_empty()
-                    || users.iter().filter_map(Value::as_str).any(|u| {
-                        (!native_user.is_empty() && u == native_user)
-                            || mapped_client.is_some_and(|client| u == client)
-                    })
+                users.is_empty() || turn_matches_sdk_user_uuids(turn, frame, users, false)
             })
         })
         .or_else(|| (!streaming_recovered).then_some(recorded_retry).flatten());

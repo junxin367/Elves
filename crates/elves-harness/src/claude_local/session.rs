@@ -20,13 +20,12 @@ use super::history::{
     NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
     REMOTE_IMAGES_TOTAL_LIMIT, ROW_LINK_LIMIT, after_delivery_intent, is_valid_agent_id,
     is_valid_client_id, match_local_output_xml, native_agent_notification,
-    native_command_input_key, native_control_command, native_local_command, native_local_output,
-    native_pending_tool_uses, native_sdk_interruption, native_setting_command,
-    native_setting_source, native_skill_command, native_system_notice, native_task_notification,
-    native_time, native_tool_interruption, native_tool_result, native_turn_start,
-    normalize_skill_records, preview_prompt_key, preview_text_key, queued_human_prompt, real_user,
-    remote_upload_path, remote_upload_url, sanitize_message_content, skill_input_key,
-    truncate_chars,
+    native_command_input_key, native_local_command, native_local_output, native_pending_tool_uses,
+    native_sdk_interruption, native_setting_source, native_skill_command, native_system_notice,
+    native_task_notification, native_time, native_tool_interruption, native_tool_result,
+    native_turn_start, normalize_skill_records, parse_native_xml_command, preview_prompt_key,
+    preview_text_key, queued_human_prompt, real_user, remote_upload_path, remote_upload_url,
+    sanitize_message_content, skill_input_key, truncate_chars,
 };
 use super::{
     FileIdentity, NativeError, content_text_parts, default_claude_root, file_stat,
@@ -2088,7 +2087,7 @@ impl NativeSession {
         kind: Option<&str>,
         parent_uuid: Option<&str>,
     ) -> Option<Value> {
-        let ctrl_cmd = native_control_command(&row);
+        let ctrl_cmd = parse_native_xml_command(&row, &["goal", "compact"], false);
         let ctrl_output = if ctrl_cmd.is_none()
             && kind == Some("user")
             && let Some(c_str) = row
@@ -2107,7 +2106,7 @@ impl NativeSession {
         } else {
             None
         };
-        let setting_cmd = native_setting_command(&row);
+        let setting_cmd = parse_native_xml_command(&row, &["model", "effort"], true);
         let setting_output = if setting_cmd.is_none()
             && native_setting_source(&row)
             && let Some(c_str) = row

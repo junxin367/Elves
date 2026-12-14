@@ -1449,4 +1449,99 @@ mod tests {
             assert_eq!(sess.native_commands[1], json!("non-object"));
         }
     }
+
+    #[test]
+    fn parse_native_xml_command_cases() {
+        let sdk_row = |content: &str| {
+            json!({
+                "type": "user",
+                "entrypoint": "sdk-cli",
+                "message": {"content": content}
+            })
+        };
+        let invalid_source_row = json!({
+            "type": "user",
+            "entrypoint": "web",
+            "message": {"content": "<command-name>/model</command-name><command-message>model</command-message><command-args>sonnet</command-args>"}
+        });
+        let cases: &[(&str, Value, &[&str], bool, Option<Value>)] = &[
+            (
+                "strict_setting_valid",
+                sdk_row(
+                    "<command-name>/model</command-name><command-message>model</command-message><command-args> sonnet </command-args>",
+                ),
+                &["model", "effort"],
+                true,
+                Some(json!({"name": "model", "value": "sonnet"})),
+            ),
+            (
+                "strict_setting_rejects_multiline",
+                sdk_row(
+                    "<command-name>/effort</command-name><command-message>effort</command-message><command-args>high\nextra</command-args>",
+                ),
+                &["model", "effort"],
+                true,
+                None,
+            ),
+            (
+                "strict_setting_rejects_angle_bracket",
+                sdk_row(
+                    "<command-name>/model</command-name><command-message>model</command-message><command-args>a<b</command-args>",
+                ),
+                &["model", "effort"],
+                true,
+                None,
+            ),
+            (
+                "strict_setting_rejects_trailing_text",
+                sdk_row(
+                    "<command-name>/model</command-name><command-message>model</command-message><command-args>sonnet</command-args>tail",
+                ),
+                &["model", "effort"],
+                true,
+                None,
+            ),
+            (
+                "control_allows_multiline_and_nested_closing_tag",
+                sdk_row(
+                    "<command-name>/goal</command-name><command-message>goal</command-message><command-args>line1\n<tag>x</command-args></command-args>",
+                ),
+                &["goal", "compact"],
+                false,
+                Some(json!({"name": "goal", "value": "line1\n<tag>x</command-args>"})),
+            ),
+            (
+                "disallowed_command_name",
+                sdk_row(
+                    "<command-name>/goal</command-name><command-message>goal</command-message><command-args>x</command-args>",
+                ),
+                &["model", "effort"],
+                true,
+                None,
+            ),
+            (
+                "mismatched_command_message",
+                sdk_row(
+                    "<command-name>/compact</command-name><command-message>goal</command-message><command-args></command-args>",
+                ),
+                &["goal", "compact"],
+                false,
+                None,
+            ),
+            (
+                "invalid_source_rejected",
+                invalid_source_row,
+                &["model", "effort"],
+                true,
+                None,
+            ),
+        ];
+        for (name, row, allowed, strict, want) in cases {
+            assert_eq!(
+                history::parse_native_xml_command(row, allowed, *strict),
+                *want,
+                "{name}"
+            );
+        }
+    }
 }

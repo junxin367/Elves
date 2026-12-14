@@ -251,7 +251,7 @@ crate::session_store_bridge::impl_backend_session_store_readers!(
     Claude,
     backend = "claude",
     map = |snap| &*snap,
-    legacy_path = |svc, c| Self::turns_sidecar_path(&svc.directory, &c.id),
+    legacy_path = |svc, c| store::turns_path(&svc.directory, &c.id),
     normalize_cold = |_c| None
 );
 #[cfg(test)]
@@ -1220,8 +1220,7 @@ impl Claude {
                 let created_at = snap.resolved_created_at();
                 // 规范 `claude-<uuid>` 会话默认按共享模型恢复，由随后的 `load_turns_with_cache` 挂接 SQLite `TurnSlot`；
                 // 非规范 ID（如历史测试 ID）无法挂接侧槽，直接从 SQLite 装入正文以保证可读。
-                let is_canonical =
-                    Claude::turns_sidecar_path(self.directory, &snap.session_id).is_some();
+                let is_canonical = store::turns_path(self.directory, &snap.session_id).is_some();
                 let initial_turns = if is_canonical {
                     Turns::default()
                 } else {
@@ -2029,13 +2028,10 @@ impl Claude {
         Ok(result)
     }
 
-    /// 持久修改：返回成功即表示本次触碰的会话已写入磁盘；写入失败时内存回到修改前，调用方看到错误。
-    /// 用户要求缩短操作等待：只序列化并写入有改动的文件（主存档 + 本次触碰且正文有变的会话正文），
-    /// 不再克隆与重写整份存档；其他会话尚未合并落盘的正文留给 `flush`，不拖慢这次操作。
-    async fn change<T>(
+    /// 获取 `saved` 写锁并开启可回滚事务：双检 `is_storage_failed`，抑制 Drop 发布，捕获写前快照并 `begin()`。
+    async fn begin_saved_transaction(
         &self,
-        change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+    ) -> anyhow::Result<(ClaudeSavedGuard<'_>, Arc<BTreeMap<String, Conversation>>)> {
         if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
@@ -2043,19 +2039,84 @@ impl Claude {
         if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
-        let saved: &mut Saved = &mut saved_guard;
+        saved_guard.dirty = true;
         self.saved.suppress_drop_publish();
         let prev_published = self.saved.read_snapshot();
-        saved.conversations.begin();
-        let value = match change(saved) {
-            Ok(value) => value,
-            Err(failure) => {
-                saved.conversations.rollback();
-                return Err(failure);
-            }
-        };
-        match self.write_locked(saved, Some(&prev_published)).await {
+        saved_guard.guard.conversations.begin();
+        Ok((saved_guard, prev_published))
+    }
+
+    /// 主存储提交并发布快照后，按顺序同步提交待补写的 `session-store` 镜像与延后删除；
+    /// 任一步失败即标记 `storage_failed` 并返回错误。
+    async fn commit_post_write_session_store_mirrors(
+        &self,
+        extra_commits: Vec<crate::session_store_bridge::SessionStoreCommit>,
+        post_meta_delete_ids: Vec<String>,
+    ) -> anyhow::Result<()> {
+        if !extra_commits.is_empty()
+            && let Err(failure) =
+                crate::session_store_bridge::commit_batch_sync(&self.session_store, extra_commits)
+                    .await
+        {
+            self.mark_storage_failed("post_meta_sqlite_failed", &failure);
+            return Err(failure);
+        }
+        if !post_meta_delete_ids.is_empty()
+            && let Err(failure) = self
+                .session_store
+                .commit_post_meta_deletes_sync(post_meta_delete_ids)
+                .await
+        {
+            self.mark_storage_failed("post_meta_delete_failed", &failure);
+            return Err(failure);
+        }
+        Ok(())
+    }
+
+    /// `write_locked` 失败后的统一内存与 SQLite 补偿回滚：
+    /// 事务路径传 `restore_snapshot = None` 走 `rollback()`；非事务 `persist_locked` 传 `Some(&prev_published)` 恢复快照。
+    async fn handle_write_locked_failure(
+        &self,
+        saved: &mut Saved,
+        restore_snapshot: Option<&BTreeMap<String, Conversation>>,
+        failure: anyhow::Error,
+        marks: Option<store::Marks>,
+        rollback_plans: Vec<crate::session_store_bridge::SessionStoreRollbackPlan>,
+    ) -> anyhow::Error {
+        if let Some(prev_published) = restore_snapshot {
+            saved.conversations.restore_snapshot(prev_published);
+        } else {
+            saved.conversations.rollback();
+        }
+        if let Some(marks) = marks {
+            // 文件可能已部分写入：回滚后仍把它们标为落盘状态未知，下次一定重写。
+            saved.finish(&marks, false);
+        }
+        if !rollback_plans.is_empty()
+            && let Err(rollback_err) = self
+                .session_store
+                .commit_rollback_plans_sync(rollback_plans)
+                .await
+        {
+            self.mark_storage_failed("rollback_failed", &rollback_err);
+        }
+        failure
+    }
+
+    /// 统一处理事务路径（`change` / `change_if_changed`）的 `write_locked` 结果：
+    /// 成功时提交内存事务、清理待镜像集合、领用补写、发布快照并在释放 `saved` 写锁后执行后置 SQLite 镜像与删除；
+    /// 失败时在持锁期间完成内存与 SQLite 补偿回滚。
+    async fn commit_transaction_write_result(
+        &self,
+        mut saved_guard: ClaudeSavedGuard<'_>,
+        prev_published: Arc<BTreeMap<String, Conversation>>,
+    ) -> anyhow::Result<()> {
+        let write_result = self
+            .write_locked(&mut saved_guard.guard, Some(&prev_published))
+            .await;
+        match write_result {
             Ok((mut mirror_ids, sqlite_committed, mut post_meta_delete_ids)) => {
+                let saved = &mut saved_guard.guard;
                 mirror_ids.extend(Self::diff_mirror_conversation_ids(
                     &prev_published,
                     &saved.conversations,
@@ -2072,44 +2133,39 @@ impl Claude {
                 };
                 self.saved.publish(saved);
                 drop(saved_guard);
-                if !extra_commits.is_empty()
-                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
-                        &self.session_store,
-                        extra_commits,
-                    )
+                self.commit_post_write_session_store_mirrors(extra_commits, post_meta_delete_ids)
                     .await
-                {
-                    self.mark_storage_failed("post_meta_sqlite_failed", &failure);
-                    return Err(failure);
-                }
-                if !post_meta_delete_ids.is_empty()
-                    && let Err(failure) = self
-                        .session_store
-                        .commit_post_meta_deletes_sync(post_meta_delete_ids)
-                        .await
-                {
-                    self.mark_storage_failed("post_meta_delete_failed", &failure);
-                    return Err(failure);
-                }
-                Ok(value)
             }
-            Err((failure, marks, rollback_plans)) => {
-                saved.conversations.rollback();
-                if let Some(marks) = marks {
-                    // 文件可能已部分写入：回滚后仍把它们标为落盘状态未知，下次一定重写。
-                    saved.finish(&marks, false);
-                }
-                if !rollback_plans.is_empty()
-                    && let Err(rollback_err) = self
-                        .session_store
-                        .commit_rollback_plans_sync(rollback_plans)
-                        .await
-                {
-                    self.mark_storage_failed("rollback_failed", &rollback_err);
-                }
-                Err(failure)
-            }
+            Err((failure, marks, rollback_plans)) => Err(self
+                .handle_write_locked_failure(
+                    &mut saved_guard.guard,
+                    None,
+                    failure,
+                    marks,
+                    rollback_plans,
+                )
+                .await),
         }
+    }
+
+    /// 持久修改：返回成功即表示本次触碰的会话已写入磁盘；写入失败时内存回到修改前，调用方看到错误。
+    /// 用户要求缩短操作等待：只序列化并写入有改动的文件（主存档 + 本次触碰且正文有变的会话正文），
+    /// 不再克隆与重写整份存档；其他会话尚未合并落盘的正文留给 `flush`，不拖慢这次操作。
+    async fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Saved) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let (mut saved_guard, prev_published) = self.begin_saved_transaction().await?;
+        let value = match change(&mut saved_guard.guard) {
+            Ok(value) => value,
+            Err(failure) => {
+                saved_guard.guard.conversations.rollback();
+                return Err(failure);
+            }
+        };
+        self.commit_transaction_write_result(saved_guard, prev_published)
+            .await?;
+        Ok(value)
     }
 
     /// 在单一 `saved` 写锁内执行条件持久修改：仅当闭包返回 `changed == true` 时落盘并发布快照，
@@ -2118,83 +2174,21 @@ impl Claude {
         &self,
         change: impl FnOnce(&mut Saved) -> anyhow::Result<(T, bool)>,
     ) -> anyhow::Result<(T, bool)> {
-        if self.is_storage_failed() {
-            return Err(Self::storage_failed_error());
-        }
-        let mut saved_guard = self.saved.lock().await;
-        if self.is_storage_failed() {
-            return Err(Self::storage_failed_error());
-        }
-        let saved: &mut Saved = &mut saved_guard;
-        self.saved.suppress_drop_publish();
-        let prev_published = self.saved.read_snapshot();
-        saved.conversations.begin();
-        let (value, changed) = match change(saved) {
+        let (mut saved_guard, prev_published) = self.begin_saved_transaction().await?;
+        let (value, changed) = match change(&mut saved_guard.guard) {
             Ok(pair) => pair,
             Err(failure) => {
-                saved.conversations.rollback();
+                saved_guard.guard.conversations.rollback();
                 return Err(failure);
             }
         };
         if !changed {
-            saved.conversations.rollback();
+            saved_guard.guard.conversations.rollback();
             return Ok((value, false));
         }
-        match self.write_locked(saved, Some(&prev_published)).await {
-            Ok((mut mirror_ids, sqlite_committed, mut post_meta_delete_ids)) => {
-                mirror_ids.extend(Self::diff_mirror_conversation_ids(
-                    &prev_published,
-                    &saved.conversations,
-                ));
-                saved.conversations.commit();
-                self.saved.remove_pending_mirror_ids(&mirror_ids);
-                let extra_commits = if sqlite_committed {
-                    Vec::new()
-                } else {
-                    let (commits, delete_ids) =
-                        self.claim_session_store_mirrors(saved, Some(&prev_published), &mirror_ids);
-                    post_meta_delete_ids.extend(delete_ids);
-                    commits
-                };
-                self.saved.publish(saved);
-                drop(saved_guard);
-                if !extra_commits.is_empty()
-                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
-                        &self.session_store,
-                        extra_commits,
-                    )
-                    .await
-                {
-                    self.mark_storage_failed("post_meta_sqlite_failed", &failure);
-                    return Err(failure);
-                }
-                if !post_meta_delete_ids.is_empty()
-                    && let Err(failure) = self
-                        .session_store
-                        .commit_post_meta_deletes_sync(post_meta_delete_ids)
-                        .await
-                {
-                    self.mark_storage_failed("post_meta_delete_failed", &failure);
-                    return Err(failure);
-                }
-                Ok((value, true))
-            }
-            Err((failure, marks, rollback_plans)) => {
-                saved.conversations.rollback();
-                if let Some(marks) = marks {
-                    saved.finish(&marks, false);
-                }
-                if !rollback_plans.is_empty()
-                    && let Err(rollback_err) = self
-                        .session_store
-                        .commit_rollback_plans_sync(rollback_plans)
-                        .await
-                {
-                    self.mark_storage_failed("rollback_failed", &rollback_err);
-                }
-                Err(failure)
-            }
-        }
+        self.commit_transaction_write_result(saved_guard, prev_published)
+            .await?;
+        Ok((value, true))
     }
 
     /// 已持有 `saved` 锁、没有回滚需求的调用方（旧版非共享会话逐帧写入）使用；
@@ -2254,42 +2248,18 @@ impl Claude {
                 };
                 self.saved.remove_pending_mirror_ids(&handled_ids);
                 self.saved.publish(saved);
-                if !extra_commits.is_empty()
-                    && let Err(failure) = crate::session_store_bridge::commit_batch_sync(
-                        &self.session_store,
-                        extra_commits,
-                    )
+                self.commit_post_write_session_store_mirrors(extra_commits, post_meta_delete_ids)
                     .await
-                {
-                    self.mark_storage_failed("post_meta_sqlite_failed", &failure);
-                    return Err(failure);
-                }
-                if !post_meta_delete_ids.is_empty()
-                    && let Err(failure) = self
-                        .session_store
-                        .commit_post_meta_deletes_sync(post_meta_delete_ids)
-                        .await
-                {
-                    self.mark_storage_failed("post_meta_delete_failed", &failure);
-                    return Err(failure);
-                }
-                Ok(())
             }
-            Err((failure, marks, rollback_plans)) => {
-                saved.conversations.restore_snapshot(&prev_published);
-                if let Some(marks) = marks {
-                    saved.finish(&marks, false);
-                }
-                if !rollback_plans.is_empty()
-                    && let Err(rollback_err) = self
-                        .session_store
-                        .commit_rollback_plans_sync(rollback_plans)
-                        .await
-                {
-                    self.mark_storage_failed("rollback_failed", &rollback_err);
-                }
-                Err(failure)
-            }
+            Err((failure, marks, rollback_plans)) => Err(self
+                .handle_write_locked_failure(
+                    saved,
+                    Some(&prev_published),
+                    failure,
+                    marks,
+                    rollback_plans,
+                )
+                .await),
         }
     }
 
@@ -2758,16 +2728,6 @@ impl Claude {
         c.title = new_title.to_owned();
         c.updated_at = c.updated_at.saturating_add(1_000);
         self.persist_locked(&mut saved).await
-    }
-
-    /// 计算规范小写 UUID Claude 会话的正文侧文件路径（仅只读导出使用，不触碰写入逻辑）。
-    fn turns_sidecar_path(directory: &Path, id: &str) -> Option<PathBuf> {
-        let uuid = id.strip_prefix("claude-")?;
-        (uuid::Uuid::parse_str(uuid).ok()?.hyphenated().to_string() == uuid).then(|| {
-            directory
-                .join("claude-session-turns")
-                .join(format!("{id}.json"))
-        })
     }
 
     /// SQLite 主写变更领用（ARCH-R02 / ARCH-R12 / ARCH-R21 / ARCH-R25 / ARCH-R39 S1-1）：

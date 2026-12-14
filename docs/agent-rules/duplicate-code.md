@@ -95,8 +95,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 本机图片分片判定、内容文本分片提取拼接、活跃原生命令判定与 duplex 写泵 | `rust-lock-claude-local` | `crates/elves-harness/src/claude_local/mod.rs`：`is_image_content_part`、`spawn_duplex_write_pump`、`content_text_parts`、`join_content_text_parts`、`is_active_native_command` |
 | Claude 本机 compact 原生命令状态迁移 | `rust-lock-claude-local-reader` | `crates/elves-harness/src/claude_local/reader.rs`：`transition_compact_command_states` |
 | Claude 本机会话压缩中断状态重置与原生命令完成态落定 | `rust-lock-claude-local-session` | `crates/elves-harness/src/claude_local/session.rs`：`mark_compaction_interrupted`、`complete_matching_native_commands`（同时锁定已删除旧名 `model_source_rank` 防复活；其唯一实现为既有的 `crates/elves-harness/src/compaction_facts.rs::rank`） |
-| Claude 本机用户内容有效分片判定 | `rust-lock-claude-local-history` | `crates/elves-harness/src/claude_local/history.rs`：`is_meaningful_user_content_part` |
-| Claude 原生中断响应 ID 提取、按原生用户 ID 索引轮次与合成已完成单条目轮次 | `rust-lock-claude-projection` | `crates/elves-harness/src/claude/projection.rs`：`interruption_response_id`、`index_turns_by_native_user_id`、`push_synthetic_completed_turn` |
+| Claude 本机用户内容有效分片判定与原生 XML 命令行（setting/control）统一解析 | `rust-lock-claude-local-history` | `crates/elves-harness/src/claude_local/history.rs`：`is_meaningful_user_content_part`、`parse_native_xml_command`（同时锁定已删除旧名 `native_setting_command`、`native_control_command` 防复活） |
+| Claude 原生中断响应 ID 提取、按原生用户 ID 索引轮次、合成已完成单条目轮次、base64 图片分片转 data URL 与 SDK `userUuids` 轮次身份匹配 | `rust-lock-claude-projection` | `crates/elves-harness/src/claude/projection.rs`：`interruption_response_id`、`index_turns_by_native_user_id`、`push_synthetic_completed_turn`、`base64_image_part_to_data_url`、`turn_matches_sdk_user_uuids` |
 | Antigravity ACP WSL 子进程优雅关闭、退出超时清理、孤儿槽位收尾与强制等待回收 | `rust-lock-antigravity-acp` | `crates/elves-harness/src/antigravity/acp.rs`：`close_wsl_child_process`、`cleanup_and_force_kill_child`、`force_kill_and_wait_child`、`cleanup_orphan_child_slot` |
 | Antigravity ACP 会话守卫 Drop 后台 session/close 与按代次令牌解绑、已标记宿主异步关闭摘池与唤醒、按原生 ID 集筛选存活宿主 | `rust-lock-antigravity-acp-pool` | `crates/elves-harness/src/antigravity/acp_pool.rs`：`spawn_close_and_detach_session`、`spawn_close_marked_host`、`live_hosts_holding_any_native`（同时锁定已删除旧名 `spawn_close_marked_host_for_deletion` 防复活） |
 | Antigravity WSL 命令输出系统/服务资源异常识别退避与异步子进程硬杀回收 | `rust-lock-antigravity-wsl-lifecycle` | `crates/elves-harness/src/antigravity/wsl_lifecycle.rs`：`classify_and_record_wsl_output`、`force_kill_child_and_job_async` |
@@ -204,13 +204,15 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 移动端收起高优先级浮层统一顺序（推进打开代次、销毁后台任务页并隐藏文件/变更整页） | `js-lock-session-tools` | `assets/harness/session-tools.js`：`dismissHighPriorityMobileOverlays` |
 | 全局指针与焦点事件同步焦点面板并按顺序关闭外部浮层 | `js-lock-global-input` | `assets/harness/features/global-input.js`：`syncFocusedPaneAndDismissOutsideOverlays` |
 | Antigravity 运行时启动与预热 ACP 客户端接管 | `rust-lock-antigravity-runtime-host` | `crates/elves-harness/src/antigravity/runtime_host.rs`：`start_runtime`（同时锁定已删除旧名 `finish_start_runtime` 防复活） |
-| Claude 空闲非本机只读辅助进程槽位超时回收与失活计数、兼容本机与 WSL 的无窗口 Claude CLI 命令构造 | `rust-lock-claude` | `crates/elves-harness/src/claude.rs`：`reclaim_idle_native_reader_slots`、`cli_command`（同时锁定已删除旧名 `home_command`、`cwd_command` 防复活） |
+| Claude 空闲非本机只读辅助进程槽位超时回收与失活计数、兼容本机与 WSL 的无窗口 Claude CLI 命令构造及 `saved` 事务落盘/后置镜像提交/写失败回滚 | `rust-lock-claude` | `crates/elves-harness/src/claude.rs`：`reclaim_idle_native_reader_slots`、`cli_command`、`begin_saved_transaction`、`commit_transaction_write_result`、`commit_post_write_session_store_mirrors`、`handle_write_locked_failure`（同时锁定已删除旧名 `home_command`、`cwd_command` 防复活） |
 | Codex 子进程与 proxy stderr 异步逐行截断诊断日志采集 | `rust-lock-codex-server` | `crates/elves-harness/src/codex_server.rs`：`spawn_stderr_diagnostic_logger` |
 | 轮次列表按索引 COW 暂存、标脏与单轮可变引用核心逻辑 | `rust-lock-turn-list` | `crates/elves-harness/src/turn_list.rs`：`get_mut_by_index` |
 | Codex 压缩转录事件按 `(turnId, item.id)` 原地替换追加 | `rust-lock-codex-projection` | `crates/elves-harness/src/codex/projection.rs`：`upsert_compaction_transcript_event` |
 | Codex 已加载线程列表行数组解析与跨页保序去重 | `rust-lock-codex-runtime` | `crates/elves-harness/src/codex/runtime.rs`：`parse_loaded_thread_ids` |
 | Antigravity 本地摘要库安全子文件探测与 SQLite WAL 旁路文件安全/活跃态校验 | `rust-lock-antigravity-local-store` | `crates/elves-harness/src/antigravity/local_store.rs`：`has_any_safe_descendant_file`、`inspect_summary_db_sidecars` |
 | Antigravity 在线重绑原生 ID 同实例冲突校验 | `rust-lock-antigravity-admin` | `crates/elves-harness/src/antigravity/admin.rs`：`ensure_no_rebind_native_id_conflict` |
+| Claude 运行中轮次进程代次校验与代次匹配会话持久写操作 | `rust-lock-claude-runtime` | `crates/elves-harness/src/claude/runtime.rs`：`is_in_progress_turn_for_generation`、`change_if_generation_matches` |
+| Claude 规范小写 UUID 会话正文侧文件路径计算 | `rust-lock-claude-store` | `crates/elves-harness/src/claude_store.rs`：`turns_path`（复用 `elves_core::is_canonical_uuid`；同时锁定已删除旧名 `turns_sidecar_path` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

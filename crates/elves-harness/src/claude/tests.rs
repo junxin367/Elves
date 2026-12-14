@@ -5415,3 +5415,168 @@ fn cli_command_resolves_local_and_wsl_working_directory_and_login_exec() {
     assert!(Claude::cli_command(&invalid_cfg, None).is_err());
     assert!(Claude::cli_command(&invalid_cfg, Some("/work")).is_err());
 }
+
+#[tokio::test]
+async fn handle_write_locked_failure_restores_or_rolls_back() {
+    for (name, use_restore_snapshot) in [
+        ("transaction_rollback", false),
+        ("persist_locked_restore_snapshot", true),
+    ] {
+        let (_dir, service, c) = fixture();
+        insert_conversation(&service, &c).await;
+        let orig_title = c.title.clone();
+        let mut saved_guard = service.saved.lock().await;
+        service.saved.suppress_drop_publish();
+        let prev = service.saved.read_snapshot();
+        if !use_restore_snapshot {
+            saved_guard.conversations.begin();
+        }
+        saved_guard.conversations.get_mut(&c.id).unwrap().title = "mutated-before-failure".into();
+        let err = service
+            .handle_write_locked_failure(
+                &mut saved_guard.guard,
+                use_restore_snapshot.then_some(prev.as_ref()),
+                anyhow::anyhow!("boom"),
+                None,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(err.to_string(), "boom", "{name}");
+        assert_eq!(
+            saved_guard.conversations.get(&c.id).unwrap().title,
+            orig_title,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn is_in_progress_turn_for_generation_cases() {
+    let mut active_g1 = json!({"id": "t1", "status": "inProgress"});
+    elves_protocol_types::TurnMut::new(&mut active_g1).set_process("gen-1");
+    let mut done_g1 = json!({"id": "t2", "status": "completed"});
+    elves_protocol_types::TurnMut::new(&mut done_g1).set_process("gen-1");
+    let active_no_proc = json!({"id": "t3", "status": "inProgress"});
+    let cases = [
+        (
+            "in_progress_exact_generation",
+            &active_g1,
+            Some("gen-1"),
+            true,
+        ),
+        (
+            "in_progress_other_generation",
+            &active_g1,
+            Some("gen-2"),
+            false,
+        ),
+        ("in_progress_any_generation", &active_g1, None, true),
+        ("completed_exact_generation", &done_g1, Some("gen-1"), false),
+        ("completed_any_generation", &done_g1, None, false),
+        (
+            "missing_process_with_generation",
+            &active_no_proc,
+            Some("gen-1"),
+            false,
+        ),
+        (
+            "missing_process_any_generation",
+            &active_no_proc,
+            None,
+            true,
+        ),
+    ];
+    for (name, turn, generation, want) in cases {
+        assert_eq!(
+            runtime::is_in_progress_turn_for_generation(turn, generation),
+            want,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn base64_image_part_to_data_url_cases() {
+    let cases = [
+        (
+            "valid_base64_image",
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}),
+            Some(json!({"type": "image", "url": "data:image/png;base64,QUJD"})),
+        ),
+        (
+            "missing_media_type_and_data",
+            json!({"type": "image", "source": {"type": "base64"}}),
+            Some(json!({"type": "image", "url": "data:;base64,"})),
+        ),
+        (
+            "non_base64_url_image",
+            json!({"type": "image", "url": "https://example.test/a.png"}),
+            None,
+        ),
+        (
+            "non_base64_source_type",
+            json!({"type": "image", "source": {"type": "url", "url": "https://example.test/a.png"}}),
+            None,
+        ),
+        ("text_part", json!({"type": "text", "text": "hi"}), None),
+    ];
+    for (name, input, want) in cases {
+        assert_eq!(
+            projection::base64_image_part_to_data_url(&input),
+            want,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn turn_matches_sdk_user_uuids_cases() {
+    let mut turn = json!({"id": "turn-1"});
+    elves_protocol_types::TurnMut::new(&mut turn).set_native_user_id(json!("native-u1"));
+    let frame = json!({"clients": {"native-u1": "client-c1"}});
+    let cases = [
+        (
+            "native_user_without_turn_id",
+            vec![json!("native-u1")],
+            false,
+            true,
+        ),
+        (
+            "mapped_client_without_turn_id",
+            vec![json!("client-c1")],
+            false,
+            true,
+        ),
+        (
+            "turn_id_rejected_when_disabled",
+            vec![json!("turn-1")],
+            false,
+            false,
+        ),
+        (
+            "turn_id_matched_when_enabled",
+            vec![json!("turn-1")],
+            true,
+            true,
+        ),
+        (
+            "unmatched_uuid_when_enabled",
+            vec![json!("other")],
+            true,
+            false,
+        ),
+        (
+            "non_string_and_empty",
+            vec![json!(42), json!("")],
+            true,
+            false,
+        ),
+    ];
+    for (name, users, match_turn_id, want) in cases {
+        assert_eq!(
+            projection::turn_matches_sdk_user_uuids(&turn, &frame, &users, match_turn_id),
+            want,
+            "{name}"
+        );
+    }
+}

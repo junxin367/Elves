@@ -8,3 +8,5 @@ invalid:
   - "pub(crate) fn interruption_response_id<'a>(row: &'a serde_json::Value, field: &str) -> Option<&'a str> { None }"
   - "fn index_turns_by_native_user_id<'a>(turns: &'a [serde_json::Value]) {}"
   - 'impl Other { fn push_synthetic_completed_turn(&mut self, turn_id: String) {} }'
+  - 'fn base64_image_part_to_data_url(part: &serde_json::Value) -> Option<serde_json::Value> { None }'
+  - 'fn turn_matches_sdk_user_uuids(turn: &serde_json::Value, frame: &serde_json::Value, users: &[serde_json::Value], match_turn_id: bool) -> bool { false }'

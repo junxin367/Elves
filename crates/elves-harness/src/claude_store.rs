@@ -339,9 +339,9 @@ impl Conversations {
 }
 
 /// 会话正文侧文件的路径；只接受规范小写 UUID 的会话 ID，文件名不可能含路径分隔符或保留字。
-fn turns_path(directory: &Path, id: &str) -> Option<PathBuf> {
+pub(super) fn turns_path(directory: &Path, id: &str) -> Option<PathBuf> {
     let uuid = id.strip_prefix("claude-")?;
-    (uuid::Uuid::parse_str(uuid).ok()?.hyphenated().to_string() == uuid)
+    elves_core::is_canonical_uuid(uuid)
         .then(|| directory.join(TURNS_DIRECTORY).join(format!("{id}.json")))
 }
 
@@ -1385,5 +1385,30 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(failure.to_string().contains("temp file"), "{failure:#}");
+    }
+
+    #[test]
+    fn turns_path_validates_prefix_and_canonical_uuid() {
+        let dir = Path::new("/tmp/claude-store");
+        let canonical = format!("claude-{A}");
+        let expected = dir.join(TURNS_DIRECTORY).join(format!("{canonical}.json"));
+        let cases: &[(&str, &str, Option<PathBuf>)] = &[
+            ("canonical_lowercase_uuid", &canonical, Some(expected)),
+            ("missing_prefix", A, None),
+            (
+                "uppercase_uuid",
+                "claude-ABCDEF00-0000-4000-8000-000000000000",
+                None,
+            ),
+            (
+                "non_hyphenated_uuid",
+                "claude-11111111111141118111111111111111",
+                None,
+            ),
+            ("path_traversal", "claude-../escape", None),
+        ];
+        for (name, id, want) in cases {
+            assert_eq!(&turns_path(dir, id), want, "{name}");
+        }
     }
 }

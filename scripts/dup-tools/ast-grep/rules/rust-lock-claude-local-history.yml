@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_meaningful_user_content_part)$
+    regex: ^(is_meaningful_user_content_part|parse_native_xml_command|native_setting_command|native_control_command)$

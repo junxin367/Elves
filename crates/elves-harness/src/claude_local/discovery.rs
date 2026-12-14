@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader, DuplexStream};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::history::{
-    NativeSubagents, is_elves_internal_title, is_valid_agent_id, native_control_command,
-    native_history_updated_at, native_status_projection, native_time, real_user, truncate_chars,
+    NativeSubagents, is_elves_internal_title, is_valid_agent_id, native_history_updated_at,
+    native_status_projection, native_time, parse_native_xml_command, real_user, truncate_chars,
 };
 use super::holders::{
     native_session_holders, native_session_holders_by_id, release_native_holders,
@@ -158,7 +158,9 @@ impl LocalNativeDiscovery {
                             .get("message")
                             .and_then(|m| m.get("content"))
                             .or_else(|| row.get("attachment").and_then(|a| a.get("prompt")));
-                        let text = if let Some(ctrl) = native_control_command(&row) {
+                        let text = if let Some(ctrl) =
+                            parse_native_xml_command(&row, &["goal", "compact"], false)
+                        {
                             ctrl.get("value")
                                 .and_then(Value::as_str)
                                 .unwrap_or("")

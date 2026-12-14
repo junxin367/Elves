@@ -8,3 +8,7 @@ invalid:
   - 'impl Claude { pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) {} }'
   - 'impl Claude { pub(super) fn home_command(config: &WslConfig) {} }'
   - 'impl Claude { pub(super) fn cwd_command(config: &WslConfig, cwd: &str) {} }'
+  - 'impl Claude { async fn begin_saved_transaction(&self) {} }'
+  - 'impl Claude { async fn commit_transaction_write_result(&self) {} }'
+  - 'impl Claude { async fn commit_post_write_session_store_mirrors(&self) {} }'
+  - 'impl Claude { async fn handle_write_locked_failure(&self) {} }'
