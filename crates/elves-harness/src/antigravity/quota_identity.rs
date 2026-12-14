@@ -450,40 +450,34 @@ fn identity_to_account_record(
     account: &Identity,
 ) -> crate::account_profile::AccountProfileRecord {
     let account_scope = antigravity_account_scope(&account.config, account);
-    let profile_id = crate::account_profile::account_profile_id(instance_id, &account_scope);
     let (email, plan) = format_account_profile(account);
-    let now = now_ms();
-    crate::account_profile::AccountProfileRecord {
-        profile_id,
-        backend: "antigravity".to_owned(),
-        instance_id: instance_id.to_owned(),
-        account_scope,
-        email,
-        plan,
-        subscription_type: account.tier().map(str::to_owned),
-        status: if account.signed_out {
-            "signed_out".to_owned()
-        } else {
-            "active".to_owned()
+    crate::account_profile::AccountProfileRecord::build_observed(
+        crate::account_profile::ObservedAccountProfile {
+            backend: "antigravity",
+            instance_id,
+            account_scope,
+            email,
+            plan,
+            subscription_type: account.tier().map(str::to_owned),
+            signed_out: account.signed_out,
+            observed_at: account
+                .native_at
+                .max(account.tier_at)
+                .max(account.changed_at),
+            rpc_verified_at: account.tier_at,
+            metadata: serde_json::json!({
+                "config": account.config,
+                "desktop": account.desktop,
+                "scope": account.scope,
+                "nativeAt": account.native_at,
+                "tier": account.tier,
+                "tierAt": account.tier_at,
+                "changedAt": account.changed_at,
+                "changedReason": account.changed_reason.map(ChangedReason::as_str),
+                "signedOutOrigin": account.signed_out_origin,
+            }),
         },
-        observed_at: account
-            .native_at
-            .max(account.tier_at)
-            .max(account.changed_at),
-        rpc_verified_at: account.tier_at,
-        last_used_at: now,
-        metadata: serde_json::json!({
-            "config": account.config,
-            "desktop": account.desktop,
-            "scope": account.scope,
-            "nativeAt": account.native_at,
-            "tier": account.tier,
-            "tierAt": account.tier_at,
-            "changedAt": account.changed_at,
-            "changedReason": account.changed_reason.map(ChangedReason::as_str),
-            "signedOutOrigin": account.signed_out_origin,
-        }),
-    }
+    )
 }
 
 fn identity_from_account_record(
@@ -574,7 +568,9 @@ impl Antigravity {
         tier: Option<&serde_json::Value>,
     ) {
         let id = config.instance_id();
-        let tier = super::usage::sanitize_subscription_type(tier.and_then(|t| t["name"].as_str()));
+        let tier = crate::account_profile::sanitize_subscription_type(
+            tier.and_then(|t| t["name"].as_str()),
+        );
         let email = client.login_email().await;
         // 原子持锁观测：若 ACP 未提供邮箱且返回的订阅等级与已确认账号旧等级不同，
         // 暂不将新等级覆写到旧账号的 SQLite 档案中（防外部换号污染历史档案），转由后台 TUI 核对真实邮箱后再落盘。

@@ -1568,68 +1568,27 @@ impl Antigravity {
             QuotaChannelOutcome::Incomplete {
                 expected: fb_expected,
                 ..
-            } => {
-                session.expected = fb_expected;
-                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                if let Some(err) = &primary_error {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_query_failed",
-                        json!({
-                            "instanceId": session.instance,
-                            "unauthenticated": false,
-                            "error": format!("{err:#}"),
-                            "fallbackError": "incomplete",
-                        }),
-                    );
-                    session.failure = crate::cache::failure(
-                        "query_failed",
-                        format!("{err:#}；{} 兜底未返回完整的分组额度", secondary.label()),
-                    );
-                } else {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        fail_event,
-                        json!({
-                            "instanceId": session.instance,
-                            "reason": reason,
-                            "error": "incomplete",
-                        }),
-                    );
-                }
-                Some(Value::Null)
-            }
+            } => record_secondary_channel_degraded(
+                session,
+                fb_expected,
+                primary,
+                primary_error.as_ref(),
+                (fail_event, reason),
+                None,
+            ),
             QuotaChannelOutcome::Failed {
                 expected: fb_expected,
                 error: fb_err,
                 cli_unsupported,
                 ..
-            } => {
-                session.expected = fb_expected;
-                if cli_unsupported {
-                    session.cli_usage_unsupported = true;
-                }
-                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                let primary_desc = primary_error
-                    .as_ref()
-                    .map(|err| format!("{err:#}"))
-                    .unwrap_or_else(|| format!("{} 未返回完整的分组额度", primary.label()));
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "antigravity.quota_query_failed",
-                    json!({
-                        "instanceId": session.instance,
-                        "unauthenticated": false,
-                        "error": primary_desc,
-                        "fallbackError": format!("{fb_err:#}"),
-                    }),
-                );
-                session.failure = crate::cache::failure(
-                    "query_failed",
-                    format!(
-                        "{primary_desc}（{} 兜底亦失败：{fb_err:#}）",
-                        secondary.label()
-                    ),
-                );
-                Some(Value::Null)
-            }
+            } => record_secondary_channel_degraded(
+                session,
+                fb_expected,
+                primary,
+                primary_error.as_ref(),
+                (fail_event, reason),
+                Some((&fb_err, cli_unsupported)),
+            ),
         }
     }
 
@@ -1748,7 +1707,7 @@ impl Antigravity {
         let email = raw["email"]
             .as_str()
             .and_then(crate::account_profile::normalize_email);
-        let tier = sanitize_subscription_type(raw["plan_tier"].as_str());
+        let tier = crate::account_profile::sanitize_subscription_type(raw["plan_tier"].as_str());
         let renewed = self
             .update_quota_identity(config, Some((scope, email.clone(), tier.as_deref(), false)))
             .await;
@@ -2154,8 +2113,9 @@ async fn probe_quota_tier_acp(
         let _init = client.initialize().await?;
         let _sessions = client.session_list().await?;
         let auth = client.authenticate("oauth-personal").await?;
-        let tier = super::projection::extract_tier(&auth)
-            .and_then(|value| sanitize_subscription_type(value["name"].as_str()));
+        let tier = super::projection::extract_tier(&auth).and_then(|value| {
+            crate::account_profile::sanitize_subscription_type(value["name"].as_str())
+        });
         let email = client.login_email().await;
         Ok::<_, anyhow::Error>((email, tier))
     })
@@ -2668,6 +2628,64 @@ struct QuotaProbeSession<'a> {
     retain_on_error: bool,
 }
 
+/// 统一记录备选额度通道的不完整/失败降级状态、诊断日志与失败回执（零文案与行为变更）。
+fn record_secondary_channel_degraded(
+    session: &mut QuotaProbeSession<'_>,
+    fb_expected: String,
+    primary: QuotaChannel,
+    primary_error: Option<&anyhow::Error>,
+    incomplete_log: (&str, &str),
+    fallback_error: Option<(&anyhow::Error, bool)>,
+) -> Option<Value> {
+    let secondary = primary.fallback();
+    session.expected = fb_expected;
+    if let Some((_, true)) = fallback_error {
+        session.cli_usage_unsupported = true;
+    }
+    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+    let (primary_desc, fallback_desc, failure_message) = match (primary_error, fallback_error) {
+        (None, None) => {
+            let (fail_event, reason) = incomplete_log;
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                fail_event,
+                json!({
+                    "instanceId": session.instance,
+                    "reason": reason,
+                    "error": "incomplete",
+                }),
+            );
+            return Some(Value::Null);
+        }
+        (Some(err), None) => {
+            let err_text = format!("{err:#}");
+            let message = format!("{err_text}；{} 兜底未返回完整的分组额度", secondary.label());
+            (err_text, "incomplete".to_owned(), message)
+        }
+        (primary_err, Some((fb_err, _))) => {
+            let primary_desc = primary_err
+                .map(|err| format!("{err:#}"))
+                .unwrap_or_else(|| format!("{} 未返回完整的分组额度", primary.label()));
+            let fb_text = format!("{fb_err:#}");
+            let message = format!(
+                "{primary_desc}（{} 兜底亦失败：{fb_text}）",
+                secondary.label()
+            );
+            (primary_desc, fb_text, message)
+        }
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "antigravity.quota_query_failed",
+        json!({
+            "instanceId": session.instance,
+            "unauthenticated": false,
+            "error": primary_desc,
+            "fallbackError": fallback_desc,
+        }),
+    );
+    session.failure = crate::cache::failure("query_failed", failure_message);
+    Some(Value::Null)
+}
+
 enum CliLoginPrecheck {
     VerifiedEmail,
     ConfirmedSignedOut,
@@ -2978,6 +2996,33 @@ fn scan_secret_envelope(
     Some((open_str, start + 1, bytes.len(), None, bytes.len()))
 }
 
+fn scan_redaction_bare_value_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && !is_redaction_value_end(bytes[end]) {
+        end += input[end..].chars().next().map_or(1, char::len_utf8);
+    }
+    end
+}
+
+fn scan_spaced_secret_token_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut ws = start;
+    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+        ws += 1;
+    }
+    if ws == start || ws >= bytes.len() {
+        return None;
+    }
+    if let Some((_, _, _, _, next_i)) = scan_secret_envelope(bytes, ws) {
+        Some(next_i)
+    } else if !is_redaction_value_end(bytes[ws]) {
+        Some(scan_redaction_bare_value_end(input, ws))
+    } else {
+        None
+    }
+}
+
 /// 单遍字符/词法级凭据脱敏器（线性 O(n)、纯字节前缀比较避免 UTF-8 切片 panic）：
 /// 1) 任意位置擦除 Google 凭据前缀（`AIza`、`ya29.`、`1//`）；
 /// 2) 擦除独立 `Bearer <token>`（支持裸值、引号及 Go `%q` 转义引号）；
@@ -3012,12 +3057,8 @@ fn redact_stderr_tokens(input: &str) -> String {
             || (rest_bytes.starts_with(b"1//")
                 && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()));
         if direct_prefix {
-            let mut j = i;
-            while j < bytes.len() && !is_redaction_value_end(bytes[j]) {
-                j += input[j..].chars().next().map_or(1, char::len_utf8);
-            }
             out.push_str("[REDACTED]");
-            i = j;
+            i = scan_redaction_bare_value_end(input, i);
             continue;
         }
 
@@ -3026,26 +3067,11 @@ fn redact_stderr_tokens(input: &str) -> String {
             && bytes.len() >= i + 6
             && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
             && (i + 6 == bytes.len() || !is_redaction_word_byte(bytes[i + 6]))
+            && let Some(next_i) = scan_spaced_secret_token_end(input, i + 6)
         {
-            let mut ws = i + 6;
-            while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
-                ws += 1;
-            }
-            if ws > i + 6 && ws < bytes.len() {
-                if let Some((_, _, _, _, next_i)) = scan_secret_envelope(bytes, ws) {
-                    out.push_str("Bearer [REDACTED]");
-                    i = next_i;
-                    continue;
-                } else if !is_redaction_value_end(bytes[ws]) {
-                    let mut end = ws;
-                    while end < bytes.len() && !is_redaction_value_end(bytes[end]) {
-                        end += input[end..].chars().next().map_or(1, char::len_utf8);
-                    }
-                    out.push_str("Bearer [REDACTED]");
-                    i = end;
-                    continue;
-                }
-            }
+            out.push_str("Bearer [REDACTED]");
+            i = next_i;
+            continue;
         }
 
         // 3) 敏感键（Header / JSON / Go `%q` 转义 JSON / URL Query）+ `:` 或 `=` 分隔符结构化擦除。
@@ -3105,47 +3131,20 @@ fn redact_stderr_tokens(input: &str) -> String {
                                 i = next_i;
                                 continue;
                             } else if !is_redaction_value_end(bytes[p]) {
-                                let mut end = p;
-                                while end < bytes.len() && !is_redaction_value_end(bytes[end]) {
-                                    end += input[end..].chars().next().map_or(1, char::len_utf8);
-                                }
+                                let end = scan_redaction_bare_value_end(input, p);
                                 let first_word = &input[p..end];
                                 out.push_str(&input[i..p]);
-                                if is_auth_scheme_word(first_word) {
-                                    let mut ws = end;
-                                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
-                                        ws += 1;
-                                    }
-                                    if ws > end && ws < bytes.len() {
-                                        if let Some((_, _, _, _, next_i)) =
-                                            scan_secret_envelope(bytes, ws)
-                                        {
-                                            if first_word.eq_ignore_ascii_case("bearer") {
-                                                out.push_str("Bearer [REDACTED]");
-                                            } else {
-                                                out.push_str("[REDACTED]");
-                                            }
-                                            i = next_i;
-                                            continue;
-                                        } else if !is_redaction_value_end(bytes[ws]) {
-                                            let mut end2 = ws;
-                                            while end2 < bytes.len()
-                                                && !is_redaction_value_end(bytes[end2])
-                                            {
-                                                end2 += input[end2..]
-                                                    .chars()
-                                                    .next()
-                                                    .map_or(1, char::len_utf8);
-                                            }
-                                            if first_word.eq_ignore_ascii_case("bearer") {
-                                                out.push_str("Bearer [REDACTED]");
-                                            } else {
-                                                out.push_str("[REDACTED]");
-                                            }
-                                            i = end2;
-                                            continue;
-                                        }
-                                    }
+                                if is_auth_scheme_word(first_word)
+                                    && let Some(next_i) = scan_spaced_secret_token_end(input, end)
+                                {
+                                    let replacement = if first_word.eq_ignore_ascii_case("bearer") {
+                                        "Bearer [REDACTED]"
+                                    } else {
+                                        "[REDACTED]"
+                                    };
+                                    out.push_str(replacement);
+                                    i = next_i;
+                                    continue;
                                 }
                                 out.push_str("[REDACTED]");
                                 i = end;
@@ -3504,21 +3503,6 @@ fn normalize_tui_usage(raw: &Value, observed_at: u64, host_local: bool) -> Value
         observed_at,
         host_local,
     )
-}
-
-pub(super) fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> {
-    let kind = raw?.trim();
-    if !kind.is_empty()
-        && kind.len() <= 64
-        && kind.as_bytes()[0].is_ascii_alphanumeric()
-        && kind
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b" _+()./-".contains(&byte))
-    {
-        Some(kind.to_owned())
-    } else {
-        None
-    }
 }
 
 pub(crate) fn classify_group_id_and_label(name: &str) -> (String, String) {
@@ -4402,49 +4386,6 @@ fn estimate_step_cost_usd(
     total.is_finite().then_some(total)
 }
 
-fn valid_time_zone(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('/')
-        && !value.contains("..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-/".contains(&byte))
-        && (value == "UTC" || value.contains('/'))
-}
-
-fn time_zone_from_probe(output: &str) -> Option<String> {
-    let mut environment = None;
-    let mut environment_present = false;
-    let mut date_present = false;
-    let mut localtime = None;
-    for line in output.lines() {
-        if let Some(value) = line.strip_prefix("__ELVES_TZ__") {
-            let value = value.trim();
-            environment_present = !value.is_empty();
-            if valid_time_zone(value) {
-                environment = Some(value.to_owned());
-            }
-        } else if let Some(value) = line.strip_prefix("__ELVES_DATE__") {
-            date_present = !value.trim().is_empty();
-        } else if let Some(value) = line.strip_prefix("__ELVES_LOCALTIME__") {
-            let value = value.trim();
-            let value = value
-                .strip_prefix("/usr/share/zoneinfo/")
-                .or_else(|| value.strip_prefix("/usr/lib/zoneinfo/"))
-                .unwrap_or(value);
-            if valid_time_zone(value) {
-                localtime = Some(value.to_owned());
-            }
-        }
-    }
-    if !date_present {
-        return None;
-    }
-    environment.or_else(|| (!environment_present).then_some(localtime).flatten())
-}
-
 fn build_native_wsl_time_zone_command(config: &EnvConfig) -> tokio::process::Command {
     // 时区补读同样是后台命令，不能因仅调用 sh/date 就遗漏 WSL 宿主的隐藏设置与 kill_on_drop 清理保护。
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
@@ -4512,7 +4453,7 @@ async fn native_wsl_time_zone(config: &EnvConfig) -> Option<String> {
     if !output.status.success() || output.stdout.len() > MAX_TIMEZONE_PROBE_BYTES {
         return None;
     }
-    time_zone_from_probe(&stdout_text)
+    crate::account_profile::time_zone_from_probe(&stdout_text)
 }
 
 #[cfg(test)]
@@ -4555,5 +4496,110 @@ mod timezone_probe_command_tests {
         );
         assert_eq!(args[12], "-c");
         assert_eq!(args[13], TIMEZONE_PROBE);
+    }
+
+    #[test]
+    fn record_secondary_channel_degraded_preserves_incomplete_and_failed_contracts() {
+        let config = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: "agy".into(),
+        };
+        let cases: &[(
+            &str,
+            QuotaChannel,
+            Option<&str>,
+            Option<(&str, bool)>,
+            bool,
+            Value,
+        )] = &[
+            (
+                "primary_incomplete_fb_incomplete_keeps_existing_failure",
+                QuotaChannel::Cli,
+                None,
+                None,
+                false,
+                json!({"kind": "existing", "message": "keep-me"}),
+            ),
+            (
+                "primary_failed_fb_incomplete_updates_failure_message",
+                QuotaChannel::Cli,
+                Some("cli boom"),
+                None,
+                false,
+                crate::cache::failure("query_failed", "cli boom；TUI 兜底未返回完整的分组额度"),
+            ),
+            (
+                "primary_incomplete_fb_failed_sets_cli_unsupported",
+                QuotaChannel::Tui,
+                None,
+                Some(("unsupported flag", true)),
+                true,
+                crate::cache::failure(
+                    "query_failed",
+                    "TUI 未返回完整的分组额度（usage 兜底亦失败：unsupported flag）",
+                ),
+            ),
+            (
+                "primary_failed_fb_failed_preserves_both_errors",
+                QuotaChannel::Cli,
+                Some("cli timeout"),
+                Some(("tui crash", false)),
+                false,
+                crate::cache::failure("query_failed", "cli timeout（TUI 兜底亦失败：tui crash）"),
+            ),
+        ];
+        for (name, primary, primary_err, fb_err, expected_unsupported, expected_failure) in cases {
+            let mut session = QuotaProbeSession {
+                config: &config,
+                instance: "agy:local".into(),
+                expected: "old-scope".into(),
+                tier_probe: None,
+                cli_usage_unsupported: false,
+                cli_login_status_unsupported: false,
+                tui_email_verified: false,
+                failure: json!({"kind": "existing", "message": "keep-me"}),
+                retain_on_error: true,
+            };
+            let p_err = primary_err.map(anyhow::Error::msg);
+            let f_err = fb_err.map(|(msg, unsupported)| (anyhow::Error::msg(msg), unsupported));
+            let res = record_secondary_channel_degraded(
+                &mut session,
+                "new-scope".into(),
+                *primary,
+                p_err.as_ref(),
+                ("antigravity.quota_tui_fallback_failed", "cli_incomplete"),
+                f_err.as_ref().map(|(e, u)| (e, *u)),
+            );
+            assert_eq!(res, Some(Value::Null), "{name}");
+            assert_eq!(session.expected, "new-scope", "{name}");
+            assert_eq!(
+                session.cli_usage_unsupported, *expected_unsupported,
+                "{name}"
+            );
+            assert_eq!(session.failure, *expected_failure, "{name}");
+        }
+    }
+
+    #[test]
+    fn scan_redaction_helpers_cover_bare_and_spaced_secret_boundaries() {
+        for (input, start, expected) in [
+            ("tok123 next", 0, 6),
+            ("前缀中文,tail", 0, "前缀中文".len()),
+            ("a=b&c=d", 2, 3),
+        ] {
+            assert_eq!(scan_redaction_bare_value_end(input, start), expected);
+        }
+        for (input, start, expected) in [
+            ("Bearer  secret123 ok", 6, Some(17)),
+            ("Bearer \"quoted secret\" ok", 6, Some(22)),
+            ("Bearer\t'single' ok", 6, Some(15)),
+            ("Bearer", 6, None),
+            ("Bearer   ", 6, None),
+            ("Bearer,next", 6, None),
+            ("Bearer ;next", 6, None),
+        ] {
+            assert_eq!(scan_spaced_secret_token_end(input, start), expected);
+        }
     }
 }

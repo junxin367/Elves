@@ -1,5 +1,6 @@
 //! Claude 订阅额度与多端统一账号档案：只经对应 WSL 内的原生 CLI 读取，不读取凭据或自行请求额度接口。
 use super::{Claude, WslConfig};
+use crate::account_profile::time_zone_from_probe;
 use anyhow::Context;
 use elves_core::now_ms;
 use serde_json::{Value, json};
@@ -82,21 +83,6 @@ fn format_subscription_label(raw: &str) -> String {
     }
 }
 
-fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> {
-    let kind = raw?.trim();
-    if !kind.is_empty()
-        && kind.len() <= 64
-        && kind.as_bytes()[0].is_ascii_alphanumeric()
-        && kind
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b" _+()./-".contains(&byte))
-    {
-        Some(kind.to_owned())
-    } else {
-        None
-    }
-}
-
 /// 用户要求（CLAUDE-001，2026-12-06）：底栏没有额度时必须能查清原因，而前台按 12-01 的约定继续静默。
 /// 产品规范要求把异常详情写入后台诊断日志，此前只有 CLI 调用失败（`claude.quota_query_failed`）会写，
 /// “CLI 明确不提供额度”与“CLI 返回了订阅却没有完整窗口”两种成功返回都不留痕，无法区分。
@@ -112,7 +98,7 @@ fn quota_state_diagnostic(value: &Value, account_email_known: bool, local: bool)
     };
     json!({
         "rateLimitsAvailable": value["rate_limits_available"],
-        "subscriptionType": sanitize_subscription_type(value["subscription_type"].as_str()),
+        "subscriptionType": crate::account_profile::sanitize_subscription_type(value["subscription_type"].as_str()),
         "rateLimits": if limits.is_null() { "null" } else if limits.is_object() { "object" } else { "other" },
         "hasFiveHour": has_window("five_hour"),
         "hasSevenDay": has_window("seven_day"),
@@ -196,30 +182,24 @@ fn claude_profile_to_record(
     profile: &AccountProfile,
 ) -> crate::account_profile::AccountProfileRecord {
     let account_scope = claude_account_scope_key(profile);
-    let profile_id = crate::account_profile::account_profile_id(instance_id, &account_scope);
     let (email, plan) = profile.display_pair();
-    let now = now_ms();
-    crate::account_profile::AccountProfileRecord {
-        profile_id,
-        backend: "claude".to_owned(),
-        instance_id: instance_id.to_owned(),
-        account_scope,
-        email,
-        plan,
-        subscription_type: profile.subscription_type.clone(),
-        status: if profile.signed_out {
-            "signed_out".to_owned()
-        } else {
-            "active".to_owned()
+    crate::account_profile::AccountProfileRecord::build_observed(
+        crate::account_profile::ObservedAccountProfile {
+            backend: "claude",
+            instance_id,
+            account_scope,
+            email,
+            plan,
+            subscription_type: profile.subscription_type.clone(),
+            signed_out: profile.signed_out,
+            observed_at: profile.updated_at,
+            rpc_verified_at: profile.updated_at,
+            metadata: json!({
+                "config": profile.config,
+                "scope": profile.scope,
+            }),
         },
-        observed_at: profile.updated_at,
-        rpc_verified_at: profile.updated_at,
-        last_used_at: now,
-        metadata: json!({
-            "config": profile.config,
-            "scope": profile.scope,
-        }),
-    }
+    )
 }
 
 fn claude_profile_from_record(
@@ -356,7 +336,8 @@ impl Claude {
             .as_deref()
             .and_then(|raw| normalize_account_email(Some(raw)))
             .map(|s| s.to_lowercase());
-        let normalized_tier = sanitize_subscription_type(subscription_type.as_deref());
+        let normalized_tier =
+            crate::account_profile::sanitize_subscription_type(subscription_type.as_deref());
         let next = if signed_out {
             if let Some(prev) = previous.as_ref()
                 && !prev.scope.is_empty()
@@ -916,7 +897,9 @@ impl Claude {
             Ok((value, account_email)) => {
                 observed_ok = true;
                 observed_email = account_email.clone();
-                observed_tier = sanitize_subscription_type(value["subscription_type"].as_str());
+                observed_tier = crate::account_profile::sanitize_subscription_type(
+                    value["subscription_type"].as_str(),
+                );
                 unavailable = value["rate_limits_available"] == false;
                 state_diagnostic =
                     quota_state_diagnostic(&value, account_email.is_some(), config.is_local());
@@ -933,7 +916,7 @@ impl Claude {
                         // 本机 Windows Claude 直接使用宿主机有效时区展示重置时间；若环境中显式配置了合法 IANA TZ 则一并附带。
                         usage["hostLocal"] = json!(true);
                         if let Ok(tz) = std::env::var("TZ")
-                            && valid_time_zone(&tz)
+                            && crate::account_profile::valid_time_zone(&tz)
                         {
                             usage["timeZone"] = json!(tz.trim());
                         }
@@ -1107,22 +1090,8 @@ impl Claude {
         early: Option<tokio::sync::oneshot::Sender<Value>>,
     ) -> String {
         // 只取该 WSL CLI 自己确认的身份字段；未知身份不能恢复磁盘，不保存 CLI 的原始账号对象。
-        let email = normalize_account_email(account["email"].as_str()).map(|s| s.to_lowercase());
-        let scope = email
-            .as_ref()
-            .map(|e| {
-                elves_core::sha256_hex(
-                    &json!([
-                        e,
-                        account["organizationUuid"].as_str(),
-                        account["organizationId"].as_str(),
-                        account["organization"].as_str(),
-                        account["apiKeySource"].as_str()
-                    ])
-                    .to_string(),
-                )
-            })
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let (email, scope) = account_scope_from_value(account);
+        let scope = scope.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let cached = self.quota_snapshots.bind(
             &crate::quota_snapshot::binding("claude", config),
             &scope,
@@ -1513,49 +1482,6 @@ async fn native_usage(
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
     outcome.context("Claude 额度读取超时")?
-}
-
-fn valid_time_zone(value: &str) -> bool {
-    let value = value.trim();
-    !value.is_empty()
-        && value.len() <= 128
-        && !value.starts_with('/')
-        && !value.contains("..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-/".contains(&byte))
-        && (value == "UTC" || value.contains('/'))
-}
-
-fn time_zone_from_probe(output: &str) -> Option<String> {
-    let mut environment = None;
-    let mut environment_present = false;
-    let mut date_present = false;
-    let mut localtime = None;
-    for line in output.lines() {
-        if let Some(value) = line.strip_prefix("__ELVES_TZ__") {
-            let value = value.trim();
-            environment_present = !value.is_empty();
-            if valid_time_zone(value) {
-                environment = Some(value.to_owned());
-            }
-        } else if let Some(value) = line.strip_prefix("__ELVES_DATE__") {
-            date_present = !value.trim().is_empty();
-        } else if let Some(value) = line.strip_prefix("__ELVES_LOCALTIME__") {
-            let value = value.trim();
-            let value = value
-                .strip_prefix("/usr/share/zoneinfo/")
-                .or_else(|| value.strip_prefix("/usr/lib/zoneinfo/"))
-                .unwrap_or(value);
-            if valid_time_zone(value) {
-                localtime = Some(value.to_owned());
-            }
-        }
-    }
-    if !date_present {
-        return None;
-    }
-    environment.or_else(|| (!environment_present).then_some(localtime).flatten())
 }
 
 async fn native_time_zone(config: &WslConfig) -> Option<String> {

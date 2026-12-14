@@ -37,7 +37,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 空白折叠归一化文本（连续空白含换行/制表符/Unicode 空白折叠为单空格并去首尾空白） | `rust-lock-session-store-turn-store` | `crates/elves-session-store/src/turn_store.rs`：`collapse_whitespace_text`（经 `crates/elves-session-store/src/lib.rs` 同名再导出；因表外 `crates/elves-data/src/markdown.rs` 仍有同名 `collapse_whitespace` 暂不锁旧名） |
 | Codex 绝对项目根路径规范化去重 | `rust-lock-codex-projects` | `crates/elves-harness/src/codex/projects.rs`：`push_unique_absolute_root` |
 | HTTP 实体标识校验 | `rust-lock-http-api-validation` | `crates/elves-harness/src/http_api/validation.rs`：`notification_thread_id`（同时锁定已删除旧名 `valid_workspace_entity_id` 防复活） |
-| 账号邮箱校验与小写归一化 | `rust-lock-account-profile` | `crates/elves-harness/src/account_profile.rs`：`normalize_email`（同时锁定已删除旧名 `normalize_codex_email` 防复活） |
+| 账号邮箱归一化、订阅类型安全校验、IANA 时区探测与观测账号档案构造 | `rust-lock-account-profile` | `crates/elves-harness/src/account_profile.rs`：`normalize_email`（同时锁定已删除旧名 `normalize_codex_email`）、`sanitize_subscription_type`、`valid_time_zone`、`time_zone_from_probe`、`build_observed` |
 | Antigravity 问答条目题干提取 | `rust-lock-antigravity-projection` | `crates/elves-harness/src/antigravity/projection.rs`：`extract_question_titles`（同时锁定已删除旧名 `extract_question_titles_from_answers` 防复活） |
 | 跨实例扩展矩阵协调器辅助 | `rust-lock-extension-store` | `crates/elves-harness/src/extension_store.rs`：`batch_failure_item`、`dedup_toggle_batch_targets`、`sorted_sidebar_key`、`with_snapshot_seq` |
 | MCP 与 Skills 共用 HTTP 端点调度、错误响应与修订号校验 | `rust-lock-extension-store-http` | `crates/elves-harness/src/extension_store/http.rs`：`api_error_code`、`check_instance_revision_conflict`、`desktop_management_allowed`、`dispatch_extension_endpoint`、`enabled_sidebar_ids`、`extension_error_response`、`failed_instance_item`、`finalize_mutated_live_state`、`load_cached_with_sidebar`、`offline_skip_item`、`parse_expected_instance_revisions`、`require_registry_revision` |
@@ -169,6 +169,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Skill 展示名统一格式化 | `js-lock-skill-path` | `assets/harness/skill-path.js`：`skillVisibleName`（同时锁定已删除旧名 `pmSkillVisibleName` 防复活） |
 | Promise 与 AbortSignal 竞态等待及监听清理 | `js-lock-core-util` | `assets/harness/core/util.js`：`awaitWithAbort`（同时锁定已删除旧名 `raceOpenInSignal`、`raceWithAbortSignal` 防复活） |
 | 会话前台读取请求上下文、连接代次与授权一致性校验 | `js-lock-session-reader` | `assets/harness/features/conversation/session-reader.js`：`isForegroundReadCurrent`（旧局部名 `isCurrent` / `stillValid` 因表外模块存在不同语义同名定义暂不纳入全仓禁用正则） |
+| Antigravity 备选通道降级状态构造与 stderr 凭据脱敏边界扫描 | `rust-lock-antigravity-usage` | `crates/elves-harness/src/antigravity/usage.rs`：`record_secondary_channel_degraded`、`scan_redaction_bare_value_end`、`scan_spaced_secret_token_end` |
+| Claude 用量账号标识哈希映射 | `rust-lock-claude-usage` | `crates/elves-harness/src/claude_usage.rs`：`account_scope_from_value` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

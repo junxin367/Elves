@@ -1,6 +1,7 @@
 id: rust-lock-account-profile
 valid:
   - 'use crate::account_profile::normalize_email;'
+  - 'use crate::account_profile::time_zone_from_probe;'
   - 'fn parse(raw: &str) -> Option<String> { crate::account_profile::normalize_email(raw) }'
   - 'fn normalize_email_for_test() {}'
 invalid:
@@ -8,3 +9,8 @@ invalid:
   - 'pub(crate) fn normalize_email(raw: &str) -> Option<String> { None }'
   - 'fn outer() { fn normalize_codex_email(raw: Option<&str>) -> Option<String> { None } }'
   - 'fn normalize_codex_email(raw: Option<&str>) -> Option<String> { None }'
+  - 'fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> { None }'
+  - 'pub(super) fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> { None }'
+  - 'fn valid_time_zone(value: &str) -> bool { false }'
+  - 'fn time_zone_from_probe(output: &str) -> Option<String> { None }'
+  - 'impl Other { fn build_observed() {} }'

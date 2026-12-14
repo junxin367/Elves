@@ -1,8 +1,8 @@
-# ARCH-R41：账号邮箱校验与小写归一化唯一实现位于 crates/elves-harness/src/account_profile.rs。
+# ARCH-R41 / ARCH-R46：账号邮箱归一化、订阅类型安全校验、IANA 时区与探测输出解析及观测账号档案构造唯一实现位于 crates/elves-harness/src/account_profile.rs。
 id: rust-lock-account-profile
 language: Rust
 severity: error
-message: 这个函数已合并为唯一实现（crates/elves-harness/src/account_profile.rs），不得在此重新定义，请调用 account_profile::normalize_email。
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/account_profile.rs），不得在此重新定义，请调用 account_profile 中的实现。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(normalize_email|normalize_codex_email)$
+    regex: ^(normalize_email|normalize_codex_email|sanitize_subscription_type|valid_time_zone|time_zone_from_probe|build_observed)$

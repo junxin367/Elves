@@ -230,7 +230,43 @@ pub(crate) struct AccountProfileRecord {
     pub metadata: Value,
 }
 
+pub(crate) struct ObservedAccountProfile<'a> {
+    pub backend: &'a str,
+    pub instance_id: &'a str,
+    pub account_scope: String,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub subscription_type: Option<String>,
+    pub signed_out: bool,
+    pub observed_at: u64,
+    pub rpc_verified_at: u64,
+    pub metadata: Value,
+}
+
 impl AccountProfileRecord {
+    /// 统一构造观测到的账号档案落盘记录：生成 `profile_id`、映射 `signed_out`/`active` 状态并写入当前 `last_used_at`。
+    pub(crate) fn build_observed(input: ObservedAccountProfile<'_>) -> Self {
+        let profile_id = account_profile_id(input.instance_id, &input.account_scope);
+        Self {
+            profile_id,
+            backend: input.backend.to_owned(),
+            instance_id: input.instance_id.to_owned(),
+            account_scope: input.account_scope,
+            email: input.email,
+            plan: input.plan,
+            subscription_type: input.subscription_type,
+            status: if input.signed_out {
+                "signed_out".to_owned()
+            } else {
+                "active".to_owned()
+            },
+            observed_at: input.observed_at,
+            rpc_verified_at: input.rpc_verified_at,
+            last_used_at: elves_core::now_ms(),
+            metadata: input.metadata,
+        }
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.status == "active"
     }
@@ -888,6 +924,67 @@ pub(crate) fn normalize_email(raw: &str) -> Option<String> {
         && trimmed.len() <= 320
         && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
     .then(|| trimmed.to_lowercase())
+}
+
+/// 校验并归一化订阅类型展示字段：去除前后空白，限制 1～64 字节、首字符为 ASCII 字母数字且仅含允许字符集。
+pub(crate) fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> {
+    let kind = raw?.trim();
+    if !kind.is_empty()
+        && kind.len() <= 64
+        && kind.as_bytes()[0].is_ascii_alphanumeric()
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" _+()./-".contains(&byte))
+    {
+        Some(kind.to_owned())
+    } else {
+        None
+    }
+}
+
+/// 校验 IANA 风格时区名称（供浏览器 `Intl` 识别）：允许 `UTC` 或含 `/` 的安全相对路径形式，拒绝空白、超长、`..` 与非法字符。
+pub(crate) fn valid_time_zone(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('/')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-/".contains(&byte))
+        && (value == "UTC" || value.contains('/'))
+}
+
+/// 解析本机/WSL 时区探测输出：优先采用登录环境 `__ELVES_TZ__`，未设置时回退 `/etc/localtime` 映射；缺少 `__ELVES_DATE__` 视作无效。
+pub(crate) fn time_zone_from_probe(output: &str) -> Option<String> {
+    let mut environment = None;
+    let mut environment_present = false;
+    let mut date_present = false;
+    let mut localtime = None;
+    for line in output.lines() {
+        if let Some(value) = line.strip_prefix("__ELVES_TZ__") {
+            let value = value.trim();
+            environment_present = !value.is_empty();
+            if valid_time_zone(value) {
+                environment = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("__ELVES_DATE__") {
+            date_present = !value.trim().is_empty();
+        } else if let Some(value) = line.strip_prefix("__ELVES_LOCALTIME__") {
+            let value = value.trim();
+            let value = value
+                .strip_prefix("/usr/share/zoneinfo/")
+                .or_else(|| value.strip_prefix("/usr/lib/zoneinfo/"))
+                .unwrap_or(value);
+            if valid_time_zone(value) {
+                localtime = Some(value.to_owned());
+            }
+        }
+    }
+    if !date_present {
+        return None;
+    }
+    environment.or_else(|| (!environment_present).then_some(localtime).flatten())
 }
 
 fn codex_account_scope(codex_home: &str, email: Option<&str>) -> String {
@@ -1570,5 +1667,129 @@ mod tests {
                 .iter()
                 .any(|a| a.profile_id == alice_id && a.status == "signed_out" && a.email.is_none())
         );
+    }
+
+    #[test]
+    fn sanitize_subscription_type_validates_and_trims_boundaries() {
+        let len_64 = "A".repeat(64);
+        let len_65 = "A".repeat(65);
+        for (raw, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("   \t\n "), None),
+            (Some("  max  "), Some("max")),
+            (Some("Pro+ (v2.0)/Team_1-A"), Some("Pro+ (v2.0)/Team_1-A")),
+            (Some(len_64.as_str()), Some(len_64.as_str())),
+            (Some(len_65.as_str()), None),
+            (Some("-max"), None),
+            (Some("_pro"), None),
+            (Some("max\nprivate"), None),
+            (Some("<img src=x>"), None),
+            (Some("pro™"), None),
+        ] {
+            assert_eq!(
+                sanitize_subscription_type(raw).as_deref(),
+                expected,
+                "sanitize_subscription_type 边界不符合预期：{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_time_zone_validates_iana_boundaries() {
+        let max_valid = format!("Etc/{}", "A".repeat(124));
+        let too_long = format!("Etc/{}", "A".repeat(125));
+        assert_eq!(max_valid.len(), 128);
+        assert_eq!(too_long.len(), 129);
+        for (raw, expected) in [
+            ("UTC", true),
+            ("  Asia/Shanghai  ", true),
+            ("America/Argentina/Buenos_Aires", true),
+            ("Etc/GMT+8", true),
+            (max_valid.as_str(), true),
+            (too_long.as_str(), false),
+            ("", false),
+            ("   ", false),
+            ("PST8PDT", false),
+            ("/Asia/Shanghai", false),
+            ("Asia/../Shanghai", false),
+            ("Asia/Shang hai", false),
+            ("Asia/Shang\nhai", false),
+            ("Asia/Shang:hai", false),
+        ] {
+            assert_eq!(
+                valid_time_zone(raw),
+                expected,
+                "valid_time_zone 边界不符合预期：{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn time_zone_from_probe_parses_probe_lines_and_fallbacks() {
+        for (output, expected) in [
+            (
+                "__ELVES_TZ__America/Los_Angeles\n__ELVES_DATE__2026-11-14\n__ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n",
+                Some("America/Los_Angeles"),
+            ),
+            (
+                "__ELVES_TZ__\n__ELVES_DATE__2026-11-14\n__ELVES_LOCALTIME__/usr/lib/zoneinfo/Asia/Tokyo\n",
+                Some("Asia/Tokyo"),
+            ),
+            (
+                "__ELVES_TZ__\n__ELVES_DATE__2026-11-14\n__ELVES_LOCALTIME__UTC\n",
+                Some("UTC"),
+            ),
+            (
+                "__ELVES_TZ__PST8PDT\n__ELVES_DATE__2026-11-14\n__ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n",
+                None,
+            ),
+            (
+                "__ELVES_TZ__Asia/Shanghai\n__ELVES_DATE__   \n__ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n",
+                None,
+            ),
+            (
+                "__ELVES_TZ__Asia/Shanghai\n__ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                time_zone_from_probe(output).as_deref(),
+                expected,
+                "time_zone_from_probe 解析不符合预期：{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_observed_maps_status_and_profile_id() {
+        for (signed_out, expected_status) in [(false, "active"), (true, "signed_out")] {
+            let before = elves_core::now_ms();
+            let record = AccountProfileRecord::build_observed(ObservedAccountProfile {
+                backend: "claude",
+                instance_id: "claude:wsl",
+                account_scope: "scope-1".to_owned(),
+                email: (!signed_out).then(|| "user@example.test".to_owned()),
+                plan: (!signed_out).then(|| "Max".to_owned()),
+                subscription_type: Some("max".to_owned()),
+                signed_out,
+                observed_at: 1234,
+                rpc_verified_at: 5678,
+                metadata: json!({ "k": "v" }),
+            });
+            let after = elves_core::now_ms();
+            assert_eq!(
+                record.profile_id,
+                account_profile_id("claude:wsl", "scope-1")
+            );
+            assert_eq!(record.backend, "claude");
+            assert_eq!(record.instance_id, "claude:wsl");
+            assert_eq!(record.account_scope, "scope-1");
+            assert_eq!(record.status, expected_status);
+            assert_eq!(record.observed_at, 1234);
+            assert_eq!(record.rpc_verified_at, 5678);
+            assert!(record.last_used_at >= before && record.last_used_at <= after);
+            assert_eq!(record.metadata, json!({ "k": "v" }));
+        }
     }
 }

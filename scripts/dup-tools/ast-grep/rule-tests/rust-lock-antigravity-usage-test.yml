@@ -1,0 +1,8 @@
+id: rust-lock-antigravity-usage
+valid:
+  - 'fn scan_redaction_bare_value_end_for_test() {}'
+  - 'fn helper(input: &str) -> usize { let _ = input; 0 }'
+invalid:
+  - 'fn record_secondary_channel_degraded() {}'
+  - 'fn scan_redaction_bare_value_end(input: &str, start: usize) -> usize { start }'
+  - 'fn scan_spaced_secret_token_end(input: &str, start: usize) -> Option<usize> { None }'

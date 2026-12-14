@@ -1,0 +1,7 @@
+id: rust-lock-claude-usage
+valid:
+  - 'fn account_scope_from_value_for_test() {}'
+  - 'fn lookup(account: &serde_json::Value) { let _ = account; }'
+invalid:
+  - 'fn account_scope_from_value(account: &serde_json::Value) -> (Option<String>, Option<String>) { (None, None) }'
+  - 'pub(crate) fn account_scope_from_value(account: &serde_json::Value) -> (Option<String>, Option<String>) { (None, None) }'
