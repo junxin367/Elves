@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// 将 WSL 占用探测返回的命中类型归一化为静态原因标签（`"presence_lock"` 或 `"wsl_proc_fd"`）。
+pub(super) fn normalize_wsl_occupancy_kind(kind: &str) -> &'static str {
+    if kind == "presence_lock" {
+        "presence_lock"
+    } else {
+        "wsl_proc_fd"
+    }
+}
+
 impl Antigravity {
     pub(super) async fn probe_transcript_file_len(&self, c: &Conversation) -> Option<u64> {
         if c.native_id.is_empty() {
@@ -1155,10 +1164,7 @@ impl Antigravity {
         for chunk in ids.chunks(128) {
             if let Some(states) = self.wsl_occupancy_detailed(config, chunk).await {
                 collected.extend(states.into_iter().map(|(id, hit)| {
-                    let mapped = hit.as_deref().map(|kind| match kind {
-                        "presence_lock" => "presence_lock",
-                        _ => "wsl_proc_fd",
-                    });
+                    let mapped = hit.as_deref().map(normalize_wsl_occupancy_kind);
                     (id, mapped)
                 }));
             } else {
@@ -1400,14 +1406,10 @@ impl Antigravity {
                     .await
                 {
                     Some(states) => match states.get(native_id) {
-                        Some(Some(kind)) => {
-                            let mapped = if kind == "presence_lock" {
-                                "presence_lock"
-                            } else {
-                                "wsl_proc_fd"
-                            };
-                            (ExternalOccupancy::Occupied, Some((mapped, None)))
-                        }
+                        Some(Some(kind)) => (
+                            ExternalOccupancy::Occupied,
+                            Some((normalize_wsl_occupancy_kind(kind), None)),
+                        ),
                         Some(None) => (ExternalOccupancy::Free, None),
                         None => (ExternalOccupancy::Unknown, None),
                     },

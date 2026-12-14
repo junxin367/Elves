@@ -430,6 +430,47 @@ pub(crate) fn is_wsl_service_resource_error(text: &str, exit_code: Option<i32>) 
         || contains_ascii_token_case_insensitive(text, "E_ABORT")
 }
 
+/// 检查 WSL 命令输出是否属于 WSL 宿主系统/服务资源异常；命中时按发行版登记退避并返回错误摘要。
+///
+/// - `check_on_success`：为 `true` 时在退出码成功下仍先检查 `extract_wsl_system_error`（但仅在
+///   `!status.success()` 时检查 `is_wsl_service_resource_error`）；为 `false` 时在 `status.success()` 下直接返回 `None`。
+/// - `summarize_stream`：当 `extract_wsl_system_error` 未提取到结构化错误码时，用于从解码后的 `stderr` / `stdout`
+///   提取回退错误详情（例如保留非空原始解码文本，或执行脱敏摘要）。
+pub(crate) fn classify_and_record_wsl_output<F>(
+    distribution: &str,
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+    check_on_success: bool,
+    mut summarize_stream: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if status.success() && !check_on_success {
+        return None;
+    }
+    let wsl_err = extract_wsl_system_error(stdout, stderr);
+    let (stdout_decoded, stderr_decoded) = if !status.success() {
+        (decode_wsl_output(stdout), decode_wsl_output(stderr))
+    } else {
+        (String::new(), String::new())
+    };
+    let is_wsl_sys = wsl_err.is_some()
+        || (!status.success()
+            && (is_wsl_service_resource_error(&stdout_decoded, status.code())
+                || is_wsl_service_resource_error(&stderr_decoded, status.code())));
+    if !is_wsl_sys {
+        return None;
+    }
+    let detail = wsl_err
+        .or_else(|| summarize_stream(&stderr_decoded))
+        .or_else(|| summarize_stream(&stdout_decoded))
+        .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
+    record_wsl_system_failure(distribution, &detail);
+    Some(detail)
+}
+
 /// 构造带 Linux 进程组优雅退出包装的 WSL 短命令（经 `hidden_tokio_command("wsl.exe")` 无窗口启动）。
 ///
 /// 严格保留目标 WSL 发行版、用户、Home 目录（`--cd ~`）和 `/bin/bash -lc` 登录环境（继承目标 WSL 的有效 `TZ` 与 `PATH`），
@@ -554,6 +595,14 @@ pub(crate) async fn terminate_wsl_processes_by_env(
     run_wsl_cleanup_command(cmd).await;
 }
 
+/// 异步强杀子进程、在有界窗口内等待回收，并释放 Windows `OptionalProcessJob`。
+pub(crate) async fn force_kill_child_and_job_async(child: &mut Child, job: OptionalProcessJob) {
+    job.terminate();
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(WSL_CHILD_KILL_WAIT, child.wait()).await;
+    drop(job);
+}
+
 /// 超时/取消/异常路径上的 WSL 短命令分阶段优雅终止：
 /// 1. 绝不先 Drop 或 `terminate()` Windows `ProcessJob` 硬杀 `wslhost.exe` / Windows Interop；
 /// 2. 先向目标 WSL 发起按 `ELVES_AGY_CMD_TOKEN` 精准定位的 Linux 侧 `SIGTERM -> SIGKILL` 清理；
@@ -578,10 +627,7 @@ pub(crate) async fn terminate_wsl_command_gracefully(
             return;
         }
     }
-    job.terminate();
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(WSL_CHILD_KILL_WAIT, child.wait()).await;
-    drop(job);
+    force_kill_child_and_job_async(child, job).await;
 }
 
 #[derive(Debug, Clone)]
@@ -717,10 +763,7 @@ pub(crate) async fn finalize_child_and_job(
         )
         .await;
     } else {
-        job.terminate();
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(WSL_CHILD_KILL_WAIT, child.wait()).await;
-        drop(job);
+        force_kill_child_and_job_async(child, job).await;
     }
 }
 
@@ -955,10 +998,7 @@ impl Drop for WslCommandDropGuard {
                 }
                 if let Some(mut child) = fallback.child.take() {
                     let job = fallback.job.take().unwrap_or_default();
-                    job.terminate();
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(WSL_CHILD_KILL_WAIT, child.wait()).await;
-                    drop(job);
+                    force_kill_child_and_job_async(&mut child, job).await;
                 }
             });
             return;
@@ -1456,5 +1496,157 @@ mod tests {
         let err = extract_wsl_system_error(&reassembled, b"")
             .expect("拼接后的 UTF-16LE 分片应准确还原 Wsl/Service/WSAENOBUFS");
         assert!(err.contains("Wsl/Service/WSAENOBUFS"), "实际: {err}");
+    }
+
+    fn test_exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw((code & 0xff) << 8)
+        }
+    }
+
+    #[test]
+    fn classify_and_record_wsl_output_respects_success_flag_and_summarizer() {
+        struct Case {
+            name: &'static str,
+            exit_code: i32,
+            stdout: Vec<u8>,
+            stderr: Vec<u8>,
+            check_on_success: bool,
+            use_redacted_summarizer: bool,
+            expect_hit: bool,
+            expect_contains: &'static str,
+        }
+
+        let utf16_sys_err = encode_utf16le("Error code: Wsl/Service/WSAENOBUFS\r\n", false);
+        let cases = [
+            Case {
+                name: "success_with_check_on_success_false_skips_sys_err",
+                exit_code: 0,
+                stdout: utf16_sys_err.clone(),
+                stderr: Vec::new(),
+                check_on_success: false,
+                use_redacted_summarizer: false,
+                expect_hit: false,
+                expect_contains: "",
+            },
+            Case {
+                name: "success_with_check_on_success_true_detects_sys_err",
+                exit_code: 0,
+                stdout: utf16_sys_err.clone(),
+                stderr: Vec::new(),
+                check_on_success: true,
+                use_redacted_summarizer: true,
+                expect_hit: true,
+                expect_contains: "Wsl/Service/WSAENOBUFS",
+            },
+            Case {
+                name: "success_with_check_on_success_true_clean_output_returns_none",
+                exit_code: 0,
+                stdout: b"{\"ok\":true}".to_vec(),
+                stderr: Vec::new(),
+                check_on_success: true,
+                use_redacted_summarizer: true,
+                expect_hit: false,
+                expect_contains: "",
+            },
+            Case {
+                name: "failure_non_system_error_returns_none",
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: b"normal app error".to_vec(),
+                check_on_success: false,
+                use_redacted_summarizer: false,
+                expect_hit: false,
+                expect_contains: "",
+            },
+            Case {
+                name: "failure_minus_one_uses_raw_stderr_when_raw_summarizer",
+                exit_code: -1,
+                stdout: b"raw stdout".to_vec(),
+                stderr: b"raw stderr detail".to_vec(),
+                check_on_success: false,
+                use_redacted_summarizer: false,
+                expect_hit: true,
+                expect_contains: "raw stderr detail",
+            },
+            Case {
+                name: "failure_minus_one_uses_redacted_summarizer_and_falls_back_to_stdout",
+                exit_code: -1,
+                stdout: b"stdout summary fallback".to_vec(),
+                stderr: b"secret-only".to_vec(),
+                check_on_success: true,
+                use_redacted_summarizer: true,
+                expect_hit: true,
+                expect_contains: "redacted:stdout summary fallback",
+            },
+            Case {
+                name: "failure_minus_one_empty_output_uses_default_exit_message",
+                exit_code: -1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                check_on_success: false,
+                use_redacted_summarizer: false,
+                expect_hit: true,
+                expect_contains: "wsl.exe 异常退出",
+            },
+        ];
+
+        for (idx, case) in cases.iter().enumerate() {
+            let distro = format!(
+                "test-r44-p10-classify-{idx}-{}",
+                uuid::Uuid::new_v4().simple()
+            );
+            record_wsl_success(&distro);
+            let res = classify_and_record_wsl_output(
+                &distro,
+                test_exit_status(case.exit_code),
+                &case.stdout,
+                &case.stderr,
+                case.check_on_success,
+                |text| {
+                    if case.use_redacted_summarizer {
+                        if text.is_empty() || text.contains("secret-only") {
+                            None
+                        } else {
+                            Some(format!("redacted:{text}"))
+                        }
+                    } else {
+                        (!text.is_empty()).then(|| text.to_owned())
+                    }
+                },
+            );
+            if case.expect_hit {
+                let detail = res.expect(case.name);
+                assert!(
+                    detail.contains(case.expect_contains),
+                    "case={}: detail={detail}",
+                    case.name
+                );
+                assert!(
+                    check_wsl_backoff(&distro).is_some(),
+                    "case={}: 命中后应写入退避状态",
+                    case.name
+                );
+            } else {
+                assert!(
+                    res.is_none(),
+                    "case={}: expected None, got {res:?}",
+                    case.name
+                );
+                assert!(
+                    check_wsl_backoff(&distro).is_none(),
+                    "case={}: 未命中不应写入退避状态",
+                    case.name
+                );
+            }
+            record_wsl_success(&distro);
+        }
     }
 }

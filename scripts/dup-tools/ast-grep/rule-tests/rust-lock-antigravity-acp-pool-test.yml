@@ -8,3 +8,4 @@ invalid:
   - 'fn spawn_close_marked_host() {}'
   - 'impl AcpPool { fn spawn_close_marked_host(&self) {} }'
   - 'fn spawn_close_marked_host_for_deletion() {}'
+  - 'impl AcpPool { pub(super) fn live_hosts_holding_any_native(&self) {} }'

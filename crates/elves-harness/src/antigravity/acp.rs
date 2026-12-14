@@ -549,6 +549,29 @@ impl Drop for AcpClient {
     }
 }
 
+/// 按需先等待 `graceful_wait` 优雅退出；无需等待或等待未获得退出状态时，触发 `on_force_kill`
+/// （例如终止 `ProcessTree`）并执行 `start_kill` + `kill_wait` 回收，按需捕获强杀后的退出码。
+async fn force_kill_and_wait_child(
+    child: &mut Child,
+    graceful_wait: Option<Duration>,
+    kill_wait: Duration,
+    capture_kill_exit_code: bool,
+    on_force_kill: impl FnOnce(),
+) -> Option<i32> {
+    if let Some(wait) = graceful_wait
+        && let Ok(Ok(status)) = tokio::time::timeout(wait, child.wait()).await
+    {
+        return status.code();
+    }
+    on_force_kill();
+    let _ = child.start_kill();
+    let kill_res = tokio::time::timeout(kill_wait, child.wait()).await;
+    if capture_kill_exit_code && let Ok(Ok(status)) = kill_res {
+        return status.code();
+    }
+    None
+}
+
 /// ACP 进程初始等待超时后的统一收尾：按需在 Linux 侧清理 WSL 进程，再等待 1500ms 复核，
 /// 仍未退出时按需终止 `ProcessTree` 并执行 `start_kill` + 2s 等待。
 async fn cleanup_and_force_kill_child<Fut>(
@@ -561,16 +584,18 @@ async fn cleanup_and_force_kill_child<Fut>(
     if let Some(cleanup) = cleanup_wsl_host {
         cleanup.await;
     }
-    if tokio::time::timeout(Duration::from_millis(1500), child.wait())
-        .await
-        .is_err()
-    {
-        if let Some(tree) = tree {
-            tree.terminate();
-        }
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    }
+    force_kill_and_wait_child(
+        child,
+        Some(Duration::from_millis(1500)),
+        Duration::from_secs(2),
+        false,
+        || {
+            if let Some(tree) = tree {
+                tree.terminate();
+            }
+        },
+    )
+    .await;
 }
 
 /// AGY-012：WSL 实例禁止先硬杀 Windows ProcessJob，统一按以下顺序收尾：
@@ -981,6 +1006,43 @@ impl AcpReadLoopContext {
         let _ = reply.tx.send((result, order));
     }
 
+    async fn terminate_wsl_host(&self) {
+        if let Some(ref wsl) = self.wsl_identity {
+            super::wsl_lifecycle::terminate_wsl_processes_by_env(
+                &wsl.distribution,
+                &wsl.user,
+                ELVES_ACP_CONN_ID_ENV,
+                &wsl.conn_id,
+            )
+            .await;
+        }
+    }
+
+    async fn cleanup_orphan_child_slot(
+        &self,
+        graceful_wait: Option<Duration>,
+        kill_wait: Duration,
+        terminate_tree_on_timeout: bool,
+        capture_kill_exit_code: bool,
+    ) -> Option<i32> {
+        let Some(child_lock) = self.child.upgrade() else {
+            return None;
+        };
+        let mut slot = child_lock.lock().await;
+        let exit_code = if let Some(c) = slot.as_mut() {
+            force_kill_and_wait_child(c, graceful_wait, kill_wait, capture_kill_exit_code, || {
+                if terminate_tree_on_timeout && let Some(tree) = self.tree.upgrade() {
+                    tree.terminate();
+                }
+            })
+            .await
+        } else {
+            None
+        };
+        slot.take();
+        exit_code
+    }
+
     async fn cleanup_child_after_loop(
         &self,
         terminate_orphan: bool,
@@ -991,50 +1053,23 @@ impl AcpReadLoopContext {
             // 超大帧、读错或未登录主动中断收帧时先持锁终止并等待原生子进程彻底退出，再将 live 置 false：
             // 既避免 is_live()==false 后活进程滞留自锁，也防止并发 close/close_gracefully 看到 None 提前释放关闭租约。
             // WSL 实例坚持先 Linux 优雅收敛、后 Windows ProcessTree 兜底（AGY-012）。
-            if let Some(ref wsl) = self.wsl_identity {
-                super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                    &wsl.distribution,
-                    &wsl.user,
-                    ELVES_ACP_CONN_ID_ENV,
-                    &wsl.conn_id,
-                )
-                .await;
-                if let Some(child_lock) = self.child.upgrade() {
-                    let mut slot = child_lock.lock().await;
-                    if let Some(c) = slot.as_mut() {
-                        match tokio::time::timeout(Duration::from_millis(1500), c.wait()).await {
-                            Ok(Ok(status)) => exit_code = status.code(),
-                            _ => {
-                                if let Some(tree) = self.tree.upgrade() {
-                                    tree.terminate();
-                                }
-                                let _ = c.start_kill();
-                                if let Ok(Ok(status)) =
-                                    tokio::time::timeout(Duration::from_secs(2), c.wait()).await
-                                {
-                                    exit_code = status.code();
-                                }
-                            }
-                        }
-                    }
-                    slot.take();
-                }
+            if self.wsl_identity.is_some() {
+                self.terminate_wsl_host().await;
+                exit_code = self
+                    .cleanup_orphan_child_slot(
+                        Some(Duration::from_millis(1500)),
+                        Duration::from_secs(2),
+                        true,
+                        true,
+                    )
+                    .await;
             } else {
                 if let Some(tree) = self.tree.upgrade() {
                     tree.terminate();
                 }
-                if let Some(child_lock) = self.child.upgrade() {
-                    let mut slot = child_lock.lock().await;
-                    if let Some(c) = slot.as_mut() {
-                        let _ = c.start_kill();
-                        if let Ok(Ok(status)) =
-                            tokio::time::timeout(Duration::from_secs(3), c.wait()).await
-                        {
-                            exit_code = status.code();
-                        }
-                    }
-                    slot.take();
-                }
+                exit_code = self
+                    .cleanup_orphan_child_slot(None, Duration::from_secs(3), false, true)
+                    .await;
             }
         } else if !managed_close {
             // 共享或独立进程意外崩溃（stdout EOF）且并非由外部 close_gracefully 接管：
@@ -1047,14 +1082,10 @@ impl AcpReadLoopContext {
                     match tokio::time::timeout(Duration::from_secs(2), c.wait()).await {
                         Ok(Ok(status)) => exit_code = status.code(),
                         _ => {
-                            let cleanup = self.wsl_identity.as_ref().map(|wsl| {
-                                super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                                    &wsl.distribution,
-                                    &wsl.user,
-                                    ELVES_ACP_CONN_ID_ENV,
-                                    &wsl.conn_id,
-                                )
-                            });
+                            let cleanup = self
+                                .wsl_identity
+                                .is_some()
+                                .then(|| self.terminate_wsl_host());
                             cleanup_and_force_kill_child(c, None, cleanup).await;
                             if self.wsl_identity.is_some() {
                                 wsl_cleaned = true;
@@ -1062,24 +1093,12 @@ impl AcpReadLoopContext {
                         }
                     }
                 }
-                if !wsl_cleaned && let Some(ref wsl) = self.wsl_identity {
-                    super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                        &wsl.distribution,
-                        &wsl.user,
-                        ELVES_ACP_CONN_ID_ENV,
-                        &wsl.conn_id,
-                    )
-                    .await;
+                if !wsl_cleaned {
+                    self.terminate_wsl_host().await;
                 }
                 slot.take();
-            } else if let Some(ref wsl) = self.wsl_identity {
-                super::wsl_lifecycle::terminate_wsl_processes_by_env(
-                    &wsl.distribution,
-                    &wsl.user,
-                    ELVES_ACP_CONN_ID_ENV,
-                    &wsl.conn_id,
-                )
-                .await;
+            } else {
+                self.terminate_wsl_host().await;
             }
             if self.wsl_identity.is_none()
                 && let Some(tree) = self.tree.upgrade()
@@ -2640,6 +2659,146 @@ mod error_mapping_regression_tests {
                     "case={name}: 已退出子进程不应拖满 1500ms 等待，实际 {elapsed:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn force_kill_and_wait_child_and_orphan_slot_respect_wait_and_exit_code_options() {
+        struct Case {
+            name: &'static str,
+            hanging: bool,
+            graceful_wait: Option<Duration>,
+            kill_wait: Duration,
+            terminate_tree_on_timeout: bool,
+            capture_kill_exit_code: bool,
+            expect_on_kill_called: bool,
+            expect_some_code: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "quick_exit_with_graceful_wait_skips_force_kill",
+                hanging: false,
+                graceful_wait: Some(Duration::from_secs(2)),
+                kill_wait: Duration::from_secs(2),
+                terminate_tree_on_timeout: true,
+                capture_kill_exit_code: true,
+                expect_on_kill_called: false,
+                expect_some_code: true,
+            },
+            Case {
+                name: "hanging_with_graceful_wait_timeout_triggers_kill_and_captures_code",
+                hanging: true,
+                graceful_wait: Some(Duration::from_millis(60)),
+                kill_wait: Duration::from_secs(2),
+                terminate_tree_on_timeout: true,
+                capture_kill_exit_code: true,
+                expect_on_kill_called: true,
+                expect_some_code: cfg!(windows),
+            },
+            Case {
+                name: "hanging_without_graceful_wait_immediate_kill_no_tree_capture",
+                hanging: true,
+                graceful_wait: None,
+                kill_wait: Duration::from_secs(3),
+                terminate_tree_on_timeout: false,
+                capture_kill_exit_code: false,
+                expect_on_kill_called: true,
+                expect_some_code: false,
+            },
+        ];
+
+        for case in cases {
+            let mut cmd = crate::process::hidden_tokio_command("node");
+            if case.hanging {
+                cmd.args(["-e", "setInterval(()=>{}, 1000)"]);
+            } else {
+                cmd.args(["-e", "process.exit(0)"]);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().expect("spawn test node child");
+            let on_kill_called = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&on_kill_called);
+            let code = force_kill_and_wait_child(
+                &mut child,
+                case.graceful_wait,
+                case.kill_wait,
+                case.capture_kill_exit_code,
+                || {
+                    flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+            assert_eq!(
+                on_kill_called.load(Ordering::SeqCst),
+                case.expect_on_kill_called,
+                "case={}",
+                case.name
+            );
+            assert_eq!(
+                code.is_some(),
+                case.expect_some_code,
+                "case={}: code={code:?}",
+                case.name
+            );
+            assert!(
+                child.try_wait().expect("try_wait").is_some(),
+                "case={}: 子进程应已终止",
+                case.name
+            );
+
+            // 同步验证 AcpReadLoopContext::cleanup_orphan_child_slot 的 terminate_tree_on_timeout 与槽位清空
+            let mut slot_cmd = crate::process::hidden_tokio_command("node");
+            if case.hanging {
+                slot_cmd.args(["-e", "setInterval(()=>{}, 1000)"]);
+            } else {
+                slot_cmd.args(["-e", "process.exit(0)"]);
+            }
+            slot_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let slot_child = slot_cmd.spawn().expect("spawn slot node child");
+            let tree = Arc::new(ProcessTree::attach(&slot_child));
+            let child_slot = Arc::new(Mutex::new(Some(slot_child)));
+            let (exited_tx, _exited_rx) = watch::channel(false);
+            let ctx = AcpReadLoopContext {
+                activity_ms: Arc::new(AtomicU64::new(0)),
+                pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                live: Arc::new(AtomicBool::new(true)),
+                closing_managed: Arc::new(AtomicBool::new(false)),
+                stderr_raw: Arc::new(Mutex::new(Vec::new())),
+                wsl_identity: None,
+                router: Arc::new(std::sync::Mutex::new(SessionRouter::default())),
+                exited_tx: Arc::new(exited_tx),
+                tree: Arc::downgrade(&tree),
+                child: Arc::downgrade(&child_slot),
+                lease: None,
+            };
+            let slot_code = ctx
+                .cleanup_orphan_child_slot(
+                    case.graceful_wait,
+                    case.kill_wait,
+                    case.terminate_tree_on_timeout,
+                    case.capture_kill_exit_code,
+                )
+                .await;
+            assert_eq!(
+                slot_code.is_some(),
+                case.expect_some_code,
+                "slot case={}: slot_code={slot_code:?}",
+                case.name
+            );
+            assert!(
+                child_slot.lock().await.is_none(),
+                "slot case={}: 清理后必须清空槽位",
+                case.name
+            );
         }
     }
 }

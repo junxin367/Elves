@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(spawn_close_and_detach_session|spawn_close_marked_host|spawn_close_marked_host_for_deletion)$
+    regex: ^(spawn_close_and_detach_session|spawn_close_marked_host|spawn_close_marked_host_for_deletion|live_hosts_holding_any_native)$

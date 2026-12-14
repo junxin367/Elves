@@ -1371,18 +1371,14 @@ pub(super) async fn wsl_find_summary_children(
     let out_buf = output.stdout;
     let err_buf = output.stderr;
     if !status.success() {
-        let wsl_err = super::wsl_lifecycle::extract_wsl_system_error(&out_buf, &err_buf);
-        let stdout_decoded = super::wsl_lifecycle::decode_wsl_output(&out_buf);
-        let stderr_decoded = super::wsl_lifecycle::decode_wsl_output(&err_buf);
-        if wsl_err.is_some()
-            || super::wsl_lifecycle::is_wsl_service_resource_error(&stdout_decoded, status.code())
-            || super::wsl_lifecycle::is_wsl_service_resource_error(&stderr_decoded, status.code())
-        {
-            let detail = wsl_err
-                .or_else(|| (!stderr_decoded.is_empty()).then_some(stderr_decoded))
-                .or_else(|| (!stdout_decoded.is_empty()).then_some(stdout_decoded))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(distribution, &detail);
+        if let Some(detail) = super::wsl_lifecycle::classify_and_record_wsl_output(
+            distribution,
+            status,
+            &out_buf,
+            &err_buf,
+            false,
+            |text| (!text.is_empty()).then(|| text.to_owned()),
+        ) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "antigravity.local_store_wsl_error",
                 json!({

@@ -855,15 +855,7 @@ impl AcpPool {
         if native_id.is_empty() {
             return Vec::new();
         }
-        let matched: Vec<Arc<AcpHost>> = {
-            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-            Self::cleanup_dead_hosts_locked(&mut hosts);
-            hosts
-                .iter()
-                .filter(|h| h.key.instance_id == instance_id && h.has_loaded_native(native_id))
-                .cloned()
-                .collect()
-        };
+        let matched = self.live_hosts_holding_any_native(instance_id, &[native_id]);
         for host in &matched {
             self.drain_host(host, reason);
         }
@@ -1032,11 +1024,11 @@ impl AcpPool {
         map
     }
 
-    /// 查询所有仍存活且 `loaded_history` 包含任一目标 `native_id` 的宿主（供延迟删盘定时扫盘快速判断是否已全部退出）。
+    /// 查询所有仍存活且 `loaded_history` 包含任一目标 `native_id` 的宿主（供延迟删盘定时扫盘与 `drain_hosts_holding_native` 共用）。
     pub(super) fn live_hosts_holding_any_native(
         &self,
         instance_id: &str,
-        native_ids: &[String],
+        native_ids: &[impl AsRef<str>],
     ) -> Vec<Arc<AcpHost>> {
         let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         Self::cleanup_dead_hosts_locked(&mut hosts);
@@ -1044,7 +1036,9 @@ impl AcpPool {
             .iter()
             .filter(|h| {
                 h.key.instance_id == instance_id
-                    && native_ids.iter().any(|nid| h.has_loaded_native(nid))
+                    && native_ids
+                        .iter()
+                        .any(|nid| h.has_loaded_native(nid.as_ref()))
             })
             .cloned()
             .collect()

@@ -1,0 +1,9 @@
+id: rust-lock-antigravity-wsl-lifecycle
+valid:
+  - 'fn classify_and_record_wsl_output_for_test() {}'
+  - 'fn check() { let _ = classify_and_record_wsl_output; }'
+invalid:
+  - 'fn classify_and_record_wsl_output() {}'
+  - 'pub(crate) fn classify_and_record_wsl_output() {}'
+  - 'async fn force_kill_child_and_job_async() {}'
+  - 'pub(crate) async fn force_kill_child_and_job_async() {}'

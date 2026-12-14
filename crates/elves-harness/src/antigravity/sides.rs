@@ -830,9 +830,11 @@ impl Antigravity {
                 for chunk in check_ids.chunks(128) {
                     if let Some(states) = self.wsl_occupancy_detailed(&parent.config, chunk).await {
                         ownership.extend(states.into_iter().map(|(id, hit)| {
-                            let mapped = hit.as_deref().map(|kind| match kind {
-                                "presence_lock" => ("presence_lock", None),
-                                _ => ("wsl_proc_fd", None),
+                            let mapped = hit.as_deref().map(|kind| {
+                                (
+                                    super::occupancy_sync::normalize_wsl_occupancy_kind(kind),
+                                    None,
+                                )
                             });
                             (id, mapped)
                         }));

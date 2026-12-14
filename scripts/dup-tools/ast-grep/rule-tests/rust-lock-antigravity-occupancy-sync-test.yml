@@ -7,3 +7,4 @@ invalid:
   - 'impl Antigravity { async fn refresh_tail_and_clear_rewind_without_full_read(&self) {} }'
   - 'fn publish_token_usage_if_display_changed(&self, thread_id: &str, before: &Value, after: &Value, model: &str, instance_id: &str) {}'
   - 'impl Antigravity { pub(super) fn publish_token_usage_if_display_changed(&self, thread_id: &str, before: &Value, after: &Value, model: &str, instance_id: &str) {} }'
+  - 'pub(super) fn normalize_wsl_occupancy_kind(kind: &str) -> &str { kind }'

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(refresh_tail_and_clear_rewind_without_full_read|publish_token_usage_if_display_changed)$
+    regex: ^(refresh_tail_and_clear_rewind_without_full_read|publish_token_usage_if_display_changed|normalize_wsl_occupancy_kind)$

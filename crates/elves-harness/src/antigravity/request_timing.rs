@@ -813,26 +813,14 @@ async fn read_wsl_paired(
     .await
     .ok()?;
     if !output.status.success() {
-        let wsl_err =
-            super::wsl_lifecycle::extract_wsl_system_error(&output.stdout, &output.stderr);
-        let stdout_decoded = super::wsl_lifecycle::decode_wsl_output(&output.stdout);
-        let stderr_decoded = super::wsl_lifecycle::decode_wsl_output(&output.stderr);
-        if wsl_err.is_some()
-            || super::wsl_lifecycle::is_wsl_service_resource_error(
-                &stdout_decoded,
-                output.status.code(),
-            )
-            || super::wsl_lifecycle::is_wsl_service_resource_error(
-                &stderr_decoded,
-                output.status.code(),
-            )
-        {
-            let detail = wsl_err
-                .or_else(|| (!stderr_decoded.is_empty()).then_some(stderr_decoded))
-                .or_else(|| (!stdout_decoded.is_empty()).then_some(stdout_decoded))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{}）", output.status));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
-        }
+        super::wsl_lifecycle::classify_and_record_wsl_output(
+            &config.distribution,
+            output.status,
+            &output.stdout,
+            &output.stderr,
+            false,
+            |text| (!text.is_empty()).then(|| text.to_owned()),
+        );
         return None;
     }
     super::wsl_lifecycle::record_wsl_success(&config.distribution);

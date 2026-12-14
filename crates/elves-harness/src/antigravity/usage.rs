@@ -2325,23 +2325,14 @@ async fn run_graceful_isolated_cli(
     let stdout_text = super::wsl_lifecycle::decode_wsl_output(&stdout_bytes);
     let stderr_text = super::wsl_lifecycle::decode_wsl_output(&stderr_bytes);
     if !config.is_local() {
-        let wsl_system_err =
-            super::wsl_lifecycle::extract_wsl_system_error(&stdout_bytes, &stderr_bytes);
-        if wsl_system_err.is_some()
-            || (!status.success()
-                && (super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stdout_text,
-                    status.code(),
-                ) || super::wsl_lifecycle::is_wsl_service_resource_error(
-                    &stderr_text,
-                    status.code(),
-                )))
-        {
-            let detail = wsl_system_err
-                .or_else(|| cli_usage_stderr_summary(&stderr_text))
-                .or_else(|| cli_usage_stderr_summary(&stdout_text))
-                .unwrap_or_else(|| format!("wsl.exe 异常退出（{status}）"));
-            super::wsl_lifecycle::record_wsl_system_failure(&config.distribution, &detail);
+        if let Some(detail) = super::wsl_lifecycle::classify_and_record_wsl_output(
+            &config.distribution,
+            status,
+            &stdout_bytes,
+            &stderr_bytes,
+            true,
+            cli_usage_stderr_summary,
+        ) {
             return Err(IsolatedCliError::WslSystem { status, detail });
         }
         super::wsl_lifecycle::record_wsl_success(&config.distribution);
