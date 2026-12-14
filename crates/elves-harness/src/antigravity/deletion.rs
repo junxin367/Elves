@@ -393,10 +393,10 @@ impl Antigravity {
                         }
                         for chunk in remaining_busy.chunks(128) {
                             if let Some(states) = self
-                                .wsl_occupancy_detailed_with_explicit_exempt_mode(
+                                .wsl_occupancy_detailed(
                                     &c.config,
                                     chunk,
-                                    &explicit_exempt,
+                                    Some(&explicit_exempt),
                                     true,
                                 )
                                 .await
@@ -688,7 +688,7 @@ impl Antigravity {
             }
             for chunk in native_ids.chunks(128) {
                 let states = self
-                    .wsl_occupancy_detailed_with_explicit_exempt(&c.config, chunk, &explicit_exempt)
+                    .wsl_occupancy_detailed(&c.config, chunk, Some(&explicit_exempt), false)
                     .await
                     .ok_or_else(|| error(503, "无法核验 WSL 原生会话外部占用状态，本次未删除"))?;
                 for nid in chunk {

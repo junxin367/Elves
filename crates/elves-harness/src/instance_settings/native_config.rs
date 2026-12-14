@@ -652,7 +652,7 @@ pub(super) async fn claude_mcp(
         return Ok(json!({"data":[],"message":
             "只读访问不会启动 Claude MCP 健康检查，请在该实例的原生 CLI 中查看。"}));
     }
-    let mut command = crate::claude::Claude::home_command(config)
+    let mut command = crate::claude::Claude::cli_command(config, None)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     command
         .args(["mcp", "list"])

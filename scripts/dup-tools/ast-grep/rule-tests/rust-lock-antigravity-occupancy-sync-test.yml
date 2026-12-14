@@ -8,3 +8,6 @@ invalid:
   - 'fn publish_token_usage_if_display_changed(&self, thread_id: &str, before: &Value, after: &Value, model: &str, instance_id: &str) {}'
   - 'impl Antigravity { pub(super) fn publish_token_usage_if_display_changed(&self, thread_id: &str, before: &Value, after: &Value, model: &str, instance_id: &str) {} }'
   - 'pub(super) fn normalize_wsl_occupancy_kind(kind: &str) -> &str { kind }'
+  - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed(&self) {} }'
+  - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt(&self) {} }'
+  - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt_mode(&self) {} }'

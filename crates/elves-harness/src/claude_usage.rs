@@ -1421,7 +1421,7 @@ async fn native_usage(
 ) -> anyhow::Result<(Value, Option<String>)> {
     // 用户要求所有官方额度读取经过目标本机或所属 WSL 的原生 Claude CLI：仅初始化与 get_usage，不发送 user 帧、不恢复任务。
     // 此专用元数据进程固定在目标用户 Home 目录、不持久化会话、仅在本进程关闭 Hooks/MCP，原实例设置保持原样。
-    let mut command = Claude::home_command(config)?;
+    let mut command = Claude::cli_command(config, None)?;
     command.args([
         "--print",
         "--input-format",

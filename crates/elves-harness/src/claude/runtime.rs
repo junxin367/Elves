@@ -22,7 +22,7 @@ impl Claude {
         c: &Conversation,
     ) -> anyhow::Result<Arc<Process>> {
         // 用户要求保持原生系统提示、MCP、Skills、Hooks 和权限；不传 bare、替代提示或跳过审批参数。
-        let mut command = Self::cwd_command(&c.config, &c.linux_cwd)?;
+        let mut command = Self::cli_command(&c.config, Some(&c.linux_cwd))?;
         command.args([
             "--print",
             "--input-format",

@@ -5291,3 +5291,127 @@ async fn claude_public_exports_strip_leaked_internal_keys_and_keep_contract_keys
             .is_none()
     );
 }
+
+#[test]
+fn cli_command_resolves_local_and_wsl_working_directory_and_login_exec() {
+    let local_exe = if cfg!(windows) {
+        r"C:\fixture\bin\claude.exe"
+    } else {
+        "/fixture/bin/claude"
+    };
+    let local_dir = if cfg!(windows) {
+        r"C:\fixture\project"
+    } else {
+        "/fixture/project"
+    };
+    let local_home = Claude::local_home_dir().expect("local_home_dir 应可用");
+    let local_cfg = WslConfig {
+        distribution: String::new(),
+        user: String::new(),
+        executable: local_exe.into(),
+    };
+    let wsl_cfg = WslConfig {
+        distribution: "Ubuntu".into(),
+        user: "fixture-user".into(),
+        executable: "/fixture/bin/claude".into(),
+    };
+
+    struct LocalCase<'a> {
+        name: &'static str,
+        cwd: Option<&'a str>,
+        expected_dir: PathBuf,
+    }
+
+    for case in [
+        LocalCase {
+            name: "local_none_falls_back_to_home",
+            cwd: None,
+            expected_dir: local_home.clone(),
+        },
+        LocalCase {
+            name: "local_empty_falls_back_to_home",
+            cwd: Some(""),
+            expected_dir: local_home,
+        },
+        LocalCase {
+            name: "local_explicit_cwd",
+            cwd: Some(local_dir),
+            expected_dir: PathBuf::from(local_dir),
+        },
+    ] {
+        let cmd = Claude::cli_command(&local_cfg, case.cwd).expect(case.name);
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), local_exe, "{}", case.name);
+        assert_eq!(
+            std_cmd.get_current_dir(),
+            Some(case.expected_dir.as_path()),
+            "{}",
+            case.name
+        );
+        assert_eq!(std_cmd.get_args().count(), 0, "{}", case.name);
+    }
+
+    struct WslCase<'a> {
+        name: &'static str,
+        cwd: Option<&'a str>,
+        expected_cd: &'static str,
+    }
+
+    for case in [
+        WslCase {
+            name: "wsl_none_uses_tilde",
+            cwd: None,
+            expected_cd: "~",
+        },
+        WslCase {
+            name: "wsl_empty_falls_back_to_tilde",
+            cwd: Some(""),
+            expected_cd: "~",
+        },
+        WslCase {
+            name: "wsl_explicit_cwd",
+            cwd: Some("/work/project"),
+            expected_cd: "/work/project",
+        },
+    ] {
+        let res = Claude::cli_command(&wsl_cfg, case.cwd);
+        if cfg!(windows) {
+            let cmd = res.expect(case.name);
+            let std_cmd = cmd.as_std();
+            assert_eq!(std_cmd.get_program(), "wsl.exe", "{}", case.name);
+            assert_eq!(std_cmd.get_current_dir(), None, "{}", case.name);
+            let args: Vec<_> = std_cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "--distribution",
+                    "Ubuntu",
+                    "--user",
+                    "fixture-user",
+                    "--cd",
+                    case.expected_cd,
+                    "--exec",
+                    "/bin/bash",
+                    "-lc",
+                    "exec \"$@\"",
+                    "--",
+                    "/fixture/bin/claude",
+                ],
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(res.is_err(), "{}", case.name);
+        }
+    }
+
+    let invalid_cfg = WslConfig {
+        distribution: "../Ubuntu".into(),
+        ..wsl_cfg
+    };
+    assert!(Claude::cli_command(&invalid_cfg, None).is_err());
+    assert!(Claude::cli_command(&invalid_cfg, Some("/work")).is_err());
+}

@@ -1879,22 +1879,31 @@ impl Claude {
         Ok(Self::local_home_dir()?.join(".claude"))
     }
 
-    /// 构造固定工作在目标实例用户 Home 目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
-    pub(super) fn home_command(config: &WslConfig) -> anyhow::Result<Command> {
+    /// 构造工作在指定项目目录或目标实例用户 Home 目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
+    /// 当 `cwd` 为 `None` 或空串时，本机回退 `local_home_dir`，WSL 统一回退 `"~"`。
+    pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) -> anyhow::Result<Command> {
         config.validate()?;
+        let effective_cwd = cwd.filter(|dir| !dir.is_empty());
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
-            command.current_dir(Self::local_home_dir()?);
+            match effective_cwd {
+                Some(dir) => {
+                    command.current_dir(dir);
+                }
+                None => {
+                    command.current_dir(Self::local_home_dir()?);
+                }
+            }
             command.kill_on_drop(true);
             return Ok(command);
         }
         let mut command = Self::wsl(config)?;
-        command.args(["--cd", "~"]);
+        command.args(["--cd", effective_cwd.unwrap_or("~")]);
         Self::wsl_login_exec(&mut command, &config.executable);
         Ok(command)
     }
 
-    /// 构造用于只读能力/版本探测的 Claude CLI 命令：在 `home_command` 基础上禁用自动更新与非必要联网
+    /// 构造用于只读能力/版本探测的 Claude CLI 命令：在 `cli_command(..., None)` 基础上禁用自动更新与非必要联网
     /// （用户要求提升设置页切换实例速度：避免 `claude doctor` / `--help` / `--version` 发起外网连通性探测）。
     pub(super) fn home_probe_command(config: &WslConfig) -> anyhow::Result<Command> {
         config.validate()?;
@@ -1918,25 +1927,6 @@ impl Claude {
             "--",
             &config.executable,
         ]);
-        Ok(command)
-    }
-
-    /// 构造工作在指定项目目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
-    pub(super) fn cwd_command(config: &WslConfig, cwd: &str) -> anyhow::Result<Command> {
-        config.validate()?;
-        if config.is_local() {
-            let mut command = crate::process::hidden_tokio_command(&config.executable);
-            if cwd.is_empty() {
-                command.current_dir(Self::local_home_dir()?);
-            } else {
-                command.current_dir(cwd);
-            }
-            command.kill_on_drop(true);
-            return Ok(command);
-        }
-        let mut command = Self::wsl(config)?;
-        command.args(["--cd", cwd]);
-        Self::wsl_login_exec(&mut command, &config.executable);
         Ok(command)
     }
 

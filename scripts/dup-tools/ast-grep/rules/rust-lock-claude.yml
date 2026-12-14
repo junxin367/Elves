@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(reclaim_idle_native_reader_slots)$
+    regex: ^(reclaim_idle_native_reader_slots|cli_command|home_command|cwd_command)$

@@ -1162,7 +1162,10 @@ impl Antigravity {
         let mut collected: HashMap<String, Option<&'static str>> = HashMap::new();
         let mut all_chunks_ok = true;
         for chunk in ids.chunks(128) {
-            if let Some(states) = self.wsl_occupancy_detailed(config, chunk).await {
+            if let Some(states) = self
+                .wsl_occupancy_detailed(config, chunk, None, false)
+                .await
+            {
                 collected.extend(states.into_iter().map(|(id, hit)| {
                     let mapped = hit.as_deref().map(normalize_wsl_occupancy_kind);
                     (id, mapped)
@@ -1238,62 +1241,36 @@ impl Antigravity {
     }
 
     /// 按 WSL 实例串行化批量/单会话占用探测，防止 PC 与 Android 多端同时拉起多组 `wsl.exe python3` 争抢同一发行版。
-    /// 在持有实例级探测串行锁后再采样豁免宿主集合，避免等待锁期间陈旧豁免表遗漏新退出/新切换宿主。
+    /// - `explicit_exempt == None`：在持有实例级探测串行锁后再采样豁免宿主集合，避免等待锁期间陈旧豁免表遗漏新退出/新切换宿主；
+    /// - `explicit_exempt == Some(...)`：使用调用方显式传入的豁免宿主集合（如路线 2 延迟删除已知握有 `.db` 句柄的自家共享宿主），
+    ///   绝不盲目豁免非列表内的任何其他进程；
+    /// - `require_exempt_hit == true`：仅当确实由豁免集合内自家宿主握有 `.db` 句柄且无任何外部进程占用时返回 `Some(None)`，
+    ///   与 Windows `probe_windows_session_db_holders` 语义严格 1:1 对齐。
     pub(super) async fn wsl_occupancy_detailed(
         &self,
         config: &EnvConfig,
         native_ids: &[String],
-    ) -> Option<BTreeMap<String, Option<String>>> {
-        let inst_id = config.instance_id();
-        let gate = self.lock(&format!("wsl-occupancy:{inst_id}")).await;
-        let _guard = gate.lock().await;
-        let exempt_host_ids = self
-            .acp_pool
-            .wsl_host_ids_holding_idle_natives(&inst_id, native_ids);
-        local_store::wsl_session_occupancy_detailed_with_exempt(
-            &config.distribution,
-            &config.user,
-            native_ids,
-            &exempt_host_ids,
-            Some(config.executable.as_str()),
-        )
-        .await
-    }
-
-    /// 供路线 2 延迟删除显式传入允许豁免的 `busy_hosts` 标识（仅豁免已知握有 `.db` 句柄的自家共享宿主），
-    /// 绝不盲目豁免非列表内的任何其他进程。
-    pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt(
-        &self,
-        config: &EnvConfig,
-        native_ids: &[String],
-        explicit_exempt: &HashMap<String, Vec<String>>,
-    ) -> Option<BTreeMap<String, Option<String>>> {
-        self.wsl_occupancy_detailed_with_explicit_exempt_mode(
-            config,
-            native_ids,
-            explicit_exempt,
-            false,
-        )
-        .await
-    }
-
-    /// 带 `require_exempt_hit` 模式的显式豁免 WSL 占用探测：开启时仅当确实由豁免集合内自家宿主握有 `.db` 句柄
-    /// 且无任何外部进程占用时返回 `Some(None)`，与 Windows `probe_windows_session_db_holders` 语义严格 1:1 对齐。
-    pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt_mode(
-        &self,
-        config: &EnvConfig,
-        native_ids: &[String],
-        explicit_exempt: &HashMap<String, Vec<String>>,
+        explicit_exempt: Option<&HashMap<String, Vec<String>>>,
         require_exempt_hit: bool,
     ) -> Option<BTreeMap<String, Option<String>>> {
         let inst_id = config.instance_id();
         let gate = self.lock(&format!("wsl-occupancy:{inst_id}")).await;
         let _guard = gate.lock().await;
+        let sampled_exempt;
+        let exempt_host_ids = match explicit_exempt {
+            Some(explicit) => explicit,
+            None => {
+                sampled_exempt = self
+                    .acp_pool
+                    .wsl_host_ids_holding_idle_natives(&inst_id, native_ids);
+                &sampled_exempt
+            }
+        };
         local_store::wsl_session_occupancy_detailed_with_exempt_mode(
             &config.distribution,
             &config.user,
             native_ids,
-            explicit_exempt,
+            exempt_host_ids,
             Some(config.executable.as_str()),
             require_exempt_hit,
         )
@@ -1402,7 +1379,7 @@ impl Antigravity {
                 }
             } else {
                 match self
-                    .wsl_occupancy_detailed(config, &[native_id.to_owned()])
+                    .wsl_occupancy_detailed(config, &[native_id.to_owned()], None, false)
                     .await
                 {
                     Some(states) => match states.get(native_id) {
@@ -1823,6 +1800,70 @@ mod tests {
             assert_eq!(
                 after.rewound_transcript_len, case.expect_rewound_after,
                 "{}",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wsl_occupancy_detailed_handles_explicit_exempt_and_require_exempt_hit_modes() {
+        struct Case {
+            name: &'static str,
+            use_explicit_exempt: bool,
+            require_exempt_hit: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "sampled_exempt_relaxed_mode",
+                use_explicit_exempt: false,
+                require_exempt_hit: false,
+            },
+            Case {
+                name: "explicit_exempt_relaxed_mode",
+                use_explicit_exempt: true,
+                require_exempt_hit: false,
+            },
+            Case {
+                name: "explicit_exempt_require_hit_mode",
+                use_explicit_exempt: true,
+                require_exempt_hit: true,
+            },
+        ];
+
+        let (_dir, ag, _auth, _rt) = super::super::tests::audit_fixture("", false, true).await;
+        let config = EnvConfig {
+            distribution: "Ubuntu".into(),
+            user: "fixture-user".into(),
+            executable: "/fixture/bin/agy".into(),
+        };
+        let explicit = HashMap::from([("native-1".to_owned(), vec!["host-1".to_owned()])]);
+
+        for case in cases {
+            let gate = ag
+                .lock(&format!("wsl-occupancy:{}", config.instance_id()))
+                .await;
+            let held = gate.lock().await;
+            let ag_clone = ag.clone();
+            let config_clone = config.clone();
+            let explicit_clone = explicit.clone();
+            let handle = tokio::spawn(async move {
+                let exempt = case.use_explicit_exempt.then_some(&explicit_clone);
+                ag_clone
+                    .wsl_occupancy_detailed(&config_clone, &[], exempt, case.require_exempt_hit)
+                    .await
+            });
+            tokio::task::yield_now().await;
+            assert!(
+                !handle.is_finished(),
+                "{}: 持实例探测锁期间不应越过锁门控",
+                case.name
+            );
+            drop(held);
+            let result = handle.await.unwrap();
+            assert_eq!(
+                result, None,
+                "{}: 空 native_ids 应在持锁后由底层校验安全返回 None",
                 case.name
             );
         }

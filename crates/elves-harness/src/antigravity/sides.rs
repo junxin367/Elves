@@ -828,7 +828,10 @@ impl Antigravity {
                 }
             } else {
                 for chunk in check_ids.chunks(128) {
-                    if let Some(states) = self.wsl_occupancy_detailed(&parent.config, chunk).await {
+                    if let Some(states) = self
+                        .wsl_occupancy_detailed(&parent.config, chunk, None, false)
+                        .await
+                    {
                         ownership.extend(states.into_iter().map(|(id, hit)| {
                             let mapped = hit.as_deref().map(|kind| {
                                 (

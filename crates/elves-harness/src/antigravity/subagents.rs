@@ -2471,7 +2471,9 @@ impl Antigravity {
         } else {
             let mut out = BTreeMap::new();
             for chunk in native_ids.chunks(128) {
-                let states = self.wsl_occupancy_detailed(config, chunk).await?;
+                let states = self
+                    .wsl_occupancy_detailed(config, chunk, None, false)
+                    .await?;
                 out.extend(states.into_iter().map(|(id, hit)| (id, hit.is_some())));
             }
             Some(out)

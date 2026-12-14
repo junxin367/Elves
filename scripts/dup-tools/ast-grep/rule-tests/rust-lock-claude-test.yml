@@ -5,3 +5,6 @@ valid:
 invalid:
   - 'async fn reclaim_idle_native_reader_slots() {}'
   - 'pub(super) async fn reclaim_idle_native_reader_slots() {}'
+  - 'impl Claude { pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) {} }'
+  - 'impl Claude { pub(super) fn home_command(config: &WslConfig) {} }'
+  - 'impl Claude { pub(super) fn cwd_command(config: &WslConfig, cwd: &str) {} }'
