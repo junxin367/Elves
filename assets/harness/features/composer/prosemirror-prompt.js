@@ -41,6 +41,7 @@ import {
 } from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { sanitizeDisplayName } from "./composer-rules.js";
 import { goalComposerIcon } from "./skill-catalog.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
@@ -111,13 +112,6 @@ export function pmSkillVisibleName(skill) {
         .join(" "),
     )
     .join(": ");
-}
-
-function sanitizeDisplayName(value) {
-  return String(value ?? "")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .trim()
-    .slice(0, 256);
 }
 
 function createSkillIconElement() {

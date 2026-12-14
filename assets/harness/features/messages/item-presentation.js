@@ -284,67 +284,71 @@ function readableToolName(item) {
       .trim();
   return [words(item.server), words(item.tool)].filter(Boolean).join(" · ") || (item.type === "dynamicToolCall" ? "动态工具" : "MCP 工具");
 }
+export function clipToolParamText(value) {
+  return Array.from(
+    String(value ?? "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  )
+    .slice(0, 80)
+    .join("");
+}
+
+export function clipToolFileName(value) {
+  return clipToolParamText(
+    String(value || "")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .at(-1) || "",
+  );
+}
+
 // 用户要求 Claude 实例按原生工具语义展示：内置工具显示动作和关键参数，不显示“动态工具”或英文工具名。
 // 与 Rust claude_tools.rs 对应：命令、文件修改、网页搜索、MCP 已转为专用条目，这里只处理其余内置工具；
 // 文件修改与任务清单工具仅在失败（改为通用卡片保留原生报错）时出现在这里。
 export function claudeToolPresentation(item) {
   const input = item.arguments && typeof item.arguments === "object" ? item.arguments : {};
-  const clip = value =>
-    Array.from(
-      String(value ?? "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-      .slice(0, 80)
-      .join("");
-  const file = value =>
-    clip(
-      String(value || "")
-        .split(/[\\/]/)
-        .filter(Boolean)
-        .at(-1) || "",
-    );
   const join = (...parts) => parts.filter(Boolean).join(" · ");
-  const task = value => ((typeof value === "string" && value.trim()) || Number.isSafeInteger(value) ? `#${clip(value)}` : "");
+  const task = value => ((typeof value === "string" && value.trim()) || Number.isSafeInteger(value) ? `#${clipToolParamText(value)}` : "");
   const host = value => {
     try {
       return new URL(value).host;
     } catch {
-      return clip(value);
+      return clipToolParamText(value);
     }
   };
   const tool = String(item.tool || "");
   switch (tool) {
     case "Read":
-      return { icon: "eye", description: join("读取文件", file(input.file_path)), explore: true };
+      return { icon: "eye", description: join("读取文件", clipToolFileName(input.file_path)), explore: true };
     case "NotebookRead":
-      return { icon: "eye", description: join("读取笔记本", file(input.notebook_path)), explore: true };
+      return { icon: "eye", description: join("读取笔记本", clipToolFileName(input.notebook_path)), explore: true };
     case "Grep":
       return {
         icon: "search",
-        description: join("搜索", input.pattern ? `“${clip(input.pattern)}”` : "", file(input.path)),
+        description: join("搜索", input.pattern ? `“${clipToolParamText(input.pattern)}”` : "", clipToolFileName(input.path)),
         explore: true,
       };
     case "Glob":
-      return { icon: "search", description: join("查找文件", clip(input.pattern), file(input.path)), explore: true };
+      return { icon: "search", description: join("查找文件", clipToolParamText(input.pattern), clipToolFileName(input.path)), explore: true };
     case "LS":
-      return { icon: "folderClosed", description: join("列出目录", file(input.path)), explore: true };
+      return { icon: "folderClosed", description: join("列出目录", clipToolFileName(input.path)), explore: true };
     case "WebFetch":
       return { icon: "globe", description: join("读取网页", input.url ? host(input.url) : "") };
     case "Edit":
     case "MultiEdit":
-      return { icon: "edit", description: join("修改文件", file(input.file_path)) };
+      return { icon: "edit", description: join("修改文件", clipToolFileName(input.file_path)) };
     case "Write":
-      return { icon: "edit", description: join("写入文件", file(input.file_path)) };
+      return { icon: "edit", description: join("写入文件", clipToolFileName(input.file_path)) };
     case "NotebookEdit":
-      return { icon: "edit", description: join("修改笔记本", file(input.notebook_path)) };
+      return { icon: "edit", description: join("修改笔记本", clipToolFileName(input.notebook_path)) };
     // 用户确认方案 J（双层技能卡）+ 动效 J1（星辉柔呼吸）：会话内“使用技能”替换旧扳手 wrench，运行态与终态共用 skillCard。
     case "Skill":
-      return { icon: "skillCard", description: join("使用技能", clip(input.skill)) };
+      return { icon: "skillCard", description: join("使用技能", clipToolParamText(input.skill)) };
     case "ToolSearch":
-      return { icon: "search", description: join("加载工具", clip(input.query).replace(/^select:/, "")) };
+      return { icon: "search", description: join("加载工具", clipToolParamText(input.query).replace(/^select:/, "")) };
     case "TaskCreate":
-      return { icon: "queue", description: join("创建任务", clip(input.subject)) };
+      return { icon: "queue", description: join("创建任务", clipToolParamText(input.subject)) };
     case "TaskUpdate":
       return { icon: "queue", description: join("更新任务", task(input.taskId)) };
     case "TodoWrite":
@@ -355,15 +359,15 @@ export function claudeToolPresentation(item) {
       return { icon: "queue", description: join("查看任务", task(input.taskId)) };
     case "TaskOutput":
     case "BashOutput":
-      return { icon: "terminal", description: join("查看后台任务输出", clip(input.task_id || input.bash_id)) };
+      return { icon: "terminal", description: join("查看后台任务输出", clipToolParamText(input.task_id || input.bash_id)) };
     case "TaskStop":
     case "KillShell":
     case "KillBash":
-      return { icon: "stop", description: join("停止后台任务", clip(input.task_id || input.shell_id)) };
+      return { icon: "stop", description: join("停止后台任务", clipToolParamText(input.task_id || input.shell_id)) };
     case "Monitor":
-      return { icon: "eye", description: join("监控", clip(input.description || input.command)) };
+      return { icon: "eye", description: join("监控", clipToolParamText(input.description || input.command)) };
     case "AskUserQuestion":
-      return { icon: "chat", description: join("提问", clip(Array.isArray(input.questions) ? input.questions[0]?.question : "")) };
+      return { icon: "chat", description: join("提问", clipToolParamText(Array.isArray(input.questions) ? input.questions[0]?.question : "")) };
     case "ExitPlanMode":
       return { icon: "target", description: "提交计划" };
     case "EnterPlanMode":
@@ -373,13 +377,13 @@ export function claudeToolPresentation(item) {
       return { icon: "recent", description: join("定时唤醒", delay ? `${delay} 后` : "") };
     }
     case "CronCreate":
-      return { icon: "recent", description: join("创建定时任务", clip(input.cron || input.schedule)) };
+      return { icon: "recent", description: join("创建定时任务", clipToolParamText(input.cron || input.schedule)) };
     case "CronDelete":
-      return { icon: "recent", description: join("删除定时任务", clip(input.id)) };
+      return { icon: "recent", description: join("删除定时任务", clipToolParamText(input.id)) };
     case "CronList":
       return { icon: "recent", description: "查看定时任务" };
     case "SendMessage":
-      return { icon: "chat", description: join("发送消息", clip(input.to)) };
+      return { icon: "chat", description: join("发送消息", clipToolParamText(input.to)) };
     case "EnterWorktree":
       return { icon: "folderClosed", description: "进入工作树" };
     case "ExitWorktree":
@@ -390,27 +394,12 @@ export function claudeToolPresentation(item) {
 }
 export function antigravityToolPresentation(item) {
   const input = item.arguments && typeof item.arguments === "object" ? item.arguments : {};
-  const clip = value =>
-    Array.from(
-      String(value ?? "")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-      .slice(0, 80)
-      .join("");
-  const file = value =>
-    clip(
-      String(value || "")
-        .split(/[\\/]/)
-        .filter(Boolean)
-        .at(-1) || "",
-    );
   const join = (...parts) => parts.filter(Boolean).join(" · ");
   const host = value => {
     try {
       return new URL(value).host;
     } catch {
-      return clip(value);
+      return clipToolParamText(value);
     }
   };
   const tool = String(item.tool || "");
@@ -421,41 +410,41 @@ export function antigravityToolPresentation(item) {
     case "view_code_item":
       return {
         icon: "eye",
-        description: join("读取文件", file(input.Path || input.AbsolutePath || input.File || input.path)),
+        description: join("读取文件", clipToolFileName(input.Path || input.AbsolutePath || input.File || input.path)),
         explore: true,
       };
     case "edit_file":
     case "replace_file_content":
     case "multi_replace_file_content":
-      return { icon: "edit", description: join("修改文件", file(input.Path || input.TargetFile || input.path)) };
+      return { icon: "edit", description: join("修改文件", clipToolFileName(input.Path || input.TargetFile || input.path)) };
     case "write_file":
     case "write_to_file":
-      return { icon: "edit", description: join("写入文件", file(input.Path || input.TargetFile || input.path)) };
+      return { icon: "edit", description: join("写入文件", clipToolFileName(input.Path || input.TargetFile || input.path)) };
     case "grep_search":
       return {
         icon: "search",
-        description: join("搜索", input.Query ? `“${clip(input.Query)}”` : "", file(input.SearchPath)),
+        description: join("搜索", input.Query ? `“${clipToolParamText(input.Query)}”` : "", clipToolFileName(input.SearchPath)),
         explore: true,
       };
     case "find_by_name":
-      return { icon: "search", description: join("查找文件", clip(input.Pattern), file(input.SearchDirectory)), explore: true };
+      return { icon: "search", description: join("查找文件", clipToolParamText(input.Pattern), clipToolFileName(input.SearchDirectory)), explore: true };
     case "list_dir":
-      return { icon: "folderClosed", description: join("列出目录", file(input.DirectoryPath || input.path)), explore: true };
+      return { icon: "folderClosed", description: join("列出目录", clipToolFileName(input.DirectoryPath || input.path)), explore: true };
     case "read_url_content":
       return { icon: "globe", description: join("读取网页", input.Url ? host(input.Url) : "") };
     case "invoke_subagent":
-      return { icon: "toolModules", description: join("调用子代理", clip(input.Role || input.TypeName)) };
+      return { icon: "toolModules", description: join("调用子代理", clipToolParamText(input.Role || input.TypeName)) };
     case "send_message":
-      return { icon: "chat", description: join("发送子代理消息", clip(input.Recipient)) };
+      return { icon: "chat", description: join("发送子代理消息", clipToolParamText(input.Recipient)) };
     case "manage_subagents":
       return { icon: "toolModules", description: "管理子代理" };
     case "manage_task":
-      return { icon: "terminal", description: join("管理后台任务", clip(input.Action)) };
+      return { icon: "terminal", description: join("管理后台任务", clipToolParamText(input.Action)) };
     case "ask_question":
-      return { icon: "chat", description: join("提问", clip(Array.isArray(input.questions) ? input.questions[0]?.question : "")) };
+      return { icon: "chat", description: join("提问", clipToolParamText(Array.isArray(input.questions) ? input.questions[0]?.question : "")) };
     case "update_steps":
     case "update_focus":
-      return { icon: "queue", description: clip(input.focus) || "更新任务状态" };
+      return { icon: "queue", description: clipToolParamText(input.focus) || "更新任务状态" };
     case "schedule":
       // 工具返回只代表登记成功；只有同一计时器的原生回执能将描述改为已触发或已停止。
       return {
@@ -466,7 +455,7 @@ export function antigravityToolPresentation(item) {
             : "设置计划唤醒",
       };
     default: {
-      const title = typeof input.title === "string" ? clip(input.title) : "";
+      const title = typeof input.title === "string" ? clipToolParamText(input.title) : "";
       const explore = /^(?:read|view|list|find|grep|search)\b/i.test(tool);
       return { icon: explore ? "eye" : "toolModules", description: title || readableToolName(item), explore };
     }

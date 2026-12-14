@@ -4487,3 +4487,108 @@ test("[ARCH-R45] format.js / file-preview.js / stream-pacer.js / drafts.js 唯�
     },
   );
 });
+
+test("ARCH-R45 pack-07：composer-rules / stream-pacer / item-presentation / recovery-store 唯一实现覆盖", async () => {
+  // 1. r45-ef-7：sanitizeDisplayName 控制字符清理、trim、256 截断与非字符串安全转换
+  const { sanitizeDisplayName } = await import("../assets/harness/features/composer/composer-rules.js");
+  assert.equal(sanitizeDisplayName("  foo\u0000\u001fbar\u007fbaz  "), "foo bar baz");
+  assert.equal(sanitizeDisplayName("a".repeat(300)).length, 256);
+  assert.equal(sanitizeDisplayName(null), "");
+  assert.equal(sanitizeDisplayName(undefined), "");
+  assert.equal(sanitizeDisplayName(12345), "12345");
+
+  // 2. r45-ef-8：updateStreamArrivalEwma 增长速率 EWMA、dt 边界钳制与同长/缩短修订
+  const { updateStreamArrivalEwma } = await import("../assets/harness/features/conversation/stream-pacer.js");
+  const entry = {
+    targetText: "abcd",
+    displayedLength: 4,
+    ewmaCharsPerMs: 0.24,
+    lastArrivalAt: 1000,
+  };
+  updateStreamArrivalEwma(entry, "abcdef", 1010);
+  // dt = clamp(10, 20, 1500) = 20, deltaLen = 2, instantRate = 0.1
+  assert.ok(Math.abs(entry.ewmaCharsPerMs - (0.15 * 0.1 + 0.85 * 0.24)) < 1e-12);
+  assert.equal(entry.lastArrivalAt, 1010);
+  assert.equal(entry.targetText, "abcdef");
+
+  const ewmaBeforeLongGap = entry.ewmaCharsPerMs;
+  updateStreamArrivalEwma(entry, "abcdef123456", 5000);
+  // dt = clamp(3990, 20, 1500) = 1500, deltaLen = 6, instantRate = 6 / 1500 = 0.004
+  assert.ok(Math.abs(entry.ewmaCharsPerMs - (0.15 * (6 / 1500) + 0.85 * ewmaBeforeLongGap)) < 1e-12);
+  assert.equal(entry.lastArrivalAt, 5000);
+
+  const ewmaBeforeShrink = entry.ewmaCharsPerMs;
+  entry.displayedLength = 10;
+  updateStreamArrivalEwma(entry, "abc", 5100);
+  assert.equal(entry.targetText, "abc");
+  assert.equal(entry.displayedLength, 3, "文本变短时 displayedLength 必须钳制到新长度");
+  assert.equal(entry.ewmaCharsPerMs, ewmaBeforeShrink, "非增长分支不得改写 ewmaCharsPerMs");
+  assert.equal(entry.lastArrivalAt, 5000, "非增长分支不得改写 lastArrivalAt");
+
+  updateStreamArrivalEwma(entry, "abc", 5200);
+  assert.equal(entry.lastArrivalAt, 5000, "文本完全一致时无副作用");
+
+  // 3. r45-ef-9：clipToolParamText / clipToolFileName 与双后端工具展示一致
+  await withHarnessMocks(mockModules(["optionsState", "compaction"]), async loader => {
+    const { antigravityToolPresentation, claudeToolPresentation, clipToolFileName, clipToolParamText } =
+      await loader.importModule("features/messages/item-presentation.js");
+    assert.equal(clipToolParamText("  hello \n\t  world  "), "hello world");
+    assert.equal(clipToolParamText(null), "");
+    assert.equal(clipToolParamText(undefined), "");
+    const emojiLong = "😀".repeat(85);
+    assert.equal(Array.from(clipToolParamText(emojiLong)).length, 80, "必须按 Unicode 码点截断至 80，绝不劈开代理对");
+    assert.equal(clipToolFileName("C:\\repo\\src\\main.rs"), "main.rs");
+    assert.equal(clipToolFileName("/home/user/project/dir/"), "dir");
+    assert.equal(clipToolFileName(""), "");
+    assert.equal(Array.from(clipToolFileName(`/tmp/${"x".repeat(95)}.txt`)).length, 80);
+
+    const longFile = `C:\\workspace\\${"a".repeat(90)}.js`;
+    assert.equal(
+      claudeToolPresentation({ tool: "Read", arguments: { file_path: longFile } }).description,
+      antigravityToolPresentation({ tool: "read_file", arguments: { AbsolutePath: longFile } }).description,
+    );
+    assert.equal(
+      claudeToolPresentation({ tool: "Grep", arguments: { pattern: "foo\n  bar", path: "a/b/c.js" } }).description,
+      antigravityToolPresentation({ tool: "grep_search", arguments: { Query: "foo\n  bar", SearchPath: "a\\b\\c.js" } }).description,
+    );
+  });
+
+  // 4. r45-h-1：createSerialQueue 串行顺序、异常恢复与实例隔离
+  const { createSerialQueue } = await import("../assets/harness/recovery-store.js");
+  const queueA = createSerialQueue();
+  const queueB = createSerialQueue();
+  const order = [];
+  let releaseFirst;
+  const firstGate = new Promise(resolve => {
+    releaseFirst = resolve;
+  });
+
+  const taskA1 = queueA(async () => {
+    order.push("A1:start");
+    await firstGate;
+    order.push("A1:end");
+    return "ok-A1";
+  });
+  const taskA2 = queueA(async () => {
+    order.push("A2:throw");
+    throw new Error("boom");
+  });
+  const taskA3 = queueA(async () => {
+    order.push("A3:after-error");
+    return "ok-A3";
+  });
+
+  // 队列 A 阻塞时，队列 B 必须独立立即完成，绝不共享全局链
+  const taskB1 = await queueB(async () => {
+    order.push("B1:independent");
+    return "ok-B1";
+  });
+  assert.equal(taskB1, "ok-B1");
+  assert.deepEqual(order, ["A1:start", "B1:independent"]);
+
+  releaseFirst();
+  assert.equal(await taskA1, "ok-A1");
+  await assert.rejects(() => taskA2, /boom/);
+  assert.equal(await taskA3, "ok-A3");
+  assert.deepEqual(order, ["A1:start", "B1:independent", "A1:end", "A2:throw", "A3:after-error"]);
+});

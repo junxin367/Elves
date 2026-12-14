@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(extractReasoningText|reasoningTextForSeed)$
+        regex: ^(extractReasoningText|reasoningTextForSeed|updateStreamArrivalEwma)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(extractReasoningText|reasoningTextForSeed)$
+        regex: ^(extractReasoningText|reasoningTextForSeed|updateStreamArrivalEwma)$

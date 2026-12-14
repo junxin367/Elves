@@ -1,8 +1,9 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
+import { sanitizeDisplayName } from "../../assets/harness/features/composer/composer-rules.js";
 import { applyThreadSettingsUpdate } from "../../assets/harness/features/conversation/session-model.js";
-import { extractReasoningText } from "../../assets/harness/features/conversation/stream-pacer.js";
+import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import {
   blockF5Shortcut,
@@ -338,6 +339,7 @@ const modules = {
       supportsSessionGoalComposer: () => false,
       isMacShortcutPlatform: () => false,
       normalizeSessionSendMode: v => v || "queue",
+      sanitizeDisplayName,
       scoreSlashCandidate: () => 0,
     }),
   ],
@@ -1016,6 +1018,7 @@ const modules = {
     () => ({
       flushStreamPacer: noop,
       extractReasoningText,
+      updateStreamArrivalEwma,
       seedStreamPacerFromTurns: noop,
       clearStreamPacer: noop,
       syncStreamText: noop,
@@ -1187,6 +1190,8 @@ const modules = {
     "features/messages/item-presentation.js",
     () => ({
       transcriptModelName: value => value,
+      clipToolFileName: value => String(value ?? ""),
+      clipToolParamText: value => String(value ?? "").trim(),
       genericToolPresentation: () => ({}),
       reconcileChildren: noop,
       reasoningPreviewText: () => "",

@@ -123,17 +123,21 @@ function createIndexedDbClient({ indexedDB, databaseName, storeNames, openTimeou
   return { transaction };
 }
 
+export function createSerialQueue() {
+  let serial = Promise.resolve();
+  return work => {
+    const next = serial.then(work);
+    serial = next.catch(() => {});
+    return next;
+  };
+}
+
 // 恢复数据只属于当前授权；正文、审批和可执行队列从不写入这里。
 export function createRecoveryStore({ indexedDB = globalThis.indexedDB, databaseName = "elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
   let owner = null;
-  let serial = Promise.resolve();
   let sequence = 0;
   const imageIds = new Map();
-  const enqueue = work => {
-    const result = serial.then(work);
-    serial = result.catch(() => {});
-    return result;
-  };
+  const enqueue = createSerialQueue();
   const nextGeneration = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const { transaction } = createIndexedDbClient({
     indexedDB,
@@ -490,7 +494,6 @@ export function createReadCache({
 } = {}) {
   let owner = null,
     generation = 0,
-    serial = Promise.resolve(),
     lifecycle = Promise.resolve();
   let opSeq = 0;
   // 内存态在途读写叠加层：在 get() 走独立 readonly 事务不阻塞于写队列的同时，
@@ -498,11 +501,7 @@ export function createReadCache({
   const pendingWrites = new Map();
   const pendingKindInvalidations = new Map();
   const accessedAtOverlay = new Map();
-  const enqueue = work => {
-    const next = serial.then(work);
-    serial = next.catch(() => {});
-    return next;
-  };
+  const enqueue = createSerialQueue();
   const enqueueLifecycle = work => {
     const next = enqueue(work);
     lifecycle = next.catch(() => {});

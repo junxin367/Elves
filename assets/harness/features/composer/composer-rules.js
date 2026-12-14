@@ -952,7 +952,7 @@ const PASTED_MARKDOWN_SKILL_RE = /\[(\$[\p{L}_][\p{L}\p{N}_.:/-]*)\]\((<[^>\r\n]
 const PASTED_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
 const PASTED_CONTAINER_BLOCKS = new Set(["BODY", "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
 
-function sanitizePastedDisplayName(value) {
+export function sanitizeDisplayName(value) {
   return String(value ?? "")
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .trim()
@@ -1022,7 +1022,7 @@ function parsePastedInlineMentionsCore(
       );
       const rawQuoteText = node.getAttribute?.("data-inline-quote-text") || "";
       if (hasElvesQuoteMarker && rawQuoteText) {
-        const visibleText = sanitizePastedDisplayName(node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || "");
+        const visibleText = sanitizeDisplayName(node.querySelector?.(".inline-quote-label")?.textContent || node.textContent || "");
         if (!visibleText) return;
         const normalized = normalizeQuoteInput({
           kind: node.getAttribute?.("data-kind") === "code" ? "code" : "message",
@@ -1034,7 +1034,7 @@ function parsePastedInlineMentionsCore(
           text: rawQuoteText,
         });
         if (normalized && isInlineQuoteCandidate(normalized)) {
-          const isPartial = visibleText !== sanitizePastedDisplayName(normalized.text);
+          const isPartial = visibleText !== sanitizeDisplayName(normalized.text);
           if (!isPartial) {
             if (pendingBlockBreak) appendBlockBreak();
             inlineQuotes.push({
@@ -1056,7 +1056,7 @@ function parsePastedInlineMentionsCore(
       const rawPathAttr = node.getAttribute?.("data-file-mention-path") || "";
       if (hasElvesFileMarker && rawPathAttr) {
         const parsed = parseFileMentionPath(rawPathAttr);
-        const visibleText = sanitizePastedDisplayName(node.querySelector?.(".inline-file-name")?.textContent || node.textContent || "");
+        const visibleText = sanitizeDisplayName(node.querySelector?.(".inline-file-name")?.textContent || node.textContent || "");
         if (!visibleText) return;
         if (parsed.path) {
           const dirAttr = node.getAttribute?.("data-file-mention-dir");
@@ -1064,7 +1064,7 @@ function parsePastedInlineMentionsCore(
           const unresolved = node.getAttribute?.("data-file-mention-unresolved") === "true";
           const rawProjectId = String(node.getAttribute?.("data-file-mention-project-id") || "").trim();
           const projectId = rawProjectId && !/[\u0000-\u001f\u007f]/u.test(rawProjectId) ? rawProjectId.slice(0, 160) : "";
-          const expectedDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-file-mention-display") || "");
+          const expectedDisplay = sanitizeDisplayName(node.getAttribute?.("data-file-mention-display") || "");
           const base = `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}`;
           const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
           if (!isPartial) {
@@ -1098,8 +1098,8 @@ function parsePastedInlineMentionsCore(
       // - Codex 仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签；
       // - Claude / Antigravity 仅还原同后端虚拟命令路径（claude-skill:* / antigravity-skill:*）标签，严禁跨后端混入。
       if (hasElvesMarker && rawPath && rawName) {
-        const attrDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-skill-display-name") || "");
-        const textContent = sanitizePastedDisplayName(node.textContent || "");
+        const attrDisplay = sanitizeDisplayName(node.getAttribute?.("data-skill-display-name") || "");
+        const textContent = sanitizeDisplayName(node.textContent || "");
         // 跨节点拖选仅擦到气泡 Skill 图标或前缘偏移 0 时，浏览器剪贴板会带出空文字外壳，直接跳过以防伪造整枚 Skill。
         if (!textContent) return;
         // 若用户仅在气泡中半选了标签名称的一部分文字，则回退按普通文本处理，避免误把残缺选区还原为完整 Skill。

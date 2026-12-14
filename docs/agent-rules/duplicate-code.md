@@ -81,7 +81,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 排除指定故障源的通道测量快照构造 | `js-lock-channels` | `assets/harness/channels.js`：`measurementsExcludingOrigin` |
 | 队列面板输入框刷新辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`（同时锁定已删除旧名 `refreshPane` 防复活） |
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
-| 只读快照在途写入叠加层按 opId 安全清理 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent` |
+| 只读快照在途写入叠加层按 opId 安全清理与实例独立串行 Promise 队列工厂 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue` |
 | 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
 | 输入区目标前缀剥离偏移量条目批量前移 | `js-lock-composer-view-model` | `assets/harness/features/composer/composer-view-model.js`：`shiftOffsetItems` |
 | 目标编辑弹窗输入框微任务聚焦 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput` |
@@ -89,8 +89,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 行内标签指针 6px 位移与非折叠选区防误触点击守卫 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`bindGuardedClick` |
 | 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
 | 文件预览媒体播放启动与失败提示处理 | `js-lock-file-preview` | `assets/harness/file-preview.js`：`startMediaPlayback` |
-| 思考条目流式文本提取 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
+| 思考条目流式文本提取与 EWMA 流式到达速率更新 | `js-lock-stream-pacer` | `assets/harness/features/conversation/stream-pacer.js`：`extractReasoningText`、`updateStreamArrivalEwma`（同时锁定已删除旧名 `reasoningTextForSeed` 防复活） |
 | 输入草稿变更判定与行内条目排序键归一化 | `js-lock-drafts` | `assets/harness/features/composer/drafts.js`：`hasDraftChanged`、`inlineItemOrderKey`（同时锁定已删除旧名 `orderKey` 防复活） |
+| 输入区展示名控制字符清理与 256 字符截断 | `js-lock-composer-rules` | `assets/harness/features/composer/composer-rules.js`：`sanitizeDisplayName`（同时锁定已删除旧名 `sanitizePastedDisplayName` 防复活） |
+| 工具参数 80 码点空白折叠截断与路径末段文件名提取 | `js-lock-item-presentation` | `assets/harness/features/messages/item-presentation.js`：`clipToolParamText`、`clipToolFileName` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

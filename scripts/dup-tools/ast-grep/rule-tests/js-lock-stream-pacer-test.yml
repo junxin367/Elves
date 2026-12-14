@@ -1,7 +1,8 @@
 id: js-lock-stream-pacer
 valid:
-  - 'import { extractReasoningText } from "./stream-pacer.js";'
+  - 'import { extractReasoningText, updateStreamArrivalEwma } from "./stream-pacer.js";'
   - 'const text = extractReasoningText(item);'
+  - 'updateStreamArrivalEwma(entry, source, now);'
   - 'const helper = { extractReasoningText(item) { return ""; } };'
   - 'function extractReasoningTextSummary(item) { return ""; }'
   - 'export { extractReasoningTextSummary } from "./other.js";'
@@ -13,3 +14,7 @@ invalid:
   - 'export { extractReasoningText } from "./stream-pacer.js";'
   - 'export { reasoningTextForSeed };'
   - 'export { foo as extractReasoningText } from "./stream-pacer.js";'
+  - 'function updateStreamArrivalEwma(entry, source, now) {}'
+  - 'const updateStreamArrivalEwma = (entry, source, now) => {};'
+  - 'export { updateStreamArrivalEwma } from "./stream-pacer.js";'
+  - 'export { fn as updateStreamArrivalEwma };'

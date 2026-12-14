@@ -1,0 +1,17 @@
+id: js-lock-item-presentation
+valid:
+  - 'import { clipToolParamText, clipToolFileName } from "./item-presentation.js";'
+  - 'const text = clipToolParamText(value);'
+  - 'const name = clipToolFileName(path);'
+  - 'const helper = { clipToolParamText(v) { return ""; } };'
+  - 'function clipToolParamTextPreview(v) { return ""; }'
+  - 'export { clipToolParamTextPreview } from "./other.js";'
+invalid:
+  - 'function clipToolParamText(value) { return ""; }'
+  - 'const clipToolParamText = value => "";'
+  - 'function clipToolFileName(value) { return ""; }'
+  - 'export const clipToolFileName = value => "";'
+  - 'export { clipToolParamText } from "./item-presentation.js";'
+  - 'export { clipToolFileName };'
+  - 'export { fn as clipToolParamText } from "./item-presentation.js";'
+  - 'export { fn as clipToolFileName };'
