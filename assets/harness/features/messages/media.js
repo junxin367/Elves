@@ -15,7 +15,7 @@ import {
   withStableMessageLayout,
 } from "../../markdown.js";
 import { copyText } from "../../ui/clipboard.js";
-import { $, element } from "../../ui/dom.js";
+import { $, element, renderFileMentionNameElement } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { notice } from "../../ui/notice.js";
@@ -666,19 +666,7 @@ function enhanceMessageFileMentions(container) {
       nameEl = element("span", "inline-file-name");
       node.append(nameEl);
     }
-    if (display) {
-      const expectedKey = `${display.prefix}\0${display.base}`;
-      if (nameEl.dataset?.displayKey !== expectedKey) {
-        if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
-        nameEl.textContent = "";
-        if (display.prefix) {
-          nameEl.append(element("span", "inline-file-dir-prefix", display.prefix));
-        }
-        if (display.base) {
-          nameEl.append(document.createTextNode(display.base));
-        }
-      }
-    }
+    if (display) renderFileMentionNameElement(nameEl, display);
     if (node.tagName === "SPAN" && node.dataset?.fileMentionUnresolved === "true") {
       bindUnresolvedFileMentionNode(node, displayPath);
     }

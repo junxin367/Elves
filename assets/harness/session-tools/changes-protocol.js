@@ -251,17 +251,3 @@ export function missingChangeMessage(response, file) {
   if (response.repositories && !repository) return "所属仓库已不在当前工作目录中，请重新打开变更列表。";
   return "";
 }
-
-export function reconcileDomChildren(parent, desired) {
-  if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
-    parent.replaceChildren(...desired);
-    return;
-  }
-  const keep = new Set(desired);
-  for (const child of [...parent.children]) if (!keep.has(child)) parent.removeChild(child);
-  for (let index = 0; index < desired.length; index++) {
-    const next = desired[index],
-      current = parent.children[index] || null;
-    if (current !== next) parent.insertBefore(next, current);
-  }
-}

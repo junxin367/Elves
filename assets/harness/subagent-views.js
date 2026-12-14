@@ -2,7 +2,7 @@
 // 只接受所属主会话身份；页面关闭、切换或隐藏只取消读取，绝不借用新会话身份，也不修改现有只读子智能体详情页。
 import { createButton } from "./ui/button.js";
 import { icon } from "./ui/icons.js";
-import { createSkeletonBox, element } from "./ui/dom.js";
+import { createSkeletonBox, element, reconcileDomChildren } from "./ui/dom.js";
 import { prefersReducedMotion } from "./ui/motion.js";
 import {
   MOBILE_SCREEN_ENTER_FALLBACK_MS,
@@ -60,22 +60,6 @@ function statusPresentation(item, isCompleted, now, loadedAtMs) {
 function formatSummary(activeCount, completedCount) {
   if (!activeCount && !completedCount) return "";
   return [activeCount ? `${activeCount} 执行中` : "", completedCount ? `${completedCount} 已完成` : ""].filter(Boolean).join(" · ");
-}
-
-function reconcileChildren(parent, desired) {
-  if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
-    parent.replaceChildren(...desired);
-    return;
-  }
-  const keep = new Set(desired);
-  for (const child of [...parent.children]) {
-    if (!keep.has(child)) parent.removeChild(child);
-  }
-  for (let index = 0; index < desired.length; index++) {
-    const next = desired[index];
-    const current = parent.children[index] || null;
-    if (current !== next) parent.insertBefore(next, current);
-  }
 }
 
 export function mountSubagentsView(
@@ -389,17 +373,17 @@ export function mountSubagentsView(
       const { sec, countNode, listNode } = ensureSection("active", "执行中");
       const countText = String(nextActiveRows.length);
       if (countNode.textContent !== countText) countNode.textContent = countText;
-      reconcileChildren(listNode, nextActiveRows);
+      reconcileDomChildren(listNode, nextActiveRows);
       sections.push(sec);
     }
     if (nextCompletedRows.length) {
       const { sec, countNode, listNode } = ensureSection("completed", "已完成");
       const countText = String(nextCompletedRows.length);
       if (countNode.textContent !== countText) countNode.textContent = countText;
-      reconcileChildren(listNode, nextCompletedRows);
+      reconcileDomChildren(listNode, nextCompletedRows);
       sections.push(sec);
     }
-    reconcileChildren(body, sections);
+    reconcileDomChildren(body, sections);
     syncTicker();
   }
 

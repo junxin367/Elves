@@ -2,6 +2,7 @@ import { isNetworkFailure, measurementsExcludingOrigin, readJsonOverWsOrFallback
 import { bindLocalFileReferences, markdown, releaseMermaidBlocks, renderMermaidBlocks, withStableMessageLayout } from "./markdown.js";
 import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
+import { reconcileDomChildren } from "./ui/dom.js";
 import { createSearchInput } from "./ui/input.js";
 import { icon } from "./ui/icons.js";
 import { applyWorkspaceFileIcon, workspaceFileIconKind } from "./ui/file-icons.js";
@@ -1672,19 +1673,6 @@ export function mountSessionFiles({
     }
   }
   let listDataSignature = "";
-  function reconcileListChildren(desired) {
-    if (typeof list.insertBefore !== "function" || typeof list.removeChild !== "function") {
-      list.replaceChildren(...desired);
-      return;
-    }
-    const keep = new Set(desired);
-    for (const child of [...list.children]) if (!keep.has(child)) list.removeChild(child);
-    for (let index = 0; index < desired.length; index++) {
-      const next = desired[index],
-        current = list.children[index] || null;
-      if (current !== next) list.insertBefore(next, current);
-    }
-  }
   function renderDirectory() {
     const query = search.value.trim().toLocaleLowerCase();
     const desired = [];
@@ -1698,7 +1686,7 @@ export function mountSessionFiles({
     if (!query && listResponse?.files.length && !desired.length) desired.push(node("p", "session-tools-empty", "此目录为空。"));
     const treeNodes = list._treeNodes;
     if (treeNodes) for (const key of treeNodes.keys()) if (!seenKeys.has(key)) treeNodes.delete(key);
-    reconcileListChildren(desired);
+    reconcileDomChildren(list, desired);
   }
   function renderTreeRow(file, depth, searchResult, desired = null, seenKeys = null) {
     const treeNodes = list._treeNodes || (list._treeNodes = new Map());

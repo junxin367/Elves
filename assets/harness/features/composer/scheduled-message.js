@@ -3,7 +3,7 @@
 import { createButton } from "../../ui/button.js";
 import { createModalDialog } from "../../ui/dialog.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue } from "../../ui/datetime.js";
-import { button, element } from "../../ui/dom.js";
+import { button, element, reconcileDomChildren } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
@@ -716,15 +716,5 @@ export function renderScheduledMessages(rootOverride = null) {
     desired.push(entry.row);
   }
   for (const key of rowsCache.keys()) if (!seen.has(key)) rowsCache.delete(key);
-  if (typeof root.insertBefore === "function" && typeof root.removeChild === "function") {
-    const keep = new Set(desired);
-    for (const child of [...root.children]) if (!keep.has(child)) root.removeChild(child);
-    for (let index = 0; index < desired.length; index++) {
-      const next = desired[index],
-        currentNode = root.children[index] || null;
-      if (currentNode !== next) root.insertBefore(next, currentNode);
-    }
-  } else {
-    root.replaceChildren(...desired);
-  }
+  reconcileDomChildren(root, desired);
 }

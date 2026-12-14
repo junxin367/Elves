@@ -40,7 +40,7 @@ import {
   skillPathAllowedForBackend,
   skillVisibleName,
 } from "../../skill-path.js";
-import { element } from "../../ui/dom.js";
+import { element, renderFileMentionNameElement } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { compareInlineAtoms, sanitizeDisplayName } from "./composer-rules.js";
 import { goalComposerIcon } from "./skill-catalog.js";
@@ -164,22 +164,6 @@ function createFileMentionIconElement(isDir) {
   const node = icon(isDir ? "folderClosed" : "document");
   node.className = "inline-file-icon";
   return node;
-}
-
-function renderFileMentionNameElement(nameEl, display) {
-  if (!nameEl) return;
-  const prefix = display?.prefix || "";
-  const base = display?.base || "";
-  const expectedKey = `${prefix}\0${base}`;
-  if (nameEl.dataset.displayKey === expectedKey) return;
-  nameEl.dataset.displayKey = expectedKey;
-  nameEl.textContent = "";
-  if (prefix) {
-    nameEl.append(element("span", "inline-file-dir-prefix", prefix));
-  }
-  if (base) {
-    nameEl.append(document.createTextNode(base));
-  }
 }
 
 // 用户拍板方案 A（2026-12-08）：编辑区行内 `@` 工作区文件/目录原子芯片，

@@ -1,6 +1,6 @@
 // 侧栏列表：分页读取、最近/项目分组渲染、共享优先事项与客户端未读角标同步。
 
-import { $, button, element } from "../../ui/dom.js";
+import { $, button, element, reconcileDomChildren } from "../../ui/dom.js";
 import { copyText } from "../../ui/clipboard.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
@@ -1414,21 +1414,6 @@ export function renderSidebar() {
   // 用户反馈切换会话或悬停侧栏时会话行与“…”更多按钮反复闪烁：
   // 侧栏按稳定键原位复用分组、项目头、会话行及 .row-menu-button 节点，仅同步有变化的属性与位置，
   // 禁止无差别 root.replaceChildren() 销毁重建触发全局 button 的 150ms 透明度/背景过渡。
-  const reconcileDomChildren = (parent, desired) => {
-    if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
-      parent.replaceChildren(...desired);
-      return;
-    }
-    const keep = new Set(desired);
-    for (const child of [...parent.children]) {
-      if (!keep.has(child)) parent.removeChild(child);
-    }
-    for (let index = 0; index < desired.length; index++) {
-      const next = desired[index];
-      const current = parent.children[index] || null;
-      if (current !== next) parent.insertBefore(next, current);
-    }
-  };
   const domCache =
     root._sidebarDomCache ||
     (root._sidebarDomCache = {

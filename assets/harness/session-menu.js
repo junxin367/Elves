@@ -1,5 +1,5 @@
 import { isAndroidContainer } from "./platform.js";
-import { element } from "./ui/dom.js";
+import { element, reconcileDomChildren } from "./ui/dom.js";
 import { menuHorizontalLeft } from "./ui/position.js";
 import { icon } from "./ui/icons.js";
 import { duration, finiteTime, nonempty } from "./format.js";
@@ -755,19 +755,6 @@ export function mountSessionMenu({
     syncBackgroundTasks(false);
     // 顶部固定工具按钮组（变更/文件/浏览器/后台任务）按 menuKey 原位复用，
     // 即使下方子智能体或侧边列表变化触发重绘，也不会销毁正在悬停的固定入口按钮。
-    const reconcileChildren = (parent, desired) => {
-      if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
-        parent.replaceChildren(...desired);
-        return;
-      }
-      const keep = new Set(desired);
-      for (const child of [...parent.children]) if (!keep.has(child)) parent.removeChild(child);
-      for (let index = 0; index < desired.length; index++) {
-        const next = desired[index],
-          current = parent.children[index] || null;
-        if (current !== next) parent.insertBefore(next, current);
-      }
-    };
     const domCache =
       menu._sessionMenuCache ||
       (menu._sessionMenuCache = {
@@ -794,7 +781,7 @@ export function mountSessionMenu({
     // 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。
     if (!desktop() && typeof openTaskRecords === "function" && context?.threadId && context.taskRecordsAvailable !== false)
       desiredTools.push(reuseTool("task-records", "后台任务", openTaskRecords));
-    reconcileChildren(toolsGroup, desiredTools);
+    reconcileDomChildren(toolsGroup, desiredTools);
     const menuChildren = [toolsGroup];
     layer.classList.toggle("session-menu-pinned", pinned());
     const bgGroup = renderBackgroundTasks({ attach: false });
@@ -812,7 +799,7 @@ export function mountSessionMenu({
       const sides = section("侧边会话", create, menuChildren);
       sides.classList.add("session-related-menu-disabled");
       sides.setAttribute("aria-disabled", "true");
-      reconcileChildren(menu, menuChildren);
+      reconcileDomChildren(menu, menuChildren);
       if (focusedKey && !menu.contains(document.activeElement))
         menuButtons()
           .find(node => node.dataset.menuKey === focusedKey)
@@ -977,7 +964,7 @@ export function mountSessionMenu({
       note.setAttribute("role", "status");
       menuChildren.push(note);
     }
-    reconcileChildren(menu, menuChildren);
+    reconcileDomChildren(menu, menuChildren);
     updatePermissions();
     updateTimes();
     if (focusedKey && !menu.contains(document.activeElement)) {

@@ -1,6 +1,7 @@
 import { safeInlineImageSource } from "../attachments.js";
 import { bindWorkspaceContextMenuGesture, createWorkspaceBranch, displayWorkspaceName, displayWorkspacePath, setWorkspaceBranch } from "../session-files.js";
 import { createButton } from "../ui/button.js";
+import { reconcileDomChildren } from "../ui/dom.js";
 import {
   byteSize,
   control,
@@ -11,7 +12,6 @@ import {
   groupKey,
   imageSource,
   node,
-  reconcileDomChildren,
   sections,
   status,
   statusLabel,

@@ -51,3 +51,38 @@ export function createSkeletonBox(width = "", height = "", extraClass = "", { di
   node.setAttribute("aria-hidden", "true");
   return node;
 }
+// 原位对账容器子节点：删除不在 desired 中的旧节点，仅对位置不一致的节点调用 insertBefore，
+// 保留既有 DOM 节点引用以避免无差别 replaceChildren() 破坏悬停态与按钮 150ms 过渡；
+// 未实现 insertBefore/removeChild 的降级容器退回 replaceChildren。
+export function reconcileDomChildren(parent, desired) {
+  if (typeof parent.insertBefore !== "function" || typeof parent.removeChild !== "function") {
+    parent.replaceChildren(...desired);
+    return;
+  }
+  const keep = new Set(desired);
+  for (const child of [...parent.children]) {
+    if (!keep.has(child)) parent.removeChild(child);
+  }
+  for (let index = 0; index < desired.length; index++) {
+    const next = desired[index];
+    const current = parent.children[index] || null;
+    if (current !== next) parent.insertBefore(next, current);
+  }
+}
+// 按 `${prefix}\0${base}` 比对 dataset.displayKey 去重渲染行内文件提及的弱化父目录与文件名，
+// 保持编辑区与已发送消息气泡的 .inline-file-dir-prefix 渲染一致。
+export function renderFileMentionNameElement(nameEl, display) {
+  if (!nameEl) return;
+  const prefix = display?.prefix || "";
+  const base = display?.base || "";
+  const expectedKey = `${prefix}\0${base}`;
+  if (nameEl.dataset?.displayKey === expectedKey) return;
+  if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
+  nameEl.textContent = "";
+  if (prefix) {
+    nameEl.append(element("span", "inline-file-dir-prefix", prefix));
+  }
+  if (base) {
+    nameEl.append(document.createTextNode(base));
+  }
+}

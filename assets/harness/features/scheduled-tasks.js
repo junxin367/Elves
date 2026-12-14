@@ -7,7 +7,7 @@ import { createBadge, setBadgeVariant } from "../ui/badge.js";
 import { createButton, setButtonLoading } from "../ui/button.js";
 import { closeDateTimePicker, createDateTimePicker, setDateTimeInvalid, setDateTimePresets, setDateTimeValue } from "../ui/datetime.js";
 import { confirmAction } from "../ui/dialog.js";
-import { button, createSkeletonBox, element } from "../ui/dom.js";
+import { button, createSkeletonBox, element, reconcileDomChildren } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createSearchInput, createTextarea, createTextInput } from "../ui/input.js";
 import { configureModelMenuWidth } from "../ui/menu-parts.js";
@@ -2073,17 +2073,7 @@ export function mountScheduledTasksPage(root) {
     }
 
     for (const key of taskNodes.keys()) if (!seen.has(key)) taskNodes.delete(key);
-    if (typeof list.insertBefore === "function" && typeof list.removeChild === "function") {
-      const keep = new Set(desired);
-      for (const child of [...list.children]) if (!keep.has(child)) list.removeChild(child);
-      for (let index = 0; index < desired.length; index++) {
-        const next = desired[index],
-          currentNode = list.children[index] || null;
-        if (currentNode !== next) list.insertBefore(next, currentNode);
-      }
-    } else {
-      list.replaceChildren(...desired);
-    }
+    reconcileDomChildren(list, desired);
   }
 
   function renderTaskSkeletons() {

@@ -1,9 +1,11 @@
 id: js-lock-ui-dom
 valid:
-  - 'import { createSkeletonBox, element, mergeClassList, normalizeSize, readCssPx, setAttr } from "./ui/dom.js";'
+  - 'import { createSkeletonBox, element, mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, renderFileMentionNameElement, setAttr } from "./ui/dom.js";'
   - 'const node = element("div", "card");'
   - 'const box = createSkeletonBox("60px", "32px", "ui-skel--ctrl");'
   - 'const width = readCssPx(workspace, "--workspace-reader-width", 480);'
+  - 'reconcileDomChildren(list, items);'
+  - 'renderFileMentionNameElement(nameEl, { prefix: "src/", base: "app.js" });'
   # 非函数同名局部变量不误报
   - 'const element = document.querySelector(".card");'
   - 'const dom = { element(tag) { return tag; }, readCssPx(node, prop, fallback) { return fallback; } };'
@@ -31,3 +33,11 @@ invalid:
   - 'export { makeBox as skelBox };'
   - 'export { getCssPx as readWorkspaceCssPx };'
   - 'export { makeEl as normalizeSize } from "./ui/dom.js";'
+  - 'function reconcileDomChildren(parent, desired) { parent.replaceChildren(...desired); }'
+  - 'const reconcileListChildren = desired => list.replaceChildren(...desired);'
+  - 'function renderFileMentionNameElement(nameEl, display) { nameEl.textContent = display?.base || ""; }'
+  - 'export { reconcileDomChildren } from "./ui/dom.js";'
+  - 'export { renderFileMentionNameElement } from "./ui/dom.js";'
+  - 'export { syncChildren as reconcileDomChildren };'
+  - 'export { syncChildren as reconcileListChildren };'
+  - 'export { renderName as renderFileMentionNameElement } from "./ui/dom.js";'

@@ -14,7 +14,7 @@ import {
   visibleQueueMessageKey,
 } from "../../assets/harness/features/conversation/session-model.js";
 import { extractReasoningText, updateStreamArrivalEwma } from "../../assets/harness/features/conversation/stream-pacer.js";
-import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../../assets/harness/ui/dom.js";
+import { mergeClassList, normalizeSize, readCssPx, reconcileDomChildren, setAttr } from "../../assets/harness/ui/dom.js";
 import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 import {
   blockF5Shortcut,
@@ -2316,6 +2316,7 @@ const modules = {
         setAttr,
         normalizeSize,
         readCssPx,
+        reconcileDomChildren,
         createSkeletonBox(width = "", height = "", extraClass = "", { display = "" } = {}) {
           const node = api.element("span", extraClass ? `ui-skel ${extraClass}` : "ui-skel");
           if (node?.style) {
@@ -2325,6 +2326,21 @@ const modules = {
           }
           if (typeof node?.setAttribute === "function") node.setAttribute("aria-hidden", "true");
           return node;
+        },
+        renderFileMentionNameElement(nameEl, display) {
+          if (!nameEl) return;
+          const prefix = display?.prefix || "";
+          const base = display?.base || "";
+          const expectedKey = `${prefix}\0${base}`;
+          if (nameEl.dataset?.displayKey === expectedKey) return;
+          if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
+          nameEl.textContent = "";
+          if (prefix) {
+            nameEl.append(api.element("span", "inline-file-dir-prefix", prefix));
+          }
+          if (base) {
+            nameEl.append(document.createTextNode(base));
+          }
         },
       };
       return api;
