@@ -1955,26 +1955,9 @@ impl Inner {
         } else {
             normalize_mode(&requested)
         };
-        let record = |state: &str, actual: Option<&str>, reason: Option<&str>| {
-            let mut change = json!({"id":uuid::Uuid::new_v4().to_string(),"requested":requested,
-                "issuedAt":elves_core::now_ms(),"state":state});
-            if let Some(actual) = actual {
-                change["actual"] = json!(actual);
-            }
-            if let Some(reason) = reason {
-                change["reason"] = json!(reason);
-            }
-            change
-        };
         if !self.alive() {
             // CLI 尚未启动：下次启动用 --permission-mode 带上，立即生效。
-            lock(&self.launch).permission_mode = Some(mode.clone());
-            self.state(|state| state.actual.permission_mode = mode.clone());
-            lock(&self.changes)["permissionMode"] = record("applied", Some(&mode), None);
-            self.bump();
-            return Ok(
-                json!({"permissionPending":false,"nativeSettings":self.settings_projection()}),
-            );
+            return self.apply_permission_mode(&requested, &mode, &mode);
         }
         match self
             .cli_control(
@@ -1985,18 +1968,15 @@ impl Inner {
             .await
         {
             Ok(response) => {
-                let actual = response["mode"].as_str().unwrap_or(&mode).to_owned();
-                lock(&self.launch).permission_mode = Some(mode.clone());
-                self.state(|state| state.actual.permission_mode = actual.clone());
-                lock(&self.changes)["permissionMode"] = record("applied", Some(&actual), None);
-                self.bump();
-                Ok(json!({"permissionPending":false,"nativeSettings":self.settings_projection()}))
+                let actual = response["mode"].as_str().unwrap_or(&mode);
+                self.apply_permission_mode(&requested, &mode, actual)
             }
             Err(_) if mode == "bypassPermissions" => {
                 // 完全访问需要启动时带 --allow-dangerously-skip-permissions，运行中的 CLI 无法升级：
                 // 登记为待生效，空闲时重启同一会话后应用；执行中的任务不受影响。
                 lock(&self.launch).permission_mode = Some(mode.clone());
-                lock(&self.changes)["permissionMode"] = record(
+                lock(&self.changes)["permissionMode"] = Self::permission_change_record(
+                    &requested,
                     "pending",
                     None,
                     Some("完全访问需要在空闲时重新启动 Claude 后生效"),
@@ -2007,6 +1987,37 @@ impl Inner {
             }
             Err(message) => Err(PeerError::plain(message, false)),
         }
+    }
+
+    fn permission_change_record(
+        requested: &str,
+        state: &str,
+        actual: Option<&str>,
+        reason: Option<&str>,
+    ) -> Value {
+        let mut change = json!({"id":uuid::Uuid::new_v4().to_string(),"requested":requested,
+            "issuedAt":elves_core::now_ms(),"state":state});
+        if let Some(actual) = actual {
+            change["actual"] = json!(actual);
+        }
+        if let Some(reason) = reason {
+            change["reason"] = json!(reason);
+        }
+        change
+    }
+
+    fn apply_permission_mode(
+        &self,
+        requested: &str,
+        launch_mode: &str,
+        actual_mode: &str,
+    ) -> Reply {
+        lock(&self.launch).permission_mode = Some(launch_mode.to_owned());
+        self.state(|state| state.actual.permission_mode = actual_mode.to_owned());
+        lock(&self.changes)["permissionMode"] =
+            Self::permission_change_record(requested, "applied", Some(actual_mode), None);
+        self.bump();
+        Ok(json!({"permissionPending":false,"nativeSettings":self.settings_projection()}))
     }
 
     /// 待生效的完全访问权限：会话空闲时重启 CLI 以带上启动参数。重启要等旧进程退出，

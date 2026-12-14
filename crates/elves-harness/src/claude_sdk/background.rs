@@ -153,11 +153,9 @@ impl BackgroundTasks {
                     }
                     let mut task = self.task(id);
                     task.describe(value);
-                    task.started_at_ms = task.started_at_ms.or_else(|| {
-                        elves_protocol_types::FrameRef::new(value)
-                            .elves_task_started_at_ms()
-                            .filter(|value| *value > 0)
-                    });
+                    task.started_at_ms = task
+                        .started_at_ms
+                        .or_else(|| positive_task_started_at_ms(value));
                     next.insert(id.to_owned(), task);
                 }
                 for (id, old) in self.active.iter().filter(|(id, _)| !next.contains_key(*id)) {
@@ -198,11 +196,7 @@ impl BackgroundTasks {
                         .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
                         .and_then(|value| u64::try_from(value.timestamp_millis()).ok())
                         .filter(|value| *value > 0)
-                        .or_else(|| {
-                            elves_protocol_types::FrameRef::new(frame)
-                                .elves_task_started_at_ms()
-                                .filter(|value| *value > 0)
-                        })
+                        .or_else(|| positive_task_started_at_ms(frame))
                 });
                 self.starts.insert(id.to_owned(), task.clone());
                 if frame["is_backgrounded"] == false {
@@ -361,6 +355,12 @@ impl BackgroundTasks {
 
 fn task_id(value: &Value) -> Option<&str> {
     value["task_id"].as_str().filter(|id| !id.trim().is_empty())
+}
+
+fn positive_task_started_at_ms(value: &Value) -> Option<u64> {
+    elves_protocol_types::FrameRef::new(value)
+        .elves_task_started_at_ms()
+        .filter(|value| *value > 0)
 }
 
 #[cfg(test)]

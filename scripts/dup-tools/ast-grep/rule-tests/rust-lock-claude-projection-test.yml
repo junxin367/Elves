@@ -10,3 +10,4 @@ invalid:
   - 'impl Other { fn push_synthetic_completed_turn(&mut self, turn_id: String) {} }'
   - 'fn base64_image_part_to_data_url(part: &serde_json::Value) -> Option<serde_json::Value> { None }'
   - 'fn turn_matches_sdk_user_uuids(turn: &serde_json::Value, frame: &serde_json::Value, users: &[serde_json::Value], match_turn_id: bool) -> bool { false }'
+  - 'fn merge_native_permission_settings(native_control: &mut serde_json::Value, source_settings: &serde_json::Value) {}'

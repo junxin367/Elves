@@ -1718,30 +1718,36 @@ pub(super) async fn apply_permissions(
             Some(auth),
         )
         .await?;
-    if let Some(actual) = result["nativeSettings"]["permissionMode"].as_str() {
-        if !c.native_control.is_object() {
-            c.native_control = json!({});
-        }
-        if !c.native_control["settings"].is_object() {
-            c.native_control["settings"] = json!({});
-        }
-        c.native_control["settings"]["permissionMode"] = json!(actual);
-    }
-    if result["nativeSettings"]["changes"]["permissionMode"].is_object() {
-        if !c.native_control.is_object() {
-            c.native_control = json!({});
-        }
-        if !c.native_control["settings"].is_object() {
-            c.native_control["settings"] = json!({});
-        }
-        if !c.native_control["settings"]["changes"].is_object() {
-            c.native_control["settings"]["changes"] = json!({});
-        }
-        c.native_control["settings"]["changes"]["permissionMode"] =
-            result["nativeSettings"]["changes"]["permissionMode"].clone();
-    }
+    merge_native_permission_settings(&mut c.native_control, &result["nativeSettings"]);
     // 用户选择与当前投递所用权限分开：旧队列消息应用自己的权限时，不能覆盖用户后来保存的会话选择。
     Ok(())
+}
+
+pub(super) fn merge_native_permission_settings(
+    native_control: &mut Value,
+    source_settings: &Value,
+) {
+    let actual = source_settings["permissionMode"].as_str();
+    let has_change = source_settings["changes"]["permissionMode"].is_object();
+    if actual.is_none() && !has_change {
+        return;
+    }
+    if !native_control.is_object() {
+        *native_control = json!({});
+    }
+    if !native_control["settings"].is_object() {
+        native_control["settings"] = json!({});
+    }
+    if let Some(actual) = actual {
+        native_control["settings"]["permissionMode"] = json!(actual);
+    }
+    if has_change {
+        if !native_control["settings"]["changes"].is_object() {
+            native_control["settings"]["changes"] = json!({});
+        }
+        native_control["settings"]["changes"]["permissionMode"] =
+            source_settings["changes"]["permissionMode"].clone();
+    }
 }
 
 pub(super) async fn apply_model(

@@ -5,3 +5,4 @@ valid:
 invalid:
   - 'async fn release_cli_for_generation(&self, generation: u64) -> bool { false }'
   - 'async fn drop_cli(&self, generation: u64) {}'
+  - 'fn apply_permission_mode(&self, requested: &str, launch_mode: &str, actual_mode: &str) {}'

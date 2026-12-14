@@ -137,12 +137,7 @@ impl CodexHarness {
             .await
             .ok()
             .and_then(|connection| connection.codex_home.clone())
-            .unwrap_or_else(|| {
-                let settings = crate::settings::SettingsStore::default()
-                    .load()
-                    .unwrap_or_default();
-                crate::codex_home::codex_home_dir_for_settings(&settings)
-            })
+            .unwrap_or_else(crate::codex_home::default_codex_home_dir)
     }
 
     /// 只读获取当前活跃 Codex 连接实际使用的 `CODEX_HOME`（绝不冷启动引擎）。

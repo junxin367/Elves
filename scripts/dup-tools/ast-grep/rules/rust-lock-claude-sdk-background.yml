@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_matching_local_bash_record)$
+    regex: ^(is_matching_local_bash_record|positive_task_started_at_ms)$

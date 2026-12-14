@@ -12,8 +12,7 @@ impl HarnessController {
         let fallback = value.clone();
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
-                let settings = SettingsStore::new(settings_path).load().unwrap_or_default();
-                crate::codex_home::codex_home_dir_for_settings(&settings)
+                crate::codex_home::codex_home_dir_for_settings_path(settings_path)
             });
             context_usage::fill_missing(&home, &thread_id, value)
         })
@@ -30,8 +29,7 @@ impl HarnessController {
         let attached = self.engines.codex().any_side(&id).await;
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
-                let settings = SettingsStore::new(settings_path).load().unwrap_or_default();
-                crate::codex_home::codex_home_dir_for_settings(&settings)
+                crate::codex_home::codex_home_dir_for_settings_path(settings_path)
             });
             session_metrics::codex_thread_live_at(
                 &timing_directory,

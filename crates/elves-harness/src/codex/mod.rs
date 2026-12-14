@@ -1475,18 +1475,7 @@ impl CodexHarness {
         let Some(controller) = self.controller.get().and_then(Weak::upgrade) else {
             return;
         };
-        let codex_home = self
-            .runtime
-            .connection()
-            .await
-            .ok()
-            .and_then(|connection| connection.codex_home.clone())
-            .unwrap_or_else(|| {
-                let settings = crate::settings::SettingsStore::default()
-                    .load()
-                    .unwrap_or_default();
-                crate::codex_home::codex_home_dir_for_settings(&settings)
-            });
+        let codex_home = self.codex_home_dir().await;
         super::instance_settings::apply_codex_auto_compact(
             &controller.state_dir,
             "codex:local",

@@ -899,28 +899,10 @@ impl Claude {
                 .context("Claude 会话不存在")?;
             current.permission_mode = Some(mode.to_owned());
             current.permission_revision = revision;
-            if let Some(actual) = c.native_control["settings"]["permissionMode"].as_str() {
-                if !current.native_control.is_object() {
-                    current.native_control = json!({});
-                }
-                if !current.native_control["settings"].is_object() {
-                    current.native_control["settings"] = json!({});
-                }
-                current.native_control["settings"]["permissionMode"] = json!(actual);
-            }
-            if c.native_control["settings"]["changes"]["permissionMode"].is_object() {
-                if !current.native_control.is_object() {
-                    current.native_control = json!({});
-                }
-                if !current.native_control["settings"].is_object() {
-                    current.native_control["settings"] = json!({});
-                }
-                if !current.native_control["settings"]["changes"].is_object() {
-                    current.native_control["settings"]["changes"] = json!({});
-                }
-                current.native_control["settings"]["changes"]["permissionMode"] =
-                    c.native_control["settings"]["changes"]["permissionMode"].clone();
-            }
+            merge_native_permission_settings(
+                &mut current.native_control,
+                &c.native_control["settings"],
+            );
             Ok(())
         })
         .await?;

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(release_cli_for_generation|drop_cli)$
+    regex: ^(release_cli_for_generation|drop_cli|apply_permission_mode)$

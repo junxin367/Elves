@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(interruption_response_id|index_turns_by_native_user_id|push_synthetic_completed_turn|base64_image_part_to_data_url|turn_matches_sdk_user_uuids)$
+    regex: ^(interruption_response_id|index_turns_by_native_user_id|push_synthetic_completed_turn|base64_image_part_to_data_url|turn_matches_sdk_user_uuids|merge_native_permission_settings)$
