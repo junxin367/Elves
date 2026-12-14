@@ -125,6 +125,7 @@ mod primary_route;
 mod prompt_optimization;
 mod public_prices;
 mod public_sanitize;
+pub(crate) mod queue_edit;
 mod queue_input;
 mod quota_snapshot;
 mod quote_refs;
