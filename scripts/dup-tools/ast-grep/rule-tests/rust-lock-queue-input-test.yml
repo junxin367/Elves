@@ -1,10 +1,17 @@
 id: rust-lock-queue-input
 valid:
-  - 'use crate::queue_input::{empty_queue_snapshot, validate_draft};'
+  - 'use crate::queue_input::{empty_queue_snapshot, has_unconfirmed_message_state, recover_queue_after_restart, validate_draft};'
   - 'fn init_queue(id: &str) { let _ = crate::queue_input::empty_queue_snapshot(id, "0"); }'
+  - 'fn check_pending(states: &[&str]) -> bool { crate::queue_input::has_unconfirmed_message_state(states.iter().copied()) }'
   - 'fn empty_queue_snapshot_for_test() {}'
+  - 'fn has_unconfirmed_message() -> bool { false }'
 invalid:
   - 'fn empty_queue_snapshot() {}'
   - 'pub(crate) fn validate_draft() {}'
   - 'fn operation_fingerprint() {}'
   - 'fn insert_index_for_anchors() {}'
+  - 'pub(super) fn delivery_pending(&self) -> bool { false }'
+  - 'pub(crate) fn has_unconfirmed_message_state() -> bool { false }'
+  - 'fn freeze_pending_message() {}'
+  - 'fn freeze_pending_messages_and_edits() {}'
+  - 'fn recover_queue_after_restart() {}'

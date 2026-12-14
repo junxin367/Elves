@@ -593,7 +593,9 @@ impl Conversation {
             // 三实例统一队列门控口径：普通/已暂停排队消息与排队草稿不阻断编辑，仅拦截发送中或送达未知（sending/unknown）消息。
             "messageEditReady":self.shared && self.native_status["tempo"]=="idle"
                 && self.native_status["needs"].is_null() && self.native_status["sessionStatus"]!="waiting"
-                && !self.remote_queue.delivery_pending(),
+                && !crate::queue_input::has_unconfirmed_message_state(
+                    self.remote_queue.messages.iter().map(|m| m.state.as_str()),
+                ),
             "queuedMessages":self.remote_queue.messages(&self.queued_messages),
             "queuedEdits":crate::queue_edit::build_queued_edits_snapshot(
                 self.remote_queue.edit_refs(&self.id),

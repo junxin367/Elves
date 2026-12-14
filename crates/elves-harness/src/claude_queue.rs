@@ -82,7 +82,7 @@ impl<'a> ReplyEvidence<'a> {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct RemoteQueue {
-    messages: Vec<Message>,
+    pub(super) messages: Vec<Message>,
     edits: BTreeMap<String, Edit>,
     accepted: BTreeMap<String, String>,
     // 旧版按等待时长结束的记录不具有“未送达”证据，保留落盘字段但不再用于失败判定或自动重发。
@@ -109,7 +109,7 @@ pub(super) struct Message {
     created_at: u64,
     device_id: String,
     key_id: String,
-    state: String,
+    pub(super) state: String,
     // 直接发送的在途/未知记录仅用于核对原回执；只有原生明确忙碌后才成为可见等待项。
     #[serde(default)]
     direct: bool,
@@ -248,6 +248,26 @@ impl crate::queue_edit::QueuedEditMessage for Message {
     }
 }
 
+impl crate::queue_input::QueueMessageAccess for Message {
+    fn as_queue_message_mut(&mut self) -> crate::queue_input::QueueMessageMut<'_> {
+        crate::queue_input::QueueMessageMut {
+            direct: self.direct,
+            state: &mut self.state,
+            manual_paused: &mut self.manual_paused,
+            reason: &mut self.reason,
+            since: Some(&mut self.since),
+        }
+    }
+}
+
+impl crate::queue_input::QueueEditAccess for Edit {
+    type Message = Message;
+
+    fn as_queue_edit_mut(&mut self) -> (&mut String, &mut Self::Message) {
+        (&mut self.state, &mut self.original)
+    }
+}
+
 impl crate::queue_edit::QueuedEditStore for RemoteQueue {
     type Message = Message;
 
@@ -365,11 +385,6 @@ impl RemoteQueue {
     pub(super) fn has_messages(&self) -> bool {
         !self.messages.is_empty()
     }
-    pub(super) fn delivery_pending(&self) -> bool {
-        self.messages
-            .iter()
-            .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
-    }
     pub(super) fn is_awaiting_compaction(&self) -> bool {
         self.awaiting_compaction.is_some()
     }
@@ -456,37 +471,13 @@ impl RemoteQueue {
 
     fn pause_with_reason(&mut self, reason: &str) {
         self.paused = true;
-        // 统一将尚未发送的排队消息（含原单条手动暂停项）显式标为系统暂停，
-        // 避免后续直接发送或单条引导清除 paused 标志时顺带放行旧消息，也不得掩盖真实系统暂停原因。
-        for message in &mut self.messages {
-            if !message.direct
-                && (message.state == "queued"
-                    || (message.state == "paused" && message.manual_paused))
-            {
-                let was_manual = message.manual_paused;
-                message.state = "paused".into();
-                message.manual_paused = false;
-                if was_manual || message.reason.is_empty() {
-                    message.reason = reason.to_owned();
-                }
-            }
-        }
-        // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为系统暂停，
-        // 避免后续提交其中一条并清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
-        for edit in self.edits.values_mut() {
-            if edit.state == "editing"
-                && !edit.original.direct
-                && (edit.original.state == "queued"
-                    || (edit.original.state == "paused" && edit.original.manual_paused))
-            {
-                let was_manual = edit.original.manual_paused;
-                edit.original.state = "paused".into();
-                edit.original.manual_paused = false;
-                if was_manual || edit.original.reason.is_empty() {
-                    edit.original.reason = reason.to_owned();
-                }
-            }
-        }
+        // 统一将尚未发送的排队消息（含原单条手动暂停项）与并发编辑原件显式标为系统暂停，
+        // 避免后续直接发送、单条引导或撤销编辑时顺带放行旧消息，也不得掩盖真实系统暂停原因。
+        crate::queue_input::freeze_pending_messages_and_edits(
+            &mut self.messages,
+            self.edits.values_mut(),
+            reason,
+        );
         self.revision += 1;
     }
 
@@ -747,56 +738,14 @@ impl RemoteQueue {
         }
     }
     pub(super) fn recover(&mut self) {
-        // 用户要求断线不丢消息；派发中断只能待核对，服务重启绝不能把未知结果恢复成可自动发送。
-        // 用户要求（2026-12-09）：重启后不再保留旧版服务端 editing 事务，恢复为可见系统暂停项避免永久阻塞队列与权限切换。
-        let mut had_sending = false;
-        let mut recovered_editing = false;
-        for message in &mut self.messages {
-            if message.state == "sending" {
-                message.state = "unknown".into();
-                message.reason = "消息送达结果待核对，未自动重发".into();
-                // 从服务重启起算：重启后对端重新接上原生会话，这段时间里仍可能出现接收记录。
-                message.since = now_ms();
-                had_sending = true;
-            } else if message.state == "editing" {
-                message.state = "paused".into();
-                message.manual_paused = false;
-                message.reason =
-                    "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
-                recovered_editing = true;
-            }
-        }
-        for edit in self.edits.values_mut() {
-            if edit.state == "editing" {
-                edit.state = "canceled".into();
-                recovered_editing = true;
-            }
-        }
-        if had_sending {
-            self.pause_with_reason("服务曾重启，队列已暂停，请核对后手动重试");
-        } else if self.paused {
-            // 旧存档或重启前在整队系统暂停期入队的 queued / manual_paused 项启动时统一归一化为系统暂停。
-            let mut changed = recovered_editing;
-            for message in &mut self.messages {
-                if !message.direct
-                    && (message.state == "queued"
-                        || (message.state == "paused" && message.manual_paused))
-                {
-                    let was_manual = message.manual_paused;
-                    message.state = "paused".into();
-                    message.manual_paused = false;
-                    if was_manual || message.reason.is_empty() {
-                        message.reason = "服务曾重启，队列已暂停，请核对后手动重试".into();
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                self.revision += 1;
-            }
-        } else if recovered_editing {
-            self.revision += 1;
-        }
+        crate::queue_input::recover_queue_after_restart(
+            &mut self.messages,
+            self.edits.values_mut(),
+            &mut self.paused,
+            &mut self.revision,
+            "消息送达结果待核对，未自动重发",
+            false,
+        );
     }
 
     pub(super) fn pause_for_version_recovery(&mut self, reason: &str) {
@@ -1009,7 +958,9 @@ impl Conversation {
             )
             && self.queued_messages.is_empty()
             && !self.remote_queue.paused
-            && !self.remote_queue.delivery_pending()
+            && !crate::queue_input::has_unconfirmed_message_state(
+                self.remote_queue.messages.iter().map(|m| m.state.as_str()),
+            )
             && self.remote_queue.awaiting_turn.is_none()
             && self.remote_queue.awaiting_compaction.is_none()
             && self

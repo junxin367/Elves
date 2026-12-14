@@ -878,7 +878,9 @@ impl Conversation {
             || (self.discovered && !self.history_loaded)
             || self.active()
             || self.compacting()
-            || self.remote_queue.has_unconfirmed_message()
+            || crate::queue_input::has_unconfirmed_message_state(
+                self.remote_queue.messages.iter().map(|m| m.state.as_str()),
+            )
         {
             return None;
         }

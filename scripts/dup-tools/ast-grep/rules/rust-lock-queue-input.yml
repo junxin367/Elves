@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39：三后端共用空队列快照与队列草稿/锚点处理，唯一实现位于 crates/elves-harness/src/queue_input.rs。
+# ARCH-R26 / ARCH-R39 / ARCH-R42：跨后端共用空队列快照、队列草稿/锚点处理、未确认状态判定、暂停冻结与重启恢复，唯一实现位于 crates/elves-harness/src/queue_input.rs。
 id: rust-lock-queue-input
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(empty_queue_snapshot|inline_image_source|insert_index_for_anchors|operation_fingerprint|reposition_for_anchors|validate_draft)$
+    regex: ^(delivery_pending|empty_queue_snapshot|freeze_pending_message|freeze_pending_messages_and_edits|has_unconfirmed_message_state|inline_image_source|insert_index_for_anchors|operation_fingerprint|recover_queue_after_restart|reposition_for_anchors|validate_draft)$

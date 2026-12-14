@@ -34,7 +34,9 @@ impl Claude {
 
     fn deletion_idle(c: &Conversation) -> anyhow::Result<()> {
         if c.active()
-            || c.remote_queue.delivery_pending()
+            || crate::queue_input::has_unconfirmed_message_state(
+                c.remote_queue.messages.iter().map(|m| m.state.as_str()),
+            )
             || Self::has_pending_native_control(c)
             || c.native_control["settings"]["changes"]
                 .as_object()

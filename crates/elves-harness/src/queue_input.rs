@@ -10,6 +10,157 @@ pub(crate) const MAX_FILE_MENTIONS: usize = 32;
 /// 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点（后续消息 ID 列表），上限与单会话队列容量 100 对齐。
 pub(crate) const MAX_QUEUE_INSERT_BEFORE_IDS: usize = 100;
 
+/// 重启恢复与整队系统暂停共用的统一重启暂停原因文案（R33-Q26）。
+pub(crate) const RESTART_PAUSED_REASON: &str = "服务曾重启，队列已暂停，请核对后手动重试";
+/// 重启恢复将未完成的旧版服务端 `editing` 槽位转为可见系统暂停时的统一原因文案。
+const RESTART_EDITING_PAUSED_REASON: &str =
+    "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑";
+
+/// 跨后端队列消息状态字段的可变引用视图，供共享暂停与重启恢复逻辑原地更新。
+pub(crate) struct QueueMessageMut<'a> {
+    pub(crate) direct: bool,
+    pub(crate) state: &'a mut String,
+    pub(crate) manual_paused: &'a mut bool,
+    pub(crate) reason: &'a mut String,
+    pub(crate) since: Option<&'a mut u64>,
+}
+
+/// 供跨后端队列暂停与重启恢复共享逻辑访问排队消息状态的轻量适配 trait。
+pub(crate) trait QueueMessageAccess {
+    fn as_queue_message_mut(&mut self) -> QueueMessageMut<'_>;
+}
+
+/// 供跨后端队列暂停与重启恢复共享逻辑访问排队编辑记录的轻量适配 trait。
+pub(crate) trait QueueEditAccess {
+    type Message: QueueMessageAccess;
+
+    fn as_queue_edit_mut(&mut self) -> (&mut String, &mut Self::Message);
+}
+
+/// 判断队列中是否存在尚未确认送达结果的在途或未知消息（含隐藏直发保护项）。
+pub(crate) fn has_unconfirmed_message_state<'a>(states: impl IntoIterator<Item = &'a str>) -> bool {
+    states
+        .into_iter()
+        .any(|state| matches!(state, "sending" | "unknown"))
+}
+
+/// 将单条非直发的待发送或手动暂停消息（兼容旧存档空串状态）升级为系统暂停；
+/// 仅在原为手动暂停或原原因为空时写入 `reason`，避免覆盖已有系统暂停原因。
+/// 返回 `true` 表示发生了实际状态变更。
+pub(crate) fn freeze_pending_message<M: QueueMessageAccess>(message: &mut M, reason: &str) -> bool {
+    let fields = message.as_queue_message_mut();
+    if fields.direct {
+        return false;
+    }
+    let was_manual = fields.state == "paused" && *fields.manual_paused;
+    if !(fields.state.is_empty() || fields.state == "queued" || was_manual) {
+        return false;
+    }
+    *fields.state = "paused".into();
+    *fields.manual_paused = false;
+    if was_manual || fields.reason.is_empty() {
+        *fields.reason = reason.to_owned();
+    }
+    true
+}
+
+/// 批量冻结队列中所有非直发的待发/手动暂停消息与进行中编辑原件为系统暂停：
+/// 避免后续直接发送、单条引导或撤销并发编辑（Ctrl+Z）时误放行旧消息或掩盖真实系统暂停原因。
+pub(crate) fn freeze_pending_messages_and_edits<'a, M, E>(
+    messages: impl IntoIterator<Item = &'a mut M>,
+    edits: impl IntoIterator<Item = &'a mut E>,
+    reason: &str,
+) -> bool
+where
+    M: QueueMessageAccess + 'a,
+    E: QueueEditAccess<Message = M> + 'a,
+{
+    let mut changed = false;
+    for message in messages {
+        if freeze_pending_message(message, reason) {
+            changed = true;
+        }
+    }
+    // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为系统暂停，
+    // 避免后续提交其中一条并清除 paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
+    for edit in edits {
+        let (edit_state, original) = edit.as_queue_edit_mut();
+        if edit_state == crate::queue_edit::EDIT_STATE_EDITING
+            && freeze_pending_message(original, reason)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 服务重启后恢复队列状态：
+/// - 用户要求断线不丢消息：派发中断只能待核对，服务重启绝不能把未知结果恢复成可自动发送；
+///   所有 `sending` 项（含 `direct`）统一转为 `unknown`、保留 `direct` 标志并暂停整队（R33-Q26 方案 A）；
+/// - 用户要求（2026-12-09）：重启后不再保留旧版服务端 `editing` 事务，恢复为可见系统暂停项并将活跃 `edits` 置为 `canceled`；
+/// - 当 `prune_non_unknown_direct` 为 `true` 时，清理未进入 `sending` 的僵尸 `direct` 保护项（不误删刚转为 `unknown` 的 `direct` 项）；
+/// - 整队处于暂停时，统一冻结剩余非直发的待发/手动暂停项（兼容空串状态）并写入统一重启暂停文案。
+pub(crate) fn recover_queue_after_restart<'a, M, E>(
+    messages: &mut Vec<M>,
+    edits: impl IntoIterator<Item = &'a mut E>,
+    paused: &mut bool,
+    revision: &mut u64,
+    sending_unknown_reason: &str,
+    prune_non_unknown_direct: bool,
+) -> bool
+where
+    M: QueueMessageAccess,
+    E: QueueEditAccess<Message = M> + 'a,
+{
+    let mut changed = false;
+    for message in messages.iter_mut() {
+        let fields = message.as_queue_message_mut();
+        if fields.state == "sending" {
+            *fields.state = "unknown".into();
+            *fields.reason = sending_unknown_reason.to_owned();
+            if let Some(since) = fields.since {
+                // 从服务重启起算：重启后对端重新接上原生会话，这段时间里仍可能出现接收记录。
+                *since = elves_core::now_ms();
+            }
+            *paused = true;
+            changed = true;
+        } else if fields.state == crate::queue_edit::EDIT_STATE_EDITING {
+            *fields.state = "paused".into();
+            *fields.manual_paused = false;
+            *fields.reason = RESTART_EDITING_PAUSED_REASON.into();
+            changed = true;
+        }
+    }
+    for edit in edits {
+        let (edit_state, _) = edit.as_queue_edit_mut();
+        if edit_state == crate::queue_edit::EDIT_STATE_EDITING {
+            *edit_state = "canceled".into();
+            changed = true;
+        }
+    }
+    if prune_non_unknown_direct {
+        let before = messages.len();
+        messages.retain_mut(|message| {
+            let fields = message.as_queue_message_mut();
+            !fields.direct || fields.state == "unknown"
+        });
+        if messages.len() != before {
+            changed = true;
+        }
+    }
+    if *paused {
+        for message in messages.iter_mut() {
+            if freeze_pending_message(message, RESTART_PAUSED_REASON) {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        *revision += 1;
+    }
+    changed
+}
+
 /// 按 `payload["queueInsertBeforeIds"]` 计算重新入队的插入位置：
 /// 依次匹配第一个仍在当前队列中且允许插在其前面的非在途消息，命中则插到其前方，否则回退队尾。
 /// 仅影响排队顺序，不改变消息校验、执行或直发语义。
@@ -542,6 +693,255 @@ mod tests {
             assert_eq!(err.status_code(), 400);
             assert_eq!(err.message, "输入草稿格式无效");
         }
+    }
+
+    #[derive(Clone)]
+    struct TestQueueMessage {
+        id: &'static str,
+        direct: bool,
+        state: String,
+        manual_paused: bool,
+        reason: String,
+        track_since: bool,
+        since: u64,
+    }
+
+    impl TestQueueMessage {
+        fn new(id: &'static str, state: &str) -> Self {
+            Self {
+                id,
+                direct: false,
+                state: state.to_owned(),
+                manual_paused: false,
+                reason: String::new(),
+                track_since: false,
+                since: 0,
+            }
+        }
+    }
+
+    impl QueueMessageAccess for TestQueueMessage {
+        fn as_queue_message_mut(&mut self) -> QueueMessageMut<'_> {
+            QueueMessageMut {
+                direct: self.direct,
+                state: &mut self.state,
+                manual_paused: &mut self.manual_paused,
+                reason: &mut self.reason,
+                since: self.track_since.then_some(&mut self.since),
+            }
+        }
+    }
+
+    struct TestQueueEdit {
+        state: String,
+        original: TestQueueMessage,
+    }
+
+    impl QueueEditAccess for TestQueueEdit {
+        type Message = TestQueueMessage;
+
+        fn as_queue_edit_mut(&mut self) -> (&mut String, &mut Self::Message) {
+            (&mut self.state, &mut self.original)
+        }
+    }
+
+    #[test]
+    fn has_unconfirmed_message_state_matches_sending_and_unknown_only() {
+        assert!(!has_unconfirmed_message_state(std::iter::empty()));
+        assert!(!has_unconfirmed_message_state([
+            "", "queued", "paused", "editing"
+        ]));
+        assert!(has_unconfirmed_message_state(["queued", "sending"]));
+        assert!(has_unconfirmed_message_state(["paused", "unknown"]));
+    }
+
+    #[test]
+    fn freeze_pending_messages_and_edits_covers_empty_state_direct_and_reason_preservation() {
+        let msg_empty = TestQueueMessage::new("empty", "");
+        let mut msg_queued_with_reason = TestQueueMessage::new("q-reason", "queued");
+        msg_queued_with_reason.reason = "已有系统暂停原因".into();
+        let mut msg_manual = TestQueueMessage::new("manual", "paused");
+        msg_manual.manual_paused = true;
+        msg_manual.reason = "已暂停自动发送，点击重试恢复".into();
+        let mut msg_sys_paused = TestQueueMessage::new("sys", "paused");
+        msg_sys_paused.reason = "原系统原因".into();
+        let mut msg_direct = TestQueueMessage::new("direct", "queued");
+        msg_direct.direct = true;
+        let msg_sending = TestQueueMessage::new("sending", "sending");
+
+        let edit_empty = TestQueueEdit {
+            state: "editing".into(),
+            original: TestQueueMessage::new("e-empty", ""),
+        };
+        let edit_manual = TestQueueEdit {
+            state: "editing".into(),
+            original: {
+                let mut m = TestQueueMessage::new("e-manual", "paused");
+                m.manual_paused = true;
+                m.reason = "手动暂停".into();
+                m
+            },
+        };
+        let edit_direct = TestQueueEdit {
+            state: "editing".into(),
+            original: {
+                let mut m = TestQueueMessage::new("e-direct", "queued");
+                m.direct = true;
+                m
+            },
+        };
+        let edit_canceled = TestQueueEdit {
+            state: "canceled".into(),
+            original: TestQueueMessage::new("e-canceled", "queued"),
+        };
+
+        let mut messages = vec![
+            msg_empty,
+            msg_queued_with_reason,
+            msg_manual,
+            msg_sys_paused,
+            msg_direct,
+            msg_sending,
+        ];
+        let mut edits = vec![edit_empty, edit_manual, edit_direct, edit_canceled];
+
+        let changed = freeze_pending_messages_and_edits(&mut messages, &mut edits, "系统暂停原因");
+        assert!(changed);
+        // 兼容空状态
+        assert_eq!(messages[0].state, "paused");
+        assert!(!messages[0].manual_paused);
+        assert_eq!(messages[0].reason, "系统暂停原因");
+        // 非空原因的 queued 不覆盖已有原因
+        assert_eq!(messages[1].state, "paused");
+        assert_eq!(messages[1].reason, "已有系统暂停原因");
+        // 手动暂停升级为系统暂停并覆写原因
+        assert_eq!(messages[2].state, "paused");
+        assert!(!messages[2].manual_paused);
+        assert_eq!(messages[2].reason, "系统暂停原因");
+        // 已系统暂停保持不变
+        assert_eq!(messages[3].state, "paused");
+        assert_eq!(messages[3].reason, "原系统原因");
+        // direct 与 sending 不受影响
+        assert_eq!(messages[4].state, "queued");
+        assert_eq!(messages[5].state, "sending");
+
+        // 编辑原件兼容空状态、升级手动暂停、过滤 direct 与非 editing
+        assert_eq!(edits[0].original.state, "paused");
+        assert_eq!(edits[0].original.reason, "系统暂停原因");
+        assert_eq!(edits[1].original.state, "paused");
+        assert!(!edits[1].original.manual_paused);
+        assert_eq!(edits[1].original.reason, "系统暂停原因");
+        assert_eq!(edits[2].original.state, "queued");
+        assert_eq!(edits[3].original.state, "queued");
+
+        // 二次调用无新变更时返回 false
+        assert!(!freeze_pending_messages_and_edits(
+            &mut messages,
+            &mut edits,
+            "不应写入"
+        ));
+    }
+
+    #[test]
+    fn recover_queue_after_restart_unifies_direct_sending_pruning_since_and_punctuation() {
+        // 1) AGY 路径：direct+sending 保留 direct=true、标 unknown、暂停整队；清理僵尸 direct+queued；
+        //    不更新 since；冻结空状态/queued/manual 兄弟项并统一逗号标点。
+        let mut agy_direct_sending = TestQueueMessage::new("d-send", "sending");
+        agy_direct_sending.direct = true;
+        let mut agy_direct_zombie = TestQueueMessage::new("d-zombie", "queued");
+        agy_direct_zombie.direct = true;
+        let agy_empty = TestQueueMessage::new("empty", "");
+        let mut agy_manual = TestQueueMessage::new("manual", "paused");
+        agy_manual.manual_paused = true;
+        agy_manual.reason = "手动暂停".into();
+        let agy_editing = TestQueueMessage::new("editing", "editing");
+        let mut agy_messages = vec![
+            agy_direct_sending,
+            agy_direct_zombie,
+            agy_empty,
+            agy_manual,
+            agy_editing,
+        ];
+        let mut agy_edits = vec![TestQueueEdit {
+            state: "editing".into(),
+            original: TestQueueMessage::new("editing", "queued"),
+        }];
+        let mut agy_paused = false;
+        let mut agy_rev = 0;
+
+        let changed = recover_queue_after_restart(
+            &mut agy_messages,
+            &mut agy_edits,
+            &mut agy_paused,
+            &mut agy_rev,
+            "服务曾重启，消息送达结果待核对，未自动重发",
+            true,
+        );
+        assert!(changed);
+        assert!(agy_paused);
+        assert_eq!(agy_rev, 1);
+        assert_eq!(agy_edits[0].state, "canceled");
+        let ids: Vec<_> = agy_messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["d-send", "empty", "manual", "editing"]);
+        assert!(agy_messages[0].direct);
+        assert_eq!(agy_messages[0].state, "unknown");
+        assert_eq!(
+            agy_messages[0].reason,
+            "服务曾重启，消息送达结果待核对，未自动重发"
+        );
+        assert_eq!(agy_messages[0].since, 0);
+        assert_eq!(agy_messages[1].state, "paused");
+        assert_eq!(agy_messages[1].reason, RESTART_PAUSED_REASON);
+        assert_eq!(agy_messages[2].state, "paused");
+        assert!(!agy_messages[2].manual_paused);
+        assert_eq!(agy_messages[2].reason, RESTART_PAUSED_REASON);
+        assert_eq!(agy_messages[3].state, "paused");
+        assert_eq!(agy_messages[3].reason, RESTART_EDITING_PAUSED_REASON);
+
+        // 2) Claude 路径：开启 since 更新且不清理 direct+queued，保留原有 sending 未知原因文案
+        let mut claude_direct_sending = TestQueueMessage::new("c-send", "sending");
+        claude_direct_sending.direct = true;
+        claude_direct_sending.track_since = true;
+        let mut claude_direct_queued = TestQueueMessage::new("c-queued", "queued");
+        claude_direct_queued.direct = true;
+        let mut claude_messages = vec![claude_direct_sending, claude_direct_queued];
+        let mut claude_edits: Vec<TestQueueEdit> = Vec::new();
+        let mut claude_paused = false;
+        let mut claude_rev = 5;
+
+        let claude_changed = recover_queue_after_restart(
+            &mut claude_messages,
+            &mut claude_edits,
+            &mut claude_paused,
+            &mut claude_rev,
+            "消息送达结果待核对，未自动重发",
+            false,
+        );
+        assert!(claude_changed);
+        assert!(claude_paused);
+        assert_eq!(claude_rev, 6);
+        assert_eq!(claude_messages.len(), 2);
+        assert!(claude_messages[0].direct);
+        assert_eq!(claude_messages[0].state, "unknown");
+        assert_eq!(claude_messages[0].reason, "消息送达结果待核对，未自动重发");
+        assert!(claude_messages[0].since > 0);
+        assert!(claude_messages[1].direct);
+        assert_eq!(claude_messages[1].state, "queued");
+
+        // 3) 无变更时返回 false 且不推进 revision
+        let mut idle_messages = vec![TestQueueMessage::new("idle", "queued")];
+        let mut idle_edits: Vec<TestQueueEdit> = Vec::new();
+        let mut idle_paused = false;
+        let mut idle_rev = 3;
+        assert!(!recover_queue_after_restart(
+            &mut idle_messages,
+            &mut idle_edits,
+            &mut idle_paused,
+            &mut idle_rev,
+            "消息送达结果待核对，未自动重发",
+            true,
+        ));
+        assert_eq!(idle_rev, 3);
     }
 }
 

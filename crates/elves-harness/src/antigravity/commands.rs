@@ -1105,7 +1105,9 @@ impl Antigravity {
                 "请等待 Antigravity 结束当前执行后再编辑最后一条消息",
             ));
         }
-        if c.remote_queue.has_unconfirmed_message() {
+        if crate::queue_input::has_unconfirmed_message_state(
+            c.remote_queue.messages.iter().map(|m| m.state.as_str()),
+        ) {
             return Err(error(409, "请先核对尚未确认的消息，再编辑最后一条消息"));
         }
         if self

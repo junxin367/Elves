@@ -145,6 +145,26 @@ impl crate::queue_edit::QueuedEditMessage for QueuedMessage {
     }
 }
 
+impl crate::queue_input::QueueMessageAccess for QueuedMessage {
+    fn as_queue_message_mut(&mut self) -> crate::queue_input::QueueMessageMut<'_> {
+        crate::queue_input::QueueMessageMut {
+            direct: self.direct,
+            state: &mut self.state,
+            manual_paused: &mut self.manual_paused,
+            reason: &mut self.reason,
+            since: None,
+        }
+    }
+}
+
+impl crate::queue_input::QueueEditAccess for QueuedEdit {
+    type Message = QueuedMessage;
+
+    fn as_queue_edit_mut(&mut self) -> (&mut String, &mut Self::Message) {
+        (&mut self.state, &mut self.original)
+    }
+}
+
 impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
     type Message = QueuedMessage;
 
@@ -297,101 +317,27 @@ impl crate::queue_edit::QueuedEditStore for AntigravityQueue {
 
 impl AntigravityQueue {
     pub(crate) fn recover(&mut self) {
-        let mut changed = false;
-        for msg in &mut self.messages {
-            if msg.state == "sending" {
-                // 重启不能证明原请求未送达，禁止把在途消息恢复成可重发项。
-                // OPT-003 防死锁：直发引导保护项（msg.direct）在服务重启落入 unknown 时显露为可见待核对项（direct=false）
-                // 供 sendState 自动核销或用户手动确认清理，绝不黑洞卡死整条会话，且不设整队 paused 冻结兄弟项。
-                msg.state = "unknown".into();
-                msg.reason = "服务曾重启，消息送达结果待核对，未自动重发".into();
-                if msg.direct {
-                    msg.direct = false;
-                } else {
-                    self.paused = true;
-                }
-                changed = true;
-            } else if msg.state == "editing" {
-                // 用户要求（2026-12-09）：重启后不再保留旧版服务端 editing 事务，恢复为可见暂停项供核对、重试或取回草稿。
-                msg.state = "paused".into();
-                msg.manual_paused = false;
-                msg.reason =
-                    "服务曾重启，未完成的排队编辑已恢复为暂停项，请核对后重试或重新取回编辑".into();
-                changed = true;
-            }
-        }
-        for edit in self.edits.values_mut() {
-            if edit.state == "editing" {
-                edit.state = "canceled".into();
-                changed = true;
-            }
-        }
-        // OPT-003 防僵尸死锁：进程在 enqueue_direct 落盘后、mark_sending 派发前崩溃重启时，
-        // 尚未进入 sending 的直发保护项从未派发到 ACP 且未向用户展示为已入队，重启恢复时必须清理，
-        // 否则会作为永久不可见项阻塞末条消息编辑、侧边空闲回收与同 clientUserMessageId 重发。
-        let before_direct = self.messages.len();
-        self.messages.retain(|msg| !msg.direct);
-        if self.messages.len() != before_direct {
-            changed = true;
-        }
-        if self.paused {
-            for msg in &mut self.messages {
-                if msg.direct {
-                    continue;
-                }
-                if msg.state.is_empty()
-                    || msg.state == "queued"
-                    || (msg.state == "paused" && msg.manual_paused)
-                {
-                    let was_manual = msg.manual_paused;
-                    msg.state = "paused".into();
-                    msg.manual_paused = false;
-                    if was_manual || msg.reason.is_empty() {
-                        msg.reason = "服务曾重启，队列已暂停；请核对后手动重试".into();
-                    }
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.revision += 1;
-        }
+        // R33-Q26 方案 A：direct + sending 保留 direct=true、标 unknown 并暂停整队；
+        // 仅清理未转成 unknown 的僵尸 direct 保护项，避免进程在 enqueue_direct 落盘后、mark_sending 前崩溃遗留不可见阻塞项。
+        crate::queue_input::recover_queue_after_restart(
+            &mut self.messages,
+            self.edits.values_mut(),
+            &mut self.paused,
+            &mut self.revision,
+            "服务曾重启，消息送达结果待核对，未自动重发",
+            true,
+        );
     }
 
     pub(crate) fn freeze_pending_if_paused(&mut self) {
         if !self.paused {
             return;
         }
-        for msg in &mut self.messages {
-            if msg.direct {
-                continue;
-            }
-            if msg.state.is_empty()
-                || msg.state == "queued"
-                || (msg.state == "paused" && msg.manual_paused)
-            {
-                let was_manual = msg.manual_paused;
-                msg.state = "paused".into();
-                msg.manual_paused = false;
-                if was_manual || msg.reason.is_empty() {
-                    msg.reason = "原队列已暂停，请手动重试".into();
-                }
-            }
-        }
-        for edit in self.edits.values_mut() {
-            if edit.state == "editing"
-                && (edit.original.state.is_empty()
-                    || edit.original.state == "queued"
-                    || (edit.original.state == "paused" && edit.original.manual_paused))
-            {
-                let was_manual = edit.original.manual_paused;
-                edit.original.state = "paused".into();
-                edit.original.manual_paused = false;
-                if was_manual || edit.original.reason.is_empty() {
-                    edit.original.reason = "原队列已暂停，请手动重试".into();
-                }
-            }
-        }
+        crate::queue_input::freeze_pending_messages_and_edits(
+            &mut self.messages,
+            self.edits.values_mut(),
+            "原队列已暂停，请手动重试",
+        );
     }
 
     pub(crate) fn pause(&mut self, reason: &str) {
@@ -401,35 +347,11 @@ impl AntigravityQueue {
         } else {
             reason
         };
-        for msg in &mut self.messages {
-            if msg.direct {
-                continue;
-            }
-            if msg.state.is_empty()
-                || msg.state == "queued"
-                || (msg.state == "paused" && msg.manual_paused)
-            {
-                msg.state = "paused".into();
-                msg.manual_paused = false;
-                msg.reason = effective_reason.to_owned();
-            }
-        }
-        // 多条并发编辑期间发生暂停：同步将进行中的原始消息标为系统暂停（并清除手动暂停标记），
-        // 避免后续提交其中一条清除 self.paused 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
-        for edit in self.edits.values_mut() {
-            if edit.state == "editing"
-                && (edit.original.state.is_empty()
-                    || edit.original.state == "queued"
-                    || (edit.original.state == "paused" && edit.original.manual_paused))
-            {
-                let was_manual = edit.original.manual_paused;
-                edit.original.state = "paused".into();
-                edit.original.manual_paused = false;
-                if was_manual || edit.original.reason.is_empty() {
-                    edit.original.reason = effective_reason.to_owned();
-                }
-            }
-        }
+        crate::queue_input::freeze_pending_messages_and_edits(
+            &mut self.messages,
+            self.edits.values_mut(),
+            effective_reason,
+        );
         self.revision += 1;
     }
 
@@ -603,14 +525,12 @@ impl AntigravityQueue {
         msg
     }
 
-    pub(crate) fn has_unconfirmed_message(&self) -> bool {
-        self.messages
-            .iter()
-            .any(|m| matches!(m.state.as_str(), "sending" | "unknown"))
-    }
-
     pub(crate) fn next_ready(&self) -> Option<QueuedMessage> {
-        if self.paused || self.has_unconfirmed_message() {
+        if self.paused
+            || crate::queue_input::has_unconfirmed_message_state(
+                self.messages.iter().map(|m| m.state.as_str()),
+            )
+        {
             return None;
         }
         // 严格 FIFO：仅跳过正在取回编辑的草稿槽位与隐藏直发保护项，绝不跳过处于 paused 状态的队头消息。
@@ -1329,7 +1249,7 @@ mod tests {
             1
         );
 
-        // 4) recover() 对 direct + sending 转可见 unknown 且不暂停兄弟项；
+        // 4) recover() 对 direct + sending 按 R33-Q26 方案 A 保留 direct=true、标 unknown 并暂停整队；
         // 对尚未进入 sending 的 direct + queued 保护项直接清理，绝不遗留不可见僵尸项。
         let direct_queued_crash = queue
             .enqueue_direct(
@@ -1360,13 +1280,25 @@ mod tests {
             .unwrap();
         queue.mark_sending(&direct_restart.id).unwrap();
         queue.recover();
-        assert!(!queue.paused, "direct 重启恢复不得暂停可见兄弟项");
-        assert_eq!(queue.messages[0].state, "queued");
+        assert!(
+            queue.paused,
+            "R33-Q26 方案 A：direct + sending 重启恢复必须暂停整队"
+        );
+        assert_eq!(queue.messages[0].state, "paused");
+        assert_eq!(
+            queue.messages[0].reason,
+            crate::queue_input::RESTART_PAUSED_REASON
+        );
         assert_eq!(queue.messages[1].state, "unknown");
-        assert!(!queue.messages[1].direct);
+        assert!(
+            queue.messages[1].direct,
+            "R33-Q26 方案 A：direct + sending 重启恢复保留 direct = true 且不被僵尸清理误删"
+        );
         queue.confirm_sent(&direct_restart.id);
 
         // 5) 异步准备遇受限态可原子翻转为可见正常排队项，且冻结原暂停兄弟项并清零整队 paused
+        queue.messages[0].state = "queued".into();
+        queue.messages[0].reason.clear();
         queue.paused = true;
         let direct_promote = queue
             .enqueue_direct(json!({"prompt":"需降级入队","clientUserMessageId":"d4"}), 6)
