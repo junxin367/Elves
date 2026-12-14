@@ -177,6 +177,14 @@ pub(crate) fn empty_queue_snapshot(thread_id: &str, epoch: &str) -> Value {
     })
 }
 
+/// 构造三后端统一的远程队列变更推送事件（方法名与负载结构单一来源）。
+pub(crate) fn queue_changed_event(snapshot: Value) -> Value {
+    json!({
+        "method": "thread/queue/changed",
+        "params": snapshot,
+    })
+}
+
 pub(crate) fn insert_index_for_anchors<T>(
     items: &[T],
     payload: &Value,

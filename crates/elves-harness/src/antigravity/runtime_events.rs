@@ -2081,10 +2081,7 @@ impl Antigravity {
 
     pub(super) async fn queue_changed(&self, thread_id: &str) {
         if let Ok(snapshot) = self.queue(thread_id).await {
-            self.publish(json!({
-                "method": "thread/queue/changed",
-                "params": snapshot,
-            }));
+            self.publish(crate::queue_input::queue_changed_event(snapshot));
         }
     }
 }

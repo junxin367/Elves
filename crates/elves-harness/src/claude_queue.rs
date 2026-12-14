@@ -1050,7 +1050,7 @@ impl Claude {
 
     pub(super) async fn remote_queue_changed(&self, id: &str) {
         if let Ok(snapshot) = self.queue(id).await {
-            self.publish(json!({"method":"thread/queue/changed","params":snapshot}));
+            self.publish(crate::queue_input::queue_changed_event(snapshot));
         }
     }
 

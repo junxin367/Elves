@@ -21,3 +21,4 @@ invalid:
   - 'fn apply_reorder_queued() {}'
   - 'fn image_source() {}'
   - 'fn inline_image_source() {}'
+  - 'fn queue_changed_event() {}'

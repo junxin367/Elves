@@ -1833,7 +1833,7 @@ impl CodexHarness {
         self.projection
             .write()
             .await
-            .push(json!({"method":"thread/queue/changed","params":snapshot}));
+            .push(crate::queue_input::queue_changed_event(snapshot));
     }
 
     async fn drain_queues(self: &Arc<Self>) {
