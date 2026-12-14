@@ -11,6 +11,66 @@ struct SubagentCardMutation<R> {
     output: R,
 }
 
+/// 分发单条 ACP 通知帧：校验服务与当前 runtime 所有权后处理 `session/update` 或放行 `order_barrier`。
+/// 返回 `false` 表示服务已释放或当前 runtime 已失主，由外层调用方决定 `return`（跳过尾段清理）或 `break`（走尾段清理）。
+pub(super) async fn dispatch_runtime_update_frame(
+    weak_updates: &Weak<Antigravity>,
+    tid_updates: &str,
+    update_runtime: &Arc<ActiveRuntime>,
+    frame: Value,
+) -> bool {
+    let Some(service) = weak_updates.upgrade() else {
+        return false;
+    };
+    let current = service.runtimes.lock().await.get(tid_updates).cloned();
+    if !current.is_some_and(|rt| Arc::ptr_eq(&rt, update_runtime)) {
+        return false;
+    }
+    if frame["method"] == "session/update" {
+        let update = &frame["params"]["update"];
+        service.handle_session_update(tid_updates, update).await;
+    } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
+        update_runtime.order.release(barrier_id);
+    }
+    true
+}
+
+/// 将空闲会话切入新一波被动唤醒活跃态，按需失效目标轮次的 `_generationTiming` 并构造 `thread/status/changed` 事件。
+/// 调用方保留各自的冷却前置判断、落盘顺序、`bump_passive_settle_gen` 时机与事件发布时机。
+pub(super) fn enter_passive_active_wave(
+    c: &mut Conversation,
+    thread_id: &str,
+    tid_str: &str,
+    now: u64,
+    turn_idx: Option<usize>,
+) -> Value {
+    // 已终态轮次被被动唤醒继续追加输出时，旧主轮 _generationTiming 不再覆盖后续新增的 outputTokens，
+    // 必须显式失效并同步落盘（每波仅触发一次），防止关停或崩溃重启后旧计时复活导致速度虚高。
+    if let Some(turn) = turn_idx.and_then(|idx| c.turns.get_mut(idx)) {
+        crate::generation_metrics::update_turn(turn, |timing| timing.invalidate());
+    }
+    c.passive_wakeup.on_enter_passive_wave();
+    c.passive_wakeup.turn_id = Some(tid_str.to_owned());
+    c.passive_wakeup.started_at_ms = Some(now);
+    c.passive_wakeup.stop_requested = false;
+    c.passive_wakeup.stop_deadline_ms = None;
+    c.passive_wakeup.recent_stopped_at_ms = None;
+    // 若内存尚未捕获 last_known_tail 且未经历未同步的新受管轮次/回退，
+    // 则以同源规范水位 `(local_transcript_mtime_ms, local_transcript_len)` 作为回退基线，兼顾 WSL 跨时钟场景。
+    c.passive_wakeup.baseline_tail = c
+        .passive_wakeup
+        .effective_baseline(c.local_transcript_mtime_ms, c.local_transcript_len);
+    json!({
+        "method": "thread/status/changed",
+        "params": {
+            "threadId": thread_id,
+            "status": { "type": "active" },
+            "passiveActiveTurnId": tid_str,
+            "passiveStartedAtMs": now,
+        }
+    })
+}
+
 impl Antigravity {
     #[cfg(test)]
     pub(super) fn spawn_runtime_pumps(
@@ -39,33 +99,27 @@ impl Antigravity {
         tokio::spawn(async move {
             let _pump_guard = pump_guard;
             for frame in buffered_updates {
-                let Some(service) = weak_updates.upgrade() else {
+                if !dispatch_runtime_update_frame(
+                    &weak_updates,
+                    &tid_updates,
+                    &update_runtime,
+                    frame,
+                )
+                .await
+                {
                     return;
-                };
-                let current = service.runtimes.lock().await.get(&tid_updates).cloned();
-                if !current.is_some_and(|rt| Arc::ptr_eq(&rt, &update_runtime)) {
-                    return;
-                }
-                if frame["method"] == "session/update" {
-                    let update = &frame["params"]["update"];
-                    service.handle_session_update(&tid_updates, update).await;
-                } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
-                    update_runtime.order.release(barrier_id);
                 }
             }
             while let Some(frame) = channels.updates.recv().await {
-                let Some(service) = weak_updates.upgrade() else {
+                if !dispatch_runtime_update_frame(
+                    &weak_updates,
+                    &tid_updates,
+                    &update_runtime,
+                    frame,
+                )
+                .await
+                {
                     break;
-                };
-                let current = service.runtimes.lock().await.get(&tid_updates).cloned();
-                if !current.is_some_and(|rt| Arc::ptr_eq(&rt, &update_runtime)) {
-                    break;
-                }
-                if frame["method"] == "session/update" {
-                    let update = &frame["params"]["update"];
-                    service.handle_session_update(&tid_updates, update).await;
-                } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
-                    update_runtime.order.release(barrier_id);
                 }
             }
             if let Some(service) = weak_updates.upgrade() {
@@ -357,36 +411,13 @@ impl Antigravity {
                                 }
                             }
                         } else if let Some(tid_str) = turn_id.as_str().filter(|s| !s.is_empty()) {
-                            // 已终态轮次被被动唤醒继续追加输出时，旧主轮 _generationTiming 不再覆盖后续新增的 outputTokens，
-                            // 必须显式失效并同步落盘（每波仅触发一次），防止关停或崩溃重启后旧计时复活导致速度虚高。
-                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| {
-                                timing.invalidate()
-                            });
+                            let ev =
+                                enter_passive_active_wave(c, thread_id, tid_str, now, Some(idx));
                             passive_generation_invalidated = true;
-                            c.passive_wakeup.on_enter_passive_wave();
-                            c.passive_wakeup.turn_id = Some(tid_str.to_owned());
-                            c.passive_wakeup.started_at_ms = Some(now);
-                            c.passive_wakeup.stop_requested = false;
-                            c.passive_wakeup.stop_deadline_ms = None;
-                            c.passive_wakeup.recent_stopped_at_ms = None;
-                            // 若内存尚未捕获 last_known_tail 且未经历未同步的新受管轮次/回退，
-                            // 则以同源规范水位 `(local_transcript_mtime_ms, local_transcript_len)` 作为回退基线，兼顾 WSL 跨时钟场景。
-                            c.passive_wakeup.baseline_tail = c.passive_wakeup.effective_baseline(
-                                c.local_transcript_mtime_ms,
-                                c.local_transcript_len,
-                            );
                             let settle_gen = self.bump_passive_settle_gen(thread_id);
                             passive_settle =
                                 Some((settle_gen, PassiveSettleMode::ActivityWatchdog));
-                            events.push(json!({
-                                "method": "thread/status/changed",
-                                "params": {
-                                    "threadId": thread_id,
-                                    "status": { "type": "active" },
-                                    "passiveActiveTurnId": tid_str,
-                                    "passiveStartedAtMs": now,
-                                }
-                            }));
+                            events.push(ev);
                         }
                     }
                 } else if c.passive_wakeup.stop_requested {
@@ -827,66 +858,11 @@ impl Antigravity {
                             return;
                         }
                     }
-                    let mut wait = watchdog_timeout
+                    let initial_wait = watchdog_timeout
                         .saturating_sub(PASSIVE_USAGE_SETTLE_DELAY + PASSIVE_USAGE_RECHECK_DELAY);
-                    let mut tool_silent_rounds: u32 = 0;
-                    loop {
-                        tokio::time::sleep(wait).await;
-                        wait = watchdog_timeout;
-                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
-                            return;
-                        }
-                        if service
-                            .requests
-                            .lock()
-                            .await
-                            .get(&tid)
-                            .is_some_and(|m| !m.is_empty())
-                        {
-                            continue;
-                        }
-                        let (has_running_tool, has_error_tail) = {
-                            let snap = service.saved.read_snapshot();
-                            snap.conversations
-                                .get(&tid)
-                                .map(|c| {
-                                    let error_tail = c
-                                        .passive_wakeup
-                                        .turn_id()
-                                        .and_then(|pt| {
-                                            c.turns
-                                                .iter()
-                                                .enumerate()
-                                                .rev()
-                                                .find(|(_, t)| t["id"].as_str() == Some(pt))
-                                        })
-                                        .is_some_and(|(idx, t)| {
-                                            turn_ended_with_acp_error_key(t, idx).is_some()
-                                        });
-                                    (c.has_active_passive_tool(), error_tail)
-                                })
-                                .unwrap_or((false, false))
-                        };
-                        let advanced_cursor = service.probe_advanced_idle_tail(&tid).await;
-                        if has_running_tool
-                            && advanced_cursor.is_none()
-                            && !has_error_tail
-                            && tool_silent_rounds < PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS
-                        {
-                            tool_silent_rounds += 1;
-                            continue;
-                        }
-                        service
-                            .settle_passive_active(
-                                &tid,
-                                Some(settle_gen),
-                                true,
-                                advanced_cursor,
-                                false,
-                            )
-                            .await;
-                        return;
-                    }
+                    service
+                        .run_passive_watchdog_loop(&tid, settle_gen, initial_wait, watchdog_timeout)
+                        .await;
                 }
                 PassiveSettleMode::AfterStop(delay) => {
                     tokio::time::sleep(delay).await;
@@ -898,66 +874,78 @@ impl Antigravity {
                         .await;
                 }
                 PassiveSettleMode::ActivityWatchdog => {
-                    let mut tool_silent_rounds: u32 = 0;
-                    loop {
-                        tokio::time::sleep(watchdog_timeout).await;
-                        if !service.passive_settle_gen_matches(&tid, settle_gen) {
-                            return;
-                        }
-                        if service
-                            .requests
-                            .lock()
-                            .await
-                            .get(&tid)
-                            .is_some_and(|m| !m.is_empty())
-                        {
-                            continue;
-                        }
-                        let (has_running_tool, has_error_tail) = {
-                            let snap = service.saved.read_snapshot();
-                            snap.conversations
-                                .get(&tid)
-                                .map(|c| {
-                                    let error_tail = c
-                                        .passive_wakeup
-                                        .turn_id()
-                                        .and_then(|pt| {
-                                            c.turns
-                                                .iter()
-                                                .enumerate()
-                                                .rev()
-                                                .find(|(_, t)| t["id"].as_str() == Some(pt))
-                                        })
-                                        .is_some_and(|(idx, t)| {
-                                            turn_ended_with_acp_error_key(t, idx).is_some()
-                                        });
-                                    (c.has_active_passive_tool(), error_tail)
-                                })
-                                .unwrap_or((false, false))
-                        };
-                        let advanced_cursor = service.probe_advanced_idle_tail(&tid).await;
-                        if has_running_tool
-                            && advanced_cursor.is_none()
-                            && !has_error_tail
-                            && tool_silent_rounds < PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS
-                        {
-                            tool_silent_rounds += 1;
-                            continue;
-                        }
-                        service
-                            .settle_passive_active(
-                                &tid,
-                                Some(settle_gen),
-                                true,
-                                advanced_cursor,
-                                false,
-                            )
-                            .await;
-                        return;
-                    }
+                    service
+                        .run_passive_watchdog_loop(
+                            &tid,
+                            settle_gen,
+                            watchdog_timeout,
+                            watchdog_timeout,
+                        )
+                        .await;
                 }
             }
         });
+    }
+
+    pub(super) async fn run_passive_watchdog_loop(
+        &self,
+        tid: &str,
+        settle_gen: u64,
+        initial_wait: Duration,
+        watchdog_timeout: Duration,
+    ) {
+        let mut wait = initial_wait;
+        let mut tool_silent_rounds: u32 = 0;
+        loop {
+            tokio::time::sleep(wait).await;
+            wait = watchdog_timeout;
+            if !self.passive_settle_gen_matches(tid, settle_gen) {
+                return;
+            }
+            if self
+                .requests
+                .lock()
+                .await
+                .get(tid)
+                .is_some_and(|m| !m.is_empty())
+            {
+                continue;
+            }
+            let (has_running_tool, has_error_tail) = {
+                let snap = self.saved.read_snapshot();
+                snap.conversations
+                    .get(tid)
+                    .map(|c| {
+                        let error_tail = c
+                            .passive_wakeup
+                            .turn_id()
+                            .and_then(|pt| {
+                                c.turns
+                                    .iter()
+                                    .enumerate()
+                                    .rev()
+                                    .find(|(_, t)| t["id"].as_str() == Some(pt))
+                            })
+                            .is_some_and(|(idx, t)| {
+                                turn_ended_with_acp_error_key(t, idx).is_some()
+                            });
+                        (c.has_active_passive_tool(), error_tail)
+                    })
+                    .unwrap_or((false, false))
+            };
+            let advanced_cursor = self.probe_advanced_idle_tail(tid).await;
+            if has_running_tool
+                && advanced_cursor.is_none()
+                && !has_error_tail
+                && tool_silent_rounds < PASSIVE_TOOL_WATCHDOG_MAX_EXTENSIONS
+            {
+                tool_silent_rounds += 1;
+                continue;
+            }
+            self.settle_passive_active(tid, Some(settle_gen), true, advanced_cursor, false)
+                .await;
+            return;
+        }
     }
 
     pub(super) async fn settle_passive_active(
@@ -1825,22 +1813,12 @@ impl Antigravity {
                         if !c.passive_wakeup.in_post_stop_cooldown(fresh_now)
                             && let Some(tid_str) = turn_id.as_deref().filter(|s| !s.is_empty())
                         {
-                            if let Some(turn) =
-                                c.turns.rfind_mut(|t| t["id"].as_str() == Some(tid_str))
-                            {
-                                crate::generation_metrics::update_turn(turn, |timing| {
-                                    timing.invalidate()
-                                });
-                            }
-                            c.passive_wakeup.on_enter_passive_wave();
-                            c.passive_wakeup.turn_id = Some(tid_str.to_owned());
-                            c.passive_wakeup.started_at_ms = Some(fresh_now);
-                            c.passive_wakeup.stop_requested = false;
-                            c.passive_wakeup.stop_deadline_ms = None;
-                            c.passive_wakeup.recent_stopped_at_ms = None;
-                            c.passive_wakeup.baseline_tail = c.passive_wakeup.effective_baseline(
-                                c.local_transcript_mtime_ms,
-                                c.local_transcript_len,
+                            let turn_idx = c
+                                .turns
+                                .iter()
+                                .rposition(|t| t["id"].as_str() == Some(tid_str));
+                            let ev = enter_passive_active_wave(
+                                c, thread_id, tid_str, fresh_now, turn_idx,
                             );
                             if self.is_accepting()
                                 && let Ok(_gate) = self.lifecycle_gate.try_read()
@@ -1848,15 +1826,6 @@ impl Antigravity {
                                 let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
                             }
                             let settle_gen = self.bump_passive_settle_gen(thread_id);
-                            let ev = json!({
-                                "method": "thread/status/changed",
-                                "params": {
-                                    "threadId": thread_id,
-                                    "status": { "type": "active" },
-                                    "passiveActiveTurnId": tid_str,
-                                    "passiveStartedAtMs": fresh_now,
-                                }
-                            });
                             saved.publish_now();
                             self.publish(ev);
                             Some(settle_gen)
@@ -1944,6 +1913,21 @@ impl Antigravity {
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
         // 若 Agent 经 `$/cancel_request` 主动取消被动唤醒中的待处理请求（非用户手动停止），
         // 在移除请求前先原子递增 passive_settle_gen 并重挂看门狗，防止旧周期看门狗趁 requests 变空瞬间误判空闲。
+        self.remove_pending_request_and_rearm_passive_watchdog(thread_id, id)
+            .await;
+        self.publish(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":id}}));
+        self.requests_changed(thread_id).await;
+        Ok(())
+    }
+
+    /// 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
+    /// 在移除待处理审批/问答请求之前先原子递增未停止被动唤醒的 `passive_settle_gen`，
+    /// 释放锁后再重挂看门狗，防止旧周期看门狗趁 `requests` 变空误判空闲。
+    pub(super) async fn remove_pending_request_and_rearm_passive_watchdog(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+    ) {
         let passive_gen = {
             let saved = self.saved.lock().await;
             let next_gen = saved.conversations.get(thread_id).and_then(|conv| {
@@ -1953,16 +1937,13 @@ impl Antigravity {
                     .then(|| self.bump_passive_settle_gen(thread_id))
             });
             if let Some(requests) = self.requests.lock().await.get_mut(thread_id) {
-                requests.remove(id);
+                requests.remove(request_id);
             }
             next_gen
         };
         if let Some(settle_gen) = passive_gen {
             self.spawn_passive_settle(thread_id, settle_gen, PassiveSettleMode::ActivityWatchdog);
         }
-        self.publish(json!({"method":"serverRequest/resolved","params":{"threadId":thread_id,"requestId":id}}));
-        self.requests_changed(thread_id).await;
-        Ok(())
     }
 
     pub(super) async fn expire_runtime_requests(

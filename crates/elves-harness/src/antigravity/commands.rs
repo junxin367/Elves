@@ -1487,14 +1487,7 @@ impl Antigravity {
             .client
             .session_cancel(&runtime.native_session_id)
             .await
-            .map_err(|failure| {
-                let mut error =
-                    ApiError::new(503, format!("Antigravity 停止请求发送失败：{failure}"));
-                error.outcome_unknown = failure
-                    .downcast_ref::<crate::service_transport::DispatchFailure>()
-                    .is_some_and(|dispatch| dispatch.dispatched);
-                error
-            })?;
+            .map_err(|failure| map_dispatch_api_error("Antigravity 停止请求发送失败", failure))?;
         let mut passive_stop_gen = None;
         {
             let mut saved = self.saved.lock().await;
@@ -1590,31 +1583,11 @@ impl Antigravity {
         rt.client
             .respond_result(pending.rpc_id.clone(), reply)
             .await
-            .map_err(|failure| {
-                let mut error = ApiError::new(503, format!("Antigravity 答复未确认：{failure}"));
-                error.outcome_unknown = failure
-                    .downcast_ref::<crate::service_transport::DispatchFailure>()
-                    .is_some_and(|dispatch| dispatch.dispatched);
-                anyhow::Error::from(error)
-            })?;
+            .map_err(|failure| map_dispatch_api_error("Antigravity 答复未确认", failure))?;
         // 严格遵守全局锁序 `saved -> requests / passive_settle_gen`：
         // 在移除待审批请求与持久化问答项之前先刷新 passive_settle_gen，防止旧看门狗在中间窗口趁 requests 为空误判空闲。
-        let passive_gen = {
-            let saved = self.saved.lock().await;
-            let next_gen = saved.conversations.get(id).and_then(|conv| {
-                (conv.active_turn_id.is_none()
-                    && conv.passive_wakeup.is_active()
-                    && !conv.passive_wakeup.stop_requested)
-                    .then(|| self.bump_passive_settle_gen(id))
-            });
-            if let Some(requests) = self.requests.lock().await.get_mut(id) {
-                requests.remove(req_id);
-            }
-            next_gen
-        };
-        if let Some(settle_gen) = passive_gen {
-            self.spawn_passive_settle(id, settle_gen, PassiveSettleMode::ActivityWatchdog);
-        }
+        self.remove_pending_request_and_rearm_passive_watchdog(id, req_id)
+            .await;
         if let Some(answers) = question_answers {
             self.persist_question_answers_item(id, req_id, &pending, answers)
                 .await;
@@ -1859,6 +1832,14 @@ fn is_pre_commit_409(holds_thread_guard: bool, err: &anyhow::Error) -> bool {
         && err
             .downcast_ref::<ApiError>()
             .is_some_and(|e| e.status_code() == 409 && !e.outcome_unknown)
+}
+
+pub(super) fn map_dispatch_api_error(prefix: &str, failure: anyhow::Error) -> ApiError {
+    let mut error = ApiError::new(503, format!("{prefix}：{failure}"));
+    error.outcome_unknown = failure
+        .downcast_ref::<crate::service_transport::DispatchFailure>()
+        .is_some_and(|dispatch| dispatch.dispatched);
+    error
 }
 
 fn is_open_unanswered_ask_question(item: &Value) -> bool {

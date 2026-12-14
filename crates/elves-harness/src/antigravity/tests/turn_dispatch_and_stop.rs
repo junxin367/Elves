@@ -1315,3 +1315,67 @@ async fn build_queued_steering_fallback_response_matrix() {
         );
     }
 }
+
+#[tokio::test]
+async fn map_dispatch_api_error_matrix() {
+    let make_dispatched_err = || async {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let dropper = tokio::spawn(async move {
+            let _frame = receiver.recv().await;
+        });
+        let err = crate::service_transport::guarded_write(
+            &sender,
+            vec![b'\n'],
+            None,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        let _ = dropper.await;
+        err
+    };
+
+    let cases = [
+        (
+            "Antigravity 停止请求发送失败",
+            anyhow::Error::from(crate::service_transport::DispatchFailure::unwritten(
+                "pipe closed",
+            )),
+            "Antigravity 停止请求发送失败：pipe closed",
+            false,
+        ),
+        (
+            "Antigravity 停止请求发送失败",
+            make_dispatched_err().await,
+            "Antigravity 停止请求发送失败：Codex 请求已派发，写入连接已关闭",
+            true,
+        ),
+        (
+            "Antigravity 答复未确认",
+            anyhow::Error::from(crate::service_transport::DispatchFailure::unwritten(
+                "write rejected",
+            )),
+            "Antigravity 答复未确认：write rejected",
+            false,
+        ),
+        (
+            "Antigravity 答复未确认",
+            make_dispatched_err().await,
+            "Antigravity 答复未确认：Codex 请求已派发，写入连接已关闭",
+            true,
+        ),
+        (
+            "Antigravity 答复未确认",
+            anyhow::anyhow!("plain transport error"),
+            "Antigravity 答复未确认：plain transport error",
+            false,
+        ),
+    ];
+
+    for (prefix, failure, expected_msg, expected_unknown) in cases {
+        let mapped = commands::map_dispatch_api_error(prefix, failure);
+        assert_eq!(mapped.status_code(), 503);
+        assert_eq!(mapped.outcome_unknown, expected_unknown);
+        assert_eq!(mapped.to_string(), expected_msg);
+    }
+}

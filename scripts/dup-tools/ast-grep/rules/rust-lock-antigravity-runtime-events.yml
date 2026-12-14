@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(apply_subagent_card_updates_and_persist)$
+    regex: ^(apply_subagent_card_updates_and_persist|dispatch_runtime_update_frame|enter_passive_active_wave|remove_pending_request_and_rearm_passive_watchdog|run_passive_watchdog_loop)$
