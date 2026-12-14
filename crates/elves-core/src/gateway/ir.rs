@@ -213,6 +213,37 @@ pub enum IrPart {
     Citation(IrCitation),
 }
 
+/// 提取非空白 `IrPart::Text` 并以换行符拼接（过滤仅空白文本与其他分片类型）。
+pub fn join_non_empty_text_parts(parts: &[IrPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            IrPart::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 提取工具结果中的全部文本分片并以换行符拼接（忽略图片与文档分片）。
+pub fn join_tool_result_text(content: &[IrToolResultContent]) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            IrToolResultContent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 从 `image_url` JSON 字段中提取 URL 字符串（兼容直接字符串与 `{"url": "..."}` 对象）。
+pub fn extract_image_url_value(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .or_else(|| value.get("url").and_then(Value::as_str))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSystemBlock {
     pub text: String,
@@ -2935,5 +2966,98 @@ mod tests {
             catalog.entry(&tools[1].name).unwrap().namespace.as_deref(),
             Some("mcp__beta")
         );
+    }
+
+    #[test]
+    fn join_non_empty_text_parts_filters_whitespace_and_non_text() {
+        assert_eq!(join_non_empty_text_parts(&[]), "");
+
+        let only_blank_and_non_text = vec![
+            IrPart::Text {
+                text: String::new(),
+                cache_control: None,
+            },
+            IrPart::Text {
+                text: "  \t\n ".to_string(),
+                cache_control: None,
+            },
+            IrPart::Thinking {
+                text: "hidden thought".to_string(),
+                signature: None,
+                redacted_data: None,
+                sealed_responses_content: None,
+            },
+            IrPart::Image {
+                source: ImageSource::Url("https://example.com/a.png".to_string()),
+                cache_control: None,
+            },
+        ];
+        assert_eq!(join_non_empty_text_parts(&only_blank_and_non_text), "");
+
+        let mixed = vec![
+            IrPart::Text {
+                text: "  first  ".to_string(),
+                cache_control: None,
+            },
+            IrPart::Text {
+                text: "   ".to_string(),
+                cache_control: None,
+            },
+            IrPart::ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: "{}".to_string(),
+                thought_signature: None,
+            },
+            IrPart::Text {
+                text: "second".to_string(),
+                cache_control: None,
+            },
+        ];
+        assert_eq!(join_non_empty_text_parts(&mixed), "  first  \nsecond");
+    }
+
+    #[test]
+    fn join_tool_result_text_joins_text_entries_and_ignores_rich_content() {
+        assert_eq!(join_tool_result_text(&[]), "");
+
+        let rich_only = vec![
+            IrToolResultContent::Image(ImageSource::Url("https://example.com/img.png".to_string())),
+            IrToolResultContent::Document {
+                source: DocumentSource::Url("https://example.com/doc.pdf".to_string()),
+                filename: Some("doc.pdf".to_string()),
+            },
+        ];
+        assert_eq!(join_tool_result_text(&rich_only), "");
+
+        let mixed = vec![
+            IrToolResultContent::Text("line 1".to_string()),
+            IrToolResultContent::Image(ImageSource::Url("https://example.com/img.png".to_string())),
+            IrToolResultContent::Text(String::new()),
+            IrToolResultContent::Text("  line 2  ".to_string()),
+        ];
+        assert_eq!(join_tool_result_text(&mixed), "line 1\n\n  line 2  ");
+    }
+
+    #[test]
+    fn extract_image_url_value_handles_string_object_and_missing_url() {
+        assert_eq!(
+            extract_image_url_value(&json!("https://example.com/a.png")),
+            Some("https://example.com/a.png")
+        );
+        assert_eq!(
+            extract_image_url_value(&json!({
+                "url": "data:image/png;base64,AAA",
+                "detail": "high"
+            })),
+            Some("data:image/png;base64,AAA")
+        );
+        assert_eq!(extract_image_url_value(&json!("")), Some(""));
+        assert_eq!(extract_image_url_value(&json!({"url": ""})), Some(""));
+        assert_eq!(extract_image_url_value(&json!({})), None);
+        assert_eq!(extract_image_url_value(&json!({"url": 123})), None);
+        assert_eq!(extract_image_url_value(&json!({"url": null})), None);
+        assert_eq!(extract_image_url_value(&json!(null)), None);
+        assert_eq!(extract_image_url_value(&json!(42)), None);
     }
 }

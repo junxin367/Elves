@@ -13,8 +13,8 @@ use crate::gateway::ir::{
     DocumentSource, ImageSource, IrEvent, IrPart, IrRequest, IrResponse, IrResponseFormat, IrRole,
     IrStopReason, IrToolChoice, IrToolResultContent, IrUsage, default_thinking_budget_for_effort,
     generate_id, is_gemini_3_pro_without_medium, is_gemini_4_xhigh_model,
-    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
-    remember_gemini_thought_signature,
+    join_non_empty_text_parts, join_tool_result_text, lookup_gemini_thought_signature,
+    normalized_model_slug, parse_tool_args_object, remember_gemini_thought_signature,
 };
 
 const SKIP_THOUGHT_SIG_VALIDATOR: &str = "skip_thought_signature_validator";
@@ -91,15 +91,7 @@ fn encode_gemini_contents(req: &IrRequest) -> Vec<Value> {
     for msg in &req.messages {
         match msg.role {
             IrRole::System | IrRole::Developer => {
-                let text = msg
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        IrPart::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = join_non_empty_text_parts(&msg.parts);
                 if !text.is_empty() {
                     push_gemini_turn(
                         &mut raw_turns,
@@ -227,14 +219,7 @@ fn encode_gemini_user_or_tool_turn(
                     .filter(|n| !n.is_empty())
                     .or_else(|| call_names.get(tool_call_id).cloned())
                     .unwrap_or_else(|| "tool".to_string());
-                let text = content
-                    .iter()
-                    .filter_map(|c| match c {
-                        IrToolResultContent::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = join_tool_result_text(content);
                 let response_obj = match serde_json::from_str::<Value>(&text) {
                     Ok(Value::Object(m)) => Value::Object(m),
                     _ => json!({"result": text}),
@@ -410,6 +395,28 @@ fn push_gemini_turn(
     turns.push((kind, parts));
 }
 
+/// 将尚未配对的挂起 `functionCall` 冲刷为中断占位的 `functionResponse` 轮次。
+fn flush_interrupted_pending_calls(
+    out: &mut Vec<(GeminiTurnKind, Vec<Value>)>,
+    pending_calls: &mut Vec<(String, String)>,
+) {
+    if !pending_calls.is_empty() {
+        let stub_resps = pending_calls
+            .drain(..)
+            .map(|(id, name)| {
+                json!({
+                    "functionResponse": {
+                        "id": id,
+                        "name": name,
+                        "response": {"error": "Tool call was interrupted."}
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        push_gemini_turn(out, GeminiTurnKind::UserFunctionResponse, stub_resps);
+    }
+}
+
 /// 校验并修复 Gemini 轮次序列：
 /// 1. `functionCall` 后必紧跟匹配数量/名称的 `functionResponse` 独立 user turn；
 /// 2. 孤立 `functionResponse` 降级为普通用户文本，避免 400；
@@ -423,21 +430,7 @@ fn repair_gemini_turns(
     for (kind, parts) in raw {
         match kind {
             GeminiTurnKind::Model => {
-                if !pending_calls.is_empty() {
-                    let stub_resps = pending_calls
-                        .drain(..)
-                        .map(|(id, name)| {
-                            json!({
-                                "functionResponse": {
-                                    "id": id,
-                                    "name": name,
-                                    "response": {"error": "Tool call was interrupted."}
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    push_gemini_turn(&mut out, GeminiTurnKind::UserFunctionResponse, stub_resps);
-                }
+                flush_interrupted_pending_calls(&mut out, &mut pending_calls);
                 for p in &parts {
                     if let Some(fc) = p.get("functionCall") {
                         let id = fc
@@ -509,41 +502,13 @@ fn repair_gemini_turns(
                 push_gemini_turn(&mut out, GeminiTurnKind::UserFunctionResponse, matched);
             }
             GeminiTurnKind::UserText => {
-                if !pending_calls.is_empty() {
-                    let stub_resps = pending_calls
-                        .drain(..)
-                        .map(|(id, name)| {
-                            json!({
-                                "functionResponse": {
-                                    "id": id,
-                                    "name": name,
-                                    "response": {"error": "Tool call was interrupted."}
-                                }
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    push_gemini_turn(&mut out, GeminiTurnKind::UserFunctionResponse, stub_resps);
-                }
+                flush_interrupted_pending_calls(&mut out, &mut pending_calls);
                 push_gemini_turn(&mut out, GeminiTurnKind::UserText, parts);
             }
         }
     }
 
-    if !pending_calls.is_empty() {
-        let stub_resps = pending_calls
-            .drain(..)
-            .map(|(id, name)| {
-                json!({
-                    "functionResponse": {
-                        "id": id,
-                        "name": name,
-                        "response": {"error": "Tool call was interrupted."}
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        push_gemini_turn(&mut out, GeminiTurnKind::UserFunctionResponse, stub_resps);
-    }
+    flush_interrupted_pending_calls(&mut out, &mut pending_calls);
 
     if out.is_empty() {
         out.push((GeminiTurnKind::UserText, vec![json!({"text": "Continue."})]));
@@ -911,6 +876,21 @@ fn map_gemini_type(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// 判断 Gemini 响应或流式块载荷中是否存在包含非空白 `finishReason` 的候选结果。
+pub fn payload_has_finish_reason(value: &Value) -> bool {
+    value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|candidates| {
+            candidates.iter().any(|candidate| {
+                candidate
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| !reason.trim().is_empty())
+            })
+        })
+}
+
 /// 解码非流式 Gemini `generateContent` JSON 响应到统一 IR。
 pub fn decode_response(value: &Value, default_model: &str) -> anyhow::Result<IrResponse> {
     let model = value
@@ -1229,5 +1209,77 @@ impl GeminiStreamDecoder {
             stop_reason,
             usage: self.last_usage.clone(),
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_interrupted_pending_calls_drains_and_appends_stub_responses() {
+        let mut out: Vec<(GeminiTurnKind, Vec<Value>)> = Vec::new();
+        let mut pending: Vec<(String, String)> = Vec::new();
+        flush_interrupted_pending_calls(&mut out, &mut pending);
+        assert!(out.is_empty());
+
+        pending.push(("call_1".to_string(), "read_file".to_string()));
+        pending.push(("call_2".to_string(), "list_dir".to_string()));
+        flush_interrupted_pending_calls(&mut out, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, GeminiTurnKind::UserFunctionResponse);
+        assert_eq!(
+            out[0].1,
+            vec![
+                json!({
+                    "functionResponse": {
+                        "id": "call_1",
+                        "name": "read_file",
+                        "response": {"error": "Tool call was interrupted."}
+                    }
+                }),
+                json!({
+                    "functionResponse": {
+                        "id": "call_2",
+                        "name": "list_dir",
+                        "response": {"error": "Tool call was interrupted."}
+                    }
+                }),
+            ]
+        );
+
+        // 若末尾已是 UserFunctionResponse 轮次，通过 push_gemini_turn 合并到同一轮次。
+        pending.push(("call_3".to_string(), "grep".to_string()));
+        flush_interrupted_pending_calls(&mut out, &mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.len(), 3);
+        assert_eq!(out[0].1[2]["functionResponse"]["id"], "call_3");
+    }
+
+    #[test]
+    fn payload_has_finish_reason_detects_non_empty_candidate_finish_reason() {
+        assert!(!payload_has_finish_reason(&json!({})));
+        assert!(!payload_has_finish_reason(&json!({"candidates": null})));
+        assert!(!payload_has_finish_reason(&json!({"candidates": []})));
+        assert!(!payload_has_finish_reason(&json!({
+            "candidates": [
+                {"content": {"parts": [{"text": "partial"}]}},
+                {"finishReason": null},
+                {"finishReason": 1},
+                {"finishReason": ""},
+                {"finishReason": "   \t\n"}
+            ]
+        })));
+        assert!(payload_has_finish_reason(&json!({
+            "candidates": [
+                {"finishReason": "  "},
+                {"finishReason": "STOP"}
+            ]
+        })));
+        assert!(payload_has_finish_reason(&json!({
+            "candidates": [{"finishReason": "MAX_TOKENS"}]
+        })));
     }
 }

@@ -14,10 +14,10 @@ use crate::gateway::ir::{
     ChatReasoningStyle, DocumentSource, ImageSource, IrEvent, IrMessage, IrPart, IrRequest,
     IrResponse, IrResponseFormat, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice,
     IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
-    clamp_reasoning_effort_for_model, format_sse_frame, generate_id, infer_chat_reasoning_style,
-    is_deepseek_model, is_glm_model, is_kimi_model, is_mimo_model, is_minimax_model,
-    is_openai_reasoning_model, is_openai_responses_family, is_qwen_model,
-    lookup_gemini_thought_signature, normalize_tool_arguments_json,
+    clamp_reasoning_effort_for_model, extract_image_url_value, format_sse_frame, generate_id,
+    infer_chat_reasoning_style, is_deepseek_model, is_glm_model, is_kimi_model, is_mimo_model,
+    is_minimax_model, is_openai_reasoning_model, is_openai_responses_family, is_qwen_model,
+    join_non_empty_text_parts, lookup_gemini_thought_signature, normalize_tool_arguments_json,
     remember_gemini_thought_signature, safe_openai_call_id, supports_chat_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
@@ -445,9 +445,7 @@ fn decode_content_parts(content: Option<&Value>) -> Vec<IrPart> {
                         }
                     }
                     "image_url" => {
-                        let url = item.get("image_url").and_then(|v| {
-                            v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
-                        });
+                        let url = item.get("image_url").and_then(extract_image_url_value);
                         if let Some(url) = url {
                             parts.push(IrPart::Image {
                                 source: ImageSource::from_url_or_data_uri(url),
@@ -486,9 +484,7 @@ fn decode_tool_content(content: Option<&Value>) -> Vec<IrToolResultContent> {
                         }
                     }
                     "image_url" => {
-                        if let Some(url) = item.get("image_url").and_then(|v| {
-                            v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
-                        }) {
+                        if let Some(url) = item.get("image_url").and_then(extract_image_url_value) {
                             out.push(IrToolResultContent::Image(
                                 ImageSource::from_url_or_data_uri(url),
                             ));
@@ -538,15 +534,7 @@ pub fn encode_request(req: &IrRequest) -> Value {
         match msg.role {
             IrRole::System | IrRole::Developer => {
                 flush_user_blocks(&mut raw_messages, &mut pending_tool_attachments);
-                let text = msg
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        IrPart::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = join_non_empty_text_parts(&msg.parts);
                 if !text.is_empty() {
                     // 严格 Chat 上游（DeepSeek/GLM/vLLM）拒绝对话中途出现 `role: "system"`，统一包装为 user `<system-reminder>`。
                     raw_messages.push(json!({

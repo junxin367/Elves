@@ -1,0 +1,13 @@
+id: rust-lock-gateway-anthropic
+valid:
+  - 'fn decode(block: &serde_json::Value) { let _ = decode_anthropic_thinking_block(block); }'
+  - 'fn decode_tool(block: &serde_json::Value) { let _ = decode_anthropic_tool_use_block(block); }'
+  - 'fn has_tool_use(blocks: &[serde_json::Value]) -> bool { blocks.iter().any(is_anthropic_tool_use_block) }'
+  - 'fn decode_anthropic_thinking_block_helper() {}'
+invalid:
+  - 'fn decode_anthropic_thinking_block(block: &Value) -> IrPart { todo!() }'
+  - 'pub fn decode_anthropic_thinking_block(block: &Value) -> IrPart { todo!() }'
+  - 'fn decode_anthropic_tool_use_block(block: &Value) -> IrPart { todo!() }'
+  - 'pub(crate) fn decode_anthropic_tool_use_block(block: &Value) -> IrPart { todo!() }'
+  - 'fn is_anthropic_tool_use_block(block: &Value) -> bool { false }'
+  - 'fn outer() { fn is_anthropic_tool_use_block(block: &Value) -> bool { false } }'

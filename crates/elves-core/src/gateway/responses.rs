@@ -18,10 +18,10 @@ use crate::gateway::ir::{
     build_web_search_fallback_arguments, clamp_reasoning_effort_for_model,
     combine_namespace_description, decode_server_content_envelope,
     decode_thinking_signature_envelope, encode_server_content_envelope,
-    encode_thinking_signature_envelope, format_sse_frame, generate_id, is_builtin_proxy_tool_type,
-    is_local_encrypted_content, is_openai_reasoning_model, is_web_search_tool_type,
-    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
-    safe_openai_call_id,
+    encode_thinking_signature_envelope, extract_image_url_value, format_sse_frame, generate_id,
+    is_builtin_proxy_tool_type, is_local_encrypted_content, is_openai_reasoning_model,
+    is_web_search_tool_type, join_tool_result_text, lookup_gemini_thought_signature,
+    normalized_model_slug, parse_tool_args_object, safe_openai_call_id,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -759,7 +759,7 @@ fn decode_responses_input_image(
 ) -> anyhow::Result<Option<ImageSource>> {
     let url = item
         .get("image_url")
-        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .and_then(extract_image_url_value)
         .or_else(|| item.get("url").and_then(Value::as_str));
     if let Some(url) = url.filter(|s| !s.trim().is_empty()) {
         return Ok(Some(ImageSource::from_url_or_data_uri(url)));
@@ -1531,15 +1531,7 @@ fn encode_tool_result_item(tool_call_id: &str, content: &[IrToolResultContent]) 
         )
     });
     let output = if !has_rich {
-        let text = content
-            .iter()
-            .filter_map(|c| match c {
-                IrToolResultContent::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        Value::String(text)
+        Value::String(join_tool_result_text(content))
     } else {
         Value::Array(
             content

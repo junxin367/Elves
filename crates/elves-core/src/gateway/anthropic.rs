@@ -20,9 +20,10 @@ use crate::gateway::ir::{
     default_anthropic_max_tokens, default_anthropic_reasoning_effort,
     default_thinking_budget_for_effort, format_sse_frame, generate_id,
     is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model, is_kimi_model,
-    is_swe_model, is_web_search_tool_type, parse_tool_args_object,
-    resolve_replayable_anthropic_signature, restore_anthropic_call_id, safe_anthropic_call_id,
-    supports_anthropic_adaptive_thinking, supports_anthropic_reasoning_effort,
+    is_swe_model, is_web_search_tool_type, join_non_empty_text_parts, join_tool_result_text,
+    parse_tool_args_object, resolve_replayable_anthropic_signature, restore_anthropic_call_id,
+    safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
+    supports_anthropic_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -373,21 +374,7 @@ fn decode_anthropic_content(content: Option<&Value>) -> Vec<IrPart> {
                         }
                     }
                     "thinking" => {
-                        let text = block
-                            .get("thinking")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let signature = block
-                            .get("signature")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        parts.push(IrPart::Thinking {
-                            text,
-                            signature,
-                            redacted_data: None,
-                            sealed_responses_content: None,
-                        });
+                        parts.push(decode_anthropic_thinking_block(block));
                     }
                     "redacted_thinking" => {
                         let data = block
@@ -402,23 +389,7 @@ fn decode_anthropic_content(content: Option<&Value>) -> Vec<IrPart> {
                         });
                     }
                     "tool_use" => {
-                        let raw_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                        let id = restore_anthropic_call_id(raw_id);
-                        let name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let arguments = block
-                            .get("input")
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "{}".to_string());
-                        parts.push(IrPart::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                            thought_signature: None,
-                        });
+                        parts.push(decode_anthropic_tool_use_block(block));
                     }
                     "tool_result" => {
                         let raw_id = block
@@ -449,6 +420,51 @@ fn decode_anthropic_content(content: Option<&Value>) -> Vec<IrPart> {
         _ => {}
     }
     parts
+}
+
+/// 将 Anthropic `thinking` 内容块解码为 `IrPart::Thinking`（请求历史与非流式响应共用）。
+pub fn decode_anthropic_thinking_block(block: &Value) -> IrPart {
+    let text = block
+        .get("thinking")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let signature = block
+        .get("signature")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    IrPart::Thinking {
+        text,
+        signature,
+        redacted_data: None,
+        sealed_responses_content: None,
+    }
+}
+
+/// 将 Anthropic `tool_use` 内容块解码为 `IrPart::ToolCall`（请求历史与非流式响应共用）。
+pub fn decode_anthropic_tool_use_block(block: &Value) -> IrPart {
+    let raw_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+    let id = restore_anthropic_call_id(raw_id);
+    let name = block
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let arguments = block
+        .get("input")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    IrPart::ToolCall {
+        id,
+        name,
+        arguments,
+        thought_signature: None,
+    }
+}
+
+/// 判断 Anthropic 内容块是否为 `tool_use` 块。
+pub fn is_anthropic_tool_use_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("tool_use")
 }
 
 fn decode_tool_result_blocks(content: Option<&Value>) -> Vec<IrToolResultContent> {
@@ -604,15 +620,7 @@ fn encode_anthropic_messages(
         let mut blocks = Vec::new();
 
         if is_mid_system {
-            let text = msg
-                .parts
-                .iter()
-                .filter_map(|p| match p {
-                    IrPart::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = join_non_empty_text_parts(&msg.parts);
             if !text.is_empty() {
                 blocks.push(json!({
                     "type": "text",
@@ -836,9 +844,7 @@ fn normalize_anthropic_messages(
 
     // Claude 4.6/4.7/5+ 拒绝末尾纯文本 assistant prefill（返回 400）：若末尾是无 tool_use 的 assistant，补 user Continue。
     if let Some((last_role, last_blocks)) = encoded_messages.last() {
-        let has_tool_use = last_blocks
-            .iter()
-            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+        let has_tool_use = last_blocks.iter().any(is_anthropic_tool_use_block);
         if last_role == "assistant" && !has_tool_use {
             encoded_messages.push((
                 "user".to_string(),
@@ -1206,7 +1212,7 @@ fn pair_anthropic_tool_blocks(messages: Vec<(String, Vec<Value>)>) -> Vec<(Strin
         if role == "assistant" {
             let expected_ids: Vec<String> = blocks
                 .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter(|b| is_anthropic_tool_use_block(b))
                 .filter_map(|b| b.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
                 .collect();
             out.push((role.clone(), blocks.clone()));
@@ -1582,15 +1588,7 @@ fn encode_tool_result_content(content: &[IrToolResultContent]) -> anyhow::Result
         )
     });
     if !has_rich {
-        let text = content
-            .iter()
-            .filter_map(|c| match c {
-                IrToolResultContent::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(Value::String(text));
+        return Ok(Value::String(join_tool_result_text(content)));
     }
     let mut blocks = Vec::new();
     for c in content {
@@ -1651,21 +1649,7 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                     }
                 }
                 Some("thinking") => {
-                    let text = block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let signature = block
-                        .get("signature")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    parts.push(IrPart::Thinking {
-                        text,
-                        signature,
-                        redacted_data: None,
-                        sealed_responses_content: None,
-                    });
+                    parts.push(decode_anthropic_thinking_block(block));
                 }
                 Some("redacted_thinking") => {
                     if let Some(data) = block.get("data").and_then(Value::as_str) {
@@ -1679,23 +1663,7 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                 }
                 Some("tool_use") => {
                     has_tool_use = true;
-                    let raw_id = block.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let tc_id = restore_anthropic_call_id(raw_id);
-                    let name = block
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let arguments = block
-                        .get("input")
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "{}".to_string());
-                    parts.push(IrPart::ToolCall {
-                        id: tc_id,
-                        name,
-                        arguments,
-                        thought_signature: None,
-                    });
+                    parts.push(decode_anthropic_tool_use_block(block));
                 }
                 Some(other) if other == "server_tool_use" || other.ends_with("_tool_result") => {
                     parts.push(IrPart::ServerContent { raw: block.clone() });
@@ -2533,5 +2501,101 @@ impl AnthropicStreamEncoder {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_anthropic_thinking_block_extracts_text_signature_and_defaults() {
+        assert_eq!(
+            decode_anthropic_thinking_block(&json!({
+                "type": "thinking",
+                "thinking": "step by step",
+                "signature": "sig-123"
+            })),
+            IrPart::Thinking {
+                text: "step by step".to_string(),
+                signature: Some("sig-123".to_string()),
+                redacted_data: None,
+                sealed_responses_content: None,
+            }
+        );
+
+        assert_eq!(
+            decode_anthropic_thinking_block(&json!({
+                "type": "thinking",
+                "thinking": 42,
+                "signature": null
+            })),
+            IrPart::Thinking {
+                text: String::new(),
+                signature: None,
+                redacted_data: None,
+                sealed_responses_content: None,
+            }
+        );
+    }
+
+    #[test]
+    fn decode_anthropic_tool_use_block_restores_id_and_defaults_missing_input() {
+        let encoded_id = safe_anthropic_call_id("call:alpha/1");
+        assert_eq!(
+            decode_anthropic_tool_use_block(&json!({
+                "type": "tool_use",
+                "id": encoded_id,
+                "name": "read_file",
+                "input": {"path": "README.md"}
+            })),
+            IrPart::ToolCall {
+                id: "call:alpha/1".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"README.md"}"#.to_string(),
+                thought_signature: None,
+            }
+        );
+
+        assert_eq!(
+            decode_anthropic_tool_use_block(&json!({"type": "tool_use"})),
+            IrPart::ToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: "{}".to_string(),
+                thought_signature: None,
+            }
+        );
+
+        // decode_response 中 has_tool_use 仍将 stop_reason=end_turn 升级为 ToolUse。
+        let resp = decode_response(&json!({
+            "id": "msg_1",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "ping", "input": {"k": 1}}
+            ]
+        }))
+        .expect("decode_response should succeed");
+        assert_eq!(resp.stop_reason, IrStopReason::ToolUse);
+        assert_eq!(resp.parts.len(), 1);
+    }
+
+    #[test]
+    fn is_anthropic_tool_use_block_matches_exact_tool_use_type() {
+        assert!(is_anthropic_tool_use_block(&json!({
+            "type": "tool_use",
+            "id": "toolu_1"
+        })));
+        assert!(!is_anthropic_tool_use_block(&json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_1"
+        })));
+        assert!(!is_anthropic_tool_use_block(&json!({
+            "type": "text",
+            "text": "hello"
+        })));
+        assert!(!is_anthropic_tool_use_block(&json!({"type": 123})));
+        assert!(!is_anthropic_tool_use_block(&json!({})));
     }
 }

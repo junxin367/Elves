@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::gateway::gemini::payload_has_finish_reason;
 use crate::settings::LayeredCompactionModelUsage;
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -726,17 +727,7 @@ impl UpstreamResponseModelObserver {
             || (matches!(protocol, UpstreamResponseProtocol::Anthropic)
                 && value.get("type").and_then(Value::as_str) == Some("message"))
             || (matches!(protocol, UpstreamResponseProtocol::Gemini)
-                && value
-                    .get("candidates")
-                    .and_then(Value::as_array)
-                    .is_some_and(|candidates| {
-                        candidates.iter().any(|candidate| {
-                            candidate
-                                .get("finishReason")
-                                .and_then(Value::as_str)
-                                .is_some_and(|reason| !reason.trim().is_empty())
-                        })
-                    })))
+                && payload_has_finish_reason(value)))
         {
             self.outcome = Some(ProxyRequestOutcome::Succeeded);
         }

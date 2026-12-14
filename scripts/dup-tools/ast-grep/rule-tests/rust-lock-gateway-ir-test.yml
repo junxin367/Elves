@@ -1,0 +1,13 @@
+id: rust-lock-gateway-ir
+valid:
+  - 'fn build_text(parts: &[IrPart]) -> String { join_non_empty_text_parts(parts) }'
+  - 'fn build_tool_text(content: &[IrToolResultContent]) -> String { join_tool_result_text(content) }'
+  - 'fn read_url(v: &Value) -> Option<&str> { extract_image_url_value(v) }'
+  - 'fn join_non_empty_text_parts_helper() -> String { String::new() }'
+invalid:
+  - 'fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
+  - 'pub fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
+  - 'fn join_tool_result_text(content: &[IrToolResultContent]) -> String { String::new() }'
+  - 'pub(crate) fn join_tool_result_text(content: &[IrToolResultContent]) -> String { String::new() }'
+  - 'fn extract_image_url_value(value: &Value) -> Option<&str> { None }'
+  - 'fn outer() { fn extract_image_url_value(value: &Value) -> Option<&str> { None } }'

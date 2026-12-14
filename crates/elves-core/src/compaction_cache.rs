@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use crate::cache_expiry::{
     CacheExpiry, SessionCacheExpiry, infer_cache_expiry_with_hint, merge_cache_usage, request_ttl,
 };
+use crate::gateway::gemini::payload_has_finish_reason;
 use crate::request_headers::RequestContext;
 use crate::settings::RelayProfile;
 
@@ -897,17 +898,7 @@ impl CacheResponseObserver {
                             .is_some_and(|reason| !reason.is_null())
                     })
                 })
-                || payload
-                    .get("candidates")
-                    .and_then(Value::as_array)
-                    .is_some_and(|candidates| {
-                        candidates.iter().any(|candidate| {
-                            candidate
-                                .get("finishReason")
-                                .and_then(Value::as_str)
-                                .is_some_and(|reason| !reason.trim().is_empty())
-                        })
-                    })
+                || payload_has_finish_reason(&payload)
             {
                 self.terminal_success = true;
             }

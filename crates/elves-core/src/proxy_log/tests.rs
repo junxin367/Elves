@@ -1239,6 +1239,34 @@ fn request_result_distinguishes_incomplete_unknown_and_pending() {
 }
 
 #[test]
+fn gemini_stream_outcome_requires_non_empty_finish_reason_and_gemini_protocol() {
+    let mut record = sample_proxy_record("gemini-finish-reason");
+    record.response_protocol = Some("gemini".to_string());
+    record.response_body =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"   \"}]}\n\n"
+            .to_string();
+    assert_eq!(
+        super::ProxyRequestSummary::from(&record).audit.outcome,
+        None
+    );
+
+    record.response_body =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+            .to_string();
+    assert_eq!(
+        super::ProxyRequestSummary::from(&record).audit.outcome,
+        Some(super::ProxyRequestOutcome::Succeeded)
+    );
+
+    // 保留外层协议门控：非 Gemini 协议遇到 candidates.finishReason 不按 Gemini 终态判定成功。
+    record.response_protocol = Some("responses".to_string());
+    assert_eq!(
+        super::ProxyRequestSummary::from(&record).audit.outcome,
+        None
+    );
+}
+
+#[test]
 fn compaction_receipts_only_accept_an_upstream_terminal_pair_and_latest_request_state() {
     use serde_json::json;
     let path = temp_proxy_log_path("compact-receipt");
