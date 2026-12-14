@@ -4,34 +4,15 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::settings::RelayProtocol;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 45221;
 
 const STREAM_IDLE_TIMEOUT_HIGH_OR_LOWER: Duration = Duration::from_secs(900);
 const STREAM_IDLE_TIMEOUT_XHIGH: Duration = Duration::from_secs(1500);
 const STREAM_IDLE_TIMEOUT_MAX: Duration = Duration::from_secs(1800);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum UpstreamResponseProtocol {
-    Responses,
-    ChatCompletions,
-    Anthropic,
-    Gemini,
-}
-
-impl UpstreamResponseProtocol {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Responses => "responses",
-            Self::ChatCompletions => "chatCompletions",
-            Self::Anthropic => "anthropic",
-            Self::Gemini => "gemini",
-        }
-    }
-}
 
 /// 供 `elves-harness` 查询当前会话缓存租约倒计时；优先读取进程内记录，
 /// 独立 `--proxy-service` 跨进程场景自动从状态目录原子快照文件兜底读取。
@@ -189,7 +170,7 @@ pub fn rate_limit_retry_after_seconds(body: &[u8]) -> Option<u64> {
 /// 按模型家族与版本号推导支持的思考深度档位（供提示词优化、实例模型目录与协议转换共用）。
 pub fn supported_reasoning_efforts_for_model(
     model: &str,
-    protocol: UpstreamResponseProtocol,
+    protocol: RelayProtocol,
 ) -> Vec<&'static str> {
     let model = model.trim().to_ascii_lowercase();
     if model.contains("claude") {
@@ -243,10 +224,10 @@ pub fn supported_reasoning_efforts_for_model(
     default_reasoning_efforts(protocol)
 }
 
-fn default_reasoning_efforts(protocol: UpstreamResponseProtocol) -> Vec<&'static str> {
+fn default_reasoning_efforts(protocol: RelayProtocol) -> Vec<&'static str> {
     match protocol {
-        UpstreamResponseProtocol::Anthropic => levels(&["low", "medium", "high", "xhigh", "max"]),
-        UpstreamResponseProtocol::Gemini => levels(&["low", "medium", "high"]),
+        RelayProtocol::Anthropic => levels(&["low", "medium", "high", "xhigh", "max"]),
+        RelayProtocol::Gemini => levels(&["low", "medium", "high"]),
         _ => levels(&["minimal", "low", "medium", "high", "xhigh", "max"]),
     }
 }

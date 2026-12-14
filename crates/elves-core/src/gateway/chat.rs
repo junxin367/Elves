@@ -22,7 +22,7 @@ use crate::gateway::ir::{
     remember_gemini_thought_signature, resolve_emitted_allowed_tools, safe_openai_call_id,
     supports_chat_reasoning_effort,
 };
-use crate::protocol_proxy::UpstreamResponseProtocol;
+use crate::settings::RelayProtocol;
 
 /// 解码 OpenAI Chat Completions 请求 JSON 到统一 IR。
 pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
@@ -770,8 +770,7 @@ fn apply_chat_reasoning_dialect(obj: &mut Map<String, Value>, model: &str, effor
         return;
     }
 
-    let clamped =
-        clamp_reasoning_effort_for_model(model, raw, UpstreamResponseProtocol::ChatCompletions);
+    let clamped = clamp_reasoning_effort_for_model(model, raw, RelayProtocol::ChatCompletions);
     match style {
         ChatReasoningStyle::OpenRouter => {
             let mapped = if clamped == "max" {

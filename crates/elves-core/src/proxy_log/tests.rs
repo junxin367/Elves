@@ -3,7 +3,7 @@ use super::{
     clear_records_at_path, extract_reasoning_tokens_from_response_body, extract_request_metadata,
     find_record_at_path, read_summaries_at_path, serialize_record_for_log,
 };
-use crate::protocol_proxy::UpstreamResponseProtocol;
+use crate::settings::RelayProtocol;
 
 fn temp_proxy_log_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -349,17 +349,17 @@ fn legacy_record_without_transport_defaults_to_http() {
 fn observes_raw_models_for_supported_response_protocols() {
     for (protocol, body, expected) in [
         (
-            UpstreamResponseProtocol::Responses,
+            RelayProtocol::Responses,
             r#"{"response":{"model":"gpt-5.6-luna"},"model":"ignored"}"#,
             "gpt-5.6-luna",
         ),
         (
-            UpstreamResponseProtocol::ChatCompletions,
+            RelayProtocol::ChatCompletions,
             r#"{"model":"qwen3-coder","choices":[]}"#,
             "qwen3-coder",
         ),
         (
-            UpstreamResponseProtocol::Anthropic,
+            RelayProtocol::Anthropic,
             r#"{"message":{"model":"claude-opus-4-8"}}"#,
             "claude-opus-4-8",
         ),
@@ -371,7 +371,7 @@ fn observes_raw_models_for_supported_response_protocols() {
     let mut observer = UpstreamResponseModelObserver::default();
     observer.observe_json(
         br#"{"output":[{"model":"not-the-response"}]}"#,
-        UpstreamResponseProtocol::Responses,
+        RelayProtocol::Responses,
     );
     assert_eq!(observer.model(), None);
 }
@@ -384,15 +384,15 @@ fn observes_split_sse_and_prefers_terminal_model() {
         b"pleted\r\ndata: {\"response\":{\"model\":\"gpt-5.6-luna\"}}\r\n\r\n".as_slice(),
     ];
     for chunk in chunks {
-        observer.observe_sse_chunk(chunk, UpstreamResponseProtocol::Responses);
+        observer.observe_sse_chunk(chunk, RelayProtocol::Responses);
     }
-    observer.finish_sse(UpstreamResponseProtocol::Responses);
+    observer.finish_sse(RelayProtocol::Responses);
     assert_eq!(observer.model().as_deref(), Some("gpt-5.6-luna"));
 
     let mut anthropic = UpstreamResponseModelObserver::default();
     anthropic.observe_sse_chunk(
         b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\"}}\n\n",
-        UpstreamResponseProtocol::Anthropic,
+        RelayProtocol::Anthropic,
     );
     assert_eq!(anthropic.model().as_deref(), Some("claude-sonnet-4-6"));
 }
@@ -402,7 +402,7 @@ fn observes_terminal_model_in_large_sse_event() {
     let mut observer = UpstreamResponseModelObserver::default();
     observer.observe_sse_chunk(
         b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6-astra\"}}\n\n",
-        UpstreamResponseProtocol::Responses,
+        RelayProtocol::Responses,
     );
     let large_event = serde_json::json!({
         "type": "response.completed",
@@ -413,7 +413,7 @@ fn observes_terminal_model_in_large_sse_event() {
     });
     observer.observe_sse_chunk(
         format!("data: {large_event}\n\n").as_bytes(),
-        UpstreamResponseProtocol::Responses,
+        RelayProtocol::Responses,
     );
     assert_eq!(observer.model().as_deref(), Some("gpt-5.6-luna"));
 }
@@ -423,7 +423,7 @@ fn ignores_malformed_and_bounded_sse_model_declarations() {
     let mut observer = UpstreamResponseModelObserver::default();
     observer.observe_sse_chunk(
         b"data: {\"response\":{\"model\":\"incomplete\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"  gpt-5.6-luna  \"}}\n\n",
-        UpstreamResponseProtocol::Responses,
+        RelayProtocol::Responses,
     );
     assert_eq!(observer.model().as_deref(), Some("gpt-5.6-luna"));
 
@@ -431,7 +431,7 @@ fn ignores_malformed_and_bounded_sse_model_declarations() {
     let mut bounded = UpstreamResponseModelObserver::default();
     bounded.observe_json(
         format!(r#"{{"model":"{long_model}"}}"#).as_bytes(),
-        UpstreamResponseProtocol::ChatCompletions,
+        RelayProtocol::ChatCompletions,
     );
     assert_eq!(
         bounded.model().unwrap().len(),
@@ -1271,7 +1271,7 @@ fn compaction_receipts_only_accept_an_upstream_terminal_pair_and_latest_request_
     use serde_json::json;
     let path = temp_proxy_log_path("compact-receipt");
     let mut observer = UpstreamResponseModelObserver::default();
-    let protocol = UpstreamResponseProtocol::Responses;
+    let protocol = RelayProtocol::Responses;
     observer.observe_value(
         &json!({"type":"response.created","response":{"id":"resp","model":"early"}}),
         protocol,

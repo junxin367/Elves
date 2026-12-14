@@ -19,7 +19,7 @@ use axum::body::Bytes;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::http::HeaderMap;
 
-use crate::compaction_cache::{self, CacheProtocol};
+use crate::compaction_cache;
 use crate::gateway::detect::summarize_error_body;
 use crate::gateway::upstream_ws::UpstreamTransportKind;
 use crate::gateway::{
@@ -31,7 +31,6 @@ use crate::layered_compaction::{
     CompactionValidationFailure,
 };
 use crate::model_capabilities::model_family;
-use crate::protocol_proxy::UpstreamResponseProtocol;
 use crate::proxy_log::{
     ProxyRequestAudit, ProxyRequestOutcome, RequestMetadata, UpstreamResponseModelObserver,
     extract_reasoning_tokens_from_response_body,
@@ -62,15 +61,6 @@ struct CompactionHttpError {
     content_type: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
-}
-
-pub(crate) fn to_cache_protocol(proto: RelayProtocol) -> CacheProtocol {
-    match proto {
-        RelayProtocol::Responses => CacheProtocol::Responses,
-        RelayProtocol::ChatCompletions => CacheProtocol::ChatCompletions,
-        RelayProtocol::Anthropic => CacheProtocol::Anthropic,
-        RelayProtocol::Gemini => CacheProtocol::Gemini,
-    }
 }
 
 /// 展开 Responses 透传请求中的代理合成压缩载荷，同时将旧 v2 合成项转换为普通 assistant 消息。
@@ -163,7 +153,7 @@ fn select_independent_compaction_model(
         let endpoint = outbound_endpoint_url(primary, primary_proto, original_model, false);
         compaction_cache::lease_decision(
             primary,
-            to_cache_protocol(primary_proto),
+            primary_proto,
             &endpoint,
             original_request,
             original_request,
@@ -622,7 +612,7 @@ impl Gateway {
     ) -> GatewayResponse {
         // 在 restore_response_model 之前采集真实上游响应模型与思考 token，确保压缩日志准确。
         let mut raw_observer = UpstreamResponseModelObserver::default();
-        raw_observer.observe_json(&attempt_resp.bytes, UpstreamResponseProtocol::Responses);
+        raw_observer.observe_json(&attempt_resp.bytes, RelayProtocol::Responses);
         let observed_model = attempt_resp
             .track
             .upstream_response_model

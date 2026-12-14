@@ -151,7 +151,7 @@ pub fn write_instance_model_catalog_to_home(
         let (model_base_instructions, model_messages) =
             generated_catalog_prompt_fields(model, codex_catalog.as_ref(), packaged_model.as_ref());
         let fast_capability = fast_service_tier_capability(model);
-        let protocol = crate::protocol_proxy::UpstreamResponseProtocol::Responses;
+        let protocol = crate::settings::RelayProtocol::Responses;
         let supported_reasoning_levels =
             crate::protocol_proxy::supported_reasoning_efforts_for_model(model, protocol);
         let default_reasoning_level =

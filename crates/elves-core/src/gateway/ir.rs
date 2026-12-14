@@ -12,7 +12,8 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::protocol_proxy::{UpstreamResponseProtocol, supported_reasoning_efforts_for_model};
+use crate::protocol_proxy::supported_reasoning_efforts_for_model;
+use crate::settings::RelayProtocol;
 
 pub const ELVES_SIG_PREFIX: &str = "elves-sig-v1:";
 pub const ELVES_SIG_JSON_PREFIX: &str = "elves-sig-v1:json:";
@@ -2708,8 +2709,7 @@ pub fn default_anthropic_reasoning_effort(model: &str) -> &'static str {
         return "max";
     }
     if is_swe_model(model)
-        && !supported_reasoning_efforts_for_model(model, UpstreamResponseProtocol::Anthropic)
-            .contains(&"high")
+        && !supported_reasoning_efforts_for_model(model, RelayProtocol::Anthropic).contains(&"high")
     {
         return "medium";
     }
@@ -2780,13 +2780,12 @@ pub fn is_gemini_model(model: &str) -> bool {
 /// 严格按项目能力表判断是否为支持 `xhigh` 的 Gemini 4 Neon / Hydrogen（Carbon/Argon 等不得误发 XHIGH）。
 pub fn is_gemini_4_xhigh_model(model: &str) -> bool {
     is_gemini_model(model)
-        && supported_reasoning_efforts_for_model(model, UpstreamResponseProtocol::Gemini)
-            .contains(&"xhigh")
+        && supported_reasoning_efforts_for_model(model, RelayProtocol::Gemini).contains(&"xhigh")
 }
 
 /// 严格判断是否为不支持 `MEDIUM` 的 Gemini 3.0 Pro（`gemini-3.1-pro` 已支持 `medium`，不得误升为 HIGH）。
 pub fn is_gemini_3_pro_without_medium(model: &str) -> bool {
-    let supported = supported_reasoning_efforts_for_model(model, UpstreamResponseProtocol::Gemini);
+    let supported = supported_reasoning_efforts_for_model(model, RelayProtocol::Gemini);
     is_gemini_model(model) && !supported.contains(&"medium")
 }
 
@@ -2796,7 +2795,7 @@ pub fn is_gemini_3_pro_without_medium(model: &str) -> bool {
 pub fn clamp_reasoning_effort_for_model(
     model: &str,
     effort: &str,
-    protocol: UpstreamResponseProtocol,
+    protocol: RelayProtocol,
 ) -> String {
     let mut normalized = effort.trim().to_ascii_lowercase();
     if normalized.is_empty() || matches!(normalized.as_str(), "none" | "off" | "disabled") {
@@ -3031,11 +3030,7 @@ mod tests {
         assert!(!is_claude_no_sampling_model("glm-5.2"));
         assert!(supports_anthropic_adaptive_thinking("glm-5.2"));
         assert_eq!(
-            clamp_reasoning_effort_for_model(
-                "glm-5.2",
-                "xhigh",
-                UpstreamResponseProtocol::Anthropic
-            ),
+            clamp_reasoning_effort_for_model("glm-5.2", "xhigh", RelayProtocol::Anthropic),
             "max"
         );
         // Kimi 自身同时支持 xhigh 与 max，绝不能把 Kimi 的 xhigh 错改成 max
@@ -3044,16 +3039,12 @@ mod tests {
             clamp_reasoning_effort_for_model(
                 "moonshotai/Kimi-K3",
                 "xhigh",
-                UpstreamResponseProtocol::ChatCompletions
+                RelayProtocol::ChatCompletions
             ),
             "xhigh"
         );
         assert_eq!(
-            clamp_reasoning_effort_for_model(
-                "moonshotai/Kimi-K3",
-                "max",
-                UpstreamResponseProtocol::Anthropic
-            ),
+            clamp_reasoning_effort_for_model("moonshotai/Kimi-K3", "max", RelayProtocol::Anthropic),
             "max"
         );
         // SWE 精确识别，排除 sweep-2 / swe-grep，且 low 钳至 medium
@@ -3064,7 +3055,7 @@ mod tests {
         assert_eq!(default_anthropic_reasoning_effort("swe-1.7"), "medium");
         assert_eq!(default_anthropic_reasoning_effort("deepseek-v4"), "max");
         assert_eq!(
-            clamp_reasoning_effort_for_model("swe-1.7", "low", UpstreamResponseProtocol::Anthropic),
+            clamp_reasoning_effort_for_model("swe-1.7", "low", RelayProtocol::Anthropic),
             "medium"
         );
 

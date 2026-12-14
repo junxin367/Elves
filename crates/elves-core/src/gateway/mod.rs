@@ -50,7 +50,6 @@ use crate::gateway::ir::{
 };
 use crate::gateway::responses::{ResponsesStreamDecoder, ResponsesStreamEncoder};
 use crate::gateway::upstream_ws::{UpstreamTransportKind, UpstreamWsConfig, UpstreamWsPool};
-use crate::protocol_proxy::UpstreamResponseProtocol;
 use crate::proxy_log::{
     ProxyRequestAudit, ProxyRequestOutcome, ProxyRequestRecord, ProxyRequestState,
     ProxyRequestTransport, UpstreamResponseModelObserver, append_capture,
@@ -881,12 +880,11 @@ impl Gateway {
         if (200..300).contains(&status) {
             // 压缩链路在 restore_response_model 之前已观测原始上游模型；避免用还原后的 response_bytes 覆盖真实模型与确认对。
             if !skip_reobserve {
-                let log_proto = to_log_protocol(req.inbound_protocol);
                 if was_stream || looks_like_sse(response_bytes) {
-                    observer.observe_sse_chunk(response_bytes, log_proto);
-                    observer.finish_sse(log_proto);
+                    observer.observe_sse_chunk(response_bytes, req.inbound_protocol);
+                    observer.finish_sse(req.inbound_protocol);
                 } else {
-                    observer.observe_json(response_bytes, log_proto);
+                    observer.observe_json(response_bytes, req.inbound_protocol);
                 }
                 audit.observe_response(&observer);
             }
@@ -1481,8 +1479,7 @@ fn clamp_passthrough_responses_effort(body: &mut Value, model: &str) {
     else {
         return;
     };
-    let clamped =
-        clamp_reasoning_effort_for_model(model, &effort, UpstreamResponseProtocol::Responses);
+    let clamped = clamp_reasoning_effort_for_model(model, &effort, RelayProtocol::Responses);
     if clamped != effort && !clamped.is_empty() {
         if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
             reasoning.insert("effort".to_string(), Value::String(clamped));
@@ -1781,7 +1778,7 @@ struct SseRelayState {
     total_bytes: usize,
     truncated: bool,
     observer: UpstreamResponseModelObserver,
-    log_proto: UpstreamResponseProtocol,
+    log_proto: RelayProtocol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1870,7 +1867,7 @@ fn build_streaming_gateway_response(
             total_bytes: 0,
             truncated: false,
             observer: UpstreamResponseModelObserver::default(),
-            log_proto: to_log_protocol(inbound_protocol),
+            log_proto: inbound_protocol,
         };
         let mut first_token_ms: Option<u64> = None;
         let mut stream_error: Option<String> = None;
@@ -2039,15 +2036,6 @@ fn build_streaming_gateway_response(
     }
 }
 
-fn to_log_protocol(proto: RelayProtocol) -> UpstreamResponseProtocol {
-    match proto {
-        RelayProtocol::Responses => UpstreamResponseProtocol::Responses,
-        RelayProtocol::ChatCompletions => UpstreamResponseProtocol::ChatCompletions,
-        RelayProtocol::Anthropic => UpstreamResponseProtocol::Anthropic,
-        RelayProtocol::Gemini => UpstreamResponseProtocol::Gemini,
-    }
-}
-
 /// 将完整 SSE 字节块包装为标准 `GatewayResponse::Stream`（带 `cache-control: no-cache` 与 `x-accel-buffering: no`），
 /// 使 HTTP SSE 客户端与下游 WebSocket 统一按流式路径消费。
 pub(crate) fn single_sse_stream_response(sse_bytes: Bytes) -> GatewayResponse {
@@ -2085,12 +2073,11 @@ fn fill_dispatch_track(
     track.fallback_count = fallback_count;
     if let Some((raw_bytes, raw_proto)) = raw_observation {
         let mut observer = UpstreamResponseModelObserver::default();
-        let log_proto = to_log_protocol(raw_proto);
         if looks_like_sse(raw_bytes) {
-            observer.observe_sse_chunk(raw_bytes, log_proto);
-            observer.finish_sse(log_proto);
+            observer.observe_sse_chunk(raw_bytes, raw_proto);
+            observer.finish_sse(raw_proto);
         } else {
-            observer.observe_json(raw_bytes, log_proto);
+            observer.observe_json(raw_bytes, raw_proto);
         }
         track.upstream_response_model = observer.model();
         track.confirmed_response_model = observer.confirmed_response_model();
@@ -2236,7 +2223,7 @@ mod tests {
                 total_bytes: 0,
                 truncated: false,
                 observer: UpstreamResponseModelObserver::default(),
-                log_proto: UpstreamResponseProtocol::ChatCompletions,
+                log_proto: RelayProtocol::ChatCompletions,
             };
             let mut stream_error: Option<String> = None;
             let status = forward_decoded_ir_events(

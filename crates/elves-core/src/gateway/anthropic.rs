@@ -26,7 +26,7 @@ use crate::gateway::ir::{
     safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
     supports_anthropic_reasoning_effort,
 };
-use crate::protocol_proxy::UpstreamResponseProtocol;
+use crate::settings::RelayProtocol;
 
 /// 解码 Anthropic `/v1/messages` 请求 JSON 到统一 IR。
 pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
@@ -1020,7 +1020,7 @@ fn apply_anthropic_thinking_and_sampling(obj: &mut Map<String, Value>, req: &IrR
         Some(clamp_reasoning_effort_for_model(
             &req.model,
             raw_e,
-            UpstreamResponseProtocol::Anthropic,
+            RelayProtocol::Anthropic,
         ))
     } else if req.default_thinking_when_unspecified
         && req.thinking_budget_tokens.is_none()

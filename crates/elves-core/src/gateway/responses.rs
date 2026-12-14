@@ -25,7 +25,7 @@ use crate::gateway::ir::{
     lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
     safe_openai_call_id,
 };
-use crate::protocol_proxy::UpstreamResponseProtocol;
+use crate::settings::RelayProtocol;
 
 /// 解码 OpenAI Responses API 请求 JSON 到统一 IR（供跨协议转换使用）。
 pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
@@ -1389,11 +1389,8 @@ pub fn encode_request(req: &IrRequest) -> Value {
         .is_some_and(|e| !e.trim().is_empty() && !e.eq_ignore_ascii_case("none"));
     if reasoning_enabled {
         let effort = req.reasoning_effort.as_deref().unwrap_or("medium").trim();
-        let clamped = clamp_reasoning_effort_for_model(
-            &req.model,
-            effort,
-            UpstreamResponseProtocol::Responses,
-        );
+        let clamped =
+            clamp_reasoning_effort_for_model(&req.model, effort, RelayProtocol::Responses);
         obj.insert(
             "reasoning".into(),
             json!({"effort": clamped, "summary": "auto"}),

@@ -1,0 +1,12 @@
+id: rust-lock-settings
+valid:
+  - 'use crate::settings::RelayProtocol;'
+  - 'fn protocol_key(proto: RelayProtocol) -> &str { proto.as_str() }'
+  - 'fn to_cache_protocol_key(proto: RelayProtocol) -> &str { proto.as_str() }'
+  - 'fn to_log_protocol_label(proto: RelayProtocol) -> &str { proto.display_label() }'
+invalid:
+  - 'fn to_cache_protocol(proto: RelayProtocol) -> RelayProtocol { proto }'
+  - 'pub(crate) fn to_cache_protocol(proto: RelayProtocol) -> RelayProtocol { proto }'
+  - 'fn to_log_protocol(proto: RelayProtocol) -> RelayProtocol { proto }'
+  - 'pub(crate) fn to_log_protocol(proto: RelayProtocol) -> RelayProtocol { proto }'
+  - 'fn outer() { fn to_log_protocol(proto: RelayProtocol) -> RelayProtocol { proto } }'

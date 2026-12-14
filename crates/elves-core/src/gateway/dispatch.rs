@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::compaction_cache::CacheResponseObserver;
 use crate::gateway::compaction::{
-    normalize_responses_synthetic_compaction, resolve_local_compaction_kind, to_cache_protocol,
+    normalize_responses_synthetic_compaction, resolve_local_compaction_kind,
 };
 use crate::gateway::detect::{
     AnthropicAuthStyle, clamp_anthropic_body_effort, classify_upstream_error,
@@ -1486,7 +1486,7 @@ impl Gateway {
         if !ctx.is_internal_compaction {
             if let Some(mut obs) = CacheResponseObserver::new(
                 target.upstream,
-                to_cache_protocol(target.outbound_proto),
+                target.outbound_proto,
                 &target.endpoint,
                 &ctx.req_json,
                 &target.outbound_body,
@@ -1538,7 +1538,7 @@ impl Gateway {
             .then(|| {
                 CacheResponseObserver::new(
                     target.upstream,
-                    to_cache_protocol(target.outbound_proto),
+                    target.outbound_proto,
                     &target.endpoint,
                     &ctx.req_json,
                     &target.outbound_body,

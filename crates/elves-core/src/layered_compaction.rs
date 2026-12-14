@@ -370,11 +370,11 @@ fn default_compaction_reasoning_effort(model: &str) -> Option<String> {
         return None;
     }
     let protocol = if crate::gateway::ir::is_claude_model(model) {
-        crate::protocol_proxy::UpstreamResponseProtocol::Anthropic
+        crate::settings::RelayProtocol::Anthropic
     } else if crate::gateway::ir::is_gemini_model(model) {
-        crate::protocol_proxy::UpstreamResponseProtocol::Gemini
+        crate::settings::RelayProtocol::Gemini
     } else {
-        crate::protocol_proxy::UpstreamResponseProtocol::Responses
+        crate::settings::RelayProtocol::Responses
     };
     let clamped = crate::gateway::ir::clamp_reasoning_effort_for_model(model, "xhigh", protocol);
     (!clamped.is_empty()).then_some(clamped)

@@ -23,7 +23,7 @@ use crate::cache_expiry::{
 };
 use crate::gateway::{choices_has_finish_reason, gemini::payload_has_finish_reason};
 use crate::request_headers::RequestContext;
-use crate::settings::RelayProfile;
+use crate::settings::{RelayProfile, RelayProtocol};
 
 const FIVE_MINUTES: Duration = Duration::from_secs(5 * 60);
 const ONE_HOUR: Duration = Duration::from_secs(60 * 60);
@@ -36,25 +36,6 @@ use crate::local_proxy_service::PROXY_SERVICE_LOCK_FILE;
 const PROXY_SERVICE_STATUS_FILE: &str = "local-proxy-service.json";
 const MAX_PERSISTED_SESSION_COUNTDOWNS: usize = 256;
 static NEXT_OBSERVATION: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CacheProtocol {
-    Responses,
-    ChatCompletions,
-    Anthropic,
-    Gemini,
-}
-
-impl CacheProtocol {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Responses => "responses",
-            Self::ChatCompletions => "chatCompletions",
-            Self::Anthropic => "anthropic",
-            Self::Gemini => "gemini",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CacheTtl {
@@ -198,7 +179,7 @@ impl UsageEvidence {
 
     fn creation_ttl(
         self,
-        _protocol: CacheProtocol,
+        _protocol: RelayProtocol,
         request_ttl_hint: Option<CacheTtl>,
     ) -> Option<CacheTtl> {
         if self.cache_creation_5m_tokens > 0 {
@@ -267,7 +248,7 @@ impl CacheLeaseStore {
     fn observe(
         &mut self,
         key: CacheLeaseKey,
-        protocol: CacheProtocol,
+        protocol: RelayProtocol,
         request_ttl_hint: Option<CacheTtl>,
         evidence: UsageEvidence,
         started_at: Instant,
@@ -537,7 +518,7 @@ pub(crate) fn session_expiry(session_identity: &str) -> Option<SessionCacheExpir
 
 pub(crate) fn lease_decision(
     relay: &RelayProfile,
-    protocol: CacheProtocol,
+    protocol: RelayProtocol,
     endpoint: &str,
     source_request: &Value,
     wire_request: &Value,
@@ -566,7 +547,7 @@ pub(crate) fn lease_decision(
 
 pub(crate) struct CacheResponseObserver {
     key: CacheLeaseKey,
-    protocol: CacheProtocol,
+    protocol: RelayProtocol,
     request_ttl_hint: Option<CacheTtl>,
     started_at: Instant,
     observation: u64,
@@ -586,7 +567,7 @@ pub(crate) struct CacheResponseObserver {
 impl CacheResponseObserver {
     pub(crate) fn new(
         relay: &RelayProfile,
-        protocol: CacheProtocol,
+        protocol: RelayProtocol,
         endpoint: &str,
         source_request: &Value,
         wire_request: &Value,
@@ -881,7 +862,7 @@ impl CacheResponseObserver {
 
 fn cache_lease_key(
     relay: &RelayProfile,
-    protocol: CacheProtocol,
+    protocol: RelayProtocol,
     endpoint: &str,
     source_request: &Value,
     wire_request: &Value,

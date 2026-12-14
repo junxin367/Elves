@@ -27,7 +27,7 @@ fn countdown_uses_real_thread_identity_and_reading_does_not_renew_it() {
     );
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &request,
         &request,
@@ -63,7 +63,7 @@ fn countdown_latest_unknown_model_hides_previous_provider_window() {
         let request = json!({"model":model,"prompt_cache_key":"countdown-model-switch-session"});
         let mut observer = CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             "https://example.test/v1/responses",
             &request,
             &request,
@@ -97,7 +97,7 @@ fn countdown_side_request_does_not_use_stale_parent_connection_headers() {
     );
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &request,
         &request,
@@ -127,7 +127,7 @@ fn lease_boundaries_use_strict_expiry_and_mixed_uses_five_minutes() {
     assert_eq!(
         store.observe(
             key("mixed"),
-            CacheProtocol::Anthropic,
+            RelayProtocol::Anthropic,
             None,
             evidence,
             started_at,
@@ -171,7 +171,7 @@ fn one_hour_creation_keeps_one_hour_lease() {
     };
     store.observe(
         key("one-hour"),
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         None,
         evidence,
         started_at,
@@ -196,7 +196,7 @@ fn cached_hit_establishes_and_refreshes_a_conservative_lease() {
     assert_eq!(
         store.observe(
             key("missing"),
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             None,
             hit,
             started_at,
@@ -215,7 +215,7 @@ fn cached_hit_establishes_and_refreshes_a_conservative_lease() {
     );
     store.observe(
         key("refresh"),
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         None,
         UsageEvidence {
             cache_creation_1h_tokens: 10,
@@ -228,7 +228,7 @@ fn cached_hit_establishes_and_refreshes_a_conservative_lease() {
     assert_eq!(
         store.observe(
             key("refresh"),
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             None,
             hit,
             refreshed_at,
@@ -259,7 +259,7 @@ fn responses_cache_write_tokens_establish_a_conservative_lease() {
     }));
     assert_eq!(evidence.cache_creation_tokens, 128);
     assert_eq!(
-        evidence.creation_ttl(CacheProtocol::Responses, None),
+        evidence.creation_ttl(RelayProtocol::Responses, None),
         Some(CacheTtl::FiveMinutes)
     );
 }
@@ -270,7 +270,7 @@ fn older_response_cannot_overwrite_newer_lease() {
     let mut store = CacheLeaseStore::default();
     store.observe(
         key("ordered"),
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         None,
         UsageEvidence {
             cache_creation_1h_tokens: 1,
@@ -282,7 +282,7 @@ fn older_response_cannot_overwrite_newer_lease() {
     assert_eq!(
         store.observe(
             key("ordered"),
-            CacheProtocol::Anthropic,
+            RelayProtocol::Anthropic,
             None,
             UsageEvidence {
                 cache_creation_5m_tokens: 1,
@@ -306,7 +306,7 @@ fn lease_store_is_bounded_and_evicts_old_observations() {
     for observation in 0..100_000 {
         store.observe(
             repeated_key.clone(),
-            CacheProtocol::Anthropic,
+            RelayProtocol::Anthropic,
             None,
             UsageEvidence {
                 cache_creation_5m_tokens: u64::from(observation == 0),
@@ -330,7 +330,7 @@ fn lease_store_is_bounded_and_evicts_old_observations() {
     for observation in 0..(MAX_CACHE_LEASES as u64 + 32) {
         store.observe(
             key(&format!("bounded-{observation}")),
-            CacheProtocol::Anthropic,
+            RelayProtocol::Anthropic,
             None,
             UsageEvidence {
                 cache_creation_5m_tokens: 1,
@@ -373,7 +373,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     };
     let first = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &source,
         &source,
@@ -385,7 +385,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_relay.id = "relay-b".to_string();
     let relay_key = cache_lease_key(
         &other_relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &source,
         &source,
@@ -396,7 +396,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_credential.api_key = "other-secret".to_string();
     let credential_key = cache_lease_key(
         &other_credential,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &source,
         &source,
@@ -405,7 +405,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     .unwrap();
     let endpoint_key = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://other.example.test/v1/messages",
         &source,
         &source,
@@ -414,7 +414,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     .unwrap();
     let protocol_key = cache_lease_key(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/messages",
         &source,
         &source,
@@ -425,7 +425,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_model["model"] = json!("claude-b");
     let model_key = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &other_model,
         &other_model,
@@ -436,7 +436,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_session["prompt_cache_key"] = json!("other-session");
     let session_key = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &other_session,
         &other_session,
@@ -447,7 +447,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_window["metadata"]["window_id"] = json!("window-b");
     let window_key = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &other_window,
         &other_window,
@@ -458,7 +458,7 @@ fn cache_identity_changes_with_model_relay_and_prefix() {
     other_prefix["instructions"] = json!("system-b");
     let prefix_key = cache_lease_key(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://example.test/v1/messages",
         &other_prefix,
         &other_prefix,
@@ -501,7 +501,7 @@ fn cache_identity_includes_the_request_window_header() {
     };
     let first = cache_lease_key(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &source,
         &source,
@@ -510,7 +510,7 @@ fn cache_identity_includes_the_request_window_header() {
     .unwrap();
     let second = cache_lease_key(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &source,
         &source,
@@ -536,7 +536,7 @@ fn failed_stream_and_compaction_requests_do_not_establish_leases() {
     let endpoint = "https://example.test/v1/responses";
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         endpoint,
         &source,
         &source,
@@ -552,7 +552,7 @@ fn failed_stream_and_compaction_requests_do_not_establish_leases() {
     assert_eq!(
         lease_decision(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             endpoint,
             &source,
             &source,
@@ -570,7 +570,7 @@ fn failed_stream_and_compaction_requests_do_not_establish_leases() {
     assert!(
         CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             endpoint,
             &compaction,
             &compaction,
@@ -605,7 +605,7 @@ fn error_envelopes_do_not_establish_cache_leases() {
             let endpoint = "https://example.test/v1/responses";
             let mut observer = CacheResponseObserver::new(
                 &relay,
-                CacheProtocol::Responses,
+                RelayProtocol::Responses,
                 endpoint,
                 &source,
                 &source,
@@ -626,7 +626,7 @@ fn error_envelopes_do_not_establish_cache_leases() {
             assert_eq!(
                 lease_decision(
                     &relay,
-                    CacheProtocol::Responses,
+                    RelayProtocol::Responses,
                     endpoint,
                     &source,
                     &source,
@@ -652,7 +652,7 @@ fn sse_error_event_without_json_type_invalidates_cache_evidence() {
         let endpoint = "https://example.test/v1/responses";
         let mut observer = CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             endpoint,
             &source,
             &source,
@@ -671,7 +671,7 @@ fn sse_error_event_without_json_type_invalidates_cache_evidence() {
         assert_eq!(
             lease_decision(
                 &relay,
-                CacheProtocol::Responses,
+                RelayProtocol::Responses,
                 endpoint,
                 &source,
                 &source,
@@ -724,7 +724,7 @@ fn observer_preserves_mixed_multiline_events_at_every_byte_boundary() {
     for split in 0..=body.len() {
         let mut observer = CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             "https://example.test/v1/responses",
             &source,
             &source,
@@ -750,7 +750,7 @@ fn observer_keeps_large_fragmented_event_until_its_delimiter_arrives() {
     let source = json!({"model": "gpt-test", "prompt_cache_key": "large-fragmented-frame"});
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &source,
         &source,
@@ -791,7 +791,7 @@ fn oversized_response_cannot_grow_observer_or_establish_a_lease() {
         let endpoint = "https://example.test/v1/responses";
         let mut observer = CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             endpoint,
             &source,
             &source,
@@ -827,7 +827,7 @@ fn oversized_response_cannot_grow_observer_or_establish_a_lease() {
         assert_eq!(
             lease_decision(
                 &relay,
-                CacheProtocol::Responses,
+                RelayProtocol::Responses,
                 endpoint,
                 &source,
                 &source,
@@ -851,7 +851,7 @@ fn complete_response_split_across_chunks_still_establishes_a_lease() {
         let endpoint = "https://example.test/v1/responses";
         let mut observer = CacheResponseObserver::new(
             &relay,
-            CacheProtocol::Responses,
+            RelayProtocol::Responses,
             endpoint,
             &source,
             &source,
@@ -881,7 +881,7 @@ fn complete_response_split_across_chunks_still_establishes_a_lease() {
         assert_eq!(
             lease_decision(
                 &relay,
-                CacheProtocol::Responses,
+                RelayProtocol::Responses,
                 endpoint,
                 &source,
                 &source,
@@ -901,7 +901,7 @@ fn explicit_mixed_usage_is_conservative_five_minutes() {
         "cache_ttl": "mixed"
     }));
     assert_eq!(
-        evidence.creation_ttl(CacheProtocol::Responses, None),
+        evidence.creation_ttl(RelayProtocol::Responses, None),
         Some(CacheTtl::FiveMinutes)
     );
 }
@@ -932,7 +932,7 @@ fn lease_matches_across_converted_wire_request_streaming_endpoint_and_changing_t
     );
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://relay.example.test/v1/messages?beta=true",
         &source_turn_1,
         &wire_anthropic,
@@ -954,7 +954,7 @@ fn lease_matches_across_converted_wire_request_streaming_endpoint_and_changing_t
     );
     let decision = lease_decision(
         &relay,
-        CacheProtocol::Anthropic,
+        RelayProtocol::Anthropic,
         "https://relay.example.test/v1/messages",
         &source_turn_2,
         &source_turn_2,
@@ -984,7 +984,7 @@ fn gemini_stream_usage_metadata_and_finish_reason_establish_lease_and_countdown(
     let context = RequestContext::default();
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Gemini,
+        RelayProtocol::Gemini,
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse",
         &source,
         &wire_gemini,
@@ -1005,7 +1005,7 @@ data: {"candidates":[{"content":{"parts":[{"text":"!"}]},"finishReason":"STOP"}]
     // 查询侧使用非流式 :generateContent 端点，必须命中同一租约。
     let decision = lease_decision(
         &relay,
-        CacheProtocol::Gemini,
+        RelayProtocol::Gemini,
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro:generateContent",
         &source,
         &source,
@@ -1108,7 +1108,7 @@ fn gemini_small_prompt_with_cached_content_establishes_lease_and_countdown() {
     let context = RequestContext::default();
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Gemini,
+        RelayProtocol::Gemini,
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse",
         &source,
         &wire_gemini,
@@ -1126,7 +1126,7 @@ fn gemini_small_prompt_with_cached_content_establishes_lease_and_countdown() {
 
     let decision = lease_decision(
         &relay,
-        CacheProtocol::Gemini,
+        RelayProtocol::Gemini,
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro:generateContent",
         &source,
         &source,
@@ -1158,7 +1158,7 @@ fn persist_countdown_snapshot_requires_active_proxy_service_owner_pid() {
     let context = RequestContext::default();
     let mut observer = CacheResponseObserver::new(
         &relay,
-        CacheProtocol::Responses,
+        RelayProtocol::Responses,
         "https://example.test/v1/responses",
         &source,
         &source,

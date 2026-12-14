@@ -1,0 +1,18 @@
+# ARCH-R46：中继协议键枚举唯一实现位于 crates/elves-core/src/settings.rs（RelayProtocol::as_str），禁止复活已删除的协议转换函数。
+id: rust-lock-settings
+language: Rust
+severity: error
+message: 这个协议转换函数已收敛并删除，协议类型唯一实现位于 crates/elves-core/src/settings.rs（RelayProtocol），请直接使用 elves_core::settings::RelayProtocol。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  请直接使用 RelayProtocol 及其 as_str / serde 序列化，不要重新定义平行协议枚举或转换函数。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-core/src/settings.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(to_cache_protocol|to_log_protocol)$

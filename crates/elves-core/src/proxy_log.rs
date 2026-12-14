@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::gateway::{choices_has_finish_reason, gemini::payload_has_finish_reason};
-use crate::settings::LayeredCompactionModelUsage;
+use crate::settings::{LayeredCompactionModelUsage, RelayProtocol};
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -570,12 +570,10 @@ fn request_result(record: &ProxyRequestRecord) -> (ProxyRequestAudit, Option<Str
     }
     let mut observer = UpstreamResponseModelObserver::default();
     let protocol = match record.response_protocol.as_deref() {
-        Some("chatCompletions" | "chat_completions") => {
-            crate::protocol_proxy::UpstreamResponseProtocol::ChatCompletions
-        }
-        Some("anthropic") => crate::protocol_proxy::UpstreamResponseProtocol::Anthropic,
-        Some("gemini") => crate::protocol_proxy::UpstreamResponseProtocol::Gemini,
-        _ => crate::protocol_proxy::UpstreamResponseProtocol::Responses,
+        Some("chatCompletions" | "chat_completions") => RelayProtocol::ChatCompletions,
+        Some("anthropic") => RelayProtocol::Anthropic,
+        Some("gemini") => RelayProtocol::Gemini,
+        _ => RelayProtocol::Responses,
     };
     observer.observe_json(record.response_body.as_bytes(), protocol);
     observer.observe_sse_chunk(record.response_body.as_bytes(), protocol);
@@ -651,11 +649,7 @@ impl UpstreamResponseModelObserver {
         self.confirmed_response_model.clone()
     }
 
-    pub(crate) fn observe_json(
-        &mut self,
-        body: &[u8],
-        protocol: crate::protocol_proxy::UpstreamResponseProtocol,
-    ) {
+    pub(crate) fn observe_json(&mut self, body: &[u8], protocol: RelayProtocol) {
         if let Ok(value) = serde_json::from_slice::<Value>(body) {
             self.observe_value(&value, protocol, None);
         }
@@ -664,10 +658,9 @@ impl UpstreamResponseModelObserver {
     pub(crate) fn observe_value(
         &mut self,
         value: &Value,
-        protocol: crate::protocol_proxy::UpstreamResponseProtocol,
+        protocol: RelayProtocol,
         event_type: Option<&str>,
     ) {
-        use crate::protocol_proxy::UpstreamResponseProtocol;
         let event_type = event_type
             .filter(|event| !event.is_empty())
             .or_else(|| value.get("type").and_then(Value::as_str))
@@ -715,16 +708,15 @@ impl UpstreamResponseModelObserver {
             )
             || value.get("object").and_then(Value::as_str) == Some("chat.completion")
             || value.get("object").and_then(Value::as_str) == Some("response.compaction")
-            || (matches!(protocol, UpstreamResponseProtocol::ChatCompletions)
+            || (matches!(protocol, RelayProtocol::ChatCompletions)
                 && choices_has_finish_reason(value))
-            || (matches!(protocol, UpstreamResponseProtocol::Anthropic)
+            || (matches!(protocol, RelayProtocol::Anthropic)
                 && value.get("type").and_then(Value::as_str) == Some("message"))
-            || (matches!(protocol, UpstreamResponseProtocol::Gemini)
-                && payload_has_finish_reason(value)))
+            || (matches!(protocol, RelayProtocol::Gemini) && payload_has_finish_reason(value)))
         {
             self.outcome = Some(ProxyRequestOutcome::Succeeded);
         }
-        if matches!(protocol, UpstreamResponseProtocol::Responses)
+        if matches!(protocol, RelayProtocol::Responses)
             && self.outcome == Some(ProxyRequestOutcome::Succeeded)
             && (event_type == "response.completed"
                 || status == Some("completed")
@@ -739,16 +731,14 @@ impl UpstreamResponseModelObserver {
             self.confirmed_response_model = bounded("id").zip(bounded("model"));
         }
         let candidates = match protocol {
-            UpstreamResponseProtocol::Responses => {
+            RelayProtocol::Responses => {
                 [value.pointer("/response/model"), value.get("model"), None]
             }
-            UpstreamResponseProtocol::ChatCompletions => {
+            RelayProtocol::ChatCompletions => {
                 [value.get("model"), value.pointer("/response/model"), None]
             }
-            UpstreamResponseProtocol::Anthropic => {
-                [value.pointer("/message/model"), value.get("model"), None]
-            }
-            UpstreamResponseProtocol::Gemini => [
+            RelayProtocol::Anthropic => [value.pointer("/message/model"), value.get("model"), None],
+            RelayProtocol::Gemini => [
                 value.get("modelVersion"),
                 value.pointer("/interaction/model"),
                 value.get("model"),
@@ -780,11 +770,7 @@ impl UpstreamResponseModelObserver {
         }
     }
 
-    pub(crate) fn observe_sse_chunk(
-        &mut self,
-        chunk: &[u8],
-        protocol: crate::protocol_proxy::UpstreamResponseProtocol,
-    ) {
+    pub(crate) fn observe_sse_chunk(&mut self, chunk: &[u8], protocol: RelayProtocol) {
         for segment in chunk.split_inclusive(|byte| *byte == b'\n') {
             if self.skipping_line {
                 if segment.ends_with(b"\n") {
@@ -807,7 +793,7 @@ impl UpstreamResponseModelObserver {
         }
     }
 
-    pub(crate) fn finish_sse(&mut self, protocol: crate::protocol_proxy::UpstreamResponseProtocol) {
+    pub(crate) fn finish_sse(&mut self, protocol: RelayProtocol) {
         if !self.pending_line.is_empty() && !self.skipping_line {
             let line = std::mem::take(&mut self.pending_line);
             self.observe_sse_line(&line, protocol);
@@ -815,11 +801,7 @@ impl UpstreamResponseModelObserver {
         self.flush_sse_frame(protocol);
     }
 
-    fn observe_sse_line(
-        &mut self,
-        line: &[u8],
-        protocol: crate::protocol_proxy::UpstreamResponseProtocol,
-    ) {
+    fn observe_sse_line(&mut self, line: &[u8], protocol: RelayProtocol) {
         let line = String::from_utf8_lossy(line);
         let line = line.trim_end_matches('\r');
         if self.skipping_frame {
@@ -847,9 +829,9 @@ impl UpstreamResponseModelObserver {
         }
     }
 
-    fn flush_sse_frame(&mut self, protocol: crate::protocol_proxy::UpstreamResponseProtocol) {
+    fn flush_sse_frame(&mut self, protocol: RelayProtocol) {
         if self.data.trim() == "[DONE]"
-            && protocol == crate::protocol_proxy::UpstreamResponseProtocol::ChatCompletions
+            && protocol == RelayProtocol::ChatCompletions
             && self.outcome.is_none()
         {
             self.outcome = Some(ProxyRequestOutcome::Succeeded);
