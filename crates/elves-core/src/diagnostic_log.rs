@@ -187,7 +187,7 @@ fn bound_diagnostic_line(event: &str, line: String) -> String {
         pid: std::process::id(),
         event: "diagnostic_log.entry_too_large".to_string(),
         detail: json!({
-            "original_event": crate::truncate_to_utf8_byte_limit(event, 1024),
+            "original_event": &event[..event.floor_char_boundary(1024)],
             "original_bytes": line.len()
         }),
     };

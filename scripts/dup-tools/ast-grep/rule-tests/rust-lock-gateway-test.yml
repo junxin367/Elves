@@ -12,3 +12,5 @@ invalid:
   - 'pub(super) fn apply_anthropic_auth_headers(builder: RequestBuilder, key: &str, style: AnthropicAuthStyle) -> RequestBuilder { builder }'
   - 'async fn emit_sse_relay_chunk(tx: &Sender, state: &mut SseRelayState, chunk: Bytes) -> bool { false }'
   - 'async fn forward_decoded_ir_events(events: Vec<IrEvent>) -> IrForwardStatus { IrForwardStatus::Continue }'
+  - 'fn choices_has_finish_reason(payload: &Value) -> bool { false }'
+  - 'pub(crate) fn choices_has_finish_reason(payload: &Value) -> bool { false }'

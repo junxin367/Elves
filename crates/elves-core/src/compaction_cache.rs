@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use crate::cache_expiry::{
     CacheExpiry, SessionCacheExpiry, infer_cache_expiry_with_hint, merge_cache_usage, request_ttl,
 };
-use crate::gateway::gemini::payload_has_finish_reason;
+use crate::gateway::{choices_has_finish_reason, gemini::payload_has_finish_reason};
 use crate::request_headers::RequestContext;
 use crate::settings::RelayProfile;
 
@@ -872,18 +872,7 @@ impl CacheResponseObserver {
         }
         if let Ok(payload) = serde_json::from_str::<Value>(&data) {
             self.observe_json_event(&payload);
-            if payload
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|choices| {
-                    choices.iter().any(|choice| {
-                        choice
-                            .get("finish_reason")
-                            .is_some_and(|reason| !reason.is_null())
-                    })
-                })
-                || payload_has_finish_reason(&payload)
-            {
+            if choices_has_finish_reason(&payload) || payload_has_finish_reason(&payload) {
                 self.terminal_success = true;
             }
         }

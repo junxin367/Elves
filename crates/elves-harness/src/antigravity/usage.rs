@@ -31,7 +31,6 @@ use elves_core::now_ms;
 const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
 const FAILURE_RETRY: Duration = crate::cache::QUOTA_FAILURE_RETRY;
 const MANUAL_FAILURE_RETRY: Duration = crate::cache::QUOTA_MANUAL_FAILURE_RETRY;
-const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const CLI_USAGE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CLI_USAGE_OUTPUT: u64 = 256 * 1024;
 const MAX_CLI_USAGE_STDERR: u64 = 64 * 1024;
@@ -2049,7 +2048,7 @@ impl Antigravity {
                 .get(&instance)
                 .filter(|c| c.config == *config && &c.scope == scope && c.windows == windows_sig)
                 .and_then(|c| c.retained.as_ref())
-                .filter(|(collected, _)| within_retention(Some(*collected)))
+                .filter(|(collected, _)| crate::cache::within_quota_retention(Some(*collected)))
                 .cloned()
         };
         cache.insert(
@@ -2089,7 +2088,7 @@ impl Antigravity {
         (cached.config == *config
             && cached.scope == owner.scope
             && cached.windows == windows_sig
-            && within_retention(Some(*collected)))
+            && crate::cache::within_quota_retention(Some(*collected)))
         .then(|| metrics.clone())
     }
 }
@@ -3714,13 +3713,6 @@ fn cached_quota_usage(
     // 完整额度观测长期保留，不因超过 72 小时自动丢弃；正常刷新按 60 秒、瞬时失败按短退避重试。
     let retained = cached.and_then(|c| c.retained.as_ref());
     (recent, retained.cloned().unwrap_or(Value::Null))
-}
-
-fn within_retention(observed_at: Option<u64>) -> bool {
-    let now = now_ms();
-    observed_at.is_some_and(|at| {
-        at > 0 && at <= now + 30_000 && now.saturating_sub(at) < USAGE_RETENTION_MS
-    })
 }
 
 fn collect_active_windows(usage: &Value) -> Vec<ActiveWindowSpec> {

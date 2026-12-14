@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::gateway::gemini::payload_has_finish_reason;
+use crate::gateway::{choices_has_finish_reason, gemini::payload_has_finish_reason};
 use crate::settings::LayeredCompactionModelUsage;
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -403,9 +403,9 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
             response_bytes: record.response_bytes,
             response_captured_bytes: record.response_captured_bytes,
             response_truncated: record.response_truncated,
-            error: error
-                .as_deref()
-                .map(|error| crate::truncate_to_utf8_byte_limit(error, MAX_SUMMARY_ERROR_BYTES)),
+            error: error.as_deref().map(|error| {
+                error[..error.floor_char_boundary(MAX_SUMMARY_ERROR_BYTES)].to_string()
+            }),
         }
     }
 }
@@ -691,7 +691,9 @@ impl UpstreamResponseModelObserver {
                 .and_then(|error| error.get("message"))
                 .or_else(|| response.get("message"))
                 .and_then(Value::as_str)
-                .map(|message| crate::truncate_to_utf8_byte_limit(message, MAX_SUMMARY_ERROR_BYTES))
+                .map(|message| {
+                    message[..message.floor_char_boundary(MAX_SUMMARY_ERROR_BYTES)].to_string()
+                })
                 .or_else(|| Some("上游返回失败".to_string()));
         } else if matches!(
             event_type,
@@ -714,16 +716,7 @@ impl UpstreamResponseModelObserver {
             || value.get("object").and_then(Value::as_str) == Some("chat.completion")
             || value.get("object").and_then(Value::as_str) == Some("response.compaction")
             || (matches!(protocol, UpstreamResponseProtocol::ChatCompletions)
-                && value
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .is_some_and(|choices| {
-                        choices.iter().any(|choice| {
-                            choice
-                                .get("finish_reason")
-                                .is_some_and(|reason| !reason.is_null())
-                        })
-                    }))
+                && choices_has_finish_reason(value))
             || (matches!(protocol, UpstreamResponseProtocol::Anthropic)
                 && value.get("type").and_then(Value::as_str) == Some("message"))
             || (matches!(protocol, UpstreamResponseProtocol::Gemini)
@@ -1892,9 +1885,11 @@ fn trim_old_request_bodies(path: &Path, summaries: &[ProxyRequestSummary], budge
             if record.request_body.len() <= OLD_REQUEST_BODY_BYTES + OLD_REQUEST_BODY_MARKER.len() {
                 return Ok(false);
             }
-            record.request_body =
-                crate::truncate_to_utf8_byte_limit(&record.request_body, OLD_REQUEST_BODY_BYTES)
-                    + OLD_REQUEST_BODY_MARKER;
+            let truncated_end = record
+                .request_body
+                .floor_char_boundary(OLD_REQUEST_BODY_BYTES);
+            record.request_body.truncate(truncated_end);
+            record.request_body.push_str(OLD_REQUEST_BODY_MARKER);
             let line = serde_json::to_string(&record).map_err(std::io::Error::other)?;
             crate::settings::atomic_write(&detail_record_path(path, &record.id), line.as_bytes())
                 .map_err(std::io::Error::other)?;
@@ -1973,10 +1968,12 @@ fn serialize_record_for_log(record: &ProxyRequestRecord) -> serde_json::Result<S
         .min(record.response_body.len());
 
     loop {
-        trimmed.request_body =
-            crate::truncate_to_utf8_byte_limit(&record.request_body, request_budget);
-        trimmed.response_body =
-            crate::truncate_to_utf8_byte_limit(&record.response_body, response_budget);
+        trimmed.request_body = record.request_body
+            [..record.request_body.floor_char_boundary(request_budget)]
+            .to_string();
+        trimmed.response_body = record.response_body
+            [..record.response_body.floor_char_boundary(response_budget)]
+            .to_string();
         trimmed.response_truncated = true;
         trimmed.response_captured_bytes = Some(trimmed.response_body.len());
 

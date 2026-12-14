@@ -92,19 +92,6 @@ pub fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 {
         .unwrap_or(0)
 }
 
-/// 按最大字节数 `max_bytes` 截断 UTF-8 字符串；若截断点落在多字节字符中间，则向左回退至最近的 UTF-8 字符边界。
-pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
-
 /// 判断字符串是否为规范的 36 位小写连字符 UUID（如 `550e8400-e29b-41d4-a716-446655440000`）；
 /// 拒绝大写十六进制、无连字符、大括号包裹及 `urn:uuid:` 等非规范格式。
 pub fn is_canonical_uuid(id: &str) -> bool {
@@ -428,8 +415,7 @@ mod common_util_tests {
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, drain_until_newline,
         format_json_preserving_style, is_ascii_token, is_hex_len, is_single_line_text,
         normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata, sha256_hex,
-        strip_extended_and_parse_wsl_unc, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
-        valid_safe_int,
+        strip_extended_and_parse_wsl_unc, strip_verbatim_prefix, valid_safe_int,
     };
     use std::io;
 
@@ -471,7 +457,7 @@ mod common_util_tests {
             ("a😀b", 6, "a😀b"),
         ] {
             assert_eq!(
-                truncate_to_utf8_byte_limit(text, max_bytes),
+                &text[..text.floor_char_boundary(max_bytes)],
                 expected,
                 "text={text:?}, max_bytes={max_bytes}"
             );

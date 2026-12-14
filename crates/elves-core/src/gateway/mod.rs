@@ -2127,6 +2127,19 @@ pub(super) fn is_assistant_role_message(message: &Value) -> bool {
     message.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
+pub(crate) fn choices_has_finish_reason(payload: &Value) -> bool {
+    payload
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                choice
+                    .get("finish_reason")
+                    .is_some_and(|reason| !reason.is_null())
+            })
+        })
+}
+
 pub fn json_error_response(status: u16, code: &str, message: &str) -> GatewayResponse {
     let body = serde_json::to_vec(&json!({
         "error": {
@@ -2238,6 +2251,40 @@ mod tests {
             assert_eq!(stream_error.as_deref(), expected_error, "{label}");
             assert!(state.total_bytes > 0, "{label}");
             assert!(!state.captured.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn choices_has_finish_reason_detects_non_null_choice_finish_reason() {
+        let cases = [
+            ("empty_object", json!({}), false),
+            ("choices_null", json!({"choices": null}), false),
+            ("choices_not_array", json!({"choices": "stop"}), false),
+            ("choices_empty", json!({"choices": []}), false),
+            ("choice_missing_field", json!({"choices": [{}]}), false),
+            (
+                "choice_null_finish_reason",
+                json!({"choices": [{"finish_reason": null}]}),
+                false,
+            ),
+            (
+                "choice_stop",
+                json!({"choices": [{"finish_reason": "stop"}]}),
+                true,
+            ),
+            (
+                "second_choice_has_finish_reason",
+                json!({"choices": [{"finish_reason": null}, {"finish_reason": "length"}]}),
+                true,
+            ),
+            (
+                "non_string_non_null_finish_reason",
+                json!({"choices": [{"finish_reason": false}]}),
+                true,
+            ),
+        ];
+        for (label, payload, expected) in cases {
+            assert_eq!(choices_has_finish_reason(&payload), expected, "{label}");
         }
     }
 }

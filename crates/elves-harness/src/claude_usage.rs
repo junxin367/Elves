@@ -22,6 +22,7 @@ const FAILURE_RETRY: Duration = crate::cache::QUOTA_FAILURE_RETRY;
 const MANUAL_FAILURE_RETRY: Duration = crate::cache::QUOTA_MANUAL_FAILURE_RETRY;
 const PROFILE_REVALIDATE_MS: u64 = crate::cache::ACCOUNT_PROFILE_REVALIDATE_MS;
 const PROFILE_PROBE_RETRY: Duration = Duration::from_secs(600);
+#[cfg(test)]
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
@@ -1164,7 +1165,7 @@ impl Claude {
             .and_then(|cached| cached.retained.clone());
         let retained_previous = previous
             .as_ref()
-            .filter(|(collected, _)| within_retention(Some(*collected)))
+            .filter(|(collected, _)| crate::cache::within_quota_retention(Some(*collected)))
             .and_then(|(collected, old)| {
                 filter_retained_local_metrics(old).map(|filtered| (*collected, filtered))
             });
@@ -1213,7 +1214,7 @@ impl Claude {
         let (collected, metrics) = cached.retained.as_ref()?;
         if cached.config != *config
             || cached.windows != metrics_scope(usage, &local_windows(usage))
-            || !within_retention(Some(*collected))
+            || !crate::cache::within_quota_retention(Some(*collected))
         {
             return None;
         }
@@ -1230,7 +1231,7 @@ fn filter_retained_local_metrics(metrics: &Value) -> Option<Value> {
             v.is_object()
                 && v["observedAtMs"]
                     .as_u64()
-                    .is_none_or(|at| within_retention(Some(at)))
+                    .is_none_or(|at| crate::cache::within_quota_retention(Some(at)))
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
@@ -1296,14 +1297,6 @@ fn cached_usage(
         ),
         None => (None, false),
     }
-}
-
-/// 原采集时间仍在 72 小时保留期内（允许 30 秒时钟误差），与网页 claudeUsageMaxAgeMs 的判断一致。
-fn within_retention(observed_at: Option<u64>) -> bool {
-    let now = now_ms();
-    observed_at.is_some_and(|at| {
-        at > 0 && at <= now + 30_000 && now.saturating_sub(at) < USAGE_RETENTION_MS
-    })
 }
 
 fn local_windows(usage: &Value) -> Value {

@@ -98,6 +98,14 @@ pub(crate) fn retry_after_ms(checked: Instant, cooldown: Duration) -> Option<u64
         .filter(|&ms| ms > 0)
 }
 
+/// 原采集时间仍在 72 小时保留期内（允许 30 秒时钟误差），与网页 claudeUsageMaxAgeMs 的判断一致。
+pub(crate) fn within_quota_retention(observed_at: Option<u64>) -> bool {
+    let now = elves_core::now_ms();
+    observed_at.is_some_and(|at| {
+        at > 0 && at <= now + 30_000 && now.saturating_sub(at) < QUOTA_PROFILE_MAX_AGE_MS
+    })
+}
+
 pub(crate) fn usage_status_with_retry(
     usage: &Value,
     failure: &Value,
@@ -297,6 +305,32 @@ mod tests {
         assert!(cache.entries.lock().await.len() <= MAX_ENTRIES);
         cache.clear().await;
         assert!(cache.entries.lock().await.is_empty());
+    }
+
+    #[test]
+    fn within_quota_retention_enforces_clock_skew_and_max_age_bounds() {
+        let now = elves_core::now_ms();
+        let cases = [
+            ("none", None, false),
+            ("zero", Some(0), false),
+            ("now", Some(now), true),
+            ("future_within_30s_skew", Some(now + 20_000), true),
+            ("future_beyond_30s_skew", Some(now + 60_000), false),
+            (
+                "past_within_72h",
+                Some(now.saturating_sub(QUOTA_PROFILE_MAX_AGE_MS - 10_000)),
+                true,
+            ),
+            (
+                "past_beyond_72h",
+                Some(now.saturating_sub(QUOTA_PROFILE_MAX_AGE_MS + 10_000)),
+                false,
+            ),
+            ("u64_max", Some(u64::MAX), false),
+        ];
+        for (label, observed_at, expected) in cases {
+            assert_eq!(within_quota_retention(observed_at), expected, "{label}");
+        }
     }
 }
 
