@@ -1216,6 +1216,20 @@ export function requestReadOverWs(action, payload, signal = null) {
   });
 }
 
+export function abortError(reason) {
+  if (reason instanceof Error) return reason;
+  if (typeof DOMException === "function") return new DOMException(String(reason || "请求已取消"), "AbortError");
+  return Object.assign(new Error(String(reason || "请求已取消")), { name: "AbortError" });
+}
+
+export function notifyStreamOnlineIfNotGuarded({ inactive = false, explicitOffline = false, explicitOfflineAt = 0, now = Date.now(), stream } = {}) {
+  if (inactive) return false;
+  // Android 原生刚在 1500ms 保护窗内宣告断网时，忽略滞后的旧 WebView window.online，不提前撤销 1.2s 拆流防抖。
+  if (explicitOffline && now >= explicitOfflineAt && now - explicitOfflineAt < 1500) return false;
+  stream.noteNetworkChange({ reason: "online", online: true });
+  return true;
+}
+
 export function createChannelEventStream() {
   const sockets = new Map();
   const retries = new Map();
@@ -1924,11 +1938,7 @@ export function createChannelEventStream() {
     if (waiting.length && !globalThis.document?.hidden) routeRetry = setTimeout(update, Math.max(100, Math.min(...waiting) - now));
   }
   function handleOnline() {
-    if (closed) return;
-    const now = Date.now();
-    // Android 原生刚在 1500ms 保护窗内宣告断网时，忽略滞后的旧 WebView window.online，不提前撤销 1.2s 拆流防抖。
-    if (explicitOffline && now >= explicitOfflineAt && now - explicitOfflineAt < 1500) return;
-    stream.noteNetworkChange({ reason: "online", online: true });
+    notifyStreamOnlineIfNotGuarded({ inactive: closed, explicitOffline, explicitOfflineAt, stream });
   }
   listeners.add(update);
   globalThis.addEventListener?.("online", handleOnline);

@@ -478,6 +478,15 @@ function settleAppearanceTransition(root) {
   });
 }
 
+export function applyLoadedBuiltinThemes(result) {
+  if (!result?.ok) return false;
+  reconcileAppearanceWithThemes();
+  applyAppearance(consumeRepairedThemeFallback());
+  if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
+  syncAppearanceThemeControls?.();
+  return true;
+}
+
 // 启动时优先复用本机缓存的内置主题（免首屏 2-RTT 4 次主题请求，空闲时后台静默核对更新）、
 // 应用外观，仅在存在自定义背景图或首次未建档时打开背景图 IDB，并开始自动主题与环境光订阅。
 export function startAppearance() {
@@ -497,23 +506,11 @@ export function startAppearance() {
     if (hydratedFromCache) persistLegacyPaletteOverrideMigration();
   }
   if (!builtinThemesLoaded) {
-    void loadBuiltinThemes().then(result => {
-      if (!result?.ok) return;
-      reconcileAppearanceWithThemes();
-      applyAppearance(consumeRepairedThemeFallback());
-      if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
-      syncAppearanceThemeControls?.();
-    });
+    void loadBuiltinThemes().then(applyLoadedBuiltinThemes);
   } else if (hydratedFromCache) {
     // 命中本地主题缓存后延后 4s 后台静默核对内置主题更新，避免与首屏 API 抢占带宽和连接槽。
     setTimeout(() => {
-      void loadBuiltinThemes({ force: true }).then(result => {
-        if (!result?.ok) return;
-        reconcileAppearanceWithThemes();
-        applyAppearance(consumeRepairedThemeFallback());
-        if (!result.failed?.length) persistLegacyPaletteOverrideMigration();
-        syncAppearanceThemeControls?.();
-      });
+      void loadBuiltinThemes({ force: true }).then(applyLoadedBuiltinThemes);
     }, 4000);
   }
   recordThemeDiagnostic("theme.snapshot", { reason: "startup" });

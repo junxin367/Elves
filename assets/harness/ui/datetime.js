@@ -108,6 +108,13 @@ function clampToBounds(ms, minMs, maxMs, mode = "datetime") {
   return next;
 }
 
+export function stepCalendarMonth(year, month, delta) {
+  const total = year * 12 + month + delta;
+  const nextYear = Math.floor(total / 12);
+  const nextMonth = ((total % 12) + 12) % 12;
+  return { year: nextYear, month: nextMonth };
+}
+
 function isDayAllowed(year, month, day, minMs, maxMs) {
   const start = new Date(year, month, day, 0, 0, 0, 0).getTime();
   const end = new Date(year, month, day, 23, 59, 59, 999).getTime();
@@ -359,11 +366,7 @@ export function openDateTimePicker(trigger) {
   setAttr(prevBtn, "aria-label", "上个月");
   prevBtn.append(icon("chevronLeft"));
   prevBtn.onclick = () => {
-    viewMonth -= 1;
-    if (viewMonth < 0) {
-      viewMonth = 11;
-      viewYear -= 1;
-    }
+    ({ year: viewYear, month: viewMonth } = stepCalendarMonth(viewYear, viewMonth, -1));
     sync();
   };
 
@@ -373,11 +376,7 @@ export function openDateTimePicker(trigger) {
   setAttr(nextBtn, "aria-label", "下个月");
   nextBtn.append(icon("chevronRight"));
   nextBtn.onclick = () => {
-    viewMonth += 1;
-    if (viewMonth > 11) {
-      viewMonth = 0;
-      viewYear += 1;
-    }
+    ({ year: viewYear, month: viewMonth } = stepCalendarMonth(viewYear, viewMonth, 1));
     sync();
   };
   calHead.append(prevBtn, monthLabel, nextBtn);

@@ -75,7 +75,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | MCP 与 Skills 设置页外壳 | `js-lock-extension-settings-shell` | `assets/harness/features/settings/extension-settings-shell.js`：`awaitWithAbort`、`bumpHotCacheEpoch`、`clearHotCache`、`createExtensionHotCacheStore`、`currentScopeKey`、`ensureModuleCacheSubscription`、`formatSyncReportSuffix`、`isPauseWriteError`、`mountExtensionMatrixSettings`、`readHotCache`、`renderEnvGroupIcon`、`startOrJoinSharedRead`、`writeHotCache` |
 | MCP 与 Skills 弹窗公共组件与字段工具 | `js-lock-extension-modals-common` | `assets/harness/features/settings/extension-modals-common.js`：`bindInputValue`、`clearFieldError`、`createDynamicError`、`createExtensionAsyncDetailModal`、`createExtensionFormModal`、`createExtensionImportModal`、`createFieldSlot`、`createImportSelectionCheckbox`、`createInstanceSourceChips`、`createReservedError`、`createTargetInstancesField`、`initialEnabledInstanceSet`、`normalizeReturnFocus`、`serializeDraftSignature`、`setDynamicError` |
 | 动效判定与等待 | `js-lock-ui-motion` | `assets/harness/ui/motion.js`：`canAnimateMotion`、`computePanelExitDurationMs`、`nowMs`、`prefersReducedMotion`、`waitForMotionEnd` |
-| UI 组件 DOM 辅助 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`setAttr`（同时锁定已删除旧名 `createNode` 防复活） |
+| UI 组件 DOM 辅助与元素 CSS 像素值读取 | `js-lock-ui-dom` | `assets/harness/ui/dom.js`：`element`、`mergeClassList`、`normalizeSize`、`readCssPx`、`setAttr`（同时锁定已删除旧名 `createNode`、`readWorkspaceCssPx` 防复活） |
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
 | 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
@@ -86,7 +86,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 工作区相对路径提及归属匹配 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath` |
 | 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 | 排队快照版本号判定、触达版本递增与可见排队消息键提取 | `js-lock-session-model` | `assets/harness/features/conversation/session-model.js`：`isVersionedQueueSnapshot`、`bumpStateTouchedVersions`、`visibleQueueMessageKey`（同时锁定已删除旧名 `queueSnapshotIsVersioned` 防复活） |
-| 排除指定故障源的通道测量快照构造 | `js-lock-channels` | `assets/harness/channels.js`：`measurementsExcludingOrigin` |
+| 排除指定故障源的通道测量快照、统一 AbortError 构造与 1500ms 保护窗防抖联网通知 | `js-lock-channels` | `assets/harness/channels.js`：`abortError`、`measurementsExcludingOrigin`、`notifyStreamOnlineIfNotGuarded`（同时锁定已删除旧名 `makeAbortError` 防复活） |
 | 队列面板输入框刷新与当前线程读取辅助 | `js-lock-queue-state` | `assets/harness/features/queue/state.js`：`refreshQueuePaneComposer`、`resolveQueuePaneThread`（同时锁定已删除旧名 `refreshPane` 防复活） |
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
 | 只读快照在途写入叠加层按 opId 安全清理与实例独立串行 Promise 队列工厂 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue` |
@@ -112,6 +112,15 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 提示词优化项偏移量钳位与顺序保留克隆 | `js-lock-prompt-optimization-state` | `assets/harness/features/composer/prompt-optimization-state.js`：`clampPromptOptimizationOffsetItem` |
 | 输入区业务只读判定（含/不含未加载固定会话） | `js-lock-session-composer` | `assets/harness/features/composer/session-composer.js`：`evaluateComposerBusinessReadOnly`（同时锁定已删除旧名 `isPromptReadOnly`、`isOptimizationReadOnly` 防复活） |
 | 懒加载挂起态返回事件监听工厂 | `js-lock-lazy-page` | `assets/harness/core/lazy-page.js`：`createPendingBackListener`（同时锁定已删除旧名 `onPendingKeyDown`、`onPendingNativeBack` 防复活） |
+| PC 右侧标签面板入场/退场过渡结束事件过滤 | `js-lock-reader-layout` | `assets/harness/session-tools/reader-layout.js`：`createReaderTransitionFilter` |
+| PC 工作区标签页右键批量关闭目标选择 | `js-lock-reader-tabs` | `assets/harness/session-tools/reader-tabs.js`：`selectReaderBatchCloseTabs` |
+| 工作区“打开方式”菜单项列表构造 | `js-lock-open-in` | `assets/harness/features/session/open-in.js`：`buildOpenInMenuChoices` |
+| 自动跟底滚动容器与子滚动区位置恢复 | `js-lock-scroll-follow` | `assets/harness/ui/scroll-follow.js`：`applyScrollFollowRestore`（同时锁定已删除旧名 `applyRestore`、`applyTrackedRestore` 防复活） |
+| 暂存视频资源及封面接口路径构造 | `js-lock-local-inputs` | `assets/harness/local-inputs.js`：`stagedVideoUrl`（同时锁定已删除旧名 `stagedVideoPosterUrl` 防复活） |
+| 内置主题加载完成后对账与应用外观 | `js-lock-appearance-apply` | `assets/harness/features/appearance/apply.js`：`applyLoadedBuiltinThemes` |
+| FRP 配置字段更新并按自定义公网来源标志清空 publicOrigin | `js-lock-remote-access` | `assets/harness/features/remote-access.js`：`patchFrpConfigWithAutoOrigin` |
+| 日历月份步进与跨年回绕 | `js-lock-ui-datetime` | `assets/harness/ui/datetime.js`：`stepCalendarMonth` |
+| 渲染消息条目与 `turnId:id` 数据键匹配 | `js-lock-media-state` | `assets/harness/features/messages/media-state.js`：`matchesRenderedMessageItem` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

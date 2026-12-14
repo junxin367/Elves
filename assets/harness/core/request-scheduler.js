@@ -6,6 +6,8 @@
 // - 同源多 iframe 经 window.top 共享并发计数，防止多标签叠加挤爆 HTTP/1.1 6 连接池；
 // - 同参数无副作用只读请求在途去重，支持多调用方各自独立 AbortSignal（仅全员取消才中止底层请求）。
 
+import { abortError } from "../channels.js";
+
 export const REQUEST_PRIORITY = Object.freeze({
   P0: 0,
   P1: 1,
@@ -38,12 +40,6 @@ export function classifyApiPriority(path, { resourcePriority = "foreground" } = 
     return REQUEST_PRIORITY.P1;
   }
   return REQUEST_PRIORITY.P2;
-}
-
-function abortError(reason) {
-  if (reason instanceof Error) return reason;
-  if (typeof DOMException === "function") return new DOMException(String(reason || "请求已取消"), "AbortError");
-  return Object.assign(new Error(String(reason || "请求已取消")), { name: "AbortError" });
 }
 
 function attachHostSchedulerMethods(coord) {

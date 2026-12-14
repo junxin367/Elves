@@ -8,7 +8,6 @@ import {
   isLocalInput,
   localInputBridge,
   stagedImageUrl,
-  stagedVideoPosterUrl,
   stagedVideoUrl,
   validStagedSingleSlot,
   validateLocalInputs,
@@ -1701,7 +1700,7 @@ export function createComposerAttachmentsController({
       // 用户要求补齐编辑区视频附件缩略图与弹窗播放预览：与图片共用编辑区附件框尺寸（PC 80×80px / 移动端 40×40px）+ 底部名称行，点击打开统一视频预览弹窗。
       item.classList.add("composer-local-attachment", "composer-video-attachment");
       const videoUrl = stagedVideoUrl(entry);
-      const posterUrl = stagedVideoPosterUrl(entry);
+      const posterUrl = stagedVideoUrl(entry, { poster: true });
       const poster = document.createElement("img");
       poster.className = "composer-attachment-image composer-video-poster";
       poster.alt = entry.name;

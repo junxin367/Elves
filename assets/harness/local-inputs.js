@@ -44,16 +44,10 @@ export function stagedImageUrl(entry) {
   return `${prefix}/${slot.id}/${slot.index}/image`;
 }
 
-export function stagedVideoUrl(entry) {
+export function stagedVideoUrl(entry, { poster = false } = {}) {
   const slot = entry?.staged;
   if (!validStagedSingleSlot(slot) || !isVideoFileName(entry?.name)) return null;
-  return `/api/input-files/${slot.id}/${slot.index}/video`;
-}
-
-export function stagedVideoPosterUrl(entry) {
-  const slot = entry?.staged;
-  if (!validStagedSingleSlot(slot) || !isVideoFileName(entry?.name)) return null;
-  return `/api/input-files/${slot.id}/${slot.index}/video/poster`;
+  return `/api/input-files/${slot.id}/${slot.index}/video${poster ? "/poster" : ""}`;
 }
 
 export function imageAttachmentPayload(entry) {

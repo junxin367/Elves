@@ -10,6 +10,15 @@ import { mountSubagentsView } from "../subagent-views.js";
 import { control, detailKey, displayedPath, node, sections } from "./changes-protocol.js";
 import { mountSessionToolPages } from "./changes-pages.js";
 
+export function selectReaderBatchCloseTabs(keys, anchorKey, mode) {
+  const order = [...keys];
+  if (mode === "others") return order.filter(item => item !== anchorKey);
+  const index = order.indexOf(anchorKey);
+  if (mode === "left") return index > 0 ? order.slice(0, index) : [];
+  if (mode === "right") return index >= 0 && index < order.length - 1 ? order.slice(index + 1) : [];
+  return [];
+}
+
 export function tabKey(item) {
   if (item.kind === "launcher") return JSON.stringify(["launcher", item.nonce]);
   if (item.kind === "task") return JSON.stringify(["task", item.taskId]);
@@ -410,42 +419,32 @@ export function createReaderTabs({
       tab.popupWidth = 112;
       tab.popupAutoWidth = true;
       tab.setAttribute("aria-label", `${labelNode.textContent || label}标签页操作`);
+      const closeBatch = mode => {
+        if (!ownsTab()) return;
+        const targets = selectReaderBatchCloseTabs(context.tabs.keys(), key, mode);
+        if (targets.length) closeTabs(targets, { context, fallbackRecord: record });
+      };
       tab.menuOptions = [
         {
           value: "closeOthers",
           label: "关闭其他标签页",
           icon: "closeOthers",
           disabled: order.length <= 1,
-          action: () => {
-            if (!ownsTab()) return;
-            const others = [...context.tabs.keys()].filter(tabKey => tabKey !== key);
-            if (others.length) closeTabs(others, { context, fallbackRecord: record });
-          },
+          action: () => closeBatch("others"),
         },
         {
           value: "closeLeft",
           label: "关闭左侧标签页",
           icon: "closeLeft",
           disabled: index <= 0,
-          action: () => {
-            if (!ownsTab()) return;
-            const currentOrder = [...context.tabs.keys()],
-              currentIndex = currentOrder.indexOf(key);
-            if (currentIndex > 0) closeTabs(currentOrder.slice(0, currentIndex), { context, fallbackRecord: record });
-          },
+          action: () => closeBatch("left"),
         },
         {
           value: "closeRight",
           label: "关闭右侧标签页",
           icon: "closeRight",
           disabled: index >= order.length - 1,
-          action: () => {
-            if (!ownsTab()) return;
-            const currentOrder = [...context.tabs.keys()],
-              currentIndex = currentOrder.indexOf(key);
-            if (currentIndex >= 0 && currentIndex < currentOrder.length - 1)
-              closeTabs(currentOrder.slice(currentIndex + 1), { context, fallbackRecord: record });
-          },
+          action: () => closeBatch("right"),
         },
         {
           value: "closeAll",

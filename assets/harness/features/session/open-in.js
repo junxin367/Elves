@@ -156,6 +156,20 @@ export function applicationIcon(target) {
   return node;
 }
 
+// 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
+// 与右键“打开方式”子菜单一致通过 renderIcon 交给 ui/menu-parts.js 附加 .menu-icon，不得手工 prepend 绕过。
+export function buildOpenInMenuChoices(targets, onSelect) {
+  return targets?.length
+    ? targets.map(target => ({
+        value: target.target,
+        label: target.label,
+        iconKey: target.icon || "",
+        renderIcon: () => applicationIcon(target),
+        action: () => onSelect(target),
+      }))
+    : [{ label: "未检测到可用应用", disabled: true }];
+}
+
 function normalizeTargets(result, context) {
   if (result?.ok !== true || typeof result.root !== "string" || !result.root || result.root.length > 32768 || !Array.isArray(result.targets))
     throw new Error("工作区应用列表无效，请重新打开会话。");
@@ -449,19 +463,6 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     popup.style.left = `${Math.max(left + 8, Math.min(box.right - menuWidth, left + width - menuWidth - 8))}px`;
     popup.style.top = `${upward ? Math.max(top + 8, box.top - menuHeight - 6) : box.bottom + 6}px`;
   }
-  function menuOptions(context, result) {
-    // 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
-    // 与右键“打开方式”子菜单一致通过 renderIcon 交给 ui/menu-parts.js 附加 .menu-icon，不得手工 prepend 绕过。
-    return result.targets.length
-      ? result.targets.map(target => ({
-          value: target.target,
-          label: target.label,
-          iconKey: target.icon || "",
-          renderIcon: () => applicationIcon(target),
-          action: () => activate(target, context),
-        }))
-      : [{ label: "未检测到可用应用", disabled: true }];
-  }
   async function showMenu() {
     if (ownsPopup()) {
       closePopup(true);
@@ -471,12 +472,15 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     if (!context || opening) return;
     beforeOpen();
     // 用户要求去掉弹出菜单顶部的 Open in 描述：只展示应用列表，保留按钮的无障碍名称。
-    arrow.menuOptions = loaded?.key === context.key ? menuOptions(context, loaded) : [{ label: "正在加载可用应用…", disabled: true }];
+    arrow.menuOptions =
+      loaded?.key === context.key
+        ? buildOpenInMenuChoices(loaded.targets, target => activate(target, context))
+        : [{ label: "正在加载可用应用…", disabled: true }];
     openPopup(arrow);
     try {
       const result = await readTargets(context, true);
       if (!owns(context) || !ownsPopup()) return;
-      arrow.menuOptions = menuOptions(context, result);
+      arrow.menuOptions = buildOpenInMenuChoices(result.targets, target => activate(target, context));
       renderPopup();
       fitMenu();
       const first = activePopup.list.querySelector("button:not(:disabled)");
@@ -822,16 +826,6 @@ function createWorkspaceOpenInMenu(context, current) {
       if (owns(context) && error.name !== "AbortError") notice(error.message || "无法打开工作区", true);
     }
   };
-  const buildChoices = result =>
-    result.targets.length
-      ? result.targets.map(target => ({
-          value: target.target,
-          label: target.label,
-          iconKey: target.icon || "",
-          renderIcon: () => applicationIcon(target),
-          action: () => activate(target),
-        }))
-      : [{ label: "未检测到可用应用", disabled: true }];
   return {
     disabled: !context,
     submenuKey: context?.key,
@@ -850,8 +844,8 @@ function createWorkspaceOpenInMenu(context, current) {
     peekSubmenu: () => {
       if (!owns(context)) return null;
       const cached = peekWorkspaceOpenInTargets(context);
-      return cached ? buildChoices(cached) : null;
+      return cached ? buildOpenInMenuChoices(cached.targets, activate) : null;
     },
-    submenu: async ({ signal }) => buildChoices(await read(signal, { reuseInFlight: true })),
+    submenu: async ({ signal }) => buildOpenInMenuChoices((await read(signal, { reuseInFlight: true })).targets, activate),
   };
 }

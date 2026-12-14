@@ -1,0 +1,13 @@
+id: js-lock-media-state
+valid:
+  - 'import { matchesRenderedMessageItem } from "./media-state.js";'
+  - 'const ok = matchesRenderedMessageItem(entry, rendered?.item?.id, turnId, message.dataset.key);'
+  - 'const helper = { matchesRenderedMessageItem() { return false; } };'
+  - 'function matchesRenderedMessageItemStrict() { return false; }'
+  - 'export { matchesRenderedMessageItemStrict } from "./other.js";'
+invalid:
+  - 'function matchesRenderedMessageItem(entry, id, turnId, key) { return false; }'
+  - 'export const matchesRenderedMessageItem = (entry, id, turnId, key) => false;'
+  - 'export { matchesRenderedMessageItem } from "./media-state.js";'
+  - 'export { matchItem as matchesRenderedMessageItem };'
+  - 'export { matchItem as matchesRenderedMessageItem } from "./media-state.js";'

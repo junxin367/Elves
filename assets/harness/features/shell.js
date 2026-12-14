@@ -7,7 +7,7 @@ import { mountSessionMenu } from "../session-menu.js";
 import { watchTaskList } from "../background-tasks.js";
 import { copyText } from "../ui/clipboard.js";
 import { confirmAction } from "../ui/dialog.js";
-import { $ } from "../ui/dom.js";
+import { $, readCssPx } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_ENTER_MS, MOTION_EXIT_FALLBACK_MS, MOTION_EXIT_MS, canAnimateMotion, waitForMotionEnd } from "../ui/motion.js";
@@ -304,28 +304,20 @@ export function shell() {
   const sidebarExitFallbackMs = typeof MOTION_EXIT_FALLBACK_MS === "number" ? MOTION_EXIT_FALLBACK_MS : 205;
   let desktopSidebarMotion = null;
   let desktopSidebarGpuShiftToken = null;
-  const readWorkspaceCssPx = (prop, fallback) => {
-    const inlineRaw = workspace.style?.getPropertyValue?.(prop) ?? workspace.style?.values?.get?.(prop);
-    const inlineNum = Number.parseFloat(inlineRaw);
-    if (Number.isFinite(inlineNum) && inlineNum > 0) return inlineNum;
-    const computedRaw = typeof window !== "undefined" ? window.getComputedStyle?.(workspace)?.getPropertyValue?.(prop) : "";
-    const computedNum = Number.parseFloat(computedRaw);
-    return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
-  };
   const planDesktopSidebarPush = (
     prevOpen,
     nextOpen,
     {
       readerOpenBefore = workspace.classList?.contains?.("workspace-reader-open") === true,
       readerOpenAfter = readerOpenBefore,
-      readerWidthBefore = readerOpenBefore ? readWorkspaceCssPx("--workspace-reader-width", 480) : 480,
+      readerWidthBefore = readerOpenBefore ? readCssPx(workspace, "--workspace-reader-width", 480) : 480,
       readerWidthAfter = readerWidthBefore,
     } = {},
   ) => {
     const hostWidth = workspace.clientWidth || workspace.getBoundingClientRect?.().width || 0;
     const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
-    const maxContentWidth = readWorkspaceCssPx("--conversation-max-width", 950);
-    const minEdgePadding = readWorkspaceCssPx("--layout-content-gutter", 24);
+    const maxContentWidth = readCssPx(workspace, "--conversation-max-width", 950);
+    const minEdgePadding = readCssPx(workspace, "--layout-content-gutter", 24);
     return classifyPushTransition({
       hostWidth,
       viewportWidth,
@@ -439,7 +431,7 @@ export function shell() {
       const hadMotion = Boolean(desktopSidebarMotion);
       const prevSidebarOpen = desktopSidebarOpen;
       const readerOpenBefore = workspace.classList?.contains?.("workspace-reader-open") === true;
-      const readerWidthBefore = readerOpenBefore ? readWorkspaceCssPx("--workspace-reader-width", 480) : 480;
+      const readerWidthBefore = readerOpenBefore ? readCssPx(workspace, "--workspace-reader-width", 480) : 480;
       let pushPlan = null;
       if (hadMotion) finishDesktopSidebarMotion({ clearMotionClasses: false, clearGpuShift: false });
       const conversation = $(".conversation");
@@ -456,7 +448,7 @@ export function shell() {
         const readerWidthAfter = readerOpenAfter
           ? Number.isFinite(syncedReaderWidth) && syncedReaderWidth > 0
             ? syncedReaderWidth
-            : readWorkspaceCssPx("--workspace-reader-width", readerWidthBefore)
+            : readCssPx(workspace, "--workspace-reader-width", readerWidthBefore)
           : readerWidthBefore;
         pushPlan = planDesktopSidebarPush(prevSidebarOpen, open, {
           readerOpenBefore,

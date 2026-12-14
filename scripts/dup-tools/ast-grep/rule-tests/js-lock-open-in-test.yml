@@ -1,0 +1,13 @@
+id: js-lock-open-in
+valid:
+  - 'import { buildOpenInMenuChoices } from "./open-in.js";'
+  - 'const items = buildOpenInMenuChoices(result.targets, onSelect);'
+  - 'const helper = { buildOpenInMenuChoices() { return []; } };'
+  - 'function buildOpenInMenuChoicesCustom() { return []; }'
+  - 'export { buildOpenInMenuChoicesCustom } from "./other.js";'
+invalid:
+  - 'function buildOpenInMenuChoices(targets, onSelect) { return []; }'
+  - 'export const buildOpenInMenuChoices = (targets, onSelect) => [];'
+  - 'export { buildOpenInMenuChoices } from "./open-in.js";'
+  - 'export { makeChoices as buildOpenInMenuChoices };'
+  - 'export { makeChoices as buildOpenInMenuChoices } from "./open-in.js";'

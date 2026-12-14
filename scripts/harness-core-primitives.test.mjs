@@ -13,7 +13,12 @@ import { withHarnessMocks } from "./harness-esm-loader.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 import { loadHarnessCss, parseCss } from "./harness-css-helper.mjs";
 import { createStore, shallowEqual } from "../assets/harness/core/store.js";
-import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
+import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
+import { abortError, notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
+import { createReaderTransitionFilter } from "../assets/harness/session-tools/reader-layout.js";
+import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
+import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
+import { stepCalendarMonth } from "../assets/harness/ui/datetime.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -4798,5 +4803,240 @@ test("ARCH-R45 pack-08：prosemirror-prompt / composer-rules / queue-state / his
       activeCtrl = null;
       assert.equal(resetPromptHistoryForScope({}, "scope-c", "scope-d", { force: true }), "scope-d");
     },
+  );
+});
+
+test("ARCH-R45 合并包 r45-pack-10：直接 ESM 导入覆盖 r45-10-1/2/3/4/5/6/8 全部唯一实现", async () => {
+  // 1. r45-10-1 (98804ff49044)：channels.js::abortError
+  const existingErr = new Error("已有错误");
+  assert.equal(abortError(existingErr), existingErr);
+  const customAbort = abortError("用户主动取消");
+  assert.equal(customAbort.name, "AbortError");
+  assert.equal(customAbort.message, "用户主动取消");
+  const defaultAbort = abortError("");
+  assert.equal(defaultAbort.name, "AbortError");
+  assert.equal(defaultAbort.message, "请求已取消");
+  const savedDomException = globalThis.DOMException;
+  try {
+    globalThis.DOMException = undefined;
+    const fallbackAbort = abortError("无 DOMException 环境");
+    assert.ok(fallbackAbort instanceof Error);
+    assert.equal(fallbackAbort.name, "AbortError");
+    assert.equal(fallbackAbort.message, "无 DOMException 环境");
+  } finally {
+    globalThis.DOMException = savedDomException;
+  }
+
+  // 2. r45-10-1 (aa68a1a4be29)：channels.js::notifyStreamOnlineIfNotGuarded
+  const onlineCalls = [];
+  const fakeStream = { noteNetworkChange: payload => onlineCalls.push(payload) };
+  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: true, explicitOffline: false, explicitOfflineAt: 0, now: 5000, stream: fakeStream }), false);
+  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2499, stream: fakeStream }), false);
+  assert.equal(onlineCalls.length, 0);
+  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 1000, now: 2500, stream: fakeStream }), true);
+  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: true, explicitOfflineAt: 5000, now: 4000, stream: fakeStream }), true);
+  assert.equal(notifyStreamOnlineIfNotGuarded({ inactive: false, explicitOffline: false, explicitOfflineAt: 1000, now: 1200, stream: fakeStream }), true);
+  assert.deepEqual(onlineCalls, [
+    { reason: "online", online: true },
+    { reason: "online", online: true },
+    { reason: "online", online: true },
+  ]);
+
+  // 3. r45-10-2 (3782cbb57550)：ui/dom.js::readCssPx
+  const inlineNode = { style: { getPropertyValue: prop => (prop === "--w" ? "512px" : "0px") } };
+  assert.equal(readCssPx(inlineNode, "--w", 480), 512);
+  const mapStyleNode = { style: { values: new Map([["--w", "360px"]]) } };
+  assert.equal(readCssPx(mapStyleNode, "--w", 480), 360);
+  const savedWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      getComputedStyle: node => ({
+        getPropertyValue: prop => (node === inlineNode && prop === "--computed" ? "920px" : "-10px"),
+      }),
+    };
+    assert.equal(readCssPx(inlineNode, "--computed", 950), 920);
+    assert.equal(readCssPx(inlineNode, "--bad", 24), 24);
+    assert.ok(Number.isNaN(readCssPx(inlineNode, "--missing", NaN)));
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  }
+
+  // 4. r45-10-2 (4844c63dbe3c)：session-tools/reader-layout.js::createReaderTransitionFilter
+  const dock = { id: "dock" };
+  const other = { id: "child" };
+  const finishCalls = [];
+  const finish = arg => finishCalls.push(arg);
+  const enterFilter = createReaderTransitionFilter(dock, finish, { completeExit: false });
+  const exitFilter = createReaderTransitionFilter(dock, finish, { completeExit: true });
+  enterFilter({ target: other, propertyName: "transform" });
+  enterFilter({ target: dock, propertyName: "width" });
+  assert.equal(finishCalls.length, 0);
+  enterFilter({ target: dock, propertyName: "transform" });
+  exitFilter({ target: dock, propertyName: "opacity" });
+  exitFilter({});
+  assert.deepEqual(finishCalls, [{ completeExit: false }, { completeExit: true }, { completeExit: true }]);
+
+  // 5. r45-10-4 (67afd8f7bca6)：ui/scroll-follow.js::applyScrollFollowRestore
+  const hiddenEl = { isConnected: true, clientHeight: 0, scrollHeight: 400, scrollTop: 10 };
+  assert.deepEqual(applyScrollFollowRestore(hiddenEl, { follow: true, lastTop: 80 }), { restored: false, lastTop: 80 });
+  assert.equal(hiddenEl.scrollTop, 10);
+
+  let writeCount = 0;
+  const makeScrollEl = (scrollTop, scrollHeight = 500, clientHeight = 200) => {
+    let top = scrollTop;
+    return {
+      isConnected: true,
+      clientHeight,
+      scrollHeight,
+      get scrollTop() {
+        return top;
+      },
+      set scrollTop(val) {
+        writeCount++;
+        top = Math.max(0, Math.min(scrollHeight - clientHeight, val));
+      },
+    };
+  };
+  const followEl = makeScrollEl(100);
+  assert.deepEqual(applyScrollFollowRestore(followEl, { follow: true, lastTop: 100 }), { restored: true, lastTop: 300 });
+  assert.equal(followEl.scrollTop, 300);
+  const prevWrites = writeCount;
+  assert.deepEqual(applyScrollFollowRestore(followEl, { follow: true, lastTop: 300 }), { restored: true, lastTop: 300 });
+  assert.equal(writeCount, prevWrites, "距底 < 0.5px 不应重复写 scrollTop");
+
+  const pausedEl = makeScrollEl(0);
+  assert.deepEqual(applyScrollFollowRestore(pausedEl, { follow: false, lastTop: 120 }), { restored: true, lastTop: 120 });
+  assert.equal(pausedEl.scrollTop, 120);
+  assert.deepEqual(applyScrollFollowRestore(pausedEl, { follow: false, lastTop: 9999 }), { restored: true, lastTop: 300 });
+  assert.equal(pausedEl.scrollTop, 300);
+
+  // 6. r45-10-5 (f49ed245f655)：local-inputs.js::stagedVideoUrl
+  const validVideoEntry = {
+    name: "demo.MP4",
+    staged: { id: "12345678-1234-1234-1234-123456789abc", index: 3, entries: 1 },
+  };
+  assert.equal(stagedVideoUrl(validVideoEntry), "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video");
+  assert.equal(stagedVideoUrl(validVideoEntry, { poster: true }), "/api/input-files/12345678-1234-1234-1234-123456789abc/3/video/poster");
+  assert.equal(stagedVideoUrl({ ...validVideoEntry, name: "readme.txt" }), null);
+  assert.equal(stagedVideoUrl({ ...validVideoEntry, name: "readme.txt" }, { poster: true }), null);
+  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: "bad", index: 0, entries: 1 } }), null);
+  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: validVideoEntry.staged.id, index: 16, entries: 1 } }), null);
+  assert.equal(stagedVideoUrl({ name: "demo.webm", staged: { id: validVideoEntry.staged.id, index: 0, entries: 2 } }), null);
+
+  // 7. r45-10-8 (7a26a3361641)：ui/datetime.js::stepCalendarMonth
+  assert.deepEqual(stepCalendarMonth(2026, 0, -1), { year: 2025, month: 11 });
+  assert.deepEqual(stepCalendarMonth(2026, 11, 1), { year: 2027, month: 0 });
+  assert.deepEqual(stepCalendarMonth(2026, 5, -1), { year: 2026, month: 4 });
+  assert.deepEqual(stepCalendarMonth(2026, 5, 1), { year: 2026, month: 6 });
+  assert.deepEqual(stepCalendarMonth(2026, 0, -13), { year: 2024, month: 11 });
+  assert.deepEqual(stepCalendarMonth(2026, 10, 14), { year: 2028, month: 0 });
+
+  // 8. 真实 ESM 加载需要最小 document/window 环境的模块（零 mockModules）：
+  //    r45-10-2 (3b9088726a4f) selectReaderBatchCloseTabs、
+  //    r45-10-3 (d6206c9d6944 + 5969f6f20966) buildOpenInMenuChoices、
+  //    r45-10-6 (4fea9eb50a47) applyLoadedBuiltinThemes、
+  //    r45-10-8 (53761d76540c) matchesRenderedMessageItem
+  const noop = () => {};
+  const makeNode = (tag = "div") => ({
+    tagName: String(tag).toUpperCase(),
+    style: { setProperty: noop, removeProperty: noop, getPropertyValue: () => "" },
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    dataset: {},
+    children: [],
+    setAttribute: noop,
+    removeAttribute: noop,
+    getAttribute: () => null,
+    addEventListener: noop,
+    removeEventListener: noop,
+    append(...items) {
+      this.children.push(...items);
+    },
+    replaceChildren(...items) {
+      this.children = [...items];
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const minimalDoc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    hidden: false,
+    addEventListener: noop,
+    removeEventListener: noop,
+    createElement: makeNode,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+  };
+  const minimalWin = {
+    addEventListener: noop,
+    removeEventListener: noop,
+    dispatchEvent: noop,
+    matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+  };
+  await withHarnessMocks(
+    {},
+    async loader => {
+      // r45-10-2 (3b9088726a4f)：selectReaderBatchCloseTabs
+      const { selectReaderBatchCloseTabs } = await loader.importModule("session-tools/reader-tabs.js");
+      const tabKeys = ["a", "b", "c", "d"];
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "others"), ["a", "c", "d"]);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "c", "left"), ["a", "b"]);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "a", "left"), []);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "right"), ["c", "d"]);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "d", "right"), []);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "missing", "left"), []);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "missing", "right"), []);
+      assert.deepEqual(selectReaderBatchCloseTabs(tabKeys, "b", "unknown"), []);
+
+      // r45-10-3 (d6206c9d6944 + 5969f6f20966)：buildOpenInMenuChoices
+      const { buildOpenInMenuChoices } = await loader.importModule("features/session/open-in.js");
+      assert.deepEqual(buildOpenInMenuChoices([], noop), [{ label: "未检测到可用应用", disabled: true }]);
+      const selected = [];
+      const choices = buildOpenInMenuChoices(
+        [
+          { target: "vscode", label: "VS Code", icon: "data:image/png;base64,AA==" },
+          { target: "fileManager", label: "资源管理器" },
+        ],
+        target => selected.push(target.target),
+      );
+      assert.equal(choices.length, 2);
+      assert.equal(choices[0].value, "vscode");
+      assert.equal(choices[0].label, "VS Code");
+      assert.equal(choices[0].iconKey, "data:image/png;base64,AA==");
+      assert.equal(choices[1].iconKey, "");
+      assert.ok(choices[0].renderIcon());
+      choices[0].action();
+      choices[1].action();
+      assert.deepEqual(selected, ["vscode", "fileManager"]);
+
+      // r45-10-6 (4fea9eb50a47)：applyLoadedBuiltinThemes
+      const themeMod = await loader.importModule("features/appearance/theme.js");
+      const { applyLoadedBuiltinThemes } = await loader.importModule("features/appearance/apply.js");
+      let controlSyncCount = 0;
+      themeMod.setSyncAppearanceThemeControls(() => {
+        controlSyncCount++;
+      });
+      assert.equal(applyLoadedBuiltinThemes(null), false);
+      assert.equal(applyLoadedBuiltinThemes({ ok: false }), false);
+      assert.equal(controlSyncCount, 0);
+      assert.equal(applyLoadedBuiltinThemes({ ok: true, failed: ["theme-a"] }), true);
+      assert.equal(controlSyncCount, 1);
+      assert.equal(applyLoadedBuiltinThemes({ ok: true, failed: [] }), true);
+      assert.equal(controlSyncCount, 2);
+      assert.ok(minimalDoc.documentElement.dataset.theme === "light" || minimalDoc.documentElement.dataset.theme === "dark");
+
+      // r45-10-8 (53761d76540c)：matchesRenderedMessageItem
+      const { matchesRenderedMessageItem } = await loader.importModule("features/messages/media-state.js");
+      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-9:item-1"), true);
+      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-2", "turn-9", "turn-9:item-1"), false);
+      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-8:item-1"), false);
+      assert.equal(matchesRenderedMessageItem({ id: "item-1" }, "item-1", "turn-9", "turn-9:item-2"), false);
+      assert.equal(matchesRenderedMessageItem(null, "item-1", "turn-9", "turn-9:item-1"), false);
+    },
+    { globals: { document: minimalDoc, window: minimalWin } },
   );
 });

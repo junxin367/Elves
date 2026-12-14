@@ -120,18 +120,16 @@ export function syncTrackedUserScroll(el, delta, after, maxTop, { reengageThresh
   return entry;
 }
 
-function applyTrackedRestore(el, entry) {
-  if (!isElementLayoutVisible(el)) return false;
+export function applyScrollFollowRestore(el, { follow, lastTop }) {
+  if (!isElementLayoutVisible(el)) return { restored: false, lastTop };
   const maxTop = maxScrollTopOf(el);
-  if (entry.follow) {
+  if (follow) {
     if (maxTop - el.scrollTop >= 0.5) el.scrollTop = el.scrollHeight;
-    entry.lastTop = clampTopOf(el, el.scrollTop);
   } else {
-    const target = Math.max(0, Math.min(maxTop, entry.lastTop));
+    const target = clampTopOf(el, lastTop);
     if (Math.abs(el.scrollTop - target) >= 0.5) el.scrollTop = target;
-    entry.lastTop = clampTopOf(el, el.scrollTop);
   }
-  return true;
+  return { restored: true, lastTop: clampTopOf(el, el.scrollTop) };
 }
 
 export function restoreTrackedScrollPosition(el, { initialFollow = true, reengageThresholdPx = 8, force = false } = {}) {
@@ -144,7 +142,9 @@ export function restoreTrackedScrollPosition(el, { initialFollow = true, reengag
   if (!force && !entry.needsRestore) return false;
   entry.needsRestore = false;
   entry.restoring = false;
-  return applyTrackedRestore(el, entry);
+  const result = applyScrollFollowRestore(el, entry);
+  if (result.restored) entry.lastTop = result.lastTop;
+  return result.restored;
 }
 
 export function restoreTrackedScrollersIn(root, selector = ".tool-output, .turn-plan") {
@@ -191,7 +191,8 @@ export function withTrackedScrollUpdate(
   if (entry.needsRestore) {
     entry.needsRestore = false;
     entry.restoring = false;
-    applyTrackedRestore(el, entry);
+    const restored = applyScrollFollowRestore(el, entry);
+    if (restored.restored) entry.lastTop = restored.lastTop;
   }
   const maxBefore = maxScrollTopOf(el);
   const currentTop = clampTopOf(el, el.scrollTop);
@@ -461,20 +462,6 @@ export function createAutoFollowScroller(
     programmaticNavUntil = nowMs() + safeDuration;
   }
 
-  function applyRestore() {
-    if (!isElementLayoutVisible(el)) return false;
-    const maxTop = maxScrollTop();
-    if (follow) {
-      if (maxTop - el.scrollTop >= 0.5) el.scrollTop = el.scrollHeight;
-      lastTop = clampTop(el.scrollTop);
-    } else {
-      const target = clampTop(lastTop);
-      if (Math.abs(el.scrollTop - target) >= 0.5) el.scrollTop = target;
-      lastTop = clampTop(el.scrollTop);
-    }
-    return true;
-  }
-
   function disengage({ holdUpward = true, reason = "user" } = {}) {
     if (disposed) return;
     follow = false;
@@ -529,7 +516,9 @@ export function createAutoFollowScroller(
     }
     pendingRestore = false;
     wasHidden = false;
-    return applyRestore();
+    const result = applyScrollFollowRestore(el, { follow, lastTop });
+    if (result.restored) lastTop = result.lastTop;
+    return result.restored;
   }
 
   function withUpdate(update, { streaming = false, preserveWhenNotFollowing = true, atBottomThresholdPx = 24 } = {}) {
@@ -543,9 +532,13 @@ export function createAutoFollowScroller(
       update();
       return false;
     }
-    if ((pendingRestore || wasHidden) && applyRestore()) {
-      pendingRestore = false;
-      wasHidden = false;
+    if (pendingRestore || wasHidden) {
+      const result = applyScrollFollowRestore(el, { follow, lastTop });
+      if (result.restored) {
+        lastTop = result.lastTop;
+        pendingRestore = false;
+        wasHidden = false;
+      }
     }
     const atBottom = follow && distanceFromBottom() <= atBottomThresholdPx;
     const prevTop = el.scrollTop;
@@ -810,7 +803,8 @@ export function createAutoFollowScroller(
       if (pendingRestore || wasHidden) {
         pendingRestore = false;
         wasHidden = false;
-        applyRestore();
+        const result = applyScrollFollowRestore(el, { follow, lastTop });
+        if (result.restored) lastTop = result.lastTop;
       }
     });
     observer.observe(el);

@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39：UI 组件 DOM 辅助，唯一实现位于 assets/harness/ui/dom.js（保留防复活旧名 createNode）。
+# ARCH-R26 / ARCH-R39 / ARCH-R45：UI 组件 DOM 辅助，唯一实现位于 assets/harness/ui/dom.js（保留防复活旧名 createNode、readWorkspaceCssPx）。
 id: js-lock-ui-dom
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(createNode|element|mergeClassList|normalizeSize|setAttr)$
+        regex: ^(createNode|element|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|setAttr)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(createNode|element|mergeClassList|normalizeSize|setAttr)$
+        regex: ^(createNode|element|mergeClassList|normalizeSize|readCssPx|readWorkspaceCssPx|setAttr)$

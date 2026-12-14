@@ -1,3 +1,4 @@
+import { readCssPx } from "../ui/dom.js";
 import * as motionModule from "../ui/motion.js";
 import { applyConversationGpuShift, classifyPushTransition, clearConversationGpuShift, createRafCoalescer } from "../ui/panel-push-motion.js";
 
@@ -5,6 +6,14 @@ const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ?
 const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
 const MOTION_ENTER_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_FALLBACK_MS)) ? Number(motionModule.MOTION_ENTER_FALLBACK_MS) : 280;
 const MOTION_EXIT_FALLBACK_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_FALLBACK_MS)) ? Number(motionModule.MOTION_EXIT_FALLBACK_MS) : 205;
+
+export function createReaderTransitionFilter(dock, finishReaderMotion, { completeExit = false } = {}) {
+  return event => {
+    if (event?.target && event.target !== dock) return;
+    if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
+    finishReaderMotion({ completeExit });
+  };
+}
 
 // PC 右侧标签面板布局与推栏动效控制器：
 // 管理显式动效状态机（motionPhase: "idle-closed" | "entering" | "idle-open" | "closing"）、
@@ -168,15 +177,6 @@ export function createReaderLayout({
 
   function getConversationElement() {
     return workspace.querySelector?.(":scope > .conversation") || null;
-  }
-
-  function readCssPx(element, prop, fallback) {
-    const inlineRaw = element?.style?.getPropertyValue?.(prop) ?? element?.style?.values?.get?.(prop);
-    const inlineNum = Number.parseFloat(inlineRaw);
-    if (Number.isFinite(inlineNum) && inlineNum > 0) return inlineNum;
-    const computedRaw = typeof window !== "undefined" ? window.getComputedStyle?.(element)?.getPropertyValue?.(prop) : "";
-    const computedNum = Number.parseFloat(computedRaw);
-    return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
   }
 
   function readDesktopSidebarState() {
@@ -403,11 +403,7 @@ export function createReaderLayout({
           clearConversationGpuShift(conversation, { force: true });
           gpuShiftToken = null;
         }
-        const onTransitionEnd = event => {
-          if (event?.target && event.target !== dock) return;
-          if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
-          finishReaderMotion({ completeExit: false });
-        };
+        const onTransitionEnd = createReaderTransitionFilter(dock, finishReaderMotion, { completeExit: false });
         dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "entering";
         readerMotion = {
@@ -459,11 +455,7 @@ export function createReaderLayout({
           clearConversationGpuShift(conversation, { force: true });
           gpuShiftToken = null;
         }
-        const onTransitionEnd = event => {
-          if (event?.target && event.target !== dock) return;
-          if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
-          finishReaderMotion({ completeExit: true });
-        };
+        const onTransitionEnd = createReaderTransitionFilter(dock, finishReaderMotion, { completeExit: true });
         dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "closing";
         readerMotion = {

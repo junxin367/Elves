@@ -1,0 +1,13 @@
+id: js-lock-reader-layout
+valid:
+  - 'import { createReaderTransitionFilter } from "./reader-layout.js";'
+  - 'const onEnd = createReaderTransitionFilter(dock, finishReaderMotion, { completeExit: true });'
+  - 'const helper = { createReaderTransitionFilter() {} };'
+  - 'function createReaderTransitionFilterExtra() {}'
+  - 'export { createReaderTransitionFilterExtra } from "./other.js";'
+invalid:
+  - 'function createReaderTransitionFilter(dock, finish) { return () => {}; }'
+  - 'export const createReaderTransitionFilter = (dock, finish) => () => {};'
+  - 'export { createReaderTransitionFilter } from "./reader-layout.js";'
+  - 'export { makeFilter as createReaderTransitionFilter };'
+  - 'export { makeFilter as createReaderTransitionFilter } from "./reader-layout.js";'

@@ -215,13 +215,17 @@ export function openImagePreview(link, image) {
     },
   };
 }
+export function matchesRenderedMessageItem(entry, renderedItemId, turnId, messageKey) {
+  return entry?.id === renderedItemId && messageKey === `${turnId}:${entry?.id}`;
+}
+
 export function messageImageOwner(node, url) {
   const message = node.closest("[data-key]"),
     turnId = message?.closest(".turn[data-turn-id]")?.dataset.turnId;
   const pane = conversationPaneFromNode(node);
   if (pane) {
     const rendered = pane.state.renderedItems.get(message?.dataset.key);
-    const item = pane.state.turns.get(turnId)?.items?.find(entry => entry.id === rendered?.item?.id && message.dataset.key === `${turnId}:${entry.id}`);
+    const item = pane.state.turns.get(turnId)?.items?.find(entry => matchesRenderedMessageItem(entry, rendered?.item?.id, turnId, message.dataset.key));
     const asset = item?.remoteImages?.find(entry => entry.url === url && typeof entry.source === "string");
     if (!pane.threadId || !turnId || !item || !asset) return null;
     return {
@@ -237,7 +241,7 @@ export function messageImageOwner(node, url) {
   const rendered = readMainSessionState().renderedItems.get(message?.dataset.key);
   const item = readMainSessionState()
     .turns.get(turnId)
-    ?.items?.find(item => item.id === rendered?.item?.id && message.dataset.key === `${turnId}:${item.id}`);
+    ?.items?.find(entry => matchesRenderedMessageItem(entry, rendered?.item?.id, turnId, message.dataset.key));
   const asset = item?.remoteImages?.find(asset => asset.url === url && typeof asset.source === "string");
   if (!readMainSessionState().selectedId || !turnId || !item || !asset) return null;
   return {

@@ -1,4 +1,4 @@
-import { createChannelEventStream, observeChannelConfiguration, setReadOverWsBridge } from "./channels.js";
+import { abortError, createChannelEventStream, notifyStreamOnlineIfNotGuarded, observeChannelConfiguration, setReadOverWsBridge } from "./channels.js";
 import { newDiagnosticRequestId, recordDiagnostic } from "./diagnostics.js";
 
 let sharedWorkerFailed = false;
@@ -79,12 +79,6 @@ function sharedStream() {
   let errorReported = false;
   const pendingRpcs = new Map();
   let rpcSequence = 0;
-  const makeAbortError = reason =>
-    reason instanceof Error
-      ? reason
-      : typeof DOMException === "function"
-        ? new DOMException(String(reason || "请求已取消"), "AbortError")
-        : Object.assign(new Error(String(reason || "请求已取消")), { name: "AbortError" });
   const rejectPendingRpcs = (reason, { cancelInWorker = false } = {}) => {
     if (!pendingRpcs.size) return;
     const error = Object.assign(new Error(reason || "SharedWorker WS 读通道已断开"), { wsTransportUnavailable: true });
@@ -106,7 +100,7 @@ function sharedStream() {
     if (closed || fallback || !online || offlineTimer != null || !workerRpcSupported || readyState !== READY_STATE.OPEN) {
       return Promise.resolve(null);
     }
-    if (signal?.aborted) return Promise.reject(makeAbortError(signal.reason));
+    if (signal?.aborted) return Promise.reject(abortError(signal.reason));
     if (visibleResumeVersion > lastResumeVersion) {
       lastResumeVersion = visibleResumeVersion;
       const resumeNow = Date.now();
@@ -125,7 +119,7 @@ function sharedStream() {
         try {
           port.postMessage({ type: "rpcCancel", id });
         } catch {}
-        reject(makeAbortError(signal?.reason));
+        reject(abortError(signal?.reason));
       };
       record.onAbort = onAbort;
       pendingRpcs.set(id, record);
@@ -382,11 +376,7 @@ function sharedStream() {
     scheduleOffline("offline");
   };
   const handleOnline = () => {
-    if (closed || fallback) return;
-    const now = Date.now();
-    // 对称保护窗：Android 原生刚在 1500ms 内宣告断网时，忽略滞后 window.online 避免提前撤销 1.2s 防抖。
-    if (explicitOffline && now >= explicitOfflineAt && now - explicitOfflineAt < 1500) return;
-    stream.noteNetworkChange({ reason: "online", online: true });
+    notifyStreamOnlineIfNotGuarded({ inactive: closed || fallback, explicitOffline, explicitOfflineAt, stream });
   };
   const restore = () => {
     if (closed || fallback) return;
@@ -440,7 +430,7 @@ function sharedStream() {
       pendingRpcs.delete(event.data.id);
       if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
       if (event.data.result) pending.resolve(event.data.result);
-      else if (event.data.aborted) pending.reject(makeAbortError(event.data.message));
+      else if (event.data.aborted) pending.reject(abortError(event.data.message));
       else if (event.data.unavailable && event.data.secondaryChannel && event.data.origin) {
         pending.reject(
           Object.assign(new Error(event.data.message || "WS 读通道已断开"), {

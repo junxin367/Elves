@@ -72,6 +72,14 @@ export function normalizeFrpConfig(config) {
   };
 }
 
+export function patchFrpConfigWithAutoOrigin(config, patch, customPublicOrigin) {
+  return {
+    ...config,
+    ...patch,
+    ...(customPublicOrigin ? {} : { publicOrigin: "" }),
+  };
+}
+
 export function remoteAccessValidation(settings) {
   if (!Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) {
     return "端口必须在 1–65535 之间。";
@@ -594,7 +602,7 @@ export function mountRemoteAccessPage(root) {
     className: "remote-input",
   });
   frpServerInput.addEventListener("input", () => {
-    frpConfig = { ...frpConfig, serverAddr: frpServerInput.value, ...(customPublicOrigin ? {} : { publicOrigin: "" }) };
+    frpConfig = patchFrpConfigWithAutoOrigin(frpConfig, { serverAddr: frpServerInput.value }, customPublicOrigin);
     primaryFeedback = null;
     render();
   });
@@ -654,11 +662,7 @@ export function mountRemoteAccessPage(root) {
     className: "remote-input",
   });
   frpRemotePortInput.addEventListener("input", () => {
-    frpConfig = {
-      ...frpConfig,
-      remotePort: Number(frpRemotePortInput.value) || 0,
-      ...(customPublicOrigin ? {} : { publicOrigin: "" }),
-    };
+    frpConfig = patchFrpConfigWithAutoOrigin(frpConfig, { remotePort: Number(frpRemotePortInput.value) || 0 }, customPublicOrigin);
     primaryFeedback = null;
     render();
   });

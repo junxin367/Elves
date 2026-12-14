@@ -33,3 +33,11 @@ export function button(text, label, action, className = "") {
   node.addEventListener("click", action);
   return node;
 }
+export function readCssPx(node, prop, fallback) {
+  const inlineRaw = node?.style?.getPropertyValue?.(prop) ?? node?.style?.values?.get?.(prop);
+  const inlineNum = Number.parseFloat(inlineRaw);
+  if (Number.isFinite(inlineNum) && inlineNum > 0) return inlineNum;
+  const computedRaw = typeof window !== "undefined" ? window.getComputedStyle?.(node)?.getPropertyValue?.(prop) : "";
+  const computedNum = Number.parseFloat(computedRaw);
+  return Number.isFinite(computedNum) && computedNum > 0 ? computedNum : fallback;
+}

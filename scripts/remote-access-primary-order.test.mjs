@@ -253,3 +253,67 @@ test("管理端组件 PrimaryRouteControls.tsx 同步保持 frp / zrok 顺序", 
   const zrokPanelIndex = primaryControlsTsx.indexOf('id="remote-primary-panel-zrok"');
   assert.ok(frpPanelIndex > 0 && zrokPanelIndex > 0 && frpPanelIndex < zrokPanelIndex, "PrimaryRouteControls 面板顺序应先 frp 后 zrok");
 });
+
+test("remote-access.js：patchFrpConfigWithAutoOrigin 在非自定义公网来源时自动清空 publicOrigin 并保留自定义来源", async () => {
+  const { doc } = createFakeDom();
+  const noop = () => {};
+  const loader = createHarnessModuleLoader({
+    mocks: {},
+    globals: {
+      document: {
+        ...doc,
+        documentElement: doc.createElement("html"),
+        hidden: false,
+        addEventListener: noop,
+        removeEventListener: noop,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getElementById: () => null,
+      },
+      window: {
+        innerWidth: 1200,
+        innerHeight: 800,
+        addEventListener: noop,
+        removeEventListener: noop,
+        dispatchEvent: noop,
+        matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        location: { origin: "http://127.0.0.1:45223", pathname: "/", search: "", hash: "" },
+      },
+    },
+  });
+  try {
+    const { patchFrpConfigWithAutoOrigin } = await loader.importModule("features/remote-access.js");
+    const base = {
+      serverAddr: "old.example.com",
+      serverPort: 7000,
+      remotePort: 45222,
+      publicOrigin: "https://custom.example.com",
+    };
+    const autoServer = patchFrpConfigWithAutoOrigin(base, { serverAddr: "new.example.com" }, false);
+    assert.deepEqual(autoServer, {
+      serverAddr: "new.example.com",
+      serverPort: 7000,
+      remotePort: 45222,
+      publicOrigin: "",
+    });
+    const autoPort = patchFrpConfigWithAutoOrigin(base, { remotePort: 46000 }, false);
+    assert.deepEqual(autoPort, {
+      serverAddr: "old.example.com",
+      serverPort: 7000,
+      remotePort: 46000,
+      publicOrigin: "",
+    });
+    const keepCustom = patchFrpConfigWithAutoOrigin(base, { serverAddr: "new.example.com" }, true);
+    assert.deepEqual(keepCustom, {
+      serverAddr: "new.example.com",
+      serverPort: 7000,
+      remotePort: 45222,
+      publicOrigin: "https://custom.example.com",
+    });
+    assert.equal(base.serverAddr, "old.example.com", "不得原地修改传入配置对象");
+    assert.equal(base.publicOrigin, "https://custom.example.com");
+  } finally {
+    loader.dispose();
+  }
+});

@@ -1,0 +1,25 @@
+# ARCH-R45：PC 工作区标签页批量关闭目标选择，唯一实现位于 assets/harness/session-tools/reader-tabs.js。
+id: js-lock-reader-tabs
+language: JavaScript
+severity: error
+message: 这个函数已合并为唯一实现（assets/harness/session-tools/reader-tabs.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "assets/harness/**/*.js"
+  - "apps/elves/web/**/*.js"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "assets/harness/session-tools/reader-tabs.js"
+rule:
+  any:
+    - matches: js-function-definition
+      has:
+        field: name
+        regex: ^selectReaderBatchCloseTabs$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^selectReaderBatchCloseTabs$

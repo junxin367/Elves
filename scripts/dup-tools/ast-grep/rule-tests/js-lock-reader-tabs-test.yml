@@ -1,0 +1,13 @@
+id: js-lock-reader-tabs
+valid:
+  - 'import { selectReaderBatchCloseTabs } from "./reader-tabs.js";'
+  - 'const targets = selectReaderBatchCloseTabs(keys, anchorKey, "others");'
+  - 'const helper = { selectReaderBatchCloseTabs() { return []; } };'
+  - 'function selectReaderBatchCloseTabsCustom() { return []; }'
+  - 'export { selectReaderBatchCloseTabsCustom } from "./other.js";'
+invalid:
+  - 'function selectReaderBatchCloseTabs(keys, anchorKey, mode) { return []; }'
+  - 'export const selectReaderBatchCloseTabs = (keys, anchorKey, mode) => [];'
+  - 'export { selectReaderBatchCloseTabs } from "./reader-tabs.js";'
+  - 'export { pickTabs as selectReaderBatchCloseTabs };'
+  - 'export { pickTabs as selectReaderBatchCloseTabs } from "./reader-tabs.js";'

@@ -1,0 +1,13 @@
+id: js-lock-remote-access
+valid:
+  - 'import { patchFrpConfigWithAutoOrigin } from "./remote-access.js";'
+  - 'frpConfig = patchFrpConfigWithAutoOrigin(frpConfig, { serverAddr }, customPublicOrigin);'
+  - 'const helper = { patchFrpConfigWithAutoOrigin(c) { return c; } };'
+  - 'function patchFrpConfigWithAutoOriginExtra(c) { return c; }'
+  - 'export { patchFrpConfigWithAutoOriginExtra } from "./other.js";'
+invalid:
+  - 'function patchFrpConfigWithAutoOrigin(config, patch, custom) { return { ...config, ...patch }; }'
+  - 'export const patchFrpConfigWithAutoOrigin = (config, patch, custom) => ({ ...config, ...patch });'
+  - 'export { patchFrpConfigWithAutoOrigin } from "./remote-access.js";'
+  - 'export { updateFrp as patchFrpConfigWithAutoOrigin };'
+  - 'export { updateFrp as patchFrpConfigWithAutoOrigin } from "./remote-access.js";'
