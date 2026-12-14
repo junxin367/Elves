@@ -1050,13 +1050,22 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
     // 1) 非空父会话 fork 首轮前执行无基线独立压缩（base > 0）：保守定基线、标 totalIncomplete 且不伪造缓存倒计时；
     //    随后首轮 tokenUsage 早于 item 到达（has_model_output == false）因基线已建立仍须正常入账，不静默吞步。
     let mut forked_side = CodexSideMetrics::default();
-    forked_side.observe_standalone_compaction(
+    forked_side.observe_non_round_usage(
         &json!({
             "total": {"inputTokens": 102_500, "outputTokens": 500, "totalTokens": 103_000},
             "last": {"inputTokens": 2_500, "outputTokens": 500, "totalTokens": 3_000}
         }),
         "gpt-5.4",
         10_000,
+        |base| {
+            if base > 0 {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: true,
+                }
+            } else {
+                MissingBaselineDecision::Record
+            }
+        },
     );
     assert!(
         forked_side.cache.is_none(),
@@ -1079,16 +1088,16 @@ fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
         "已建基线后首轮早于 item 的 tokenUsage 不得被静默吞掉"
     );
 
-    // 2) 非空父会话 fork 首轮有模型输出但迟到（observe_late_turn_usage）必须计入本步增量 tokens（不含父基线）。
+    // 2) 非空父会话 fork 首轮有模型输出但迟到（observe_non_round_usage）必须计入本步增量 tokens（不含父基线）。
     let mut late_fork = CodexSideMetrics::default();
-    late_fork.observe_late_turn_usage(
+    late_fork.observe_non_round_usage(
         &json!({
             "total": {"inputTokens": 101_200, "outputTokens": 300, "totalTokens": 101_500},
             "last": {"inputTokens": 1_200, "cachedInputTokens": 200, "outputTokens": 300, "totalTokens": 1_500}
         }),
         "gpt-5.4",
         20_000,
-        true,
+        |_| MissingBaselineDecision::Record,
     );
     late_fork.observe(
         "t2",
@@ -1302,10 +1311,19 @@ fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
         1000,
         true,
     );
-    side.observe_standalone_compaction(
+    side.observe_non_round_usage(
         &json!({"total":{"totalTokens":1600},"last":{"inputTokens":450,"cachedInputTokens":0,"outputTokens":50,"totalTokens":500}}),
         "model-a",
         1500,
+        |base| {
+            if base > 0 {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: true,
+                }
+            } else {
+                MissingBaselineDecision::Record
+            }
+        },
     );
     side.observe(
         "s2",

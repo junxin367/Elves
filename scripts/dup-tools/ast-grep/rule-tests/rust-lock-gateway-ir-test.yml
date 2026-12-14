@@ -15,6 +15,7 @@ valid:
   - 'fn use_fn_tool(raw: &Value) { let _ = decode_openai_function_tool(raw, None, None, false, false); }'
   - 'fn use_choice(c: &IrToolChoice) { let _ = encode_openai_tool_choice(c, |_| None, |_, _| None); }'
   - 'fn use_tail(done: &mut bool) { let _ = finish_stream_tail(done, true, "eof", || Ok((IrStopReason::EndTurn, None))); }'
+  - 'fn use_img_uri(src: &ImageSource) -> String { src.to_data_uri_or_url() }'
 invalid:
   - 'fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
   - 'pub fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
@@ -50,3 +51,5 @@ invalid:
   - 'pub fn encode_openai_tool_choice(choice: &IrToolChoice) -> Option<Value> { None }'
   - 'fn finish_stream_tail(emitted_done: &mut bool) -> Vec<IrEvent> { Vec::new() }'
   - 'pub fn finish_stream_tail(emitted_done: &mut bool) -> Vec<IrEvent> { Vec::new() }'
+  - 'fn to_data_uri_or_url(&self) -> String { String::new() }'
+  - 'impl DocumentSource { pub fn to_data_uri_or_url(&self) -> String { String::new() } }'

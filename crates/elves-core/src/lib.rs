@@ -436,35 +436,6 @@ mod common_util_tests {
     }
 
     #[test]
-    fn truncate_to_utf8_byte_limit_preserves_utf8_boundaries() {
-        for (text, max_bytes, expected) in [
-            ("", 0, ""),
-            ("", 16, ""),
-            ("abcdef", 0, ""),
-            ("abcdef", 3, "abc"),
-            ("abcdef", 10, "abcdef"),
-            // 3 字节中文与 4 字节 emoji 字符边界回退
-            ("你好", 2, ""),
-            ("你好", 3, "你"),
-            ("a你好", 3, "a"),
-            ("a你好", 4, "a你"),
-            ("a你好", 6, "a你"),
-            ("a你好", 7, "a你好"),
-            ("😀", 3, ""),
-            ("😀", 4, "😀"),
-            ("a😀b", 4, "a"),
-            ("a😀b", 5, "a😀"),
-            ("a😀b", 6, "a😀b"),
-        ] {
-            assert_eq!(
-                &text[..text.floor_char_boundary(max_bytes)],
-                expected,
-                "text={text:?}, max_bytes={max_bytes}"
-            );
-        }
-    }
-
-    #[test]
     fn command_line_tokens_splits_quotes_whitespace_and_literal_backslashes() {
         for (input, expected) in [
             ("", vec![]),

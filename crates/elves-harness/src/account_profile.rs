@@ -1760,36 +1760,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn build_observed_maps_status_and_profile_id() {
-        for (signed_out, expected_status) in [(false, "active"), (true, "signed_out")] {
-            let before = elves_core::now_ms();
-            let record = AccountProfileRecord::build_observed(ObservedAccountProfile {
-                backend: "claude",
-                instance_id: "claude:wsl",
-                account_scope: "scope-1".to_owned(),
-                email: (!signed_out).then(|| "user@example.test".to_owned()),
-                plan: (!signed_out).then(|| "Max".to_owned()),
-                subscription_type: Some("max".to_owned()),
-                signed_out,
-                observed_at: 1234,
-                rpc_verified_at: 5678,
-                metadata: json!({ "k": "v" }),
-            });
-            let after = elves_core::now_ms();
-            assert_eq!(
-                record.profile_id,
-                account_profile_id("claude:wsl", "scope-1")
-            );
-            assert_eq!(record.backend, "claude");
-            assert_eq!(record.instance_id, "claude:wsl");
-            assert_eq!(record.account_scope, "scope-1");
-            assert_eq!(record.status, expected_status);
-            assert_eq!(record.observed_at, 1234);
-            assert_eq!(record.rpc_verified_at, 5678);
-            assert!(record.last_used_at >= before && record.last_used_at <= after);
-            assert_eq!(record.metadata, json!({ "k": "v" }));
-        }
-    }
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::super::{ApiError, HarnessAuthorization};
 use super::store::{Data, Queued};
 use super::{CodexHarness, error, required};
-use crate::session_metrics::CodexSideMetrics;
+use crate::session_metrics::{CodexSideMetrics, MissingBaselineDecision};
 use elves_core::now_ms;
 
 // 用户要求移除正文容量兜底：正文和会话数量不再触发终止；闲置退订由 side_idle 独立管理。
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(m1["totalTokens"], 1100);
 
         // 2. 独立 /compact 轮次（不在 side.turns 中）发出 contextCompaction 及 tokenUsage：
-        //    必须通过 observe_standalone_compaction 推进基线，绝不导致下一轮出现永久 usage gap。
+        //    必须通过 observe_non_round_usage 推进基线，绝不导致下一轮出现永久 usage gap。
         side.observe(&json!({
             "method": "item/started",
             "params": {"threadId": "side", "turnId": "compact-turn", "item": {"id": "c1", "type": "contextCompaction"}}
@@ -1082,7 +1082,8 @@ impl SideThread {
                 .rev()
                 .find(|(_, turn)| turn["id"] == params["turnId"]);
             // 独立 /compact（未进 turns）以及新版 Codex 仅含 contextCompaction 的纯压缩轮次
-            // 统一路由至 observe_standalone_compaction，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
+            // 统一路由至 observe_non_round_usage，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
+            // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），保守只定基线并标 total_incomplete。
             let is_compaction_only_turn = !turn_id.is_empty()
                 && self
                     .standalone_compaction_turns
@@ -1091,7 +1092,15 @@ impl SideThread {
                 && matched_turn.is_none_or(|(_, turn)| self.is_turn_compaction_only(turn));
             if is_compaction_only_turn {
                 self.metrics
-                    .observe_standalone_compaction(&usage, model, observed_at);
+                    .observe_non_round_usage(&usage, model, observed_at, |base| {
+                        if base > 0 {
+                            MissingBaselineDecision::BaselineOnly {
+                                mark_incomplete: true,
+                            }
+                        } else {
+                            MissingBaselineDecision::Record
+                        }
+                    });
                 return;
             }
             let Some((turn_idx, turn)) = matched_turn.filter(|(_, turn)| {
@@ -1127,7 +1136,7 @@ impl SideThread {
                 )
             });
             // 仅当后续存在更新的非纯压缩轮次且当前展示 round 已切换到其他轮次时，
-            // 才走 observe_late_turn_usage（推进基线且不覆写新轮 round）；
+            // 才走 observe_non_round_usage（推进基线且不覆写新轮 round）；
             // 若新轮尚未产生 tokenUsage（round 仍为空或指向本轮）或后面仅跟纯压缩轮，照常走 observe 补全本轮明细。
             let superseded_by_newer_chat_turn = self.turns[turn_idx + 1..]
                 .iter()
@@ -1135,7 +1144,15 @@ impl SideThread {
                 && self.metrics.current_round_id().is_some_and(|rid| rid != id);
             if superseded_by_newer_chat_turn {
                 self.metrics
-                    .observe_late_turn_usage(&usage, model, observed_at, has_model_output);
+                    .observe_non_round_usage(&usage, model, observed_at, |_| {
+                        if has_model_output {
+                            MissingBaselineDecision::Record
+                        } else {
+                            MissingBaselineDecision::BaselineOnly {
+                                mark_incomplete: false,
+                            }
+                        }
+                    });
                 return;
             }
             self.metrics

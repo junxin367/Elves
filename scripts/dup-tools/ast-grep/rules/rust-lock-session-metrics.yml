@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(live_in_progress_duration_ms|observe_non_round_usage)$
+    regex: ^(live_in_progress_duration_ms|observe_non_round_usage|observe_standalone_compaction|observe_late_turn_usage)$

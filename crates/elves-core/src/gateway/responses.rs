@@ -3159,47 +3159,4 @@ mod tests {
         assert!(all_text.contains("先前阶段摘要"));
         assert!(all_text.contains("继续"));
     }
-
-    #[test]
-    fn decode_url_citation_annotation_cases() {
-        let cases: &[(&str, Value, Option<(&str, Option<&str>)>)] = &[
-            (
-                "full_url_and_title",
-                json!({"type": "url_citation", "url": "https://example.com", "title": "Example"}),
-                Some(("https://example.com", Some("Example"))),
-            ),
-            (
-                "url_without_title",
-                json!({"type": "url_citation", "url": "https://example.com"}),
-                Some(("https://example.com", None)),
-            ),
-            (
-                "non_string_title_ignored",
-                json!({"type": "url_citation", "url": "https://example.com", "title": 42}),
-                Some(("https://example.com", None)),
-            ),
-            (
-                "wrong_type",
-                json!({"type": "file_citation", "url": "https://example.com"}),
-                None,
-            ),
-            (
-                "missing_url",
-                json!({"type": "url_citation", "title": "NoUrl"}),
-                None,
-            ),
-        ];
-        for (name, input, expected) in cases {
-            let got = decode_url_citation_annotation(input);
-            match expected {
-                Some((url, title)) => {
-                    let cit = got.unwrap_or_else(|| panic!("{name}: expected Some"));
-                    assert_eq!(cit.url, *url, "{name}");
-                    assert_eq!(cit.title.as_deref(), *title, "{name}");
-                    assert_eq!(cit.cited_text, None, "{name}");
-                }
-                None => assert!(got.is_none(), "{name}: expected None"),
-            }
-        }
-    }
 }

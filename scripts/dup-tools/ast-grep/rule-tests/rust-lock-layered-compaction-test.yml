@@ -10,3 +10,8 @@ invalid:
   - 'fn is_non_text_output_format(format: &Value) -> bool { false }'
   - 'fn build_responses_sse_base_response(response_object: &Value, status: &str, output_items: Value) -> Value { json!({}) }'
   - 'fn prepare_cache_reuse_compaction_first_attempt(request_json: &Value, kind: CompactionKind, prompt_override: Option<&str>, retain_recent_round: bool) -> Value { json!({}) }'
+  - 'pub fn prepare_remote_compaction_v2_bridge_request(request_json: &Value) -> Value { json!({}) }'
+  - 'pub fn prepare_remote_compaction_v2_bridge_request_with_prompt(request_json: &Value, prompt_override: Option<&str>) -> Value { json!({}) }'
+  - 'pub fn prepare_remote_compaction_v2_bridge_request_with_options(request_json: &Value, prompt_override: Option<&str>, retain_recent_round: bool) -> Value { json!({}) }'
+  - 'pub fn prepare_legacy_layered_compaction_request(request_json: &Value, prompt_override: &str) -> Value { json!({}) }'
+  - 'pub fn prepare_legacy_layered_compaction_request_with_options(request_json: &Value, prompt_override: &str, retain_recent_round: bool) -> Value { json!({}) }'

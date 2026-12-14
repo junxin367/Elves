@@ -8,3 +8,5 @@ invalid:
   - 'pub(super) fn live_in_progress_duration_ms() -> Option<u64> { None }'
   - 'fn observe_non_round_usage() {}'
   - 'impl S { fn observe_non_round_usage(&mut self) {} }'
+  - 'impl S { pub(super) fn observe_standalone_compaction(&mut self) {} }'
+  - 'impl S { pub(super) fn observe_late_turn_usage(&mut self) {} }'

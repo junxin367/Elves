@@ -799,7 +799,7 @@ struct CodexSideRound {
 }
 
 /// 尚未建立侧边 `native_total` 基线时的处理策略（纯行为语义）。
-enum MissingBaselineDecision {
+pub(super) enum MissingBaselineDecision {
     /// 作为有效增量继续推进基线、累加总量、记录计费并刷新缓存过期时间。
     Record,
     /// 保守只写回基线并早退（不累加、不刷新缓存），按需显式标 `total_incomplete`。
@@ -825,7 +825,10 @@ impl CodexSideMetrics {
         }
     }
 
-    fn observe_non_round_usage(
+    /// 观测不归属当前聊天 `round` 的真实模型用量（如独立 `/compact` 或排队续发后上一轮迟到的最终 `tokenUsage`）：
+    /// 推进侧边基线、累加总消耗与计费并按需刷新缓存，同时不覆写当前展示的聊天 `round`；
+    /// 尚未建立侧边 `native_total` 基线时由 `on_missing_baseline` 决定保守仅定基线或直接入账。
+    pub(super) fn observe_non_round_usage(
         &mut self,
         usage: &Value,
         model: &str,
@@ -886,45 +889,8 @@ impl CodexSideMetrics {
         }
     }
 
-    pub(super) fn observe_standalone_compaction(&mut self, usage: &Value, model: &str, at: u64) {
-        // 独立 /compact 不新建聊天轮次，但真实模型调用会推进原生累计；
-        // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），
-        // 无法完全排除复述父快照的可能：保守只定基线、不刷新侧边缓存倒计时并显式标 total_incomplete，
-        // 避免伪造侧边缓存倒计时或静默输出漏算压缩消耗的假完整总量。
-        self.observe_non_round_usage(usage, model, at, |base| {
-            if base > 0 {
-                MissingBaselineDecision::BaselineOnly {
-                    mark_incomplete: true,
-                }
-            } else {
-                MissingBaselineDecision::Record
-            }
-        });
-    }
-
     pub(super) fn current_round_id(&self) -> Option<&str> {
         self.round.as_ref().map(|round| round.id.as_str())
-    }
-
-    /// 排队续发下一轮且新轮已切换 round 后，上一轮迟到的最终 tokenUsage 仍须推进侧边基线与总消耗，
-    /// 不覆写新轮次的 round 视图，避免下一轮因 base > previous 触发永久 usage gap；
-    /// 已通过 has_model_output 确认产生模型输出后，直接累加本步增量 tokens（不含父基线 base）。
-    pub(super) fn observe_late_turn_usage(
-        &mut self,
-        usage: &Value,
-        model: &str,
-        at: u64,
-        has_model_output: bool,
-    ) {
-        self.observe_non_round_usage(usage, model, at, |_| {
-            if has_model_output {
-                MissingBaselineDecision::Record
-            } else {
-                MissingBaselineDecision::BaselineOnly {
-                    mark_incomplete: false,
-                }
-            }
-        });
     }
 
     pub(super) fn observe(
@@ -1926,9 +1892,21 @@ mod live_and_non_round_tests {
                 ..Default::default()
             };
             if *standalone {
-                m.observe_standalone_compaction(&usage, "gpt-5.4", 20_000);
+                m.observe_non_round_usage(&usage, "gpt-5.4", 20_000, |base| {
+                    if base > 0 {
+                        MissingBaselineDecision::BaselineOnly {
+                            mark_incomplete: true,
+                        }
+                    } else {
+                        MissingBaselineDecision::Record
+                    }
+                });
             } else {
-                m.observe_late_turn_usage(&usage, "gpt-5.4", 20_000, false);
+                m.observe_non_round_usage(&usage, "gpt-5.4", 20_000, |_| {
+                    MissingBaselineDecision::BaselineOnly {
+                        mark_incomplete: false,
+                    }
+                });
             }
             assert_eq!(m.native_total, *exp_native, "{name}");
             assert_eq!(m.total, *exp_total, "{name}");
@@ -1942,14 +1920,22 @@ mod live_and_non_round_tests {
             "last": {"inputTokens": 200, "outputTokens": 100, "totalTokens": 300}
         });
         let mut m0 = CodexSideMetrics::default();
-        m0.observe_standalone_compaction(&base_zero, "gpt-5.4", 10_000);
+        m0.observe_non_round_usage(&base_zero, "gpt-5.4", 10_000, |base| {
+            if base > 0 {
+                MissingBaselineDecision::BaselineOnly {
+                    mark_incomplete: true,
+                }
+            } else {
+                MissingBaselineDecision::Record
+            }
+        });
         assert_eq!(m0.native_total, Some(300));
         assert_eq!(m0.total, 300);
         assert!(!m0.total_incomplete);
         assert!(m0.cache.is_some());
 
         let mut m1 = CodexSideMetrics::default();
-        m1.observe_late_turn_usage(&usage, "", 20_000, true);
+        m1.observe_non_round_usage(&usage, "", 20_000, |_| MissingBaselineDecision::Record);
         assert_eq!(m1.native_total, Some(13_000));
         assert_eq!(m1.total, 3_000);
         assert!(!m1.total_incomplete);

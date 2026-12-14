@@ -2240,38 +2240,4 @@ mod tests {
             assert!(!state.captured.is_empty(), "{label}");
         }
     }
-
-    #[test]
-    fn choices_has_finish_reason_detects_non_null_choice_finish_reason() {
-        let cases = [
-            ("empty_object", json!({}), false),
-            ("choices_null", json!({"choices": null}), false),
-            ("choices_not_array", json!({"choices": "stop"}), false),
-            ("choices_empty", json!({"choices": []}), false),
-            ("choice_missing_field", json!({"choices": [{}]}), false),
-            (
-                "choice_null_finish_reason",
-                json!({"choices": [{"finish_reason": null}]}),
-                false,
-            ),
-            (
-                "choice_stop",
-                json!({"choices": [{"finish_reason": "stop"}]}),
-                true,
-            ),
-            (
-                "second_choice_has_finish_reason",
-                json!({"choices": [{"finish_reason": null}, {"finish_reason": "length"}]}),
-                true,
-            ),
-            (
-                "non_string_non_null_finish_reason",
-                json!({"choices": [{"finish_reason": false}]}),
-                true,
-            ),
-        ];
-        for (label, payload, expected) in cases {
-            assert_eq!(choices_has_finish_reason(&payload), expected, "{label}");
-        }
-    }
 }

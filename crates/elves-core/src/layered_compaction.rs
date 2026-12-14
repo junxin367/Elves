@@ -552,7 +552,11 @@ fn tool_choice_forces_a_call(choice: &Value) -> bool {
     }
 }
 
-fn prepare_cache_reuse_compaction_first_attempt(
+/// 为传统上下文压缩或 Remote Compaction V2 准备 `CacheReuse` 首次压缩尝试请求。
+///
+/// 非匹配类型原样返回；`retain_recent_round` 为 `true` 时会先摘除最近一轮原始尾部，
+/// 为 `false` 时仅替换压缩提示词（同时保留缓存前缀并保证 `compaction_trigger` 不会原样发给不支持它的上游）。
+pub fn prepare_cache_reuse_compaction_first_attempt(
     request_json: &Value,
     kind: CompactionKind,
     prompt_override: Option<&str>,
@@ -575,41 +579,6 @@ fn prepare_cache_reuse_compaction_first_attempt(
             ..Default::default()
         },
         CompactionAttempt::First,
-    )
-}
-
-/// 协议转换层的兜底：未经代理压缩执行器准备的 V2 请求保留缓存前缀并使用默认提示词，
-/// 保证 `compaction_trigger` 不会原样发给不支持它的上游。非 V2 请求原样返回。
-pub fn prepare_remote_compaction_v2_bridge_request(request_json: &Value) -> Value {
-    prepare_cache_reuse_compaction_first_attempt(
-        request_json,
-        CompactionKind::RemoteV2,
-        None,
-        false,
-    )
-}
-
-pub fn prepare_remote_compaction_v2_bridge_request_with_prompt(
-    request_json: &Value,
-    prompt_override: Option<&str>,
-) -> Value {
-    prepare_remote_compaction_v2_bridge_request_with_options(
-        request_json,
-        prompt_override,
-        prompt_override.is_some(),
-    )
-}
-
-pub fn prepare_remote_compaction_v2_bridge_request_with_options(
-    request_json: &Value,
-    prompt_override: Option<&str>,
-    retain_recent_round: bool,
-) -> Value {
-    prepare_cache_reuse_compaction_first_attempt(
-        request_json,
-        CompactionKind::RemoteV2,
-        prompt_override,
-        retain_recent_round,
     )
 }
 
@@ -2835,31 +2804,6 @@ pub fn apply_custom_compaction_prompt(request_json: &Value, custom_prompt: &str)
     };
     replace_message_text(last, custom_prompt);
     updated
-}
-
-/// 为传统上下文压缩准备只生成摘要文本的上游请求。
-///
-/// 请求身份仍由调用方保存的原始请求判断；转发副本会先摘除 assistant 指代锚点开始的
-/// 原始尾部，再使用有效项目提示词；所有模型保留工具定义。
-pub fn prepare_legacy_layered_compaction_request(
-    request_json: &Value,
-    prompt_override: &str,
-) -> Value {
-    prepare_legacy_layered_compaction_request_with_options(request_json, prompt_override, true)
-}
-
-/// 关闭最近一轮补回时只替换压缩提示词，不从摘要请求里摘除原始尾部。
-pub fn prepare_legacy_layered_compaction_request_with_options(
-    request_json: &Value,
-    prompt_override: &str,
-    retain_recent_round: bool,
-) -> Value {
-    prepare_cache_reuse_compaction_first_attempt(
-        request_json,
-        CompactionKind::Legacy,
-        Some(prompt_override),
-        retain_recent_round,
-    )
 }
 
 /// 判断请求是否属于任一种上下文压缩（传统压缩或 Remote Compaction V2）。

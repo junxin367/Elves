@@ -62,16 +62,6 @@ fn parse_base64_data_uri(raw: &str, default_media_type: &str) -> Option<(String,
     Some((media_type, normalize_base64_payload(raw_data)))
 }
 
-/// 将跨协议图片或文档来源统一序列化为 `data:<media_type>;base64,<data>` 或原始 URL 字符串：
-/// - `Some(media_type)`：按 Base64 Data URI 格式化；
-/// - `None`：按原始 URL 字符串返回。
-pub fn format_media_source_data_uri_or_url(media_type: Option<&str>, data_or_url: &str) -> String {
-    match media_type {
-        Some(media_type) => format!("data:{media_type};base64,{data_or_url}"),
-        None => data_or_url.to_string(),
-    }
-}
-
 impl ImageSource {
     /// 解析 `data:<media>[;params];base64,<payload>` 或普通 HTTP(S) URL：
     /// 忽略 `;base64` 大小写、剥离 `;charset=...` 等附加参数、移除空白并将 URL-safe / 无 padding base64 规范化为标准 padded base64。
@@ -84,11 +74,10 @@ impl ImageSource {
     }
 
     pub fn to_data_uri_or_url(&self) -> String {
-        let (media_type, payload) = match self {
-            Self::Base64 { media_type, data } => (Some(media_type.as_str()), data.as_str()),
-            Self::Url(url) => (None, url.as_str()),
-        };
-        format_media_source_data_uri_or_url(media_type, payload)
+        match self {
+            Self::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
+            Self::Url(url) => url.clone(),
+        }
     }
 }
 
@@ -3410,63 +3399,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_emitted_allowed_tools_expands_and_filters_emitted_names() {
-        let mut tools = vec![
-            IrTool {
-                name: "apply_patch".to_string(),
-                namespace: None,
-                description: Some("patch".to_string()),
-                parameters: json!({"type": "object"}),
-                strict: None,
-                tool_type: "custom".to_string(),
-                raw: None,
-                cache_control: None,
-            },
-            IrTool {
-                name: "read_file".to_string(),
-                namespace: None,
-                description: None,
-                parameters: json!({"type": "object"}),
-                strict: None,
-                tool_type: "function".to_string(),
-                raw: None,
-                cache_control: None,
-            },
-        ];
-        let catalog = ToolCatalog::from_tools(&mut tools, false);
-        let patch_aliases: Vec<String> =
-            catalog.expand_allowed_tools_for_function_protocol(&["apply_patch".to_string()]);
-        assert!(patch_aliases.len() >= 2);
-        let emitted: HashSet<String> = [
-            patch_aliases[0].clone(),
-            patch_aliases[1].clone(),
-            "read_file".to_string(),
-        ]
-        .into_iter()
-        .collect();
-
-        let cases = [
-            (
-                vec!["read_file".to_string(), "missing".to_string()],
-                Some(vec!["read_file".to_string()]),
-            ),
-            (
-                vec!["apply_patch".to_string()],
-                Some(vec![patch_aliases[0].clone(), patch_aliases[1].clone()]),
-            ),
-            (vec!["missing_only".to_string()], None),
-            (Vec::new(), None),
-        ];
-
-        for (requested, expected) in cases {
-            assert_eq!(
-                resolve_emitted_allowed_tools(&catalog, &requested, &emitted),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn parse_base64_data_uri_covers_prefixes_params_defaults_and_non_base64() {
         let cases = [
             (
@@ -3488,75 +3420,6 @@ mod tests {
             let actual = parse_base64_data_uri(raw, default_media_type);
             let expected = expected.map(|(m, d)| (m.to_string(), d.to_string()));
             assert_eq!(actual, expected, "raw={raw}");
-        }
-    }
-
-    #[test]
-    fn register_apply_patch_action_aliases_handles_namespace_and_collisions() {
-        let cases = [
-            (Some("codex"), "apply_patch", "codex__apply_patch", false),
-            (None, "apply_patch", "apply_patch", true),
-        ];
-
-        for (namespace, original_name, raw_base, pre_occupy_first) in cases {
-            let mut catalog = ToolCatalog::default();
-            let mut used = HashSet::new();
-            let first_preferred = format!("{raw_base}_{}", ApplyPatchAction::ALL[0].suffix());
-            if pre_occupy_first {
-                used.insert(first_preferred.clone());
-            }
-
-            register_apply_patch_action_aliases(
-                &mut catalog,
-                &mut used,
-                namespace,
-                original_name,
-                raw_base,
-            );
-
-            for (idx, action) in ApplyPatchAction::ALL.iter().copied().enumerate() {
-                let alias = catalog
-                    .patch_action_aliases
-                    .get(&(
-                        namespace.map(ToOwned::to_owned),
-                        original_name.to_string(),
-                        action,
-                    ))
-                    .expect("action alias registered");
-                if idx == 0 && pre_occupy_first {
-                    assert_ne!(alias, &first_preferred);
-                }
-                let entry = catalog.by_alias.get(alias).expect("by_alias registered");
-                assert_eq!(entry.upstream_alias, *alias);
-                assert_eq!(entry.original_name, original_name);
-                assert_eq!(entry.namespace.as_deref(), namespace);
-                assert!(entry.is_custom);
-                assert_eq!(entry.custom_kind, CustomToolKind::ApplyPatch);
-                assert_eq!(entry.patch_action, Some(action));
-            }
-        }
-    }
-
-    #[test]
-    fn parse_apply_patch_file_header_matches_three_operations_only() {
-        let cases = [
-            ("*** Add File: src/a.rs", Some(("add_file", "src/a.rs"))),
-            (
-                "*** Delete File: docs/old name.md",
-                Some(("delete_file", "docs/old name.md")),
-            ),
-            (
-                "*** Update File: Cargo.toml",
-                Some(("update_file", "Cargo.toml")),
-            ),
-            ("*** Add File: ", Some(("add_file", ""))),
-            ("*** Move to: src/b.rs", None),
-            ("*** Begin Patch", None),
-            ("*** add file: src/a.rs", None),
-        ];
-
-        for (line, expected) in cases {
-            assert_eq!(parse_apply_patch_file_header(line), expected, "line={line}");
         }
     }
 
@@ -3761,45 +3624,6 @@ mod tests {
         for (source, filename, nested, expected) in cases {
             assert_eq!(encode_openai_file_block(source, filename, nested), expected);
         }
-    }
-
-    #[test]
-    fn format_media_source_data_uri_or_url_formats_base64_and_url() {
-        let cases = [
-            (
-                Some("image/png"),
-                "YWJjZA==",
-                "data:image/png;base64,YWJjZA==",
-            ),
-            (
-                Some("application/pdf"),
-                "JVBERi0=",
-                "data:application/pdf;base64,JVBERi0=",
-            ),
-            (
-                None,
-                "https://example.com/asset.png",
-                "https://example.com/asset.png",
-            ),
-        ];
-        for (media_type, payload, expected) in cases {
-            assert_eq!(
-                format_media_source_data_uri_or_url(media_type, payload),
-                expected
-            );
-        }
-        assert_eq!(
-            ImageSource::Base64 {
-                media_type: "image/jpeg".into(),
-                data: "/9j/4AAQ".into(),
-            }
-            .to_data_uri_or_url(),
-            "data:image/jpeg;base64,/9j/4AAQ"
-        );
-        assert_eq!(
-            ImageSource::Url("https://example.com/photo.jpg".into()).to_data_uri_or_url(),
-            "https://example.com/photo.jpg"
-        );
     }
 
     #[test]

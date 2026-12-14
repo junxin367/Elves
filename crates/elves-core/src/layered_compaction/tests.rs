@@ -103,7 +103,12 @@ fn compaction_contract_routes_and_preserves_cache_prefix() {
         }
     }
     let source = json!({"model":"claude-test","input":{"type":"compaction_trigger"}});
-    let prepared = prepare_remote_compaction_v2_bridge_request(&source);
+    let prepared = prepare_cache_reuse_compaction_first_attempt(
+        &source,
+        CompactionKind::RemoteV2,
+        None,
+        false,
+    );
     assert!(prepared["input"].is_array());
     assert_eq!(prepared["input"].as_array().unwrap().len(), 1);
     let retry = compaction_retry_request(&prepared);
@@ -625,7 +630,12 @@ fn project_default_prompt_preserves_continuation_execution_point() {
 
 #[test]
 fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
-    let rewritten = prepare_remote_compaction_v2_bridge_request(&remote_compaction_v2_request());
+    let rewritten = prepare_cache_reuse_compaction_first_attempt(
+        &remote_compaction_v2_request(),
+        CompactionKind::RemoteV2,
+        None,
+        false,
+    );
     assert_eq!(rewritten["tools"], remote_compaction_v2_request()["tools"]);
     assert_eq!(
         rewritten["tool_choice"],
@@ -644,9 +654,11 @@ fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
 
 #[test]
 fn remote_compaction_v2_bridge_uses_layered_custom_prompt() {
-    let rewritten = prepare_remote_compaction_v2_bridge_request_with_prompt(
+    let rewritten = prepare_cache_reuse_compaction_first_attempt(
         &remote_compaction_v2_request(),
+        CompactionKind::RemoteV2,
         Some("CUSTOM LAYERED COMPACTION PROMPT"),
+        true,
     );
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();
     assert_eq!(
@@ -657,9 +669,11 @@ fn remote_compaction_v2_bridge_uses_layered_custom_prompt() {
 
 #[test]
 fn remote_compaction_v2_bridge_uses_project_default_for_blank_override() {
-    let rewritten = prepare_remote_compaction_v2_bridge_request_with_prompt(
+    let rewritten = prepare_cache_reuse_compaction_first_attempt(
         &remote_compaction_v2_request(),
+        CompactionKind::RemoteV2,
         Some(""),
+        true,
     );
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();
     assert_eq!(item_text(input.last().unwrap()), compaction_instruction(""));
@@ -1014,7 +1028,12 @@ fn legacy_layered_request_uses_effective_prompt_and_preserves_tools() {
         "tool_choice": "auto",
         "parallel_tool_calls": true
     });
-    let rewritten = prepare_legacy_layered_compaction_request(&request, "");
+    let rewritten = prepare_cache_reuse_compaction_first_attempt(
+        &request,
+        CompactionKind::Legacy,
+        Some(""),
+        true,
+    );
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();
 
     assert_eq!(item_text(input.last().unwrap()), compaction_instruction(""));
@@ -1030,15 +1049,21 @@ fn legacy_layered_request_uses_effective_prompt_and_preserves_tools() {
 #[test]
 fn legacy_prompt_only_keeps_recent_original_items_in_summary_request() {
     assert_prompt_only_keeps_recent_items(compaction_prompt_item(), |request| {
-        prepare_legacy_layered_compaction_request_with_options(request, "CUSTOM PROMPT", false)
+        prepare_cache_reuse_compaction_first_attempt(
+            request,
+            CompactionKind::Legacy,
+            Some("CUSTOM PROMPT"),
+            false,
+        )
     });
 }
 
 #[test]
 fn bridged_remote_prompt_only_keeps_recent_original_items() {
     assert_prompt_only_keeps_recent_items(json!({ "type": "compaction_trigger" }), |request| {
-        prepare_remote_compaction_v2_bridge_request_with_options(
+        prepare_cache_reuse_compaction_first_attempt(
             request,
+            CompactionKind::RemoteV2,
             Some("CUSTOM PROMPT"),
             false,
         )
@@ -1065,8 +1090,12 @@ fn prompt_only_compaction_expands_previous_structured_history_once() {
             compaction_prompt_item()
         ]
     });
-    let prepared =
-        prepare_legacy_layered_compaction_request_with_options(&request, "NEW PROMPT", false);
+    let prepared = prepare_cache_reuse_compaction_first_attempt(
+        &request,
+        CompactionKind::Legacy,
+        Some("NEW PROMPT"),
+        false,
+    );
     assert_eq!(
         &prepared["input"].as_array().unwrap()[..3],
         &request["input"].as_array().unwrap()[..3]
@@ -1224,7 +1253,12 @@ fn legacy_summary_request_excludes_anchor_and_raw_tail() {
         ],
         "tools": [{ "type": "function", "name": "shell_command" }]
     });
-    let prepared = prepare_legacy_layered_compaction_request(&request, "");
+    let prepared = prepare_cache_reuse_compaction_first_attempt(
+        &request,
+        CompactionKind::Legacy,
+        Some(""),
+        true,
+    );
     let input = prepared["input"].as_array().unwrap();
 
     assert_eq!(input.len(), 2);
