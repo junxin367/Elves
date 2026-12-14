@@ -6,6 +6,15 @@ fn tagged_response(text: &str) -> Value {
     }]})
 }
 
+fn prepare_v2_fixture(prompt: Option<&str>, retain_recent_round: bool) -> Value {
+    prepare_cache_reuse_compaction_first_attempt(
+        &remote_compaction_v2_request(),
+        CompactionKind::RemoteV2,
+        prompt,
+        retain_recent_round,
+    )
+}
+
 #[test]
 fn compaction_contract_rollout_reference_is_relative_and_matches_session_metadata() {
     let root = tempfile::tempdir().unwrap();
@@ -630,12 +639,7 @@ fn project_default_prompt_preserves_continuation_execution_point() {
 
 #[test]
 fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
-    let rewritten = prepare_cache_reuse_compaction_first_attempt(
-        &remote_compaction_v2_request(),
-        CompactionKind::RemoteV2,
-        None,
-        false,
-    );
+    let rewritten = prepare_v2_fixture(None, false);
     assert_eq!(rewritten["tools"], remote_compaction_v2_request()["tools"]);
     assert_eq!(
         rewritten["tool_choice"],
@@ -654,12 +658,7 @@ fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
 
 #[test]
 fn remote_compaction_v2_bridge_uses_layered_custom_prompt() {
-    let rewritten = prepare_cache_reuse_compaction_first_attempt(
-        &remote_compaction_v2_request(),
-        CompactionKind::RemoteV2,
-        Some("CUSTOM LAYERED COMPACTION PROMPT"),
-        true,
-    );
+    let rewritten = prepare_v2_fixture(Some("CUSTOM LAYERED COMPACTION PROMPT"), true);
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();
     assert_eq!(
         item_text(input.last().unwrap()),
@@ -669,12 +668,7 @@ fn remote_compaction_v2_bridge_uses_layered_custom_prompt() {
 
 #[test]
 fn remote_compaction_v2_bridge_uses_project_default_for_blank_override() {
-    let rewritten = prepare_cache_reuse_compaction_first_attempt(
-        &remote_compaction_v2_request(),
-        CompactionKind::RemoteV2,
-        Some(""),
-        true,
-    );
+    let rewritten = prepare_v2_fixture(Some(""), true);
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();
     assert_eq!(item_text(input.last().unwrap()), compaction_instruction(""));
 }
