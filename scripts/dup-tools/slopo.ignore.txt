@@ -251,3 +251,17 @@ aec03a73680f # I3 features/local-files.js::buildReferenceMenuOptions 与 feature
 eef503d93fc3 # I3 features/remote-access.js 两处 input 监听已统一调用 patchFrpConfigWithAutoOrigin，分别为 serverAddr 与 remotePort 绑定重绘的 3 行事件样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 248d8526d923 # I3 features/session/page-lifecycle.js 宽限到期回调与传输在线立即离线分支已共用 beginOfflineConnectionGrace，保留不同生命周期时机的退役顺序样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 158c7a63287d # I3 features/composer/skill-catalog.js::skillCatalogFresh 与 skillCatalogUsable 已统一调用 catalogWithinMaxAge，分别按 catalogCacheMs（含 epoch/失效校验）与 catalogFallbackMs 做新鲜度与可用性判定（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+a274998d0da5 # I4 全部单元位于 crates/elves-core/src/windows_integration.rs 的 #[cfg(all(test, windows))] mod tests（L1747 起）内的 terminate_process_verified_table 测试子进程构造样板（协调者逐行核对确认）
+fa530dcef85b # I4 全部单元位于 crates/elves-harness/src/antigravity/wsl_lifecycle.rs:1020-1029（#[cfg(test)] L1016 后）与 wsl_python.rs:1254-1267（#[cfg(test)] L386 后）的测试用 UTF-16LE 编码辅助（协调者逐行核对确认）
+a4173d3c716b # I3 原 d0cecb084331 在 65e1d1777 拆分 SideThread::observe_token_usage 后的复扫重哈希：codex/sides.rs 与 session_metrics.rs 已共用 observe_non_round_usage，仅外层传入各自 MissingBaselineDecision 策略闭包（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d609a7b3d033 # I3 codex_service.rs:668-678 及同文件两处测试已统一调用 compare_codex_candidate_order，仅外层传入 shell 路径平局比较闭包的调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+e243d6fe676a # I3 antigravity/acp_pool.rs 生产与测试两处已统一调用 spawn_close_marked_host，仅外层传入 close_idle_for_deletion 兜底闭包的调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+13836ed9ee31 # I3 同 e243d6fe676a，antigravity/acp_pool.rs 生产与测试调用 spawn_close_marked_host 的同一块不同粒度哈希（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+9e0724201eca # I3 antigravity/wsl_lifecycle.rs::OptionalProcessJob::attach 与 isolated_inference/mod.rs::ProcessKillGuard::new 已统一调用 elves_core::windows_integration::ProcessJob::attach，仅外层封装各自持有结构不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+09c0954469cb # I3 antigravity/deletion.rs 与 claude_deletion.rs 的 check_permanent_deletion 已统一调用 self.deletions.check_conversation_barriers，仅传入各自后端锁/404 文案与 superseded_native_ids 样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+43a64307c7a7 # I1 antigravity/deletion.rs::native_delete（调用 action="delete" 并带 deferTrashCleanup）与 native_verify（调用 action="verify" 仅只读核验残留），两处已共用 parse_deletion_config，职责分属删除执行与删后校验（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+3aeb2102132a # I3 antigravity/acp.rs 的 Drop/close/close_gracefully 已统一调用 close_wsl_child_process 与 force_kill_and_wait_child，外层按 sync Drop 与 async 生命周期分治 closing_managed/exited_tx 样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+e9b6ab701c71 # I3 antigravity/acp.rs::close 与 close_gracefully/cleanup_wsl_host_processes 外层异步收尾与本地/WSL 分支样板，内部子进程强杀回收已共用 force_kill_and_wait_child（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+a1bb82b32f2d # I3 antigravity/acp.rs::close_wsl_child_process 与 cleanup_wsl_host_processes 分别在运行态与回收态驱动不同生命周期参数与超时，底层强杀等待已统一（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+abaad546820e # I3 antigravity/wsl_lifecycle.rs::terminate_wsl_command_gracefully（异步）与 sync_fallback_cleanup_child_and_job（Drop 同步兜底，不能 .await），按运行模型故意分治（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+df70d0daf400 # I1 instance_settings_api.rs 拼接 WSL 交互登录 AGY 脚本（写 'ok\n' 与登录提示，不 exit），open_in/windows.rs::render_wsl_agy_onboarding_shell 拼接首次引导脚本（写 'done\n'、引导提示并 exit "$code"），两处已共用 push_wsl_exit_signal_trap_lines（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
