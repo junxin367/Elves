@@ -172,3 +172,5 @@ f30dcb1505b3 # I4 全部单元位于 #[cfg(test)] 模块内（wsl_python.rs:1252
 564d7aed0a34 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:914-939/988-1021 在 L425 后），均为单测函数
 71e00ad7c268 # I4 全部单元位于 #[cfg(test)] 模块内（diagnostic_log.rs:415-492 在 L352 后、paths.rs:549-664 在 L404 后），均为 Cargo 测试可执行文件识别单测函数
 d81669f87007 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:779-840/843-898 在 L425 后），均为路径比较键单测函数
+900895bac950 # I3 R33-Q25 用户批准（2026-12-14 16:10）：antigravity/discovery_read.rs::queue 与 claude/discovery.rs::queue 仅为薄查询壳，底层已复用 queue_input::empty_queue_snapshot 且各自透传底层 410/404 生命周期语义
+e7ef3cb0d101 # I1 R33-Q33 用户批准（2026-12-14 16:10）：recent_priority.rs::promote 与 forget 外层增删语义完全相反，仅内层落盘事务样板（5ff898eec5fe）抽为 mutate_ids_and_persist 复用
