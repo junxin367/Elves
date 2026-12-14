@@ -371,25 +371,13 @@ impl<'a> TranscriptRowParser<'a> {
             && !body.trim().is_empty()
         {
             let effective_ts = if ts_ms > 0 { ts_ms } else { env_ts };
-            let mut user_item = json!({
-                "type": "userMessage",
-                "id": format!("agy-local-user-{step_index}"),
-                "content": [{ "type": "text", "text": body }],
-            });
-            if effective_ts > 0 {
-                user_item["sentAtMs"] = json!(effective_ts);
-            }
-            let mut turn = json!({
-                "id": format!("agy-local-turn-{step_index}"),
-                "status": "completed",
-                "createdAt": effective_ts,
-                "completedAt": effective_ts,
-                "turnStartedAtMs": effective_ts,
-                "turnCompletedAtMs": effective_ts,
-                "items": [user_item],
-            });
-            TurnMut::new(&mut turn).set_native_request_timestamps(true);
-            self.turns.push(turn);
+            push_single_user_turn(
+                &mut self.turns,
+                step_index,
+                effective_ts,
+                "completed",
+                &body,
+            );
         }
     }
 
@@ -831,25 +819,12 @@ impl<'a> TranscriptRowParser<'a> {
         self.pending_tool_batch = None;
         let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
         if !user_text.is_empty() {
-            let mut user_item = json!({
-                "type": "userMessage",
-                "id": format!("agy-local-user-{step_index}"),
-                "content": [{ "type": "text", "text": user_text }],
-            });
-            if ts_ms > 0 {
-                user_item["sentAtMs"] = json!(ts_ms);
-            }
-            let mut turn = json!({
-                "id": format!("agy-local-turn-{step_index}"),
-                "status": if is_canceled_step_status(entry_status) { "interrupted" } else { "completed" },
-                "createdAt": ts_ms,
-                "completedAt": ts_ms,
-                "turnStartedAtMs": ts_ms,
-                "turnCompletedAtMs": ts_ms,
-                "items": [user_item],
-            });
-            TurnMut::new(&mut turn).set_native_request_timestamps(true);
-            self.turns.push(turn);
+            let status = if is_canceled_step_status(entry_status) {
+                "interrupted"
+            } else {
+                "completed"
+            };
+            push_single_user_turn(&mut self.turns, step_index, ts_ms, status, &user_text);
         }
     }
 
@@ -1175,4 +1150,33 @@ pub(super) fn fallback_local_file_changes(name: &str, args: &Value) -> Vec<Value
         "kind": if is_create { "add" } else { "update" },
         "diff": "",
     })]
+}
+
+/// 构造并追加单条纯文本用户消息轮次（统一 `agy-local-user-*` / `agy-local-turn-*` 与原生时间戳标记）。
+fn push_single_user_turn(
+    turns: &mut Vec<Value>,
+    step_index: u64,
+    ts_ms: u64,
+    status: &str,
+    text: &str,
+) {
+    let mut user_item = json!({
+        "type": "userMessage",
+        "id": format!("agy-local-user-{step_index}"),
+        "content": [{ "type": "text", "text": text }],
+    });
+    if ts_ms > 0 {
+        user_item["sentAtMs"] = json!(ts_ms);
+    }
+    let mut turn = json!({
+        "id": format!("agy-local-turn-{step_index}"),
+        "status": status,
+        "createdAt": ts_ms,
+        "completedAt": ts_ms,
+        "turnStartedAtMs": ts_ms,
+        "turnCompletedAtMs": ts_ms,
+        "items": [user_item],
+    });
+    TurnMut::new(&mut turn).set_native_request_timestamps(true);
+    turns.push(turn);
 }

@@ -631,29 +631,7 @@ impl Database {
             return Ok(());
         }
         self.call(move |connection| {
-            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            read_shape(&tx, domain)?;
-            for (key, value) in records {
-                if let Some(value) = value {
-                    put_row(&tx, domain, "", &key, 0, &value)?;
-                } else {
-                    tx.execute(
-                        &format!(
-                            "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
-                            domain.table("")
-                        ),
-                        params![domain.name(), key],
-                    )?;
-                }
-            }
-            tx.execute(
-                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
-                ON CONFLICT(domain) DO NOTHING",
-                [domain.name()],
-            )?;
-            tx.commit()?;
-            Ok(())
+            write_direct_map_tx(connection, domain, |_| Ok(Some(records)), true)
         })
     }
 
@@ -665,27 +643,7 @@ impl Database {
 
     pub(crate) fn submit_record(&self, domain: Domain, key: String, value: Option<Value>) -> Write {
         self.submit_job(domain, move |connection| {
-            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            read_shape(&tx, domain)?;
-            if let Some(value) = value {
-                put_row(&tx, domain, "", &key, 0, &value)?;
-            } else {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
-                        domain.table("")
-                    ),
-                    params![domain.name(), key],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
-                ON CONFLICT(domain) DO NOTHING",
-                [domain.name()],
-            )?;
-            tx.commit()?;
-            Ok(())
+            write_direct_map_tx(connection, domain, |_| Ok(Some(vec![(key, value)])), true)
         })
     }
 
@@ -699,40 +657,26 @@ impl Database {
         transform: impl FnOnce(Option<Value>) -> Option<Option<Value>> + Send + 'static,
     ) -> Write {
         self.submit_job(domain, move |connection| {
-            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            read_shape(&tx, domain)?;
-            let table = domain.table("");
-            let existing: Option<String> = tx
-                .query_row(
-                    &format!(
-                        "SELECT payload FROM {table} WHERE domain=?1 AND section='' AND record_key=?2"
-                    ),
-                    params![domain.name(), &key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let current = existing.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            let Some(next) = transform(current) else {
-                return Ok(());
-            };
-            if let Some(value) = next {
-                put_row(&tx, domain, "", &key, 0, &value)?;
-                tx.execute(
-                    "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
-                    ON CONFLICT(domain) DO NOTHING",
-                    [domain.name()],
-                )?;
-            } else {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {table} WHERE domain=?1 AND section='' AND record_key=?2"
-                    ),
-                    params![domain.name(), &key],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
+            write_direct_map_tx(
+                connection,
+                domain,
+                |tx| {
+                    let existing: Option<String> = tx
+                        .query_row(
+                            &format!(
+                                "SELECT payload FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                                domain.table("")
+                            ),
+                            params![domain.name(), &key],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let current =
+                        existing.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                    Ok(transform(current).map(|next| vec![(key, next)]))
+                },
+                false,
+            )
         })
     }
 
@@ -800,27 +744,7 @@ impl Database {
     ) -> anyhow::Result<()> {
         let key = key.to_owned();
         self.call(move |connection| {
-            ensure!(domain.direct_map(), "该记录类型不支持单条更新");
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            read_shape(&tx, domain)?;
-            if let Some(value) = value {
-                put_row(&tx, domain, "", &key, 0, &value)?;
-            } else {
-                tx.execute(
-                    &format!(
-                        "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
-                        domain.table("")
-                    ),
-                    params![domain.name(), key],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
-                ON CONFLICT(domain) DO NOTHING",
-                [domain.name()],
-            )?;
-            tx.commit()?;
-            Ok(())
+            write_direct_map_tx(connection, domain, |_| Ok(Some(vec![(key, value)])), true)
         })
     }
 
@@ -1118,6 +1042,49 @@ fn rows(domain: Domain, value: &Value) -> anyhow::Result<(Value, Vec<Row>)> {
         json!({"root":"object","fields":fields})
     };
     Ok((shape, records))
+}
+
+/// 在单个 Immediate 事务内校验 `direct_map` 域及文档形态后执行单条/批量更新或读改写，并按约定提交。
+/// `ensure_shape_on_delete` 保留既有语义：`write_records`/`submit_record`/`set_record` 在删除分支仍写入 `document_shapes`，
+/// 而 `submit_record_transform` 仅在写回记录值时写入 `document_shapes`。
+fn write_direct_map_tx(
+    connection: &mut Connection,
+    domain: Domain,
+    records: impl FnOnce(
+        &rusqlite::Transaction<'_>,
+    ) -> anyhow::Result<Option<Vec<(String, Option<Value>)>>>,
+    ensure_shape_on_delete: bool,
+) -> anyhow::Result<()> {
+    ensure!(domain.direct_map(), "该记录类型不支持单条更新");
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    read_shape(&tx, domain)?;
+    let Some(changes) = records(&tx)? else {
+        return Ok(());
+    };
+    let mut wrote_value = false;
+    for (key, value) in changes {
+        if let Some(value) = value {
+            put_row(&tx, domain, "", &key, 0, &value)?;
+            wrote_value = true;
+        } else {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {} WHERE domain=?1 AND section='' AND record_key=?2",
+                    domain.table("")
+                ),
+                params![domain.name(), key],
+            )?;
+        }
+    }
+    if wrote_value || ensure_shape_on_delete {
+        tx.execute(
+            "INSERT INTO document_shapes(domain,shape) VALUES (?1,'{\"root\":\"map\"}')
+            ON CONFLICT(domain) DO NOTHING",
+            [domain.name()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn put_row(
@@ -2083,5 +2050,68 @@ mod tests {
             "单飞合并仅允许触发 1 次探测"
         );
         assert_eq!(snapshot.read().await.1, 2, "后台探测完成后应切至新快照");
+    }
+
+    #[test]
+    fn write_direct_map_tx_preserves_shape_and_rollback_semantics() {
+        let cases = [
+            (
+                "non_direct_map_rejected",
+                Domain::SharedSettings,
+                Some(Some(json!({"v":1}))),
+                true,
+                true,
+                false,
+            ),
+            (
+                "noop_skips_shape_and_commit",
+                Domain::Receipts,
+                None,
+                false,
+                false,
+                false,
+            ),
+            (
+                "delete_without_shape_flag_skips_shape",
+                Domain::Permissions,
+                Some(None),
+                false,
+                false,
+                false,
+            ),
+            (
+                "delete_with_shape_flag_writes_shape",
+                Domain::Quota,
+                Some(None),
+                true,
+                false,
+                true,
+            ),
+            (
+                "put_without_delete_shape_flag_writes_shape",
+                Domain::AccountProfiles,
+                Some(Some(json!({"email":"a@b.c"}))),
+                false,
+                false,
+                true,
+            ),
+        ];
+        for (name, domain, op, ensure_shape_on_delete, expect_err, expect_shape) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            let result = db.call(move |conn| {
+                write_direct_map_tx(
+                    conn,
+                    domain,
+                    |_| Ok(op.map(|val| vec![("k1".to_owned(), val)])),
+                    ensure_shape_on_delete,
+                )
+            });
+            assert_eq!(result.is_err(), expect_err, "{name}");
+            if !expect_err {
+                let shape = db.call(move |conn| read_shape(conn, domain)).unwrap();
+                assert_eq!(shape.is_some(), expect_shape, "{name}");
+            }
+        }
     }
 }

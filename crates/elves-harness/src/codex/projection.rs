@@ -896,13 +896,8 @@ impl Projection {
         }
         let item =
             super::goal_events::build_codex_goal_completed_item(goal, turn_id, observed_at, false)?;
-        let next_ident = super::goal_events::goal_completion_identity(&item);
         let already_recorded = self.goal_records.get(id).is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row["turnId"] == turn_id && row["item"]["id"] == item["id"]
-                    || (!next_ident.is_empty()
-                        && super::goal_events::goal_completion_identity(&row["item"]) == next_ident)
-            })
+            super::goal_events::has_goal_completion_record(rows, turn_id, &item)
         });
         if already_recorded {
             return None;
@@ -1259,16 +1254,8 @@ impl Projection {
                                 false,
                             )
                         {
-                            let next_ident = super::goal_events::goal_completion_identity(&item);
                             let already_recorded = self.goal_records.get(&id).is_some_and(|rows| {
-                                rows.iter().any(|row| {
-                                    row["turnId"] == turn_id.as_str()
-                                        && row["item"]["id"] == item["id"]
-                                        || (!next_ident.is_empty()
-                                            && super::goal_events::goal_completion_identity(
-                                                &row["item"],
-                                            ) == next_ident)
-                                })
+                                super::goal_events::has_goal_completion_record(rows, turn_id, &item)
                             });
                             if !already_recorded {
                                 self.goal_records

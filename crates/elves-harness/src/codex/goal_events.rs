@@ -84,6 +84,15 @@ pub(super) fn goal_completion_identity(item: &Value) -> String {
     }
 }
 
+/// 判定目标完成记录列表中是否已存在同一轮次同 ID 或同一目标指纹的完成记录。
+pub(super) fn has_goal_completion_record(rows: &[Value], turn_id: &str, item: &Value) -> bool {
+    let next_ident = goal_completion_identity(item);
+    rows.iter().any(|row| {
+        row["turnId"] == turn_id && row["item"]["id"] == item["id"]
+            || (!next_ident.is_empty() && goal_completion_identity(&row["item"]) == next_ident)
+    })
+}
+
 /// 检测单个历史条目是否为原生目标完成标记（原生 `goalCompleted` 或将目标状态置为 `complete` 的 `update_goal` 工具调用）。
 fn native_goal_completion_from_item(item: &Value, turn_id: &str) -> Option<Value> {
     if item["type"] == "goalCompleted" {

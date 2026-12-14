@@ -678,19 +678,7 @@ impl ConversationNaming {
                         record.owner = owner;
                         record.side = side;
                         if side {
-                            record.defer_initial_to_turn_end = false;
-                            record.pending_boundary = false;
-                            record.pending_refresh = false;
-                            record.pending_refresh_reason.clear();
-                            record.pending_anchor_candidate = None;
-                            if record.generated_title.is_some()
-                                && matches!(record.phase.as_str(), "queued" | "retry")
-                            {
-                                record.phase = "idle".into();
-                                record.retry_count = 0;
-                                record.retry_at = None;
-                                record.error = None;
-                            }
+                            clear_pending_naming_state(record, false, true);
                         }
                         // 入队只登记原授权；真正送达后的回执才产生计数，便于后台派发和重连共用。
                         if settings.enabled {
@@ -708,18 +696,7 @@ impl ConversationNaming {
                             }
                         } else {
                             // 关闭自动命名时不写入输入，并清理残留待命名/边界状态，避免日后开开关批量误命名。
-                            record.defer_initial_to_turn_end = false;
-                            record.pending_boundary = false;
-                            record.substantive_since_check = 0;
-                            record.pending_refresh = false;
-                            record.pending_refresh_reason.clear();
-                            record.pending_anchor_candidate = None;
-                            if matches!(record.phase.as_str(), "queued" | "retry") {
-                                record.phase = "idle".into();
-                                record.retry_count = 0;
-                                record.retry_at = None;
-                                record.error = None;
-                            }
+                            clear_pending_naming_state(record, true, false);
                         }
                         let ready = settings.enabled && due(record, &settings);
                         if ready && matches!(record.phase.as_str(), "" | "idle") {
@@ -1023,18 +1000,7 @@ impl ConversationNaming {
                     || record.defer_initial_to_turn_end
                     || matches!(record.phase.as_str(), "queued" | "retry")
                 {
-                    record.pending_refresh = false;
-                    record.pending_refresh_reason.clear();
-                    record.pending_anchor_candidate = None;
-                    record.pending_boundary = false;
-                    record.substantive_since_check = 0;
-                    record.defer_initial_to_turn_end = false;
-                    if matches!(record.phase.as_str(), "queued" | "retry") {
-                        record.phase = "idle".into();
-                        record.retry_count = 0;
-                        record.retry_at = None;
-                        record.error = None;
-                    }
+                    clear_pending_naming_state(record, true, false);
                     changed = true;
                 }
                 if changed {
@@ -1662,5 +1628,83 @@ impl ConversationNaming {
         })?;
         self.schedule(id.to_owned());
         Ok(json!({"ok":true,"threadId":id,"state":"queued"}))
+    }
+}
+
+/// 清理记录中残留的待命名/待刷新边界状态，并按条件将 `queued`/`retry` 收敛为 `idle`。
+/// - `clear_substantive`：是否清零 `substantive_since_check`；
+/// - `idle_only_when_titled`：为 `true` 时仅在已生成标题时收敛 `queued`/`retry`（侧边会话保留首轮命名队列）。
+fn clear_pending_naming_state(
+    record: &mut Record,
+    clear_substantive: bool,
+    idle_only_when_titled: bool,
+) {
+    record.defer_initial_to_turn_end = false;
+    record.pending_boundary = false;
+    if clear_substantive {
+        record.substantive_since_check = 0;
+    }
+    record.pending_refresh = false;
+    record.pending_refresh_reason.clear();
+    record.pending_anchor_candidate = None;
+    if (!idle_only_when_titled || record.generated_title.is_some())
+        && matches!(record.phase.as_str(), "queued" | "retry")
+    {
+        record.phase = "idle".into();
+        record.retry_count = 0;
+        record.retry_at = None;
+        record.error = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_pending_naming_state_respects_flags() {
+        let cases = [
+            // (clear_substantive, idle_only_when_titled, generated_title, initial_phase, expect_substantive, expect_phase, expect_retry_cleared)
+            (false, true, None, "queued", 3, "queued", false),
+            (false, true, Some("已有标题"), "retry", 3, "idle", true),
+            (true, false, None, "queued", 0, "idle", true),
+            (true, false, None, "generating", 0, "generating", false),
+        ];
+        for (
+            clear_substantive,
+            idle_only_when_titled,
+            title,
+            phase,
+            expect_substantive,
+            expect_phase,
+            expect_retry_cleared,
+        ) in cases
+        {
+            let mut record = Record {
+                defer_initial_to_turn_end: true,
+                pending_boundary: true,
+                substantive_since_check: 3,
+                pending_refresh: true,
+                pending_refresh_reason: "boundary".into(),
+                pending_anchor_candidate: Some("anchor".into()),
+                generated_title: title.map(str::to_owned),
+                phase: phase.into(),
+                retry_count: 2,
+                retry_at: Some(99),
+                error: Some("err".into()),
+                ..Default::default()
+            };
+            clear_pending_naming_state(&mut record, clear_substantive, idle_only_when_titled);
+            assert!(!record.defer_initial_to_turn_end);
+            assert!(!record.pending_boundary);
+            assert!(!record.pending_refresh);
+            assert!(record.pending_refresh_reason.is_empty());
+            assert!(record.pending_anchor_candidate.is_none());
+            assert_eq!(record.substantive_since_check, expect_substantive);
+            assert_eq!(record.phase, expect_phase);
+            assert_eq!(record.retry_count == 0, expect_retry_cleared);
+            assert_eq!(record.retry_at.is_none(), expect_retry_cleared);
+            assert_eq!(record.error.is_none(), expect_retry_cleared);
+        }
     }
 }

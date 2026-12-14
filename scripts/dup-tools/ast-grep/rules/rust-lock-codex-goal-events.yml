@@ -1,4 +1,4 @@
-# ARCH-R43：Codex 历史条目原生目标完成事件收集唯一实现位于 crates/elves-harness/src/codex/goal_events.rs。
+# ARCH-R43：Codex 历史条目原生目标完成事件收集与完成记录去重判定唯一实现位于 crates/elves-harness/src/codex/goal_events.rs。
 id: rust-lock-codex-goal-events
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(collect_native_goal_completions_from_items)$
+    regex: ^(collect_native_goal_completions_from_items|has_goal_completion_record)$
