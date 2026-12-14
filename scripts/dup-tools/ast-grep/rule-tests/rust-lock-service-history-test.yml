@@ -15,3 +15,4 @@ invalid:
   - 'pub(crate) fn parse_api_error_http_status(text: &str) -> Option<u16> { None }'
   - 'pub(crate) fn apply_waiting_requests(view: &mut serde_json::Value, requests: Vec<serde_json::Value>) {}'
   - 'fn apply_claude_waiting_requests(view: &mut serde_json::Value, requests: Vec<serde_json::Value>) {}'
+  - 'pub(crate) fn collect_waiting_request_method_summaries() {}'

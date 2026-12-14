@@ -528,18 +528,12 @@ impl Antigravity {
                 // 杜绝 WSL 停机/9P 瞬时不可达将已有历史会话误判为无转录并放行旧 DONE。
                 let mut saved = self.saved.lock().await;
                 if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
-                    conv.can_accept_runtime_write()
-                        && !conv.active()
-                        && !conv.compacting()
-                        && conv.native_id == c.native_id
-                        && conv.edit_history_head == c.edit_history_head
-                        && conv.rewound_transcript_len == c.rewound_transcript_len
+                    self.matches_passive_transcript_guard(id, conv, &c, start_settle_gen)
                         && conv.local_transcript_mtime_ms == 0
                         && conv.local_transcript_len == 0
                         && conv.passive_wakeup.last_known_tail.is_none()
                         && conv.passive_wakeup.pre_dirty_baseline.is_none()
                         && conv.passive_wakeup.last_canonical_watermark.is_none()
-                        && self.current_passive_settle_gen(id) == start_settle_gen
                 }) {
                     conv.passive_wakeup.confirmed_no_transcript_on_disk = true;
                 }
@@ -1606,6 +1600,25 @@ impl Antigravity {
         .flatten()
     }
 
+    /// 校验被动转录同步持 `saved` 锁后的 7 项基础防漂移守卫：
+    /// 会话可接受运行时写入、未处于活跃轮次且未压缩中、原生会话/编辑历史/回退水位均未漂移，
+    /// 且被动结算代次与读盘前捕获的 `start_settle_gen` 一致。
+    pub(super) fn matches_passive_transcript_guard(
+        &self,
+        id: &str,
+        conv: &Conversation,
+        snapshot: &Conversation,
+        start_settle_gen: u64,
+    ) -> bool {
+        conv.can_accept_runtime_write()
+            && !conv.active()
+            && !conv.compacting()
+            && conv.native_id == snapshot.native_id
+            && conv.edit_history_head == snapshot.edit_history_head
+            && conv.rewound_transcript_len == snapshot.rewound_transcript_len
+            && self.current_passive_settle_gen(id) == start_settle_gen
+    }
+
     /// 在跳过全量重读的同步路径（超大转录文件或本地水位未变）上，按需执行 O(1) 有界尾读并清理已越过的 `/rewind` 水位。
     ///
     /// - `require_transcript_watermark_unchanged`：是否要求持锁后 `local_transcript_mtime_ms` / `local_transcript_len` 仍与快照一致；
@@ -1647,16 +1660,10 @@ impl Antigravity {
         };
         let mut saved = self.saved.lock().await;
         if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
-            conv.can_accept_runtime_write()
-                && !conv.active()
-                && !conv.compacting()
-                && conv.native_id == c.native_id
-                && conv.edit_history_head == c.edit_history_head
-                && conv.rewound_transcript_len == c.rewound_transcript_len
+            self.matches_passive_transcript_guard(id, conv, c, start_settle_gen)
                 && (!require_transcript_watermark_unchanged
                     || (conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
                         && conv.local_transcript_len == c.local_transcript_len))
-                && self.current_passive_settle_gen(id) == start_settle_gen
         }) {
             apply_tail_snapshot(conv, tail_snap);
             if conv

@@ -11,3 +11,4 @@ invalid:
   - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed(&self) {} }'
   - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt(&self) {} }'
   - 'impl Antigravity { pub(super) async fn wsl_occupancy_detailed_with_explicit_exempt_mode(&self) {} }'
+  - 'impl Antigravity { pub(super) fn matches_passive_transcript_guard(&self) -> bool { false } }'

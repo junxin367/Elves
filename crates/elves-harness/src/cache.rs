@@ -106,6 +106,34 @@ pub(crate) fn within_quota_retention(observed_at: Option<u64>) -> bool {
     })
 }
 
+/// 向按代次（epoch）与短 TTL 保护的进程内缓存写入条目。
+/// 仅当 `should_insert` 为真且 `current_epoch` 仍等于 `key.0` 时才加锁写入，避免把探测异常或失效前旧结果写回缓存；
+/// 写入前若条目数达到 `prune_threshold`，先裁剪非当前代次或已超出 `ttl` 的陈旧条目。
+pub(crate) fn insert_epoch_ttl_cache<K, V>(
+    cache: &std::sync::Mutex<HashMap<(u64, K), (Instant, V)>>,
+    should_insert: bool,
+    current_epoch: &std::sync::atomic::AtomicU64,
+    ttl: Duration,
+    prune_threshold: usize,
+    key: (u64, K),
+    value: V,
+) -> bool
+where
+    K: Eq + std::hash::Hash,
+{
+    let expected_epoch = key.0;
+    if !should_insert || current_epoch.load(std::sync::atomic::Ordering::Acquire) != expected_epoch
+    {
+        return false;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.len() >= prune_threshold {
+        guard.retain(|(epoch, _), (at, _)| *epoch == expected_epoch && at.elapsed() < ttl);
+    }
+    guard.insert(key, (Instant::now(), value));
+    true
+}
+
 pub(crate) fn usage_status_with_retry(
     usage: &Value,
     failure: &Value,
@@ -330,6 +358,141 @@ mod tests {
         ];
         for (label, observed_at, expected) in cases {
             assert_eq!(within_quota_retention(observed_at), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn insert_epoch_ttl_cache_checks_guard_epoch_and_prune_threshold() {
+        use std::sync::atomic::AtomicU64;
+
+        let ttl = Duration::from_secs(4);
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        let fresh_at = Instant::now();
+
+        struct Case {
+            name: &'static str,
+            should_insert: bool,
+            current_epoch: u64,
+            expected_epoch: u64,
+            prune_threshold: usize,
+            seed_stale_old_epoch: usize,
+            seed_fresh_same_epoch: usize,
+            expect_inserted: bool,
+            expect_len: usize,
+            expect_old_epoch_present: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "skip_when_should_insert_false",
+                should_insert: false,
+                current_epoch: 5,
+                expected_epoch: 5,
+                prune_threshold: 16,
+                seed_stale_old_epoch: 1,
+                seed_fresh_same_epoch: 0,
+                expect_inserted: false,
+                expect_len: 1,
+                expect_old_epoch_present: true,
+            },
+            Case {
+                name: "skip_when_epoch_changed",
+                should_insert: true,
+                current_epoch: 6,
+                expected_epoch: 5,
+                prune_threshold: 16,
+                seed_stale_old_epoch: 1,
+                seed_fresh_same_epoch: 0,
+                expect_inserted: false,
+                expect_len: 1,
+                expect_old_epoch_present: true,
+            },
+            Case {
+                name: "insert_below_threshold_16_keeps_existing",
+                should_insert: true,
+                current_epoch: 5,
+                expected_epoch: 5,
+                prune_threshold: 16,
+                seed_stale_old_epoch: 2,
+                seed_fresh_same_epoch: 1,
+                expect_inserted: true,
+                expect_len: 4,
+                expect_old_epoch_present: true,
+            },
+            Case {
+                name: "prune_at_threshold_16_drops_old_epoch_and_expired",
+                should_insert: true,
+                current_epoch: 5,
+                expected_epoch: 5,
+                prune_threshold: 16,
+                seed_stale_old_epoch: 15,
+                seed_fresh_same_epoch: 1,
+                expect_inserted: true,
+                expect_len: 2,
+                expect_old_epoch_present: false,
+            },
+            Case {
+                name: "prune_at_threshold_32_drops_old_epoch_and_expired",
+                should_insert: true,
+                current_epoch: 9,
+                expected_epoch: 9,
+                prune_threshold: 32,
+                seed_stale_old_epoch: 30,
+                seed_fresh_same_epoch: 2,
+                expect_inserted: true,
+                expect_len: 3,
+                expect_old_epoch_present: false,
+            },
+        ];
+
+        for case in cases {
+            let cache = std::sync::Mutex::new(HashMap::<(u64, String), (Instant, u32)>::new());
+            {
+                let mut guard = cache.lock().unwrap();
+                for i in 0..case.seed_stale_old_epoch {
+                    let entry_epoch = if i % 2 == 0 {
+                        case.expected_epoch.saturating_sub(1)
+                    } else {
+                        case.expected_epoch
+                    };
+                    let ts = if entry_epoch == case.expected_epoch {
+                        stale_at
+                    } else {
+                        fresh_at
+                    };
+                    guard.insert((entry_epoch, format!("stale-{i}")), (ts, i as u32));
+                }
+                for i in 0..case.seed_fresh_same_epoch {
+                    guard.insert((case.expected_epoch, format!("fresh-{i}")), (fresh_at, 100));
+                }
+            }
+            let epoch_atomic = AtomicU64::new(case.current_epoch);
+            let inserted = insert_epoch_ttl_cache(
+                &cache,
+                case.should_insert,
+                &epoch_atomic,
+                ttl,
+                case.prune_threshold,
+                (case.expected_epoch, "new-entry".to_owned()),
+                777,
+            );
+            assert_eq!(inserted, case.expect_inserted, "{}", case.name);
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.len(), case.expect_len, "{}", case.name);
+            assert_eq!(
+                guard.contains_key(&(case.expected_epoch, "new-entry".to_owned())),
+                case.expect_inserted,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                guard.contains_key(&(case.expected_epoch.saturating_sub(1), "stale-0".to_owned())),
+                case.expect_old_epoch_present,
+                "{}",
+                case.name
+            );
         }
     }
 }

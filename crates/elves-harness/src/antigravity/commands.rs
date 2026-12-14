@@ -717,20 +717,7 @@ impl Antigravity {
                 return Err(err);
             }
         };
-        // 返回前复核实时轮次状态：若本轮极快完成并已被 finish_turn 清空，不得把旧目标回填复活目标条。
-        let live_goal = {
-            let saved = self.saved.lock().await;
-            saved
-                .conversations
-                .get(id)
-                .filter(|conv| {
-                    conv.active()
-                        && conv.active_turn_id.as_deref() == sent["turnId"].as_str()
-                        && !conv.goal.is_null()
-                })
-                .map(|conv| conv.goal.clone())
-        };
-        sent["goal"] = live_goal.unwrap_or(Value::Null);
+        sent["goal"] = self.live_turn_goal(id, sent["turnId"].as_str()).await;
         sent["goalSubmission"] = json!({
             "action": "setGoal",
             "threadId": id,

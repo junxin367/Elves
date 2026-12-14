@@ -305,3 +305,106 @@ pub(super) fn append_known_backend_instances<'a>(
         });
     }
 }
+
+/// 按给定候选键顺序在侧栏 `projects` 数组中查找匹配 `project_id` 的项目条目。
+/// 仅当 `project_id` 为字符串时匹配，避免 `null` 与缺失字段误相等。
+pub(crate) fn find_sidebar_project_by_id<'a>(
+    sidebar: &'a Value,
+    project_id: &Value,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    if !project_id.is_string() {
+        return None;
+    }
+    sidebar["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|project| keys.iter().any(|key| project[*key] == *project_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_sidebar_project_by_id_respects_keys_and_string_guard() {
+        let sidebar = json!({
+            "projects": [
+                {
+                    "id": "proj-1",
+                    "desktopProjectId": "desk-1",
+                    "serverProjectId": "srv-1",
+                    "harnessProjectId": "har-1"
+                },
+                {
+                    "id": "proj-2",
+                    "harnessProjectId": "har-2"
+                }
+            ]
+        });
+        let three_keys = ["id", "desktopProjectId", "serverProjectId"];
+        let four_keys = [
+            "id",
+            "desktopProjectId",
+            "serverProjectId",
+            "harnessProjectId",
+        ];
+        let cases = [
+            (
+                "match_id_three_keys",
+                json!("proj-1"),
+                three_keys.as_slice(),
+                Some("proj-1"),
+            ),
+            (
+                "match_desktop_three_keys",
+                json!("desk-1"),
+                three_keys.as_slice(),
+                Some("proj-1"),
+            ),
+            (
+                "match_server_three_keys",
+                json!("srv-1"),
+                three_keys.as_slice(),
+                Some("proj-1"),
+            ),
+            (
+                "skip_harness_with_three_keys",
+                json!("har-2"),
+                three_keys.as_slice(),
+                None,
+            ),
+            (
+                "match_harness_with_four_keys",
+                json!("har-2"),
+                four_keys.as_slice(),
+                Some("proj-2"),
+            ),
+            (
+                "ignore_null_project_id",
+                Value::Null,
+                four_keys.as_slice(),
+                None,
+            ),
+            (
+                "ignore_non_string_project_id",
+                json!(123),
+                four_keys.as_slice(),
+                None,
+            ),
+            (
+                "miss_unknown_id",
+                json!("unknown"),
+                four_keys.as_slice(),
+                None,
+            ),
+        ];
+        for (name, project_id, keys, expected_id) in cases {
+            let actual = find_sidebar_project_by_id(&sidebar, &project_id, keys)
+                .and_then(|project| project["id"].as_str());
+            assert_eq!(actual, expected_id, "{name}");
+        }
+        assert!(find_sidebar_project_by_id(&json!({}), &json!("proj-1"), &four_keys).is_none());
+    }
+}

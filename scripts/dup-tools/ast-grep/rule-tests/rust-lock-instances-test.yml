@@ -7,3 +7,4 @@ invalid:
   - 'fn append_known_backend_instances() {}'
   - 'pub(super) fn annotate_codex() {}'
   - 'fn filter_sidebar() {}'
+  - "pub(crate) fn find_sidebar_project_by_id<'a>(sidebar: &'a Value, project_id: &Value, keys: &[&str]) -> Option<&'a Value> { None }"

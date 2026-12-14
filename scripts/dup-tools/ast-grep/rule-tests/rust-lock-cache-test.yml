@@ -11,3 +11,4 @@ invalid:
   - 'fn within_quota_retention(observed_at: Option<u64>) -> bool { false }'
   - 'pub(crate) fn within_quota_retention(observed_at: Option<u64>) -> bool { false }'
   - 'fn within_retention(observed_at: Option<u64>) -> bool { false }'
+  - 'pub(crate) fn insert_epoch_ttl_cache<K, V>() -> bool { false }'

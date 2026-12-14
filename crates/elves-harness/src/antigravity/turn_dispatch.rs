@@ -381,21 +381,22 @@ impl Antigravity {
         (dispatch_payload, active_goal)
     }
 
+    /// 返回前复核实时轮次状态：仅当会话仍活跃、当前 `active_turn_id` 匹配 `turn_id` 且目标非空时返回实时目标；
+    /// 若本轮已极快完成并被 `finish_turn` 清空，不得把已结束的旧目标回填给前端复活目标条。
+    pub(super) async fn live_turn_goal(&self, id: &str, turn_id: Option<&str>) -> Value {
+        let saved = self.saved.lock().await;
+        saved
+            .conversations
+            .get(id)
+            .filter(|conv| {
+                conv.active() && conv.active_turn_id.as_deref() == turn_id && !conv.goal.is_null()
+            })
+            .map(|conv| conv.goal.clone())
+            .unwrap_or(Value::Null)
+    }
+
     async fn finalize_create_goal_response(&self, id: &str, started: &mut Value) {
-        // 返回前复核实时轮次状态：若首轮极快完成并已被 finish_turn 清空，不得把已结束的旧目标回填给前端复活目标条。
-        let live_goal = {
-            let saved = self.saved.lock().await;
-            saved
-                .conversations
-                .get(id)
-                .filter(|conv| {
-                    conv.active()
-                        && conv.active_turn_id.as_deref() == started["turnId"].as_str()
-                        && !conv.goal.is_null()
-                })
-                .map(|conv| conv.goal.clone())
-        };
-        started["goal"] = live_goal.unwrap_or(Value::Null);
+        started["goal"] = self.live_turn_goal(id, started["turnId"].as_str()).await;
         started["goalSubmission"] = json!({
             "action": "create",
             "threadId": id,
@@ -2658,8 +2659,13 @@ impl Antigravity {
             target_turn_idx.filter(|&idx| idx + 1 < c.turns.len())
         {
             if !confirmed_fork_history_support {
-                self.record_fork_history_support(&c.config.instance_id(), Some(id), false)
-                    .await;
+                self.record_native_capability_support(
+                    super::discovery_read::NativeCapabilityKind::ForkHistory,
+                    &c.config.instance_id(),
+                    Some(id),
+                    false,
+                )
+                .await;
                 if host.active_session_count() == 0 {
                     self.acp_pool
                         .drain_host(&host, "unsupported_session_fork_history");

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(fallback_cached_commands_for_instance|update_conversation_native_capability)$
+    regex: ^(fallback_cached_commands_for_instance|update_conversation_native_capability|record_native_capability_support|record_fork_support|record_fork_history_support|record_side_support)$

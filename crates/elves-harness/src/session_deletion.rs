@@ -584,6 +584,19 @@ pub(crate) fn checked(value: Value) -> anyhow::Result<Value> {
     Err(super::ApiError::new(409, message).into())
 }
 
+/// 判断会话在删除标记、删除回执屏障与启用实例白名单下是否对外可见。
+pub(crate) fn is_visible_conversation(
+    deletions: &Store,
+    deleted: bool,
+    instance_id: &str,
+    native_id: &str,
+    enabled: Option<&[String]>,
+) -> bool {
+    !deleted
+        && !deletions.deleted(instance_id, native_id)
+        && enabled.is_none_or(|ids| ids.iter().any(|id| id == instance_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +978,64 @@ mod tests {
                     "{name}: {err}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn is_visible_conversation_enforces_deleted_barrier_and_enabled_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path(), "antigravity").unwrap();
+        let deleted_native = uuid::Uuid::new_v4().to_string();
+        let active_native = uuid::Uuid::new_v4().to_string();
+        store
+            .save_async(sample_record(&deleted_native, "deleted", Value::Null))
+            .await
+            .unwrap();
+        let enabled_match = vec!["antigravity:local".to_owned()];
+        let enabled_other = vec!["claude:local".to_owned()];
+        let cases = [
+            (
+                "visible_no_enabled_filter",
+                false,
+                &active_native,
+                None,
+                true,
+            ),
+            (
+                "visible_matching_enabled",
+                false,
+                &active_native,
+                Some(enabled_match.as_slice()),
+                true,
+            ),
+            (
+                "hidden_unmatched_enabled",
+                false,
+                &active_native,
+                Some(enabled_other.as_slice()),
+                false,
+            ),
+            (
+                "hidden_local_deleted_flag",
+                true,
+                &active_native,
+                None,
+                false,
+            ),
+            (
+                "hidden_deletion_store_barrier",
+                false,
+                &deleted_native,
+                Some(enabled_match.as_slice()),
+                false,
+            ),
+        ];
+        for (name, deleted, native_id, enabled, expected) in cases {
+            assert_eq!(
+                is_visible_conversation(&store, deleted, "antigravity:local", native_id, enabled),
+                expected,
+                "{name}"
+            );
         }
     }
 }

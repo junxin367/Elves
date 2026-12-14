@@ -5,3 +5,7 @@ valid:
 invalid:
   - 'async fn fallback_cached_commands_for_instance(&self, inst_id: &str) {}'
   - 'async fn update_conversation_native_capability(&self) {}'
+  - 'pub(super) async fn record_native_capability_support(&self) {}'
+  - 'pub(super) async fn record_fork_support(&self) {}'
+  - 'pub(super) async fn record_fork_history_support(&self) {}'
+  - 'pub(super) async fn record_side_support(&self) {}'

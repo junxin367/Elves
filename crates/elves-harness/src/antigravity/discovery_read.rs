@@ -3,6 +3,13 @@
 use super::*;
 use crate::queue_input::publish_queue_changed;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeCapabilityKind {
+    Fork,
+    ForkHistory,
+    Side,
+}
+
 impl Antigravity {
     /// 记录实例配置解析或只读发现失败并写入 60s 退避冷却，避免侧栏热路径在实例不可用时反复触发环境探测。
     pub(crate) async fn record_discovery_error(&self, instance_id: &str, message: String) {
@@ -359,30 +366,25 @@ impl Antigravity {
         if !requested.iter().any(|id| Self::owns_id(id)) {
             return Vec::new();
         }
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, map)| !map.is_empty())
-            .map(|(id, map)| {
-                (
-                    id.clone(),
-                    map.values()
-                        .map(|pending| json!({"method": pending.view()["method"]}))
-                        .collect(),
-                )
-            })
-            .collect();
+        let waiting = {
+            let guard = self.requests.lock().await;
+            crate::service_history::collect_waiting_request_method_summaries(
+                &guard,
+                |_| true,
+                |pending| &pending.view()["method"],
+            )
+        };
         let saved = self.saved.read_snapshot();
         let mut side_entries: Vec<(&Conversation, &SideConversationState)> = Vec::new();
         let mut rows: Vec<Value> = Vec::new();
         for c in saved.conversations.values().filter(|c| {
-            !c.deleted
-                && !self
-                    .deletions
-                    .deleted(&c.config.instance_id(), &c.native_id)
-                && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+            crate::session_deletion::is_visible_conversation(
+                &self.deletions,
+                c.deleted,
+                &c.config.instance_id(),
+                &c.native_id,
+                enabled,
+            )
         }) {
             if let Some(side) = c.side.as_ref() {
                 if !side.closed && requested.contains(side.parent_id.as_str()) {
@@ -499,33 +501,27 @@ impl Antigravity {
             map
         };
         // 先完成无锁/读盘准备，再紧凑读取 requests 与 saved 缩小两者状态竞态窗口。
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, map)| !map.is_empty())
-            // 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
-            .map(|(id, map)| {
-                (
-                    id.clone(),
-                    map.values()
-                        .map(|pending| json!({"method":pending.view()["method"]}))
-                        .collect(),
-                )
-            })
-            .collect();
+        let waiting = {
+            let guard = self.requests.lock().await;
+            crate::service_history::collect_waiting_request_method_summaries(
+                &guard,
+                |_| true,
+                |pending| &pending.view()["method"],
+            )
+        };
         let saved = self.saved.read_snapshot();
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
         let mut self_owned_before: HashSet<String> = HashSet::new();
         let mut side_entries: Vec<(&Conversation, &SideConversationState)> = Vec::new();
         let mut rows: Vec<Value> = Vec::new();
         for c in saved.conversations.values().filter(|c| {
-            !c.deleted
-                && !self
-                    .deletions
-                    .deleted(&c.config.instance_id(), &c.native_id)
-                && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+            crate::session_deletion::is_visible_conversation(
+                &self.deletions,
+                c.deleted,
+                &c.config.instance_id(),
+                &c.native_id,
+                enabled,
+            )
         }) {
             // 侧边会话不进入普通主列表（最近/置顶/项目），统一聚合到所属主会话的 sideThreadAttention
             // 及顶层 sideThreadIds / sideThreadParents / unreadSideThreads。
@@ -606,7 +602,7 @@ impl Antigravity {
                             // 避免热刷新侧栏高频独占打开全部会话 `.db` 与调用 Windows Restart Manager。
                             const LOCAL_OCCUPANCY_TTL: Duration = Duration::from_secs(4);
                             type LocalOccupancyCacheKey =
-                                (u64, String, Vec<String>, Vec<(String, Vec<u32>)>);
+                                (u64, (String, Vec<String>, Vec<(String, Vec<u32>)>));
                             type LocalOccupancyCacheMap = HashMap<
                                 LocalOccupancyCacheKey,
                                 (
@@ -630,9 +626,7 @@ impl Antigravity {
                             exempt_sorted.sort_by(|left, right| left.0.cmp(&right.0));
                             let cache_key = (
                                 probe_epoch_before,
-                                instance.clone(),
-                                ids.clone(),
-                                exempt_sorted,
+                                (instance.clone(), ids.clone(), exempt_sorted),
                             );
                             #[cfg(not(test))]
                             if let Some(cached) = cache
@@ -665,17 +659,15 @@ impl Antigravity {
                                 })
                                 .collect();
                             #[cfg(not(test))]
-                            {
-                                let mut guard =
-                                    cache.lock().unwrap_or_else(|error| error.into_inner());
-                                if guard.len() >= 16 {
-                                    guard.retain(|(epoch, _, _, _), (at, _)| {
-                                        *epoch == probe_epoch_before
-                                            && at.elapsed() < LOCAL_OCCUPANCY_TTL
-                                    });
-                                }
-                                guard.insert(cache_key, (Instant::now(), mapped.clone()));
-                            }
+                            crate::cache::insert_epoch_ttl_cache(
+                                cache,
+                                true,
+                                &self.read_occupancy_cache_epoch,
+                                LOCAL_OCCUPANCY_TTL,
+                                16,
+                                cache_key,
+                                mapped.clone(),
+                            );
                             per_instance.extend(mapped);
                         }
                     } else {
@@ -838,24 +830,16 @@ impl Antigravity {
             }
             // 对齐 Claude 侧栏项目映射：先把历史/启动期写入的 desktopProjectId / serverProjectId 等规范化为当前 project.id，
             // 若仍未命中当前任一项目再按 cwd 回退归组，防止项目视图漏挂。
-            if let Some(project) =
-                sidebar["projects"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|project| {
-                        [
-                            "id",
-                            "desktopProjectId",
-                            "serverProjectId",
-                            "harnessProjectId",
-                        ]
-                        .iter()
-                        .any(|key| {
-                            row["projectId"].is_string() && project[*key] == row["projectId"]
-                        })
-                    })
-            {
+            if let Some(project) = crate::instances::find_sidebar_project_by_id(
+                sidebar,
+                &row["projectId"],
+                &[
+                    "id",
+                    "desktopProjectId",
+                    "serverProjectId",
+                    "harnessProjectId",
+                ],
+            ) {
                 row["projectId"] = project["id"].clone();
             } else if let Some(cwd) = row["cwd"].as_str() {
                 let matched = Self::resolve_project_id_for_cwd(sidebar, cwd);
@@ -1321,59 +1305,40 @@ impl Antigravity {
         }
     }
 
-    pub(super) async fn record_fork_support(
+    pub(super) async fn record_native_capability_support(
         &self,
+        kind: NativeCapabilityKind,
         instance_id: &str,
         thread_id: Option<&str>,
         supported: bool,
     ) {
-        self.fork_support
+        let support_map = match kind {
+            NativeCapabilityKind::Fork => &self.fork_support,
+            NativeCapabilityKind::ForkHistory => &self.fork_history_support,
+            NativeCapabilityKind::Side => &self.side_support,
+        };
+        support_map
             .lock()
             .await
             .insert(instance_id.to_owned(), supported);
         self.catalog_store
-            .mutate_in_place(instance_id, |cat| cat.supports_session_fork = supported)
+            .mutate_in_place(instance_id, |cat| match kind {
+                NativeCapabilityKind::Fork => cat.supports_session_fork = supported,
+                NativeCapabilityKind::ForkHistory => cat.supports_fork_history = supported,
+                NativeCapabilityKind::Side => cat.supports_side_threads = supported,
+            })
             .await;
-        self.update_conversation_native_capability(thread_id, "fork", supported, |conv| {
-            &mut conv.supports_native_fork
-        })
-        .await;
-    }
-
-    pub(super) async fn record_fork_history_support(
-        &self,
-        instance_id: &str,
-        thread_id: Option<&str>,
-        supported: bool,
-    ) {
-        self.fork_history_support
-            .lock()
-            .await
-            .insert(instance_id.to_owned(), supported);
-        self.catalog_store
-            .mutate_in_place(instance_id, |cat| cat.supports_fork_history = supported)
-            .await;
-        self.update_conversation_native_capability(thread_id, "forkHistory", supported, |conv| {
-            &mut conv.supports_native_fork_history
-        })
-        .await;
-    }
-
-    pub(super) async fn record_side_support(
-        &self,
-        instance_id: &str,
-        thread_id: Option<&str>,
-        supported: bool,
-    ) {
-        self.side_support
-            .lock()
-            .await
-            .insert(instance_id.to_owned(), supported);
-        self.catalog_store
-            .mutate_in_place(instance_id, |cat| cat.supports_side_threads = supported)
-            .await;
-        self.update_conversation_native_capability(thread_id, "side", supported, |conv| {
-            &mut conv.supports_native_side
+        let capability_key = match kind {
+            NativeCapabilityKind::Fork => "fork",
+            NativeCapabilityKind::ForkHistory => "forkHistory",
+            NativeCapabilityKind::Side => "side",
+        };
+        self.update_conversation_native_capability(thread_id, capability_key, supported, |conv| {
+            match kind {
+                NativeCapabilityKind::Fork => &mut conv.supports_native_fork,
+                NativeCapabilityKind::ForkHistory => &mut conv.supports_native_fork_history,
+                NativeCapabilityKind::Side => &mut conv.supports_native_side,
+            }
         })
         .await;
     }
@@ -2439,7 +2404,13 @@ mod tests {
             Some("antigravity-pending-1"),
             Some(deleted_id),
         ] {
-            ag.record_fork_support("inst-local", skipped, true).await;
+            ag.record_native_capability_support(
+                NativeCapabilityKind::Fork,
+                "inst-local",
+                skipped,
+                true,
+            )
+            .await;
         }
         assert!(ag.published_events.lock().unwrap().is_empty());
         assert_eq!(
@@ -2447,30 +2418,17 @@ mod tests {
             None
         );
 
-        let cases: [(&str, bool, usize); 6] = [
-            ("fork", true, 1),
-            ("fork", true, 1),
-            ("forkHistory", false, 2),
-            ("forkHistory", false, 2),
-            ("side", true, 3),
-            ("side", false, 4),
+        let cases: [(NativeCapabilityKind, &str, bool, usize); 6] = [
+            (NativeCapabilityKind::Fork, "fork", true, 1),
+            (NativeCapabilityKind::Fork, "fork", true, 1),
+            (NativeCapabilityKind::ForkHistory, "forkHistory", false, 2),
+            (NativeCapabilityKind::ForkHistory, "forkHistory", false, 2),
+            (NativeCapabilityKind::Side, "side", true, 3),
+            (NativeCapabilityKind::Side, "side", false, 4),
         ];
-        for (key, value, expected_events) in cases {
-            match key {
-                "fork" => {
-                    ag.record_fork_support("inst-local", Some(active_id), value)
-                        .await
-                }
-                "forkHistory" => {
-                    ag.record_fork_history_support("inst-local", Some(active_id), value)
-                        .await
-                }
-                "side" => {
-                    ag.record_side_support("inst-local", Some(active_id), value)
-                        .await
-                }
-                _ => unreachable!(),
-            }
+        for (kind, key, value, expected_events) in cases {
+            ag.record_native_capability_support(kind, "inst-local", Some(active_id), value)
+                .await;
             let events = ag.published_events.lock().unwrap();
             assert_eq!(events.len(), expected_events);
             let last = events.last().unwrap();
@@ -2478,6 +2436,22 @@ mod tests {
             assert_eq!(last["params"]["threadId"], active_id);
             assert_eq!(last["params"]["nativeCapabilities"][key], value);
         }
+        assert_eq!(
+            ag.fork_support.lock().await.get("inst-local").copied(),
+            Some(true)
+        );
+        assert_eq!(
+            ag.fork_history_support
+                .lock()
+                .await
+                .get("inst-local")
+                .copied(),
+            Some(false)
+        );
+        assert_eq!(
+            ag.side_support.lock().await.get("inst-local").copied(),
+            Some(false)
+        );
         let saved = ag.saved.lock().await;
         let conv = &saved.conversations[active_id];
         assert_eq!(conv.supports_native_fork, Some(true));

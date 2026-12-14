@@ -747,21 +747,14 @@ impl Antigravity {
         if parent.is_side() || parent.deleted {
             return (Vec::new(), false);
         }
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, map)| !map.is_empty())
-            .map(|(id, map)| {
-                (
-                    id.clone(),
-                    map.values()
-                        .map(|pending| json!({ "method": pending.view()["method"] }))
-                        .collect(),
-                )
-            })
-            .collect();
+        let waiting = {
+            let guard = self.requests.lock().await;
+            crate::service_history::collect_waiting_request_method_summaries(
+                &guard,
+                |_| true,
+                |pending| &pending.view()["method"],
+            )
+        };
         let live: HashMap<String, String> = self
             .runtimes
             .lock()
@@ -1854,6 +1847,37 @@ impl Antigravity {
         verify_reply["ok"] == true && verify_reply["deleted"] == true
     }
 
+    /// 将已完成原生删盘（或原本无需删盘）的临时侧边落盘标记为 `native_cleaned = true`；
+    /// 仅在关闭态或重启失效态（`side.closed = true`）清理本地正文、标 `deleted = true`、移除 `turns/{id}.json`
+    /// 并广播 `thread/deleted`，不破坏闲置退订保留只读正文的场景；无论是否关闭均持久化 `native_cleaned = true`，
+    /// 防止后续删父会话或关闭时被幽灵摘要卡死。
+    async fn finalize_cleaned_ephemeral_side(&self, thread_id: &str) {
+        let mut published_deleted = false;
+        let mut saved = self.saved.lock().await;
+        if let Some(conv) = saved.conversations.get_mut(thread_id) {
+            if let Some(side) = conv.side.as_mut() {
+                side.native_cleaned = true;
+            }
+            if conv.side.as_ref().is_some_and(|s| s.closed) {
+                conv.deleted = true;
+                conv.turns.clear();
+                published_deleted = true;
+            }
+            let _ = self.persist_locked(&mut saved, None).await;
+        }
+        drop(saved);
+        if published_deleted {
+            let _ = std::fs::remove_file(
+                self.directory
+                    .join(TURNS_DIR)
+                    .join(format!("{thread_id}.json")),
+            );
+            self.publish(
+                json!({ "method": "thread/deleted", "params": { "threadId": thread_id } }),
+            );
+        }
+    }
+
     /// 清理临时侧边在原生数据目录生成的 `.db` / `brain/` / `annotations` 与摘要行。
     /// - 若命中 pending 删除保护屏障则直接跳过，绝不对未知删除现场二次删盘；
     /// - 核验清盘后持久化 `side.native_cleaned = true`（即使闲置退订尚未关闭也落盘，避免后续共享摘要回写阻塞删父会话或关闭）；
@@ -1871,28 +1895,7 @@ impl Antigravity {
         let already_cleaned =
             c.native_id.is_empty() || c.side.as_ref().is_some_and(|s| s.native_cleaned);
         if already_cleaned {
-            let mut published_deleted = false;
-            let mut saved = self.saved.lock().await;
-            if let Some(conv) = saved.conversations.get_mut(&c.id) {
-                if let Some(side) = conv.side.as_mut() {
-                    side.native_cleaned = true;
-                }
-                if conv.side.as_ref().is_some_and(|s| s.closed) {
-                    conv.deleted = true;
-                    conv.turns.clear();
-                    published_deleted = true;
-                }
-                let _ = self.persist_locked(&mut saved, None).await;
-            }
-            drop(saved);
-            if published_deleted {
-                let _ = std::fs::remove_file(
-                    self.directory
-                        .join(TURNS_DIR)
-                        .join(format!("{}.json", c.id)),
-                );
-                self.publish(json!({ "method": "thread/deleted", "params": { "threadId": c.id } }));
-            }
+            self.finalize_cleaned_ephemeral_side(&c.id).await;
             return true;
         }
         let inst_id = c.config.instance_id();
@@ -1901,31 +1904,7 @@ impl Antigravity {
         if !self.cleanup_native_disk_unlocked(c).await {
             return false;
         }
-
-        let mut published_deleted = false;
-        let mut saved = self.saved.lock().await;
-        if let Some(conv) = saved.conversations.get_mut(&c.id) {
-            if let Some(side) = conv.side.as_mut() {
-                side.native_cleaned = true;
-            }
-            // 仅在关闭态或重启失效态清理本地正文，不破坏闲置退订保留只读正文的场景；
-            // 但无论是否关闭均持久化 `native_cleaned = true`，防止后续删父会话或关闭时被幽灵摘要卡死。
-            if conv.side.as_ref().is_some_and(|s| s.closed) {
-                conv.deleted = true;
-                conv.turns.clear();
-                published_deleted = true;
-            }
-            let _ = self.persist_locked(&mut saved, None).await;
-        }
-        drop(saved);
-        if published_deleted {
-            let _ = std::fs::remove_file(
-                self.directory
-                    .join(TURNS_DIR)
-                    .join(format!("{}.json", c.id)),
-            );
-            self.publish(json!({ "method": "thread/deleted", "params": { "threadId": c.id } }));
-        }
+        self.finalize_cleaned_ephemeral_side(&c.id).await;
         true
     }
 

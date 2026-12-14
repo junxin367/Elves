@@ -194,12 +194,27 @@ impl Antigravity {
                 let supports_side = projection::supports_side_threads(&init);
                 let target_tid =
                     (!c.id.starts_with("antigravity-pending-")).then_some(c.id.as_str());
-                self.record_fork_support(&instance_id, target_tid, supports_fork)
-                    .await;
-                self.record_fork_history_support(&instance_id, target_tid, supports_fork_history)
-                    .await;
-                self.record_side_support(&instance_id, target_tid, supports_side)
-                    .await;
+                self.record_native_capability_support(
+                    super::discovery_read::NativeCapabilityKind::Fork,
+                    &instance_id,
+                    target_tid,
+                    supports_fork,
+                )
+                .await;
+                self.record_native_capability_support(
+                    super::discovery_read::NativeCapabilityKind::ForkHistory,
+                    &instance_id,
+                    target_tid,
+                    supports_fork_history,
+                )
+                .await;
+                self.record_native_capability_support(
+                    super::discovery_read::NativeCapabilityKind::Side,
+                    &instance_id,
+                    target_tid,
+                    supports_side,
+                )
+                .await;
                 Ok(acp_pool::ReadyHostBundle {
                     key,
                     client,

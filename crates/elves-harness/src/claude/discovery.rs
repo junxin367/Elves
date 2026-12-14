@@ -643,11 +643,13 @@ impl Claude {
                 .values()
                 .filter(|c| {
                     requested.contains(c.id.as_str())
-                        && !c.deleted
-                        && !self
-                            .deletions
-                            .deleted(&c.config.instance_id(), &c.native_id)
-                        && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                        && crate::session_deletion::is_visible_conversation(
+                            &self.deletions,
+                            c.deleted,
+                            &c.config.instance_id(),
+                            &c.native_id,
+                            enabled,
+                        )
                 })
                 .map(Conversation::view)
                 .collect()
@@ -655,22 +657,14 @@ impl Claude {
         if rows.is_empty() {
             return rows;
         }
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(id, requests)| requested.contains(id.as_str()) && !requests.is_empty())
-            .map(|(id, requests)| {
-                (
-                    id.clone(),
-                    requests
-                        .values()
-                        .map(|request| json!({"method":request["method"]}))
-                        .collect(),
-                )
-            })
-            .collect();
+        let waiting = {
+            let guard = self.requests.lock().await;
+            crate::service_history::collect_waiting_request_method_summaries(
+                &guard,
+                |id| requested.contains(id),
+                |request| &request["method"],
+            )
+        };
         rows.into_iter()
             .map(|mut row| {
                 let row_requests = waiting
@@ -715,11 +709,13 @@ impl Claude {
             let rows: Vec<_> = conversations
                 .values()
                 .filter(|c| {
-                    !c.deleted
-                        && !self
-                            .deletions
-                            .deleted(&c.config.instance_id(), &c.native_id)
-                        && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                    crate::session_deletion::is_visible_conversation(
+                        &self.deletions,
+                        c.deleted,
+                        &c.config.instance_id(),
+                        &c.native_id,
+                        enabled,
+                    )
                 })
                 .map(|c| {
                     if include_occupancy && c.resumed && uuid::Uuid::parse_str(&c.native_id).is_ok()
@@ -735,22 +731,14 @@ impl Claude {
                 .collect();
             (rows, instances)
         };
-        let waiting: HashMap<String, Vec<Value>> = self
-            .requests
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, requests)| !requests.is_empty())
-            .map(|(id, requests)| {
-                (
-                    id.clone(),
-                    requests
-                        .values()
-                        .map(|request| json!({"method":request["method"]}))
-                        .collect(),
-                )
-            })
-            .collect();
+        let waiting = {
+            let guard = self.requests.lock().await;
+            crate::service_history::collect_waiting_request_method_summaries(
+                &guard,
+                |_| true,
+                |request| &request["method"],
+            )
+        };
         let mut rows = rows;
         // 用户要求列表无需先打开正文即可显示占用；每实例并发只读核对，不持有会话存储锁等待 WSL。
         // 引入 4 秒进程内短 TTL 缓存（按实例 + ID 列表签名），避免热刷新反复枚举 Windows 全系统进程或高频打 WSL holders。
@@ -759,7 +747,7 @@ impl Claude {
         if include_occupancy && !instances.is_empty() {
             const CLAUDE_OCCUPANCY_CACHE_TTL: Duration = Duration::from_secs(4);
             type ClaudeOccupancyCacheMap =
-                HashMap<(u64, String, Vec<String>), (Instant, HashMap<String, bool>)>;
+                HashMap<(u64, (String, Vec<String>)), (Instant, HashMap<String, bool>)>;
             static CLAUDE_OCCUPANCY_CACHE: OnceLock<std::sync::Mutex<ClaudeOccupancyCacheMap>> =
                 OnceLock::new();
             let cache =
@@ -770,7 +758,7 @@ impl Claude {
                     let service = self.clone();
                     async move {
                         ids.sort();
-                        let cache_key = (probe_epoch_before, instance.clone(), ids.clone());
+                        let cache_key = (probe_epoch_before, (instance.clone(), ids.clone()));
                         #[cfg(not(test))]
                         if let Some(hit) = cache
                             .lock()
@@ -793,19 +781,15 @@ impl Claude {
                         }
                         // 仅当全部分片探测成功且期间未发生释放/失效（epoch 未变化）时才写入缓存，避免把探测异常误缓存为空占用。
                         #[cfg(not(test))]
-                        if all_chunks_ok
-                            && service.occupancy_cache_epoch.load(Ordering::Acquire)
-                                == probe_epoch_before
-                        {
-                            let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
-                            if guard.len() >= 32 {
-                                guard.retain(|(epoch, _, _), (at, _)| {
-                                    *epoch == probe_epoch_before
-                                        && at.elapsed() < CLAUDE_OCCUPANCY_CACHE_TTL
-                                });
-                            }
-                            guard.insert(cache_key, (Instant::now(), merged.clone()));
-                        }
+                        crate::cache::insert_epoch_ttl_cache(
+                            cache,
+                            all_chunks_ok,
+                            &service.occupancy_cache_epoch,
+                            CLAUDE_OCCUPANCY_CACHE_TTL,
+                            32,
+                            cache_key,
+                            merged.clone(),
+                        );
                         (instance, merged)
                     }
                 },
@@ -831,19 +815,11 @@ impl Claude {
                 .unwrap_or_default();
             crate::service_history::apply_waiting_requests(&mut row, row_requests);
             // 用户要求共享 App 添加的项目；历史 Claude 记录中的 App 项目 ID 映射到同一目录的原生 ID。
-            if let Some(project) =
-                sidebar["projects"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|project| {
-                        ["id", "desktopProjectId", "serverProjectId"]
-                            .iter()
-                            .any(|key| {
-                                row["projectId"].is_string() && project[*key] == row["projectId"]
-                            })
-                    })
-            {
+            if let Some(project) = crate::instances::find_sidebar_project_by_id(
+                sidebar,
+                &row["projectId"],
+                &["id", "desktopProjectId", "serverProjectId"],
+            ) {
                 row["projectId"] = project["id"].clone();
             }
             if let Some(recent) = sidebar["recent"].as_array_mut() {

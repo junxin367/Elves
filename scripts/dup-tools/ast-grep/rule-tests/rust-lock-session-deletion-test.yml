@@ -14,3 +14,4 @@ invalid:
   - 'fn read_index(path: &Path) -> anyhow::Result<Vec<u8>> { Ok(Vec::new()) }'
   - 'fn has_native_record(&self, instance: &str, native: &str, include_pending: bool) -> bool { false }'
   - 'pub(crate) fn join_non_link_components(root: &Path, relative: &str) -> anyhow::Result<PathBuf> { Ok(root.to_path_buf()) }'
+  - 'pub(crate) fn is_visible_conversation(deletions: &Store, deleted: bool, instance_id: &str, native_id: &str, enabled: Option<&[String]>) -> bool { false }'

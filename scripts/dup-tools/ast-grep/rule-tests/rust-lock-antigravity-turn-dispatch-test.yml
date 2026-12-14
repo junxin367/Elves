@@ -9,3 +9,4 @@ invalid:
   - 'pub(super) async fn build_queued_steering_fallback_response() {}'
   - 'async fn handle_session_fork_error() {}'
   - 'pub(super) async fn handle_session_fork_error() {}'
+  - 'pub(super) async fn live_turn_goal(&self, id: &str, turn_id: Option<&str>) -> Value { Value::Null }'

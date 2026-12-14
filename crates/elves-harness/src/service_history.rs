@@ -487,6 +487,27 @@ pub(crate) fn waiting_active_flags_from_requests(requests: &[Value]) -> Vec<&'st
     flags
 }
 
+/// 将挂起请求映射中的非空会话条目投影为 `thread_id -> [{"method": ...}]` 摘要映射。
+/// 用户要求未打开的会话也区分审批和问答；仅投影原生已映射的方法，不携带请求正文。
+pub(crate) fn collect_waiting_request_method_summaries<K, V>(
+    requests: &std::collections::HashMap<String, std::collections::BTreeMap<K, V>>,
+    mut include_id: impl FnMut(&str) -> bool,
+    mut method_of: impl FnMut(&V) -> &Value,
+) -> std::collections::HashMap<String, Vec<Value>> {
+    requests
+        .iter()
+        .filter(|(id, map)| include_id(id.as_str()) && !map.is_empty())
+        .map(|(id, map)| {
+            (
+                id.clone(),
+                map.values()
+                    .map(|pending| json!({ "method": method_of(pending) }))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// 将挂起审批/提问请求统一脱敏后写入会话视图，非空时同步写入 `waiting` 状态与 `priority.attentionState`。
 pub(crate) fn apply_waiting_requests(view: &mut Value, mut requests: Vec<Value>) {
     for request in &mut requests {
@@ -1862,5 +1883,53 @@ mod tests {
                 "unexpected parse_api_error_http_status result for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn collect_waiting_request_method_summaries_filters_ids_and_projects_methods() {
+        let mut requests: std::collections::HashMap<
+            String,
+            std::collections::BTreeMap<&str, Value>,
+        > = std::collections::HashMap::new();
+        requests.insert(
+            "t-1".into(),
+            std::collections::BTreeMap::from([
+                (
+                    "r1",
+                    json!({ "method": "item/commandExecution/requestApproval", "secret": "x" }),
+                ),
+                (
+                    "r2",
+                    json!({ "method": "item/tool/requestUserInput", "body": "y" }),
+                ),
+            ]),
+        );
+        requests.insert("t-empty".into(), std::collections::BTreeMap::new());
+        requests.insert(
+            "t-2".into(),
+            std::collections::BTreeMap::from([("r3", json!({ "other": 1 }))]),
+        );
+
+        let all =
+            collect_waiting_request_method_summaries(&requests, |_| true, |req| &req["method"]);
+        assert_eq!(all.len(), 2);
+        assert!(!all.contains_key("t-empty"));
+        assert_eq!(
+            all["t-1"],
+            vec![
+                json!({ "method": "item/commandExecution/requestApproval" }),
+                json!({ "method": "item/tool/requestUserInput" }),
+            ]
+        );
+        assert_eq!(all["t-2"], vec![json!({ "method": Value::Null })]);
+
+        let filtered = collect_waiting_request_method_summaries(
+            &requests,
+            |id| id == "t-1",
+            |req| &req["method"],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.contains_key("t-1"));
+        assert!(!filtered.contains_key("t-2"));
     }
 }
