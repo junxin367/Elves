@@ -84,13 +84,22 @@ pub(super) fn goal_completion_identity(item: &Value) -> String {
     }
 }
 
+/// 判定单条目标完成记录是否与给定 `(turn_id, item)`（或预计算目标指纹）匹配。
+fn matches_goal_completion_record(
+    row: &Value,
+    turn_id: &str,
+    item: &Value,
+    next_ident: &str,
+) -> bool {
+    (row["turnId"] == turn_id && row["item"]["id"] == item["id"])
+        || (!next_ident.is_empty() && goal_completion_identity(&row["item"]) == next_ident)
+}
+
 /// 判定目标完成记录列表中是否已存在同一轮次同 ID 或同一目标指纹的完成记录。
 pub(super) fn has_goal_completion_record(rows: &[Value], turn_id: &str, item: &Value) -> bool {
     let next_ident = goal_completion_identity(item);
-    rows.iter().any(|row| {
-        row["turnId"] == turn_id && row["item"]["id"] == item["id"]
-            || (!next_ident.is_empty() && goal_completion_identity(&row["item"]) == next_ident)
-    })
+    rows.iter()
+        .any(|row| matches_goal_completion_record(row, turn_id, item, &next_ident))
 }
 
 /// 检测单个历史条目是否为原生目标完成标记（原生 `goalCompleted` 或将目标状态置为 `complete` 的 `update_goal` 工具调用）。
@@ -232,10 +241,10 @@ impl CodexHarness {
             "item": item,
         });
         let identity = goal_completion_identity(item);
-        if let Some(pos) = rows.iter().position(|row| {
-            row["turnId"] == turn_id && row["item"]["id"] == item["id"]
-                || (!identity.is_empty() && goal_completion_identity(&row["item"]) == identity)
-        }) {
+        if let Some(pos) = rows
+            .iter()
+            .position(|row| matches_goal_completion_record(row, turn_id, item, &identity))
+        {
             if rows[pos] == entry {
                 return Ok(());
             }

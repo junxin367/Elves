@@ -383,6 +383,58 @@ mod session_status_tests {
         drop(proj);
         codex.release().await;
     }
+
+    #[tokio::test]
+    async fn hydrate_history_turns_respects_decorate_message_edits_flag() {
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let main = controller
+            .call_authorized(
+                "create",
+                json!({"projectId": "project-a", "prompt": "hello hydrate"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let thread_id = main["threadId"].as_str().unwrap().to_owned();
+        let codex = controller.engines.codex();
+        let page = codex
+            .runtime
+            .read(
+                "thread/turns/list",
+                json!({"threadId": thread_id, "limit": 3, "itemsView": "notLoaded", "sortDirection": "desc"}),
+            )
+            .await
+            .unwrap();
+        let raw_turns = page["data"].as_array().unwrap().clone();
+        assert!(!raw_turns.is_empty());
+
+        for decorate_message_edits in [true, false] {
+            let mut turns = raw_turns.clone();
+            let pagination = codex
+                .hydrate_history_turns(&thread_id, &mut turns, decorate_message_edits)
+                .await
+                .unwrap();
+            let turn_id = turns[0]["id"].as_str().unwrap();
+            assert!(pagination.contains_key(turn_id));
+            let user_item = turns[0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "userMessage")
+                .expect("应加载出 userMessage");
+            assert_eq!(
+                user_item.get("messageMetadata").is_some(),
+                decorate_message_edits,
+                "decorate_message_edits={decorate_message_edits}"
+            );
+            if decorate_message_edits {
+                assert_eq!(user_item["messageMetadata"]["turnId"], json!(turn_id));
+                assert_eq!(user_item["messageMetadata"]["editable"], json!(true));
+            }
+        }
+        codex.release().await;
+    }
 }
 
 impl CodexHarness {
@@ -1073,25 +1125,9 @@ impl CodexHarness {
         if cursor.is_some() && next_cursor == cursor {
             return Err(error(503, "会话历史分页游标未前进"));
         }
-        let mut pagination = serde_json::Map::new();
-        // 每页最多 3 轮，最多并发 3 次内容读取；保留轮次和消息原有顺序。
-        let item_reads = turns.iter().map(|turn| async move {
-            let turn_id = required(turn, "id")?;
-            self.history_turn_items(id, turn_id, &turn["status"], None)
-                .await
-        });
-        let items = futures_util::future::try_join_all(item_reads).await?;
-        for (turn, items) in turns.iter_mut().zip(items) {
-            let turn_id = required(turn, "id")?.to_owned();
-            pagination.insert(turn_id.clone(), items.pagination());
-            items.apply_to(turn);
-            *turn = crate::service_history::normalize_history_turn(turn.clone());
-            if !subagent && !side {
-                if let Some(items) = turn["items"].as_array_mut() {
-                    super::message_edit::decorate_items(&turn_id, items);
-                }
-            }
-        }
+        let pagination = self
+            .hydrate_history_turns(id, &mut turns, !subagent && !side)
+            .await?;
         let history = json!({"ok":true,"scope":"turns","threadId":id,"data":turns,
             "nextCursor":next_cursor,"backwardsCursor":page["backwardsCursor"],
             "turnOrder":"desc","itemOrder":"asc","turnsPageComplete":true,
@@ -1105,6 +1141,33 @@ impl CodexHarness {
         Ok(self
             .apply_goal_history_events(id, history, cursor.is_none(), true, subagent)
             .await)
+    }
+
+    /// 并发按需拉取窗口/页内各轮消息（复用既有 40 条分页 + 升序补首条可见上下文规则），
+    /// 保留轮次和消息原有顺序，原地写入消息、归一化轮次并按需叠加编辑元数据，返回按 `turnId` 索引的分页映射。
+    pub(super) async fn hydrate_history_turns(
+        &self,
+        thread_id: &str,
+        turns: &mut [Value],
+        decorate_message_edits: bool,
+    ) -> anyhow::Result<serde_json::Map<String, Value>> {
+        let item_reads = turns.iter().map(|turn| async move {
+            let turn_id = required(turn, "id")?;
+            self.history_turn_items(thread_id, turn_id, &turn["status"], None)
+                .await
+        });
+        let loaded_items = futures_util::future::try_join_all(item_reads).await?;
+        let mut pagination = serde_json::Map::new();
+        for (turn, items) in turns.iter_mut().zip(loaded_items) {
+            let turn_id = required(turn, "id")?.to_owned();
+            pagination.insert(turn_id.clone(), items.pagination());
+            items.apply_to(turn);
+            *turn = crate::service_history::normalize_history_turn(turn.clone());
+            if decorate_message_edits && let Some(arr) = turn["items"].as_array_mut() {
+                super::message_edit::decorate_items(&turn_id, arr);
+            }
+        }
+        Ok(pagination)
     }
 
     async fn history_items_page(

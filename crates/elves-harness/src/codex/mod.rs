@@ -1133,22 +1133,12 @@ impl CodexHarness {
                     "返回格式无效".into(),
                 )];
             };
-            for row in rows {
-                let Some(id) = row
-                    .as_str()
-                    .or_else(|| row["id"].as_str())
-                    .or_else(|| row["threadId"].as_str())
-                    .filter(|id| !id.is_empty())
-                else {
-                    return vec![unavailable(
-                        "thread/loaded/list",
-                        None,
-                        "返回了无效会话 ID".into(),
-                    )];
-                };
-                if seen.insert(id.to_owned()) {
-                    loaded_ids.push(id.to_owned());
-                }
+            if runtime::parse_loaded_thread_ids(rows, &mut seen, &mut loaded_ids).is_none() {
+                return vec![unavailable(
+                    "thread/loaded/list",
+                    None,
+                    "返回了无效会话 ID".into(),
+                )];
             }
             let Some(cursor) = page["nextCursor"]
                 .as_str()

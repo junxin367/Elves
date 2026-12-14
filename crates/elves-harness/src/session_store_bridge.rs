@@ -297,13 +297,11 @@ impl SessionStoreBridge {
         })
     }
 
-    async fn with_reader<T, F>(&self, op: F) -> anyhow::Result<T>
+    fn with_reader_blocking<T, F>(&self, op: F) -> anyhow::Result<T>
     where
-        T: Send + 'static,
-        F: FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
+        F: FnOnce(&Connection) -> anyhow::Result<T>,
     {
-        let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || match &inner.reader {
+        match &self.inner.reader {
             ReadBackend::Dedicated(reader) => {
                 let conn = reader
                     .lock()
@@ -312,15 +310,25 @@ impl SessionStoreBridge {
             }
             #[cfg(test)]
             ReadBackend::SharedWriter => {
-                let guard = inner
+                let guard = self
+                    .inner
                     .writer
                     .lock()
                     .map_err(|_| anyhow::anyhow!("会话存储互斥锁已损坏"))?;
                 op(guard.store.connection())
             }
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("会话存储读阻塞任务异常结束：{err}"))?
+        }
+    }
+
+    async fn with_reader<T, F>(&self, op: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
+    {
+        let bridge = self.clone();
+        tokio::task::spawn_blocking(move || bridge.with_reader_blocking(op))
+            .await
+            .map_err(|err| anyhow::anyhow!("会话存储读阻塞任务异常结束：{err}"))?
     }
 
     /// 读取指定会话的元数据（用于后端类型识别与增量水位查询）。
@@ -545,26 +553,9 @@ impl SessionStoreBridge {
         &self,
         backend: &str,
     ) -> anyhow::Result<Vec<elves_session_store::SessionRecoverySnapshot>> {
-        match &self.inner.reader {
-            ReadBackend::Dedicated(reader) => {
-                let conn = reader
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
-                elves_session_store::list_backend_session_recovery_snapshots(&conn, backend)
-            }
-            #[cfg(test)]
-            ReadBackend::SharedWriter => {
-                let guard = self
-                    .inner
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("会话存储互斥锁已损坏"))?;
-                elves_session_store::list_backend_session_recovery_snapshots(
-                    guard.store.connection(),
-                    backend,
-                )
-            }
-        }
+        self.with_reader_blocking(|conn| {
+            elves_session_store::list_backend_session_recovery_snapshots(conn, backend)
+        })
     }
 
     /// ARCH-R02 复核补充：启动期中断收尾一次性同步提交。
@@ -602,26 +593,9 @@ impl SessionStoreBridge {
         &self,
         session_id: &str,
     ) -> anyhow::Result<Option<Vec<Value>>> {
-        match &self.inner.reader {
-            ReadBackend::Dedicated(reader) => {
-                let conn = reader
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("会话存储只读连接互斥锁已损坏"))?;
-                elves_session_store::load_session_turns_hydrated(&conn, session_id)
-            }
-            #[cfg(test)]
-            ReadBackend::SharedWriter => {
-                let guard = self
-                    .inner
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("会话存储互斥锁已损坏"))?;
-                elves_session_store::load_session_turns_hydrated(
-                    guard.store.connection(),
-                    session_id,
-                )
-            }
-        }
+        self.with_reader_blocking(|conn| {
+            elves_session_store::load_session_turns_hydrated(conn, session_id)
+        })
     }
 
     /// ARCH-R21（D7-A）：写前按 SQLite 当前已落盘状态捕获补偿回滚计划（零代次递增、绝不误删既有会话）。

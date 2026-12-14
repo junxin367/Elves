@@ -140,6 +140,26 @@ impl Drop for Connection {
     }
 }
 
+/// 从单页 `thread/loaded/list` 行数组提取非空线程 ID，按首次出现顺序去重并追加至 `loaded_ids`；
+/// 遇到缺失或空字符串 ID 时返回 `None`，由调用方分别映射为既有错误文案。
+pub(super) fn parse_loaded_thread_ids(
+    rows: &[Value],
+    seen: &mut HashSet<String>,
+    loaded_ids: &mut Vec<String>,
+) -> Option<()> {
+    for row in rows {
+        let id = row
+            .as_str()
+            .or_else(|| row["id"].as_str())
+            .or_else(|| row["threadId"].as_str())
+            .filter(|id| !id.is_empty())?;
+        if seen.insert(id.to_owned()) {
+            loaded_ids.push(id.to_owned());
+        }
+    }
+    Some(())
+}
+
 impl Runtime {
     #[cfg(test)]
     pub fn has_test_process(&self) -> bool {
@@ -504,18 +524,8 @@ impl Runtime {
             let rows = page["data"]
                 .as_array()
                 .context("私有 Codex 已加载会话列表格式无效")?;
-            for row in rows {
-                let Some(id) = row
-                    .as_str()
-                    .or_else(|| row["id"].as_str())
-                    .or_else(|| row["threadId"].as_str())
-                    .filter(|id| !id.is_empty())
-                else {
-                    bail!("私有 Codex 已加载会话列表包含无效 ID");
-                };
-                if seen.insert(id.to_owned()) {
-                    loaded_ids.push(id.to_owned());
-                }
+            if parse_loaded_thread_ids(rows, &mut seen, &mut loaded_ids).is_none() {
+                bail!("私有 Codex 已加载会话列表包含无效 ID");
             }
             let Some(cursor) = page["nextCursor"]
                 .as_str()
@@ -1265,5 +1275,61 @@ input.on('line', line => {
         let plain_err =
             anyhow::anyhow!("Failed to read session metadata: rollout at /tmp/r.jsonl is empty");
         assert!(!is_empty_rollout_metadata_failure(&plain_err));
+    }
+
+    #[test]
+    fn parse_loaded_thread_ids_extracts_dedups_and_rejects_invalid_rows() {
+        let cases: [(&str, Vec<Vec<Value>>, Option<Vec<&str>>); 5] = [
+            (
+                "str_id_thread_id_priority_and_order",
+                vec![vec![
+                    json!("t-str"),
+                    json!({"id": "t-id", "threadId": "t-ignored"}),
+                    json!({"threadId": "t-tid"}),
+                ]],
+                Some(vec!["t-str", "t-id", "t-tid"]),
+            ),
+            (
+                "single_and_cross_page_dedup_preserves_first_seen",
+                vec![
+                    vec![json!("t-1"), json!({"id": "t-2"}), json!("t-1")],
+                    vec![json!({"threadId": "t-2"}), json!("t-3")],
+                ],
+                Some(vec!["t-1", "t-2", "t-3"]),
+            ),
+            (
+                "rejects_empty_string_id",
+                vec![vec![json!("t-1"), json!("")]],
+                None,
+            ),
+            (
+                "rejects_missing_id_fields",
+                vec![vec![json!({"other": "t-1"})]],
+                None,
+            ),
+            (
+                "rejects_non_string_id_value",
+                vec![vec![json!({"id": 123, "threadId": ""})]],
+                None,
+            ),
+        ];
+        for (name, pages, expected) in cases {
+            let mut seen = HashSet::new();
+            let mut loaded_ids = Vec::new();
+            let mut ok = true;
+            for rows in &pages {
+                if parse_loaded_thread_ids(rows, &mut seen, &mut loaded_ids).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+            match expected {
+                Some(want) => {
+                    assert!(ok, "case {name} expected Some");
+                    assert_eq!(loaded_ids, want, "case {name}");
+                }
+                None => assert!(!ok, "case {name} expected None"),
+            }
+        }
     }
 }

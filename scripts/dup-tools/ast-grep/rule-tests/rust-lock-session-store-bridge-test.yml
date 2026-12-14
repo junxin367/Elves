@@ -15,3 +15,4 @@ invalid:
   - 'fn next_mirror_generation(&self, session_id: &str) -> u64 { 0 }'
   - 'fn next_mirror_delete_generation(&self, session_id: &str) -> u64 { 0 }'
   - 'fn next_mirror_meta_generation(&self, session_id: &str) -> u64 { 0 }'
+  - 'fn with_reader_blocking<T, F>(&self, op: F) -> anyhow::Result<T> { todo!() }'

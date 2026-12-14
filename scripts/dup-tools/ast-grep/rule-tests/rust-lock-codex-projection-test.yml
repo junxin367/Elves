@@ -1,0 +1,6 @@
+id: rust-lock-codex-projection
+valid:
+  - 'fn apply(events: &mut Vec<Value>, record: &CompactionRecord) { upsert_compaction_transcript_event(events, record); }'
+  - 'fn upsert_compaction_transcript_event_for_test() {}'
+invalid:
+  - 'fn upsert_compaction_transcript_event(events: &mut Vec<Value>, record: &CompactionRecord) {}'

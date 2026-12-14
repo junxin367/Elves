@@ -19,6 +19,14 @@ struct CompactionRecord {
     sequence: u64,
 }
 
+/// 按 `(turnId, item.id)` 替换并追加压缩转录事件，防止同一压缩条目在 `transcriptEvents` 中重复出现。
+fn upsert_compaction_transcript_event(events: &mut Vec<Value>, record: &CompactionRecord) {
+    events.retain(|entry| {
+        entry["turnId"] != record.turn_id || entry["item"]["id"] != record.item["id"]
+    });
+    events.push(json!({"turnId": record.turn_id, "item": record.item}));
+}
+
 struct PlanSnapshot {
     plan: Value,
     revision: u64,
@@ -725,10 +733,7 @@ impl Projection {
             .iter()
             .filter(|record| record.thread_id == id)
         {
-            events.retain(|entry| {
-                entry["turnId"] != record.turn_id || entry["item"]["id"] != record.item["id"]
-            });
-            events.push(json!({"turnId":record.turn_id,"item":record.item}));
+            upsert_compaction_transcript_event(&mut events, record);
         }
         thread["transcriptEvents"] = json!(events);
     }
@@ -1047,10 +1052,7 @@ impl Projection {
                 exists || turns.iter().any(|turn| turn["id"] == record.turn_id)
             };
             if included {
-                events.retain(|entry| {
-                    entry["turnId"] != record.turn_id || entry["item"]["id"] != record.item["id"]
-                });
-                events.push(json!({"turnId":record.turn_id,"item":record.item}));
+                upsert_compaction_transcript_event(&mut events, record);
             }
         }
         if item_turn.is_none() {

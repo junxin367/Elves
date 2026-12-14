@@ -451,25 +451,29 @@ impl<P: TurnListPolicy> TurnList<P> {
         }
     }
 
-    /// 固有末轮可变引用：O(1) 外层指针复制 + 仅对末轮单轮 `Arc::make_mut`，其余轮次 0 拷贝。
-    pub(crate) fn last_mut(&mut self) -> Option<&mut Value> {
+    /// COW 暂存并标脏单个目标下标，返回其可变引用；
+    /// 即使目标下标为空或越界，也先触发 `on_mutate` 与 `ensure_staged_with_dirty(true)` 以保持既有副作用顺序。
+    fn get_mut_by_index(
+        &mut self,
+        resolve_index: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<&mut Value> {
         self.policy.on_mutate();
         let (vec, dirty) = self.ensure_staged_with_dirty(true);
-        let len = vec.len();
-        if len > 0 {
-            dirty.mark_index(len - 1);
-        }
-        vec.last_mut().map(Arc::make_mut)
-    }
-
-    /// 固有按索引可变引用：O(1) 外层指针复制 + 仅对目标轮次单轮 `Arc::make_mut`。
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
-        self.policy.on_mutate();
-        let (vec, dirty) = self.ensure_staged_with_dirty(true);
+        let index = resolve_index(vec.len())?;
         if index < vec.len() {
             dirty.mark_index(index);
         }
         vec.get_mut(index).map(Arc::make_mut)
+    }
+
+    /// 固有末轮可变引用：O(1) 外层指针复制 + 仅对末轮单轮 `Arc::make_mut`，其余轮次 0 拷贝。
+    pub(crate) fn last_mut(&mut self) -> Option<&mut Value> {
+        self.get_mut_by_index(|len| len.checked_sub(1))
+    }
+
+    /// 固有按索引可变引用：O(1) 外层指针复制 + 仅对目标轮次单轮 `Arc::make_mut`。
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
+        self.get_mut_by_index(|_| Some(index))
     }
 
     /// 先只读查找首个满足条件的轮次下标，仅命中时对该单轮触发 `Arc::make_mut` 与精确单轮脏标记。
@@ -704,12 +708,8 @@ impl<P: TurnListPolicy> Index<RangeFull> for TurnList<P> {
 
 impl<P: TurnListPolicy> IndexMut<usize> for TurnList<P> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.policy.on_mutate();
-        let (vec, dirty) = self.ensure_staged_with_dirty(true);
-        if index < vec.len() {
-            dirty.mark_index(index);
-        }
-        Arc::make_mut(&mut vec[index])
+        self.get_mut_by_index(|_| Some(index))
+            .expect("turn index out of bounds")
     }
 }
 
@@ -789,5 +789,109 @@ impl<'de, P: TurnListPolicy> Deserialize<'de> for TurnList<P> {
             mirror_dirty: TurnDirtyLog::default(),
             policy: P::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default, Clone)]
+    struct CountingPolicy {
+        mutated: usize,
+    }
+
+    impl TurnListPolicy for CountingPolicy {
+        fn on_mutate(&mut self) {
+            self.mutated += 1;
+        }
+    }
+
+    #[test]
+    fn get_mut_by_index_preserves_mutation_side_effects_and_dirty_marks() {
+        #[derive(Clone, Copy)]
+        enum Op {
+            GetMut(usize),
+            LastMut,
+            IndexMut(usize),
+        }
+
+        let cases = [
+            ("get_mut_hit", 2usize, Op::GetMut(1), Some(1usize), false),
+            ("get_mut_oob", 2, Op::GetMut(5), None, false),
+            ("last_mut_non_empty", 2, Op::LastMut, Some(1), false),
+            ("last_mut_empty", 0, Op::LastMut, None, false),
+            ("index_mut_hit", 2, Op::IndexMut(0), Some(0), false),
+            ("index_mut_oob_panics", 1, Op::IndexMut(2), None, true),
+        ];
+
+        for (name, count, op, expected_idx, expect_panic) in cases {
+            let initial: Vec<Value> = (0..count)
+                .map(|i| json!({"id": format!("t-{i}")}))
+                .collect();
+            let mut list: TurnList<CountingPolicy> = TurnList::from(initial);
+            // 清空 staged 外的脏记录，并保留未修改轮次指针以校验单轮 COW。
+            let _ = list.take_mirror_dirty();
+            let ptrs_before: Vec<*const Value> = list.as_arcs().iter().map(Arc::as_ptr).collect();
+
+            let result = catch_unwind(AssertUnwindSafe(|| match op {
+                Op::GetMut(i) => {
+                    if let Some(v) = list.get_mut(i) {
+                        v["touched"] = json!(true);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Op::LastMut => {
+                    if let Some(v) = list.last_mut() {
+                        v["touched"] = json!(true);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Op::IndexMut(i) => {
+                    list[i]["touched"] = json!(true);
+                    true
+                }
+            }));
+
+            assert_eq!(result.is_err(), expect_panic, "case {name}");
+            // 无论命中、空表、越界还是 panic，都必须先触发 on_mutate() 与 staging。
+            assert_eq!(list.policy().mutated, 1, "case {name}");
+            assert!(list.staged.is_some(), "case {name}");
+            let dirty = list.take_mirror_dirty();
+            match expected_idx {
+                Some(idx) => {
+                    assert_eq!(result.unwrap(), true, "case {name}");
+                    assert_eq!(list[idx]["touched"], json!(true), "case {name}");
+                    assert_eq!(
+                        dirty.indices.iter().copied().collect::<Vec<_>>(),
+                        vec![idx],
+                        "case {name}"
+                    );
+                    for (i, ptr) in ptrs_before.iter().enumerate() {
+                        if i != idx {
+                            assert_eq!(
+                                Arc::as_ptr(&list.as_arcs()[i]),
+                                *ptr,
+                                "case {name} 其余轮次应 0 拷贝"
+                            );
+                        }
+                    }
+                }
+                None => {
+                    if !expect_panic {
+                        assert_eq!(result.unwrap(), false, "case {name}");
+                    }
+                    assert!(dirty.is_empty(), "case {name}");
+                }
+            }
+        }
     }
 }

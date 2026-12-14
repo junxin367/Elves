@@ -1,0 +1,6 @@
+id: rust-lock-codex-runtime
+valid:
+  - 'fn collect(rows: &[Value], seen: &mut HashSet<String>, out: &mut Vec<String>) -> Option<()> { parse_loaded_thread_ids(rows, seen, out) }'
+  - 'fn parse_loaded_thread_ids_for_test() {}'
+invalid:
+  - 'fn parse_loaded_thread_ids(rows: &[Value], seen: &mut HashSet<String>, out: &mut Vec<String>) -> Option<()> { None }'

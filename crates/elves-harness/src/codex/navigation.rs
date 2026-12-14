@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use serde_json::{Value, json};
 
 use super::reads::history_cursor;
-use super::{CodexHarness, error, required};
+use super::{CodexHarness, error};
 use crate::codex_service::{attached_parent_id, normalize_session_response};
 use crate::session_store_bridge::{
     DEFAULT_DEFER_OUTPUT_BYTES, StoredTurn, TurnIndexEntry, TurnWindow, build_user_index_from_turns,
@@ -353,27 +353,13 @@ impl CodexHarness {
         let (start, end) = compute_codex_window_bounds(total, anchor_idx, before, after);
         let mut selected: Vec<Value> = all_turns[start..=end].to_vec();
 
-        // 仅对窗口内的 1～3 轮并发按需加载消息（复用既有 40 条分页 + 升序补首条可见上下文规则）。
-        let item_reads = selected.iter().map(|turn| async move {
-            let tid = required(turn, "id")?;
-            self.history_turn_items(thread_id, tid, &turn["status"], None)
-                .await
-        });
-        let loaded_items = futures_util::future::try_join_all(item_reads).await?;
-
-        let mut pagination = serde_json::Map::new();
-        for (turn, items) in selected.iter_mut().zip(loaded_items) {
-            let tid = required(turn, "id")?.to_owned();
-            pagination.insert(tid.clone(), items.pagination());
-            items.apply_to(turn);
-            *turn = crate::service_history::normalize_history_turn(turn.clone());
-            if !identity.subagent
-                && !identity.side
-                && let Some(arr) = turn["items"].as_array_mut()
-            {
-                super::message_edit::decorate_items(&tid, arr);
-            }
-        }
+        let pagination = self
+            .hydrate_history_turns(
+                thread_id,
+                &mut selected,
+                !identity.subagent && !identity.side,
+            )
+            .await?;
 
         let has_older = start > 0;
         let has_newer = end + 1 < total;
