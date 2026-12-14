@@ -6,6 +6,7 @@
 // 4. 工具输出安全展示管线（describeToolOutputPipeline，原生衔接 Phase 3 deferOutput 存根补水）
 // 模块分层约束：纯 core 层无 DOM 规则模块，严禁反向导入 features/ 或 ui/。
 
+import { normalizeBackgroundTaskKind } from "../background-tasks.js";
 import { normalizeBackend } from "./action-guards.js";
 
 /** @typedef {"file" | "directory" | "change"} WorkspaceTargetKind */
@@ -1428,21 +1429,6 @@ const TASK_STATUS_TABLE = Object.freeze({
 });
 
 /**
- * 归一化后台任务 / 子智能体类型。
- *
- * @param {unknown} value
- * @returns {TaskObjectKind}
- */
-function normalizeTaskKind(value) {
-  const kind = typeof value === "string" ? value.trim().toLowerCase() : "";
-  if (kind === "subagent") return "subagent";
-  if (/shell|bash|command/.test(kind)) return "shell";
-  if (/monitor/.test(kind)) return "monitor";
-  if (/agent/.test(kind)) return "agent";
-  return "task";
-}
-
-/**
  * 生成默认任务标题。
  *
  * @param {TaskObjectInput} task
@@ -1511,7 +1497,7 @@ export function describeTaskObject(task, env) {
   const t = task && typeof task === "object" ? task : {};
   const e = env && typeof env === "object" ? env : {};
   const id = typeof t.id === "string" ? t.id.trim() : "";
-  const kind = normalizeTaskKind(t.kind);
+  const kind = normalizeBackgroundTaskKind(t.kind, { allowSubagent: true, matchCommand: true });
   const title = resolveTaskTitle(t, kind);
   const statusKey = resolveTaskStatusKey(t);
   const meta = TASK_STATUS_TABLE[statusKey] || TASK_STATUS_TABLE.unknown;

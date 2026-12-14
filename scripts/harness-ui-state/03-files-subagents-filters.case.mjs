@@ -1514,10 +1514,11 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
       createWindowGlobals(),
     );
 
-    // 为 features/sidebar/actions.js 加载真实的 features/local-files.js 中的路径解析与菜单构建函数，同时拦截浏览器打开与能力探测
-    const localFilesMod = await loader.importModule("features/local-files.js");
+    // 为 features/sidebar/actions.js 加载真实的 features/local-files.js 中的路径解析、菜单构建与独立窗口准入函数，同时拦截浏览器打开与能力探测
+    const [localStateMod, localFilesMod] = await loadModules(loader, ["coreState", "localFiles"]);
+    localStateMod.setSession(sessionObj);
     // 注意：openWorkspaceFileContextMenu 直接使用 actions.js 中导入的 local-files.js，为了拦截 openLocalFileInBrowser 与 openPopupWithFileCapabilities，
-    // 我们用第二套 loader 仅保留 local-files.js 的纯菜单构建/路径解析逻辑，真实测试 platform.js + workspace-preview.js + side-panel.js + actions.js。
+    // 我们用第二套 loader 仅保留 local-files.js 的纯菜单构建/路径解析/独立窗口判定逻辑（与 fullLoader 绑定同一份 sessionObj），真实测试 platform.js + workspace-preview.js + side-panel.js + actions.js。
     loader.dispose();
 
     const fullLoader = openModules(
@@ -1525,6 +1526,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
       {
         ...sharedWindowMocks,
         localFiles: {
+          independentWindowAvailable: localFilesMod.independentWindowAvailable,
           resolveFileCopyPaths: localFilesMod.resolveFileCopyPaths,
           buildWorkspaceFileMenuOptions: localFilesMod.buildWorkspaceFileMenuOptions,
           openLocalFileInBrowser: (...args) => browsers.push(args),

@@ -16,6 +16,7 @@ import { createStore, shallowEqual } from "../assets/harness/core/store.js";
 import { mergeClassList, normalizeSize, readCssPx, setAttr } from "../assets/harness/ui/dom.js";
 import { abortError, notifyStreamOnlineIfNotGuarded } from "../assets/harness/channels.js";
 import { canonicalImageMime } from "../assets/harness/attachments.js";
+import { normalizeBackgroundTaskKind } from "../assets/harness/background-tasks.js";
 import { filterModelUltraReasoningEfforts } from "../assets/harness/features/composer/catalog-resource.js";
 import { createReaderTransitionFilter } from "../assets/harness/session-tools/reader-layout.js";
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
@@ -5303,5 +5304,44 @@ test("[ARCH-R45] format.js::escapeHtml 表驱动边界校验", () => {
   ];
   for (const [input, expected] of cases) {
     assert.equal(escapeHtml(input), expected);
+  }
+});
+
+test("[ARCH-R45] background-tasks.js::normalizeBackgroundTaskKind 表驱动参数矩阵与边界校验", () => {
+  const objCapOpts = { allowSubagent: true, matchCommand: true };
+  const cases = [
+    ["shell", undefined, "shell"],
+    ["  LOCAL_BASH  ", undefined, "shell"],
+    ["command", undefined, "task"],
+    ["background_command", undefined, "task"],
+    ["monitor", undefined, "monitor"],
+    ["file_monitor", undefined, "monitor"],
+    ["agent", undefined, "agent"],
+    ["subagent", undefined, "agent"],
+    ["subagent_child", undefined, "agent"],
+    ["other", undefined, "task"],
+    ["", undefined, "task"],
+    [null, undefined, "task"],
+    [undefined, undefined, "task"],
+    [123, undefined, "task"],
+    ["subagent", { allowSubagent: true }, "subagent"],
+    ["  SubAgent  ", { allowSubagent: true }, "subagent"],
+    ["subagent_child", { allowSubagent: true }, "agent"],
+    ["command", { allowSubagent: true }, "task"],
+    ["command", { matchCommand: true }, "shell"],
+    ["background_command", { matchCommand: true }, "shell"],
+    ["subagent", { matchCommand: true }, "agent"],
+    ["subagent", objCapOpts, "subagent"],
+    ["  SubAgent  ", objCapOpts, "subagent"],
+    ["subagent_child", objCapOpts, "agent"],
+    ["command", objCapOpts, "shell"],
+    ["shell_command", objCapOpts, "shell"],
+    ["BASH", objCapOpts, "shell"],
+    ["monitor", objCapOpts, "monitor"],
+    ["agent", objCapOpts, "agent"],
+    [null, objCapOpts, "task"],
+  ];
+  for (const [input, options, expected] of cases) {
+    assert.equal(options === undefined ? normalizeBackgroundTaskKind(input) : normalizeBackgroundTaskKind(input, options), expected);
   }
 });

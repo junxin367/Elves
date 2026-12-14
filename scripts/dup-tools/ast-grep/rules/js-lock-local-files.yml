@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions)$
+        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions|independentWindowAvailable|independentFileWindowSupported)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions)$
+        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions|independentWindowAvailable|independentFileWindowSupported)$

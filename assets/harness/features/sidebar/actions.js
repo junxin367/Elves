@@ -15,6 +15,7 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { getConnected, session, getSidebar } from "../../core/state.js";
 import {
   buildWorkspaceFileMenuOptions,
+  independentWindowAvailable,
   insertWorkspaceFileMentionFromMenu,
   openLocalFileInBrowser,
   openPopupWithFileCapabilities,
@@ -597,10 +598,6 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   });
 }
 openWorkspaceFileContextMenu.prefetch = prefetchWorkspaceFileContextMenu;
-function independentWindowAvailable(method) {
-  // 会话行与文件／变更菜单都只接受已获服务端确认的本机工作区，不以浏览器弹窗代替原生窗口。
-  return session?.transport === "desktop" && !!desktopWindowBridge(method) && matchMedia("(min-width:761px)").matches;
-}
 export function independentThreadWindowAvailable() {
   return independentWindowAvailable("open");
 }

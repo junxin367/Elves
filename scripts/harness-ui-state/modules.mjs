@@ -1,5 +1,6 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import { canonicalImageMime } from "../../assets/harness/attachments.js";
+import { normalizeBackgroundTaskKind } from "../../assets/harness/background-tasks.js";
 import { abortError, notifyStreamOnlineIfNotGuarded, pausePollingState, readJsonOverWsOrFallback } from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
 import { resolveMessageSentAtMs } from "../../assets/harness/core/object-capabilities.js";
@@ -57,6 +58,7 @@ const modules = {
   backgroundTasks: [
     "background-tasks.js",
     () => ({
+      normalizeBackgroundTaskKind,
       normalizeBackgroundTasks: () => [],
       backgroundTaskCount: () => null,
       updateSessionMenuAria: noop,
@@ -1262,6 +1264,7 @@ const modules = {
     () => ({
       buildWorkspaceFileMenuOptions: () => [],
       cancelPendingFileContextMenu: noop,
+      independentWindowAvailable: () => false,
       insertWorkspaceFileMentionFromMenu: noop,
       invalidateFileMenuCapabilities: noop,
       localFileReferenceActions: () => ({}),

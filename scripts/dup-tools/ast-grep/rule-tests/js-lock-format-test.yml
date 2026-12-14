@@ -73,6 +73,8 @@ invalid:
   - 'function escapeHtml(value) { return String(value ?? ""); }'
   - 'const escapeHtml = value => String(value ?? "");'
   - 'function escapeRichHtml(value) { return String(value ?? ""); }'
+  - 'function escapeRichClipboardHtml(value) { return String(value ?? ""); }'
   - 'export { escapeHtml } from "./format.js";'
   - 'export { escapeRichHtml };'
+  - 'export { escapeRichClipboardHtml };'
   - 'export { foo as escapeHtml } from "./format.js";'

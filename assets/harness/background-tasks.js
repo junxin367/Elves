@@ -7,9 +7,20 @@ const taskKinds = {
   task: { label: "后台任务", icon: "queue" },
 };
 
-function backgroundTaskKind(value) {
-  const kind = typeof value === "string" ? value.toLowerCase() : "";
-  return /bash|shell/.test(kind) ? "shell" : /monitor/.test(kind) ? "monitor" : /agent/.test(kind) ? "agent" : "task";
+/**
+ * 将后台任务或子智能体的原始类型字符串归一化为标准枚举值。
+ *
+ * @param {unknown} value
+ * @param {{ allowSubagent?: boolean, matchCommand?: boolean }} [options]
+ * @returns {"shell" | "monitor" | "agent" | "subagent" | "task"}
+ */
+export function normalizeBackgroundTaskKind(value, { allowSubagent = false, matchCommand = false } = {}) {
+  const kind = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (allowSubagent && kind === "subagent") return "subagent";
+  if (matchCommand ? /shell|bash|command/.test(kind) : /bash|shell/.test(kind)) return "shell";
+  if (/monitor/.test(kind)) return "monitor";
+  if (/agent/.test(kind)) return "agent";
+  return "task";
 }
 
 export function normalizeBackgroundTasks(items, summary = "") {
@@ -26,7 +37,7 @@ export function normalizeBackgroundTasks(items, summary = "") {
       )
         return [];
       seen.add(item.id);
-      const kind = backgroundTaskKind(item.kind),
+      const kind = normalizeBackgroundTaskKind(item.kind),
         fallback = taskKinds[kind];
       return [
         {

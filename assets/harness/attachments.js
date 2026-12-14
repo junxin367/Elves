@@ -1,5 +1,5 @@
 import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
-import { encodeBase64Bytes, formatMediaTime } from "./format.js";
+import { encodeBase64Bytes, escapeHtml, formatMediaTime } from "./format.js";
 import { sha256Hex } from "./sha256.js";
 import {
   copyLocalInput,
@@ -98,14 +98,12 @@ function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
 
 export function videoPreviewMarkup(asset, label = "") {
   if (!remoteVideoPattern.test(asset?.url || "") || asset.poster !== `${asset.url}/poster`) return "";
-  const escape = value =>
-    String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
-  const name = escape(label || asset.name || "视频");
+  const name = escapeHtml(label || asset.name || "视频");
   // 正文只包含静态封面；这里不能创建 video、source 或指向视频的链接，也不设重复原生 title；
   // 完整 aria-label / aria-haspopup 统一在 DOMPurify 净化后由 bindMessageVideos 注入（避免被 ALLOW_ARIA_ATTR:false 剥离）。
   return (
     `<button type="button" class="message-video-preview">` +
-    `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escape(asset.poster)}" alt="${name}" loading="lazy" decoding="async">` +
+    `<span class="message-video-cover"><img class="message-video-poster" crossorigin="anonymous" data-remote-media="${escapeHtml(asset.poster)}" alt="${name}" loading="lazy" decoding="async">` +
     `<span class="message-video-badge">▶</span></span><span class="message-video-name">${name}</span></button>`
   );
 }

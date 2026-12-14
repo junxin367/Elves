@@ -1,6 +1,7 @@
 // 剪贴板写入：文本优先使用异步接口，图片使用原图读取后写入系统图片剪贴板。
 
 import { remoteMediaCandidates } from "../channels.js";
+import { escapeHtml } from "../format.js";
 import { isCommandSkillPath } from "../skill-path.js";
 import { notice } from "./notice.js";
 
@@ -58,15 +59,6 @@ export async function copyRichContent({ plain = "", html = "" } = {}, { silent =
     }
   }
   return await copyText(text, { silent });
-}
-
-function escapeRichClipboardHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 const RICH_CLIPBOARD_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
@@ -140,11 +132,11 @@ export function serializeRichSkillSelection(range) {
   const RICH_CHIP_SELECTOR =
     ".inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path], .inline-quote[data-inline-quote-text], .message-inline-quote[data-inline-quote-text]";
   const buildSkillHtml = (rawName, rawPath, label) =>
-    `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeRichClipboardHtml(rawName)}" data-skill-path="${escapeRichClipboardHtml(rawPath)}" data-skill-display-name="${escapeRichClipboardHtml(label)}">${escapeRichClipboardHtml(label)}</span>`;
+    `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeHtml(rawName)}" data-skill-path="${escapeHtml(rawPath)}" data-skill-display-name="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
   const buildFileMentionHtml = (path, isDir, displayText) => {
     const token = formatClipboardFileMentionToken(path, isDir);
     const label = displayText || `${path.split("/").at(-1) || path}${isDir ? "/" : ""}`;
-    return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeRichClipboardHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}" data-file-mention-token="${escapeRichClipboardHtml(token)}">${escapeRichClipboardHtml(label)}</span>`;
+    return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}" data-file-mention-token="${escapeHtml(token)}">${escapeHtml(label)}</span>`;
   };
   const readInlineQuoteAttrs = el => {
     const text = String(el?.dataset?.inlineQuoteText || el?.getAttribute?.("data-inline-quote-text") || "").trim();
@@ -157,15 +149,15 @@ export function serializeRichSkillSelection(range) {
   };
   const buildInlineQuoteHtml = attrs => {
     const extra = [
-      `data-kind="${escapeRichClipboardHtml(attrs.kind)}"`,
-      attrs.role ? `data-role="${escapeRichClipboardHtml(attrs.role)}"` : "",
-      attrs.sourceMessageId ? `data-inline-quote-source-message-id="${escapeRichClipboardHtml(attrs.sourceMessageId)}"` : "",
-      attrs.sourceThreadId ? `data-inline-quote-source-thread-id="${escapeRichClipboardHtml(attrs.sourceThreadId)}"` : "",
-      attrs.language ? `data-inline-quote-language="${escapeRichClipboardHtml(attrs.language)}"` : "",
+      `data-kind="${escapeHtml(attrs.kind)}"`,
+      attrs.role ? `data-role="${escapeHtml(attrs.role)}"` : "",
+      attrs.sourceMessageId ? `data-inline-quote-source-message-id="${escapeHtml(attrs.sourceMessageId)}"` : "",
+      attrs.sourceThreadId ? `data-inline-quote-source-thread-id="${escapeHtml(attrs.sourceThreadId)}"` : "",
+      attrs.language ? `data-inline-quote-language="${escapeHtml(attrs.language)}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
-    return `<span class="inline-quote" data-elves-inline-quote="1" ${extra} data-inline-quote-text="${escapeRichClipboardHtml(attrs.text)}">${escapeRichClipboardHtml(attrs.text)}</span>`;
+    return `<span class="inline-quote" data-elves-inline-quote="1" ${extra} data-inline-quote-text="${escapeHtml(attrs.text)}">${escapeHtml(attrs.text)}</span>`;
   };
   if (!fragment?.querySelector?.(RICH_CHIP_SELECTOR)) {
     // 单气泡/单标签内部双击或纯文字拖选时，cloneContents() 仅含内层文本而无外层节点，需回查 commonAncestorContainer。
@@ -229,7 +221,7 @@ export function serializeRichSkillSelection(range) {
       }
       if (pendingBlockBreak) flushBlockBreak();
       plain += data;
-      html += escapeRichClipboardHtml(data).replaceAll("\n", "<br>");
+      html += escapeHtml(data).replaceAll("\n", "<br>");
       hasContent = true;
       return;
     }
@@ -248,7 +240,7 @@ export function serializeRichSkillSelection(range) {
         html += buildInlineQuoteHtml(attrs);
       } else {
         plain += visibleText;
-        html += escapeRichClipboardHtml(visibleText);
+        html += escapeHtml(visibleText);
       }
       hasContent = true;
       return;
@@ -268,7 +260,7 @@ export function serializeRichSkillSelection(range) {
         html += buildFileMentionHtml(parsed.path, isDir, expectedDisplay || visibleText);
       } else {
         plain += visibleText;
-        html += escapeRichClipboardHtml(visibleText);
+        html += escapeHtml(visibleText);
       }
       hasContent = true;
       return;
@@ -288,7 +280,7 @@ export function serializeRichSkillSelection(range) {
         hasCompleteRichChip = true;
         html += buildSkillHtml(rawName, rawPath, label);
       } else {
-        html += escapeRichClipboardHtml(label);
+        html += escapeHtml(label);
       }
       hasContent = true;
       return;

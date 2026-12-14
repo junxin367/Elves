@@ -14,3 +14,8 @@ invalid:
   - 'export const buildWorkspaceFileMenuOptions = opts => opts;'
   - 'export { buildWorkspaceFileMenuOptions } from "../local-files.js";'
   - 'export { helper as buildWorkspaceFileMenuOptions };'
+  - 'function independentWindowAvailable(method) { return Boolean(method); }'
+  - 'const independentFileWindowSupported = () => false;'
+  - 'export { independentWindowAvailable } from "../local-files.js";'
+  - 'export { helper as independentWindowAvailable };'
+  - 'export { independentFileWindowSupported };'

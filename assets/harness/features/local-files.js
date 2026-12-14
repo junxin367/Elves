@@ -170,11 +170,10 @@ export function resolveFileCopyPaths(path, { baseDirs = [], workspaceRelative = 
   return { fullPath: cleanedPath, relativePath };
 }
 
-function independentFileWindowSupported() {
+export function independentWindowAvailable(method = "openPreview") {
   // 用户要求仅 Elves 本机桌面客户端宽屏（>760px）显示“独立窗口打开”；远程 PC、手机、PWA 与 Android 均不展示此项。
-  return (
-    session?.transport === "desktop" && !!desktopWindowBridge("openPreview") && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches)
-  );
+  // 会话行与文件／变更菜单都只接受已获服务端确认的本机工作区，不以浏览器弹窗代替原生窗口。
+  return session?.transport === "desktop" && !!desktopWindowBridge(method) && (typeof matchMedia !== "function" || matchMedia("(min-width:761px)").matches);
 }
 
 // 用户要求优化会话右键菜单「引用」项判断速度：将文件能力缓存延长至 15s（与 paths-exist 对齐），
@@ -900,7 +899,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   };
   const buildReferenceMenuOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
     const opening = fileOpenInMenu(path, { getItem: () => (owns(owner) ? owner.item : null) });
-    const showIndependentWindow = independentFileWindowSupported();
+    const showIndependentWindow = independentWindowAvailable();
     const baseDirs = expandWorkspaceBaseDirs(owner);
     const { fullPath, relativePath } = resolveFileCopyPaths(path, { baseDirs, workspaceRelative: false });
     const resolvedPreview = resolvePreviewTarget(path, line, owner);
@@ -931,7 +930,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       canOpenIndependentWindow: !isDirectoryTarget && owns(owner) && !!resolvedPreview,
       onOpenIndependentWindow: () => {
         const resolved = resolvePreviewTarget(path, line, owner);
-        if (!resolved || !independentFileWindowSupported()) return;
+        if (!resolved || !independentWindowAvailable()) return;
         const payload = {
           kind: "file",
           path: resolved.target,
