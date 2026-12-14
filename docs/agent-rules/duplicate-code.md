@@ -213,6 +213,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Antigravity 在线重绑原生 ID 同实例冲突校验 | `rust-lock-antigravity-admin` | `crates/elves-harness/src/antigravity/admin.rs`：`ensure_no_rebind_native_id_conflict` |
 | Claude 运行中轮次进程代次校验与代次匹配会话持久写操作 | `rust-lock-claude-runtime` | `crates/elves-harness/src/claude/runtime.rs`：`is_in_progress_turn_for_generation`、`change_if_generation_matches` |
 | Claude 规范小写 UUID 会话正文侧文件路径计算 | `rust-lock-claude-store` | `crates/elves-harness/src/claude_store.rs`：`turns_path`（复用 `elves_core::is_canonical_uuid`；同时锁定已删除旧名 `turns_sidecar_path` 防复活） |
+| 办公文档预览段落/标题判定与块提取、Word/ODT 表格块解析、PPTX `sldId` 命名空间 `id` 属性提取与 ODS 行单元格压缩解析 | `rust-lock-document-preview` | `crates/elves-harness/src/document_preview.rs`：`is_heading_paragraph`、`parse_paragraph_block`、`parse_table_block`、`namespaced_id_attr`、`parse_ods_row_cells` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

@@ -29,11 +29,7 @@ pub(crate) fn file_window(
         let ids: Vec<_> = doc
             .descendants()
             .filter(|n| element(*n, "sldId"))
-            .filter_map(|n| {
-                n.attributes()
-                    .find(|a| a.name() == "id" && a.namespace().is_some())
-                    .map(|a| a.value())
-            })
+            .filter_map(namespaced_id_attr)
             .take(MAX_SECTIONS)
             .collect();
         let id = ids.get(page).ok_or("幻灯片页码不存在")?;
@@ -101,34 +97,7 @@ pub(crate) fn file_window(
             let repeat_rows = repeat(row, "number-rows-repeated");
             let start = physical;
             physical = physical.saturating_add(repeat_rows);
-            let mut values = Vec::new();
-            let mut column = 0usize;
-            for cell in row
-                .children()
-                .filter(|n| element(*n, "table-cell") || element(*n, "covered-table-cell"))
-            {
-                if column >= MAX_COLUMNS {
-                    break;
-                }
-                let mut text = cell
-                    .descendants()
-                    .filter(|n| element(*n, "p"))
-                    .map(paragraph_text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if text.is_empty() {
-                    text = cell
-                        .attributes()
-                        .find(|a| matches!(a.name(), "string-value" | "value" | "date-value"))
-                        .map(|a| a.value().to_owned())
-                        .unwrap_or_default();
-                }
-                let copies = repeat(cell, "number-columns-repeated").min(MAX_COLUMNS - column);
-                if !text.is_empty() {
-                    values.push((column, copies, text))
-                }
-                column += copies;
-            }
+            let values = parse_ods_row_cells(row, &mut builder.truncated);
             if values.is_empty() {
                 continue;
             }
@@ -152,6 +121,7 @@ pub(crate) fn file_window(
                 break;
             }
         }
+        budget.truncated |= builder.truncated;
         let mut value =
             spreadsheet_value(vec![builder.finish(names[sheet].clone())], budget.truncated);
         paging(&mut value, sheet, page, more, names);
@@ -177,46 +147,9 @@ pub(crate) fn file_window(
         .skip(page * STEP);
     for n in groups.by_ref().take(STEP) {
         if element(n, "p") || element(n, "h") {
-            let text = budget.text(&paragraph_text(n));
-            let heading = element(n, "h")
-                || n.descendants().any(|v| {
-                    element(v, "pStyle")
-                        && v.attributes().any(|a| {
-                            a.name() == "val"
-                                && a.value().to_ascii_lowercase().starts_with("heading")
-                        })
-                });
-            blocks.push(if heading {
-                Block::Heading { text }
-            } else {
-                Block::Paragraph { text }
-            });
+            blocks.push(parse_paragraph_block(n, &mut budget));
         } else {
-            let mut rows = Vec::new();
-            for r in n
-                .children()
-                .filter(|v| element(*v, "tr") || element(*v, "table-row"))
-                .take(MAX_ROWS)
-            {
-                let mut cells = Vec::new();
-                for c in r
-                    .children()
-                    .filter(|v| element(*v, "tc") || element(*v, "table-cell"))
-                    .take(MAX_COLUMNS)
-                {
-                    if budget.cells >= MAX_CELLS || budget.bytes >= MAX_TEXT {
-                        budget.truncated = true;
-                        break;
-                    }
-                    budget.cells += 1;
-                    cells.push(budget.text(&paragraph_text(c)));
-                }
-                rows.push(cells);
-                if budget.truncated {
-                    break;
-                }
-            }
-            blocks.push(Block::Table { rows });
+            blocks.push(parse_table_block(n, &mut budget));
         }
     }
     let mut value = document_value(
