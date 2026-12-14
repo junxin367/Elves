@@ -1,0 +1,10 @@
+id: rust-lock-layered-compaction
+valid:
+  - 'fn filter_input(item: &Value) -> bool { is_non_reasoning_input_item(item) }'
+  - 'fn check_format(format: &Value) -> bool { is_non_text_output_format(format) }'
+  - 'fn make_base(resp: &Value) -> Value { build_responses_sse_base_response(resp, "in_progress", json!([])) }'
+  - 'fn is_non_reasoning_input_item_for_test() {}'
+invalid:
+  - 'fn is_non_reasoning_input_item(item: &Value) -> bool { true }'
+  - 'fn is_non_text_output_format(format: &Value) -> bool { false }'
+  - 'fn build_responses_sse_base_response(response_object: &Value, status: &str, output_items: Value) -> Value { json!({}) }'

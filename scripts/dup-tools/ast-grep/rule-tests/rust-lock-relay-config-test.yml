@@ -1,0 +1,7 @@
+id: rust-lock-relay-config
+valid:
+  - 'fn lookup(entry: &Value, target: &str) -> bool { model_entry_matches_slug(entry, target) }'
+  - 'fn model_entry_matches_slug_for_test() {}'
+invalid:
+  - 'fn model_entry_matches_slug(entry: &Value, target: &str) -> bool { false }'
+  - 'pub(crate) fn model_entry_matches_slug(entry: &Value, target: &str) -> bool { false }'

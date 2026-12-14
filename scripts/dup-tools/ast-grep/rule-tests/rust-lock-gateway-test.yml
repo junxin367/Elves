@@ -1,0 +1,8 @@
+id: rust-lock-gateway
+valid:
+  - 'use super::path_has_beta_query;'
+  - 'fn check(path: &str, msg: &Value) -> bool { super::path_has_beta_query(path) && super::is_assistant_role_message(msg) }'
+  - 'fn path_has_beta_query_for_test() {}'
+invalid:
+  - 'fn path_has_beta_query(path: &str) -> bool { false }'
+  - 'pub(super) fn is_assistant_role_message(message: &Value) -> bool { false }'

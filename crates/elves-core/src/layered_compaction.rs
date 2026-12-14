@@ -331,9 +331,13 @@ pub(crate) fn apply_confirmed_compaction_model_override(
         object.insert("reasoning".to_string(), json!({ "effort": effort }));
     }
     if let Some(Value::Array(items)) = object.get_mut("input") {
-        items.retain(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"));
+        items.retain(is_non_reasoning_input_item);
     }
     request
+}
+
+fn is_non_reasoning_input_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) != Some("reasoning")
 }
 
 fn compaction_model_supports_reasoning(model: &str) -> bool {
@@ -499,15 +503,14 @@ fn normalize_local_compaction_request_constraints(request: &mut Value) {
         object.insert("tool_choice".to_string(), json!("none"));
     }
     if let Some(text) = object.get_mut("text").and_then(Value::as_object_mut)
-        && text.get("format").is_some_and(|format| {
-            !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text")
-        })
+        && text.get("format").is_some_and(is_non_text_output_format)
     {
         text.insert("format".to_string(), json!({"type":"text"}));
     }
-    if object.get("response_format").is_some_and(|format| {
-        !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text")
-    }) {
+    if object
+        .get("response_format")
+        .is_some_and(is_non_text_output_format)
+    {
         object.insert("response_format".to_string(), json!({"type":"text"}));
     }
     if let Some(output_config) = object
@@ -519,6 +522,10 @@ fn normalize_local_compaction_request_constraints(request: &mut Value) {
     {
         output_config.remove("format");
     }
+}
+
+fn is_non_text_output_format(format: &Value) -> bool {
+    !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text")
 }
 
 fn tool_choice_forces_a_call(choice: &Value) -> bool {
@@ -695,7 +702,7 @@ fn split_local_compaction_input(
     }
     let summary_input = conversation[..retained_start]
         .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"))
+        .filter(|item| is_non_reasoning_input_item(item))
         .cloned()
         .collect();
     LocalCompactionSplit {
@@ -3041,13 +3048,15 @@ fn item_text(item: &Value) -> String {
     }
 }
 
-/// 以终止响应对象为骨架，重建一条只含单个 assistant message 的完整 Responses SSE。
-fn build_responses_sse_for_message(response_object: &Value, message_text: &str) -> String {
+fn build_responses_sse_base_response(
+    response_object: &Value,
+    status: &str,
+    output_items: Value,
+) -> Value {
     let response_id = response_object
         .get("id")
         .and_then(Value::as_str)
-        .unwrap_or("resp_compaction")
-        .to_string();
+        .unwrap_or("resp_compaction");
     let created_at = response_object
         .get("created_at")
         .cloned()
@@ -3060,36 +3069,47 @@ fn build_responses_sse_for_message(response_object: &Value, message_text: &str) 
         .get("usage")
         .cloned()
         .unwrap_or_else(|| json!(null));
+    json!({
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "model": model,
+        "output": output_items,
+        "usage": usage
+    })
+}
+
+/// 以终止响应对象为骨架，重建一条只含单个 assistant message 的完整 Responses SSE。
+fn build_responses_sse_for_message(response_object: &Value, message_text: &str) -> String {
+    let response_id = response_object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("resp_compaction");
     // 复用合法的 message item id；旧格式先规范化，否则从 response id 独立派生。
     let item_id = existing_message_item_id(response_object)
         .and_then(|id| crate::protocol_proxy::normalize_responses_message_item_id(&id))
-        .unwrap_or_else(|| crate::protocol_proxy::response_message_item_id(&response_id));
+        .unwrap_or_else(|| crate::protocol_proxy::response_message_item_id(response_id));
 
     let mut sequence = 0u64;
     let mut output = String::new();
 
-    let base_response = |status: &str, output_items: Value| {
-        json!({
-            "id": response_id,
-            "object": "response",
-            "created_at": created_at,
-            "status": status,
-            "model": model,
-            "output": output_items,
-            "usage": usage
-        })
-    };
-
     push_event(
         &mut output,
         "response.created",
-        json!({ "type": "response.created", "response": base_response("in_progress", json!([])) }),
+        json!({
+            "type": "response.created",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(
         &mut output,
         "response.in_progress",
-        json!({ "type": "response.in_progress", "response": base_response("in_progress", json!([])) }),
+        json!({
+            "type": "response.in_progress",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(
@@ -3192,23 +3212,6 @@ fn build_responses_sse_for_message(response_object: &Value, message_text: &str) 
 
 /// 以终止响应对象为骨架，重建只含单个 `compaction` item 的完整 Responses SSE。
 fn build_responses_sse_for_compaction(response_object: &Value) -> String {
-    let response_id = response_object
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("resp_compaction")
-        .to_string();
-    let created_at = response_object
-        .get("created_at")
-        .cloned()
-        .unwrap_or_else(|| json!(0));
-    let model = response_object
-        .get("model")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let usage = response_object
-        .get("usage")
-        .cloned()
-        .unwrap_or_else(|| json!(null));
     let compaction_item = response_object
         .get("output")
         .and_then(Value::as_array)
@@ -3218,28 +3221,23 @@ fn build_responses_sse_for_compaction(response_object: &Value) -> String {
 
     let mut sequence = 0u64;
     let mut output = String::new();
-    let base_response = |status: &str, output_items: Value| {
-        json!({
-            "id": response_id,
-            "object": "response",
-            "created_at": created_at,
-            "status": status,
-            "model": model,
-            "output": output_items,
-            "usage": usage
-        })
-    };
 
     push_event(
         &mut output,
         "response.created",
-        json!({ "type": "response.created", "response": base_response("in_progress", json!([])) }),
+        json!({
+            "type": "response.created",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(
         &mut output,
         "response.in_progress",
-        json!({ "type": "response.in_progress", "response": base_response("in_progress", json!([])) }),
+        json!({
+            "type": "response.in_progress",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(
@@ -3303,47 +3301,25 @@ fn build_responses_sse_for_empty_completed(response_object: &Value) -> String {
 }
 
 fn build_responses_sse_for_remote_compaction_failure(response_object: &Value) -> String {
-    let response_id = response_object
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("resp_compaction")
-        .to_string();
-    let created_at = response_object
-        .get("created_at")
-        .cloned()
-        .unwrap_or_else(|| json!(0));
-    let model = response_object
-        .get("model")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let usage = response_object
-        .get("usage")
-        .cloned()
-        .unwrap_or_else(|| json!(null));
     let mut sequence = 0u64;
     let mut output = String::new();
-    let base_response = |status: &str| {
-        json!({
-            "id": response_id,
-            "object": "response",
-            "created_at": created_at,
-            "status": status,
-            "model": model,
-            "output": [],
-            "usage": usage
-        })
-    };
 
     push_event(
         &mut output,
         "response.created",
-        json!({ "type": "response.created", "response": base_response("in_progress") }),
+        json!({
+            "type": "response.created",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(
         &mut output,
         "response.in_progress",
-        json!({ "type": "response.in_progress", "response": base_response("in_progress") }),
+        json!({
+            "type": "response.in_progress",
+            "response": build_responses_sse_base_response(response_object, "in_progress", json!([]))
+        }),
         &mut sequence,
     );
     push_event(

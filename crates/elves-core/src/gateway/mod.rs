@@ -395,10 +395,7 @@ impl Gateway {
             .collect();
 
         let request_context = RequestContext::from_headers(req.headers.clone());
-        let has_beta_query = req.path.split_once('?').is_some_and(|(_, q)| {
-            q.split('&')
-                .any(|pair| pair.eq_ignore_ascii_case("beta=true"))
-        });
+        let has_beta_query = path_has_beta_query(&req.path);
 
         for upstream in anthropic_candidates {
             let mut url = anthropic_count_tokens_endpoint_url(upstream);
@@ -1564,9 +1561,7 @@ fn build_deepseek_chat_reasoning_replay_request(
     chat_req.stream = stream;
     let mut retry = chat::encode_request(&chat_req);
     let messages = retry.get("messages").and_then(Value::as_array)?;
-    let has_assistant = messages
-        .iter()
-        .any(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
+    let has_assistant = messages.iter().any(is_assistant_role_message);
     if !has_assistant {
         return None;
     }
@@ -2082,6 +2077,17 @@ fn fill_dispatch_track(
         track.reasoning_tokens =
             crate::proxy_log::extract_reasoning_tokens_from_response_body(raw_bytes);
     }
+}
+
+pub(super) fn path_has_beta_query(path: &str) -> bool {
+    path.split_once('?').is_some_and(|(_, q)| {
+        q.split('&')
+            .any(|pair| pair.eq_ignore_ascii_case("beta=true"))
+    })
+}
+
+pub(super) fn is_assistant_role_message(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("assistant")
 }
 
 pub fn json_error_response(status: u16, code: &str, message: &str) -> GatewayResponse {

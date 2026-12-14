@@ -398,10 +398,7 @@ pub fn is_deepseek_thinking_tool_history_rejection(
     let has_assistant = anthropic_request
         .get("messages")
         .and_then(Value::as_array)
-        .is_some_and(|msgs| {
-            msgs.iter()
-                .any(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-        });
+        .is_some_and(|msgs| msgs.iter().any(super::is_assistant_role_message));
     if !is_deepseek || !thinking_on || !has_tools || !has_assistant {
         return false;
     }
@@ -1883,5 +1880,30 @@ mod tests {
             &valid_req,
             br#"{"error":{"message":"invalid tool schema"}}"#
         ));
+    }
+
+    #[test]
+    fn path_has_beta_query_matches_exact_case_insensitive_pair() {
+        for (path, expected) in [
+            ("/v1/messages", false),
+            ("/v1/messages?beta=true", true),
+            ("/v1/messages?foo=1&BETA=TRUE&bar=2", true),
+            ("/v1/messages?beta=false", false),
+            ("/v1/messages?xbeta=true", false),
+        ] {
+            assert_eq!(super::super::path_has_beta_query(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn is_assistant_role_message_checks_exact_role_string() {
+        for (msg, expected) in [
+            (json!({"role": "assistant"}), true),
+            (json!({"role": "user"}), false),
+            (json!({"role": 1}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(super::super::is_assistant_role_message(&msg), expected);
+        }
     }
 }

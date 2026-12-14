@@ -50,8 +50,8 @@ use super::{
     clamp_passthrough_responses_effort, collect_forwardable_response_headers,
     collect_sse_or_json_to_inbound_json, decode_inbound_ir, effective_user_agent,
     encode_outbound_from_ir, fill_dispatch_track, handle_error_classification, json_error_response,
-    outbound_endpoint_url, single_sse_stream_response, strip_anthropic_thinking_blocks,
-    translate_non_streaming_response,
+    outbound_endpoint_url, path_has_beta_query, single_sse_stream_response,
+    strip_anthropic_thinking_blocks, translate_non_streaming_response,
 };
 
 struct DispatchContext<'a> {
@@ -479,10 +479,7 @@ impl Gateway {
         let has_synthetic_compaction = req.inbound_protocol == RelayProtocol::Responses
             && crate::layered_compaction::contains_synthetic_local_compaction(&req_json);
         let is_aggregate = settings.active_aggregate_relay_profile().is_some();
-        let has_beta_query = req.path.split_once('?').is_some_and(|(_, q)| {
-            q.split('&')
-                .any(|pair| pair.eq_ignore_ascii_case("beta=true"))
-        });
+        let has_beta_query = path_has_beta_query(&req.path);
         let idle_timeout =
             stream_idle_timeout_for_reasoning_effort(metadata.reasoning_effort.as_deref());
         // 使用独立压缩模型的内部压缩请求失败时，禁止翻转全局聚合组 failover 主指针，避免影响主会话。
@@ -1158,26 +1155,17 @@ impl Gateway {
             target.has_more_protocols_on_member,
         ) {
             ErrorAction::ReturnImmediately => {
-                if ctx.should_log {
-                    self.log_buffered_outcome(
-                        &ctx.req_id,
-                        ctx.timestamp_ms,
-                        ctx.started_at,
-                        &ctx.req,
-                        &ctx.metadata,
-                        target.upstream,
-                        &target.endpoint,
-                        target.outbound_proto,
-                        target.is_passthrough,
-                        transport,
-                        state.fallback_count,
-                        status,
-                        &body,
-                        Some(summarize_error_body(&body)),
-                        std::mem::take(&mut state.audit),
-                        std::mem::take(&mut ctx.request_body_text),
-                    );
-                }
+                self.log_buffered_error_outcome(
+                    ctx,
+                    state,
+                    target.upstream,
+                    &target.endpoint,
+                    target.outbound_proto,
+                    target.is_passthrough,
+                    transport,
+                    status,
+                    &body,
+                );
                 fill_dispatch_track(
                     state.dispatch_track.as_deref_mut(),
                     target.upstream,
@@ -1673,32 +1661,59 @@ impl Gateway {
         non_aggregate_disposition
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn log_buffered_error_outcome(
+        &self,
+        ctx: &mut DispatchContext<'_>,
+        state: &mut DispatchState<'_>,
+        upstream: &RelayProfile,
+        endpoint: &str,
+        outbound_proto: RelayProtocol,
+        passthrough: bool,
+        upstream_transport: UpstreamTransportKind,
+        status: u16,
+        body: &[u8],
+    ) {
+        if !ctx.should_log {
+            return;
+        }
+        self.log_buffered_outcome(
+            &ctx.req_id,
+            ctx.timestamp_ms,
+            ctx.started_at,
+            &ctx.req,
+            &ctx.metadata,
+            upstream,
+            endpoint,
+            outbound_proto,
+            passthrough,
+            upstream_transport,
+            state.fallback_count,
+            status,
+            body,
+            Some(summarize_error_body(body)),
+            std::mem::take(&mut state.audit),
+            std::mem::take(&mut ctx.request_body_text),
+        );
+    }
+
     fn finalize_all_attempts_failed(
         &self,
         ctx: &mut DispatchContext<'_>,
         state: &mut DispatchState<'_>,
     ) -> GatewayResponse {
         if let Some(fail) = state.last_failure.take() {
-            if ctx.should_log {
-                self.log_buffered_outcome(
-                    &ctx.req_id,
-                    ctx.timestamp_ms,
-                    ctx.started_at,
-                    &ctx.req,
-                    &ctx.metadata,
-                    &fail.upstream,
-                    &fail.endpoint,
-                    fail.outbound_proto,
-                    fail.passthrough,
-                    fail.upstream_transport,
-                    state.fallback_count,
-                    fail.status,
-                    &fail.body,
-                    Some(summarize_error_body(&fail.body)),
-                    std::mem::take(&mut state.audit),
-                    std::mem::take(&mut ctx.request_body_text),
-                );
-            }
+            self.log_buffered_error_outcome(
+                ctx,
+                state,
+                &fail.upstream,
+                &fail.endpoint,
+                fail.outbound_proto,
+                fail.passthrough,
+                fail.upstream_transport,
+                fail.status,
+                &fail.body,
+            );
             fill_dispatch_track(
                 state.dispatch_track.as_deref_mut(),
                 &fail.upstream,
@@ -1800,5 +1815,73 @@ mod collect_stream_tests {
             .await
             .expect_err("idle timeout must return 504 error instead of truncated body");
         assert_eq!(err, StreamCollectError::Timeout(timeout));
+    }
+
+    #[test]
+    fn log_buffered_error_outcome_respects_should_log_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let gateway = Gateway::with_config(
+            store,
+            crate::gateway::upstream_ws::UpstreamWsConfig::default(),
+            false,
+        );
+        let settings = BackendSettings::default();
+        let upstream = RelayProfile::default();
+        for (should_log, expected_remaining) in [(false, "req-body"), (true, "")] {
+            let mut ctx = DispatchContext {
+                settings: &settings,
+                req: InboundGatewayRequest {
+                    inbound_protocol: RelayProtocol::Responses,
+                    responses_operation: ResponsesRequestOperation::Create,
+                    is_count_tokens: false,
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    headers: axum::http::HeaderMap::new(),
+                    body: Bytes::new(),
+                    remote_addr: None,
+                    transport: ProxyRequestTransport::Http,
+                },
+                req_json: json!({}),
+                request_context: RequestContext::from_headers(axum::http::HeaderMap::new()),
+                metadata: extract_request_metadata_with_context(
+                    None,
+                    &RequestContext::from_headers(axum::http::HeaderMap::new()),
+                ),
+                model: "gpt-5.4".into(),
+                stream: false,
+                has_synthetic_compaction: false,
+                has_beta_query: false,
+                is_aggregate: false,
+                is_internal_compaction: false,
+                allow_failover_advance: true,
+                should_log,
+                req_id: "req_1".into(),
+                timestamp_ms: 0,
+                started_at: Instant::now(),
+                request_bytes_len: 2,
+                request_body_text: "req-body".into(),
+                idle_timeout: Duration::from_secs(1),
+            };
+            let mut state = DispatchState {
+                audit: ProxyRequestAudit::default(),
+                cached_ir: None,
+                fallback_count: 0,
+                last_failure: None,
+                dispatch_track: None,
+            };
+            gateway.log_buffered_error_outcome(
+                &mut ctx,
+                &mut state,
+                &upstream,
+                "https://relay.example/v1/responses",
+                RelayProtocol::Responses,
+                true,
+                UpstreamTransportKind::Http,
+                429,
+                br#"{"error":"rate_limit"}"#,
+            );
+            assert_eq!(ctx.request_body_text, expected_remaining);
+        }
     }
 }

@@ -164,20 +164,14 @@ pub fn write_instance_model_catalog_to_home(
 
         let mut entry = Map::new();
         let normalized_model = model.rsplit('/').next().unwrap_or(model);
-        let matches_model = |source: &Value| {
-            source
-                .get("slug")
-                .and_then(Value::as_str)
-                .is_some_and(|slug| slug.eq_ignore_ascii_case(normalized_model))
-        };
         let source_model = codex_catalog
             .as_ref()
             .and_then(|catalog| model_catalog_entry(catalog, model))
-            .filter(|source| matches_model(source))
+            .filter(|source| model_entry_matches_slug(source, normalized_model))
             .or_else(|| {
                 packaged_model
                     .as_ref()
-                    .filter(|source| matches_model(source))
+                    .filter(|source| model_entry_matches_slug(source, normalized_model))
             });
         if let Some(source) = source_model {
             for key in [
@@ -450,6 +444,13 @@ fn packaged_model_catalog() -> Option<&'static Value> {
         .as_ref()
 }
 
+fn model_entry_matches_slug(entry: &Value, target: &str) -> bool {
+    entry
+        .get("slug")
+        .and_then(Value::as_str)
+        .is_some_and(|slug| slug.eq_ignore_ascii_case(target))
+}
+
 fn model_catalog_entry<'a>(source: &'a Value, slug: &str) -> Option<&'a Value> {
     let normalized = slug.trim().to_ascii_lowercase();
     let normalized = normalized
@@ -458,22 +459,18 @@ fn model_catalog_entry<'a>(source: &'a Value, slug: &str) -> Option<&'a Value> {
         .filter(|value| !value.is_empty())?;
     let models = source.get("models").and_then(Value::as_array)?;
 
-    if let Some(model) = models.iter().find(|model| {
-        model
-            .get("slug")
-            .and_then(Value::as_str)
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(normalized))
-    }) {
+    if let Some(model) = models
+        .iter()
+        .find(|model| model_entry_matches_slug(model, normalized))
+    {
         return Some(model);
     }
 
     let sol_alias = format!("{normalized}-sol");
-    if let Some(model) = models.iter().find(|model| {
-        model
-            .get("slug")
-            .and_then(Value::as_str)
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&sol_alias))
-    }) {
+    if let Some(model) = models
+        .iter()
+        .find(|model| model_entry_matches_slug(model, &sol_alias))
+    {
         return Some(model);
     }
 
@@ -742,4 +739,22 @@ fn account_plan_from_jwt(token: &str) -> Option<String> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_entry_matches_slug_ignores_ascii_case() {
+        for (entry, target, expected) in [
+            (json!({"slug": "gpt-5.4"}), "gpt-5.4", true),
+            (json!({"slug": "GPT-5.4"}), "gpt-5.4", true),
+            (json!({"slug": "gpt-5.4-sol"}), "gpt-5.4", false),
+            (json!({"slug": 123}), "gpt-5.4", false),
+            (json!({}), "gpt-5.4", false),
+        ] {
+            assert_eq!(model_entry_matches_slug(&entry, target), expected);
+        }
+    }
 }

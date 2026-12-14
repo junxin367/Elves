@@ -1,0 +1,7 @@
+id: rust-lock-gateway-dispatch
+valid:
+  - 'fn finish(gw: &Gateway, ctx: &mut Ctx, state: &mut State) { gw.log_buffered_error_outcome(ctx, state); }'
+  - 'fn log_buffered_error_outcome_for_test() {}'
+invalid:
+  - 'fn log_buffered_error_outcome(&self) {}'
+  - 'impl Gateway { fn log_buffered_error_outcome(&self) {} }'

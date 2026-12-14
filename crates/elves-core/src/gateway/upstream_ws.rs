@@ -254,6 +254,13 @@ impl UpstreamWsPool {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    fn prune_expired_locked(&self, guard: &mut HashMap<String, PooledEntry>, now: Instant) {
+        guard.retain(|_, v| {
+            now.duration_since(v.last_used) < self.config.keep_idle
+                && now.duration_since(v.opened) < self.config.keep_age
+        });
+    }
+
     async fn take_kept(&self, key: &str) -> Option<KeptSocket> {
         if key.is_empty() {
             return None;
@@ -261,10 +268,7 @@ impl UpstreamWsPool {
         let entry = {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            guard.retain(|_, v| {
-                now.duration_since(v.last_used) < self.config.keep_idle
-                    && now.duration_since(v.opened) < self.config.keep_age
-            });
+            self.prune_expired_locked(&mut guard, now);
             guard.remove(key)?
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -311,10 +315,7 @@ impl UpstreamWsPool {
 
         {
             let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, v| {
-                now.duration_since(v.last_used) < self.config.keep_idle
-                    && now.duration_since(v.opened) < self.config.keep_age
-            });
+            self.prune_expired_locked(&mut guard, now);
             while guard.len() >= self.config.keep_max {
                 if let Some(oldest_key) = guard
                     .iter()
@@ -1607,5 +1608,56 @@ fn canonical_json(value: &Value) -> String {
             out
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_expired_locked_removes_idle_and_age_expired_entries() {
+        let pool = UpstreamWsPool::new(UpstreamWsConfig {
+            keep_idle: Duration::from_secs(10),
+            keep_age: Duration::from_secs(30),
+            ..UpstreamWsConfig::default()
+        });
+        let base = Instant::now();
+        let make_entry = |opened: Instant, last_used: Instant| {
+            let (tx, _rx) = oneshot::channel();
+            PooledEntry {
+                takeover: tx,
+                opened,
+                last_used,
+                reply_id: String::new(),
+                non_input_fields: BTreeMap::new(),
+                input_digests: Vec::new(),
+                output_digests: Vec::new(),
+            }
+        };
+        let mut map = HashMap::from([
+            (
+                "fresh".to_string(),
+                make_entry(base, base + Duration::from_secs(20)),
+            ),
+            (
+                "idle_expired".to_string(),
+                make_entry(
+                    base + Duration::from_secs(10),
+                    base + Duration::from_secs(10),
+                ),
+            ),
+            (
+                "age_expired".to_string(),
+                make_entry(base, base + Duration::from_secs(29)),
+            ),
+        ]);
+        pool.prune_expired_locked(&mut map, base + Duration::from_secs(25));
+        assert!(map.contains_key("fresh"));
+        assert!(!map.contains_key("idle_expired"));
+        assert!(map.contains_key("age_expired"));
+        pool.prune_expired_locked(&mut map, base + Duration::from_secs(30));
+        assert!(!map.contains_key("age_expired"));
+        assert!(!map.contains_key("fresh"));
     }
 }
