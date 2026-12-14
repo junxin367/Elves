@@ -1,0 +1,22 @@
+id: js-lock-skill-catalog
+valid:
+  - 'import { catalogCacheMs, catalogFallbackMs, catalogWithinMaxAge } from "./skill-catalog.js";'
+  - 'const ok = catalogWithinMaxAge({ loadedAt }, catalogFallbackMs);'
+  - 'const catalogUsable = Boolean(skillCtx && ready);'
+  - 'function derive({ catalogUsable = false } = {}) { return catalogUsable; }'
+  - 'const helper = { catalogWithinMaxAge(value, maxAgeMs) { return Boolean(value && maxAgeMs); } };'
+  - 'function catalogWithinMaxAgeCheck(value) { return Boolean(value); }'
+  - 'export { catalogWithinMaxAgeCheck } from "./other.js";'
+invalid:
+  - 'function catalogWithinMaxAge(value, maxAgeMs) { return Boolean(value && maxAgeMs); }'
+  - 'const catalogWithinMaxAge = (value, maxAgeMs) => Boolean(value && maxAgeMs);'
+  - 'export { catalogWithinMaxAge } from "./skill-catalog.js";'
+  - 'export { check as catalogWithinMaxAge };'
+  - 'export { check as catalogWithinMaxAge } from "./skill-catalog.js";'
+  - 'function catalogFresh(value) { return Boolean(value); }'
+  - 'const catalogFresh = value => Boolean(value);'
+  - 'export { catalogFresh } from "./skill-catalog.js";'
+  - 'function catalogUsable(value) { return Boolean(value); }'
+  - 'const catalogUsable = value => Boolean(value);'
+  - 'export { catalogUsable } from "./skill-catalog.js";'
+  - 'export { check as catalogUsable } from "./skill-catalog.js";'

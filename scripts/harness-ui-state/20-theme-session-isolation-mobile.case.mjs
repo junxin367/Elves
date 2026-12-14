@@ -2623,7 +2623,7 @@ async function createSendingIsolationHarness(sessionObj) {
       },
       scheduledMessage: { submitScheduledMessage: async () => ({}) },
       sendTiming: { beginSendTiming: () => null },
-      skillCatalog: { catalogUsable: () => true },
+      skillCatalog: { catalogWithinMaxAge: () => true },
       sessionMenuController: {
         createSessionMenuController: () => ({
           syncAddMenuOptions: noop,
@@ -3925,7 +3925,7 @@ async function verifyTransportAndModelCatalogArchZeroing() {
     skillCatalog: {
       catalogFallbackMs: 600_000,
       catalogRetryMs: 10_000,
-      catalogUsable: v => Boolean(v?.loadedAt > 0),
+      catalogWithinMaxAge: v => Boolean(v?.loadedAt > 0),
       catalogNeedsRefresh: () => needsRefresh,
     },
     capabilities: {

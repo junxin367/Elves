@@ -115,16 +115,13 @@ export function moveSlashIndex(entries, offset) {
   const current = enabled.indexOf(skillIndex);
   skillIndex = enabled[(current < 0 ? 0 : current + offset + enabled.length) % enabled.length];
 }
-export function catalogFresh(value) {
-  const age = Date.now() - value?.loadedAt;
-  return Number.isFinite(age) && age >= 0 && age < catalogCacheMs;
-}
-export function catalogUsable(value) {
-  const age = Date.now() - value?.loadedAt;
-  return Number.isFinite(value?.loadedAt) && value.loadedAt > 0 && age >= 0 && age < catalogFallbackMs;
+export function catalogWithinMaxAge(value, maxAgeMs) {
+  const loadedAt = value?.loadedAt;
+  const age = Date.now() - loadedAt;
+  return Number.isFinite(loadedAt) && loadedAt > 0 && age >= 0 && age < maxAgeMs;
 }
 export function catalogNeedsRefresh(value) {
-  return !catalogFresh(value) || Date.now() - value.loadedAt >= catalogCacheMs - catalogRefreshAheadMs;
+  return !catalogWithinMaxAge(value, catalogCacheMs) || Date.now() - value.loadedAt >= catalogCacheMs - catalogRefreshAheadMs;
 }
 export function stopCatalogRefresh() {
   clearTimeout(catalogRefreshTimer);
@@ -194,16 +191,24 @@ export function skillScopeKey(scope) {
 export function skillCatalogFresh(scope) {
   const record = skillCatalogs.get(skillScopeKey(scope)),
     isolated = isolatedSkillBackend(scope);
-  if (isolated) return record?.backend === isolated && record.epoch === globalSkillEpoch && catalogFresh(record);
-  return !globalSkillsInvalidated && (record?.epoch || "") === globalSkillEpoch && catalogFresh(record) && catalogFresh({ loadedAt: globalSkillsLoadedAt });
+  if (isolated) return record?.backend === isolated && record.epoch === globalSkillEpoch && catalogWithinMaxAge(record, catalogCacheMs);
+  return (
+    !globalSkillsInvalidated &&
+    (record?.epoch || "") === globalSkillEpoch &&
+    catalogWithinMaxAge(record, catalogCacheMs) &&
+    catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogCacheMs)
+  );
 }
 export function skillCatalogUsable(scope) {
   const isolated = isolatedSkillBackend(scope);
   if (isolated) {
     const record = skillCatalogs.get(skillScopeKey(scope));
-    return record?.backend === isolated && catalogUsable(record);
+    return record?.backend === isolated && catalogWithinMaxAge(record, catalogFallbackMs);
   }
-  return catalogUsable(skillCatalogs.get(skillScopeKey(scope))) && catalogUsable({ loadedAt: globalSkillsLoadedAt });
+  return (
+    catalogWithinMaxAge(skillCatalogs.get(skillScopeKey(scope)), catalogFallbackMs) &&
+    catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogFallbackMs)
+  );
 }
 export function skillCatalogNeedsRefresh(scope) {
   return (

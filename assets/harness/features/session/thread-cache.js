@@ -28,7 +28,7 @@ import {
 } from "../composer/options-state.js";
 import {
   catalogFallbackMs,
-  catalogUsable,
+  catalogWithinMaxAge,
   setAppliedGlobalSkills,
   setAppliedSkillCatalog,
   setGlobalSkillChoices,
@@ -185,7 +185,13 @@ export function isValidModelCatalogEntry(model) {
   );
 }
 export function normalizeCachedModelCatalog(saved) {
-  if (!saved || typeof saved !== "object" || !Array.isArray(saved.models) || !saved.models.every(isValidModelCatalogEntry) || !catalogUsable(saved)) {
+  if (
+    !saved ||
+    typeof saved !== "object" ||
+    !Array.isArray(saved.models) ||
+    !saved.models.every(isValidModelCatalogEntry) ||
+    !catalogWithinMaxAge(saved, catalogFallbackMs)
+  ) {
     return null;
   }
   if (saved.version === modelCatalogCacheVersion) {

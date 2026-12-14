@@ -312,7 +312,7 @@ const PARTIAL_MOCK_DEFAULTS = {
     promptOptimizationCommandIcon: makeIcon,
     goalComposerIcon: makeIcon,
     moveSlashIndex: () => 0,
-    catalogFresh: () => false,
+    catalogWithinMaxAge: () => false,
     validCachedSkill: () => true,
     parseSkillScope: () => ({}),
     skillCwdKey: v => String(v || ""),
@@ -918,7 +918,7 @@ function createDisplayCacheMocks({ doc = null, paneRegMock, persisted, catalogVe
         setModelsScope: noop,
       },
       skillCatalog: {
-        catalogUsable: () => false,
+        catalogWithinMaxAge: () => false,
         setGlobalSkillChoices: noop,
         setGlobalSkillEpoch: noop,
         setGlobalSkillsInvalidated: noop,
@@ -3541,7 +3541,7 @@ function createSendDiagnosticFixture() {
         creationBackend: () => state.backendMode,
         creationInstanceId: () => `${state.backendMode}:local`,
         creationProject: () => "",
-        newChatProjectOptions: () => [],
+        buildWorkspaceProjectOptions: () => [],
         setCreationBackend: noop,
         setCreationInstanceId: noop,
         setCreationProject: noop,
@@ -6128,7 +6128,7 @@ test("模型目录恢复保留 Fast 元数据，缺失 Fast 或 Ultra 过滤的�
       extraOverrides: {
         stores: { readCache: { activate: asyncNoop, get: async (_scope, kind) => (kind === "models" ? modelCatalog : null) } },
         metrics: { contextUsage: () => null, normalizeComposerMetrics: () => null },
-        skillCatalog: { catalogUsable: () => true },
+        skillCatalog: { catalogWithinMaxAge: () => true },
         capabilities: { threadEphemeralState: () => false },
       },
     });

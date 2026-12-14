@@ -173,6 +173,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 侧栏空搜索框外部目标自动收起判定与忽略区域校验 | `js-lock-sidebar-search-auto-close` | `assets/harness/features/sidebar/search-auto-close.js`：`closeSearchIfExternalTarget` |
 | Skill 展示名统一格式化、唯一比较身份键与 Codex 发送载荷技能判定 | `js-lock-skill-path` | `assets/harness/skill-path.js`：`skillVisibleName`、`skillIdentity`、`isCodexPayloadSkill`（同时锁定已删除旧名 `pmSkillVisibleName`、`pmSkillIdentity` 防复活） |
 | Select 触发器图标与文本内容渲染 | `js-lock-ui-select` | `assets/harness/ui/select.js`：`renderSelectIconLabel` |
+| 目录缓存时效窗口判定（新鲜/可用统一有限正数时间戳校验） | `js-lock-skill-catalog` | `assets/harness/features/composer/skill-catalog.js`：`catalogWithinMaxAge`（同时锁定已删除旧名 `catalogFresh`、`catalogUsable` 防复活） |
+| 工作区项目选择器选项列表构造（过滤合成/无效项、重名路径描述、`searchLabelOnly` 与顶部/底部无项目项及缺失项目兜底） | `js-lock-creation-state` | `assets/harness/features/composer/creation-state.js`：`buildWorkspaceProjectOptions`（同时锁定已删除旧名 `newChatProjectOptions`、`scheduledProjectOptions` 防复活） |
 | Promise 与 AbortSignal 竞态等待及监听清理 | `js-lock-core-util` | `assets/harness/core/util.js`：`awaitWithAbort`（同时锁定已删除旧名 `raceOpenInSignal`、`raceWithAbortSignal` 防复活） |
 | 会话前台读取请求上下文、连接代次与授权一致性校验 | `js-lock-session-reader` | `assets/harness/features/conversation/session-reader.js`：`isForegroundReadCurrent`（旧局部名 `isCurrent` / `stillValid` 因表外模块存在不同语义同名定义暂不纳入全仓禁用正则） |
 | Antigravity 备选通道降级状态构造与 stderr 凭据脱敏边界扫描 | `rust-lock-antigravity-usage` | `crates/elves-harness/src/antigravity/usage.rs`：`record_secondary_channel_degraded`、`scan_redaction_bare_value_end`、`scan_spaced_secret_token_end` |

@@ -38,7 +38,7 @@ import {
   setSelectedEffort,
   syncMainModelCatalogMirror,
 } from "./options-state.js";
-import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
+import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogWithinMaxAge } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -159,7 +159,7 @@ export async function loadModels(
   const needsBgRefresh = () => slot.getNeedsRevalidate() || catalogNeedsRefresh({ loadedAt: slot.getLoadedAt() });
   const canReuseLoaded = () =>
     !force &&
-    catalogUsable({ loadedAt: slot.getLoadedAt() }) &&
+    catalogWithinMaxAge({ loadedAt: slot.getLoadedAt() }, catalogFallbackMs) &&
     (!includeAvailable || allowStaleCache || !needsBgRefresh()) &&
     !(slot.getDefaults()?.fastModeAvailability?.available === null && Date.now() >= slot.getRetryAt());
 

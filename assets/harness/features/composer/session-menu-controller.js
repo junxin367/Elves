@@ -66,7 +66,8 @@ import {
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  catalogUsable,
+  catalogFallbackMs,
+  catalogWithinMaxAge,
   compactCommandIcon,
   globalSkillChoices,
   globalSkillsInvalidated,
@@ -2082,7 +2083,7 @@ export function createSessionMenuController({
       const noProjectCreating = creatingNow() && !(projectSelect?.value || "");
       // 仅 Codex 维护 globalSkillChoices；Claude/Antigravity 无独立全局目录且实例未就绪时不可误降级。
       if (!noProjectCreating || backend !== "codex") return false;
-      if (globalSkillsInvalidated || !catalogUsable({ loadedAt: globalSkillsLoadedAt })) return false;
+      if (globalSkillsInvalidated || !catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogFallbackMs)) return false;
       const globals = Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
       skills = globals.filter(item => !String(item?.path || "").startsWith("claude-skill:") && !String(item?.path || "").startsWith("antigravity-skill:"));
     } else {

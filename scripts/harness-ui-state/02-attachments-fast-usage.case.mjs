@@ -5875,7 +5875,7 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
           remove: asyncNoop,
         },
       },
-      skillCatalog: { catalogUsable: () => true },
+      skillCatalog: { catalogWithinMaxAge: () => true },
       sessionModel: { evaluateQueueSnapshot: () => ({ decision: "ignore" }) },
       itemPresentation: { transcriptModelName: m => m || "" },
       capabilities: {

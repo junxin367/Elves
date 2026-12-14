@@ -28,23 +28,38 @@ export function setCreationBranchRead(value) {
 export function setCreationBranchSnapshot(value) {
   return (creationBranchSnapshot = value);
 }
-export function newChatProjectOptions(projects = []) {
-  // 兼容旧服务及旧页面缓存：历史工作目录不能成为可选项目，也不能触发同名项目的路径提示。
-  projects = projects.filter(project => !project.synthetic);
+export function buildWorkspaceProjectOptions(projects = [], { nonePosition = "footer", selectedId = "" } = {}) {
+  // 兼容旧服务及旧页面缓存：历史工作目录及无效条目不能成为可选项目，也不能触发同名项目的路径提示。
+  const validProjects = Array.isArray(projects) ? projects.filter(project => project && !project.synthetic && project.id) : [];
   const names = new Map();
-  for (const project of projects) names.set(project.name, (names.get(project.name) || 0) + 1);
-  return [
-    ...projects.map(project => ({
-      value: project.id,
-      label: project.name,
-      title: project.name,
-      // 用户要求项目选择搜索仅按项目名匹配：不注入工作区路径 searchText，且重名项目用于视觉区分的路径 description 也不参与搜索。
-      description: names.get(project.name) > 1 ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "") : "",
+  for (const project of validProjects) {
+    names.set(project.name, (names.get(project.name) || 0) + 1);
+  }
+  // 用户要求项目选择搜索仅按项目名匹配：不注入工作区路径 searchText，且重名项目用于视觉区分的路径 description 也不参与搜索。
+  const projectOptions = validProjects.map(project => ({
+    value: project.id,
+    label: project.name || project.id,
+    title: project.name || project.id,
+    description: names.get(project.name) > 1 ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "") : "",
+    searchLabelOnly: true,
+    icon: "folder",
+  }));
+  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致：通过 nonePosition: "header" 将“不在项目中工作”固定在顶部（header: true）且单行省略不换行，新建会话默认置于底部（footer: true）。
+  const options =
+    nonePosition === "header"
+      ? [{ value: "", label: "不在项目中工作", icon: "close", header: true }, ...projectOptions]
+      : [...projectOptions, { value: "", label: "不在项目中工作", icon: "close", footer: true }];
+  if (selectedId && !options.some(option => option.value === selectedId)) {
+    const fallbackLabel = `${selectedId}（已保存项目）`;
+    options.push({
+      value: selectedId,
+      label: fallbackLabel,
+      title: fallbackLabel,
       searchLabelOnly: true,
       icon: "folder",
-    })),
-    { value: "", label: "不在项目中工作", icon: "close", footer: true },
-  ];
+    });
+  }
+  return options;
 }
 export function syncNewChatProjectPicker() {
   const select = getMainPaneRef("projectSelect");

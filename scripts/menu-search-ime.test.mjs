@@ -51,7 +51,7 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
     const mounted = await cdp.eval(`(async () => {
       const { openPopup, closePopup } = await import("/ui/popup.js");
       const { selectControl, setSelectOptions } = await import("/ui/select.js");
-      const { newChatProjectOptions } = await import("/features/composer/creation-state.js");
+      const { buildWorkspaceProjectOptions } = await import("/features/composer/creation-state.js");
 
       const stage = document.getElementById("stage");
       const projects = [
@@ -71,7 +71,7 @@ test("真实无头 Chromium 验收：中文输入法上屏直接触发项目搜�
       projectSelect.popupClassName = "project-picker-popup";
       projectSelect.popupWidth = 400;
       projectSelect.popupMaxHeight = 400;
-      setSelectOptions(projectSelect, newChatProjectOptions(projects));
+      setSelectOptions(projectSelect, buildWorkspaceProjectOptions(projects));
       stage.append(projectSelect);
       openPopup(projectSelect);
 

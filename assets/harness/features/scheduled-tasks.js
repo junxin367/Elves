@@ -28,6 +28,7 @@ import {
 import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
+import { buildWorkspaceProjectOptions } from "./composer/creation-state.js";
 import { isElvesClient, showConversationPage } from "./main-navigation.js";
 import { availableSessionInstances, sessionInstanceEnabled } from "./session/instances.js";
 import { loadSessionInstances } from "./session/instance-catalog.js";
@@ -219,37 +220,6 @@ function scheduledProjectName(projectId) {
   if (!projectId) return "独立工作区";
   const found = scheduledWorkspaceProjects().find(project => project.id === projectId);
   return found?.name || projectId;
-}
-
-function scheduledProjectOptions(selectedId = "") {
-  const projects = scheduledWorkspaceProjects();
-  const counts = new Map();
-  for (const project of projects) {
-    counts.set(project.name, (counts.get(project.name) || 0) + 1);
-  }
-  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致，仅按项目名搜索（不匹配路径），并将“不在项目中工作”固定在顶部（header: true）且单行省略不换行。
-  const options = [
-    { value: "", label: "不在项目中工作", icon: "close", header: true },
-    ...projects.map(project => ({
-      value: project.id,
-      label: project.name || project.id,
-      title: project.name || project.id,
-      description: counts.get(project.name) > 1 ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "") : "",
-      searchLabelOnly: true,
-      icon: "folder",
-    })),
-  ];
-  if (selectedId && !options.some(option => option.value === selectedId)) {
-    const fallbackLabel = `${selectedId}（已保存项目）`;
-    options.push({
-      value: selectedId,
-      label: fallbackLabel,
-      title: fallbackLabel,
-      searchLabelOnly: true,
-      icon: "folder",
-    });
-  }
-  return options;
 }
 
 function scheduledParseWeekdayList(fieldText) {
@@ -1154,7 +1124,8 @@ export function mountScheduledTasksPage(root) {
   }
 
   function renderProjectOptions(selectedId = "") {
-    const options = scheduledProjectOptions(selectedId);
+    // 用户要求定时任务项目菜单与新建会话项目菜单保持一致，仅按项目名搜索（不匹配路径），并将“不在项目中工作”固定在顶部（header: true）且单行省略不换行。
+    const options = buildWorkspaceProjectOptions(getSidebar()?.projects, { nonePosition: "header", selectedId });
     setSelectOptions(projectSelect, options, selectedId || "");
   }
 

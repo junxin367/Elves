@@ -2635,7 +2635,7 @@ test("完整排队编辑可打开 Skill 菜单，旧服务和历史编辑仍受�
         availableSkillsForContext: () => [{ name: "review", path: "/skills/review/SKILL.md", description: "代码审查" }],
         skillCatalogs: new Map([["context:same", { loadedAt: Date.now(), items: [{ name: "review", path: "/skills/review/SKILL.md" }] }]]),
         skillScopeKey: value => `context:${value}`,
-        catalogUsable: () => true,
+        catalogWithinMaxAge: () => true,
         skillTargetForContext: () => ({ scope: "same", payload: {} }),
         skillCatalogErrorForScope: () => "",
         skillCatalogLoadingForScope: () => false,

@@ -1438,7 +1438,7 @@ async function runQuoteSendController({
           remoteFastWrites,
           remoteFastWriting: fastWriting,
         },
-        skillCatalog: { catalogUsable: () => true },
+        skillCatalog: { catalogWithinMaxAge: () => true },
         prosemirrorPrompt: createProsemirrorPromptOverrides(),
         promptOptimizationState: { promptOptimizationHosts: new Map() },
         sendState: { prepareClaudeProjectCreation: noop, sendSyncSatisfied: () => true },

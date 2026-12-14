@@ -16,11 +16,10 @@ import {
   appliedSkillCatalog,
   catalogCacheMs,
   catalogFallbackMs,
-  catalogFresh,
   catalogNeedsRefresh,
   catalogRefreshAheadMs,
   catalogRetryMs,
-  catalogUsable,
+  catalogWithinMaxAge,
   globalSkillChoices,
   globalSkillEpoch,
   globalSkillsInvalidated,
@@ -155,7 +154,8 @@ export function scheduleCatalogRefresh() {
     time = Date.now();
   const due = loadedAt => loadedAt + catalogCacheMs - catalogRefreshAheadMs;
   if (online && modelsLoadedAt && !modelsPromise) {
-    const modelsFreshNow = !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate) && catalogFresh({ loadedAt: modelsLoadedAt });
+    const modelsFreshNow =
+      !(typeof modelsNeedsRevalidate === "boolean" && modelsNeedsRevalidate) && catalogWithinMaxAge({ loadedAt: modelsLoadedAt }, catalogCacheMs);
     deadlines.push(Math.max(modelDefaults.fastModeAvailability?.available === null ? time : modelsFreshNow ? due(modelsLoadedAt) : time, modelsRetryAt));
   }
   const writable = isSkillTargetWritable();
@@ -269,11 +269,11 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
   const current = () => privateInputScope(session) === owner && revision === skillCatalogRevision;
   const release = skillFlight.beginHydrating(key);
   try {
-    if (!isolatedBackend && !catalogUsable({ loadedAt: globalSkillsLoadedAt })) {
+    if (!isolatedBackend && !catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogFallbackMs)) {
       const global = await optionalCachedRead(readCache.get(owner, "skills", "global"), 50);
       if (current() && global) {
         if (
-          catalogUsable(global) &&
+          catalogWithinMaxAge(global, catalogFallbackMs) &&
           Array.isArray(global.data) &&
           global.data.every(validCachedSkill) &&
           (!globalSkillsLoadedAt || global.loadedAt > globalSkillsLoadedAt)
@@ -301,14 +301,14 @@ async function hydrateSkillCatalogFromCache(scope, payload, { owner, revision })
     }
     if (
       current() &&
-      catalogUsable(cached) &&
+      catalogWithinMaxAge(cached, catalogFallbackMs) &&
       Array.isArray(cached.data) &&
       Array.isArray(cached.globalPaths) &&
       cached.data.every(validCachedSkill) &&
       cached.globalPaths.every(path => typeof path === "string") &&
       (isolatedBackend
         ? cached.backend === isolatedBackend && cached.instanceId === payload.instanceId && cached.data.every(skill => skill.backend === isolatedBackend)
-        : !["claude", "antigravity"].includes(cached.backend) && catalogUsable({ loadedAt: globalSkillsLoadedAt }))
+        : !["claude", "antigravity"].includes(cached.backend) && catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogFallbackMs))
     ) {
       // 纯 Claude/Antigravity 冷启动若尚未恢复全局失效代次，在命中持久化缓存时补读一次 epoch，防旧目录误判新鲜。
       if (isolatedBackend && !globalSkillEpoch && current()) {
@@ -464,7 +464,7 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
     const data = result.data;
     const globals = isolated ? [] : data.filter(skill => ["user", "system", "admin"].includes(skill.scope));
     // 强刷或失效后以服务端最新返回的全局 Skill 为权威全集，不把已删除/停用的旧全局项合并回 globalSkillChoices。
-    const keepExistingGlobals = !force && !globalSkillsInvalidated && catalogUsable({ loadedAt: globalSkillsLoadedAt });
+    const keepExistingGlobals = !force && !globalSkillsInvalidated && catalogWithinMaxAge({ loadedAt: globalSkillsLoadedAt }, catalogFallbackMs);
     const mergedGlobals = new Map((keepExistingGlobals ? globalSkillChoices : []).map(skill => [skill.path, skill]));
     for (const skill of globals) mergedGlobals.set(skill.path, skill);
     const nextGlobals = [...mergedGlobals.values()].sort((left, right) => left.name.localeCompare(right.name));

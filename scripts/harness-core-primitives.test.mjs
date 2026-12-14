@@ -1496,7 +1496,7 @@ function createComposerControllerBaseOverrides({ promptEl, notices, onDateTimeIn
     queuedEdit: { submitQueuedMessageEdit: async () => true },
     sendState: { sendSyncSatisfied: () => true },
     skillCatalog: {
-      catalogUsable: () => true,
+      catalogWithinMaxAge: () => true,
       compactCommandIcon: () => makeMiniEl("span"),
       globalSkillsInvalidated: false,
       globalSkillsLoadedAt: 0,
@@ -5618,4 +5618,123 @@ test("[ARCH-R45 单元测试] ui/select.js::renderSelectIconLabel 表驱动覆�
       }
     },
   );
+});
+
+test("[ARCH-R45 单元测试] skill-catalog.js::catalogWithinMaxAge 表驱动覆盖有效窗口、到期边界与非有限正数 loadedAt", async () => {
+  await withHarnessMocks(mockModules(["dom", "icons", "paneRegistry", "coreState"]), async loader => {
+    const { catalogCacheMs, catalogFallbackMs, catalogWithinMaxAge } = await loader.importModule("features/composer/skill-catalog.js");
+    const realNow = Date.now;
+    const fixedNow = 1_700_000_000_000;
+    Date.now = () => fixedNow;
+    try {
+      const cases = [
+        { name: "刚加载满足 catalogCacheMs", value: { loadedAt: fixedNow }, maxAgeMs: catalogCacheMs, expected: true },
+        { name: "catalogCacheMs 临界前 1ms 有效", value: { loadedAt: fixedNow - catalogCacheMs + 1 }, maxAgeMs: catalogCacheMs, expected: true },
+        { name: "刚好达到 catalogCacheMs 失效", value: { loadedAt: fixedNow - catalogCacheMs }, maxAgeMs: catalogCacheMs, expected: false },
+        {
+          name: "超过 catalogCacheMs 但仍在 catalogFallbackMs 内",
+          value: { loadedAt: fixedNow - catalogCacheMs - 1000 },
+          maxAgeMs: catalogFallbackMs,
+          expected: true,
+        },
+        { name: "刚好达到 catalogFallbackMs 失效", value: { loadedAt: fixedNow - catalogFallbackMs }, maxAgeMs: catalogFallbackMs, expected: false },
+        { name: "未来时间戳拒绝", value: { loadedAt: fixedNow + 1 }, maxAgeMs: catalogFallbackMs, expected: false },
+        { name: "loadedAt=0 拒绝", value: { loadedAt: 0 }, maxAgeMs: catalogCacheMs, expected: false },
+        { name: "负数 loadedAt 拒绝", value: { loadedAt: -100 }, maxAgeMs: catalogFallbackMs, expected: false },
+        { name: "非数字或 NaN/null 拒绝", value: { loadedAt: Number.NaN }, maxAgeMs: catalogFallbackMs, expected: false },
+        { name: "字符串数字拒绝", value: { loadedAt: String(fixedNow - 10) }, maxAgeMs: catalogCacheMs, expected: false },
+        { name: "空值 value 拒绝", value: null, maxAgeMs: catalogCacheMs, expected: false },
+        { name: "非正 maxAgeMs 拒绝", value: { loadedAt: fixedNow - 10 }, maxAgeMs: 0, expected: false },
+      ];
+      for (const row of cases) {
+        assert.equal(catalogWithinMaxAge(row.value, row.maxAgeMs), row.expected, row.name);
+      }
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+test("[ARCH-R45 单元测试] creation-state.js::buildWorkspaceProjectOptions 表驱动覆盖 footer/header 位置、过滤兜底与已保存缺失项", async () => {
+  await withHarnessMocks(mockModules(["paneRegistry", "coreState"]), async loader => {
+    const { buildWorkspaceProjectOptions } = await loader.importModule("features/composer/creation-state.js");
+    const projects = [
+      null,
+      { id: "", name: "缺ID" },
+      { id: "p-syn", name: "同名", roots: ["E:/tmp"], synthetic: true },
+      { id: "p-1", name: "同名", roots: ["E:/repo/1"] },
+      { id: "p-2", name: "同名", cwd: "E:/repo/2" },
+      { id: "p-noname", name: "", roots: ["E:/repo/noname"] },
+    ];
+    const cases = [
+      {
+        name: "默认 footer 模式（新建会话）",
+        input: projects,
+        opts: undefined,
+        expectedValues: ["p-1", "p-2", "p-noname", ""],
+        expectedNoneIndex: 3,
+        expectedNoneKey: "footer",
+        expectedNoNameLabel: "p-noname",
+        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
+      },
+      {
+        name: "header 模式 + 缺失已保存项目兜底（定时任务）",
+        input: projects,
+        opts: { nonePosition: "header", selectedId: "p-missing" },
+        expectedValues: ["", "p-1", "p-2", "p-noname", "p-missing"],
+        expectedNoneIndex: 0,
+        expectedNoneKey: "header",
+        expectedNoNameLabel: "p-noname",
+        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
+      },
+      {
+        name: "header 模式 + 已存在项目不重复追加",
+        input: projects,
+        opts: { nonePosition: "header", selectedId: "p-1" },
+        expectedValues: ["", "p-1", "p-2", "p-noname"],
+        expectedNoneIndex: 0,
+        expectedNoneKey: "header",
+        expectedNoNameLabel: "p-noname",
+        expectedDupDescriptions: ["E:/repo/1", "E:/repo/2", ""],
+      },
+      {
+        name: "非数组输入安全返回空项目列表",
+        input: null,
+        opts: { nonePosition: "header" },
+        expectedValues: [""],
+        expectedNoneIndex: 0,
+        expectedNoneKey: "header",
+        expectedNoNameLabel: null,
+        expectedDupDescriptions: [],
+      },
+    ];
+    for (const row of cases) {
+      const result = buildWorkspaceProjectOptions(row.input, row.opts);
+      assert.deepEqual(
+        result.map(item => item.value),
+        row.expectedValues,
+        `${row.name}（选项顺序与过滤）`,
+      );
+      const noneOption = result[row.expectedNoneIndex];
+      assert.equal(noneOption.label, "不在项目中工作", `${row.name}（无项目文案）`);
+      assert.equal(noneOption[row.expectedNoneKey], true, `${row.name}（${row.expectedNoneKey} 标记）`);
+      if (row.expectedNoNameLabel) {
+        const noName = result.find(item => item.value === "p-noname");
+        assert.equal(noName.label, row.expectedNoNameLabel, `${row.name}（label 兜底 id）`);
+        assert.equal(noName.title, row.expectedNoNameLabel, `${row.name}（title 兜底 id）`);
+        assert.equal(noName.searchLabelOnly, true, `${row.name}（仅按项目名搜索）`);
+        assert.deepEqual(
+          ["p-1", "p-2", "p-noname"].map(id => result.find(item => item.value === id).description),
+          row.expectedDupDescriptions,
+          `${row.name}（重名路径描述）`,
+        );
+      }
+      if (row.opts?.selectedId === "p-missing") {
+        const missing = result.at(-1);
+        assert.equal(missing.label, "p-missing（已保存项目）");
+        assert.equal(missing.title, "p-missing（已保存项目）");
+        assert.equal(missing.searchLabelOnly, true);
+      }
+    }
+  });
 });

@@ -119,7 +119,7 @@ import {
   setRemoteFastWriting,
   setSelectedDraftFast,
 } from "./options-state.js";
-import { catalogUsable } from "./skill-catalog.js";
+import { catalogFallbackMs, catalogWithinMaxAge } from "./skill-catalog.js";
 import { loadInstancePermissionCatalog } from "./permissions.js";
 import { composerPrompt, focusPromptEditor, promptPlainText, resizeEditorInput, syncSelectedSkillsFromPrompt, writePromptContent } from "./prompt-editor.js";
 import {
@@ -1123,7 +1123,7 @@ export function createSessionSendController({
     const fastDefaults = fastCatalog.defaults || modelDefaults;
     const fastModels = Array.isArray(fastCatalog.models) ? fastCatalog.models : models;
     const fastOwner = JSON.stringify([currentScope(), instanceId, getNativeConnectionVersion()]);
-    const directoryReady = fastDefaults.fastModeOwner === fastOwner && catalogUsable({ loadedAt: fastCatalog.loadedAt });
+    const directoryReady = fastDefaults.fastModeOwner === fastOwner && catalogWithinMaxAge({ loadedAt: fastCatalog.loadedAt }, catalogFallbackMs);
     const availability = directoryReady ? fastDefaults.fastModeAvailability : null;
     // 用户要求选择不支持 Fast 的模型时隐藏按钮；沿用实际请求模型及目录能力判断，切回支持模型后恢复原偏好。
     const modelSupported = isFastModelSupported(modelId, {

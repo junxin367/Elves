@@ -8,7 +8,8 @@ import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
 import { modelsLoadedAt, modelsScope } from "../composer/options-state.js";
 import {
-  catalogUsable,
+  catalogFallbackMs,
+  catalogWithinMaxAge,
   setGlobalSkillChoices,
   setGlobalSkillEpoch,
   setGlobalSkillsInvalidated,
@@ -256,7 +257,12 @@ export async function restoreReadViews(value, { prefetched = null } = {}) {
       applyCachedModelCatalog(restored);
     }
   }
-  if (saved.globalSkills && Array.isArray(saved.globalSkills.data) && saved.globalSkills.data.every(validCachedSkill) && catalogUsable(saved.globalSkills)) {
+  if (
+    saved.globalSkills &&
+    Array.isArray(saved.globalSkills.data) &&
+    saved.globalSkills.data.every(validCachedSkill) &&
+    catalogWithinMaxAge(saved.globalSkills, catalogFallbackMs)
+  ) {
     setGlobalSkillChoices(saved.globalSkills.data);
     setGlobalSkillsLoadedAt(saved.globalSkills.loadedAt);
     setGlobalSkillEpoch(typeof saved.globalSkills.epoch === "string" ? saved.globalSkills.epoch : "");

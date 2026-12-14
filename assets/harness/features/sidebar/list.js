@@ -13,7 +13,7 @@ import { randomId } from "../../core/util.js";
 import { normalizeUnixTimestampMs } from "../../format.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
-import { newChatProjectOptions } from "../composer/creation-state.js";
+import { buildWorkspaceProjectOptions } from "../composer/creation-state.js";
 import { threadHasUnsentDraft } from "../composer/drafts.js";
 import { changeCreationProject } from "../composer/new-chat.js";
 import { selectionController } from "../conversation/selection-state.js";
@@ -2060,7 +2060,7 @@ export function renderSidebar() {
   for (const key of domCache.rows.keys()) if (!usedRows.has(key)) domCache.rows.delete(key);
   for (const key of domCache.loadMores.keys()) if (!usedLoadMores.has(key)) domCache.loadMores.delete(key);
   for (const key of domCache.empties.keys()) if (!usedEmpties.has(key)) domCache.empties.delete(key);
-  setSelectOptions(getMainPaneRef("projectSelect"), newChatProjectOptions(getSidebar().projects));
+  setSelectOptions(getMainPaneRef("projectSelect"), buildWorkspaceProjectOptions(getSidebar().projects));
   changeCreationProject();
   if (root.scrollTop !== scrollTop) root.scrollTop = scrollTop;
   if (popupState) restoreSidebarPopup(popupState);

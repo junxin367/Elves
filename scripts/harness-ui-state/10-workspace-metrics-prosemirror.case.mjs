@@ -566,14 +566,14 @@ async function createWorkspaceChangesHarness({ request, cache = null, context = 
 
 test("项目选择只保留已保存项目，真实同名项目显示路径，合成项目不参与重名判断", async () => {
   await withHarnessMocks(mockModules(["paneRegistry", "coreState"]), async loader => {
-    const { newChatProjectOptions } = await loader.importModule("features/composer/creation-state.js");
+    const { buildWorkspaceProjectOptions } = await loader.importModule("features/composer/creation-state.js");
     const projects = [
       { id: "saved-z", name: "同名项目", roots: ["C:\\repo\\one"] },
       { id: "saved-a", name: "同名项目", roots: ["D:\\repo\\two"] },
       { id: "saved-unique", name: "唯一项目", roots: ["E:\\repo\\unique"] },
       { id: "workspace-old", name: "唯一项目", roots: ["C:\\tmp\\unique"], synthetic: true },
     ];
-    const options = newChatProjectOptions(projects);
+    const options = buildWorkspaceProjectOptions(projects);
     assert.deepEqual(
       Array.from(options, option => option.value),
       ["saved-z", "saved-a", "saved-unique", ""],
@@ -587,7 +587,7 @@ test("项目选择只保留已保存项目，真实同名项目显示路径，�
       "项目选择选项不得注入路径 searchText，且须仅按项目名搜索",
     );
     assert.equal(options.at(-1).label, "不在项目中工作");
-    assert.deepEqual(options, newChatProjectOptions(projects.filter(project => !project.synthetic)));
+    assert.deepEqual(options, buildWorkspaceProjectOptions(projects.filter(project => !project.synthetic)));
   });
 });
 
