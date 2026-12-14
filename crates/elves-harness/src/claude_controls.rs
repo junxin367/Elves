@@ -590,16 +590,12 @@ impl Claude {
                 apply_permissions(process, c, payload, authorization).await?;
             }
             apply_model(process, c, payload, authorization).await?;
-            self.change(|saved| {
-                let current = saved
-                    .conversations
-                    .get_mut(&c.id)
-                    .context("Claude 会话不存在")?;
-                current.model = c.model.clone();
-                current.effort = c.effort.clone();
-                current.permission_mode = c.permission_mode.clone();
-                Ok(())
-            })
+            self.persist_conversation_model_settings(
+                &c.id,
+                c.model.clone(),
+                c.effort.clone(),
+                c.permission_mode.clone(),
+            )
             .await?;
         }
         // 实测 CLI 2.1.325：已有对话时 /model 会弹出“Switch model?”确认框，排在后面的 /compact 会一直排队；

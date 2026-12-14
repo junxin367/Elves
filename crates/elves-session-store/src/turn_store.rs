@@ -767,14 +767,15 @@ where
     result
 }
 
-fn empty_turn_window(session_id: &str) -> TurnWindow {
+/// 构造指定会话的空双向轮次窗口（无锚点、无轮次、无前后页，`total_turns` 饱和转换至 `i64`）。
+pub fn empty_turn_window(session_id: &str, total_turns: usize) -> TurnWindow {
     TurnWindow {
         session_id: session_id.to_owned(),
         anchor_turn_seq: None,
         turns: Vec::new(),
         has_older: false,
         has_newer: false,
-        total_turns: 0,
+        total_turns: i64::try_from(total_turns).unwrap_or(i64::MAX),
     }
 }
 
@@ -811,7 +812,7 @@ fn query_turns_around_in_snapshot(
         |row| row.get(0),
     )?;
     if total_turns == 0 {
-        return Ok(empty_turn_window(session_id));
+        return Ok(empty_turn_window(session_id, 0));
     }
 
     let resolved_anchor: Option<i64> = match conn
@@ -838,7 +839,7 @@ fn query_turns_around_in_snapshot(
             .optional()?,
     };
     let Some(resolved_anchor) = resolved_anchor else {
-        return Ok(empty_turn_window(session_id));
+        return Ok(empty_turn_window(session_id, 0));
     };
 
     let older_limit = i64::try_from(before.saturating_add(1)).unwrap_or(i64::MAX);
@@ -1259,7 +1260,7 @@ pub fn query_turns_around_from_turns<T: std::borrow::Borrow<Value>>(
         .collect();
     let total_turns = i64::try_from(active_turns.len()).unwrap_or(i64::MAX);
     if active_turns.is_empty() {
-        return Ok(empty_turn_window(session_id));
+        return Ok(empty_turn_window(session_id, 0));
     }
 
     let resolved_idx = if let Some(target_id) = anchor_turn_id {

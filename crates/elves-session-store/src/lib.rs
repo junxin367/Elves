@@ -36,8 +36,8 @@ pub use schema::{
 pub use turn_store::{
     DeleteSessionReport, HistoryPageSnapshot, SessionMeta, SessionRecoverySnapshot, StoredTurn,
     TurnIndexEntry, TurnWindow, UpsertTurnOptions, UpsertTurnReceipt, build_user_index_from_turns,
-    collapse_whitespace_text, delete_session, get_max_content_generation, get_session_meta,
-    hydrate_output, list_backend_session_recovery_snapshots, list_user_index,
+    collapse_whitespace_text, delete_session, empty_turn_window, get_max_content_generation,
+    get_session_meta, hydrate_output, list_backend_session_recovery_snapshots, list_user_index,
     load_session_turns_hydrated, query_history_page, query_latest_turn_plan, query_turns_around,
     query_turns_around_from_turns, query_turns_around_id, update_existing_session_meta,
     upsert_session_meta, upsert_turn,

@@ -1,0 +1,7 @@
+id: rust-lock-antigravity-occupancy-sync
+valid:
+  - 'async fn sync(ag: &Antigravity) { ag.refresh_tail_and_clear_rewind_without_full_read("id", c, root, nid, 0, 0, false, |_, _| {}).await; }'
+  - 'fn refresh_tail_and_clear_rewind_without_full_read_for_test() {}'
+invalid:
+  - 'async fn refresh_tail_and_clear_rewind_without_full_read(&self) {}'
+  - 'impl Antigravity { async fn refresh_tail_and_clear_rewind_without_full_read(&self) {} }'

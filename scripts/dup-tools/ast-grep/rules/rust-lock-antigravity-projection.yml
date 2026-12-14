@@ -1,8 +1,8 @@
-# ARCH-R41：Antigravity 问答条目题干提取唯一实现位于 crates/elves-harness/src/antigravity/projection.rs。
+# ARCH-R41 / ARCH-R43：Antigravity 问答条目题干提取与轮次流式分片投影唯一实现位于 crates/elves-harness/src/antigravity/projection.rs。
 id: rust-lock-antigravity-projection
 language: Rust
 severity: error
-message: 这个函数已合并为唯一实现（crates/elves-harness/src/antigravity/projection.rs），不得在此重新定义，请调用 antigravity::projection::extract_question_titles。
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/antigravity/projection.rs），不得在此重新定义，请调用 antigravity::projection 中的对应函数。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(extract_question_titles|extract_question_titles_from_answers)$
+    regex: ^(append_projected_text_chunk|extract_question_titles|extract_question_titles_from_answers)$

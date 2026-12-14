@@ -1052,31 +1052,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
             let Some(items) = ensure_items_array(turn) else {
                 return effect;
             };
-            let end = timeline_end(items);
-            let append_existing = end > 0
-                && items[end - 1]["type"] == "agentMessage"
-                && items[end - 1]["status"] == "inProgress";
-            if append_existing {
-                let last = &mut items[end - 1];
-                let mut current = last["text"].as_str().unwrap_or("").to_owned();
-                current.push_str(&text);
-                last["text"] = json!(current);
-                effect.changed_items.push(last.clone());
-            } else {
-                effect
-                    .closed_items
-                    .extend(close_in_progress_text_items(&mut items[..end]));
-                let item_id = next_projected_item_id(items, "agy-msg-");
-                let item = json!({
-                    "id": item_id,
-                    "type": "agentMessage",
-                    "text": text,
-                    "status": "inProgress",
-                    "startedAtMs": now_ms,
-                });
-                items.insert(end, item.clone());
-                effect.changed_items.push(item);
-            }
+            append_projected_text_chunk(items, &mut effect, text, now_ms, false, false);
         }
         "agent_thought_chunk" | "agent_thought" => {
             let text = extract_content_text(&update["content"]);
@@ -1093,37 +1069,7 @@ pub(crate) fn apply_session_update(turn: &mut Value, update: &Value, now_ms: u64
             let Some(items) = ensure_items_array(turn) else {
                 return effect;
             };
-            let end = timeline_end(items);
-            let append_existing = end > 0
-                && items[end - 1]["type"] == "reasoning"
-                && items[end - 1]["status"] == "inProgress";
-            if append_existing {
-                let last = &mut items[end - 1];
-                let mut current = last["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                current.push_str(&text);
-                last["content"] = json!([current]);
-                effect.changed_items.push(last.clone());
-            } else {
-                effect
-                    .closed_items
-                    .extend(close_in_progress_text_items(&mut items[..end]));
-                let item_id = next_projected_item_id(items, "agy-thought-");
-                let item = json!({
-                    "id": item_id,
-                    "type": "reasoning",
-                    "summary": [],
-                    "content": [text],
-                    "status": "inProgress",
-                    "startedAtMs": now_ms,
-                });
-                items.insert(end, item.clone());
-                effect.changed_items.push(item);
-            }
+            append_projected_text_chunk(items, &mut effect, text, now_ms, true, false);
         }
         "tool_call" | "tool_call_update" => {
             let Some(tool_call_id) = update["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
@@ -1328,42 +1274,7 @@ pub(crate) fn apply_session_update_in_cooldown(
             let Some(items) = ensure_items_array(turn) else {
                 return effect;
             };
-            if let Some(last) = items
-                .last_mut()
-                .filter(|item| item["type"] == "agentMessage")
-            {
-                let mut current = last["text"].as_str().unwrap_or("").to_owned();
-                current.push_str(&text);
-                last["text"] = json!(current);
-                last["status"] = json!("completed");
-                if last["sentAtMs"].is_null() {
-                    let ts = last["startedAtMs"]
-                        .as_u64()
-                        .filter(|&v| v > 0)
-                        .unwrap_or(now_ms);
-                    if ts > 0 {
-                        last["sentAtMs"] = json!(ts);
-                    }
-                }
-                effect.changed_items.push(last.clone());
-            } else {
-                effect
-                    .closed_items
-                    .extend(close_in_progress_text_items(items));
-                let item_id = format!("agy-msg-{}", items.len() + 1);
-                let mut item = json!({
-                    "id": item_id,
-                    "type": "agentMessage",
-                    "text": text,
-                    "status": "completed",
-                    "startedAtMs": now_ms,
-                });
-                if now_ms > 0 {
-                    item["sentAtMs"] = json!(now_ms);
-                }
-                items.push(item.clone());
-                effect.changed_items.push(item);
-            }
+            append_projected_text_chunk(items, &mut effect, text, now_ms, false, true);
             effect
         }
         "agent_thought_chunk" | "agent_thought" => {
@@ -1374,36 +1285,108 @@ pub(crate) fn apply_session_update_in_cooldown(
             let Some(items) = ensure_items_array(turn) else {
                 return effect;
             };
-            if let Some(last) = items.last_mut().filter(|item| item["type"] == "reasoning") {
-                let mut current = last["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                current.push_str(&text);
-                last["content"] = json!([current]);
-                last["status"] = json!("completed");
-                effect.changed_items.push(last.clone());
-            } else {
-                effect
-                    .closed_items
-                    .extend(close_in_progress_text_items(items));
-                let item_id = format!("agy-thought-{}", items.len() + 1);
-                let item = json!({
-                    "id": item_id,
-                    "type": "reasoning",
-                    "summary": [],
-                    "content": [text],
-                    "status": "completed",
-                    "startedAtMs": now_ms,
-                });
-                items.push(item.clone());
-                effect.changed_items.push(item);
-            }
+            append_projected_text_chunk(items, &mut effect, text, now_ms, true, true);
             effect
         }
         _ => apply_session_update(turn, update, now_ms),
+    }
+}
+
+/// 将单条流式正文（`agentMessage`）或思考（`reasoning`）分片投影到轮次 `items` 列表。
+///
+/// 精确保留常规投影（`cooldown = false`）与停止冷却窗投影（`cooldown = true`）的全部格式与边界语义：
+/// - 常规模式在 `timeline_end(items)`（待生效引导条目之前）仅续接 `inProgress` 末项，新建时用 `next_projected_item_id` 且状态为 `inProgress`；
+/// - 冷却窗模式直接在列表末尾续接同类型末项（不限 `inProgress`）并收口为 `completed`，新建时用 `format!("{prefix}{}", items.len() + 1)`；
+///   仅 `agentMessage` 在冷却窗写入 `sentAtMs`。
+fn append_projected_text_chunk(
+    items: &mut Vec<Value>,
+    effect: &mut UpdateEffect,
+    text: String,
+    now_ms: u64,
+    reasoning: bool,
+    cooldown: bool,
+) {
+    let end = if cooldown {
+        items.len()
+    } else {
+        timeline_end(items)
+    };
+    let item_type = if reasoning {
+        "reasoning"
+    } else {
+        "agentMessage"
+    };
+    let append_existing = end > 0
+        && items[end - 1]["type"] == item_type
+        && (cooldown || items[end - 1]["status"] == "inProgress");
+    if append_existing {
+        let last = &mut items[end - 1];
+        if reasoning {
+            let mut current = last["content"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            current.push_str(&text);
+            last["content"] = json!([current]);
+        } else {
+            let mut current = last["text"].as_str().unwrap_or("").to_owned();
+            current.push_str(&text);
+            last["text"] = json!(current);
+        }
+        if cooldown {
+            last["status"] = json!("completed");
+            if !reasoning && last["sentAtMs"].is_null() {
+                let ts = last["startedAtMs"]
+                    .as_u64()
+                    .filter(|&v| v > 0)
+                    .unwrap_or(now_ms);
+                if ts > 0 {
+                    last["sentAtMs"] = json!(ts);
+                }
+            }
+        }
+        effect.changed_items.push(last.clone());
+    } else {
+        effect
+            .closed_items
+            .extend(close_in_progress_text_items(&mut items[..end]));
+        let prefix = if reasoning {
+            "agy-thought-"
+        } else {
+            "agy-msg-"
+        };
+        let item_id = if cooldown {
+            format!("{prefix}{}", items.len() + 1)
+        } else {
+            next_projected_item_id(items, prefix)
+        };
+        let status = if cooldown { "completed" } else { "inProgress" };
+        let item = if reasoning {
+            json!({
+                "id": item_id,
+                "type": "reasoning",
+                "summary": [],
+                "content": [text],
+                "status": status,
+                "startedAtMs": now_ms,
+            })
+        } else {
+            let mut item = json!({
+                "id": item_id,
+                "type": "agentMessage",
+                "text": text,
+                "status": status,
+                "startedAtMs": now_ms,
+            });
+            if cooldown && now_ms > 0 {
+                item["sentAtMs"] = json!(now_ms);
+            }
+            item
+        };
+        items.insert(end, item.clone());
+        effect.changed_items.push(item);
     }
 }
 
@@ -4290,5 +4273,139 @@ mod multimodal_tests {
         });
         let err = validate_prompt_inputs_with_caps(&shared_overflow, caps).unwrap_err();
         assert!(err.to_string().contains("30 MiB"));
+    }
+
+    #[test]
+    fn append_projected_text_chunk_preserves_reasoning_and_cooldown_variants() {
+        struct Case {
+            name: &'static str,
+            reasoning: bool,
+            cooldown: bool,
+            initial: Vec<Value>,
+            chunks: &'static [(&'static str, u64)],
+            expected_type: &'static str,
+            expected_status: &'static str,
+            expected_id: &'static str,
+            expected_insert_idx: usize,
+            expected_text: &'static str,
+            expected_sent_at_ms: Option<u64>,
+            expected_closed_count: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "regular_agent_message_before_pending_steering",
+                reasoning: false,
+                cooldown: false,
+                initial: vec![
+                    json!({"id":"agy-thought-1","type":"reasoning","summary":[],"content":["t"],"status":"inProgress","startedAtMs":10}),
+                    json!({"id":"steer-1","type":"userMessage","pendingSteering":true}),
+                ],
+                chunks: &[("hello ", 100), ("world", 200)],
+                expected_type: "agentMessage",
+                expected_status: "inProgress",
+                expected_id: "agy-msg-3",
+                expected_insert_idx: 1,
+                expected_text: "hello world",
+                expected_sent_at_ms: None,
+                expected_closed_count: 1,
+            },
+            Case {
+                name: "regular_reasoning_appends_in_progress_and_closes_msg",
+                reasoning: true,
+                cooldown: false,
+                initial: vec![
+                    json!({"id":"agy-msg-1","type":"agentMessage","text":"a","status":"inProgress","startedAtMs":50}),
+                ],
+                chunks: &[("step1-", 300), ("step2", 400)],
+                expected_type: "reasoning",
+                expected_status: "inProgress",
+                expected_id: "agy-thought-2",
+                expected_insert_idx: 1,
+                expected_text: "step1-step2",
+                expected_sent_at_ms: None,
+                expected_closed_count: 1,
+            },
+            Case {
+                name: "cooldown_agent_message_creates_completed_with_sent_at_ms",
+                reasoning: false,
+                cooldown: true,
+                initial: vec![
+                    json!({"id":"agy-thought-1","type":"reasoning","summary":[],"content":["t"],"status":"inProgress","startedAtMs":10}),
+                ],
+                chunks: &[("tail-", 500), ("end", 600)],
+                expected_type: "agentMessage",
+                expected_status: "completed",
+                expected_id: "agy-msg-2",
+                expected_insert_idx: 1,
+                expected_text: "tail-end",
+                expected_sent_at_ms: Some(500),
+                expected_closed_count: 1,
+            },
+            Case {
+                name: "cooldown_reasoning_appends_completed_without_sent_at_ms",
+                reasoning: true,
+                cooldown: true,
+                initial: vec![
+                    json!({"id":"agy-thought-1","type":"reasoning","summary":[],"content":["pre-"],"status":"completed","startedAtMs":70}),
+                ],
+                chunks: &[("post", 700)],
+                expected_type: "reasoning",
+                expected_status: "completed",
+                expected_id: "agy-thought-1",
+                expected_insert_idx: 0,
+                expected_text: "pre-post",
+                expected_sent_at_ms: None,
+                expected_closed_count: 0,
+            },
+        ];
+
+        for case in cases {
+            let mut items = case.initial;
+            let mut effect = UpdateEffect::default();
+            for &(chunk, ts) in case.chunks {
+                append_projected_text_chunk(
+                    &mut items,
+                    &mut effect,
+                    chunk.to_owned(),
+                    ts,
+                    case.reasoning,
+                    case.cooldown,
+                );
+            }
+            let item = &items[case.expected_insert_idx];
+            assert_eq!(item["id"], case.expected_id, "{}", case.name);
+            assert_eq!(item["type"], case.expected_type, "{}", case.name);
+            assert_eq!(item["status"], case.expected_status, "{}", case.name);
+            if case.reasoning {
+                assert_eq!(item["summary"], json!([]), "{}", case.name);
+                assert_eq!(
+                    item["content"],
+                    json!([case.expected_text]),
+                    "{}",
+                    case.name
+                );
+            } else {
+                assert_eq!(item["text"], case.expected_text, "{}", case.name);
+            }
+            assert_eq!(
+                item["sentAtMs"].as_u64(),
+                case.expected_sent_at_ms,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                effect.closed_items.len(),
+                case.expected_closed_count,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                effect.changed_items.len(),
+                case.chunks.len(),
+                "{}",
+                case.name
+            );
+        }
     }
 }

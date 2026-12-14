@@ -114,17 +114,6 @@ fn build_codex_stored_turn(thread_id: &str, turn_seq: usize, mut payload: Value)
     }
 }
 
-fn empty_window(session_id: &str, total_turns: usize) -> TurnWindow {
-    TurnWindow {
-        session_id: session_id.to_owned(),
-        anchor_turn_seq: None,
-        turns: Vec::new(),
-        has_older: false,
-        has_newer: false,
-        total_turns: i64::try_from(total_turns).unwrap_or(i64::MAX),
-    }
-}
-
 fn resolve_anchor_index(
     turns: &[Value],
     turn_seq: Option<i64>,
@@ -359,7 +348,7 @@ impl CodexHarness {
             .await?;
         let total = all_turns.len();
         let Some(anchor_idx) = resolve_anchor_index(&all_turns, turn_seq, turn_id) else {
-            return Ok(empty_window(thread_id, total));
+            return Ok(elves_session_store::empty_turn_window(thread_id, total));
         };
         let (start, end) = compute_codex_window_bounds(total, anchor_idx, before, after);
         let mut selected: Vec<Value> = all_turns[start..=end].to_vec();
@@ -489,7 +478,7 @@ impl CodexHarness {
     ) -> TurnWindow {
         let total = turns.len();
         let Some(anchor_idx) = resolve_anchor_index(&turns, turn_seq, turn_id) else {
-            return empty_window(thread_id, total);
+            return elves_session_store::empty_turn_window(thread_id, total);
         };
         let (start, end) = compute_codex_window_bounds(total, anchor_idx, before, after);
         let stored_turns = turns[start..=end]

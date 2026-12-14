@@ -5,6 +5,7 @@ valid:
   - 'fn extract_question_titles_from_args(args: &serde_json::Value) -> Vec<String> { Vec::new() }'
   - 'fn extract_question_titles_for_test() {}'
 invalid:
+  - 'fn append_projected_text_chunk(items: &mut Vec<Value>) {}'
   - 'fn extract_question_titles(entries: &[serde_json::Value]) -> Vec<String> { Vec::new() }'
   - 'pub(crate) fn extract_question_titles(entries: &[serde_json::Value]) -> Vec<String> { Vec::new() }'
   - 'fn outer() { fn extract_question_titles_from_answers(answers: &[serde_json::Value]) -> Vec<String> { Vec::new() } }'

@@ -471,17 +471,12 @@ impl Claude {
                 );
                 {
                     let _stage = crate::send_timing::stage("claudePersistConversationMs");
-                    self.change(|saved| {
-                        // CLI 可在网页切换模型期间继续产生消息；只更新设置，不能用旧快照覆盖实时历史。
-                        let current = saved
-                            .conversations
-                            .get_mut(id)
-                            .context("Claude 会话不存在")?;
-                        current.model = c.model;
-                        current.effort = c.effort;
-                        current.permission_mode = c.permission_mode;
-                        Ok(())
-                    })
+                    self.persist_conversation_model_settings(
+                        id,
+                        c.model,
+                        c.effort,
+                        c.permission_mode,
+                    )
                     .await?;
                 }
                 self.start_turn(id, &process, content, payload, authorization)
@@ -937,5 +932,28 @@ impl Claude {
             "appliesTo":if pending {"whenReady"} else {"immediate"}});
         self.publish(json!({"method":"thread/settings/updated","params":result}));
         Ok(result)
+    }
+
+    /// 将生效后的模型、思考深度与权限模式回写至会话存储。
+    ///
+    /// CLI 可在网页切换模型期间继续产生消息；只更新设置字段，不能用旧快照覆盖实时历史。
+    pub(super) async fn persist_conversation_model_settings(
+        &self,
+        id: &str,
+        model: String,
+        effort: String,
+        permission_mode: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.change(|saved| {
+            let current = saved
+                .conversations
+                .get_mut(id)
+                .context("Claude 会话不存在")?;
+            current.model = model;
+            current.effort = effort;
+            current.permission_mode = permission_mode;
+            Ok(())
+        })
+        .await
     }
 }

@@ -1,9 +1,12 @@
 id: rust-lock-session-store-turn-store
 valid:
-  - 'use elves_session_store::collapse_whitespace_text;'
+  - 'use elves_session_store::{collapse_whitespace_text, empty_turn_window};'
   - 'fn preview(raw: &str) -> String { elves_session_store::collapse_whitespace_text(raw) }'
+  - 'fn empty(id: &str) -> TurnWindow { elves_session_store::empty_turn_window(id, 0) }'
   - 'fn collapse_whitespace_text_for_test() {}'
 invalid:
   - 'fn collapse_whitespace_text(text: &str) -> String { String::new() }'
   - 'pub(super) fn collapse_whitespace_text(text: &str) -> String { text.to_owned() }'
   - 'impl Store { fn collapse_whitespace_text(&self, text: &str) -> String { text.to_owned() } }'
+  - 'fn empty_turn_window(session_id: &str, total_turns: usize) -> TurnWindow { todo!() }'
+  - 'fn empty_window(session_id: &str, total_turns: usize) -> TurnWindow { todo!() }'

@@ -492,38 +492,15 @@ impl Antigravity {
                 {
                     return false;
                 }
-                let need_tail =
-                    c.passive_wakeup.last_known_tail.is_none() && !c.active() && !c.compacting();
-                let need_clear_rewind = c
-                    .rewound_transcript_len
-                    .is_some_and(|rewound_len| large_len > rewound_len)
-                    && !c.active()
-                    && !c.compacting();
-                if need_tail || need_clear_rewind {
-                    let tail_snap = if need_tail {
-                        Some(
-                            tokio::task::spawn_blocking(move || {
-                                local_store::read_local_transcript_tail_snapshot(
-                                    &gemini_root,
-                                    &native_id,
-                                )
-                            })
-                            .await
-                            .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown()),
-                        )
-                    } else {
-                        None
-                    };
-                    let mut saved = self.saved.lock().await;
-                    if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
-                        conv.can_accept_runtime_write()
-                            && !conv.active()
-                            && !conv.compacting()
-                            && conv.native_id == c.native_id
-                            && conv.edit_history_head == c.edit_history_head
-                            && conv.rewound_transcript_len == c.rewound_transcript_len
-                            && self.current_passive_settle_gen(id) == start_settle_gen
-                    }) {
+                self.refresh_tail_and_clear_rewind_without_full_read(
+                    id,
+                    &c,
+                    gemini_root,
+                    native_id,
+                    large_len,
+                    start_settle_gen,
+                    false,
+                    |conv, tail_snap| {
                         if let Some(snap) = tail_snap
                             && conv.passive_wakeup.last_known_tail.is_none()
                         {
@@ -534,16 +511,9 @@ impl Antigravity {
                             conv.passive_wakeup
                                 .record_observed_tail(&snap, prev_canonical, None);
                         }
-                        if conv
-                            .rewound_transcript_len
-                            .is_some_and(|rewound_len| large_len > rewound_len)
-                        {
-                            conv.rewound_transcript_len = None;
-                            // 仅清除元数据水位，未改动正文，不重写侧文件。
-                            let _ = self.persist_locked(&mut saved, None).await;
-                        }
-                    }
-                }
+                    },
+                )
+                .await;
             } else if confirmed_absent {
                 // 仅在严格核实 `gemini_root` 可达、非符号链接且确无转录文件时置位，
                 // 杜绝 WSL 停机/9P 瞬时不可达将已有历史会话误判为无转录并放行旧 DONE。
@@ -583,40 +553,15 @@ impl Antigravity {
             // 或 `transcript_full.jsonl` 先落盘而 `transcript.jsonl` 随后补全）时执行 O(1) 有界尾读，
             // 同时若 `canonical_len` 已严格越过 `/rewind` 水位则一并清零 `rewound_transcript_len`，
             // 并校验 `passive_settle_gen` 防并发被动唤醒 TOCTOU。
-            let need_tail =
-                c.passive_wakeup.last_known_tail.is_none() && !c.active() && !c.compacting();
-            let need_clear_rewind = c
-                .rewound_transcript_len
-                .is_some_and(|rewound_len| canonical_len > rewound_len)
-                && !c.active()
-                && !c.compacting();
-            if need_tail || need_clear_rewind {
-                let tail_snap = if need_tail {
-                    Some(
-                        tokio::task::spawn_blocking(move || {
-                            local_store::read_local_transcript_tail_snapshot(
-                                &gemini_root,
-                                &native_id,
-                            )
-                        })
-                        .await
-                        .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown()),
-                    )
-                } else {
-                    None
-                };
-                let mut saved = self.saved.lock().await;
-                if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
-                    conv.can_accept_runtime_write()
-                        && !conv.active()
-                        && !conv.compacting()
-                        && conv.native_id == c.native_id
-                        && conv.edit_history_head == c.edit_history_head
-                        && conv.rewound_transcript_len == c.rewound_transcript_len
-                        && conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
-                        && conv.local_transcript_len == c.local_transcript_len
-                        && self.current_passive_settle_gen(id) == start_settle_gen
-                }) {
+            self.refresh_tail_and_clear_rewind_without_full_read(
+                id,
+                &c,
+                gemini_root,
+                native_id,
+                canonical_len,
+                start_settle_gen,
+                true,
+                |conv, tail_snap| {
                     conv.passive_wakeup.confirmed_no_transcript_on_disk = false;
                     if let Some(tail_snap) = tail_snap
                         && conv.passive_wakeup.last_known_tail.is_none()
@@ -633,16 +578,9 @@ impl Antigravity {
                             conv.passive_wakeup.last_canonical_watermark = None;
                         }
                     }
-                    if conv
-                        .rewound_transcript_len
-                        .is_some_and(|rewound_len| canonical_len > rewound_len)
-                    {
-                        conv.rewound_transcript_len = None;
-                        // 仅清除元数据水位，未改动正文，不重写侧文件。
-                        let _ = self.persist_locked(&mut saved, None).await;
-                    }
-                }
-            }
+                },
+            )
+            .await;
             return false;
         }
         // 读盘前捕获当前空闲旧 ACP runtime 指针：只有磁盘确有外部新增且 persist_locked 成功时，
@@ -1689,5 +1627,182 @@ impl Antigravity {
         .await
         .ok()
         .flatten()
+    }
+
+    /// 在跳过全量重读的同步路径（超大转录文件或本地水位未变）上，按需执行 O(1) 有界尾读并清理已越过的 `/rewind` 水位。
+    ///
+    /// - `require_transcript_watermark_unchanged`：是否要求持锁后 `local_transcript_mtime_ms` / `local_transcript_len` 仍与快照一致；
+    /// - `apply_tail_snapshot`：持 `saved` 锁并通过全部 TOCTOU 校验后执行的尾快照处理闭包。
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_tail_and_clear_rewind_without_full_read<F>(
+        &self,
+        id: &str,
+        c: &Conversation,
+        gemini_root: PathBuf,
+        native_id: String,
+        observed_len: u64,
+        start_settle_gen: u64,
+        require_transcript_watermark_unchanged: bool,
+        apply_tail_snapshot: F,
+    ) where
+        F: FnOnce(&mut Conversation, Option<local_store::TranscriptTailSnapshot>),
+    {
+        let need_tail =
+            c.passive_wakeup.last_known_tail.is_none() && !c.active() && !c.compacting();
+        let need_clear_rewind = c
+            .rewound_transcript_len
+            .is_some_and(|rewound_len| observed_len > rewound_len)
+            && !c.active()
+            && !c.compacting();
+        if !(need_tail || need_clear_rewind) {
+            return;
+        }
+        let tail_snap = if need_tail {
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    local_store::read_local_transcript_tail_snapshot(&gemini_root, &native_id)
+                })
+                .await
+                .unwrap_or_else(|_| local_store::TranscriptTailSnapshot::unknown()),
+            )
+        } else {
+            None
+        };
+        let mut saved = self.saved.lock().await;
+        if let Some(conv) = saved.conversations.get_mut(id).filter(|conv| {
+            conv.can_accept_runtime_write()
+                && !conv.active()
+                && !conv.compacting()
+                && conv.native_id == c.native_id
+                && conv.edit_history_head == c.edit_history_head
+                && conv.rewound_transcript_len == c.rewound_transcript_len
+                && (!require_transcript_watermark_unchanged
+                    || (conv.local_transcript_mtime_ms == c.local_transcript_mtime_ms
+                        && conv.local_transcript_len == c.local_transcript_len))
+                && self.current_passive_settle_gen(id) == start_settle_gen
+        }) {
+            apply_tail_snapshot(conv, tail_snap);
+            if conv
+                .rewound_transcript_len
+                .is_some_and(|rewound_len| observed_len > rewound_len)
+            {
+                conv.rewound_transcript_len = None;
+                // 仅清除元数据水位，未改动正文，不重写侧文件。
+                let _ = self.persist_locked(&mut saved, None).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_tail_and_clear_rewind_without_full_read_handles_watermark_and_callback_modes()
+    {
+        struct Case {
+            name: &'static str,
+            require_watermark_unchanged: bool,
+            mutate_watermark_before_call: bool,
+            rewound_len: Option<u64>,
+            observed_len: u64,
+            expect_callback: bool,
+            expect_rewound_after: Option<u64>,
+        }
+
+        let cases = [
+            Case {
+                name: "large_file_allows_watermark_drift_and_clears_rewind",
+                require_watermark_unchanged: false,
+                mutate_watermark_before_call: true,
+                rewound_len: Some(100),
+                observed_len: 200,
+                expect_callback: true,
+                expect_rewound_after: None,
+            },
+            Case {
+                name: "not_needs_read_matching_watermark_runs_callback_and_clears_rewind",
+                require_watermark_unchanged: true,
+                mutate_watermark_before_call: false,
+                rewound_len: Some(100),
+                observed_len: 200,
+                expect_callback: true,
+                expect_rewound_after: None,
+            },
+            Case {
+                name: "not_needs_read_drifted_watermark_skips_callback_and_keeps_rewind",
+                require_watermark_unchanged: true,
+                mutate_watermark_before_call: true,
+                rewound_len: Some(100),
+                observed_len: 200,
+                expect_callback: false,
+                expect_rewound_after: Some(100),
+            },
+            Case {
+                name: "skip_when_tail_known_and_rewind_not_exceeded",
+                require_watermark_unchanged: false,
+                mutate_watermark_before_call: false,
+                rewound_len: Some(300),
+                observed_len: 200,
+                expect_callback: false,
+                expect_rewound_after: Some(300),
+            },
+        ];
+
+        for case in cases {
+            let (dir, ag, _auth, _rt) = super::super::tests::audit_fixture("", false, true).await;
+            let tid = ag
+                .saved
+                .lock()
+                .await
+                .conversations
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let snapshot = {
+                let mut saved = ag.saved.lock().await;
+                let conv = saved.conversations.get_mut(&tid).unwrap();
+                conv.local_transcript_mtime_ms = 1000;
+                conv.local_transcript_len = 150;
+                conv.rewound_transcript_len = case.rewound_len;
+                if case.name == "skip_when_tail_known_and_rewind_not_exceeded" {
+                    conv.passive_wakeup.last_known_tail =
+                        Some(local_store::TranscriptTailSnapshot::unknown().cursor());
+                } else {
+                    conv.passive_wakeup.last_known_tail = None;
+                }
+                conv.clone()
+            };
+            if case.mutate_watermark_before_call {
+                let mut saved = ag.saved.lock().await;
+                let conv = saved.conversations.get_mut(&tid).unwrap();
+                conv.local_transcript_len = 999;
+            }
+            let start_gen = ag.current_passive_settle_gen(&tid);
+            let mut called = false;
+            ag.refresh_tail_and_clear_rewind_without_full_read(
+                &tid,
+                &snapshot,
+                dir.path().to_path_buf(),
+                snapshot.native_id.clone(),
+                case.observed_len,
+                start_gen,
+                case.require_watermark_unchanged,
+                |conv, _tail_snap| {
+                    called = true;
+                    conv.passive_wakeup.confirmed_no_transcript_on_disk = false;
+                },
+            )
+            .await;
+            assert_eq!(called, case.expect_callback, "{}", case.name);
+            let after = ag.conversation(&tid).await.unwrap();
+            assert_eq!(
+                after.rewound_transcript_len, case.expect_rewound_after,
+                "{}",
+                case.name
+            );
+        }
     }
 }

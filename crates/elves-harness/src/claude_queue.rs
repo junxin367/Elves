@@ -1474,17 +1474,8 @@ impl Claude {
                 &c.effort,
                 c.permission_mode.as_deref(),
             );
-            self.change(|saved| {
-                let current = saved
-                    .conversations
-                    .get_mut(id)
-                    .context("Claude 会话不存在")?;
-                current.model = c.model;
-                current.effort = c.effort;
-                current.permission_mode = c.permission_mode;
-                Ok(())
-            })
-            .await?;
+            self.persist_conversation_model_settings(id, c.model, c.effort, c.permission_mode)
+                .await?;
             if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
                 controller
                     .tunnel
