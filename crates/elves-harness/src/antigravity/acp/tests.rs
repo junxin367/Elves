@@ -1094,19 +1094,14 @@ rl.on('line', (line) => {
     );
 
     // 2) respond 必须刷新所属会话的 last_activity_ms 并清除待答表单。
-    client
-        .request_with_timeout(
-            "fixture/elicit",
-            json!({ "sessionId": "s-1", "rpcId": "e-1" }),
-            Some(Duration::from_secs(2)),
-        )
-        .await
-        .unwrap();
-    let _req = tokio::time::timeout(Duration::from_secs(2), s1.channels.requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(client.session_has_pending_elicitation("s-1"));
+    trigger_test_elicitation(
+        &client,
+        &mut s1,
+        "s-1",
+        json!("e-1"),
+        "elicit_before_respond",
+    )
+    .await;
     s1.last_activity_ms.store(1_000, Ordering::Release);
     client
         .respond(
@@ -1648,35 +1643,41 @@ async fn session_open_dispatches_load_and_resume_methods() {
     client.close().await;
 }
 
+async fn trigger_test_elicitation(
+    client: &AcpClient,
+    session: &mut AttachedSession,
+    session_id: &str,
+    rpc_id: Value,
+    label: &str,
+) {
+    client
+        .request_with_timeout(
+            "fixture/elicit",
+            json!({ "sessionId": session_id, "rpcId": rpc_id }),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+    let _req = tokio::time::timeout(Duration::from_secs(2), session.channels.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        client.session_has_pending_elicitation(session_id),
+        "{label}"
+    );
+}
+
 #[tokio::test]
 async fn acp_respond_writes_result_and_error_frames_and_clears_elicitation() {
-    let client = spawn_node_multiplexed_script(
-        r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-let lastReply = null;
-rl.on('line', (line) => {
-  let q; try { q = JSON.parse(line); } catch { return; }
-  if (!q.method) {
-    lastReply = q;
-    return;
-  }
-  if (q.method === 'fixture/elicit') {
-    console.log(JSON.stringify({
-      jsonrpc: '2.0',
-      id: q.params.rpcId,
-      method: 'elicitation/create',
-      params: { sessionId: q.params.sessionId, mode: 'form', message: 'q', requestedSchema: { type: 'object', properties: {} } }
-    }));
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
-    return;
-  }
-  if (q.method === 'fixture/last_reply') {
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: lastReply }));
-    return;
-  }
-  console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));
-});
-"#,
+    let client = spawn_node_jsonrpc_line_handler(
+        "if (!q.method) { globalThis.__lastReply = q; return; }\n\
+         if (q.method === 'fixture/elicit') {\n\
+           console.log(JSON.stringify({ jsonrpc: '2.0', id: q.params.rpcId, method: 'elicitation/create', params: { sessionId: q.params.sessionId, mode: 'form', message: 'q', requestedSchema: { type: 'object', properties: {} } } }));\n\
+           console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} })); return;\n\
+         }\n\
+         if (q.method === 'fixture/last_reply') { console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: globalThis.__lastReply ?? null })); return; }\n\
+         console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: {} }));",
     )
     .await;
     let mut s1 = client.attach_session("s-1");
@@ -1703,19 +1704,7 @@ rl.on('line', (line) => {
         ),
     ];
     for (name, rpc_id, outcome, expected_frame) in cases {
-        client
-            .request_with_timeout(
-                "fixture/elicit",
-                json!({ "sessionId": "s-1", "rpcId": rpc_id }),
-                Some(Duration::from_secs(2)),
-            )
-            .await
-            .unwrap();
-        let _req = tokio::time::timeout(Duration::from_secs(2), s1.channels.requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(client.session_has_pending_elicitation("s-1"), "{name}");
+        trigger_test_elicitation(&client, &mut s1, "s-1", rpc_id.clone(), name).await;
         client.respond(rpc_id, outcome).await.unwrap();
         assert!(!client.session_has_pending_elicitation("s-1"), "{name}");
         let observed = client
@@ -1730,19 +1719,7 @@ rl.on('line', (line) => {
     }
 
     // 写入失败时必须保留待答表单门禁，不得提前清除 elicitation。
-    client
-        .request_with_timeout(
-            "fixture/elicit",
-            json!({ "sessionId": "s-1", "rpcId": "e-closed" }),
-            Some(Duration::from_secs(2)),
-        )
-        .await
-        .unwrap();
-    let _req = tokio::time::timeout(Duration::from_secs(2), s1.channels.requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(client.session_has_pending_elicitation("s-1"));
+    trigger_test_elicitation(&client, &mut s1, "s-1", json!("e-closed"), "closed").await;
     client.mark_writer_broken();
     assert!(
         client
