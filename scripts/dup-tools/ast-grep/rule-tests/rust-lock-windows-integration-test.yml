@@ -8,3 +8,5 @@ invalid:
   - 'pub fn wide_null(s: &str) -> Vec<u16> { Vec::new() }'
   - 'fn outer() { fn wide_null(s: &str) -> Vec<u16> { Vec::new() } }'
   - 'fn attach_process_job(raw: std::os::windows::io::RawHandle, terminate_on_drop: bool) -> anyhow::Result<ProcessJob> { todo!() }'
+  - 'fn terminate_process_verified(process_id: u32, expected_created: Option<u64>) -> bool { false }'
+  - 'fn terminate_same_process(process_id: u32, created: u64) -> bool { false }'

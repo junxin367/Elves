@@ -1596,40 +1596,6 @@ pub(crate) fn has_configured_claude_env_in(
 
 // ------------------------------------------------------------------ Win32 进程树辅助
 
-#[cfg(windows)]
-fn terminate_process_verified(process_id: u32, expected_created: Option<u64>) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        TerminateProcess,
-    };
-
-    unsafe {
-        let Ok(handle) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            false,
-            process_id,
-        ) else {
-            return false;
-        };
-        let matched = match expected_created {
-            Some(created) => {
-                let mut start = FILETIME::default();
-                let mut end = FILETIME::default();
-                let mut kernel = FILETIME::default();
-                let mut user = FILETIME::default();
-                GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user).is_ok()
-                    && ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
-                        == created
-            }
-            None => true,
-        };
-        let terminated = matched && TerminateProcess(handle, 1).is_ok();
-        let _ = CloseHandle(handle);
-        terminated
-    }
-}
-
 /// 递归终止进程树（处理 npm `.cmd` 包装器产生的 `cmd.exe -> node.exe` 子树），
 /// 终止根进程前校验其创建时间，防止 PID 复用误杀无关进程。
 #[cfg(windows)]
@@ -1643,9 +1609,25 @@ pub(crate) fn terminate_process_tree(root: u32, expected_created: Option<u64>) {
     let descendants = elves_core::process::descendant_process_ids(root);
     for pid in descendants.into_iter().rev() {
         let created = elves_core::process::process_identity(pid).map(|(c, _)| c);
-        let _ = terminate_process_verified(pid, created);
+        let _ = elves_core::windows_integration::terminate_process_verified(
+            pid,
+            elves_core::windows_integration::TerminateVerifiedOptions {
+                expected_created: created,
+                exit_code: 1,
+                wait_timeout: None,
+                check_exit_code_before_terminate: false,
+            },
+        );
     }
-    let _ = terminate_process_verified(root, expected_created);
+    let _ = elves_core::windows_integration::terminate_process_verified(
+        root,
+        elves_core::windows_integration::TerminateVerifiedOptions {
+            expected_created,
+            exit_code: 1,
+            wait_timeout: None,
+            check_exit_code_before_terminate: false,
+        },
+    );
 }
 
 #[cfg(not(windows))]

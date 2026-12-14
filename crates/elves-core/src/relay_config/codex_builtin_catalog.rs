@@ -212,29 +212,6 @@ fn codex_executable_candidates(preferred: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-#[cfg(test)]
-fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> {
-    let executable_name = if cfg!(windows) { "codex.exe" } else { "codex" };
-    let mut candidates = vec![bin.join(executable_name)];
-    let Ok(entries) = std::fs::read_dir(bin) else {
-        return candidates;
-    };
-    let mut nested = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .map(|path| path.join(executable_name))
-        .filter(|path| path.is_file())
-        .collect::<Vec<_>>();
-    nested.sort_by(|left, right| {
-        crate::file_modified_time(right)
-            .cmp(&crate::file_modified_time(left))
-            .then_with(|| left.cmp(right))
-    });
-    candidates.extend(nested);
-    candidates
-}
-
 fn candidate_key(path: &Path) -> String {
     let key = path.to_string_lossy().to_string();
     if cfg!(windows) {
@@ -605,7 +582,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join(executable_name), b"nested").unwrap();
 
-        let candidates = codex_runtime_candidates_from_bin(temp.path());
+        let candidates = crate::cli_wrapper::codex_runtime_candidates_from_bin(temp.path());
         assert!(candidates.contains(&temp.path().join(executable_name)));
         assert!(candidates.contains(&nested.join(executable_name)));
     }

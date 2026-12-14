@@ -131,7 +131,17 @@ ConvertTo-Json -InputObject $rows -Compress
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if matching_mapping(&text, saved) && terminate_same_process(process.id, process.created) {
+        if matching_mapping(&text, saved)
+            && elves_core::windows_integration::terminate_process_verified(
+                process.id,
+                elves_core::windows_integration::TerminateVerifiedOptions {
+                    expected_created: Some(process.created),
+                    exit_code: 0,
+                    wait_timeout: None,
+                    check_exit_code_before_terminate: false,
+                },
+            ) == elves_core::windows_integration::TerminateVerifiedOutcome::Terminated
+        {
             released += 1;
         }
     }
@@ -163,34 +173,6 @@ fn config_argument(command: &str) -> Option<String> {
             return values[1].strip_prefix("--config=").map(str::to_owned);
         }
         None
-    }
-}
-
-#[cfg(windows)]
-fn terminate_same_process(id: u32, created: u64) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        TerminateProcess,
-    };
-    unsafe {
-        let Ok(handle) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            false,
-            id,
-        ) else {
-            return false;
-        };
-        let mut start = FILETIME::default();
-        let mut end = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        let matched = GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user).is_ok()
-            && ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
-                == created;
-        let terminated = matched && TerminateProcess(handle, 0).is_ok();
-        let _ = CloseHandle(handle);
-        terminated
     }
 }
 

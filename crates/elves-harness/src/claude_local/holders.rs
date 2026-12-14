@@ -13,7 +13,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use elves_core::process::{descendant_process_ids, process_identity};
+use elves_core::process::{
+    ChildWaitOutcome, descendant_process_ids, process_identity, wait_child_with_timeout,
+};
 use serde_json::{Value, json};
 
 use super::super::sdk::local_host::{CLAUDE_HOST_ARG, terminate_process_tree};
@@ -284,24 +286,16 @@ fn run_cli_stop_job(cli: &str, job: &str) -> bool {
     else {
         return false;
     };
-    let deadline = Instant::now() + RELEASE_STOP_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    if let Some(pid) = Some(child.id()) {
-                        terminate_process_tree(pid, None);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return false,
-        }
-    }
+    matches!(
+        wait_child_with_timeout(
+            &mut child,
+            RELEASE_STOP_TIMEOUT,
+            Duration::from_millis(50),
+            false,
+            |pid| terminate_process_tree(pid, None),
+        ),
+        ChildWaitOutcome::Exited(status) if status.success()
+    )
 }
 
 /// 结束仍持有该原生会话且不属于本程序的本机 CLI 进程。

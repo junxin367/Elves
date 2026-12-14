@@ -1,4 +1,4 @@
-# ARCH-R41：Codex CLI 版本解析与比较链唯一实现位于 crates/elves-core/src/cli_wrapper.rs。
+# ARCH-R41/R44：Codex CLI 版本解析比较链、候选统一排序与运行时目录扫描唯一实现位于 crates/elves-core/src/cli_wrapper.rs。
 id: rust-lock-cli-wrapper
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(parse_codex_cli_version|compare_codex_versions|compare_numeric_components|compare_prerelease|compare_version_identifiers)$
+    regex: ^(parse_codex_cli_version|compare_codex_versions|compare_numeric_components|compare_prerelease|compare_version_identifiers|compare_codex_candidate_order|compare_candidates|codex_runtime_candidates_from_bin)$

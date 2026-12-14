@@ -665,7 +665,17 @@ async fn discover_candidates() -> Vec<Candidate> {
     for (candidate, version) in candidates.iter_mut().zip(probed_versions) {
         candidate.version = version.ok().flatten();
     }
-    candidates.sort_by(compare_candidates);
+    candidates.sort_by(|left, right| {
+        crate::cli_wrapper::compare_codex_candidate_order(
+            left.version.as_ref(),
+            left.ordinal,
+            &left.path,
+            right.version.as_ref(),
+            right.ordinal,
+            &right.path,
+            || left.shell.cmp(&right.shell),
+        )
+    });
     candidates
 }
 
@@ -696,17 +706,6 @@ pub(crate) async fn selected_runtime() -> Option<SelectedCodexRuntime> {
             version,
         }
     })
-}
-
-fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
-    match (&left.version, &right.version) {
-        (Some(left), Some(right)) => crate::cli_wrapper::compare_codex_versions(right, left),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => left.ordinal.cmp(&right.ordinal),
-    }
-    .then_with(|| left.shell.cmp(&right.shell))
-    .then_with(|| left.path.cmp(&right.path))
 }
 
 pub(crate) fn normalize_model(model: &Value) -> Option<Value> {
@@ -1295,7 +1294,17 @@ mod tests {
                 ordinal: 1,
             },
         ];
-        candidates.sort_by(compare_candidates);
+        candidates.sort_by(|left, right| {
+            crate::cli_wrapper::compare_codex_candidate_order(
+                left.version.as_ref(),
+                left.ordinal,
+                &left.path,
+                right.version.as_ref(),
+                right.ordinal,
+                &right.path,
+                || left.shell.cmp(&right.shell),
+            )
+        });
         assert_eq!(candidates[0].path, PathBuf::from("codex-current.exe"));
     }
 
@@ -1428,7 +1437,17 @@ mod tests {
                 ordinal: 1,
             },
         ];
-        candidates.sort_by(compare_candidates);
+        candidates.sort_by(|left, right| {
+            crate::cli_wrapper::compare_codex_candidate_order(
+                left.version.as_ref(),
+                left.ordinal,
+                &left.path,
+                right.version.as_ref(),
+                right.ordinal,
+                &right.path,
+                || left.shell.cmp(&right.shell),
+            )
+        });
         assert!(!candidates[0].shell);
         assert_eq!(candidates[0].path, resolved);
     }

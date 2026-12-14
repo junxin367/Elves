@@ -17,8 +17,8 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, LPARAM,
-    MAX_PATH, RPC_E_CHANGED_MODE, STILL_ACTIVE, WAIT_OBJECT_0, WPARAM,
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_TIMEOUT, FILETIME, GetLastError, HANDLE, HWND,
+    LPARAM, MAX_PATH, RPC_E_CHANGED_MODE, STILL_ACTIVE, WAIT_OBJECT_0, WPARAM,
 };
 #[cfg(windows)]
 use windows::Win32::Security::{
@@ -48,10 +48,10 @@ use windows::Win32::System::Registry::{
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
     CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW,
-    GetExitCodeProcess, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    GetExitCodeProcess, GetProcessTimes, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
+    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Shell::{
@@ -732,6 +732,111 @@ pub fn terminate_process_status(process_id: u32) -> ProcessAccessStatus {
 #[cfg(windows)]
 pub fn terminate_process(process_id: u32) -> bool {
     terminate_process_status(process_id) == ProcessAccessStatus::Accessible
+}
+
+/// 经创建时间核验后终止 Windows 进程的选项配置。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminateVerifiedOptions {
+    /// 期望的进程创建时间（Win32 FILETIME 64 位值）；为 `None` 时跳过创建时间核验直接终止。
+    pub expected_created: Option<u64>,
+    /// 传给 `TerminateProcess` 的退出码。
+    pub exit_code: u32,
+    /// `TerminateProcess` 后是否经 `WaitForSingleObject` 同步等待内核完成进程退出；
+    /// 为 `Some(timeout)` 时在 `OpenProcess` 中附加 `PROCESS_SYNCHRONIZE` 权限。
+    pub wait_timeout: Option<Duration>,
+    /// 终止前是否先经 `GetExitCodeProcess` 判定目标进程是否已退出（`code != STILL_ACTIVE`）。
+    pub check_exit_code_before_terminate: bool,
+}
+
+/// 经创建时间核验后终止 Windows 进程的结果。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateVerifiedOutcome {
+    /// 已成功终止目标进程（若设置了 `wait_timeout`，则已等到内核退出信号）。
+    Terminated,
+    /// 目标进程在终止前已确认退出。
+    AlreadyGone,
+    /// 目标 PID 的创建时间与 `expected_created` 不匹配（PID 已复用，未执行终止）。
+    Mismatched,
+    /// 无法打开仍匹配的目标进程、无法读取创建时间、终止失败或等待退出超时。
+    Failed,
+}
+
+/// 在持有进程句柄期间核验创建时间（防 PID 复用）并终止指定 Windows 进程。
+///
+/// - 当 `options.wait_timeout` 为 `Some(timeout)` 时：Windows `TerminateProcess` 是异步的，
+///   且对已在退出中的进程可能返回 `ACCESS_DENIED`；经 `WaitForSingleObject` 等待内核完成退出
+///   并释放可执行文件句柄，避免升级 EBUSY 或后续 `alive()` 误报 409。
+/// - 当 `options.wait_timeout` 为 `None` 时：直接以 `TerminateProcess` 返回值判定 `Terminated` / `Failed`。
+#[cfg(windows)]
+pub fn terminate_process_verified(
+    process_id: u32,
+    options: TerminateVerifiedOptions,
+) -> TerminateVerifiedOutcome {
+    let mut access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+    if options.wait_timeout.is_some() {
+        access |= PROCESS_SYNCHRONIZE;
+    }
+    let handle = match unsafe { OpenProcess(access, false, process_id) } {
+        Ok(handle) if !handle.is_invalid() => handle,
+        _ => {
+            return match options.expected_created {
+                Some(expected) => match crate::process::process_identity(process_id) {
+                    Some((actual, _)) if actual == expected => TerminateVerifiedOutcome::Failed,
+                    Some(_) => TerminateVerifiedOutcome::Mismatched,
+                    None => TerminateVerifiedOutcome::AlreadyGone,
+                },
+                None => {
+                    if is_process_running(process_id) {
+                        TerminateVerifiedOutcome::Failed
+                    } else {
+                        TerminateVerifiedOutcome::AlreadyGone
+                    }
+                }
+            };
+        }
+    };
+    let _guard = HandleGuard(handle);
+    if let Some(expected) = options.expected_created {
+        let mut start = FILETIME::default();
+        let mut end = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if unsafe { GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user) }.is_err()
+        {
+            return TerminateVerifiedOutcome::Failed;
+        }
+        let actual = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+        if actual != expected {
+            return TerminateVerifiedOutcome::Mismatched;
+        }
+    }
+    if options.check_exit_code_before_terminate {
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code != STILL_ACTIVE.0 as u32
+        {
+            return TerminateVerifiedOutcome::AlreadyGone;
+        }
+    }
+    match options.wait_timeout {
+        Some(timeout) => {
+            let _ = unsafe { TerminateProcess(handle, options.exit_code) };
+            let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+            if unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 } {
+                TerminateVerifiedOutcome::Terminated
+            } else {
+                TerminateVerifiedOutcome::Failed
+            }
+        }
+        None => {
+            if unsafe { TerminateProcess(handle, options.exit_code) }.is_ok() {
+                TerminateVerifiedOutcome::Terminated
+            } else {
+                TerminateVerifiedOutcome::Failed
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2155,6 +2260,206 @@ mod tests {
                 let _ = child.wait();
             }
             assert!(exited, "{}: 子进程应在作业终结或释放后退出", case.name);
+        }
+    }
+
+    #[test]
+    fn terminate_process_verified_table() {
+        enum Mode {
+            SpawnMatch {
+                use_expected: bool,
+                exit_code: u32,
+                wait_timeout: Option<Duration>,
+                check_exit_code: bool,
+            },
+            SpawnMismatch,
+            SpawnAlreadyExitedCheckCode,
+            NonexistentPid {
+                with_expected: bool,
+            },
+        }
+
+        struct Case {
+            name: &'static str,
+            mode: Mode,
+            expected_outcome: TerminateVerifiedOutcome,
+        }
+
+        let cases = [
+            Case {
+                name: "frp_recovery_match_exit0_no_wait",
+                mode: Mode::SpawnMatch {
+                    use_expected: true,
+                    exit_code: 0,
+                    wait_timeout: None,
+                    check_exit_code: false,
+                },
+                expected_outcome: TerminateVerifiedOutcome::Terminated,
+            },
+            Case {
+                name: "local_host_no_expected_exit1_no_wait",
+                mode: Mode::SpawnMatch {
+                    use_expected: false,
+                    exit_code: 1,
+                    wait_timeout: None,
+                    check_exit_code: false,
+                },
+                expected_outcome: TerminateVerifiedOutcome::Terminated,
+            },
+            Case {
+                name: "codex_server_match_exit0_wait_and_check",
+                mode: Mode::SpawnMatch {
+                    use_expected: true,
+                    exit_code: 0,
+                    wait_timeout: Some(Duration::from_secs(5)),
+                    check_exit_code: true,
+                },
+                expected_outcome: TerminateVerifiedOutcome::Terminated,
+            },
+            Case {
+                name: "mismatched_creation_time_keeps_child_alive",
+                mode: Mode::SpawnMismatch,
+                expected_outcome: TerminateVerifiedOutcome::Mismatched,
+            },
+            Case {
+                name: "already_exited_handle_returns_already_gone",
+                mode: Mode::SpawnAlreadyExitedCheckCode,
+                expected_outcome: TerminateVerifiedOutcome::AlreadyGone,
+            },
+            Case {
+                name: "nonexistent_pid_with_expected_returns_already_gone",
+                mode: Mode::NonexistentPid {
+                    with_expected: true,
+                },
+                expected_outcome: TerminateVerifiedOutcome::AlreadyGone,
+            },
+            Case {
+                name: "nonexistent_pid_without_expected_returns_already_gone",
+                mode: Mode::NonexistentPid {
+                    with_expected: false,
+                },
+                expected_outcome: TerminateVerifiedOutcome::AlreadyGone,
+            },
+        ];
+
+        for case in cases {
+            match case.mode {
+                Mode::SpawnMatch {
+                    use_expected,
+                    exit_code,
+                    wait_timeout,
+                    check_exit_code,
+                } => {
+                    let mut child = crate::process::hidden_command("ping")
+                        .args(["-n", "30", "127.0.0.1"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("启动测试子进程失败");
+                    let pid = child.id();
+                    let created = crate::process::process_identity(pid)
+                        .expect("应能读取测试子进程创建时间")
+                        .0;
+                    let outcome = terminate_process_verified(
+                        pid,
+                        TerminateVerifiedOptions {
+                            expected_created: use_expected.then_some(created),
+                            exit_code,
+                            wait_timeout,
+                            check_exit_code_before_terminate: check_exit_code,
+                        },
+                    );
+                    assert_eq!(outcome, case.expected_outcome, "{}", case.name);
+                    let status = child.wait().expect("回收测试子进程失败");
+                    assert_eq!(status.code(), Some(exit_code as i32), "{}", case.name);
+                }
+                Mode::SpawnMismatch => {
+                    let mut child = crate::process::hidden_command("ping")
+                        .args(["-n", "30", "127.0.0.1"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("启动测试子进程失败");
+                    let pid = child.id();
+                    let created = crate::process::process_identity(pid)
+                        .expect("应能读取测试子进程创建时间")
+                        .0;
+                    let outcome = terminate_process_verified(
+                        pid,
+                        TerminateVerifiedOptions {
+                            expected_created: Some(created.wrapping_add(1)),
+                            exit_code: 0,
+                            wait_timeout: Some(Duration::from_secs(1)),
+                            check_exit_code_before_terminate: true,
+                        },
+                    );
+                    assert_eq!(outcome, case.expected_outcome, "{}", case.name);
+                    assert!(
+                        child.try_wait().expect("查询子进程状态失败").is_none(),
+                        "{}: 创建时间不匹配时不得终止进程",
+                        case.name
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                Mode::SpawnAlreadyExitedCheckCode => {
+                    let mut child = crate::process::hidden_command("cmd")
+                        .args(["/C", "exit", "0"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("启动短命子进程失败");
+                    let pid = child.id();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // child 尚未 drop，进程内核对象仍在但退出码非 STILL_ACTIVE，触发检查分支。
+                    let handle =
+                        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+                    let expected_created = handle.ok().and_then(|h| {
+                        let _g = HandleGuard(h);
+                        let mut s = FILETIME::default();
+                        let mut e = FILETIME::default();
+                        let mut k = FILETIME::default();
+                        let mut u = FILETIME::default();
+                        unsafe { GetProcessTimes(h, &mut s, &mut e, &mut k, &mut u) }
+                            .ok()
+                            .map(|_| {
+                                (u64::from(s.dwHighDateTime) << 32) | u64::from(s.dwLowDateTime)
+                            })
+                    });
+                    let outcome = terminate_process_verified(
+                        pid,
+                        TerminateVerifiedOptions {
+                            expected_created,
+                            exit_code: 0,
+                            wait_timeout: Some(Duration::from_secs(1)),
+                            check_exit_code_before_terminate: true,
+                        },
+                    );
+                    assert_eq!(outcome, case.expected_outcome, "{}", case.name);
+                    drop(child);
+                }
+                Mode::NonexistentPid { with_expected } => {
+                    let outcome = terminate_process_verified(
+                        u32::MAX - 3,
+                        TerminateVerifiedOptions {
+                            expected_created: with_expected.then_some(12345),
+                            exit_code: 0,
+                            wait_timeout: None,
+                            check_exit_code_before_terminate: false,
+                        },
+                    );
+                    assert_eq!(outcome, case.expected_outcome, "{}", case.name);
+                }
+            }
         }
     }
 }

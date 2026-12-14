@@ -190,3 +190,152 @@ pub fn descendant_process_ids(root: u32) -> Vec<u32> {
 pub fn descendant_process_ids(_root: u32) -> Vec<u32> {
     Vec::new()
 }
+
+/// 同步轮询等待 `std::process::Child` 退出的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildWaitOutcome {
+    /// 子进程在超时前退出并已回收。
+    Exited(std::process::ExitStatus),
+    /// 等待超时，已执行 `on_timeout` 清理回调并强制终止、回收子进程。
+    TimedOut,
+    /// `try_wait()` 返回错误（按 `kill_on_try_wait_error` 决定是否先执行清理并强杀回收）。
+    WaitError,
+}
+
+/// 同步轮询等待 `std::process::Child` 在指定时限内退出；超时后先调用 `on_timeout(pid)` 清理回调
+/// （例如终止后代进程树），再调用 `kill()` 与 `wait()` 回收子进程。
+pub fn wait_child_with_timeout<F>(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    kill_on_try_wait_error: bool,
+    mut on_timeout: F,
+) -> ChildWaitOutcome
+where
+    F: FnMut(u32),
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return ChildWaitOutcome::Exited(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(poll_interval);
+            }
+            Ok(None) => {
+                on_timeout(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return ChildWaitOutcome::TimedOut;
+            }
+            Err(_) => {
+                if kill_on_try_wait_error {
+                    on_timeout(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return ChildWaitOutcome::WaitError;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_child_with_timeout_table() {
+        struct Case {
+            name: &'static str,
+            program: &'static str,
+            args: &'static [&'static str],
+            timeout: Duration,
+            poll_interval: Duration,
+            kill_on_try_wait_error: bool,
+            expect_timed_out: bool,
+            expect_exit_code: Option<i32>,
+        }
+
+        let cases = [
+            Case {
+                name: "quick_exit_success_20ms_poll",
+                program: "cmd",
+                args: &["/C", "exit", "0"],
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(20),
+                kill_on_try_wait_error: true,
+                expect_timed_out: false,
+                expect_exit_code: Some(0),
+            },
+            Case {
+                name: "quick_exit_nonzero_50ms_poll",
+                program: "cmd",
+                args: &["/C", "exit", "7"],
+                timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(50),
+                kill_on_try_wait_error: false,
+                expect_timed_out: false,
+                expect_exit_code: Some(7),
+            },
+            Case {
+                name: "timeout_triggers_callback_and_kills_20ms",
+                program: "ping",
+                args: &["-n", "30", "127.0.0.1"],
+                timeout: Duration::from_millis(80),
+                poll_interval: Duration::from_millis(20),
+                kill_on_try_wait_error: true,
+                expect_timed_out: true,
+                expect_exit_code: None,
+            },
+            Case {
+                name: "timeout_triggers_callback_and_kills_50ms",
+                program: "ping",
+                args: &["-n", "30", "127.0.0.1"],
+                timeout: Duration::from_millis(80),
+                poll_interval: Duration::from_millis(50),
+                kill_on_try_wait_error: false,
+                expect_timed_out: true,
+                expect_exit_code: None,
+            },
+        ];
+
+        for case in cases {
+            let mut child = hidden_command(case.program)
+                .args(case.args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("启动测试子进程失败");
+            let expected_pid = child.id();
+            let mut callback_pids = Vec::new();
+            let outcome = wait_child_with_timeout(
+                &mut child,
+                case.timeout,
+                case.poll_interval,
+                case.kill_on_try_wait_error,
+                |pid| callback_pids.push(pid),
+            );
+            if case.expect_timed_out {
+                assert_eq!(outcome, ChildWaitOutcome::TimedOut, "{}", case.name);
+                assert_eq!(callback_pids, vec![expected_pid], "{}", case.name);
+                assert!(
+                    child.try_wait().expect("回收后应已退出").is_some(),
+                    "{}: 超时后子进程必须已终止并回收",
+                    case.name
+                );
+            } else {
+                match outcome {
+                    ChildWaitOutcome::Exited(status) => {
+                        assert_eq!(status.code(), case.expect_exit_code, "{}", case.name);
+                    }
+                    other => panic!("{}: 预期 Exited，实际 {:?}", case.name, other),
+                }
+                assert!(callback_pids.is_empty(), "{}", case.name);
+            }
+        }
+    }
+}

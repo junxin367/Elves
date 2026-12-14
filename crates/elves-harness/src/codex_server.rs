@@ -356,8 +356,22 @@ pub(crate) fn stop(server: &PrivateServer) -> anyhow::Result<()> {
         if elves_core::process::process_identity(server.process_id)
             .is_some_and(|(created, _)| created == server.process_created)
         {
+            let outcome = elves_core::windows_integration::terminate_process_verified(
+                server.process_id,
+                elves_core::windows_integration::TerminateVerifiedOptions {
+                    expected_created: Some(server.process_created),
+                    exit_code: 0,
+                    wait_timeout: Some(Duration::from_millis(5000)),
+                    check_exit_code_before_terminate: true,
+                },
+            );
             anyhow::ensure!(
-                terminate_same_process(server.process_id, server.process_created),
+                matches!(
+                    outcome,
+                    elves_core::windows_integration::TerminateVerifiedOutcome::Terminated
+                        | elves_core::windows_integration::TerminateVerifiedOutcome::AlreadyGone
+                        | elves_core::windows_integration::TerminateVerifiedOutcome::Mismatched
+                ),
                 "无法停止 Elves 私有 Codex 服务（进程 {}）",
                 server.process_id
             );
@@ -760,57 +774,6 @@ fn stderr_tail(codex_home: &Path) -> String {
             .into_iter()
             .rev()
             .collect()
-    }
-}
-
-#[cfg(windows)]
-fn terminate_same_process(process_id: u32, created: u64) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-    };
-    const STILL_ACTIVE: u32 = 259;
-    const TERMINATE_WAIT_MS: u32 = 5000;
-    unsafe {
-        let Ok(handle) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-            false,
-            process_id,
-        ) else {
-            // 进程已在 OpenProcess 前退出或 PID 被复用为其他进程时视为已停止。
-            return !elves_core::process::process_identity(process_id)
-                .is_some_and(|(c, _)| c == created);
-        };
-        let mut start = FILETIME::default();
-        let mut end = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        let got_times =
-            GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user).is_ok();
-        let matched = got_times
-            && ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
-                == created;
-        let stopped = if !got_times {
-            false
-        } else if !matched {
-            // PID 已被新进程复用，原目标进程已不在，不误杀新进程。
-            true
-        } else {
-            let mut code = 0u32;
-            let already_exited =
-                GetExitCodeProcess(handle, &mut code).is_ok() && code != STILL_ACTIVE;
-            if already_exited {
-                true
-            } else {
-                // Windows TerminateProcess 是异步的，且对已在退出中的进程可能返回 ACCESS_DENIED；
-                // 经 WaitForSingleObject 等待内核完成退出并释放可执行文件句柄，避免升级 EBUSY 或后续 alive() 误报 409。
-                let _ = TerminateProcess(handle, 0);
-                WaitForSingleObject(handle, TERMINATE_WAIT_MS) == WAIT_OBJECT_0
-            }
-        };
-        let _ = CloseHandle(handle);
-        stopped
     }
 }
 

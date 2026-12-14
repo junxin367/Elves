@@ -9,3 +9,4 @@ invalid:
   - 'fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() }'
   - 'pub(crate) fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() }'
   - 'fn outer() { fn descendant_process_ids(root: u32) -> Vec<u32> { Vec::new() } }'
+  - 'fn wait_child_with_timeout(child: &mut std::process::Child) -> bool { false }'

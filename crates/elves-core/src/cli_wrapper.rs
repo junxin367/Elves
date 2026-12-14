@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -258,25 +258,21 @@ fn probe_codex_cli_version_with_timeout(
         let mut bytes = Vec::new();
         stderr.read_to_end(&mut bytes).map(|_| bytes)
     });
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                timed_out = true;
-                let _ = child.kill();
-                break child.wait().ok()?;
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    let outcome = crate::process::wait_child_with_timeout(
+        &mut child,
+        timeout,
+        Duration::from_millis(20),
+        true,
+        |_| {},
+    );
+    let status = match outcome {
+        crate::process::ChildWaitOutcome::Exited(status) => status,
+        crate::process::ChildWaitOutcome::TimedOut => {
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return None;
         }
+        crate::process::ChildWaitOutcome::WaitError => return None,
     };
     let stdout = stdout_reader.join().ok()?.ok()?;
     let stderr = stderr_reader.join().ok()?.ok()?;
@@ -285,9 +281,6 @@ fn probe_codex_cli_version_with_timeout(
         stdout,
         stderr,
     };
-    if timed_out {
-        return None;
-    }
     if !output.status.success()
         || output.stdout.len().saturating_add(output.stderr.len()) > MAX_VERSION_BYTES
     {
@@ -395,6 +388,29 @@ fn compare_version_identifiers(left: &VersionIdentifier, right: &VersionIdentifi
     }
 }
 
+/// 按统一优先级比较两个 Codex CLI 候选：
+/// 1. 有版本优先于无版本；双有版本按版本号降序；双无版本按发现序号升序。
+/// 2. 主序相同时执行调用方传入的次级比较器（如按修改时间降序，或原生可执行文件优先于脚本包装器）。
+/// 3. 仍相同时按路径字典序升序兜底。
+pub fn compare_codex_candidate_order(
+    left_version: Option<&CodexCliVersion>,
+    left_ordinal: usize,
+    left_path: &Path,
+    right_version: Option<&CodexCliVersion>,
+    right_ordinal: usize,
+    right_path: &Path,
+    secondary_tie_breaker: impl FnOnce() -> Ordering,
+) -> Ordering {
+    match (left_version, right_version) {
+        (Some(left), Some(right)) => compare_codex_versions(right, left),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left_ordinal.cmp(&right_ordinal),
+    }
+    .then_with(secondary_tie_breaker)
+    .then_with(|| left_path.cmp(right_path))
+}
+
 fn sort_codex_paths(paths: &mut Vec<PathBuf>) {
     let mut ranked = paths
         .drain(..)
@@ -405,17 +421,15 @@ fn sort_codex_paths(paths: &mut Vec<PathBuf>) {
         })
         .collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
-        match (&left.1, &right.1) {
-            (Some(left), Some(right)) => compare_codex_versions(right, left),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => left.2.cmp(&right.2),
-        }
-        .then_with(|| {
-            crate::file_modified_time(&right.0)
-                .cmp(&crate::file_modified_time(&left.0))
-                .then_with(|| left.0.cmp(&right.0))
-        })
+        compare_codex_candidate_order(
+            left.1.as_ref(),
+            left.2,
+            &left.0,
+            right.1.as_ref(),
+            right.2,
+            &right.0,
+            || crate::file_modified_time(&right.0).cmp(&crate::file_modified_time(&left.0)),
+        )
     });
     paths.extend(ranked.into_iter().map(|(path, _, _)| path));
 }
@@ -499,7 +513,7 @@ mod tests {
             "Start-Sleep -Seconds 30\nWrite-Output 'codex-cli 0.166.0'\n",
         )
         .unwrap();
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         assert!(probe_codex_cli_version_with_timeout(&script, Duration::from_millis(50)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
     }
@@ -515,6 +529,132 @@ mod tests {
         assert!(!is_desktop_codex_path(Path::new(
             r"C:\Users\me\AppData\Local\OpenAI\Codex\bin\current\codex.exe"
         )));
+    }
+
+    #[test]
+    fn compare_codex_candidate_order_table() {
+        let v_new = parse_codex_cli_version("0.174.0");
+        let v_old = parse_codex_cli_version("0.166.0");
+        let path_a = Path::new("a/codex.exe");
+        let path_b = Path::new("b/codex.exe");
+
+        struct Case<'a> {
+            name: &'static str,
+            left_ver: &'a Option<CodexCliVersion>,
+            left_ord: usize,
+            left_path: &'a Path,
+            right_ver: &'a Option<CodexCliVersion>,
+            right_ord: usize,
+            right_path: &'a Path,
+            secondary: Ordering,
+            expect_secondary_called: bool,
+            expected: Ordering,
+        }
+
+        let cases = [
+            Case {
+                name: "version_descending_wins_before_secondary",
+                left_ver: &v_new,
+                left_ord: 5,
+                left_path: path_b,
+                right_ver: &v_old,
+                right_ord: 0,
+                right_path: path_a,
+                secondary: Ordering::Greater,
+                expect_secondary_called: false,
+                expected: Ordering::Less,
+            },
+            Case {
+                name: "some_version_beats_none",
+                left_ver: &v_old,
+                left_ord: 9,
+                left_path: path_b,
+                right_ver: &None,
+                right_ord: 0,
+                right_path: path_a,
+                secondary: Ordering::Greater,
+                expect_secondary_called: false,
+                expected: Ordering::Less,
+            },
+            Case {
+                name: "none_loses_to_some_version",
+                left_ver: &None,
+                left_ord: 0,
+                left_path: path_a,
+                right_ver: &v_old,
+                right_ord: 9,
+                right_path: path_b,
+                secondary: Ordering::Less,
+                expect_secondary_called: false,
+                expected: Ordering::Greater,
+            },
+            Case {
+                name: "both_none_ordered_by_ordinal_ascending",
+                left_ver: &None,
+                left_ord: 1,
+                left_path: path_b,
+                right_ver: &None,
+                right_ord: 2,
+                right_path: path_a,
+                secondary: Ordering::Greater,
+                expect_secondary_called: false,
+                expected: Ordering::Less,
+            },
+            Case {
+                name: "equal_version_uses_secondary_tie_breaker",
+                left_ver: &v_new,
+                left_ord: 0,
+                left_path: path_b,
+                right_ver: &v_new,
+                right_ord: 1,
+                right_path: path_a,
+                secondary: Ordering::Less,
+                expect_secondary_called: true,
+                expected: Ordering::Less,
+            },
+            Case {
+                name: "equal_version_and_secondary_falls_back_to_path_ascending",
+                left_ver: &v_new,
+                left_ord: 1,
+                left_path: path_a,
+                right_ver: &v_new,
+                right_ord: 0,
+                right_path: path_b,
+                secondary: Ordering::Equal,
+                expect_secondary_called: true,
+                expected: Ordering::Less,
+            },
+            Case {
+                name: "both_none_equal_ordinal_uses_secondary_then_path",
+                left_ver: &None,
+                left_ord: 0,
+                left_path: path_b,
+                right_ver: &None,
+                right_ord: 0,
+                right_path: path_a,
+                secondary: Ordering::Equal,
+                expect_secondary_called: true,
+                expected: Ordering::Greater,
+            },
+        ];
+
+        for case in cases {
+            let mut called = false;
+            let actual = compare_codex_candidate_order(
+                case.left_ver.as_ref(),
+                case.left_ord,
+                case.left_path,
+                case.right_ver.as_ref(),
+                case.right_ord,
+                case.right_path,
+                || {
+                    called = true;
+                    case.secondary
+                },
+            );
+            assert_eq!(actual, case.expected, "{}", case.name);
+            assert_eq!(called, case.expect_secondary_called, "{}", case.name);
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# ARCH-R44：Windows 进程身份防 PID 复用核验与子孙进程树枚举唯一实现位于 crates/elves-core/src/process.rs。
+# ARCH-R44：Windows 进程身份防 PID 复用核验、子孙进程树枚举与同步子进程超时等待唯一实现位于 crates/elves-core/src/process.rs。
 id: rust-lock-elves-core-process
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(process_identity|descendant_process_ids)$
+    regex: ^(process_identity|descendant_process_ids|wait_child_with_timeout)$

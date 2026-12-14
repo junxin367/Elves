@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
-use elves_core::process::process_identity;
+use elves_core::process::{process_identity, wait_child_with_timeout};
 use elves_protocol_types::{FrameMapMut, LocalIntentRef};
 use fs2::FileExt;
 use serde_json::{Map, Value, json};
@@ -1606,21 +1606,13 @@ impl NativeSession {
 
         // 关闭 stdin 并等待短进程安全退出（最多 20s，否则递归清理进程树）。
         drop(stdin);
-        let wait_deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < wait_deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                _ => {
-                    terminate_process_tree(child_pid, child_created);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
+        let _ = wait_child_with_timeout(
+            &mut child,
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            true,
+            |pid| terminate_process_tree(pid, child_created),
+        );
         if let Some(handle) = drain_handle {
             let _ = handle.join();
         }
