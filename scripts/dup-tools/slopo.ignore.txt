@@ -174,3 +174,37 @@ f30dcb1505b3 # I4 全部单元位于 #[cfg(test)] 模块内（wsl_python.rs:1252
 d81669f87007 # I4 全部单元位于 #[cfg(test)] 模块内（elves-core/src/lib.rs:779-840/843-898 在 L425 后），均为路径比较键单测函数
 900895bac950 # I3 R33-Q25 用户批准（2026-12-14 16:10）：antigravity/discovery_read.rs::queue 与 claude/discovery.rs::queue 仅为薄查询壳，底层已复用 queue_input::empty_queue_snapshot 且各自透传底层 410/404 生命周期语义
 e7ef3cb0d101 # I1 R33-Q33 用户批准（2026-12-14 16:10）：recent_priority.rs::promote 与 forget 外层增删语义完全相反，仅内层落盘事务样板（5ff898eec5fe）抽为 mutate_ids_and_persist 复用
+024d2c9a899b # I2 `serde_json::Value` 检查标准消息块 `"type"` 字段是否为 `"text"` 的惯用调用链（跨越 `elves-core` 网关多模态折叠与 `claude_local` 本地消息文本提取两套无关子系统），不含项目自定义业务规则、常量或文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+97518c6a4fa3 # I2 `std::sync::RwLock<Arc<T>>` 读锁容忍毒化并克隆 `Arc` 的标准库惯用调用链（`published.read().unwrap_or_else(PoisonError::into_inner).clone()`），不含业务常量、业务判断或文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+bf90b240bbba # I1 碰巧相似（仅都从 `status` 字符串或 `status["type"]` 取值）：三者职责与状态集合刻意不同——`is_live_status` 判线程/侧边实时活跃态（含 `waiting`）用于指标和状态保活，`executing_history_turn` 判历史轮次执行中（含 `pending`）用于历史分页截断，`safe_status` 判安全空闲/终态（`idle`/`notLoaded`/`completed`/`failed`/`interrupted`）用于空闲回收白名单（2026-12-14 21:58 用户批准小簇盲审方案 A）
+9b6379ad4791 # I2 `serde_json::Value` + `Option::filter` 读取正整数时间戳 `turnStartedAtMs > 0` 的惯用调用链（同函数内相邻 6 行的前序/后继查找），不含跨调用方业务常量、复杂判断或文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+1827657b7dcb # I2 `std::sync::Mutex<HashMap>` 加锁容忍毒化并执行 `remove(session_id)` 的标准库惯用调用链（`take_deferred_dirty` 返回移除值、`clear_deferred_dirty` 忽略返回值），不含业务常量、业务判断或文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+c5ef781c1c22 # I2 同文件连续 11 行内的三个单行具名包装函数，已复用共享字符集规则 `is_ascii_id_char`，各自持有不同的协议长度上限（64/120/128），仅重复 `!value.is_empty() && value.len() <= N && value.bytes().all(...)` 这一通用标准库字符串校验公式（2026-12-14 21:58 用户批准小簇盲审方案 A）
+656bbcb82109 # I2 围绕 `self.change` 与 `HashMap::get_mut` 对不同业务阶段字段（恢复模型写回、切换前登记、失败回滚清除）就地赋值的惯用样板闭包，不含业务常量、复杂判断或文案，字段变更由编译器静态校验，三类价值均不成立（2026-12-14 21:58 用户批准小簇盲审方案 A）
+5ff74be6e1cc # I2 仅此 4 行闭包属 `tokio::time::Instant` 计算距截止时间剩余时长（下限 1ms 防零超时）的通用公式，不含业务常量、业务判断或文案（注：其外层 ACP 三步握手流程与 `runtime_host.rs::handshake_client_once` 重复，但本簇单元本身只是通用时间公式）（2026-12-14 21:58 用户批准小簇盲审方案 A）
+34a5fdb2927b # I2 纯 `WslHostIdentity` 结构体字面量字段克隆构造，不含业务常量、复杂判断或文案；结构体增删字段由编译器静态保障，三类价值均不成立（2026-12-14 21:58 用户批准小簇盲审方案 A）
+c572c72bf5b5 # I2 纯 `Application` 结构体字面量初始化（其中 1156 行处为单元测试假数据桩），不含业务常量、判断或文案，字段变更由编译器静态检查，三类价值均不成立（2026-12-14 21:58 用户批准小簇盲审方案 A）
+cb2c12784118 # I2 标准 DOM `document.createElement` + 设置 `className`/`textContent` 的惯用调用链，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+92a5729f3813 # I2 通用数值类型/边界校验与回退公式，且 4 处数学谓词各异（正实数、强转非负实数、非负整数、正整数），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+ede0d7f829f3 # I2 DOM 直接子节点标签名小写匹配 `"input"` 的单行惯用谓词，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+d5049e705634 # I2 标准 DOM 创建 `button`、设置 `type="button"`/`aria-label` 与绑定 `click` 事件的惯用调用链，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+87771e5c2267 # I2 触摸移动计算纵向位移与纵横轴向比较的通用手势公式，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+6d12d3d7515d # I2 块级遍历延迟换行去重（`if (hasContent && !str.endsWith("\n"))`）的局部闭包惯用写法，各自操作本地纯文本/富文本累加状态，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+7ab15d539362 # I2 标准 DOM `HTMLCanvasElement.toBlob(..., "image/png")` 的 Promise 包装惯用写法；`attachments.js`（附件上传引导文案）与 `ui/clipboard.js`（剪贴板图片转 PNG）出于独立目的转 PNG 且错误文案有意不同，不存在跨调用方一致性规则（2026-12-14 21:58 用户批准小簇盲审方案 A）
+fc99ccf46d9a # I2 通用闭区间/边界范围比较公式（检查 `[start, end]` 或 `target` 与 `[minMs, maxMs]` 是否相交），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+fbfabb075135 # I2 通用延迟加载定时器取消与布尔状态复位惯用模式（`clearTimeout`、置空句柄、仅在可见态变化时触发局部重绘），两处分别管理灯箱预览与文件预览面板的局部闭包状态，无跨调用方业务规则（2026-12-14 21:58 用户批准小簇盲审方案 A）
+91993f9feaf9 # I1 三处职责与媒体查询阈值各有不同：`prompt-editor.js`（`shouldAutoFocusEmptyPrompt`）判定切会话时是否自动聚焦空输入框（无 `matchMedia` 默认 `true`，仅排除 Android 与纯触屏 `hover: none` 且 `pointer: coarse`）；`quotes/toolbar.js`（`isTouchMobileMode`）判定划词引用是否走触屏底部条模式（额外包含 `max-width: 760px` 且 `pointer: coarse` 且不按 `isElvesClient()` 豁免）；`scheduled-tasks.js`（`selectFocusSearch`）判定下拉框展开时是否自动聚焦搜索框（要求非 Android 且为 Elves 桌面端或具 `hover: hover` 且 `pointer: fine` 精细指针）（2026-12-14 21:58 用户批准小簇盲审方案 A）
+3dcaa57fbad5 # I2 标准 `Map` 在途 Promise 身份校验清理惯用写法（仅当 `map.get(key)?.promise === promise` 时执行 `delete`），在同一函数内分别挂在 `.finally` 与 `abort` 事件上，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+a7a044251390 # I2 浏览器端非安全上下文兼容的唯一 ID 生成惯用写法（优先 `crypto.randomUUID()`，局域网 HTTP 等无 `randomUUID` 环境回退至时间戳与 `Math.random().toString(36)`，无法直接省去回退）；两处分别生成定时任务幂等请求 ID 与恢复存储代次号，彼此无跨调用方格式一致性要求（2026-12-14 21:58 用户批准小簇盲审方案 A）
+609b9a7b9356 # I2 标准 DOM 指针事件保焦惯用写法（主指针左键按下且当前焦点在 `prompt` 时调用 `event.preventDefault()` 防止按钮抢焦），不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+1fa845108a6b # I2 标准 `Map` 在途 Promise 身份校验清理惯用写法（仅当 `map.get(key)?.promise === promise` 时执行 `delete`），在同一函数内分别挂在 `.finally` 与 `abort` 事件上，不含业务常量、业务判断或用户可见文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+d39dafdec05c # I1 `ended` 监听器负责视频播放结束后的停止收尾（校验 `video.ended` 并置 `wantsPlayback = false`），`video.onplaying` 负责起播/恢复出帧时的播放态同步（校验 `wantsPlayback` 并置 `hasVideoFrame = true`）；两者为不同媒体生命周期事件处理器，后半段仅按序复用已抽出的清理与同步原语（2026-12-14 21:58 用户批准小簇盲审方案 A）
+cd3f57059713 # I1 `formatInputValue` 负责输出符合表单与 `onChange` 契约的 ISO 本地时间字符串（`YYYY-MM-DDTHH:mm`），`formatDisplayValue` 负责输出面向用户的界面展示文案（`YYYY-MM-DD HH:mm`，并支持 `date-range` 仅日期模式）；两者面向机器契约与 UI 文案，演进独立（2026-12-14 21:58 用户批准小簇盲审方案 A）
+1ea757e6c967 # I1 `chat.rs:204-209` 解析 Chat `tool_choice.allowed_tools.tools`（优先取 Chat 嵌套 `/function/name`，回退 `name`）以构建 `IrToolChoice::AllowedTools`；`responses.rs:1012-1017` 解析 Responses `tool_search_output.tools`（优先取 Responses 扁平 `name`，回退 `/function/name`）以拼接 `"Loaded tools: ..."` 文本摘要；两者分属不同协议结构且优先字段顺序相反、演进独立（2026-12-14 21:58 用户批准小簇盲审方案 A）
+6eba02f9f8cb # I2 惯用字段提取回调：`mcp/transport.rs:527-533` 与 `skills/transport.rs:1732-1738` 均已复用统一实现 `extension_store::transport::build_wsl_batch_targets`，此处闭包仅将两种不同结构体（`InstanceTarget` 与 `SkillTarget`）的同名字段投射为三元组，不含业务常量、判断或错误文案，签名变更由编译器强制约束所有调用方（2026-12-14 21:58 用户批准小簇盲审方案 A）
+1e0a55836182 # I2 标准库惯用排序调用链：`to_ascii_lowercase().cmp(...)` 加原串 `.then_with` 稳定兜底，不含业务常量、业务判断或错误文案；且 `mcp/reconcile.rs` 按 `id` 排序、`skills/reconcile.rs` 按 `name` 再按 `id` 排序，各自服务列表展示，无跨调用方强一致约束（2026-12-14 21:58 用户批准小簇盲审方案 A）
+d38232c19ce8 # I2 标准库惯用调用链：`scheduled_messages.rs` 4 处（`425-430`、`765-768`、`867-870`、`878-881`）在 `save_locked` 回调内仅执行单行 `Vec::retain` 并返回 `Ok(())`，所有状态/权限校验已在回调外完成、持久化与版本控制已在 `save_locked` 内统一，且 `425-430` 按 `thread_id` 而其余按 `id` 过滤，不含业务常量、判断或错误文案（2026-12-14 21:58 用户批准小簇盲审方案 A）
+b26d218bdb6b # I2 惯用结构体字面量映射：`controller_dispatch/backend_sidebar.rs:382-386` 与 `antigravity/conversation.rs:1375-1379` 仅将 `Instance` 的三个同名字段（`distribution`、`user`、`executable`）逐一 `.clone()` 构造 `EnvConfig`，不含业务常量、转换逻辑或错误文案，且 `EnvConfig` 新增字段时编译器会强制检查全部构造点（2026-12-14 21:58 用户批准小簇盲审方案 A）
+88bb9e79f429 # I2 惯用结构体字面量初始化：`quote_refs.rs:490-494` 与 `519-523` 仅用 `thread_id.to_owned()` 配合空 `Vec::new()` 与 `0` 构造私有结构体 `ThreadQuoteBucket`，不含业务常量、判断或错误文案，新增字段时由编译器强制检查全部字面量（2026-12-14 21:58 用户批准小簇盲审方案 A）
+255820c2f0e1 # I2 RGB 三通道打包为 Win32 GDI `COLORREF`（`0x00BBGGRR`）的通用位运算公式，不含业务常量、业务判断或文案，无一致性演进风险（2026-12-14 21:58 用户批准小簇盲审方案 A）
+7e3649e2251f # I1 三处分别负责记录定时消息（`scheduled_messages`）、定时任务（`scheduled_tasks`）与近期优先级（`recent_priority`）三个独立存储域各自的失败事件名，底层均已复用唯一的 `diagnostic_log::append_diagnostic_log`，无跨模块一致性或共同修改约束（2026-12-14 21:58 用户批准小簇盲审方案 A）
