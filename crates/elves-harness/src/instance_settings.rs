@@ -27,13 +27,12 @@ pub(super) use api_config::{api_settings, api_settings_read_value};
 
 pub(super) use catalog_visibility::{
     antigravity_default_permission_mode, antigravity_permission_view,
-    decorate_antigravity_model_visibility, decorate_claude_model_visibility_for_mode,
-    decorate_codex_model_visibility, filter_model_rows, filter_models, persistent_sides_enabled,
-    save_antigravity_permission_mode, ultra_enabled,
+    decorate_claude_model_visibility_for_mode, decorate_model_visibility, filter_model_rows,
+    filter_models, persistent_sides_enabled, save_antigravity_permission_mode, ultra_enabled,
 };
 pub(crate) use catalog_visibility::{disabled_auto_update_instances, validate_storage};
-// 供 `api_config` 子模块通过 `super::preferences` 访问实例偏好读接口。
-use catalog_visibility::preferences;
+// 供 `api_config` 子模块通过 `super::` 访问实例偏好读写接口。
+use catalog_visibility::{preferences, save_preferences_patch};
 
 pub(crate) use compaction_and_context::{
     AUTO_COMPACT_DEFAULT_PERCENT, compaction_model_preference, resolve_manual_compaction_model,
@@ -61,8 +60,9 @@ use compaction_and_context::{
     antigravity_auto_compact_row, antigravity_context_window_row, claude_auto_compact_row,
     claude_context_window_row, claude_prompt_cache_ttl_row, clear_codex_static_auto_compact,
     codex_auto_compact_row, codex_context_window_row, compaction_model_row,
-    parse_claude_token_count, unsupported_compaction_prompt_row, unsupported_prompt_cache_ttl_row,
-    validate_auto_compact_percent, validate_compaction_model_choice, validate_context_window,
+    parse_claude_token_count, try_save_compaction_preference, unsupported_compaction_prompt_row,
+    unsupported_prompt_cache_ttl_row, validate_auto_compact_percent,
+    validate_compaction_model_choice, validate_context_window,
 };
 #[cfg(test)]
 use native_config::{

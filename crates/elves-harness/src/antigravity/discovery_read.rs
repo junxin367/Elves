@@ -1424,7 +1424,7 @@ impl Antigravity {
                 .await?
         };
         let supports_fork_history = catalog.supports_fork_history();
-        let mut decorated = crate::instance_settings::decorate_antigravity_model_visibility(
+        let mut decorated = crate::instance_settings::decorate_model_visibility(
             &self.directory,
             &inst_id,
             catalog.models,

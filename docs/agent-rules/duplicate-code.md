@@ -240,6 +240,11 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Antigravity 命令派发失败 503 与 `outcome_unknown` ApiError 映射 | `rust-lock-antigravity-commands` | `crates/elves-harness/src/antigravity/commands.rs`：`map_dispatch_api_error` |
 | Codex 请求计时客户端行一致性保留与冲突标记 | `rust-lock-codex-request-timing` | `crates/elves-harness/src/codex_request_timing.rs`：`retain_consistent_client_rows` |
 | 历史目录迁移安全递归复制（统一/根目录白名单锁跳过策略）与无旧版源目录早退落标 | `rust-lock-legacy-migration` | `crates/elves-core/src/legacy_migration.rs`：`copy_migration_dir`、`finish_no_legacy_source`（附 `LockedSkipPolicy`；同时锁定已删除旧名 `copy_cli_dir`、`copy_generic_dir` 防复活） |
+| 实例设置上下文压缩偏好保存（3 项分支校验与保存复用） | `rust-lock-instance-settings-compaction` | `crates/elves-harness/src/instance_settings/compaction_and_context.rs`：`try_save_compaction_preference` |
+| 实例设置模型可见性装饰与偏好原子补丁保存 | `rust-lock-instance-settings-catalog-visibility` | `crates/elves-harness/src/instance_settings/catalog_visibility.rs`：`decorate_model_visibility`、`save_preferences_patch`（同时锁定已删除旧名 `decorate_codex_model_visibility`、`decorate_antigravity_model_visibility`、`save_instance_preferences_patch` 防复活） |
+| 实例设置通用手动升级触发执行 | `rust-lock-instance-settings-dispatch` | `crates/elves-harness/src/instance_settings/settings_dispatch.rs`：`execute_general_manual_upgrade` |
+| 实例设置选项整数安全区间校验（`integer` / `integerString` 共享） | `rust-lock-instance-settings-options` | `crates/elves-harness/src/instance_settings_options.rs`：`valid_integer_range` |
+| 实例设置可写连接态 Claude API 渠道同步 | `rust-lock-instance-settings-api` | `crates/elves-harness/src/instance_settings_api.rs`：`sync_claude_api_connection_if_writable` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（除 `get_mut_by_index` 外其余 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader` 方法仍复用此模块）。存量重复由首次全量盘点登记，不在本文件维护。
 

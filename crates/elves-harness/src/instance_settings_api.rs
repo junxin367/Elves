@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use super::permissions::{self, ConfigFile};
 use super::{
-    ApiError, HarnessAuthorization, WebState, native_document, preferences, set_toml, toml_output,
+    ApiError, HarnessAuthorization, WebState, native_document, preferences, save_preferences_patch,
+    set_toml, toml_output,
 };
 use elves_core::relay_config::{
     INSTANCE_MODEL_CATALOG_FILENAME, InstanceApiModelSpec, default_api_model_choices,
@@ -282,33 +283,10 @@ pub(super) async fn connection_view(
             let has_key = claude_env_credential(document).is_some();
             if let Some(url) = base_url {
                 let api_name = pref_api_display_name(pref_entry);
-                if !state.settings.read_only {
-                    state
-                        .controller
-                        .engines
-                        .claude()
-                        .deactivate_for_api_mode(instance, target.claude_config.as_ref())
-                        .await;
-                    let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
-                    let models = api_models_to_json(&stored_api_models(pref_entry));
-                    crate::account_profile::sync_api_mode(
-                        &state.controller.state_dir,
-                        instance,
-                        crate::account_profile::ApiModeSyncInput {
-                            backend: "claude",
-                            name: api_name.clone(),
-                            base_url: url.to_owned(),
-                            auth_mode,
-                            models,
-                            extra: json!({
-                                "mappings": claude_mappings_to_json(&mappings),
-                                "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
-                            }),
-                        },
-                        None,
-                    )
-                    .await;
-                }
+                sync_claude_api_connection_if_writable(
+                    state, target, instance, document, pref_entry, &api_name, url,
+                )
+                .await;
                 return json!({
                     "mode": "api",
                     "authenticated": true,
@@ -322,33 +300,16 @@ pub(super) async fn connection_view(
             }
             if has_key {
                 let api_name = pref_api_display_name(pref_entry);
-                if !state.settings.read_only {
-                    state
-                        .controller
-                        .engines
-                        .claude()
-                        .deactivate_for_api_mode(instance, target.claude_config.as_ref())
-                        .await;
-                    let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
-                    let models = api_models_to_json(&stored_api_models(pref_entry));
-                    crate::account_profile::sync_api_mode(
-                        &state.controller.state_dir,
-                        instance,
-                        crate::account_profile::ApiModeSyncInput {
-                            backend: "claude",
-                            name: api_name.clone(),
-                            base_url: DEFAULT_ANTHROPIC_API_URL.to_owned(),
-                            auth_mode,
-                            models,
-                            extra: json!({
-                                "mappings": claude_mappings_to_json(&mappings),
-                                "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
-                            }),
-                        },
-                        None,
-                    )
-                    .await;
-                }
+                sync_claude_api_connection_if_writable(
+                    state,
+                    target,
+                    instance,
+                    document,
+                    pref_entry,
+                    &api_name,
+                    DEFAULT_ANTHROPIC_API_URL,
+                )
+                .await;
                 return json!({
                     "mode": "api",
                     "authenticated": true,
@@ -572,46 +533,43 @@ pub(super) fn apply_codex_websocket_enabled(text: &str, enabled: bool) -> Result
     Ok(toml_output(text, &document))
 }
 
-/// 批量原子更新同一实例的多条 Elves 偏好（保留版本乐观锁与无关字段）。
-pub(super) async fn save_instance_preferences_patch(
-    directory: &Path,
+async fn sync_claude_api_connection_if_writable(
+    state: &WebState,
+    target: &ConfigFile,
     instance: &str,
-    entries: &[(&str, Value)],
-    expected: &str,
-    authorization: &HarnessAuthorization,
-) -> Result<(), ApiError> {
-    let (mut document, revision) = preferences(directory)?;
-    if !expected.is_empty() && revision != expected {
-        return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
+    document: &Value,
+    pref_entry: &Value,
+    api_name: &str,
+    api_url: &str,
+) {
+    if state.settings.read_only {
+        return;
     }
-    let instances = document["instances"]
-        .as_object_mut()
-        .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
-    let entry = instances
-        .entry(instance)
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
-    for (key, value) in entries {
-        if value.is_null() {
-            entry.remove(*key);
-        } else {
-            entry.insert((*key).to_owned(), value.clone());
-        }
-    }
-    let permit = authorization
-        .prepare_dispatch()
-        .await
-        .map_err(crate::authorization_error)?;
-    permit
-        .commit(|| {
-            crate::storage::Database::open(directory)?.write_checked(
-                crate::storage::Domain::InstancePreferences,
-                document,
-                Some(revision),
-            )
-        })
-        .map_err(crate::authorization_error)
+    state
+        .controller
+        .engines
+        .claude()
+        .deactivate_for_api_mode(instance, target.claude_config.as_ref())
+        .await;
+    let (_, _, auth_mode, mappings) = read_claude_api_state(document, pref_entry);
+    let models = api_models_to_json(&stored_api_models(pref_entry));
+    crate::account_profile::sync_api_mode(
+        &state.controller.state_dir,
+        instance,
+        crate::account_profile::ApiModeSyncInput {
+            backend: "claude",
+            name: api_name.to_owned(),
+            base_url: api_url.to_owned(),
+            auth_mode,
+            models,
+            extra: json!({
+                "mappings": claude_mappings_to_json(&mappings),
+                "claudeMappingMeta": pref_entry.get("claudeMappingMeta").cloned().unwrap_or(Value::Null),
+            }),
+        },
+        None,
+    )
+    .await;
 }
 
 pub(super) fn parse_api_models_from_value(
@@ -1547,14 +1505,15 @@ async fn api_settings_inner(
                 None,
             )
             .await;
-            save_instance_preferences_patch(
+            save_preferences_patch(
                 directory,
                 instance,
                 &[
-                    ("apiDisplayName", api_name_value),
-                    ("apiModels", api_models_value),
+                    ("apiDisplayName", &api_name_value),
+                    ("apiModels", &api_models_value),
                 ],
-                &preference_revision,
+                (!preference_revision.is_empty()).then_some(preference_revision.as_str()),
+                false,
                 &authorization,
             )
             .await
@@ -1618,15 +1577,16 @@ async fn api_settings_inner(
                 None,
             )
             .await;
-            save_instance_preferences_patch(
+            save_preferences_patch(
                 directory,
                 instance,
                 &[
-                    ("apiDisplayName", api_name_value),
-                    ("apiModels", api_models_value),
-                    ("claudeMappingMeta", mapping_meta),
+                    ("apiDisplayName", &api_name_value),
+                    ("apiModels", &api_models_value),
+                    ("claudeMappingMeta", &mapping_meta),
                 ],
-                &preference_revision,
+                (!preference_revision.is_empty()).then_some(preference_revision.as_str()),
+                false,
                 &authorization,
             )
             .await

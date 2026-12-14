@@ -58,21 +58,25 @@ fn raw_value(document: &Value, item: &Definition) -> Value {
         .clone()
 }
 
+fn valid_integer_range(item: &Definition, number: u64) -> bool {
+    number >= item.min.unwrap_or(1)
+        && number <= item.max.unwrap_or(elves_core::MAX_SAFE_INTEGER as u64)
+}
+
 fn valid_value(item: &Definition, value: &Value) -> bool {
     value.is_null()
         || match item.kind.as_str() {
             "boolean" => value.is_boolean(),
-            "integer" => value.as_u64().is_some_and(|number| {
-                number >= item.min.unwrap_or(1)
-                    && number <= item.max.unwrap_or(9_007_199_254_740_991)
-            }),
+            "integer" => value
+                .as_u64()
+                .is_some_and(|number| valid_integer_range(item, number)),
             "integerString" => value.as_str().is_some_and(|text| {
                 !text.is_empty()
                     && text.bytes().all(|byte| byte.is_ascii_digit())
-                    && text.parse::<u64>().ok().is_some_and(|number| {
-                        number >= item.min.unwrap_or(1)
-                            && number <= item.max.unwrap_or(9_007_199_254_740_991)
-                    })
+                    && text
+                        .parse::<u64>()
+                        .ok()
+                        .is_some_and(|number| valid_integer_range(item, number))
             }),
             "enum" => item.options.iter().any(|option| option["value"] == *value),
             "text" => value.as_str().is_some_and(|text| {
@@ -204,4 +208,93 @@ pub(super) fn append_view(
     }
     // 用户确认废弃「原生配置诊断」区块，不再输出 modelSettings.<model>.effortLevel 只读诊断项。
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_definition(kind: &str, min: Option<u64>, max: Option<u64>) -> Definition {
+        Definition {
+            backend: "codex".into(),
+            section: "general".into(),
+            id: "testOption".into(),
+            path: vec!["testOption".into()],
+            kind: kind.into(),
+            group: "测试".into(),
+            label: "测试项".into(),
+            description: String::new(),
+            options: Vec::new(),
+            min,
+            max,
+            feature: None,
+            configured_only: false,
+            read_only_reason: None,
+        }
+    }
+
+    #[test]
+    fn valid_integer_range_and_value_enforce_bounds() {
+        let max_safe = elves_core::MAX_SAFE_INTEGER as u64;
+        let range_cases = [
+            (None, None, 0_u64, false),
+            (None, None, 1, true),
+            (None, None, max_safe, true),
+            (None, None, max_safe + 1, false),
+            (Some(10), Some(20), 9, false),
+            (Some(10), Some(20), 10, true),
+            (Some(10), Some(20), 20, true),
+            (Some(10), Some(20), 21, false),
+        ];
+        for (min, max, number, expected) in range_cases {
+            let item = test_definition("integer", min, max);
+            assert_eq!(
+                valid_integer_range(&item, number),
+                expected,
+                "min={min:?} max={max:?} number={number}"
+            );
+        }
+
+        let value_cases = [
+            ("integer", None, None, Value::Null, true),
+            ("integer", None, None, json!(0), false),
+            ("integer", None, None, json!(1), true),
+            ("integer", None, None, json!(max_safe), true),
+            ("integer", None, None, json!(max_safe + 1), false),
+            ("integer", Some(5), Some(10), json!(5), true),
+            ("integer", Some(5), Some(10), json!(11), false),
+            ("integer", None, None, json!("5"), false),
+            ("integerString", None, None, Value::Null, true),
+            ("integerString", None, None, json!(""), false),
+            ("integerString", None, None, json!("0"), false),
+            ("integerString", None, None, json!("1"), true),
+            (
+                "integerString",
+                None,
+                None,
+                json!(max_safe.to_string()),
+                true,
+            ),
+            (
+                "integerString",
+                None,
+                None,
+                json!((max_safe + 1).to_string()),
+                false,
+            ),
+            ("integerString", Some(5), Some(10), json!("4"), false),
+            ("integerString", Some(5), Some(10), json!("10"), true),
+            ("integerString", None, None, json!("12a"), false),
+            ("integerString", None, None, json!("-1"), false),
+            ("integerString", None, None, json!(10), false),
+        ];
+        for (kind, min, max, value, expected) in value_cases {
+            let item = test_definition(kind, min, max);
+            assert_eq!(
+                valid_value(&item, &value),
+                expected,
+                "kind={kind} min={min:?} max={max:?} value={value}"
+            );
+        }
+    }
 }

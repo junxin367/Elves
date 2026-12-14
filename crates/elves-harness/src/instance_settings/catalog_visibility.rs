@@ -114,7 +114,8 @@ fn apply_hidden_model_visibility(catalog: &mut Value, hidden: &[String]) {
     }
 }
 
-pub(crate) fn decorate_codex_model_visibility(
+/// 为实例模型目录叠加当前实例的隐藏模型偏好，不修改原始缓存或原生默认值。
+pub(crate) fn decorate_model_visibility(
     directory: &Path,
     instance: &str,
     mut catalog: Value,
@@ -261,27 +262,15 @@ pub(crate) async fn save_antigravity_permission_mode(
     } else {
         json!(mode)
     };
-    save_preference(
+    save_preferences_patch(
         directory,
         instance,
-        "defaultPermissionMode",
-        &value,
-        expected,
+        &[("defaultPermissionMode", &value)],
+        Some(expected),
+        true,
         authorization,
     )
     .await
-}
-
-/// 为 Antigravity 官方 ACP 模型目录叠加当前实例的显示名单，不修改 ACP 原始缓存或原生默认值。
-pub(crate) fn decorate_antigravity_model_visibility(
-    directory: &Path,
-    instance: &str,
-    mut catalog: Value,
-) -> Result<Value, ApiError> {
-    let (preference, _) = preferences(directory)?;
-    let hidden = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
-    apply_hidden_model_visibility(&mut catalog, &hidden);
-    Ok(catalog)
 }
 
 pub(super) fn validate_hidden_model_selection(
@@ -369,31 +358,37 @@ pub(crate) fn filter_models(value: &mut Value, enabled: bool) {
     }
 }
 
-pub(super) async fn save_preference(
+/// 原子更新同一实例的一条或多条 Elves 偏好（可选前置版本乐观锁与激活接入方案偏好镜像）。
+pub(super) async fn save_preferences_patch(
     directory: &Path,
     instance: &str,
-    key: &str,
-    value: &Value,
-    expected: &str,
+    patch: &[(&str, &Value)],
+    expected: Option<&str>,
+    sync_profile_preference: bool,
     authorization: &HarnessAuthorization,
 ) -> Result<(), ApiError> {
     let (mut document, revision) = preferences(directory)?;
-    if revision != expected {
+    if let Some(expected_rev) = expected
+        && revision != expected_rev
+    {
         return Err(ApiError::new(409, "实例偏好已变化，请重新读取后再保存"));
     }
     let instances = document["instances"]
         .as_object_mut()
         .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
-    let entry = instances.entry(instance).or_insert_with(|| json!({}));
-    let entry = entry
+    let entry = instances
+        .entry(instance)
+        .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| ApiError::new(422, "实例偏好格式无效，未覆盖原文件"))?;
-    if value.is_null() {
-        entry.remove(key);
-    } else {
-        entry.insert(key.to_owned(), value.clone());
+    for (key, value) in patch {
+        if value.is_null() {
+            entry.remove(*key);
+        } else {
+            entry.insert((*key).to_owned(), (*value).clone());
+        }
     }
-    let updated_entry = Value::Object(entry.clone());
+    let updated_entry = sync_profile_preference.then(|| Value::Object(entry.clone()));
     let permit = authorization
         .prepare_dispatch()
         .await
@@ -403,12 +398,17 @@ pub(super) async fn save_preference(
             crate::storage::Database::open(directory)?.write_checked(
                 crate::storage::Domain::InstancePreferences,
                 document,
-                Some(expected.into()),
+                Some(revision),
             )
         })
         .map_err(crate::authorization_error)?;
-    // 同步镜像当前激活接入方案的独立偏好（隐藏模型、上下文大小、自动压缩阈值等），方便后续多账号/API 切换零丢失。
-    let _ =
-        crate::account_profile::sync_active_profile_preference(directory, instance, &updated_entry);
+    if let Some(updated_entry) = updated_entry {
+        // 同步镜像当前激活接入方案的独立偏好（隐藏模型、上下文大小、自动压缩阈值等），方便后续多账号/API 切换零丢失。
+        let _ = crate::account_profile::sync_active_profile_preference(
+            directory,
+            instance,
+            &updated_entry,
+        );
+    }
     Ok(())
 }

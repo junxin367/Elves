@@ -3,9 +3,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::catalog_visibility::preferences;
+use super::catalog_visibility::{preferences, save_preferences_patch};
 use super::native_config::{set_toml, toml_output};
-use crate::ApiError;
+use crate::{ApiError, HarnessAuthorization};
 
 // 用户要求三端统一用百分比设置自动压缩阈值，范围统一为 50～98%，未填时三端均默认按 95% 处理。
 // 同步位置：Codex 见 apply_codex_auto_compact / codex_auto_compact_row；
@@ -767,6 +767,57 @@ pub(super) fn validate_compaction_model_choice(
         ));
     }
     Ok(())
+}
+
+/// 统一校验并单独保存实例的手动压缩模型开关、模型或策略偏好；未命中这三项键时返回 `Ok(false)`。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_save_compaction_preference(
+    directory: &Path,
+    instance: &str,
+    section: &str,
+    changes: &serde_json::Map<String, Value>,
+    catalog: Option<&Value>,
+    expected_pref: &str,
+    authorization: &HarnessAuthorization,
+) -> Result<bool, ApiError> {
+    let (key, value) = if let Some(raw) = changes.get("compactionModelEnabled") {
+        if section != "general" || changes.len() != 1 {
+            return Err(ApiError::new(400, "手动压缩模型开关需要单独保存"));
+        }
+        let enabled = raw
+            .as_bool()
+            .ok_or_else(|| ApiError::new(400, "手动压缩模型开关必须为布尔值"))?;
+        ("compactionModelEnabled", json!(enabled))
+    } else if let Some(raw) = changes.get("compactionModel") {
+        if section != "general" || changes.len() != 1 {
+            return Err(ApiError::new(400, "手动压缩模型需要单独保存"));
+        }
+        let parsed = parse_compaction_model(raw)?;
+        validate_compaction_model_choice(parsed.as_deref(), catalog)?;
+        (
+            "compactionModel",
+            parsed.map(Value::from).unwrap_or(Value::Null),
+        )
+    } else if let Some(raw) = changes.get("compactionModelMode") {
+        if section != "general" || changes.len() != 1 {
+            return Err(ApiError::new(400, "手动压缩模型策略需要单独保存"));
+        }
+        let mode = parse_compaction_model_mode(raw)?;
+        // 显式保存用户选定的策略，避免后续调整模型或开关时覆盖已设置的策略。
+        ("compactionModelMode", json!(mode.as_str()))
+    } else {
+        return Ok(false);
+    };
+    save_preferences_patch(
+        directory,
+        instance,
+        &[(key, &value)],
+        Some(expected_pref),
+        true,
+        authorization,
+    )
+    .await?;
+    Ok(true)
 }
 
 pub(crate) fn compaction_model_preference(

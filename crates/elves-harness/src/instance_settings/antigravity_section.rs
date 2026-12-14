@@ -2,15 +2,15 @@ use serde_json::{Value, json};
 
 use super::api_config;
 use super::catalog_visibility::{
-    decorate_antigravity_model_visibility, hidden_model_ids, parse_disable_auto_update_pref,
-    persistent_sides_enabled, preferences, save_preference, validate_hidden_model_selection,
+    decorate_model_visibility, hidden_model_ids, parse_disable_auto_update_pref,
+    persistent_sides_enabled, preferences, save_preferences_patch, validate_hidden_model_selection,
 };
 use super::compaction_and_context::{
     antigravity_auto_compact_row, antigravity_auto_compact_version_gate,
     antigravity_context_window_row, compaction_model_row, parse_compaction_model,
-    parse_compaction_model_enabled, parse_compaction_model_mode, unsupported_compaction_prompt_row,
-    unsupported_prompt_cache_ttl_row, validate_auto_compact_percent,
-    validate_compaction_model_choice, validate_context_window,
+    parse_compaction_model_enabled, parse_compaction_model_mode, try_save_compaction_preference,
+    unsupported_compaction_prompt_row, unsupported_prompt_cache_ttl_row,
+    validate_auto_compact_percent, validate_context_window,
 };
 use super::native_config::model_catalog;
 use super::runtime;
@@ -146,7 +146,7 @@ pub(super) async fn antigravity_settings(
         "updated": updated,
     });
     if let Some(cat) = probe.catalog {
-        let decorated = decorate_antigravity_model_visibility(directory, instance, cat)?;
+        let decorated = decorate_model_visibility(directory, instance, cat)?;
         response["models"] = decorated["data"].clone();
     } else if target.installed && section == "general" {
         response["models"] = json!([]);
@@ -338,12 +338,13 @@ async fn save_antigravity_general_or_models_change(
         let (preference, _) = preferences(directory)?;
         let previous = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
         validate_hidden_model_selection(&ids, &previous, catalog)?;
-        return save_preference(
+        let value = json!(ids);
+        return save_preferences_patch(
             directory,
             instance,
-            "hiddenModelIds",
-            &json!(ids),
-            expected_pref,
+            &[("hiddenModelIds", &value)],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await;
@@ -362,12 +363,12 @@ async fn save_antigravity_general_or_models_change(
             ));
         }
         validate_context_window("antigravity", &changes["contextWindow"])?;
-        return save_preference(
+        return save_preferences_patch(
             directory,
             instance,
-            "contextWindow",
-            &changes["contextWindow"],
-            expected_pref,
+            &[("contextWindow", &changes["contextWindow"])],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await;
@@ -386,65 +387,28 @@ async fn save_antigravity_general_or_models_change(
             ));
         }
         validate_auto_compact_percent("antigravity", &changes["autoCompactPercent"])?;
-        return save_preference(
+        return save_preferences_patch(
             directory,
             instance,
-            "autoCompactPercent",
-            &changes["autoCompactPercent"],
-            expected_pref,
+            &[("autoCompactPercent", &changes["autoCompactPercent"])],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await;
     }
-    if changes.contains_key("compactionModelEnabled") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型开关需要单独保存"));
-        }
-        let enabled = changes["compactionModelEnabled"]
-            .as_bool()
-            .ok_or_else(|| ApiError::new(400, "手动压缩模型开关必须为布尔值"))?;
-        return save_preference(
-            directory,
-            instance,
-            "compactionModelEnabled",
-            &json!(enabled),
-            expected_pref,
-            authorization,
-        )
-        .await;
-    }
-    if changes.contains_key("compactionModel") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型需要单独保存"));
-        }
-        let parsed = parse_compaction_model(&changes["compactionModel"])?;
-        validate_compaction_model_choice(parsed.as_deref(), catalog)?;
-        let stored = parsed.map(Value::from).unwrap_or(Value::Null);
-        return save_preference(
-            directory,
-            instance,
-            "compactionModel",
-            &stored,
-            expected_pref,
-            authorization,
-        )
-        .await;
-    }
-    if changes.contains_key("compactionModelMode") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型策略需要单独保存"));
-        }
-        let mode = parse_compaction_model_mode(&changes["compactionModelMode"])?;
-        // 显式保存用户选定的策略，避免后续调整模型或开关时覆盖已设置的策略。
-        return save_preference(
-            directory,
-            instance,
-            "compactionModelMode",
-            &json!(mode.as_str()),
-            expected_pref,
-            authorization,
-        )
-        .await;
+    if try_save_compaction_preference(
+        directory,
+        instance,
+        section,
+        changes,
+        catalog,
+        expected_pref,
+        authorization,
+    )
+    .await?
+    {
+        return Ok(());
     }
     if changes.contains_key("disableAutoUpdate") {
         if section != "general" || changes.len() != 1 {
@@ -454,12 +418,13 @@ async fn save_antigravity_general_or_models_change(
             .as_bool()
             .ok_or_else(|| ApiError::new(400, "禁用自动升级开关必须为布尔值"))?;
         // 用户要求（2026-12-06）：Antigravity 禁用自动升级持久化到实例偏好，调度层跳过启动/空闲自动 agy update。
-        return save_preference(
+        let value = json!(disabled);
+        return save_preferences_patch(
             directory,
             instance,
-            "disableAutoUpdate",
-            &json!(disabled),
-            expected_pref,
+            &[("disableAutoUpdate", &value)],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await;
@@ -493,12 +458,12 @@ async fn save_antigravity_general_or_models_change(
             }
         }
         // 用户要求（2026-12-07）：Antigravity 持久侧边会话开关与 Codex 共享同一实例偏好键 `persistentSideThreads`（默认关闭）。
-        return save_preference(
+        return save_preferences_patch(
             directory,
             instance,
-            "persistentSideThreads",
-            &changes["persistentSideThreads"],
-            expected_pref,
+            &[("persistentSideThreads", &changes["persistentSideThreads"])],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await;

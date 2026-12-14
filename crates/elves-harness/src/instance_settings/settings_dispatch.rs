@@ -5,17 +5,16 @@ use serde_json::{Value, json};
 use super::antigravity_section::antigravity_settings;
 use super::api_config;
 use super::catalog_visibility::{
-    decorate_claude_model_visibility_for_mode, decorate_codex_model_visibility, hidden_model_ids,
-    persistent_sides_enabled, preferences, save_preference, ultra_enabled,
+    decorate_claude_model_visibility_for_mode, decorate_model_visibility, hidden_model_ids,
+    persistent_sides_enabled, preferences, save_preferences_patch, ultra_enabled,
     validate_hidden_model_selection,
 };
 use super::compaction_and_context::{
     claude_auto_compact_row, claude_context_window_row, claude_prompt_cache_ttl_row,
     clear_codex_static_auto_compact, codex_auto_compact_row, codex_context_window_row,
     compaction_model_row, parse_compaction_model, parse_compaction_model_enabled,
-    parse_compaction_model_mode, unsupported_compaction_prompt_row,
+    parse_compaction_model_mode, try_save_compaction_preference, unsupported_compaction_prompt_row,
     unsupported_prompt_cache_ttl_row, validate_auto_compact_percent,
-    validate_compaction_model_choice,
 };
 use super::native_config::{
     claude_mcp, decorate_claude_skill_inventory, extension_view, general_view, model_catalog,
@@ -539,6 +538,40 @@ async fn handle_account_session_operation(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_general_manual_upgrade(
+    state: &WebState,
+    target: &ConfigFile,
+    environment: &crate::preferences::Environment,
+    instance: &str,
+    section: &str,
+    force_reload: &mut bool,
+    authorization: &HarnessAuthorization,
+) -> Result<Value, ApiError> {
+    if section != "general" {
+        return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
+    }
+    let exec = runtime::execute_manual_upgrade(state, target, environment, instance, authorization)
+        .await?;
+    if exec.upgraded || (exec.ok && !exec.up_to_date) {
+        *force_reload = true;
+        state
+            .controller
+            .engines
+            .shared_settings()
+            .instance_changed(&state.controller, instance);
+    }
+    Ok(json!({
+        "ok": exec.ok,
+        "previousVersion": exec.previous_version,
+        "currentVersion": exec.current_version,
+        "upgraded": exec.upgraded,
+        "upToDate": exec.up_to_date,
+        "message": exec.message,
+        "output": exec.output,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_antigravity_operation(
     state: &WebState,
     target: &ConfigFile,
@@ -561,36 +594,18 @@ async fn handle_antigravity_operation(
                 "Antigravity 仅支持通过「检查并升级」直接经官方 agy update 检查并更新",
             ));
         }
-        "upgrade" => {
-            if section != "general" {
-                return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
-            }
-            let exec = runtime::execute_manual_upgrade(
+        "upgrade" => Some(
+            execute_general_manual_upgrade(
                 state,
                 target,
                 environment,
                 instance,
+                section,
+                &mut force_reload,
                 authorization,
             )
-            .await?;
-            if exec.upgraded || (exec.ok && !exec.up_to_date) {
-                force_reload = true;
-                state
-                    .controller
-                    .engines
-                    .shared_settings()
-                    .instance_changed(&state.controller, instance);
-            }
-            Some(json!({
-                "ok": exec.ok,
-                "previousVersion": exec.previous_version,
-                "currentVersion": exec.current_version,
-                "upgraded": exec.upgraded,
-                "upToDate": exec.up_to_date,
-                "message": exec.message,
-                "output": exec.output,
-            }))
-        }
+            .await?,
+        ),
         _ => return Err(ApiError::new(400, "Antigravity 实例不支持此操作")),
     };
     antigravity_settings(
@@ -653,29 +668,18 @@ async fn handle_codex_claude_update_operation(
             "checkedAtMs": checked_at_ms,
         }));
     } else if operation == "upgrade" {
-        if section != "general" {
-            return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
-        }
-        let exec =
-            runtime::execute_manual_upgrade(state, target, environment, instance, authorization)
-                .await?;
-        if exec.upgraded || (exec.ok && !exec.up_to_date) {
-            *force_reload = true;
-            state
-                .controller
-                .engines
-                .shared_settings()
-                .instance_changed(&state.controller, instance);
-        }
-        upgrade_result_json = Some(json!({
-            "ok": exec.ok,
-            "previousVersion": exec.previous_version,
-            "currentVersion": exec.current_version,
-            "upgraded": exec.upgraded,
-            "upToDate": exec.up_to_date,
-            "message": exec.message,
-            "output": exec.output,
-        }));
+        upgrade_result_json = Some(
+            execute_general_manual_upgrade(
+                state,
+                target,
+                environment,
+                instance,
+                section,
+                force_reload,
+                authorization,
+            )
+            .await?,
+        );
     }
     Ok((update_check_json, upgrade_result_json))
 }
@@ -901,12 +905,13 @@ async fn save_codex_claude_special_change(
         let (preference, _) = preferences(directory)?;
         let previous = hidden_model_ids(&preference["instances"][instance]["hiddenModelIds"])?;
         validate_hidden_model_selection(&ids, &previous, catalog)?;
-        save_preference(
+        let value = json!(ids);
+        save_preferences_patch(
             directory,
             instance,
-            "hiddenModelIds",
-            &json!(ids),
-            expected_pref,
+            &[("hiddenModelIds", &value)],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await?;
@@ -975,12 +980,12 @@ async fn save_codex_claude_special_change(
                 .await
                 .map_err(crate::authorization_error)?;
         }
-        save_preference(
+        save_preferences_patch(
             directory,
             instance,
-            "persistentSideThreads",
-            &changes["persistentSideThreads"],
-            expected_pref,
+            &[("persistentSideThreads", &changes["persistentSideThreads"])],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await?;
@@ -994,12 +999,12 @@ async fn save_codex_claude_special_change(
         if !value.is_boolean() {
             return Err(ApiError::new(400, "Ultra 开关必须为布尔值"));
         }
-        save_preference(
+        save_preferences_patch(
             directory,
             instance,
-            "ultraReasoningEnabled",
-            value,
-            expected_pref,
+            &[("ultraReasoningEnabled", value)],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await?;
@@ -1037,57 +1042,17 @@ async fn save_compaction_preference_change(
     expected_pref: &str,
     authorization: &HarnessAuthorization,
 ) -> Result<bool, ApiError> {
-    if changes.contains_key("compactionModelEnabled") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型开关需要单独保存"));
-        }
-        let enabled = changes["compactionModelEnabled"]
-            .as_bool()
-            .ok_or_else(|| ApiError::new(400, "手动压缩模型开关必须为布尔值"))?;
-        save_preference(
-            directory,
-            instance,
-            "compactionModelEnabled",
-            &json!(enabled),
-            expected_pref,
-            authorization,
-        )
-        .await?;
-        return Ok(true);
-    }
-    if changes.contains_key("compactionModel") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型需要单独保存"));
-        }
-        let parsed = parse_compaction_model(&changes["compactionModel"])?;
-        validate_compaction_model_choice(parsed.as_deref(), catalog)?;
-        let stored = parsed.map(Value::from).unwrap_or(Value::Null);
-        save_preference(
-            directory,
-            instance,
-            "compactionModel",
-            &stored,
-            expected_pref,
-            authorization,
-        )
-        .await?;
-        return Ok(true);
-    }
-    if changes.contains_key("compactionModelMode") {
-        if section != "general" || changes.len() != 1 {
-            return Err(ApiError::new(400, "手动压缩模型策略需要单独保存"));
-        }
-        let mode = parse_compaction_model_mode(&changes["compactionModelMode"])?;
-        // 显式保存用户选定的策略，避免后续调整模型或开关时覆盖已设置的策略。
-        save_preference(
-            directory,
-            instance,
-            "compactionModelMode",
-            &json!(mode.as_str()),
-            expected_pref,
-            authorization,
-        )
-        .await?;
+    if try_save_compaction_preference(
+        directory,
+        instance,
+        section,
+        changes,
+        catalog,
+        expected_pref,
+        authorization,
+    )
+    .await?
+    {
         return Ok(true);
     }
     if changes.contains_key("autoCompactPercent") && target.backend == "codex" {
@@ -1115,12 +1080,12 @@ async fn save_compaction_preference_change(
             )
             .await?;
         }
-        save_preference(
+        save_preferences_patch(
             directory,
             instance,
-            "autoCompactPercent",
-            &changes["autoCompactPercent"],
-            expected_pref,
+            &[("autoCompactPercent", &changes["autoCompactPercent"])],
+            Some(expected_pref),
+            true,
             authorization,
         )
         .await?;
@@ -1375,7 +1340,7 @@ fn build_codex_claude_response_locked(
                 is_api_mode,
             )?;
         } else if target.backend == "codex" {
-            catalog = decorate_codex_model_visibility(directory, instance, catalog)?;
+            catalog = decorate_model_visibility(directory, instance, catalog)?;
         }
         response["models"] = catalog["data"].clone();
     }

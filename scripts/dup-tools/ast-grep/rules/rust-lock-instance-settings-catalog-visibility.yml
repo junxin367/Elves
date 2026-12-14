@@ -1,0 +1,18 @@
+# ARCH-R47：实例模型可见性装饰与偏好批量原子写入唯一实现位于 crates/elves-harness/src/instance_settings/catalog_visibility.rs。
+id: rust-lock-instance-settings-catalog-visibility
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/instance_settings/catalog_visibility.rs），不得在此重新定义，请复用 catalog_visibility 中的共享函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/instance_settings/catalog_visibility.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(decorate_model_visibility|decorate_codex_model_visibility|decorate_antigravity_model_visibility|save_preferences_patch|save_preference|save_instance_preferences_patch)$

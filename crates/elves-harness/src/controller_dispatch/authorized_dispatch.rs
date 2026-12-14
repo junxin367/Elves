@@ -628,7 +628,7 @@ impl HarnessController {
                 &mut value,
                 instance_settings::ultra_enabled(&self.state_dir, &ctx.creation_instance)?,
             );
-            value = instance_settings::decorate_codex_model_visibility(
+            value = instance_settings::decorate_model_visibility(
                 &self.state_dir,
                 &ctx.creation_instance,
                 value,

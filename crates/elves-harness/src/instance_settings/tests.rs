@@ -25,7 +25,7 @@ fn codex_model_visibility_defaults_to_all_and_preserves_native_catalog() {
         {"model":"gpt-5.4-mini","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}],
         "defaultModel":"gpt-5.4","defaultReasoningEffort":"high"});
     let shown =
-        decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
+        decorate_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
     assert_eq!(shown["data"].as_array().unwrap().len(), 2);
     assert_eq!(shown["data"][0]["hiddenByInstance"], false);
     assert_eq!(shown["data"][1]["hiddenByInstance"], false);
@@ -40,10 +40,9 @@ fn codex_model_visibility_defaults_to_all_and_preserves_native_catalog() {
     )
     .unwrap();
     let local =
-        decorate_codex_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
+        decorate_model_visibility(directory.path(), "codex:local", catalog.clone()).unwrap();
     let wsl =
-        decorate_codex_model_visibility(directory.path(), "codex:wsl:ubuntu", catalog.clone())
-            .unwrap();
+        decorate_model_visibility(directory.path(), "codex:wsl:ubuntu", catalog.clone()).unwrap();
     assert_eq!(local["data"][0]["hiddenByInstance"], false);
     assert_eq!(local["data"][1]["hiddenByInstance"], true);
     assert_eq!(wsl["data"][0]["hiddenByInstance"], true);
@@ -1187,12 +1186,8 @@ fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance
         "defaultModel": "gemini-4-neon",
         "defaultReasoningEffort": "xhigh"
     });
-    let local = decorate_antigravity_model_visibility(
-        directory.path(),
-        "antigravity:local",
-        catalog.clone(),
-    )
-    .unwrap();
+    let local =
+        decorate_model_visibility(directory.path(), "antigravity:local", catalog.clone()).unwrap();
     // 移除「实例默认值」后，仅叠加显示模型标记，不再用旧偏好覆盖 ACP 原生 defaultModel / defaultReasoningEffort。
     assert_eq!(local["defaultModel"], "gemini-4-neon");
     assert_eq!(local["defaultReasoningEffort"], "xhigh");
@@ -1201,8 +1196,7 @@ fn antigravity_model_visibility_defaults_and_permission_preferences_are_instance
     assert_eq!(local["data"][2]["hiddenByInstance"], true);
 
     let other =
-        decorate_antigravity_model_visibility(directory.path(), "antigravity:wsl:other", catalog)
-            .unwrap();
+        decorate_model_visibility(directory.path(), "antigravity:wsl:other", catalog).unwrap();
     assert_eq!(other["defaultModel"], "gemini-4-neon");
     assert_eq!(other["data"][2]["hiddenByInstance"], false);
 
@@ -1899,4 +1893,292 @@ fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
     let disabled = disabled_auto_update_instances(dir.path());
     assert!(disabled.contains("antigravity:local"));
     assert!(!disabled.contains("antigravity:wsl:abc"));
+}
+
+#[tokio::test]
+async fn try_save_compaction_preference_validates_and_persists_all_keys() {
+    let (directory, authorization) = crate::tests::harness_fixture().await;
+    let instance = "codex:local";
+    let catalog = json!({
+        "data": [
+            {"model": "gpt-6.1-sol"},
+            {"model": "gpt-5.4-mini"}
+        ]
+    });
+
+    // 1. 错误场景表驱动校验（非 general、多字段、非法值、缺目录、未知模型）
+    let error_cases = [
+        (
+            "models",
+            json!({"compactionModelEnabled": true}),
+            Some(&catalog),
+            400_u16,
+            "手动压缩模型开关需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModelEnabled": true, "other": 1}),
+            Some(&catalog),
+            400,
+            "手动压缩模型开关需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModelEnabled": "yes"}),
+            Some(&catalog),
+            400,
+            "手动压缩模型开关必须为布尔值",
+        ),
+        (
+            "models",
+            json!({"compactionModel": "gpt-6.1-sol"}),
+            Some(&catalog),
+            400,
+            "手动压缩模型需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModel": "gpt-6.1-sol", "other": 1}),
+            Some(&catalog),
+            400,
+            "手动压缩模型需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModel": "gpt-6.1-sol"}),
+            None,
+            409,
+            "尚未取得当前实例的模型目录",
+        ),
+        (
+            "general",
+            json!({"compactionModel": "unknown-model"}),
+            Some(&catalog),
+            400,
+            "不在当前实例的模型目录中",
+        ),
+        (
+            "models",
+            json!({"compactionModelMode": "cache_expired"}),
+            Some(&catalog),
+            400,
+            "手动压缩模型策略需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModelMode": "cache_expired", "other": 1}),
+            Some(&catalog),
+            400,
+            "手动压缩模型策略需要单独保存",
+        ),
+        (
+            "general",
+            json!({"compactionModelMode": "invalid"}),
+            Some(&catalog),
+            400,
+            "手动压缩模型策略仅支持",
+        ),
+    ];
+    for (section, payload, cat, status, expected_msg) in error_cases {
+        let (_, rev) = preferences(directory.path()).unwrap();
+        let err = try_save_compaction_preference(
+            directory.path(),
+            instance,
+            section,
+            payload.as_object().unwrap(),
+            cat,
+            &rev,
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), status, "payload={payload}");
+        assert!(
+            err.message.contains(expected_msg),
+            "expected `{expected_msg}`, got `{}`",
+            err.message
+        );
+    }
+
+    // 2. 未命中压缩偏好键返回 Ok(false)
+    let (_, rev) = preferences(directory.path()).unwrap();
+    let untouched = try_save_compaction_preference(
+        directory.path(),
+        instance,
+        "general",
+        json!({"unrelated": true}).as_object().unwrap(),
+        Some(&catalog),
+        &rev,
+        &authorization,
+    )
+    .await
+    .unwrap();
+    assert!(!untouched);
+
+    // 3. 三键独立保存与“跟随会话模型”清空（保留已保存策略）
+    let success_steps = [
+        (
+            json!({"compactionModelEnabled": true}),
+            true,
+            None,
+            CompactionModelMode::Always,
+        ),
+        (
+            json!({"compactionModel": "gpt-6.1-sol"}),
+            true,
+            Some("gpt-6.1-sol"),
+            CompactionModelMode::Always,
+        ),
+        (
+            json!({"compactionModelMode": "cache_expired"}),
+            true,
+            Some("gpt-6.1-sol"),
+            CompactionModelMode::CacheExpired,
+        ),
+        (
+            json!({"compactionModel": "session"}),
+            true,
+            None,
+            CompactionModelMode::CacheExpired,
+        ),
+        (
+            json!({"compactionModelEnabled": false}),
+            false,
+            None,
+            CompactionModelMode::CacheExpired,
+        ),
+    ];
+    for (payload, expected_enabled, expected_model, expected_mode) in success_steps {
+        let (_, rev) = preferences(directory.path()).unwrap();
+        let handled = try_save_compaction_preference(
+            directory.path(),
+            instance,
+            "general",
+            payload.as_object().unwrap(),
+            Some(&catalog),
+            &rev,
+            &authorization,
+        )
+        .await
+        .unwrap();
+        assert!(handled, "payload={payload}");
+        let pref = compaction_model_preference(directory.path(), instance).unwrap();
+        assert_eq!(pref.enabled, expected_enabled, "payload={payload}");
+        assert_eq!(pref.model.as_deref(), expected_model, "payload={payload}");
+        assert_eq!(pref.mode, expected_mode, "payload={payload}");
+    }
+}
+
+#[tokio::test]
+async fn save_preferences_patch_respects_expected_and_profile_sync() {
+    let (directory, authorization) = crate::tests::harness_fixture().await;
+    let instance = "claude:local";
+
+    // 建立激活的 API 接入连接，验证 sync_profile_preference=true/false 差异
+    crate::account_profile::sync_api_mode(
+        directory.path(),
+        instance,
+        crate::account_profile::ApiModeSyncInput {
+            backend: "claude",
+            name: "测试中继".into(),
+            base_url: "https://relay.example.com".into(),
+            auth_mode: "api_key".into(),
+            models: json!([]),
+            extra: json!({}),
+        },
+        None,
+    )
+    .await;
+
+    // 1. expected=Some(mismatch) 返回 409；expected=Some("") 在 revision 非空时也返回 409
+    let (_, rev0) = preferences(directory.path()).unwrap();
+    let v_first = json!(200_000);
+    save_preferences_patch(
+        directory.path(),
+        instance,
+        &[("contextWindow", &v_first)],
+        Some(&rev0),
+        true,
+        &authorization,
+    )
+    .await
+    .unwrap();
+    let (_, rev1) = preferences(directory.path()).unwrap();
+    assert!(!rev1.is_empty());
+
+    for bad_expected in ["stale-revision", ""] {
+        let err = save_preferences_patch(
+            directory.path(),
+            instance,
+            &[("contextWindow", &json!(300_000))],
+            Some(bad_expected),
+            true,
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), 409, "bad_expected={bad_expected:?}");
+        assert_eq!(err.message, "实例偏好已变化，请重新读取后再保存");
+    }
+
+    let profile_prefs_after_sync = crate::storage::Database::open(directory.path())
+        .unwrap()
+        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
+        .unwrap();
+    assert_eq!(profile_prefs_after_sync.len(), 1);
+    assert_eq!(profile_prefs_after_sync[0].1["contextWindow"], 200_000);
+
+    // 2. expected=None & sync_profile_preference=false：跳过前置 expected 比对、支持多键更新与 Null 删除、不覆盖激活方案偏好镜像
+    let v_ctx_new = json!(500_000);
+    let v_name = json!("新名称");
+    let v_null = Value::Null;
+    save_preferences_patch(
+        directory.path(),
+        instance,
+        &[
+            ("contextWindow", &v_ctx_new),
+            ("apiDisplayName", &v_name),
+            ("obsoleteKey", &v_null),
+        ],
+        None,
+        false,
+        &authorization,
+    )
+    .await
+    .unwrap();
+
+    let (doc, rev2) = preferences(directory.path()).unwrap();
+    assert_eq!(doc["instances"][instance]["contextWindow"], 500_000);
+    assert_eq!(doc["instances"][instance]["apiDisplayName"], "新名称");
+    assert!(doc["instances"][instance].get("obsoleteKey").is_none());
+
+    // sync_profile_preference=false 未改写激活方案的镜像偏好（仍为 200_000）
+    let profile_prefs_no_sync = crate::storage::Database::open(directory.path())
+        .unwrap()
+        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
+        .unwrap();
+    assert_eq!(profile_prefs_no_sync[0].1["contextWindow"], 200_000);
+
+    // 3. Null 删除已有键且 sync_profile_preference=true 同步清除镜像中的 contextWindow
+    save_preferences_patch(
+        directory.path(),
+        instance,
+        &[("contextWindow", &v_null)],
+        Some(&rev2),
+        true,
+        &authorization,
+    )
+    .await
+    .unwrap();
+    let (doc_after_del, _) = preferences(directory.path()).unwrap();
+    assert!(
+        doc_after_del["instances"][instance]
+            .get("contextWindow")
+            .is_none()
+    );
+    let profile_prefs_cleared = crate::storage::Database::open(directory.path())
+        .unwrap()
+        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
+        .unwrap();
+    assert!(profile_prefs_cleared[0].1["contextWindow"].is_null());
 }

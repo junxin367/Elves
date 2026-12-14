@@ -1,0 +1,12 @@
+id: rust-lock-instance-settings-catalog-visibility
+valid:
+  - 'fn load() { let _ = decorate_model_visibility(dir, inst, catalog); }'
+  - 'async fn save() { let _ = save_preferences_patch(dir, inst, patch, None, false, auth).await; }'
+  - 'fn decorate_model_visibility_helper() {}'
+invalid:
+  - 'fn decorate_model_visibility() {}'
+  - 'fn decorate_codex_model_visibility() {}'
+  - 'fn decorate_antigravity_model_visibility() {}'
+  - 'async fn save_preferences_patch() {}'
+  - 'async fn save_preference() {}'
+  - 'async fn save_instance_preferences_patch() {}'

@@ -1,0 +1,6 @@
+id: rust-lock-instance-settings-options
+valid:
+  - 'fn check(item: &Definition, n: u64) -> bool { valid_integer_range(item, n) }'
+  - 'fn valid_integer_range_helper() {}'
+invalid:
+  - 'fn valid_integer_range(item: &Definition, number: u64) -> bool { true }'

@@ -1,0 +1,6 @@
+id: rust-lock-instance-settings-compaction
+valid:
+  - 'async fn save() { try_save_compaction_preference(dir, inst, section, changes, catalog, expected, auth).await.ok(); }'
+  - 'fn try_save_compaction_preference_helper() {}'
+invalid:
+  - 'async fn try_save_compaction_preference() {}'
