@@ -8,3 +8,4 @@ invalid:
   - 'pub(crate) fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() }'
   - 'pub fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() }'
   - 'fn outer() { fn decode_utf16le_bytes(body: &[u8]) -> String { String::new() } }'
+  - 'fn scan_rust_balanced_end(source: &str, start: usize) -> usize { start }'

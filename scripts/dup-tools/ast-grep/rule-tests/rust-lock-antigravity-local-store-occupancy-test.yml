@@ -1,0 +1,8 @@
+id: rust-lock-antigravity-local-store-occupancy
+valid:
+  - 'fn probe_windows_db_handle_unlocked_for_test() {}'
+  - 'fn check(p: &Path) { let _ = probe_windows_db_handle_unlocked(p, true); }'
+invalid:
+  - 'fn probe_windows_db_handle_unlocked(db_path: &Path, strict: bool) {}'
+  - 'pub(super) fn probe_windows_db_handle_once_unlocked(db_path: &Path) {}'
+  - 'pub(super) fn probe_windows_db_handle_strict_unlocked(db_path: &Path) {}'

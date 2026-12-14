@@ -5,3 +5,6 @@ valid:
 invalid:
   - 'fn spawn_close_and_detach_session() {}'
   - 'impl AcpPool { pub(super) fn spawn_close_and_detach_session(&self) {} }'
+  - 'fn spawn_close_marked_host() {}'
+  - 'impl AcpPool { fn spawn_close_marked_host(&self) {} }'
+  - 'fn spawn_close_marked_host_for_deletion() {}'

@@ -690,6 +690,84 @@ mod tests {
         None
     }
 
+    #[derive(Clone, Copy)]
+    enum RustLexStopMode {
+        /// 在顶层 `;` 处结束（包含 `;`）；当 `stop_on_top_brace_close` 为真时，也在顶层闭合 `}` 处结束（包含 `}`）。
+        ItemBoundary { stop_on_top_brace_close: bool },
+        /// 在顶层 `,` 或未配对闭合括号 `)` / `]` / `}` 处结束（不包含终止符）。
+        ExprDelimiter,
+    }
+
+    /// 跳过 Rust 原始/普通字符串与字符字面量并跟踪 `()` / `[]` / `{}` 嵌套深度，
+    /// 按 `mode` 返回终止字节偏移（扫描到末尾仍未命中时返回 `source.len()`）。
+    fn scan_rust_balanced_end(source: &str, start: usize, mode: RustLexStopMode) -> usize {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut j = start;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while j < len {
+            if let Some(end) = scan_raw_string_end(source, j) {
+                j = end;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                j = scan_quoted_string_end(source, j);
+                continue;
+            }
+            if bytes[j] == b'\''
+                && let Some(end) = scan_char_literal_end(source, j)
+            {
+                j = end;
+                continue;
+            }
+            let at_top = paren == 0 && bracket == 0 && brace == 0;
+            match bytes[j] {
+                b'(' => paren += 1,
+                b')' => {
+                    if matches!(mode, RustLexStopMode::ExprDelimiter) && at_top {
+                        break;
+                    }
+                    paren = paren.saturating_sub(1);
+                }
+                b'[' => bracket += 1,
+                b']' => {
+                    if matches!(mode, RustLexStopMode::ExprDelimiter) && at_top {
+                        break;
+                    }
+                    bracket = bracket.saturating_sub(1);
+                }
+                b'{' => brace += 1,
+                b'}' => {
+                    if matches!(mode, RustLexStopMode::ExprDelimiter) && at_top {
+                        break;
+                    }
+                    brace = brace.saturating_sub(1);
+                    if let RustLexStopMode::ItemBoundary {
+                        stop_on_top_brace_close,
+                    } = mode
+                        && stop_on_top_brace_close
+                        && brace == 0
+                        && paren == 0
+                        && bracket == 0
+                    {
+                        j += 1;
+                        break;
+                    }
+                }
+                b';' if matches!(mode, RustLexStopMode::ItemBoundary { .. }) && at_top => {
+                    j += 1;
+                    break;
+                }
+                b',' if matches!(mode, RustLexStopMode::ExprDelimiter) && at_top => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        j
+    }
+
     /// 跳过已被剥离注释的源码中的 `#[cfg(test)]` 修饰项（支持 `mod tests { ... }`、`mod tests;`、
     /// 单函数与单语句），确保静态门禁聚焦生产路径而不误报内嵌单元测试。
     fn strip_cfg_test_items(stripped: &str) -> String {
@@ -777,47 +855,15 @@ mod tests {
                         kw_end += 1;
                     }
                     let first_kw = &stripped[kw_start..kw_end];
-                    let stmt_only = matches!(first_kw, "let" | "use" | "const" | "static" | "type");
-                    let mut paren = 0usize;
-                    let mut bracket = 0usize;
-                    let mut brace = 0usize;
-                    while j < len {
-                        if let Some(end) = scan_raw_string_end(stripped, j) {
-                            j = end;
-                            continue;
-                        }
-                        if bytes[j] == b'"' {
-                            j = scan_quoted_string_end(stripped, j);
-                            continue;
-                        }
-                        if bytes[j] == b'\''
-                            && let Some(end) = scan_char_literal_end(stripped, j)
-                        {
-                            j = end;
-                            continue;
-                        }
-                        match bytes[j] {
-                            b'(' => paren += 1,
-                            b')' => paren = paren.saturating_sub(1),
-                            b'[' => bracket += 1,
-                            b']' => bracket = bracket.saturating_sub(1),
-                            b'{' => brace += 1,
-                            b'}' => {
-                                brace = brace.saturating_sub(1);
-                                if !stmt_only && brace == 0 && paren == 0 && bracket == 0 {
-                                    j += 1;
-                                    break;
-                                }
-                            }
-                            b';' if brace == 0 && paren == 0 && bracket == 0 => {
-                                j += 1;
-                                break;
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    i = j;
+                    let stop_on_top_brace_close =
+                        !matches!(first_kw, "let" | "use" | "const" | "static" | "type");
+                    i = scan_rust_balanced_end(
+                        stripped,
+                        j,
+                        RustLexStopMode::ItemBoundary {
+                            stop_on_top_brace_close,
+                        },
+                    );
                     continue;
                 }
             }
@@ -872,52 +918,8 @@ mod tests {
             j += 1;
         }
         let start = j;
-        let mut paren = 0usize;
-        let mut bracket = 0usize;
-        let mut brace = 0usize;
-        while j < len {
-            if let Some(end) = scan_raw_string_end(code, j) {
-                j = end;
-                continue;
-            }
-            if bytes[j] == b'"' {
-                j = scan_quoted_string_end(code, j);
-                continue;
-            }
-            if bytes[j] == b'\''
-                && let Some(end) = scan_char_literal_end(code, j)
-            {
-                j = end;
-                continue;
-            }
-            match bytes[j] {
-                b'(' => paren += 1,
-                b')' => {
-                    if paren == 0 && bracket == 0 && brace == 0 {
-                        break;
-                    }
-                    paren -= 1;
-                }
-                b'[' => bracket += 1,
-                b']' => {
-                    if paren == 0 && bracket == 0 && brace == 0 {
-                        break;
-                    }
-                    bracket -= 1;
-                }
-                b'{' => brace += 1,
-                b'}' => {
-                    if paren == 0 && bracket == 0 && brace == 0 {
-                        break;
-                    }
-                    brace -= 1;
-                }
-                b',' if paren == 0 && bracket == 0 && brace == 0 => break,
-                _ => {}
-            }
-            j += 1;
-        }
-        let expr = code[start..j].trim();
+        let end = scan_rust_balanced_end(code, start, RustLexStopMode::ExprDelimiter);
+        let expr = code[start..end].trim();
         (!expr.is_empty()).then(|| expr.to_owned())
     }
 
@@ -1884,5 +1886,61 @@ fn tuple_closed_call() {
         .expect("authorized guarded run should succeed");
         assert!(output.status.success());
         assert_eq!(decode_wsl_text(&output.stdout), "ok:hello");
+    }
+
+    #[test]
+    fn scan_rust_balanced_end_handles_item_and_expr_boundaries() {
+        let cases: &[(&str, RustLexStopMode, &str)] = &[
+            (
+                r##"fn t() { let a = r#"};"#; let b = "};\""; let c = '}'; } fn keep() {}"##,
+                RustLexStopMode::ItemBoundary {
+                    stop_on_top_brace_close: true,
+                },
+                r##"fn t() { let a = r#"};"#; let b = "};\""; let c = '}'; }"##,
+            ),
+            (
+                "mod tests; fn keep() {}",
+                RustLexStopMode::ItemBoundary {
+                    stop_on_top_brace_close: true,
+                },
+                "mod tests;",
+            ),
+            (
+                "const X: usize = { 1 + 2 }; fn keep() {}",
+                RustLexStopMode::ItemBoundary {
+                    stop_on_top_brace_close: false,
+                },
+                "const X: usize = { 1 + 2 };",
+            ),
+            (
+                r##"call(a, [1, 2], { let k = r#"),]"#; k }), next_arg"##,
+                RustLexStopMode::ExprDelimiter,
+                r##"call(a, [1, 2], { let k = r#"),]"#; k })"##,
+            ),
+            (
+                r#"foo("a,)\"", ')', [1, 2])) + 1"#,
+                RustLexStopMode::ExprDelimiter,
+                r#"foo("a,)\"", ')', [1, 2])"#,
+            ),
+            (
+                "arr_elem] + trailing",
+                RustLexStopMode::ExprDelimiter,
+                "arr_elem",
+            ),
+            (
+                "block_elem} + trailing",
+                RustLexStopMode::ExprDelimiter,
+                "block_elem",
+            ),
+            (
+                "unterminated(1, 2",
+                RustLexStopMode::ExprDelimiter,
+                "unterminated(1, 2",
+            ),
+        ];
+        for (source, mode, expected_prefix) in cases {
+            let end = scan_rust_balanced_end(source, 0, *mode);
+            assert_eq!(&source[..end], *expected_prefix, "source={source}");
+        }
     }
 }

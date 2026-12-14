@@ -152,8 +152,15 @@ pub(super) fn windows_file_holder_pids_unlocked(path: &Path) -> Result<Vec<u32>,
     Err(rc.0)
 }
 
+/// 在调用方已持有路径分片锁的前提下，以独占共享模式（`share_mode(0)`）探测 Windows 数据库文件句柄占用：
+/// - 打开成功或目标不存在（`NotFound`）→ `Ok(None)`；
+/// - 命中 Windows 共享/锁定冲突错误码 32/33 → `Ok(Some(LocalOccupancyHit { kind: DbHandle, .. }))`；
+/// - 其他 IO 错误：`strict == true` 时返回 `Err(...)`（Fail-Closed），`strict == false` 时宽松返回 `Ok(None)`。
 #[cfg(windows)]
-pub(super) fn probe_windows_db_handle_once_unlocked(db_path: &Path) -> Option<LocalOccupancyHit> {
+pub(super) fn probe_windows_db_handle_unlocked(
+    db_path: &Path,
+    strict: bool,
+) -> Result<Option<LocalOccupancyHit>, String> {
     use std::os::windows::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new()
         .read(true)
@@ -162,13 +169,15 @@ pub(super) fn probe_windows_db_handle_once_unlocked(db_path: &Path) -> Option<Lo
     {
         Ok(file) => {
             drop(file);
-            None
+            Ok(None)
         }
-        Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => Some(LocalOccupancyHit {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => Ok(Some(LocalOccupancyHit {
             kind: LocalOccupancyKind::DbHandle,
             os_error: err.raw_os_error(),
-        }),
-        Err(_) => None,
+        })),
+        Err(err) if strict => Err(format!("无法打开原生对话库核验句柄占用：{err}")),
+        Err(_) => Ok(None),
     }
 }
 
@@ -192,7 +201,9 @@ pub(super) fn filter_windows_db_hit_with_exempt_unlocked(
         {
             None
         }
-        Ok(holders) if holders.is_empty() => probe_windows_db_handle_once_unlocked(db_path),
+        Ok(holders) if holders.is_empty() => probe_windows_db_handle_unlocked(db_path, false)
+            .ok()
+            .flatten(),
         _ => Some(hit),
     }
 }
@@ -207,7 +218,9 @@ pub(super) fn probe_windows_db_handle_with_exempt(
     let _stripe_guard = local_occupancy_stripe_for_path(db_path)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let hit = probe_windows_db_handle_once_unlocked(db_path)?;
+    let hit = probe_windows_db_handle_unlocked(db_path, false)
+        .ok()
+        .flatten()?;
     filter_windows_db_hit_with_exempt_unlocked(db_path, hit, exempt_pids)
 }
 
@@ -251,29 +264,6 @@ pub(crate) fn safe_descendant_path_strict(
         return Err("原生目标路径越界".into());
     }
     Ok(last_meta.map(|meta| (current, meta)))
-}
-
-#[cfg(windows)]
-pub(super) fn probe_windows_db_handle_strict_unlocked(
-    db_path: &Path,
-) -> Result<Option<LocalOccupancyHit>, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(db_path)
-    {
-        Ok(file) => {
-            drop(file);
-            Ok(None)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => Ok(Some(LocalOccupancyHit {
-            kind: LocalOccupancyKind::DbHandle,
-            os_error: err.raw_os_error(),
-        })),
-        Err(err) => Err(format!("无法打开原生对话库核验句柄占用：{err}")),
-    }
 }
 
 /// 严格校验本机全部三个产品目录下的 `presence/<native_id>.lock` 均未被占用且无符号链接/权限错误。
@@ -480,7 +470,7 @@ pub(crate) fn probe_windows_session_db_holders(
                 let _stripe_guard = local_occupancy_stripe_for_path(&db_path)
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if probe_windows_db_handle_strict_unlocked(&db_path)?.is_some() {
+                if probe_windows_db_handle_unlocked(&db_path, true)?.is_some() {
                     let holders = windows_file_holder_pids_unlocked(&db_path)
                         .map_err(|code| format!("RmGetList 失败（Win32={code}）"))?;
                     if holders.is_empty() {
@@ -1038,4 +1028,62 @@ pub(crate) async fn wsl_session_occupancy_detailed_with_exempt_mode(
     }
     super::super::wsl_lifecycle::record_wsl_success(distribution);
     serde_json::from_slice(&output.stdout).ok()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn probe_windows_db_handle_unlocked_respects_strict_and_lenient_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let free_file = dir.path().join("free.db");
+        std::fs::write(&free_file, b"ok").expect("write free.db");
+        let missing_file = dir.path().join("missing.db");
+        let locked_file = dir.path().join("locked.db");
+        std::fs::write(&locked_file, b"busy").expect("write locked.db");
+        let _holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .expect("hold exclusive db handle");
+
+        #[derive(Clone, Copy)]
+        enum Expected {
+            Free,
+            Busy32,
+            StrictErr,
+        }
+
+        let cases: &[(&Path, bool, Expected)] = &[
+            (&free_file, false, Expected::Free),
+            (&free_file, true, Expected::Free),
+            (&missing_file, false, Expected::Free),
+            (&missing_file, true, Expected::Free),
+            (&locked_file, false, Expected::Busy32),
+            (&locked_file, true, Expected::Busy32),
+            (dir.path(), false, Expected::Free),
+            (dir.path(), true, Expected::StrictErr),
+        ];
+        for (path, strict, expected) in cases {
+            let res = probe_windows_db_handle_unlocked(path, *strict);
+            match expected {
+                Expected::Free => assert_eq!(res.unwrap(), None, "strict={strict}"),
+                Expected::Busy32 => {
+                    let hit = res.unwrap().expect("expected sharing violation hit");
+                    assert_eq!(hit.kind, LocalOccupancyKind::DbHandle);
+                    assert_eq!(hit.os_error, Some(32));
+                }
+                Expected::StrictErr => {
+                    let err = res.unwrap_err();
+                    assert!(
+                        err.starts_with("无法打开原生对话库核验句柄占用："),
+                        "unexpected err: {err}"
+                    );
+                }
+            }
+        }
+    }
 }

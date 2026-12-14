@@ -54,7 +54,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | CLI / ACP 严格三段 SemVer 版本号提取与非交互子进程限长读取及超时输出收集 | `rust-lock-instance-runtime` | `crates/elves-harness/src/instance_runtime.rs`：`parse_semver_display`、`read_limited_async`、`collect_child_output_with_timeout`（附 `ChildOutputOutcome`、`ChildOutputError`；同时锁定已删除旧名 `parse_cli_semver` 防复活；旧名 `read_limited` 因表外 `apps/elves/src-tauri/src/resource_cache.rs` 仍有不同语义的同步文件读取函数暂未纳入正则） |
 | HTTP 4xx/5xx 状态码 JSON 值解析、等待态 `activeFlags` 判定、内存轮次切片单轮项定位与只读子代理模型列表响应构造 | `rust-lock-service-history` | `crates/elves-harness/src/service_history.rs`：`parse_http_status_value`、`status_has_waiting_active_flags`、`resolve_turn_items_from_slice`、`build_subagent_models_response`（附 `TurnItemsMessages`；同时锁定已删除旧名 `waiting_on_user` 防复活） |
 | 按键分片异步互斥锁获取（`Mutex<HashMap<String, Arc<Mutex<()>>>>` 按键复用） | `rust-lock-keyed-locks` | `crates/elves-harness/src/keyed_locks.rs`：`keyed_lock`（同时锁定已删除旧名 `thread_lock`、`rename_lock` 防复活；`lock` 名称过短且 `antigravity/mod.rs` 等处存在表外同名方法，暂不纳入正则） |
-| UTF-16LE 字节流解码（去可选 BOM、忽略奇数尾字节、保留末尾 `\0`） | `rust-lock-wsl-python` | `crates/elves-harness/src/wsl_python.rs`：`decode_utf16le_bytes` |
+| UTF-16LE 字节流解码（去可选 BOM、忽略奇数尾字节、保留末尾 `\0`）与 Rust 词法括号平衡边界扫描 | `rust-lock-wsl-python` | `crates/elves-harness/src/wsl_python.rs`：`decode_utf16le_bytes`、`scan_rust_balanced_end` |
 | Mention 与工作区目录比对路径归一化（剥离扩展前缀、WSL UNC 规范化与可选 POSIX 小写化） | `rust-lock-quote-refs` | `crates/elves-harness/src/quote_refs.rs`：`normalize_mention_cmp_path`（同时锁定已删除旧名 `normalize_project_cwd_cmp` 防复活） |
 | 三后端共用排队编辑状态机、快照/只读视图、历史裁剪与取回草稿校验/暂存 | `rust-lock-queue-edit` | `crates/elves-harness/src/queue_edit.rs`：`begin_edit`、`commit_edit`、`cancel_edit`、`dismiss_edit`、`build_queued_edits_snapshot`、`build_queue_edit_state_view`、`compact_edits_map`、`validate_return_draft_preflight`、`validate_return_draft_commit`、`restage_return_draft`（附 `QueuedEditMessage`、`QueuedEditStore`、`MAX_COMPLETED_QUEUE_EDITS`；同时锁定已删除旧名 `compact_edits`、`apply_tracked_queued_edit`、`apply_legacy_or_begin_queued_edit`、`validate_return_draft_target` 防复活） |
 | Codex 队列非直发项判定、过期门控清理、未确认编辑判定、可派发排队项判定与发送回执落库移除 | `rust-lock-codex-store` | `crates/elves-harness/src/codex/store.rs`：`queue_has_non_direct`、`has_queue`、`prune_stale_queue_gates`、`has_unconfirmed_edit`、`has_dispatchable_queued_message`、`record_sent_and_remove_queued`（另含既有唯一实现 `has_unconfirmed_message`，因表外 `antigravity/queue.rs` 仍有同名方法暂不纳入正则） |
@@ -92,7 +92,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Claude 本机用户内容有效分片判定 | `rust-lock-claude-local-history` | `crates/elves-harness/src/claude_local/history.rs`：`is_meaningful_user_content_part` |
 | Claude 原生中断响应 ID 提取、按原生用户 ID 索引轮次与合成已完成单条目轮次 | `rust-lock-claude-projection` | `crates/elves-harness/src/claude/projection.rs`：`interruption_response_id`、`index_turns_by_native_user_id`、`push_synthetic_completed_turn` |
 | Antigravity ACP WSL 子进程优雅关闭与超时强制收尾 | `rust-lock-antigravity-acp` | `crates/elves-harness/src/antigravity/acp.rs`：`close_wsl_child_process` |
-| Antigravity ACP 会话守卫 Drop 后台 session/close 与按代次令牌解绑 | `rust-lock-antigravity-acp-pool` | `crates/elves-harness/src/antigravity/acp_pool.rs`：`spawn_close_and_detach_session` |
+| Antigravity ACP 会话守卫 Drop 后台 session/close 与按代次令牌解绑、已标记宿主异步关闭摘池与唤醒 | `rust-lock-antigravity-acp-pool` | `crates/elves-harness/src/antigravity/acp_pool.rs`：`spawn_close_and_detach_session`、`spawn_close_marked_host`（同时锁定已删除旧名 `spawn_close_marked_host_for_deletion` 防复活） |
 | Claude SDK CLI 代际锁内比对与释放防 ABA | `rust-lock-claude-sdk-peer` | `crates/elves-harness/src/claude_sdk/peer.rs`：`release_cli_for_generation`（同时锁定已删除旧名 `drop_cli` 防复活） |
 | 本地代理服务独占锁占用判定 | `rust-lock-local-proxy-service` | `crates/elves-core/src/local_proxy_service.rs`：`service_lock_is_held` |
 | WSL 探测与生命周期指数退避时长计算（饱和左移封顶） | `rust-lock-preferences` | `crates/elves-harness/src/preferences.rs`：`wsl_exponential_backoff`（同时锁定已删除旧名 `wsl_probe_backoff`、`delay_for_failures` 防复活） |
@@ -184,6 +184,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 进行中轮次墙钟耗时计算与非轮次用量增量观测 | `rust-lock-session-metrics` | `crates/elves-harness/src/session_metrics.rs`：`live_in_progress_duration_ms`、`observe_non_round_usage` |
 | 公开价格表 models.dev 长上下文阶梯字段拼装 | `rust-lock-public-prices` | `crates/elves-harness/src/public_prices.rs`：`insert_models_dev_context_tiers` |
 | 协议网关 Responses url_citation 注解解码 | `rust-lock-gateway-responses` | `crates/elves-core/src/gateway/responses.rs`：`decode_url_citation_annotation` |
+| Windows 原生对话库文件句柄独占模式（share_mode(0)）占用探测（宽松/严格） | `rust-lock-antigravity-local-store-occupancy` | `crates/elves-harness/src/antigravity/local_store/occupancy.rs`：`probe_windows_db_handle_unlocked`（同时锁定已删除旧名 `probe_windows_db_handle_once_unlocked`、`probe_windows_db_handle_strict_unlocked` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

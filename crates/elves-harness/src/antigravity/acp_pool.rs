@@ -1150,11 +1150,16 @@ impl AcpPool {
             Vec::with_capacity(marked_idle.len());
         for host in marked_idle {
             if use_deletion_close {
-                close_handles.push(self.spawn_close_marked_host_for_deletion(host));
+                close_handles.push(self.spawn_close_marked_host(host, |client| async move {
+                    let res = client.close_idle_for_deletion().await;
+                    if res.is_err() {
+                        client.close().await;
+                    }
+                    res
+                }));
             } else {
-                let handle = self.spawn_close_marked_host(host, HOST_GRACEFUL_CLOSE_WAIT, false);
-                close_handles.push(tokio::spawn(async move {
-                    let _ = handle.await;
+                close_handles.push(self.spawn_close_marked_host(host, |client| async move {
+                    client.close_gracefully(HOST_GRACEFUL_CLOSE_WAIT).await;
                     Ok(())
                 }));
             }
@@ -1246,7 +1251,11 @@ impl AcpPool {
         if !marked {
             return false;
         }
-        self.close_marked_host(host, wait, false).await;
+        let _ = self
+            .spawn_close_marked_host(host, move |client| async move {
+                client.close_gracefully(wait).await;
+            })
+            .await;
         true
     }
 
@@ -1280,54 +1289,28 @@ impl AcpPool {
 
     /// 在不可取消独立后台任务中关闭已标记 `HostState::Closing` 的宿主，确保即使外层 HTTP 请求被取消，
     /// 进程退出、`exited_tx = true`、池表摘除与延迟补删唤醒仍必定完成（杜绝永久僵尸 `Closing` 宿主）。
-    fn spawn_close_marked_host(
+    /// 具体关闭策略与返回值由 `close_client` 决定，保证进程退出后再摘除 `self.hosts` 并唤醒等待者。
+    fn spawn_close_marked_host<T, F, Fut>(
         self: &Arc<Self>,
         host: Arc<AcpHost>,
-        wait: Duration,
-        immediate: bool,
-    ) -> tokio::task::JoinHandle<()> {
+        close_client: F,
+    ) -> tokio::task::JoinHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AcpClient>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send,
+    {
         let pool = self.clone();
         tokio::spawn(async move {
             // 先等底层进程与进程树彻底退出释放全部 OS 句柄，再从 `self.hosts` 摘除并广播退出通知，
             // 避免关闭窗口期（200ms~5s）内 PID/WSL 豁免、删除与 `/rewind` 漏掉尚未退出的宿主。
-            if immediate {
-                host.client.close().await;
-            } else {
-                host.client.close_gracefully(wait).await;
-            }
+            let result = close_client(Arc::clone(&host.client)).await;
             {
                 let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
                 hosts.retain(|h| h.id != host.id);
             }
             pool.on_host_exited.notify_one();
-        })
-    }
-
-    async fn close_marked_host(
-        self: &Arc<Self>,
-        host: Arc<AcpHost>,
-        wait: Duration,
-        immediate: bool,
-    ) {
-        let _ = self.spawn_close_marked_host(host, wait, immediate).await;
-    }
-
-    fn spawn_close_marked_host_for_deletion(
-        self: &Arc<Self>,
-        host: Arc<AcpHost>,
-    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-        let pool = self.clone();
-        tokio::spawn(async move {
-            let res = host.client.close_idle_for_deletion().await;
-            if res.is_err() {
-                host.client.close().await;
-            }
-            {
-                let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
-                hosts.retain(|h| h.id != host.id);
-            }
-            pool.on_host_exited.notify_one();
-            res
+            result
         })
     }
 
@@ -1839,5 +1822,100 @@ mod tests {
         assert_eq!(drained_all.len(), 1);
         assert_eq!(drained_all[0].id, h2.id);
         assert_eq!(h2.state(), HostState::Draining);
+    }
+
+    #[tokio::test]
+    async fn spawn_close_marked_host_handles_all_close_strategies_and_notifies_waiters() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            Immediate,
+            Graceful,
+            IdleDeletionOk,
+            IdleDeletionErrFallback,
+        }
+
+        for (idx, case) in [
+            Case::Immediate,
+            Case::Graceful,
+            Case::IdleDeletionOk,
+            Case::IdleDeletionErrFallback,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let notify = Arc::new(Notify::new());
+            let pool = AcpPool::new(Arc::clone(&notify));
+            let host_key = key("antigravity:local", &format!("e:\\close-case-{idx}"), false);
+            let (res, _) = acquire_mock(&pool, &host_key, None, None).await;
+            let host = res.commit(&format!("nid-close-{idx}"), &format!("t-close-{idx}"));
+            {
+                let mut g = host.inner.lock().unwrap();
+                g.state = HostState::Closing;
+            }
+            let waiter = notify.notified();
+            tokio::pin!(waiter);
+            waiter.as_mut().enable();
+
+            match case {
+                Case::Immediate => {
+                    pool.spawn_close_marked_host(Arc::clone(&host), |client| async move {
+                        client.close().await;
+                    })
+                    .await
+                    .unwrap();
+                }
+                Case::Graceful => {
+                    pool.spawn_close_marked_host(Arc::clone(&host), |client| async move {
+                        client.close_gracefully(Duration::from_millis(50)).await;
+                    })
+                    .await
+                    .unwrap();
+                }
+                Case::IdleDeletionOk => {
+                    let outcome = pool
+                        .spawn_close_marked_host(Arc::clone(&host), |client| async move {
+                            let r = client.close_idle_for_deletion().await;
+                            if r.is_err() {
+                                client.close().await;
+                            }
+                            r
+                        })
+                        .await
+                        .unwrap();
+                    assert!(outcome.is_ok());
+                }
+                Case::IdleDeletionErrFallback => {
+                    let outcome = pool
+                        .spawn_close_marked_host(Arc::clone(&host), |client| async move {
+                            let r: anyhow::Result<()> = Err(anyhow::anyhow!("mock idle close err"));
+                            if r.is_err() {
+                                client.close().await;
+                            }
+                            r
+                        })
+                        .await
+                        .unwrap();
+                    assert!(
+                        outcome
+                            .unwrap_err()
+                            .to_string()
+                            .contains("mock idle close err")
+                    );
+                }
+            }
+
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("摘池后必须唤醒 on_host_exited 等待者");
+            assert!(host.client.has_exited());
+            assert!(
+                pool.hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry.id != host.id),
+                "关闭完成后必须从 pool.hosts 摘除该宿主"
+            );
+        }
     }
 }
