@@ -1,0 +1,7 @@
+id: rust-lock-turn-cache
+valid:
+  - 'fn on_evict() { crate::turn_cache::refresh_published_after_evict(&published); }'
+  - 'fn refresh_published_after_evict_for_test() {}'
+invalid:
+  - 'fn refresh_published_after_evict(&self) {}'
+  - 'impl SavedSlot { pub(super) fn refresh_published_after_evict(&self) {} }'

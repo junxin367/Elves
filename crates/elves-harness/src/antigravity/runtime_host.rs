@@ -539,7 +539,12 @@ impl Antigravity {
                 let resume_res = {
                     let _stage = crate::send_timing::stage("agyAcpSessionResumeMs");
                     client
-                        .session_resume(&c.native_id, effective_cwd, side_system_prompt.as_deref())
+                        .session_open(
+                            acp::SessionOpenMethod::Resume,
+                            &c.native_id,
+                            effective_cwd,
+                            side_system_prompt.as_deref(),
+                        )
                         .await
                 };
                 match resume_res {
@@ -562,7 +567,8 @@ impl Antigravity {
                     Err(_) => {
                         let _stage = crate::send_timing::stage("agyAcpSessionLoadMs");
                         client
-                            .session_load(
+                            .session_open(
+                                acp::SessionOpenMethod::Load,
                                 &c.native_id,
                                 effective_cwd,
                                 side_system_prompt.as_deref(),

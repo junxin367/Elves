@@ -9,3 +9,6 @@ invalid:
   - 'pub(super) async fn cleanup_and_force_kill_child() {}'
   - 'async fn force_kill_and_wait_child() {}'
   - 'impl AcpReadLoopContext { async fn cleanup_orphan_child_slot(&self) {} }'
+  - 'impl AcpClient { async fn session_open(&self) {} }'
+  - 'impl AcpClient { async fn session_load(&self) {} }'
+  - 'impl AcpClient { async fn session_resume(&self) {} }'

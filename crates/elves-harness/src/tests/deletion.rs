@@ -803,7 +803,12 @@ async fn permanent_deletion_native_agy_end_to_end() {
                     .all(|row| row["sessionId"] != target)
             );
             let failure = fresh
-                .session_load(&target, project.to_str().unwrap(), None)
+                .session_open(
+                    crate::antigravity::acp::SessionOpenMethod::Load,
+                    &target,
+                    project.to_str().unwrap(),
+                    None,
+                )
                 .await
                 .unwrap_err();
             assert!(
@@ -811,7 +816,12 @@ async fn permanent_deletion_native_agy_end_to_end() {
                 "{failure}"
             );
             fresh
-                .session_load(&control, project.to_str().unwrap(), None)
+                .session_open(
+                    crate::antigravity::acp::SessionOpenMethod::Load,
+                    &control,
+                    project.to_str().unwrap(),
+                    None,
+                )
                 .await
                 .unwrap();
             fresh.close_idle_for_deletion().await.unwrap();

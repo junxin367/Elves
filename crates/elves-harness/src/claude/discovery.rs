@@ -1144,8 +1144,63 @@ impl Claude {
         }
         self.sync_discovered(id, authorization).await?;
         let c = self.conversation(id).await?;
-        self.history_via_session_store(&self.session_store, &c, id, payload)
-            .await
+        // ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
+        // 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
+        // `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
+        match crate::session_store_bridge::read_history_from_session_store(
+            &self.session_store,
+            id,
+            payload,
+            self.loaded_session_store_memory_snapshot(id),
+            || self.export_session_store_snapshot(id),
+            true,
+            "Claude",
+        )
+        .await?
+        {
+            crate::session_store_bridge::HistoryStoreReadResult::Memory(mem) => {
+                self.history_from_turns_slice(&c, id, &mem.turns, payload, true)
+            }
+            crate::session_store_bridge::HistoryStoreReadResult::TurnItem {
+                turn_id,
+                stored,
+                ..
+            } => {
+                let mut turn = stored.into_internal_turn();
+                super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
+                Ok(
+                    crate::session_store_bridge::build_history_turn_items_response(
+                        id, &turn_id, turn, "claude",
+                    ),
+                )
+            }
+            crate::session_store_bridge::HistoryStoreReadResult::Page(page) => {
+                let turns: Vec<Value> = page
+                    .turns_desc
+                    .into_iter()
+                    .map(|stored| {
+                        let mut turn = stored.into_internal_turn();
+                        super::project_claude_displayed_turn(
+                            &mut turn,
+                            c.shared,
+                            c.live_preview.as_ref(),
+                        );
+                        turn
+                    })
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "threadId": id,
+                    "data": turns,
+                    // 用户要求修复中断假消息；HTTP 分页也提供完整有效 ID，旧缓存无需等待事件流才能退役错误轮次。
+                    "turnIds": page.turn_ids,
+                    "nextCursor": if page.start_index == 0 { Value::Null } else { json!(page.start_index.to_string()) },
+                    "transcriptEvents": [],
+                    "backend": "claude",
+                    "sessionPlan": page.latest_plan.unwrap_or_else(|| json!([])),
+                }))
+            }
+        }
     }
 
     /// 仅测试用：返回不拆离 `deferOutput` 的内联全量历史投影，供 SQLite 补水逐字段等价断言对照。
@@ -1156,109 +1211,6 @@ impl Claude {
             .context("缺少 Claude 会话 ID")?;
         let c = self.conversation(id).await?;
         self.history_from_memory_turns(&c, id, payload, false)
-    }
-
-    /// ARCH-R02 阶段 A：Claude `/api/read/history` 与 Read-Over-WS `history` 的 SQLite 主读路径。
-    /// 冷会话仅在首次读取时按需惰性导入 SQLite（绝不唤醒内存 `OnceLock`），超阈值工具输出返回
-    /// `deferOutput` 存根由前端按需经 `/api/read/hydrateOutput` 补齐。
-    async fn history_via_session_store(
-        self: &Arc<Self>,
-        bridge: &Arc<crate::session_store_bridge::SessionStoreBridge>,
-        c: &Conversation,
-        id: &str,
-        payload: &Value,
-    ) -> anyhow::Result<Value> {
-        let source = bridge
-            .resolve_fresh_read_source(id, self.loaded_session_store_memory_snapshot(id), || {
-                self.export_session_store_snapshot(id)
-            })
-            .await?;
-        match source {
-            crate::session_store_bridge::FreshReadSource::Deleted => {
-                return Err(error(404, "Claude 会话已永久删除"));
-            }
-            crate::session_store_bridge::FreshReadSource::Syncing => {
-                return Err(ApiError::new(503, "会话记录正在同步中，请稍后重试")
-                    .with_error_code(crate::session_store_bridge::SESSION_STORE_SYNCING_ERROR_CODE)
-                    .into());
-            }
-            crate::session_store_bridge::FreshReadSource::Memory(mem) => {
-                return self.history_from_turns_slice(c, id, &mem.turns, payload, true);
-            }
-            crate::session_store_bridge::FreshReadSource::Sqlite => {}
-        }
-
-        if !payload["turnId"].is_null() {
-            let turn_id = payload["turnId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| error(400, "Claude 轮次标识无效"))?;
-            if !payload["itemCursor"].is_null() {
-                return Err(error(400, "Claude 消息分页游标无效"));
-            }
-            let window = bridge
-                .query_turns_around_id(id.to_owned(), turn_id.to_owned(), 0, 0)
-                .await?
-                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
-            let mut turn = window
-                .turns
-                .into_iter()
-                .next()
-                .map(elves_session_store::StoredTurn::into_internal_turn)
-                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
-            super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
-            let items = turn["items"].as_array().cloned().unwrap_or_default();
-            return Ok(json!({
-                "ok": true,
-                "scope": "items",
-                "threadId": id,
-                "turnId": turn_id,
-                "data": items,
-                "itemsPageComplete": true,
-                "itemsComplete": true,
-                "itemsNextCursor": Value::Null,
-                "transcriptEvents": [],
-                "backend": "claude",
-            }));
-        }
-
-        let cursor = match &payload["cursor"] {
-            Value::Null => None,
-            Value::String(value) => Some(
-                value
-                    .parse::<usize>()
-                    .map_err(|_| error(400, "Claude 历史游标无效"))?,
-            ),
-            _ => return Err(error(400, "Claude 历史游标无效")),
-        };
-        let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
-            .map_err(|msg| error(400, msg))?;
-        let page = bridge
-            .query_history_page(id.to_owned(), cursor, page_limit, true)
-            .await?;
-        if page.cursor_out_of_range {
-            return Err(error(400, "Claude 历史游标无效"));
-        }
-        let turns: Vec<Value> = page
-            .turns_desc
-            .into_iter()
-            .map(|stored| {
-                let mut turn = stored.into_internal_turn();
-                super::project_claude_displayed_turn(&mut turn, c.shared, c.live_preview.as_ref());
-                turn
-            })
-            .collect();
-        Ok(json!({
-            "ok": true,
-            "threadId": id,
-            "data": turns,
-            // 用户要求修复中断假消息；HTTP 分页也提供完整有效 ID，旧缓存无需等待事件流才能退役错误轮次。
-            "turnIds": page.turn_ids,
-            "nextCursor": if page.start_index == 0 { Value::Null } else { json!(page.start_index.to_string()) },
-            "transcriptEvents": [],
-            "backend": "claude",
-            "sessionPlan": page.latest_plan.unwrap_or_else(|| json!([])),
-        }))
     }
 
     #[cfg(test)]

@@ -52,14 +52,6 @@ impl SavedSlot {
         *self.published.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(saved.clone());
     }
 
-    /// 缓存驱逐后重建已发布快照：借助 `SharedTurns::clone()` 清空旧快照上可能残留的局部 `view_pin` 强引用，
-    /// 保证被驱逐空闲会话的正文堆内存立即归零释放。
-    pub(super) fn refresh_published_after_evict(&self) {
-        let mut guard = self.published.write().unwrap_or_else(|e| e.into_inner());
-        let refreshed = (**guard).clone();
-        *guard = Arc::new(refreshed);
-    }
-
     pub(super) async fn lock(&self) -> SavedGuard<'_> {
         let guard = self.write.lock().await;
         self.suppress_drop_publish.store(false, Ordering::Release);

@@ -1,0 +1,18 @@
+# ARCH-R43：Antigravity 与 Claude 驱逐后已发布快照重建唯一实现位于 crates/elves-harness/src/turn_cache.rs。
+id: rust-lock-turn-cache
+language: Rust
+severity: error
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/turn_cache.rs），不得在此重新定义，请调用 turn_cache 中的函数。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
+files:
+  - "crates/**/*.rs"
+  - "apps/**/*.rs"
+ignores:
+  - "crates/elves-harness/src/turn_cache.rs"
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^(refresh_published_after_evict)$

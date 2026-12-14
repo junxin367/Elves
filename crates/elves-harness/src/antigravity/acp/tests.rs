@@ -1280,10 +1280,13 @@ rl.on('line', (line) => {
     assert!(c1.is_writer_broken());
     assert!(!c1.is_healthy_for_pool());
 
-    let resume_err = c1.session_resume("s-broken", ".", None).await.unwrap_err();
+    let resume_err = c1
+        .session_open(SessionOpenMethod::Resume, "s-broken", ".", None)
+        .await
+        .unwrap_err();
     let dispatch_failure = resume_err
         .downcast_ref::<crate::service_transport::DispatchFailure>()
-        .expect("坏写入器在 session_resume 快速失败必须返回原始 DispatchFailure");
+        .expect("坏写入器在 session_open(Resume) 快速失败必须返回原始 DispatchFailure");
     assert!(
         !dispatch_failure.dispatched,
         "未写出管道前快速失败必须标记 dispatched = false"
@@ -1580,4 +1583,60 @@ async fn close_wsl_child_process_respects_cleanup_flag_and_timeout_fallback() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn session_open_dispatches_load_and_resume_methods() {
+    let client = spawn_node_multiplexed_script(
+        r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  let q; try { q = JSON.parse(line); } catch { return; }
+  if (q.id === undefined) return;
+  console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { method: q.method, params: q.params } }));
+});
+"#,
+    )
+    .await;
+
+    let cases = [
+        (
+            "load_without_prompt",
+            SessionOpenMethod::Load,
+            "sess-load-1",
+            "e:/work/a",
+            None,
+            "session/load",
+        ),
+        (
+            "resume_with_prompt",
+            SessionOpenMethod::Resume,
+            "sess-resume-1",
+            "e:/work/b",
+            Some("append-rule"),
+            "session/resume",
+        ),
+    ];
+    for (name, method, session_id, cwd, system_prompt_append, want_method) in cases {
+        let reply = client
+            .session_open(method, session_id, cwd, system_prompt_append)
+            .await
+            .unwrap();
+        assert_eq!(reply["method"], want_method, "case={name}");
+        assert_eq!(reply["params"]["sessionId"], session_id, "case={name}");
+        assert_eq!(reply["params"]["cwd"], cwd, "case={name}");
+        assert_eq!(reply["params"]["mcpServers"], json!([]), "case={name}");
+        match system_prompt_append {
+            Some(text) => {
+                assert_eq!(
+                    reply["params"]["_meta"]["antigravity"]["systemPrompt"]["append"], text,
+                    "case={name}"
+                );
+            }
+            None => {
+                assert!(reply["params"].get("_meta").is_none(), "case={name}");
+            }
+        }
+    }
+    client.close().await;
 }

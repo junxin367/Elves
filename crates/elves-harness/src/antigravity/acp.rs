@@ -1192,6 +1192,21 @@ fn append_non_json_stdout(buf: &mut Vec<u8>, line: &[u8]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOpenMethod {
+    Load,
+    Resume,
+}
+
+impl SessionOpenMethod {
+    fn rpc_method(self) -> &'static str {
+        match self {
+            Self::Load => "session/load",
+            Self::Resume => "session/resume",
+        }
+    }
+}
+
 impl AcpClient {
     /// 启动支持按 `sessionId` 多路复用的共享 `agy acp` 进程（供 `AcpPool` 分组复用）。
     /// - 本机 Windows 实例通过 `os_pid()` 与 `RmGetList` 协同做 PID 级精准外部占用豁免；
@@ -2173,8 +2188,9 @@ impl AcpClient {
         }
     }
 
-    pub(crate) async fn session_load(
+    pub(crate) async fn session_open(
         &self,
+        method: SessionOpenMethod,
         session_id: &str,
         cwd: &str,
         system_prompt_append: Option<&str>,
@@ -2185,23 +2201,7 @@ impl AcpClient {
             "mcpServers": [],
         });
         Self::attach_system_prompt_append(&mut params, system_prompt_append);
-        self.request_with_timeout("session/load", params, Some(RPC_TIMEOUT))
-            .await
-    }
-
-    pub(crate) async fn session_resume(
-        &self,
-        session_id: &str,
-        cwd: &str,
-        system_prompt_append: Option<&str>,
-    ) -> anyhow::Result<Value> {
-        let mut params = json!({
-            "sessionId": session_id,
-            "cwd": cwd,
-            "mcpServers": [],
-        });
-        Self::attach_system_prompt_append(&mut params, system_prompt_append);
-        self.request_with_timeout("session/resume", params, Some(RPC_TIMEOUT))
+        self.request_with_timeout(method.rpc_method(), params, Some(RPC_TIMEOUT))
             .await
     }
 

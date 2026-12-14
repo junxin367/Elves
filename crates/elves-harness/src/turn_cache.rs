@@ -586,6 +586,14 @@ impl TurnSlot {
     }
 }
 
+/// 缓存驱逐后重建已发布快照：借助外层快照 `Clone`（内部轮次容器克隆时清空残留的局部 `view_pin` 强引用），
+/// 保证被驱逐空闲会话的正文堆内存立即归零释放（Antigravity / Claude 驱逐钩子共用）。
+pub(crate) fn refresh_published_after_evict<T: Clone>(published: &RwLock<Arc<T>>) {
+    let mut guard = published.write().unwrap_or_else(|e| e.into_inner());
+    let refreshed = (**guard).clone();
+    *guard = Arc::new(refreshed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

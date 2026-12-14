@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(close_wsl_child_process|cleanup_and_force_kill_child|force_kill_and_wait_child|cleanup_orphan_child_slot)$
+    regex: ^(close_wsl_child_process|cleanup_and_force_kill_child|force_kill_and_wait_child|cleanup_orphan_child_slot|session_load|session_open|session_resume)$

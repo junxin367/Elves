@@ -879,14 +879,6 @@ impl ClaudeSavedSlot {
             Arc::new((*saved.conversations).clone());
     }
 
-    /// 缓存驱逐后重建已发布快照：借助 `Turns::clone()` 清空旧快照上可能残留的局部 `view_pin` 强引用，
-    /// 保证被驱逐空闲会话的正文堆内存立即归零释放。
-    fn refresh_published_after_evict(&self) {
-        let mut guard = self.published.write().unwrap_or_else(|e| e.into_inner());
-        let refreshed = (**guard).clone();
-        *guard = Arc::new(refreshed);
-    }
-
     fn record_pending_mirror_ids(&self, ids: BTreeSet<String>) {
         if ids.is_empty() {
             return;
@@ -1162,16 +1154,7 @@ impl Claude {
                     snap.last_status.as_str(),
                     "completed" | "failed" | "interrupted"
                 );
-                let last_outcome = snap
-                    .last_turn
-                    .as_ref()
-                    .map(|t| {
-                        crate::service_history::latest_turn_outcome(
-                            std::slice::from_ref(t),
-                            snap.last_status == "inProgress",
-                        )
-                    })
-                    .unwrap_or(Value::Null);
+                let last_outcome = snap.last_turn_outcome_value();
                 let stale_active_native = last_is_terminal
                     && (existing.native_status["tempo"] == "active"
                         || existing.native_status["sessionStatus"] == "waiting");
@@ -1206,16 +1189,7 @@ impl Claude {
                 snap: crate::session_store_bridge::ReconcileSnapshotView,
                 config: WslConfig,
             ) {
-                let last_outcome = snap
-                    .last_turn
-                    .as_ref()
-                    .map(|t| {
-                        crate::service_history::latest_turn_outcome(
-                            std::slice::from_ref(t),
-                            snap.last_status == "inProgress",
-                        )
-                    })
-                    .unwrap_or(Value::Null);
+                let last_outcome = snap.last_turn_outcome_value();
                 let title = snap.default_title();
                 let created_at = snap.resolved_created_at();
                 // 规范 `claude-<uuid>` 会话默认按共享模型恢复，由随后的 `load_turns_with_cache` 挂接 SQLite `TurnSlot`；
@@ -1409,7 +1383,7 @@ impl Claude {
         let weak_evict = Arc::downgrade(&service);
         turn_cache.set_eviction_hook(Arc::new(move || {
             if let Some(svc) = weak_evict.upgrade() {
-                svc.saved.refresh_published_after_evict();
+                crate::turn_cache::refresh_published_after_evict(&svc.saved.published);
             }
         }));
         Ok(service)
@@ -2769,6 +2743,7 @@ impl Claude {
                         claimed.push(crate::session_store_bridge::claim_update_meta_commit(
                             bridge,
                             c.mirror_session_meta(),
+                            None,
                         ));
                         continue;
                     };
@@ -2788,13 +2763,11 @@ impl Claude {
                             }),
                         };
                     if meta_only {
-                        claimed.push(
-                            crate::session_store_bridge::claim_update_meta_commit_with_fallback(
-                                bridge,
-                                c.mirror_session_meta(),
-                                turns_arc,
-                            ),
-                        );
+                        claimed.push(crate::session_store_bridge::claim_update_meta_commit(
+                            bridge,
+                            c.mirror_session_meta(),
+                            Some(turns_arc),
+                        ));
                         continue;
                     }
                     let dirty = c.turns.take_mirror_dirty();

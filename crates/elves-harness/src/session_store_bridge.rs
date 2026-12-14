@@ -13,13 +13,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::api_error::ApiError;
 use crate::turn_cache::SharedTurnVec;
 use anyhow::Context;
 #[cfg(test)]
 use elves_session_store::IncrementalSyncReport;
 use elves_session_store::{IncrementalTurnPatch, SessionStore, is_metrics_retired_turn};
 use rusqlite::{Connection, OpenFlags, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 pub(crate) use elves_session_store::{
@@ -38,6 +39,20 @@ pub(crate) enum FreshReadSource {
     Deleted,
     /// 会话未加载于内存且等待 2 秒后在途镜像仍未追平。
     Syncing,
+}
+
+/// `read_history_from_session_store` 经新鲜度核对与参数校验后的统一历史读结果。
+pub(crate) enum HistoryStoreReadResult {
+    /// 后台镜像尚在途中且会话在内存中：调用方直接使用内存快照构造 `deferOutput` 视图。
+    Memory(LoadedSessionMemorySnapshot),
+    /// `payload["turnId"]` 非空时的单轮次 SQLite 查询结果。
+    TurnItem {
+        turn_id: String,
+        stored: StoredTurn,
+        total_turns: i64,
+    },
+    /// 常规历史分页 SQLite 查询结果（已校验游标未越界）。
+    Page(HistoryPageSnapshot),
 }
 
 /// 面向后端镜像写入与惰性导入的会话元数据入参类型别名。
@@ -1485,35 +1500,143 @@ pub(crate) fn claim_incremental_commit(
     })
 }
 
-/// 为未加载冷会话分配纯元数据代次并组装 `UpdateMeta` 提交指令（`fallback_turns: None`，绝不唤醒冷会话读盘；
-/// ARCH-R25 / ARCH-R39 S1-1 Claude/Antigravity 共用）。
+/// 校验 `payload["turnId"]` 与 `payload["itemCursor"]`：无 `turnId` 返回 `Ok(None)`，
+/// 非法 `turnId` 或非空 `itemCursor` 返回带调用方前缀标签的 400 错误（Antigravity / Claude 共用）。
+pub(crate) fn parse_history_turn_items_request<'a>(
+    payload: &'a Value,
+    error_prefix: &str,
+) -> anyhow::Result<Option<&'a str>> {
+    if payload["turnId"].is_null() {
+        return Ok(None);
+    }
+    let turn_id = payload["turnId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::new(400, format!("{error_prefix} 轮次标识无效")))?;
+    if !payload["itemCursor"].is_null() {
+        return Err(ApiError::new(400, format!("{error_prefix} 消息分页游标无效")).into());
+    }
+    Ok(Some(turn_id))
+}
+
+/// 构造单轮 `scope = "items"` 历史响应（Antigravity / Claude 共用）。
+pub(crate) fn build_history_turn_items_response(
+    thread_id: &str,
+    turn_id: &str,
+    mut turn: Value,
+    backend: &str,
+) -> Value {
+    let items = turn
+        .get_mut("items")
+        .map(Value::take)
+        .and_then(|v| match v {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_default();
+    json!({
+        "ok": true,
+        "scope": "items",
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "data": items,
+        "itemsPageComplete": true,
+        "itemsComplete": true,
+        "itemsNextCursor": Value::Null,
+        "transcriptEvents": [],
+        "backend": backend,
+    })
+}
+
+/// ARCH-R02 阶段 A：Antigravity 与 Claude `/api/read/history` 共用的 SQLite 读源解析、
+/// 参数校验与单轮/分页查询骨架；差异仅通过 `include_latest_plan` 与 `error_prefix` 传入。
+pub(crate) async fn read_history_from_session_store<F, Fut>(
+    bridge: &SessionStoreBridge,
+    session_id: &str,
+    payload: &Value,
+    memory_snapshot: Option<LoadedSessionMemorySnapshot>,
+    export_legacy: F,
+    include_latest_plan: bool,
+    error_prefix: &str,
+) -> anyhow::Result<HistoryStoreReadResult>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<(SessionMetaInput, Value)>>,
+{
+    match bridge
+        .resolve_fresh_read_source(session_id, memory_snapshot, export_legacy)
+        .await?
+    {
+        FreshReadSource::Deleted => {
+            return Err(ApiError::new(404, format!("{error_prefix} 会话已永久删除")).into());
+        }
+        FreshReadSource::Syncing => {
+            return Err(ApiError::new(503, "会话记录正在同步中，请稍后重试")
+                .with_error_code(SESSION_STORE_SYNCING_ERROR_CODE)
+                .into());
+        }
+        FreshReadSource::Memory(mem) => return Ok(HistoryStoreReadResult::Memory(mem)),
+        FreshReadSource::Sqlite => {}
+    }
+
+    if let Some(turn_id) = parse_history_turn_items_request(payload, error_prefix)? {
+        let window = bridge
+            .query_turns_around_id(session_id.to_owned(), turn_id.to_owned(), 0, 0)
+            .await?
+            .ok_or_else(|| ApiError::new(404, format!("{error_prefix} 会话轮次不存在")))?;
+        let total_turns = window.total_turns;
+        let stored = window
+            .turns
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::new(404, format!("{error_prefix} 会话轮次不存在")))?;
+        return Ok(HistoryStoreReadResult::TurnItem {
+            turn_id: turn_id.to_owned(),
+            stored,
+            total_turns,
+        });
+    }
+
+    let cursor = match &payload["cursor"] {
+        Value::Null => None,
+        Value::String(value) => Some(
+            value
+                .parse::<usize>()
+                .map_err(|_| ApiError::new(400, format!("{error_prefix} 历史游标无效")))?,
+        ),
+        _ => return Err(ApiError::new(400, format!("{error_prefix} 历史游标无效")).into()),
+    };
+    let page_limit = crate::service_history::parse_history_page_limit(&payload["limit"], 10)
+        .map_err(|msg| ApiError::new(400, msg))?;
+    let page = bridge
+        .query_history_page(
+            session_id.to_owned(),
+            cursor,
+            page_limit,
+            include_latest_plan,
+        )
+        .await?;
+    if page.cursor_out_of_range {
+        return Err(ApiError::new(400, format!("{error_prefix} 历史游标无效")).into());
+    }
+    Ok(HistoryStoreReadResult::Page(page))
+}
+
+/// 为会话分配纯元数据代次并组装 `UpdateMeta` 提交指令（ARCH-R25 / ARCH-R39 S1-1 Claude/Antigravity 共用）：
+/// - 未加载冷会话传 `fallback_turns: None`，绝不唤醒冷会话读盘；
+/// - 已加载热会话传 `fallback_turns: Some(turns)`（零拷贝 O(1) `Arc` 克隆），消除异步持 `saved.lock().await`
+///   期间的同步 SQLite 查询；若 `spawn_blocking` 单写锁内发现库内尚无该行，则在同一写锁内顺带完成完整轮次补入库。
 pub(crate) fn claim_update_meta_commit(
     bridge: &SessionStoreBridge,
     meta: SessionMetaInput,
+    fallback_turns: Option<SharedTurnVec>,
 ) -> SessionStoreCommit {
     let generation =
         bridge.next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Meta);
     SessionStoreCommit::UpdateMeta {
         generation,
         meta,
-        fallback_turns: None,
-    }
-}
-
-/// ARCH-R39 S1-1：为已加载热会话分配纯元数据代次并携带零拷贝 `fallback_turns`（O(1) `Arc` 克隆），
-/// 消除异步持 `saved.lock().await` 期间的同步 SQLite 查询；若 `spawn_blocking` 单写锁内发现库内尚无该行，
-/// 则在同一写锁内顺带完成完整轮次补入库。
-pub(crate) fn claim_update_meta_commit_with_fallback(
-    bridge: &SessionStoreBridge,
-    meta: SessionMetaInput,
-    fallback_turns: SharedTurnVec,
-) -> SessionStoreCommit {
-    let generation =
-        bridge.next_mirror_generation_for(&meta.session_id, MirrorGenerationKind::Meta);
-    SessionStoreCommit::UpdateMeta {
-        generation,
-        meta,
-        fallback_turns: Some(fallback_turns),
+        fallback_turns,
     }
 }
 
@@ -1748,6 +1871,18 @@ impl ReconcileSnapshotView {
         } else {
             self.updated_at
         }
+    }
+
+    pub(crate) fn last_turn_outcome_value(&self) -> Value {
+        self.last_turn
+            .as_ref()
+            .map(|t| {
+                crate::service_history::latest_turn_outcome(
+                    std::slice::from_ref(t),
+                    self.last_status == "inProgress",
+                )
+            })
+            .unwrap_or(Value::Null)
     }
 }
 
@@ -4131,7 +4266,7 @@ mod tests {
         );
         assert_eq!(bridge.expected_content_generation(session_id), 0);
 
-        let commit = claim_update_meta_commit_with_fallback(&bridge, meta, Arc::clone(&turns));
+        let commit = claim_update_meta_commit(&bridge, meta, Some(Arc::clone(&turns)));
         let (generation, claimed_meta, fallback_turns) = match commit {
             SessionStoreCommit::UpdateMeta {
                 generation,
@@ -4239,7 +4374,7 @@ mod tests {
             "decoy-out",
         )]);
 
-        let commit = claim_update_meta_commit_with_fallback(&bridge, updated_meta, decoy_fallback);
+        let commit = claim_update_meta_commit(&bridge, updated_meta, Some(decoy_fallback));
         let (g2, claimed_meta, fallback_turns) = match commit {
             SessionStoreCommit::UpdateMeta {
                 generation,
@@ -4331,7 +4466,7 @@ mod tests {
             "绝不能因吞错而写入的轮次",
             "bad-out",
         )]);
-        let commit = claim_update_meta_commit_with_fallback(&bridge, failing_meta, fallback_turns);
+        let commit = claim_update_meta_commit(&bridge, failing_meta, Some(fallback_turns));
         let (committed_count, err) = commit_batch_sync_counted(&bridge, vec![commit])
             .await
             .expect_err("真实 SQLite 更新失败必须向上返回 Err 而非被吞掉");
@@ -4419,5 +4554,265 @@ mod tests {
             0
         );
         assert!(!bridge.is_expected_deleted("session-gen-kind-other"));
+    }
+
+    #[test]
+    fn parse_history_turn_items_request_table() {
+        let cases = [
+            ("无 turnId", json!({}), "Antigravity", Ok(None)),
+            ("null turnId", json!({ "turnId": null }), "Claude", Ok(None)),
+            (
+                "有效 turnId",
+                json!({ "turnId": "turn-1" }),
+                "Antigravity",
+                Ok(Some("turn-1")),
+            ),
+            (
+                "空串 turnId",
+                json!({ "turnId": "" }),
+                "Antigravity",
+                Err((400, "Antigravity 轮次标识无效")),
+            ),
+            (
+                "非字符串 turnId",
+                json!({ "turnId": 42 }),
+                "Claude",
+                Err((400, "Claude 轮次标识无效")),
+            ),
+            (
+                "非空 itemCursor",
+                json!({ "turnId": "turn-1", "itemCursor": "0" }),
+                "Claude",
+                Err((400, "Claude 消息分页游标无效")),
+            ),
+        ];
+        for (name, payload, prefix, expected) in cases {
+            let result = parse_history_turn_items_request(&payload, prefix);
+            match (result, expected) {
+                (Ok(actual), Ok(want)) => assert_eq!(actual, want, "case={name}"),
+                (Err(err), Err((want_code, want_msg))) => {
+                    let api = err.downcast_ref::<ApiError>().expect("应返回 ApiError");
+                    assert_eq!(api.status_code(), want_code, "case={name}");
+                    assert_eq!(api.message, want_msg, "case={name}");
+                }
+                (other, want) => panic!("case={name}: actual={other:?}, expected={want:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_history_from_session_store_table() {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let sid = "session-history-read-table";
+        let meta = sample_meta(sid, "claude");
+        let g1 = bridge.next_mirror_generation_for(sid, MirrorGenerationKind::Content);
+        let mut turn0 = sample_turn_with_output(0, "p0", "o0");
+        turn0["plan"] = json!([{ "step": "s1", "status": "completed" }]);
+        let turn1 = sample_turn_with_output(1, "p1", "o1");
+        assert!(commit_turns_via_primary(&bridge, g1, meta, vec![turn0, turn1]).await);
+
+        // 1) Page 分支：include_latest_plan = false vs true 及非法/越界游标与非法 limit
+        let page_cases = [
+            ("不含 plan", false, "Antigravity", false),
+            ("含 plan", true, "Claude", true),
+        ];
+        for (name, include_plan, prefix, expect_plan) in page_cases {
+            let res = read_history_from_session_store(
+                &bridge,
+                sid,
+                &json!({ "limit": 10 }),
+                None,
+                || async { None },
+                include_plan,
+                prefix,
+            )
+            .await
+            .unwrap();
+            match res {
+                HistoryStoreReadResult::Page(page) => {
+                    assert_eq!(page.turn_ids, vec!["turn-id-0", "turn-id-1"], "case={name}");
+                    assert_eq!(page.latest_plan.is_some(), expect_plan, "case={name}");
+                }
+                _ => panic!("case={name}: 预期 Page"),
+            }
+        }
+
+        let err_cases = [
+            (
+                "非法游标类型",
+                json!({ "cursor": 123 }),
+                "Antigravity",
+                400,
+                "Antigravity 历史游标无效",
+            ),
+            (
+                "非法游标字符串",
+                json!({ "cursor": "abc" }),
+                "Claude",
+                400,
+                "Claude 历史游标无效",
+            ),
+            (
+                "越界游标",
+                json!({ "cursor": "99" }),
+                "Antigravity",
+                400,
+                "Antigravity 历史游标无效",
+            ),
+            (
+                "不存在轮次",
+                json!({ "turnId": "missing" }),
+                "Claude",
+                404,
+                "Claude 会话轮次不存在",
+            ),
+            ("非法 limit", json!({ "limit": 0 }), "Claude", 400, ""),
+        ];
+        for (name, payload, prefix, want_code, want_msg) in err_cases {
+            let err = match read_history_from_session_store(
+                &bridge,
+                sid,
+                &payload,
+                None,
+                || async { None },
+                false,
+                prefix,
+            )
+            .await
+            {
+                Ok(_) => panic!("case={name}: 预期返回错误"),
+                Err(err) => err,
+            };
+            let api = err.downcast_ref::<ApiError>().expect("应返回 ApiError");
+            assert_eq!(api.status_code(), want_code, "case={name}");
+            if !want_msg.is_empty() {
+                assert_eq!(api.message, want_msg, "case={name}");
+            }
+        }
+
+        // 2) TurnItem 命中分支
+        match read_history_from_session_store(
+            &bridge,
+            sid,
+            &json!({ "turnId": "turn-id-1" }),
+            None,
+            || async { None },
+            false,
+            "Antigravity",
+        )
+        .await
+        .unwrap()
+        {
+            HistoryStoreReadResult::TurnItem {
+                turn_id,
+                stored,
+                total_turns,
+            } => {
+                assert_eq!(turn_id, "turn-id-1");
+                assert_eq!(stored.turn_seq, 1);
+                assert_eq!(total_turns, 2);
+            }
+            _ => panic!("预期 TurnItem"),
+        }
+
+        // 3) Memory 分支（存在未镜像轮次且传入内存快照）
+        let mem_turns = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(0, "m", "o")]);
+        let mem_snap = LoadedSessionMemorySnapshot {
+            backend: "claude",
+            native_id: String::new(),
+            updated_at_ms: 1_700_000_000_000,
+            turns: Arc::clone(&mem_turns),
+            has_unmirrored_turns: true,
+        };
+        match read_history_from_session_store(
+            &bridge,
+            sid,
+            &json!({}),
+            Some(mem_snap),
+            || async { None },
+            true,
+            "Claude",
+        )
+        .await
+        .unwrap()
+        {
+            HistoryStoreReadResult::Memory(mem) => assert!(Arc::ptr_eq(&mem.turns, &mem_turns)),
+            _ => panic!("预期 Memory"),
+        }
+
+        // 4) Deleted 分支（404 + 前缀）与 Syncing 分支（503 + errorCode）
+        let deleted_sid = "session-history-deleted";
+        let _ = bridge.next_mirror_generation_for(deleted_sid, MirrorGenerationKind::Delete);
+        let del_err = match read_history_from_session_store(
+            &bridge,
+            deleted_sid,
+            &json!({}),
+            None,
+            || async { None },
+            false,
+            "Antigravity",
+        )
+        .await
+        {
+            Ok(_) => panic!("Deleted 应返回 404"),
+            Err(err) => err,
+        };
+        let del_api = del_err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(del_api.status_code(), 404);
+        assert_eq!(del_api.message, "Antigravity 会话已永久删除");
+
+        let syncing_sid = "session-history-syncing";
+        let _ = bridge.next_mirror_generation_for(syncing_sid, MirrorGenerationKind::Content);
+        let sync_err = match read_history_from_session_store(
+            &bridge,
+            syncing_sid,
+            &json!({}),
+            None,
+            || async { None },
+            true,
+            "Claude",
+        )
+        .await
+        {
+            Ok(_) => panic!("Syncing 应返回 503"),
+            Err(err) => err,
+        };
+        let sync_api = sync_err.downcast_ref::<ApiError>().unwrap();
+        assert_eq!(sync_api.status_code(), 503);
+        assert_eq!(sync_api.message, "会话记录正在同步中，请稍后重试");
+        assert_eq!(
+            sync_api.error_code(),
+            Some(SESSION_STORE_SYNCING_ERROR_CODE)
+        );
+    }
+
+    #[test]
+    fn claim_update_meta_commit_handles_none_and_some_fallback() {
+        let bridge = SessionStoreBridge::new_in_memory().unwrap();
+        let turns = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(0, "q", "a")]);
+        let cases = [
+            ("冷会话 None", "sid-meta-none", None),
+            ("热会话 Some", "sid-meta-some", Some(Arc::clone(&turns))),
+        ];
+        for (name, sid, fallback) in cases {
+            let expect_some = fallback.is_some();
+            let commit = claim_update_meta_commit(&bridge, sample_meta(sid, "claude"), fallback);
+            match commit {
+                SessionStoreCommit::UpdateMeta {
+                    generation,
+                    meta,
+                    fallback_turns,
+                } => {
+                    assert_eq!(generation, 1, "case={name}");
+                    assert_eq!(meta.session_id, sid, "case={name}");
+                    assert_eq!(fallback_turns.is_some(), expect_some, "case={name}");
+                    if let Some(arc) = fallback_turns {
+                        assert!(Arc::ptr_eq(&arc, &turns), "case={name}");
+                    }
+                }
+                SessionStoreCommit::Incremental(_) => panic!("case={name}: 预期 UpdateMeta"),
+            }
+            assert_eq!(bridge.expected_content_generation(sid), 0, "case={name}");
+        }
     }
 }
