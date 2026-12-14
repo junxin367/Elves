@@ -237,3 +237,17 @@ d1e7c8b2860c # I3 gateway/chat.rs 与 gateway/responses.rs 已共用 encode_open
 d0cecb084331 # I3 删除转发壳后 codex/sides.rs 与 session_metrics.rs 测试各自直连唯一实现 observe_non_round_usage 并传入 MissingBaselineDecision 策略闭包的调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 0812af9cb399 # I1 gateway/ir.rs::join_non_empty_text_parts 过滤空白文本供 system/thinking 拼接，gateway/responses.rs::join_text_parts 保留全部 IrPart::Text 供 Responses 文本段还原，职责与过滤边界不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 7d91624d25ca # I2 单行 serde 惯用字段判断 .get("type").and_then(Value::as_str) == Some("text")，跨 gateway/chat.rs 与 claude_local/* 无合并价值三类（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+f173b0a89884 # I3 assets/harness/session-tools/changes-protocol.js::validRepository（前端 JS）与 crates/elves-core/src/paths.rs（后端 Rust）跨语言对称路径校验，无法共享代码模块（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+b49fca0ff05b # I2 assets/harness/recovery-store.js 两处 3 行 .then(removedKeys => ...) 清理 accessedAtOverlay 的惯用短闭包，无跨调用方规则（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+7f53ba267627 # I1 features/scheduled-tasks.js::scheduledSelectTriggerContent 按 selected?.icon 恒带 chevron 渲染定时任务模式下拉，ui/select.js::renderSelectIconLabel 按固定 iconName 与可选 showChevron 渲染项目选择器，职责与触发条件不同（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+1f1a5447f67b # I3 session-files.js 与 changes-store.js 已统一调用 readJsonOverWsOrFallback，仅外层传入各自 action/afterRpc/isOkBody/报错文案的配置样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+1ccd1e88d9b5 # I3 1f1a5447f67b 的内嵌 1 行 buildError 回调配置样板（读取失败 vs 请求失败文案不同，已共用 readJsonOverWsOrFallback）（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d799aa50b43d # I1 session-menu.js 带 !event.isComposing IME 保护并调用本地 open()，ui/popup.js::createPopupArrowOpenKeyHandler 为通用无 IME 过滤的弹窗键盘处理器工厂（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+d2718f5447cc # I1 features/settings/instance-settings.js 结合 runtimeById 计算「暂不可用/未安装」与常规页禁用策略，permissions.js::buildSettingsInstanceOption 为基础权限页选项构造（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+ba82f540a1fc # I3 search-auto-close.js::onContextMenu 与 onFocusIn 已统一调用 closeSearchIfExternalTarget，仅外层传入各自布尔开关的 8 行调用样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+299c8a43533b # I3 ui/datetime.js::prevBtn.onclick 与 nextBtn.onclick 已统一调用 stepCalendarMonth(..., -1/1) + sync() 的 2 行事件绑定样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+aec03a73680f # I3 features/local-files.js::buildReferenceMenuOptions 与 features/sidebar/actions.js 已统一调用 buildWorkspaceFileMenuOptions，仅外层传入各自预览/浏览器打开/引用插入回调的参数对象样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+4bb26374ff8e # I2 subagent-views.js::schedule 与 task-views.js::schedule 均为 3 行 clearTimeout + owned() setTimeout 惯用定时器调度片段（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+eef503d93fc3 # I3 features/remote-access.js 两处 input 监听已统一调用 patchFrpConfigWithAutoOrigin，分别为 serverAddr 与 remotePort 绑定重绘的 3 行事件样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+248d8526d923 # I3 features/session/page-lifecycle.js 宽限到期回调与传输在线立即离线分支已共用 beginOfflineConnectionGrace，保留不同生命周期时机的退役顺序样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
+158c7a63287d # I3 features/composer/skill-catalog.js::skillCatalogFresh 与 skillCatalogUsable 已统一调用 catalogWithinMaxAge，分别按 catalogCacheMs（含 epoch/失效校验）与 catalogFallbackMs 做新鲜度与可用性判定（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
