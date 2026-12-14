@@ -240,6 +240,11 @@ async function resolveGoalEditReceipt(threadId = readMainSessionState().selected
   setGoalEditReceiptRequestFor(threadId, request);
   return request;
 }
+export function focusGoalEditInput() {
+  queueMicrotask(() => {
+    if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus();
+  });
+}
 function beginGoalEdit(goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅当轮只读展示，禁止编辑。
   if (goal?.source === "antigravity") return;
@@ -266,9 +271,7 @@ function beginGoalEdit(goal) {
   }
   if (goalEditDraftFor(id)) {
     renderGoalEditor(goal, pendingRecord);
-    queueMicrotask(() => {
-      if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus();
-    });
+    focusGoalEditInput();
     return;
   }
   setGoalEditDraftFor(id, {
@@ -277,9 +280,7 @@ function beginGoalEdit(goal) {
     objective: pendingRecord?.payload.objective || baseline.objective,
   });
   notifyGoalStatusChanged(id);
-  queueMicrotask(() => {
-    if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus();
-  });
+  focusGoalEditInput();
 }
 function cancelGoalEdit(threadId = null) {
   const dialog = $("#goal-edit-dialog");

@@ -1,0 +1,13 @@
+id: js-lock-messages-media
+valid:
+  - 'import { bindGuardedClick } from "./media.js";'
+  - 'bindGuardedClick(node, () => {});'
+  - 'const helper = { bindGuardedClick(el, fn) {} };'
+  - 'function bindGuardedClickOnce(el, fn) {}'
+  - 'export { bindGuardedClickOnce } from "./other.js";'
+invalid:
+  - 'function bindGuardedClick(el, onActivate) {}'
+  - 'export const bindGuardedClick = (el, onActivate) => {};'
+  - 'export { bindGuardedClick } from "./media.js";'
+  - 'export { bindClick as bindGuardedClick };'
+  - 'export { bindClick as bindGuardedClick } from "./media.js";'

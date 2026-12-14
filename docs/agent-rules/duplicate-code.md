@@ -76,6 +76,11 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 离线 4.5s 软重连宽限期入口 | `js-lock-page-lifecycle` | `assets/harness/features/session/page-lifecycle.js`：`beginOfflineConnectionGrace` |
 | 只读快照在途写入叠加层按 opId 安全清理 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent` |
 | 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
+| 输入区目标前缀剥离偏移量条目批量前移 | `js-lock-composer-view-model` | `assets/harness/features/composer/composer-view-model.js`：`shiftOffsetItems` |
+| 目标编辑弹窗输入框微任务聚焦 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput` |
+| HTTP 辅助并发槽位释放与队列唤醒 | `js-lock-request-scheduler` | `assets/harness/core/request-scheduler.js`：`releaseAuxSlot` |
+| 行内标签指针 6px 位移与非折叠选区防误触点击守卫 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`bindGuardedClick` |
+| 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

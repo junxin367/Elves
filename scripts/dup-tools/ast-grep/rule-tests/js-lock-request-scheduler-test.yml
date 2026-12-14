@@ -1,0 +1,13 @@
+id: js-lock-request-scheduler
+valid:
+  - 'import { releaseAuxSlot } from "./request-scheduler.js";'
+  - 'releaseAuxSlot(coord, isSidePanel);'
+  - 'const helper = { releaseAuxSlot(coord) {} };'
+  - 'function releaseAuxSlotLater(coord) {}'
+  - 'export { releaseAuxSlotLater } from "./other.js";'
+invalid:
+  - 'function releaseAuxSlot(coord, isSidePanel) {}'
+  - 'export const releaseAuxSlot = (coord, isSidePanel) => {};'
+  - 'export { releaseAuxSlot } from "./request-scheduler.js";'
+  - 'export { releaseSlot as releaseAuxSlot };'
+  - 'export { releaseSlot as releaseAuxSlot } from "./request-scheduler.js";'

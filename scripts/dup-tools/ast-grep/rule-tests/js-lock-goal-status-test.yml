@@ -1,0 +1,13 @@
+id: js-lock-goal-status
+valid:
+  - 'import { focusGoalEditInput } from "./status.js";'
+  - 'focusGoalEditInput();'
+  - 'const helper = { focusGoalEditInput() {} };'
+  - 'function focusGoalEditInputLater() {}'
+  - 'export { focusGoalEditInputLater } from "./other.js";'
+invalid:
+  - 'function focusGoalEditInput() {}'
+  - 'export const focusGoalEditInput = () => {};'
+  - 'export { focusGoalEditInput } from "./status.js";'
+  - 'export { focusInput as focusGoalEditInput };'
+  - 'export { focusInput as focusGoalEditInput } from "./status.js";'

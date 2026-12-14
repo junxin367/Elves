@@ -308,6 +308,12 @@ if (typeof globalThis.document?.addEventListener === "function") {
   });
 }
 
+export function releaseAuxSlot(coord, isSidePanel) {
+  coord.auxActive = Math.max(0, coord.auxActive - 1);
+  if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
+  drainQueue(coord);
+}
+
 function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   if (signal?.aborted) return Promise.reject(abortError(signal.reason));
   if (localWindowUnloading || localWindowUnloaded || isWindowClosed(globalThis.window)) {
@@ -333,13 +339,7 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
   if (canStartNow) {
     coord.auxActive++;
     if (isSidePanel) coord.sideAuxActive++;
-    return Promise.resolve(
-      trackRelease(() => {
-        coord.auxActive = Math.max(0, coord.auxActive - 1);
-        if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
-        drainQueue(coord);
-      }),
-    );
+    return Promise.resolve(trackRelease(() => releaseAuxSlot(coord, isSidePanel)));
   }
   return new Promise((resolve, reject) => {
     const entry = {
@@ -372,19 +372,11 @@ function acquireHttpSlot({ priority, signal, isSidePanel, slotHandle = null }) {
     entry.grant = () => {
       cleanupPending();
       if (signal?.aborted) {
-        coord.auxActive = Math.max(0, coord.auxActive - 1);
-        if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
-        drainQueue(coord);
+        releaseAuxSlot(coord, isSidePanel);
         reject(abortError(signal.reason));
         return;
       }
-      resolve(
-        trackRelease(() => {
-          coord.auxActive = Math.max(0, coord.auxActive - 1);
-          if (isSidePanel) coord.sideAuxActive = Math.max(0, coord.sideAuxActive - 1);
-          drainQueue(coord);
-        }),
-      );
+      resolve(trackRelease(() => releaseAuxSlot(coord, isSidePanel)));
     };
     if (slotHandle) {
       slotHandle.promote = nextPriority => {

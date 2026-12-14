@@ -700,6 +700,26 @@ function enhanceMessageFileMentions(container) {
   }
 }
 
+// 为可点击行内标签绑定指针按下与 6px 位移/非折叠选区守卫，避免划词复制气泡文本时误触点击动作。
+export function bindGuardedClick(el, onActivate) {
+  let pointerDown = null;
+  el.addEventListener("pointerdown", event => {
+    if (event.isPrimary === false || event.button !== 0) return;
+    pointerDown = { x: event.clientX, y: event.clientY };
+  });
+  el.addEventListener("click", event => {
+    if (event.button > 0) return;
+    const down = pointerDown;
+    pointerDown = null;
+    if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void onActivate(event);
+  });
+}
+
 // 用户要求（2026-12-09）：已发送用户消息中的行内短引用芯片与编辑区保持同款视觉，
 // 前置 14×14px 语义图标并支持点击或键盘 Enter/Space 跳转定位原消息（含 6px 位移与划词选区防误触守卫）。
 function enhanceMessageInlineQuotes(container, options = null) {
@@ -744,22 +764,7 @@ function enhanceMessageInlineQuotes(container, options = null) {
 
     if (node.dataset.inlineQuoteBound !== "true" && typeof node.addEventListener === "function") {
       node.dataset.inlineQuoteBound = "true";
-      let pointerDown = null;
-      node.addEventListener("pointerdown", event => {
-        if (event.isPrimary === false || event.button !== 0) return;
-        pointerDown = { x: event.clientX, y: event.clientY };
-      });
-      node.addEventListener("click", event => {
-        if (event.button > 0) return;
-        const down = pointerDown;
-        pointerDown = null;
-        if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
-        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-        if (sel && !sel.isCollapsed) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void locateQuoteTarget(quote, { pane });
-      });
+      bindGuardedClick(node, () => locateQuoteTarget(quote, { pane }));
       node.addEventListener("keydown", event => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -788,22 +793,7 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
     if (skill.dataset?.skillOpenable === "true" && skillOpener && typeof skill.addEventListener === "function") {
       const targetPath = normalizeSkillFilePath(rawPath);
       skill.dataset.skillInteractive = "true";
-      let pointerDown = null;
-      skill.addEventListener("pointerdown", event => {
-        if (event.isPrimary === false || event.button !== 0) return;
-        pointerDown = { x: event.clientX, y: event.clientY };
-      });
-      skill.addEventListener("click", event => {
-        if (event.button > 0) return;
-        const down = pointerDown;
-        pointerDown = null;
-        if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
-        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-        if (sel && !sel.isCollapsed) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void skillOpener(targetPath);
-      });
+      bindGuardedClick(skill, () => skillOpener(targetPath));
     }
     reference.replaceWith(skill);
   }

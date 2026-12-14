@@ -210,6 +210,13 @@ function prepareComposerPass(ctx, { followEnd = false } = {}) {
   };
 }
 
+export function shiftOffsetItems(items, offset) {
+  return (items || []).map(item => ({
+    ...item,
+    _offset: Math.max(0, (item._offset ?? 0) - offset),
+  }));
+}
+
 // 阶段 1：纯状态推导（零 DOM 写入、零网络请求与零附件转换副作用），基于前置同步结果生成完整视图快照。
 export function deriveComposerSnapshot(ctx, prepared) {
   const {
@@ -259,24 +266,9 @@ export function deriveComposerSnapshot(ctx, prepared) {
   // 当草稿恢复了 state.selectedGoal 但 !goalAllowed 时保持 goalMode === true，与提交侧同步禁用并展示 goalReason / quoteConflictReason。
   const goalMode = !editingQueued && (!!state.selectedGoal || !!typedGoal);
   const sliceTypedGoal = goalMode && typedGoal && !state.selectedGoal;
-  const effectiveFileMentions = sliceTypedGoal
-    ? (state.selectedFileMentions || []).map(item => ({
-        ...item,
-        _offset: Math.max(0, (item._offset ?? 0) - typedGoal.end),
-      }))
-    : state.selectedFileMentions;
-  const effectiveInlineQuotes = sliceTypedGoal
-    ? (state.selectedInlineQuotes || []).map(item => ({
-        ...item,
-        _offset: Math.max(0, (item._offset ?? 0) - typedGoal.end),
-      }))
-    : state.selectedInlineQuotes;
-  const effectiveSkillsForPrompt = sliceTypedGoal
-    ? state.selectedSkills.map(skill => ({
-        ...skill,
-        _offset: Math.max(0, (skill._offset ?? 0) - typedGoal.end),
-      }))
-    : state.selectedSkills;
+  const effectiveFileMentions = sliceTypedGoal ? shiftOffsetItems(state.selectedFileMentions, typedGoal.end) : state.selectedFileMentions;
+  const effectiveInlineQuotes = sliceTypedGoal ? shiftOffsetItems(state.selectedInlineQuotes, typedGoal.end) : state.selectedInlineQuotes;
+  const effectiveSkillsForPrompt = sliceTypedGoal ? shiftOffsetItems(state.selectedSkills, typedGoal.end) : state.selectedSkills;
   const effectivePrompt = composerPrompt(
     sliceTypedGoal ? text.slice(typedGoal.end) : text,
     effectiveSkillsForPrompt,

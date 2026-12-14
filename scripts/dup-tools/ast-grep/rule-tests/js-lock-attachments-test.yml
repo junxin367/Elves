@@ -1,0 +1,13 @@
+id: js-lock-attachments
+valid:
+  - 'import { startImageRecovery } from "./attachments.js";'
+  - 'startImageRecovery(image, source, candidates);'
+  - 'const helper = { startImageRecovery(image) {} };'
+  - 'function startImageRecoveryLater(image) {}'
+  - 'export { startImageRecoveryLater } from "./other.js";'
+invalid:
+  - 'function startImageRecovery(image, source, candidates) {}'
+  - 'export const startImageRecovery = (image, source, candidates) => {};'
+  - 'export { startImageRecovery } from "./attachments.js";'
+  - 'export { recoverImage as startImageRecovery };'
+  - 'export { recoverImage as startImageRecovery } from "./attachments.js";'

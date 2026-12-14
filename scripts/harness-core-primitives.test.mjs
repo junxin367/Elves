@@ -3987,3 +3987,254 @@ test("[ARCH-R45] queue/state.js / recovery-store.js / changes-store.js 唯一实
     assert.equal(timerFired, 0);
   });
 });
+
+test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / messages/media / attachments 唯一实现直接单测", async () => {
+  // 1. shiftOffsetItems：空值安全、前移偏移量、下限归零、缺省 _offset 按 0 计算且不篡改原数组元素
+  await withHarnessMocks(
+    mockModules(["notice", "pwa", "promptEditor"]),
+    async loader => {
+      const { shiftOffsetItems } = await loader.importModule("features/composer/composer-view-model.js");
+      assert.deepEqual(shiftOffsetItems(null, 6), []);
+      assert.deepEqual(shiftOffsetItems(undefined, 6), []);
+      assert.deepEqual(shiftOffsetItems([], 6), []);
+
+      const original = [
+        { id: "a", path: "src/a.js", _offset: 12 },
+        { id: "b", path: "src/b.js", _offset: 4 },
+        { id: "c", path: "src/c.js" },
+        { id: "d", path: "src/d.js", _offset: null },
+      ];
+      const shifted = shiftOffsetItems(original, 6);
+      assert.deepEqual(shifted, [
+        { id: "a", path: "src/a.js", _offset: 6 },
+        { id: "b", path: "src/b.js", _offset: 0 },
+        { id: "c", path: "src/c.js", _offset: 0 },
+        { id: "d", path: "src/d.js", _offset: 0 },
+      ]);
+      assert.equal(original[0]._offset, 12, "不得原地修改原条目偏移量");
+      assert.notEqual(shifted[0], original[0]);
+    },
+    { globals: createComposerEnvGlobals() },
+  );
+
+  // 2. focusGoalEditInput：仅在 #goal-edit-dialog 打开时经微任务聚焦 #goal-edit-input，关闭或缺失时不触发且不抛错
+  let focusCalls = 0;
+  let dialogOpen = true;
+  let dialogPresent = true;
+  const fakeInput = {
+    focus: () => {
+      focusCalls++;
+    },
+  };
+  await withHarnessMocks(
+    mockModules(["api", "notice", "coreActions", "paneRegistry", "pwa"], {
+      dom: {
+        $: selector => {
+          if (selector === "#goal-edit-dialog") return dialogPresent ? { open: dialogOpen } : null;
+          if (selector === "#goal-edit-input") return fakeInput;
+          return null;
+        },
+        button: () => ({}),
+        element: () => ({}),
+      },
+    }),
+    async loader => {
+      const { focusGoalEditInput } = await loader.importModule("features/goal/status.js");
+      focusGoalEditInput();
+      assert.equal(focusCalls, 0, "聚焦必须通过 queueMicrotask 延后执行，而非同步触发");
+      await Promise.resolve();
+      assert.equal(focusCalls, 1, "dialog.open === true 时微任务后应聚焦 #goal-edit-input");
+
+      dialogOpen = false;
+      focusGoalEditInput();
+      await Promise.resolve();
+      assert.equal(focusCalls, 1, "dialog.open === false 时不得触发 focus");
+
+      dialogPresent = false;
+      focusGoalEditInput();
+      await Promise.resolve();
+      assert.equal(focusCalls, 1, "dialog 缺失时应静默跳过");
+    },
+    { globals: { ...createComposerEnvGlobals(), queueMicrotask: globalThis.queueMicrotask } },
+  );
+
+  // 3. releaseAuxSlot：普通与侧栏计数递减、下限归零与触发队列 drainQueue 唤醒排队请求
+  const scheduler = await import("../assets/harness/core/request-scheduler.js");
+  scheduler.resetRequestSchedulerForTests();
+  try {
+    let granted = 0;
+    const coord = {
+      p0Active: 0,
+      yieldUntil: 0,
+      yieldTimer: null,
+      auxActive: 2,
+      sideAuxActive: 1,
+      queue: [
+        {
+          priority: scheduler.REQUEST_PRIORITY.P2,
+          isSidePanel: true,
+          ownerWindow: null,
+          canceled: false,
+          granted: false,
+          grant: () => {
+            granted++;
+          },
+        },
+      ],
+    };
+    // 非侧栏释放只减 auxActive（2 -> 1），由于 sideAuxActive 仍为 1，侧栏排队项不得被提前唤醒
+    scheduler.releaseAuxSlot(coord, false);
+    assert.equal(coord.auxActive, 1);
+    assert.equal(coord.sideAuxActive, 1);
+    assert.equal(granted, 0, "sideAuxActive 未释放时不得唤醒侧栏排队项");
+
+    // 侧栏释放同时递减 auxActive 与 sideAuxActive，随即 drainQueue 唤醒侧栏排队项并重新占满 1 个槽位
+    scheduler.releaseAuxSlot(coord, true);
+    assert.equal(granted, 1, "释放侧栏槽位后必须立即唤醒排队中的侧栏项");
+    assert.equal(coord.auxActive, 1);
+    assert.equal(coord.sideAuxActive, 1);
+    assert.equal(coord.queue.length, 0);
+
+    // 归零边界不产生负数
+    const emptyCoord = { p0Active: 0, yieldUntil: 0, yieldTimer: null, auxActive: 0, sideAuxActive: 0, queue: [] };
+    scheduler.releaseAuxSlot(emptyCoord, true);
+    assert.equal(emptyCoord.auxActive, 0);
+    assert.equal(emptyCoord.sideAuxActive, 0);
+  } finally {
+    scheduler.resetRequestSchedulerForTests();
+  }
+
+  // 4. bindGuardedClick：主指针左键位移 <= 6px 且选区折叠时触发回调并阻断冒泡；>6px 拖拽、非折叠选区、非左键与非主指针均拦截
+  await withHarnessMocks(
+    mockModules([
+      "attachments",
+      "channels",
+      "dom",
+      "icons",
+      "mediaMenu",
+      "notice",
+      "paneRegistry",
+      "api",
+      "promptEditor",
+      "prosemirrorPrompt",
+      "prosemirrorEsm",
+      "pwa",
+    ]),
+    async loader => {
+      const { bindGuardedClick } = await loader.importModule("features/messages/media.js");
+      const listeners = new Map();
+      const el = {
+        addEventListener: (type, fn) => {
+          listeners.set(type, fn);
+        },
+      };
+      const calls = [];
+      bindGuardedClick(el, ev => {
+        calls.push(ev.tag);
+      });
+
+      const origWindow = globalThis.window;
+      let collapsed = true;
+      globalThis.window = { getSelection: () => ({ isCollapsed: collapsed }) };
+      try {
+        const makeEvent = extra => ({
+          isPrimary: true,
+          button: 0,
+          clientX: 10,
+          clientY: 10,
+          prevented: false,
+          stopped: false,
+          preventDefault() {
+            this.prevented = true;
+          },
+          stopPropagation() {
+            this.stopped = true;
+          },
+          ...extra,
+        });
+
+        // 正常左键点击（边界 6px）应触发并 preventDefault + stopPropagation
+        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
+        const okEv = makeEvent({ clientX: 16, clientY: 10, tag: "ok-6px" });
+        listeners.get("click")(okEv);
+        assert.deepEqual(calls, ["ok-6px"]);
+        assert.equal(okEv.prevented, true);
+        assert.equal(okEv.stopped, true);
+
+        // 拖拽位移 > 6px 拦截
+        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
+        const dragEv = makeEvent({ clientX: 17, clientY: 10, tag: "drag" });
+        listeners.get("click")(dragEv);
+        assert.deepEqual(calls, ["ok-6px"]);
+        assert.equal(dragEv.prevented, false);
+
+        // 非折叠文本选区拦截
+        collapsed = false;
+        listeners.get("pointerdown")(makeEvent({ clientX: 10, clientY: 10 }));
+        const selEv = makeEvent({ clientX: 10, clientY: 10, tag: "selected" });
+        listeners.get("click")(selEv);
+        assert.deepEqual(calls, ["ok-6px"]);
+        assert.equal(selEv.prevented, false);
+        collapsed = true;
+
+        // 非左键 click 拦截
+        const rightEv = makeEvent({ button: 2, tag: "right" });
+        listeners.get("click")(rightEv);
+        assert.deepEqual(calls, ["ok-6px"]);
+
+        // 非主指针 pointerdown 不覆盖起点，后续直接 click 仍可触发
+        listeners.get("pointerdown")(makeEvent({ isPrimary: false, clientX: 500, clientY: 500 }));
+        const afterNonPrimaryEv = makeEvent({ clientX: 10, clientY: 10, tag: "after-non-primary" });
+        listeners.get("click")(afterNonPrimaryEv);
+        assert.deepEqual(calls, ["ok-6px", "after-non-primary"]);
+      } finally {
+        if (origWindow === undefined) delete globalThis.window;
+        else globalThis.window = origWindow;
+      }
+    },
+    { globals: createComposerEnvGlobals() },
+  );
+
+  // 5. startImageRecovery：候选去重、依次回退、全部失败置 failed=true、空候选微任务派发 error 且被新恢复覆盖后不误派发
+  await withHarnessMocks(mockModules(["channels", "clipboard", "icons", "fileIcons", "mediaMenu"], { sha256: { sha256Hex: async () => "" } }), async loader => {
+    const { startImageRecovery } = await loader.importModule("attachments.js");
+    const dispatched = [];
+    const image = {
+      src: "",
+      onerror: null,
+      dispatchEvent: event => {
+        dispatched.push(event.type);
+      },
+    };
+
+    startImageRecovery(image, "/api/images/abc", ["/thumb-1", "/thumb-1", "/full-1"]);
+    assert.equal(image.originalImageSource, "/api/images/abc");
+    assert.deepEqual(image.attachmentRecovery.candidates, ["/thumb-1", "/full-1"], "重复候选路径必须去重");
+    assert.equal(image.src, "/thumb-1");
+    assert.equal(image.attachmentRecovery.failed, false);
+
+    // 首次 onerror 回退到第二个候选
+    image.onerror();
+    assert.equal(image.src, "/full-1");
+    assert.equal(image.attachmentRecovery.failed, false);
+
+    // 全部候选耗尽后置 failed = true
+    image.onerror();
+    assert.equal(image.attachmentRecovery.failed, true);
+
+    // 空候选立即标记 failed 并在微任务中派发 error 事件
+    startImageRecovery(image, "/api/images/empty", []);
+    assert.equal(image.attachmentRecovery.failed, true);
+    assert.deepEqual(dispatched, []);
+    await Promise.resolve();
+    assert.deepEqual(dispatched, ["error"]);
+
+    // 空候选在微任务执行前被新一轮 startImageRecovery 覆盖时，旧 recovery 不得误派发 error
+    startImageRecovery(image, "/api/images/stale", []);
+    startImageRecovery(image, "/api/images/fresh", ["/fresh-thumb"]);
+    await Promise.resolve();
+    assert.deepEqual(dispatched, ["error"], "被新一轮恢复覆盖后旧空候选不得误派发 error");
+    assert.equal(image.src, "/fresh-thumb");
+    assert.equal(image.attachmentRecovery.failed, false);
+  });
+});

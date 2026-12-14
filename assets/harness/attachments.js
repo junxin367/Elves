@@ -878,6 +878,22 @@ export function retryOriginalImage(image) {
   return true;
 }
 
+// 每条缩略图线路只尝试一次，再回退原图；显式重试时重新创建尝试列表。
+export function startImageRecovery(image, source, candidates) {
+  image.originalImageSource = source;
+  image.attachmentRecovery = { source, candidates: [...new Set(candidates)], attempted: new Set(), failed: false };
+  image.onerror = () => {
+    if (!retryOriginalImage(image) && image.attachmentRecovery) image.attachmentRecovery.failed = true;
+  };
+  if (!retryOriginalImage(image)) {
+    const recovery = image.attachmentRecovery;
+    recovery.failed = true;
+    queueMicrotask(() => {
+      if (image.attachmentRecovery === recovery) image.dispatchEvent?.(new Event("error"));
+    });
+  }
+}
+
 export function loadAttachmentThumbnail(image, source, mime = "") {
   if (image.originalImageSource === source && image.getAttribute?.("src") && image.attachmentRecovery?.failed !== true) return;
   image.originalImageSource = source;
@@ -897,17 +913,7 @@ export function loadAttachmentThumbnail(image, source, mime = "") {
     image.crossOrigin = "anonymous";
     image.setAttribute?.("data-remote-media", source);
     const candidates = [...remoteMediaCandidates(thumbPath), ...remoteMediaCandidates(source)];
-    image.attachmentRecovery = { source, candidates: [...new Set(candidates)], attempted: new Set(), failed: false };
-    image.onerror = () => {
-      if (!retryOriginalImage(image) && image.attachmentRecovery) image.attachmentRecovery.failed = true;
-    };
-    if (!retryOriginalImage(image)) {
-      const recovery = image.attachmentRecovery;
-      recovery.failed = true;
-      queueMicrotask(() => {
-        if (image.attachmentRecovery === recovery) image.dispatchEvent?.(new Event("error"));
-      });
-    }
+    startImageRecovery(image, source, candidates);
     return;
   }
   const thumbnail = remoteImagePattern.test(source) && mime !== "image/gif" ? `${source}/thumbnail` : source;
@@ -917,18 +923,7 @@ export function loadAttachmentThumbnail(image, source, mime = "") {
     image.setAttribute("data-remote-media", source);
   }
   const candidates = remoteImagePattern.test(source) ? [...remoteMediaCandidates(thumbnail), ...remoteMediaCandidates(source)] : [remoteMediaUrl(source)];
-  image.attachmentRecovery = { source, candidates: [...new Set(candidates)], attempted: new Set(), failed: false };
-  // 每条缩略图线路只尝试一次，再回退原图；显式重试时重新创建尝试列表。
-  image.onerror = () => {
-    if (!retryOriginalImage(image) && image.attachmentRecovery) image.attachmentRecovery.failed = true;
-  };
-  if (!retryOriginalImage(image)) {
-    const recovery = image.attachmentRecovery;
-    recovery.failed = true;
-    queueMicrotask(() => {
-      if (image.attachmentRecovery === recovery) image.dispatchEvent?.(new Event("error"));
-    });
-  }
+  startImageRecovery(image, source, candidates);
 }
 
 const attachmentDomIds = new WeakMap();
