@@ -11,10 +11,11 @@ use serde_json::{Map, Value, json};
 
 use crate::gateway::ir::{
     DocumentSource, ImageSource, IrEvent, IrPart, IrRequest, IrResponse, IrResponseFormat, IrRole,
-    IrStopReason, IrToolChoice, IrToolResultContent, IrUsage, default_thinking_budget_for_effort,
-    generate_id, is_gemini_3_pro_without_medium, is_gemini_4_xhigh_model,
-    join_non_empty_text_parts, join_tool_result_text, lookup_gemini_thought_signature,
-    normalized_model_slug, parse_tool_args_object, remember_gemini_thought_signature,
+    IrStopReason, IrToolChoice, IrToolResultContent, IrUsage, build_tool_call_part,
+    default_thinking_budget_for_effort, generate_id, is_gemini_3_pro_without_medium,
+    is_gemini_4_xhigh_model, join_non_empty_text_parts, join_tool_result_text,
+    lookup_gemini_thought_signature, normalized_model_slug, parse_tool_args_object,
+    remember_gemini_thought_signature, resolve_emitted_allowed_tools,
 };
 
 const SKIP_THOUGHT_SIG_VALIDATOR: &str = "skip_thought_signature_validator";
@@ -322,19 +323,14 @@ fn encode_gemini_tools_and_config(req: &IrRequest) -> (Option<Value>, Option<Val
                     .then(|| json!({"mode": "ANY", "allowedFunctionNames": [target]}))
             }
             IrToolChoice::AllowedTools { required, tools } => {
-                let expanded = req
-                    .tool_catalog
-                    .expand_allowed_tools_for_function_protocol(tools);
-                let allowed: Vec<String> = expanded
-                    .into_iter()
-                    .filter(|n| emitted_names.contains(n))
-                    .collect();
-                (!allowed.is_empty()).then(|| {
-                    json!({
-                        "mode": if *required { "ANY" } else { "AUTO" },
-                        "allowedFunctionNames": allowed
-                    })
-                })
+                resolve_emitted_allowed_tools(&req.tool_catalog, tools, &emitted_names).map(
+                    |allowed| {
+                        json!({
+                            "mode": if *required { "ANY" } else { "AUTO" },
+                            "allowedFunctionNames": allowed
+                        })
+                    },
+                )
             }
         };
         maybe_cfg.map(|config| json!({"functionCallingConfig": config}))
@@ -941,15 +937,6 @@ pub fn decode_response(value: &Value, default_model: &str) -> anyhow::Result<IrR
                 }
             } else if let Some(fc) = p.get("functionCall") {
                 has_tool_call = true;
-                let call_id = fc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| generate_id("call"));
-                if let Some(sig) = thought_sig.as_deref() {
-                    remember_gemini_thought_signature(&call_id, sig);
-                }
                 let name = fc
                     .get("name")
                     .and_then(Value::as_str)
@@ -959,12 +946,14 @@ pub fn decode_response(value: &Value, default_model: &str) -> anyhow::Result<IrR
                     .get("args")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".to_string());
-                parts.push(IrPart::ToolCall {
-                    id: call_id,
+                parts.push(build_tool_call_part(
+                    fc.get("id").and_then(Value::as_str),
                     name,
                     arguments,
-                    thought_signature: thought_sig,
-                });
+                    thought_sig,
+                    true,
+                    true,
+                ));
             }
         }
     }

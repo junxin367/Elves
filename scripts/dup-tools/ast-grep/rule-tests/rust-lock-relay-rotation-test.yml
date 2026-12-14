@@ -1,0 +1,8 @@
+id: rust-lock-relay-rotation
+valid:
+  - 'fn run(reg: &RelayRotationRegistry, s: &BackendSettings) { let _ = reg.with_active_selector(s, |_, _| false, |sel| sel.peek(s)); }'
+  - 'fn with_active_selector_helper() {}'
+invalid:
+  - 'fn with_active_selector(&self, settings: &BackendSettings) {}'
+  - 'pub fn with_active_selector(&self, settings: &BackendSettings) {}'
+  - 'impl Foo { fn with_active_selector(&self) {} }'

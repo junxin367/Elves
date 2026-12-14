@@ -4,6 +4,8 @@ valid:
   - 'fn build_tool_text(content: &[IrToolResultContent]) -> String { join_tool_result_text(content) }'
   - 'fn read_url(v: &Value) -> Option<&str> { extract_image_url_value(v) }'
   - 'fn join_non_empty_text_parts_helper() -> String { String::new() }'
+  - 'fn make_call() { let _ = build_tool_call_part(None, String::new(), String::new(), None, false, false); }'
+  - 'fn filter_allowed(c: &ToolCatalog, t: &[String], e: &HashSet<String>) { let _ = resolve_emitted_allowed_tools(c, t, e); }'
 invalid:
   - 'fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
   - 'pub fn join_non_empty_text_parts(parts: &[IrPart]) -> String { String::new() }'
@@ -11,3 +13,7 @@ invalid:
   - 'pub(crate) fn join_tool_result_text(content: &[IrToolResultContent]) -> String { String::new() }'
   - 'fn extract_image_url_value(value: &Value) -> Option<&str> { None }'
   - 'fn outer() { fn extract_image_url_value(value: &Value) -> Option<&str> { None } }'
+  - 'fn build_tool_call_part(raw_id: Option<&str>) -> IrPart { todo!() }'
+  - 'pub fn build_tool_call_part(raw_id: Option<&str>) -> IrPart { todo!() }'
+  - 'fn resolve_emitted_allowed_tools(c: &ToolCatalog) -> Option<Vec<String>> { None }'
+  - 'pub(crate) fn resolve_emitted_allowed_tools(c: &ToolCatalog) -> Option<Vec<String>> { None }'

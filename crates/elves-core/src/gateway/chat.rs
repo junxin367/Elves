@@ -13,12 +13,12 @@ use serde_json::{Map, Value, json};
 use crate::gateway::ir::{
     ChatReasoningStyle, DocumentSource, ImageSource, IrEvent, IrMessage, IrPart, IrRequest,
     IrResponse, IrResponseFormat, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice,
-    IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
+    IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog, build_tool_call_part,
     clamp_reasoning_effort_for_model, extract_image_url_value, format_sse_frame, generate_id,
     infer_chat_reasoning_style, is_deepseek_model, is_glm_model, is_kimi_model, is_mimo_model,
     is_minimax_model, is_openai_reasoning_model, is_openai_responses_family, is_qwen_model,
-    join_non_empty_text_parts, lookup_gemini_thought_signature, normalize_tool_arguments_json,
-    remember_gemini_thought_signature, safe_openai_call_id, supports_chat_reasoning_effort,
+    join_non_empty_text_parts, normalize_tool_arguments_json, remember_gemini_thought_signature,
+    resolve_emitted_allowed_tools, safe_openai_call_id, supports_chat_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -97,37 +97,7 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
                         });
                     }
                     parts.extend(decode_content_parts(raw.get("content")));
-                    if let Some(tool_calls) = raw.get("tool_calls").and_then(Value::as_array) {
-                        for tc in tool_calls {
-                            let id = tc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let name = tc
-                                .pointer("/function/name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string();
-                            let arguments = match tc.pointer("/function/arguments") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                                None => "{}".to_string(),
-                            };
-                            let thought_sig = tc
-                                .pointer("/extra_content/google/thought_signature")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                                .or_else(|| lookup_gemini_thought_signature(&id));
-                            parts.push(IrPart::ToolCall {
-                                id,
-                                name,
-                                arguments,
-                                thought_signature: thought_sig,
-                            });
-                        }
-                    }
+                    decode_chat_tool_calls(raw, &mut parts, false, false);
                     if !parts.is_empty() {
                         messages.push(IrMessage {
                             role: IrRole::Assistant,
@@ -303,6 +273,110 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
     };
     req.finalize_tool_catalog();
     Ok(req)
+}
+
+/// 解码 Chat 消息中的 `tool_calls` 数组为 `IrPart::ToolCall` 并追加到 `parts`，返回是否至少解码出 1 个工具调用。
+/// 请求侧（`generate_missing_id = false, remember_signature = false`）不为空 ID 生成占位并从缓存回填签名；
+/// 响应侧（`generate_missing_id = true, remember_signature = true`）为空 ID 生成默认 ID 并将签名写入缓存。
+fn decode_chat_tool_calls(
+    container: &Value,
+    parts: &mut Vec<IrPart>,
+    generate_missing_id: bool,
+    remember_signature: bool,
+) -> bool {
+    let Some(tool_calls) = container.get("tool_calls").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut decoded_any = false;
+    for tc in tool_calls {
+        decoded_any = true;
+        let name = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let arguments = match tc.pointer("/function/arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".to_string(),
+        };
+        let thought_sig = tc
+            .pointer("/extra_content/google/thought_signature")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        parts.push(build_tool_call_part(
+            tc.get("id").and_then(Value::as_str),
+            name,
+            arguments,
+            thought_sig,
+            generate_missing_id,
+            remember_signature,
+        ));
+    }
+    decoded_any
+}
+
+struct EncodedChatAssistantParts {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<Value>,
+}
+
+/// 将 `IrPart` 列表聚合为 Chat `assistant` 消息所需的正文、思考与 `tool_calls` 数组。
+/// - `join_thinking_with_newline`：多个非空 `Thinking` 分片间是否以 `\n` 分隔（请求侧为 `true`，响应侧直接拼接为 `false`）；
+/// - `map_tool_call`：将 `(id, name, arguments)` 映射为目标 `(function_name, arguments_json)`。
+fn encode_chat_assistant_parts(
+    parts: &[IrPart],
+    join_thinking_with_newline: bool,
+    mut map_tool_call: impl FnMut(&str, &str, &str) -> (String, String),
+) -> EncodedChatAssistantParts {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    for part in parts {
+        match part {
+            IrPart::Text { text: t, .. } => {
+                text.push_str(t);
+            }
+            IrPart::Thinking { text: t, .. } => {
+                if !t.is_empty() {
+                    if join_thinking_with_newline && !reasoning.is_empty() {
+                        reasoning.push('\n');
+                    }
+                    reasoning.push_str(t);
+                }
+            }
+            IrPart::ToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature,
+            } => {
+                let (mapped_name, mapped_args) = map_tool_call(id, name, arguments);
+                let mut tc = json!({
+                    "id": safe_openai_call_id(id),
+                    "type": "function",
+                    "function": {
+                        "name": mapped_name,
+                        "arguments": mapped_args
+                    }
+                });
+                if let Some(sig) = thought_signature.as_deref().filter(|s| !s.is_empty()) {
+                    tc["extra_content"] = json!({
+                        "google": { "thought_signature": sig }
+                    });
+                }
+                tool_calls.push(tc);
+            }
+            _ => {}
+        }
+    }
+    EncodedChatAssistantParts {
+        text,
+        reasoning,
+        tool_calls,
+    }
 }
 
 fn decode_chat_response_format(val: &Value) -> Option<IrResponseFormat> {
@@ -585,73 +659,38 @@ pub fn encode_request(req: &IrRequest) -> Value {
             }
             IrRole::Assistant => {
                 flush_user_blocks(&mut raw_messages, &mut pending_tool_attachments);
-                let mut text_buf = String::new();
-                let mut reasoning_buf = String::new();
-                let mut tool_calls = Vec::new();
-                for part in &msg.parts {
-                    match part {
-                        IrPart::Text { text, .. } => {
-                            text_buf.push_str(text);
-                        }
-                        IrPart::Thinking { text, .. } => {
-                            if !text.is_empty() {
-                                if !reasoning_buf.is_empty() {
-                                    reasoning_buf.push('\n');
-                                }
-                                reasoning_buf.push_str(text);
-                            }
-                        }
-                        IrPart::ToolCall {
-                            id,
-                            name,
-                            arguments,
-                            thought_signature,
-                        } => {
-                            let safe_id = safe_openai_call_id(id);
-                            let (rewritten_name, rewritten_args) = req
-                                .tool_catalog
-                                .rewrite_history_tool_call_for_function_protocol(
-                                    id,
-                                    name,
-                                    arguments,
-                                    req.custom_call_item_ids.get(id).map(String::as_str),
-                                );
-                            let normalized_args = normalize_tool_arguments_json(&rewritten_args);
-                            let mut tc = json!({
-                                "id": safe_id,
-                                "type": "function",
-                                "function": {
-                                    "name": rewritten_name,
-                                    "arguments": normalized_args
-                                }
-                            });
-                            if let Some(sig) =
-                                thought_signature.as_deref().filter(|s| !s.is_empty())
-                            {
-                                tc["extra_content"] = json!({
-                                    "google": { "thought_signature": sig }
-                                });
-                            }
-                            tool_calls.push(tc);
-                        }
-                        _ => {}
-                    }
-                }
-                if text_buf.is_empty() && tool_calls.is_empty() {
+                let encoded =
+                    encode_chat_assistant_parts(&msg.parts, true, |id, name, arguments| {
+                        let (rewritten_name, rewritten_args) = req
+                            .tool_catalog
+                            .rewrite_history_tool_call_for_function_protocol(
+                                id,
+                                name,
+                                arguments,
+                                req.custom_call_item_ids.get(id).map(String::as_str),
+                            );
+                        (
+                            rewritten_name,
+                            normalize_tool_arguments_json(&rewritten_args),
+                        )
+                    });
+                if encoded.text.is_empty() && encoded.tool_calls.is_empty() {
                     continue;
                 }
                 let mut assistant = Map::new();
                 assistant.insert("role".into(), json!("assistant"));
-                if !text_buf.is_empty() {
-                    assistant.insert("content".into(), json!(text_buf));
+                if !encoded.text.is_empty() {
+                    assistant.insert("content".into(), json!(encoded.text));
                 } else {
                     assistant.insert("content".into(), Value::Null);
                 }
-                if !reasoning_buf.is_empty() && (preserve_reasoning || !tool_calls.is_empty()) {
-                    assistant.insert("reasoning_content".into(), json!(reasoning_buf));
+                if !encoded.reasoning.is_empty()
+                    && (preserve_reasoning || !encoded.tool_calls.is_empty())
+                {
+                    assistant.insert("reasoning_content".into(), json!(encoded.reasoning));
                 }
-                if !tool_calls.is_empty() {
-                    assistant.insert("tool_calls".into(), Value::Array(tool_calls));
+                if !encoded.tool_calls.is_empty() {
+                    assistant.insert("tool_calls".into(), Value::Array(encoded.tool_calls));
                 }
                 raw_messages.push(Value::Object(assistant));
             }
@@ -733,23 +772,21 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         .then(|| json!({"type": "function", "function": {"name": target}}))
                 }
                 IrToolChoice::AllowedTools { required, tools } => {
-                    let expanded = req
-                        .tool_catalog
-                        .expand_allowed_tools_for_function_protocol(tools);
-                    let allowed: Vec<Value> = expanded
-                        .into_iter()
-                        .filter(|n| emitted_names.contains(n))
-                        .map(|n| json!({"type": "function", "function": {"name": n}}))
-                        .collect();
-                    (!allowed.is_empty()).then(|| {
-                        json!({
-                            "type": "allowed_tools",
-                            "allowed_tools": {
-                                "mode": if *required { "required" } else { "auto" },
-                                "tools": allowed
-                            }
-                        })
-                    })
+                    resolve_emitted_allowed_tools(&req.tool_catalog, tools, &emitted_names).map(
+                        |allowed| {
+                            let allowed_tools: Vec<Value> = allowed
+                                .into_iter()
+                                .map(|n| json!({"type": "function", "function": {"name": n}}))
+                                .collect();
+                            json!({
+                                "type": "allowed_tools",
+                                "allowed_tools": {
+                                    "mode": if *required { "required" } else { "auto" },
+                                    "tools": allowed_tools
+                                }
+                            })
+                        },
+                    )
                 }
             };
             if let Some(val) = maybe_val {
@@ -1118,40 +1155,8 @@ pub fn decode_response(value: &Value) -> anyhow::Result<IrResponse> {
                 cache_control: None,
             });
         }
-        if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-            for tc in tool_calls {
-                has_tool_call = true;
-                let tc_id = tc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| generate_id("call"));
-                let name = tc
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let arguments = match tc.pointer("/function/arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(other) => other.to_string(),
-                    None => "{}".to_string(),
-                };
-                let thought_sig = tc
-                    .pointer("/extra_content/google/thought_signature")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                if let Some(sig) = thought_sig.as_deref() {
-                    remember_gemini_thought_signature(&tc_id, sig);
-                }
-                parts.push(IrPart::ToolCall {
-                    id: tc_id,
-                    name,
-                    arguments,
-                    thought_signature: thought_sig,
-                });
-            }
+        if decode_chat_tool_calls(message, &mut parts, true, true) {
+            has_tool_call = true;
         }
     }
 
@@ -1180,49 +1185,27 @@ pub fn encode_response(resp: &IrResponse) -> Value {
 }
 
 pub fn encode_response_with_context(resp: &IrResponse, ctx: &ProtocolCodecContext) -> Value {
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
-
-    for part in &resp.parts {
-        match part {
-            IrPart::Thinking { text: t, .. } => reasoning.push_str(t),
-            IrPart::Text { text: t, .. } => text.push_str(t),
-            IrPart::ToolCall {
-                id,
-                name,
-                arguments,
-                thought_signature,
-            } => {
-                let mut tc = json!({
-                    "id": safe_openai_call_id(id),
-                    "type": "function",
-                    "function": {
-                        "name": ctx.tool_catalog.restore_name(name),
-                        "arguments": if arguments.trim().is_empty() { "{}" } else { arguments.as_str() }
-                    }
-                });
-                if let Some(sig) = thought_signature.as_deref().filter(|s| !s.is_empty()) {
-                    tc["extra_content"] = json!({"google": {"thought_signature": sig}});
-                }
-                tool_calls.push(tc);
-            }
-            _ => {}
-        }
-    }
+    let encoded = encode_chat_assistant_parts(&resp.parts, false, |_, name, arguments| {
+        let normalized_args = if arguments.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            arguments.to_string()
+        };
+        (ctx.tool_catalog.restore_name(name), normalized_args)
+    });
 
     let mut message = Map::new();
     message.insert("role".into(), json!("assistant"));
-    if !text.is_empty() || tool_calls.is_empty() {
-        message.insert("content".into(), json!(text));
+    if !encoded.text.is_empty() || encoded.tool_calls.is_empty() {
+        message.insert("content".into(), json!(encoded.text));
     } else {
         message.insert("content".into(), Value::Null);
     }
-    if !reasoning.is_empty() {
-        message.insert("reasoning_content".into(), json!(reasoning));
+    if !encoded.reasoning.is_empty() {
+        message.insert("reasoning_content".into(), json!(encoded.reasoning));
     }
-    if !tool_calls.is_empty() {
-        message.insert("tool_calls".into(), Value::Array(tool_calls));
+    if !encoded.tool_calls.is_empty() {
+        message.insert("tool_calls".into(), Value::Array(encoded.tool_calls));
     }
 
     json!({
@@ -1335,6 +1318,33 @@ pub fn encode_chat_usage(usage: &IrUsage) -> Value {
             "reasoning_tokens": usage.reasoning_tokens
         }
     })
+}
+
+/// 向 IR 事件流发射工具调用开始事件，按需追加非空参数增量与结束事件。
+fn emit_tool_call_start_and_args(
+    events: &mut Vec<IrEvent>,
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+    thought_signature: Option<String>,
+    emit_done: bool,
+) {
+    events.push(IrEvent::ToolCallStart {
+        index,
+        id,
+        name,
+        thought_signature,
+    });
+    if !arguments.is_empty() {
+        events.push(IrEvent::ToolCallArgsDelta {
+            index,
+            delta: arguments,
+        });
+    }
+    if emit_done {
+        events.push(IrEvent::ToolCallDone { index });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1567,18 +1577,15 @@ impl ChatStreamDecoder {
                             if self.active_tool.is_none() && self.pending_active.is_none() {
                                 if !name_piece.is_empty() {
                                     self.active_tool = Some(idx);
-                                    events.push(IrEvent::ToolCallStart {
-                                        index: idx,
+                                    emit_tool_call_start_and_args(
+                                        &mut events,
+                                        idx,
                                         id,
-                                        name: name_piece.to_string(),
-                                        thought_signature: thought_sig,
-                                    });
-                                    if !args_piece.is_empty() {
-                                        events.push(IrEvent::ToolCallArgsDelta {
-                                            index: idx,
-                                            delta: args_piece.to_string(),
-                                        });
-                                    }
+                                        name_piece.to_string(),
+                                        args_piece.to_string(),
+                                        thought_sig,
+                                        false,
+                                    );
                                 } else {
                                     // 首片仅含 id 而尚无 name：暂存等待下一片工具名到达再发 ToolCallStart。
                                     self.pending_active = Some((
@@ -1617,18 +1624,15 @@ impl ChatStreamDecoder {
                             }
                             if !tool.name.is_empty() {
                                 self.active_tool = Some(idx);
-                                events.push(IrEvent::ToolCallStart {
-                                    index: idx,
-                                    id: tool.id,
-                                    name: tool.name,
-                                    thought_signature: tool.thought_signature,
-                                });
-                                if !tool.arguments.is_empty() {
-                                    events.push(IrEvent::ToolCallArgsDelta {
-                                        index: idx,
-                                        delta: tool.arguments,
-                                    });
-                                }
+                                emit_tool_call_start_and_args(
+                                    &mut events,
+                                    idx,
+                                    tool.id,
+                                    tool.name,
+                                    tool.arguments,
+                                    tool.thought_signature,
+                                    false,
+                                );
                             } else {
                                 self.pending_active = Some((idx, tool));
                             }
@@ -1680,19 +1684,15 @@ impl ChatStreamDecoder {
 
         if let Some((idx, tool)) = self.pending_active.take() {
             if !tool.name.is_empty() {
-                events.push(IrEvent::ToolCallStart {
-                    index: idx,
-                    id: tool.id,
-                    name: tool.name,
-                    thought_signature: tool.thought_signature,
-                });
-                if !tool.arguments.is_empty() {
-                    events.push(IrEvent::ToolCallArgsDelta {
-                        index: idx,
-                        delta: tool.arguments,
-                    });
-                }
-                events.push(IrEvent::ToolCallDone { index: idx });
+                emit_tool_call_start_and_args(
+                    &mut events,
+                    idx,
+                    tool.id,
+                    tool.name,
+                    tool.arguments,
+                    tool.thought_signature,
+                    true,
+                );
             }
         }
         if let Some(active_idx) = self.active_tool.take() {
@@ -1700,19 +1700,15 @@ impl ChatStreamDecoder {
         }
         let held = std::mem::take(&mut self.held_tools);
         for (idx, tool) in held {
-            events.push(IrEvent::ToolCallStart {
-                index: idx,
-                id: tool.id,
-                name: tool.name,
-                thought_signature: tool.thought_signature,
-            });
-            if !tool.arguments.is_empty() {
-                events.push(IrEvent::ToolCallArgsDelta {
-                    index: idx,
-                    delta: tool.arguments,
-                });
-            }
-            events.push(IrEvent::ToolCallDone { index: idx });
+            emit_tool_call_start_and_args(
+                &mut events,
+                idx,
+                tool.id,
+                tool.name,
+                tool.arguments,
+                tool.thought_signature,
+                true,
+            );
         }
 
         let mut stop_reason = self
@@ -1899,5 +1895,226 @@ impl ChatStreamEncoder {
             | IrEvent::ToolCallDone { .. } => {}
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::ir::lookup_gemini_thought_signature;
+
+    #[test]
+    fn decode_chat_tool_calls_table_covers_request_and_response_modes() {
+        let cached_id = "call_r46_chat_cached";
+        remember_gemini_thought_signature(cached_id, "sig_cached_chat");
+
+        let cases = [
+            (
+                json!({}),
+                false,
+                false,
+                false,
+                Vec::<(&str, &str, &str, Option<&str>, bool)>::new(),
+            ),
+            (
+                json!({
+                    "tool_calls": [
+                        {
+                            "id": "",
+                            "function": {"name": "a", "arguments": {"k": 1}}
+                        },
+                        {
+                            "id": cached_id,
+                            "function": {"name": "b"}
+                        }
+                    ]
+                }),
+                false,
+                false,
+                true,
+                vec![
+                    ("", "a", "{\"k\":1}", None, false),
+                    (cached_id, "b", "{}", Some("sig_cached_chat"), false),
+                ],
+            ),
+            (
+                json!({
+                    "tool_calls": [
+                        {
+                            "id": "",
+                            "function": {"name": "c", "arguments": "{\"x\":2}"},
+                            "extra_content": {"google": {"thought_signature": "sig_resp_gen"}}
+                        },
+                        {
+                            "id": cached_id,
+                            "function": {"name": "d", "arguments": "{}"}
+                        }
+                    ]
+                }),
+                true,
+                true,
+                true,
+                vec![
+                    ("", "c", "{\"x\":2}", Some("sig_resp_gen"), true),
+                    (cached_id, "d", "{}", None, false),
+                ],
+            ),
+        ];
+
+        for (payload, generate_missing_id, remember_signature, expect_any, expected) in cases {
+            let mut parts = Vec::new();
+            let decoded_any = decode_chat_tool_calls(
+                &payload,
+                &mut parts,
+                generate_missing_id,
+                remember_signature,
+            );
+            assert_eq!(decoded_any, expect_any);
+            assert_eq!(parts.len(), expected.len());
+            for (part, (exp_id, exp_name, exp_args, exp_sig, generated)) in
+                parts.into_iter().zip(expected)
+            {
+                let IrPart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    thought_signature,
+                } = part
+                else {
+                    panic!("expected IrPart::ToolCall");
+                };
+                if generated {
+                    assert!(id.starts_with("call_"));
+                    if let Some(sig) = exp_sig {
+                        assert_eq!(lookup_gemini_thought_signature(&id).as_deref(), Some(sig));
+                    }
+                } else {
+                    assert_eq!(id, exp_id);
+                }
+                assert_eq!(name, exp_name);
+                assert_eq!(arguments, exp_args);
+                assert_eq!(thought_signature.as_deref(), exp_sig);
+            }
+        }
+    }
+
+    #[test]
+    fn emit_tool_call_start_and_args_table_covers_args_and_emit_done() {
+        let cases = [
+            (0usize, "", false, 1usize),
+            (1usize, "{\"a\":1}", false, 2usize),
+            (2usize, "", true, 2usize),
+            (3usize, "{\"b\":2}", true, 3usize),
+        ];
+
+        for (index, args, emit_done, expected_len) in cases {
+            let mut events = Vec::new();
+            emit_tool_call_start_and_args(
+                &mut events,
+                index,
+                format!("call_{index}"),
+                "read_file".to_string(),
+                args.to_string(),
+                Some("sig".to_string()),
+                emit_done,
+            );
+            assert_eq!(events.len(), expected_len);
+            assert!(matches!(
+                &events[0],
+                IrEvent::ToolCallStart {
+                    index: i,
+                    id,
+                    name,
+                    thought_signature: Some(sig),
+                } if *i == index && id == &format!("call_{index}") && name == "read_file" && sig == "sig"
+            ));
+            if !args.is_empty() {
+                assert!(matches!(
+                    &events[1],
+                    IrEvent::ToolCallArgsDelta { index: i, delta } if *i == index && delta == args
+                ));
+            }
+            if emit_done {
+                assert!(matches!(
+                    events.last(),
+                    Some(IrEvent::ToolCallDone { index: i }) if *i == index
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn encode_chat_assistant_parts_table_covers_thinking_join_and_tool_mapping() {
+        let parts = vec![
+            IrPart::Text {
+                text: "hello ".to_string(),
+                cache_control: None,
+            },
+            IrPart::Thinking {
+                text: "step 1".to_string(),
+                signature: None,
+                redacted_data: None,
+                sealed_responses_content: None,
+            },
+            IrPart::Thinking {
+                text: String::new(),
+                signature: None,
+                redacted_data: None,
+                sealed_responses_content: None,
+            },
+            IrPart::Thinking {
+                text: "step 2".to_string(),
+                signature: None,
+                redacted_data: None,
+                sealed_responses_content: None,
+            },
+            IrPart::Text {
+                text: "world".to_string(),
+                cache_control: None,
+            },
+            IrPart::ToolCall {
+                id: "call_1".to_string(),
+                name: "orig_tool".to_string(),
+                arguments: "   ".to_string(),
+                thought_signature: Some("sig_1".to_string()),
+            },
+            IrPart::ToolCall {
+                id: "call_2".to_string(),
+                name: "orig_tool_2".to_string(),
+                arguments: "{\"k\":1}".to_string(),
+                thought_signature: Some(String::new()),
+            },
+        ];
+
+        let cases = [
+            (true, "step 1\nstep 2", "req_orig_tool", "{}"),
+            (false, "step 1step 2", "resp_orig_tool", "{}"),
+        ];
+
+        for (join_with_newline, expected_reasoning, expected_name, expected_args) in cases {
+            let encoded =
+                encode_chat_assistant_parts(&parts, join_with_newline, |_, name, args| {
+                    let prefix = if join_with_newline { "req_" } else { "resp_" };
+                    let normalized = if args.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        args.to_string()
+                    };
+                    (format!("{prefix}{name}"), normalized)
+                });
+            assert_eq!(encoded.text, "hello world");
+            assert_eq!(encoded.reasoning, expected_reasoning);
+            assert_eq!(encoded.tool_calls.len(), 2);
+            assert_eq!(encoded.tool_calls[0]["function"]["name"], expected_name);
+            assert_eq!(
+                encoded.tool_calls[0]["function"]["arguments"],
+                expected_args
+            );
+            assert_eq!(
+                encoded.tool_calls[0]["extra_content"]["google"]["thought_signature"],
+                "sig_1"
+            );
+            assert!(encoded.tool_calls[1].get("extra_content").is_none());
+        }
     }
 }

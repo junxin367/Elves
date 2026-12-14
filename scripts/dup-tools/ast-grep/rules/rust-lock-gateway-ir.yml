@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(join_non_empty_text_parts|join_tool_result_text|extract_image_url_value)$
+    regex: ^(join_non_empty_text_parts|join_tool_result_text|extract_image_url_value|build_tool_call_part|resolve_emitted_allowed_tools)$

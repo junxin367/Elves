@@ -244,6 +244,53 @@ pub fn extract_image_url_value(value: &Value) -> Option<&str> {
         .or_else(|| value.get("url").and_then(Value::as_str))
 }
 
+/// 构造 `IrPart::ToolCall` 并同步 Gemini `thought_signature` 缓存：
+/// - `generate_missing_id == true` 时为空 `raw_id` 生成默认 `call` ID；
+/// - `remember_signature == true`（响应侧）将非空签名写入缓存，否则（请求侧）在签名缺失时按 ID 从缓存回填。
+pub fn build_tool_call_part(
+    raw_id: Option<&str>,
+    name: String,
+    arguments: String,
+    thought_signature: Option<String>,
+    generate_missing_id: bool,
+    remember_signature: bool,
+) -> IrPart {
+    let id = match raw_id.filter(|s| !s.is_empty()) {
+        Some(existing) => existing.to_string(),
+        None if generate_missing_id => generate_id("call"),
+        None => String::new(),
+    };
+    let thought_signature = thought_signature.filter(|s| !s.is_empty());
+    let thought_signature = if remember_signature {
+        if let Some(sig) = thought_signature.as_deref() {
+            remember_gemini_thought_signature(&id, sig);
+        }
+        thought_signature
+    } else {
+        thought_signature.or_else(|| lookup_gemini_thought_signature(&id))
+    };
+    IrPart::ToolCall {
+        id,
+        name,
+        arguments,
+        thought_signature,
+    }
+}
+
+/// 展开函数协议下的允许工具列表并过滤掉未发出的悬空工具名；若无有效工具则返回 `None`，避免上游 400。
+pub fn resolve_emitted_allowed_tools(
+    tool_catalog: &ToolCatalog,
+    tools: &[String],
+    emitted_names: &HashSet<String>,
+) -> Option<Vec<String>> {
+    let allowed: Vec<String> = tool_catalog
+        .expand_allowed_tools_for_function_protocol(tools)
+        .into_iter()
+        .filter(|n| emitted_names.contains(n))
+        .collect();
+    (!allowed.is_empty()).then_some(allowed)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSystemBlock {
     pub text: String,
@@ -3059,5 +3106,166 @@ mod tests {
         assert_eq!(extract_image_url_value(&json!({"url": null})), None);
         assert_eq!(extract_image_url_value(&json!(null)), None);
         assert_eq!(extract_image_url_value(&json!(42)), None);
+    }
+
+    #[test]
+    fn build_tool_call_part_table_covers_id_and_signature_cache_modes() {
+        let cached_id = "call_r46_ir_cached_sig";
+        remember_gemini_thought_signature(cached_id, "sig_from_cache");
+
+        struct Case<'a> {
+            raw_id: Option<&'a str>,
+            thought_signature: Option<&'a str>,
+            generate_missing_id: bool,
+            remember_signature: bool,
+            expect_generated_id: bool,
+            expect_id: &'a str,
+            expect_sig: Option<&'a str>,
+            expect_cached_sig: Option<&'a str>,
+        }
+
+        let cases = [
+            Case {
+                raw_id: None,
+                thought_signature: None,
+                generate_missing_id: false,
+                remember_signature: false,
+                expect_generated_id: false,
+                expect_id: "",
+                expect_sig: None,
+                expect_cached_sig: None,
+            },
+            Case {
+                raw_id: Some(cached_id),
+                thought_signature: Some(""),
+                generate_missing_id: false,
+                remember_signature: false,
+                expect_generated_id: false,
+                expect_id: cached_id,
+                expect_sig: Some("sig_from_cache"),
+                expect_cached_sig: Some("sig_from_cache"),
+            },
+            Case {
+                raw_id: Some("call_r46_ir_resp_remember"),
+                thought_signature: Some("sig_new"),
+                generate_missing_id: true,
+                remember_signature: true,
+                expect_generated_id: false,
+                expect_id: "call_r46_ir_resp_remember",
+                expect_sig: Some("sig_new"),
+                expect_cached_sig: Some("sig_new"),
+            },
+            Case {
+                raw_id: Some(cached_id),
+                thought_signature: None,
+                generate_missing_id: true,
+                remember_signature: true,
+                expect_generated_id: false,
+                expect_id: cached_id,
+                expect_sig: None,
+                expect_cached_sig: Some("sig_from_cache"),
+            },
+            Case {
+                raw_id: Some(""),
+                thought_signature: Some("sig_generated_id"),
+                generate_missing_id: true,
+                remember_signature: true,
+                expect_generated_id: true,
+                expect_id: "",
+                expect_sig: Some("sig_generated_id"),
+                expect_cached_sig: Some("sig_generated_id"),
+            },
+        ];
+
+        for case in cases {
+            let part = build_tool_call_part(
+                case.raw_id,
+                "read_file".to_string(),
+                "{\"path\":\"a\"}".to_string(),
+                case.thought_signature.map(ToOwned::to_owned),
+                case.generate_missing_id,
+                case.remember_signature,
+            );
+            let IrPart::ToolCall {
+                id,
+                name,
+                arguments,
+                thought_signature,
+            } = part
+            else {
+                panic!("expected IrPart::ToolCall");
+            };
+            assert_eq!(name, "read_file");
+            assert_eq!(arguments, "{\"path\":\"a\"}");
+            if case.expect_generated_id {
+                assert!(id.starts_with("call_"));
+            } else {
+                assert_eq!(id, case.expect_id);
+            }
+            assert_eq!(thought_signature.as_deref(), case.expect_sig);
+            if let Some(expected_cached) = case.expect_cached_sig {
+                assert_eq!(
+                    lookup_gemini_thought_signature(&id).as_deref(),
+                    Some(expected_cached)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_emitted_allowed_tools_expands_and_filters_emitted_names() {
+        let mut tools = vec![
+            IrTool {
+                name: "apply_patch".to_string(),
+                namespace: None,
+                description: Some("patch".to_string()),
+                parameters: json!({"type": "object"}),
+                strict: None,
+                tool_type: "custom".to_string(),
+                raw: None,
+                cache_control: None,
+            },
+            IrTool {
+                name: "read_file".to_string(),
+                namespace: None,
+                description: None,
+                parameters: json!({"type": "object"}),
+                strict: None,
+                tool_type: "function".to_string(),
+                raw: None,
+                cache_control: None,
+            },
+        ];
+        let catalog = ToolCatalog::from_tools(&mut tools, false);
+        let patch_aliases: Vec<String> =
+            catalog.expand_allowed_tools_for_function_protocol(&["apply_patch".to_string()]);
+        assert!(patch_aliases.len() >= 2);
+        let emitted: HashSet<String> = [
+            patch_aliases[0].clone(),
+            patch_aliases[1].clone(),
+            "read_file".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        let cases = [
+            (
+                vec!["read_file".to_string(), "missing".to_string()],
+                Some(vec!["read_file".to_string()]),
+            ),
+            (
+                vec!["apply_patch".to_string()],
+                Some(vec![patch_aliases[0].clone(), patch_aliases[1].clone()]),
+            ),
+            (vec!["missing_only".to_string()], None),
+            (Vec::new(), None),
+        ];
+
+        for (requested, expected) in cases {
+            assert_eq!(
+                resolve_emitted_allowed_tools(&catalog, &requested, &emitted),
+                expected
+            );
+        }
     }
 }

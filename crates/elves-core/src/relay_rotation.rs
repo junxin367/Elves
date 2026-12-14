@@ -93,11 +93,17 @@ fn global_registry() -> &'static RelayRotationRegistry {
 }
 
 impl RelayRotationRegistry {
-    pub fn select_for_request(
+    /// 解析当前活跃聚合选择器：未启用聚合时清理状态并回退单中继；否则加锁、按 `should_rebuild`
+    /// 决定是否重建 `RelayRotationSelector`，再执行 `action`。
+    fn with_active_selector<F>(
         &self,
         settings: &BackendSettings,
-        context: RotationContext,
-    ) -> Result<RelayProfile, SelectionError> {
+        should_rebuild: impl FnOnce(&RelayRotationSelector, &AggregateRelayProfile) -> bool,
+        action: F,
+    ) -> Result<RelayProfile, SelectionError>
+    where
+        F: FnOnce(&mut RelayRotationSelector) -> Result<RelayProfile, SelectionError>,
+    {
         if settings.active_aggregate_relay_profile().is_none() {
             self.clear();
             return settings
@@ -113,45 +119,38 @@ impl RelayRotationRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let needs_new_selector = guard
             .as_ref()
-            .map(|selector| {
-                selector.aggregate.id != effective.id
-                    || selector.aggregate.strategy != effective.strategy
-            })
+            .map(|selector| should_rebuild(selector, &effective))
             .unwrap_or(true);
         if needs_new_selector {
             *guard = Some(RelayRotationSelector::from_settings(settings)?);
         }
-        guard
-            .as_mut()
-            .expect("selector initialized")
-            .select(settings, context)
+        action(guard.as_mut().expect("selector initialized"))
+    }
+
+    pub fn select_for_request(
+        &self,
+        settings: &BackendSettings,
+        context: RotationContext,
+    ) -> Result<RelayProfile, SelectionError> {
+        self.with_active_selector(
+            settings,
+            |selector, effective| {
+                selector.aggregate.id != effective.id
+                    || selector.aggregate.strategy != effective.strategy
+            },
+            |selector| selector.select(settings, context),
+        )
     }
 
     pub fn select_for_probe(
         &self,
         settings: &BackendSettings,
     ) -> Result<RelayProfile, SelectionError> {
-        if settings.active_aggregate_relay_profile().is_none() {
-            self.clear();
-            return settings
-                .active_single_relay_profile()
-                .filter(|p| p.is_usable_upstream())
-                .ok_or(SelectionError::NoActiveRelay);
-        }
-        let effective = effective_usable_aggregate(settings)?;
-
-        let mut guard = self
-            .selector
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let needs_new_selector = guard
-            .as_ref()
-            .map(|selector| selector.aggregate != effective)
-            .unwrap_or(true);
-        if needs_new_selector {
-            *guard = Some(RelayRotationSelector::from_settings(settings)?);
-        }
-        guard.as_ref().expect("selector initialized").peek(settings)
+        self.with_active_selector(
+            settings,
+            |selector, effective| selector.aggregate != *effective,
+            |selector| selector.peek(settings),
+        )
     }
 
     pub fn record_request_event(&self, settings: &BackendSettings, event: RotationEvent) {
@@ -503,5 +502,110 @@ mod tests {
         assert_eq!(selector.select_next_weighted(), "b");
         assert_eq!(selector.select_next_weighted(), "a");
         assert_eq!(selector.weighted_requests_served, 1);
+    }
+
+    #[test]
+    fn with_active_selector_table_covers_fallback_rebuild_and_actions() {
+        let make_relay = |id: &str, enabled: bool| RelayProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            base_url: format!("https://{id}.example/v1"),
+            api_key: format!("sk-{id}"),
+            enabled,
+            weight: 1,
+            ..RelayProfile::default()
+        };
+        let make_aggregate = |members: Vec<&str>| AggregateRelayProfile {
+            id: "agg-1".to_string(),
+            name: "agg".to_string(),
+            strategy: AggregateRelayStrategy::RequestRoundRobin,
+            members: members
+                .into_iter()
+                .map(|id| AggregateRelayMember {
+                    relay_id: id.to_string(),
+                    weight: 1,
+                })
+                .collect(),
+        };
+
+        let registry = RelayRotationRegistry::default();
+
+        // 1. 聚合激活：先选一次把 request_index 推进到 1，随后成员列表变化。
+        let initial_settings = BackendSettings {
+            relay_profiles: vec![
+                make_relay("a", true),
+                make_relay("b", true),
+                make_relay("c", true),
+            ],
+            aggregate_relay_profiles: vec![make_aggregate(vec!["a", "b", "c"])],
+            active_aggregate_relay_id: "agg-1".to_string(),
+            ..BackendSettings::default()
+        };
+        assert_eq!(
+            registry
+                .select_for_request(&initial_settings, RotationContext::default())
+                .unwrap()
+                .id,
+            "a"
+        );
+
+        let updated_members = BackendSettings {
+            relay_profiles: vec![
+                make_relay("a", true),
+                make_relay("b", true),
+                make_relay("c", true),
+            ],
+            aggregate_relay_profiles: vec![make_aggregate(vec!["a", "b"])],
+            active_aggregate_relay_id: "agg-1".to_string(),
+            ..BackendSettings::default()
+        };
+
+        // 差异 1：仅 id/strategy 变化重建（select_for_request 语义）保留 request_index=1 -> 选中 "b"。
+        let kept = registry
+            .with_active_selector(
+                &updated_members,
+                |s, eff| s.aggregate.id != eff.id || s.aggregate.strategy != eff.strategy,
+                |s| s.select(&updated_members, RotationContext::default()),
+            )
+            .unwrap();
+        assert_eq!(kept.id, "b");
+
+        // 推进后成员再变回 3 个：差异 2：完整比对 aggregate（select_for_probe 语义）会重建 -> peek 返回 "a"。
+        let rebuilt = registry
+            .with_active_selector(
+                &initial_settings,
+                |s, eff| s.aggregate != *eff,
+                |s| s.peek(&initial_settings),
+            )
+            .unwrap();
+        assert_eq!(rebuilt.id, "a");
+
+        // 3. 无聚合回退：有可用单中继返回该中继且清空选择器；无可用单中继返回 NoActiveRelay。
+        let single_ok = BackendSettings {
+            relay_profiles: vec![make_relay("solo", true)],
+            active_relay_id: "solo".to_string(),
+            ..BackendSettings::default()
+        };
+        let single_disabled = BackendSettings {
+            relay_profiles: vec![make_relay("solo", false)],
+            active_relay_id: "solo".to_string(),
+            ..BackendSettings::default()
+        };
+        assert_eq!(
+            registry
+                .with_active_selector(&single_ok, |_, _| false, |s| s.peek(&single_ok))
+                .unwrap()
+                .id,
+            "solo"
+        );
+        assert!(registry.selector.lock().unwrap().is_none());
+        assert_eq!(
+            registry.with_active_selector(
+                &single_disabled,
+                |_, _| false,
+                |s| s.peek(&single_disabled),
+            ),
+            Err(SelectionError::NoActiveRelay)
+        );
     }
 }
