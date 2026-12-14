@@ -2,6 +2,10 @@ id: rust-lock-gateway-dispatch
 valid:
   - 'fn finish(gw: &Gateway, ctx: &mut Ctx, state: &mut State) { gw.log_buffered_error_outcome(ctx, state); }'
   - 'fn log_buffered_error_outcome_for_test() {}'
+  - 'async fn call_buf(gw: &Gateway, ctx: &mut Ctx, t: &Target, s: &mut State, h: Http, spec: Spec) { let _ = gw.handle_buffered_http_response(ctx, t, s, h, spec).await; }'
 invalid:
   - 'fn log_buffered_error_outcome(&self) {}'
   - 'impl Gateway { fn log_buffered_error_outcome(&self) {} }'
+  - 'async fn handle_buffered_http_response(&self) {}'
+  - 'impl Gateway { async fn handle_force_stream_collect_response(&self) {} }'
+  - 'impl Gateway { async fn handle_non_streaming_http_response(&self) {} }'

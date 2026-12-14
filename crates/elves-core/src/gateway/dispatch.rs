@@ -120,6 +120,12 @@ struct HttpSuccessResponse {
     headers: Vec<(String, String)>,
 }
 
+struct BufferedHttpResponseSpec {
+    read_label: &'static str,
+    invalid_html_message: &'static str,
+    always_collect_sse_or_json: bool,
+}
+
 fn extract_http_response_meta(http_resp: &reqwest::Response) -> (Vec<(String, String)>, String) {
     let resp_headers = collect_forwardable_response_headers(http_resp.headers());
     let content_type = http_resp
@@ -1250,7 +1256,17 @@ impl Gateway {
         // 若是非流式调用因 StreamRequired 走透明流收集：读取全部 SSE 并拼装为目标协议的单条 JSON 响应。
         if target.force_stream_collect {
             return self
-                .handle_force_stream_collect_response(ctx, target, state, http)
+                .handle_buffered_http_response(
+                    ctx,
+                    target,
+                    state,
+                    http,
+                    BufferedHttpResponseSpec {
+                        read_label: "流式响应",
+                        invalid_html_message: "上游返回了空响应或 HTML 页面而非模型响应",
+                        always_collect_sse_or_json: true,
+                    },
+                )
                 .await;
         }
 
@@ -1262,41 +1278,61 @@ impl Gateway {
                 .await;
         }
 
-        self.handle_non_streaming_http_response(ctx, target, state, http)
-            .await
+        self.handle_buffered_http_response(
+            ctx,
+            target,
+            state,
+            http,
+            BufferedHttpResponseSpec {
+                read_label: "响应体",
+                invalid_html_message: "上游返回了空响应或 HTML 页面而非 JSON 响应",
+                always_collect_sse_or_json: false,
+            },
+        )
+        .await
     }
 
-    async fn handle_force_stream_collect_response(
+    async fn handle_buffered_http_response(
         &self,
         ctx: &mut DispatchContext<'_>,
         target: &AttemptTarget<'_>,
         state: &mut DispatchState<'_>,
         http: HttpSuccessResponse,
+        spec: BufferedHttpResponseSpec,
     ) -> AttemptDisposition {
-        let raw_sse =
-            match read_http_body_with_timeout(http.resp, ctx.idle_timeout, "流式响应").await {
+        let raw_bytes =
+            match read_http_body_with_timeout(http.resp, ctx.idle_timeout, spec.read_label).await {
                 Ok(bytes) => bytes,
                 Err(resp) => return AttemptDisposition::Respond(resp),
             };
-        if raw_sse.is_empty() || looks_like_html(&raw_sse) {
+        if raw_bytes.is_empty() || looks_like_html(&raw_bytes) {
             return self.record_synthetic_bad_gateway_failure(
                 ctx,
                 target,
                 state,
                 http.status,
                 "invalid_upstream_html",
-                "上游返回了空响应或 HTML 页面而非模型响应".to_string(),
+                spec.invalid_html_message.to_string(),
             );
         }
-        let final_bytes = match decode_buffered_outbound_body(
-            ctx,
-            target,
-            &raw_sse,
-            BufferedDecodeMode::CollectSseOrJson,
-        ) {
+        let body_is_sse = looks_like_sse(&raw_bytes);
+        let decode_mode = if spec.always_collect_sse_or_json
+            || body_is_sse
+            || http
+                .content_type
+                .to_ascii_lowercase()
+                .contains("text/event-stream")
+        {
+            BufferedDecodeMode::CollectSseOrJson
+        } else {
+            BufferedDecodeMode::NonStreaming
+        };
+        let final_bytes = match decode_buffered_outbound_body(ctx, target, &raw_bytes, decode_mode)
+        {
             Ok(bytes) => bytes,
             Err(resp) => return AttemptDisposition::Respond(resp),
         };
+        // R27-Q2a 统一口径：所有非流式/聚合缓冲分支均在响应翻译成功后再记录 CacheResponseObserver，避免 502 污染缓存观测。
         self.finish_buffered_attempt(
             ctx,
             target,
@@ -1304,8 +1340,8 @@ impl Gateway {
             http.status,
             http.headers,
             final_bytes,
-            &raw_sse,
-            looks_like_sse(&raw_sse),
+            &raw_bytes,
+            body_is_sse,
         )
     }
 
@@ -1432,58 +1468,6 @@ impl Gateway {
             UpstreamTransportKind::Http,
             Box::pin(prepended),
             resp_headers,
-        )
-    }
-
-    async fn handle_non_streaming_http_response(
-        &self,
-        ctx: &mut DispatchContext<'_>,
-        target: &AttemptTarget<'_>,
-        state: &mut DispatchState<'_>,
-        http: HttpSuccessResponse,
-    ) -> AttemptDisposition {
-        let raw_bytes =
-            match read_http_body_with_timeout(http.resp, ctx.idle_timeout, "响应体").await {
-                Ok(bytes) => bytes,
-                Err(resp) => return AttemptDisposition::Respond(resp),
-            };
-
-        if raw_bytes.is_empty() || looks_like_html(&raw_bytes) {
-            return self.record_synthetic_bad_gateway_failure(
-                ctx,
-                target,
-                state,
-                http.status,
-                "invalid_upstream_html",
-                "上游返回了空响应或 HTML 页面而非 JSON 响应".to_string(),
-            );
-        }
-
-        let body_is_sse = looks_like_sse(&raw_bytes);
-        let content_type_is_sse = http
-            .content_type
-            .to_ascii_lowercase()
-            .contains("text/event-stream");
-        let decode_mode = if body_is_sse || content_type_is_sse {
-            BufferedDecodeMode::CollectSseOrJson
-        } else {
-            BufferedDecodeMode::NonStreaming
-        };
-        let final_bytes = match decode_buffered_outbound_body(ctx, target, &raw_bytes, decode_mode)
-        {
-            Ok(bytes) => bytes,
-            Err(resp) => return AttemptDisposition::Respond(resp),
-        };
-        // R27-Q2a 统一口径：所有非流式/聚合缓冲分支均在响应翻译成功后再记录 CacheResponseObserver，避免 502 污染缓存观测。
-        self.finish_buffered_attempt(
-            ctx,
-            target,
-            state,
-            http.status,
-            http.headers,
-            final_bytes,
-            &raw_bytes,
-            body_is_sse,
         )
     }
 
@@ -1882,6 +1866,190 @@ mod collect_stream_tests {
                 br#"{"error":"rate_limit"}"#,
             );
             assert_eq!(ctx.request_body_text, expected_remaining);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_buffered_http_response_preserves_labels_html_errors_and_decode_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::new(dir.path().join("settings.json"));
+        let gateway = Gateway::with_config(
+            store,
+            crate::gateway::upstream_ws::UpstreamWsConfig::default(),
+            false,
+        );
+        let settings = BackendSettings::default();
+        let upstream = RelayProfile::default();
+        let make_ctx = |idle_timeout: Duration| DispatchContext {
+            settings: &settings,
+            req: InboundGatewayRequest {
+                inbound_protocol: RelayProtocol::Responses,
+                responses_operation: ResponsesRequestOperation::Create,
+                is_count_tokens: false,
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                headers: axum::http::HeaderMap::new(),
+                body: Bytes::new(),
+                remote_addr: None,
+                transport: ProxyRequestTransport::Http,
+            },
+            req_json: json!({}),
+            request_context: RequestContext::from_headers(axum::http::HeaderMap::new()),
+            metadata: extract_request_metadata_with_context(
+                None,
+                &RequestContext::from_headers(axum::http::HeaderMap::new()),
+            ),
+            model: "gpt-5.4".into(),
+            stream: false,
+            has_synthetic_compaction: false,
+            has_beta_query: false,
+            is_aggregate: false,
+            is_internal_compaction: true,
+            allow_failover_advance: true,
+            should_log: false,
+            req_id: "req_buf".into(),
+            timestamp_ms: 0,
+            started_at: Instant::now(),
+            request_bytes_len: 2,
+            request_body_text: String::new(),
+            idle_timeout,
+        };
+        let target = AttemptTarget {
+            upstream: &upstream,
+            outbound_proto: RelayProtocol::Responses,
+            endpoint: "https://relay.example/v1/responses".into(),
+            is_passthrough: true,
+            force_stream_collect: false,
+            outbound_body: json!({}),
+            codec_ctx: ProtocolCodecContext::default(),
+            has_more_protocols_on_member: false,
+        };
+
+        // 1. 空响应/HTML 拦截文案差异
+        for (always_collect, label, html_msg, body) in [
+            (
+                true,
+                "流式响应",
+                "上游返回了空响应或 HTML 页面而非模型响应",
+                "<html>blocked</html>",
+            ),
+            (
+                false,
+                "响应体",
+                "上游返回了空响应或 HTML 页面而非 JSON 响应",
+                "",
+            ),
+        ] {
+            let mut ctx = make_ctx(Duration::from_secs(1));
+            let mut state = DispatchState {
+                audit: ProxyRequestAudit::default(),
+                cached_ir: None,
+                fallback_count: 0,
+                last_failure: None,
+                dispatch_track: None,
+            };
+            let resp = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(body)
+                    .unwrap(),
+            );
+            let disp = gateway
+                .handle_buffered_http_response(
+                    &mut ctx,
+                    &target,
+                    &mut state,
+                    HttpSuccessResponse {
+                        resp,
+                        status: 200,
+                        content_type: "application/json".into(),
+                        headers: Vec::new(),
+                    },
+                    BufferedHttpResponseSpec {
+                        read_label: label,
+                        invalid_html_message: html_msg,
+                        always_collect_sse_or_json: always_collect,
+                    },
+                )
+                .await;
+            assert!(matches!(disp, AttemptDisposition::TryNextProtocol));
+            let failure_json: Value =
+                serde_json::from_slice(&state.last_failure.expect("last_failure").body).unwrap();
+            assert_eq!(failure_json["error"]["code"], "invalid_upstream_html");
+            assert_eq!(failure_json["error"]["message"], html_msg);
+        }
+
+        // 2. always_collect_sse_or_json=false 时 passthrough JSON 直通，true 时走 CollectSseOrJson（对非 JSON 报流式响应聚合失败）
+        for (always_collect, content_type, body, expected_status, expected_substr) in [
+            (
+                false,
+                "application/json",
+                r#"{"ok":true}"#,
+                200,
+                r#"{"ok":true}"#,
+            ),
+            (
+                true,
+                "application/json",
+                "not-json-or-sse",
+                502,
+                "流式响应聚合失败",
+            ),
+            (
+                false,
+                "text/event-stream; charset=utf-8",
+                "not-json-or-sse",
+                502,
+                "流式响应聚合失败",
+            ),
+        ] {
+            let mut ctx = make_ctx(Duration::from_secs(1));
+            let mut state = DispatchState {
+                audit: ProxyRequestAudit::default(),
+                cached_ir: None,
+                fallback_count: 0,
+                last_failure: None,
+                dispatch_track: None,
+            };
+            let resp = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(body)
+                    .unwrap(),
+            );
+            let disp = gateway
+                .handle_buffered_http_response(
+                    &mut ctx,
+                    &target,
+                    &mut state,
+                    HttpSuccessResponse {
+                        resp,
+                        status: 200,
+                        content_type: content_type.into(),
+                        headers: Vec::new(),
+                    },
+                    BufferedHttpResponseSpec {
+                        read_label: if always_collect {
+                            "流式响应"
+                        } else {
+                            "响应体"
+                        },
+                        invalid_html_message: "unused",
+                        always_collect_sse_or_json: always_collect,
+                    },
+                )
+                .await;
+            match disp {
+                AttemptDisposition::Respond(GatewayResponse::Buffered { status, body, .. }) => {
+                    assert_eq!(status, expected_status);
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(
+                        text.contains(expected_substr),
+                        "expected {expected_substr} in {text}"
+                    );
+                }
+                _ => panic!("expected Buffered response"),
+            }
         }
     }
 }

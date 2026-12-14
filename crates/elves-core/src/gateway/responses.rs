@@ -12,16 +12,16 @@ use serde_json::{Map, Value, json};
 
 use crate::gateway::ir::{
     ApplyPatchAction, DocumentSource, ELVES_SIG_PREFIX, ImageSource, IrCitation, IrEvent,
-    IrMessage, IrPart, IrRequest, IrResponse, IrResponseFormat, IrRole, IrStopReason,
-    IrSystemBlock, IrTool, IrToolChoice, IrToolResultContent, IrUsage, ProtocolCodecContext,
-    ToolCatalog, WEB_SEARCH_DISCOVERY_QUERY, WEB_SEARCH_UNAVAILABLE_ERROR,
-    build_web_search_fallback_arguments, clamp_reasoning_effort_for_model,
-    combine_namespace_description, decode_server_content_envelope,
-    decode_thinking_signature_envelope, encode_server_content_envelope,
-    encode_thinking_signature_envelope, extract_image_url_value, format_sse_frame, generate_id,
-    is_builtin_proxy_tool_type, is_local_encrypted_content, is_openai_reasoning_model,
-    is_web_search_tool_type, join_tool_result_text, lookup_gemini_thought_signature,
-    normalized_model_slug, parse_tool_args_object, safe_openai_call_id,
+    IrMessage, IrPart, IrRequest, IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool,
+    IrToolChoice, IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
+    WEB_SEARCH_DISCOVERY_QUERY, WEB_SEARCH_UNAVAILABLE_ERROR, build_web_search_fallback_arguments,
+    clamp_reasoning_effort_for_model, combine_namespace_description, decode_response_format,
+    decode_server_content_envelope, decode_thinking_signature_envelope, encode_openai_file_block,
+    encode_response_format, encode_server_content_envelope, encode_thinking_signature_envelope,
+    extract_image_url_value, format_sse_frame, generate_id, is_builtin_proxy_tool_type,
+    is_local_encrypted_content, is_openai_reasoning_model, is_web_search_tool_type,
+    join_tool_result_text, lookup_gemini_thought_signature, normalized_model_slug,
+    parse_tool_args_object, safe_openai_call_id,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
 
@@ -172,7 +172,7 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
 
     let response_format = body
         .pointer("/text/format")
-        .and_then(decode_responses_text_format);
+        .and_then(|v| decode_response_format(v, false));
 
     Ok(IrRequest {
         model,
@@ -562,61 +562,6 @@ fn merge_namespace_description(ns_desc: Option<&str>, tool_desc: Option<&str>) -
     let combined =
         combine_namespace_description(ns_desc.unwrap_or_default(), tool_desc.unwrap_or_default());
     (!combined.is_empty()).then_some(combined)
-}
-
-fn decode_responses_text_format(val: &Value) -> Option<IrResponseFormat> {
-    match val.get("type").and_then(Value::as_str)? {
-        "text" => Some(IrResponseFormat::Text),
-        "json_object" => Some(IrResponseFormat::JsonObject),
-        "json_schema" => {
-            let name = val
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("response")
-                .to_string();
-            let description = val
-                .get("description")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let schema = val
-                .get("schema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            let strict = val.get("strict").and_then(Value::as_bool);
-            Some(IrResponseFormat::JsonSchema {
-                name,
-                description,
-                schema,
-                strict,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn encode_responses_text_format(fmt: &IrResponseFormat) -> Value {
-    match fmt {
-        IrResponseFormat::Text => json!({"type": "text"}),
-        IrResponseFormat::JsonObject => json!({"type": "json_object"}),
-        IrResponseFormat::JsonSchema {
-            name,
-            description,
-            schema,
-            strict,
-        } => {
-            let mut m = Map::new();
-            m.insert("type".into(), json!("json_schema"));
-            m.insert("name".into(), json!(name));
-            if let Some(desc) = description {
-                m.insert("description".into(), json!(desc));
-            }
-            m.insert("schema".into(), schema.clone());
-            if let Some(s) = strict {
-                m.insert("strict".into(), json!(s));
-            }
-            Value::Object(m)
-        }
-    }
 }
 
 fn decode_input_items(
@@ -1291,7 +1236,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         IrPart::Document {
                             source, filename, ..
                         } => {
-                            content.push(encode_responses_input_file(source, filename.as_deref()));
+                            content.push(encode_openai_file_block(
+                                source,
+                                filename.as_deref(),
+                                false,
+                            ));
                         }
                         IrPart::ToolResult {
                             tool_call_id,
@@ -1496,31 +1445,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
     if let Some(format) = &req.response_format {
         obj.insert(
             "text".into(),
-            json!({"format": encode_responses_text_format(format)}),
+            json!({"format": encode_response_format(format, false)}),
         );
     }
 
     Value::Object(obj)
-}
-
-fn encode_responses_input_file(source: &DocumentSource, filename: Option<&str>) -> Value {
-    let mut m = Map::new();
-    m.insert("type".into(), json!("input_file"));
-    if let Some(name) = filename.filter(|s| !s.is_empty()) {
-        m.insert("filename".into(), json!(name));
-    }
-    match source {
-        DocumentSource::Base64 { media_type, data } => {
-            m.insert(
-                "file_data".into(),
-                json!(format!("data:{media_type};base64,{data}")),
-            );
-        }
-        DocumentSource::Url(url) => {
-            m.insert("file_url".into(), json!(url));
-        }
-    }
-    Value::Object(m)
 }
 
 fn encode_tool_result_item(tool_call_id: &str, content: &[IrToolResultContent]) -> Value {
@@ -1543,7 +1472,7 @@ fn encode_tool_result_item(tool_call_id: &str, content: &[IrToolResultContent]) 
                         "image_url": src.to_data_uri_or_url()
                     }),
                     IrToolResultContent::Document { source, filename } => {
-                        encode_responses_input_file(source, filename.as_deref())
+                        encode_openai_file_block(source, filename.as_deref(), false)
                     }
                 })
                 .collect(),

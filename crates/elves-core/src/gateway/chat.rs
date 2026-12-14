@@ -12,9 +12,10 @@ use serde_json::{Map, Value, json};
 
 use crate::gateway::ir::{
     ChatReasoningStyle, DocumentSource, ImageSource, IrEvent, IrMessage, IrPart, IrRequest,
-    IrResponse, IrResponseFormat, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice,
-    IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog, build_tool_call_part,
-    clamp_reasoning_effort_for_model, extract_image_url_value, format_sse_frame, generate_id,
+    IrResponse, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice, IrToolResultContent,
+    IrUsage, ProtocolCodecContext, ToolCatalog, build_tool_call_part,
+    clamp_reasoning_effort_for_model, decode_response_format, encode_openai_file_block,
+    encode_response_format, extract_image_url_value, format_sse_frame, generate_id,
     infer_chat_reasoning_style, is_deepseek_model, is_glm_model, is_kimi_model, is_mimo_model,
     is_minimax_model, is_openai_reasoning_model, is_openai_responses_family, is_qwen_model,
     join_non_empty_text_parts, normalize_tool_arguments_json, remember_gemini_thought_signature,
@@ -211,7 +212,7 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
 
     let response_format = body
         .get("response_format")
-        .and_then(decode_chat_response_format);
+        .and_then(|v| decode_response_format(v, true));
 
     let reasoning_effort = body
         .get("reasoning_effort")
@@ -379,65 +380,6 @@ fn encode_chat_assistant_parts(
     }
 }
 
-fn decode_chat_response_format(val: &Value) -> Option<IrResponseFormat> {
-    let kind = val.get("type").and_then(Value::as_str)?;
-    match kind {
-        "text" => Some(IrResponseFormat::Text),
-        "json_object" => Some(IrResponseFormat::JsonObject),
-        "json_schema" => {
-            let inner = val.get("json_schema").unwrap_or(val);
-            let name = inner
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("response")
-                .to_string();
-            let description = inner
-                .get("description")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let schema = inner
-                .get("schema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            let strict = inner.get("strict").and_then(Value::as_bool);
-            Some(IrResponseFormat::JsonSchema {
-                name,
-                description,
-                schema,
-                strict,
-            })
-        }
-        _ => None,
-    }
-}
-
-fn encode_chat_response_format(fmt: &IrResponseFormat) -> Value {
-    match fmt {
-        IrResponseFormat::Text => json!({"type": "text"}),
-        IrResponseFormat::JsonObject => json!({"type": "json_object"}),
-        IrResponseFormat::JsonSchema {
-            name,
-            description,
-            schema,
-            strict,
-        } => {
-            let mut inner = Map::new();
-            inner.insert("name".into(), json!(name));
-            if let Some(desc) = description {
-                inner.insert("description".into(), json!(desc));
-            }
-            inner.insert("schema".into(), schema.clone());
-            if let Some(s) = strict {
-                inner.insert("strict".into(), json!(s));
-            }
-            json!({
-                "type": "json_schema",
-                "json_schema": Value::Object(inner)
-            })
-        }
-    }
-}
-
 fn extract_text_from_content(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
@@ -475,25 +417,6 @@ fn decode_chat_file_block(item: &Value) -> Option<(DocumentSource, Option<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|u| (DocumentSource::Url(u.to_string()), filename))
-}
-
-fn encode_chat_file_block(source: &DocumentSource, filename: Option<&str>) -> Value {
-    let mut f = Map::new();
-    if let Some(name) = filename.filter(|s| !s.is_empty()) {
-        f.insert("filename".into(), json!(name));
-    }
-    match source {
-        DocumentSource::Base64 { media_type, data } => {
-            f.insert(
-                "file_data".into(),
-                json!(format!("data:{media_type};base64,{data}")),
-            );
-        }
-        DocumentSource::Url(url) => {
-            f.insert("file_url".into(), json!(url));
-        }
-    }
-    json!({"type": "file", "file": Value::Object(f)})
 }
 
 fn decode_content_parts(content: Option<&Value>) -> Vec<IrPart> {
@@ -649,8 +572,11 @@ pub fn encode_request(req: &IrRequest) -> Value {
                         IrPart::Document {
                             source, filename, ..
                         } => {
-                            content_blocks
-                                .push(encode_chat_file_block(source, filename.as_deref()));
+                            content_blocks.push(encode_openai_file_block(
+                                source,
+                                filename.as_deref(),
+                                true,
+                            ));
                         }
                         _ => {}
                     }
@@ -824,7 +750,7 @@ pub fn encode_request(req: &IrRequest) -> Value {
     if let Some(format) = &req.response_format {
         obj.insert(
             "response_format".into(),
-            encode_chat_response_format(format),
+            encode_response_format(format, true),
         );
     }
 
@@ -1013,7 +939,7 @@ fn encode_tool_message(
                 text_parts.push(
                     "[The tool returned a document; it follows in the next message.]".to_string(),
                 );
-                attachments.push(encode_chat_file_block(source, filename.as_deref()));
+                attachments.push(encode_openai_file_block(source, filename.as_deref(), true));
             }
         }
     }

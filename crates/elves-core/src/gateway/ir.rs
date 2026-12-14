@@ -272,6 +272,130 @@ pub fn resolve_emitted_allowed_tools(
     (!allowed.is_empty()).then_some(allowed)
 }
 
+/// 解析 `json_schema` 结构化输出对象字段到 `IrResponseFormat::JsonSchema`：
+/// - `force_strict_without_description == true`（Anthropic）：固定 `description = None`、`strict = Some(true)`；
+/// - `force_strict_without_description == false`（Chat / Responses）：按输入字段读取 `description` 与 `strict`。
+pub fn decode_json_schema_response_format(
+    inner: &Value,
+    force_strict_without_description: bool,
+) -> IrResponseFormat {
+    let name = inner
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("response")
+        .to_string();
+    let schema = inner
+        .get("schema")
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object"}));
+    let (description, strict) = if force_strict_without_description {
+        (None, Some(true))
+    } else {
+        (
+            inner
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            inner.get("strict").and_then(Value::as_bool),
+        )
+    };
+    IrResponseFormat::JsonSchema {
+        name,
+        description,
+        schema,
+        strict,
+    }
+}
+
+/// 解码 OpenAI Chat / Responses 结构化输出配置到统一 `IrResponseFormat`：
+/// - `nested_json_schema == true`（Chat）：优先读取嵌套 `json_schema` 子对象，缺失时回退外层对象；
+/// - `nested_json_schema == false`（Responses）：直接从平铺外层对象读取字段。
+pub fn decode_response_format(val: &Value, nested_json_schema: bool) -> Option<IrResponseFormat> {
+    match val.get("type").and_then(Value::as_str)? {
+        "text" => Some(IrResponseFormat::Text),
+        "json_object" => Some(IrResponseFormat::JsonObject),
+        "json_schema" => {
+            let inner = if nested_json_schema {
+                val.get("json_schema").unwrap_or(val)
+            } else {
+                val
+            };
+            Some(decode_json_schema_response_format(inner, false))
+        }
+        _ => None,
+    }
+}
+
+/// 编码统一 `IrResponseFormat` 为 OpenAI Chat / Responses 结构化输出 JSON：
+/// - `nested_json_schema == true`（Chat）：`{"type": "json_schema", "json_schema": {...}}`；
+/// - `nested_json_schema == false`（Responses）：`{"type": "json_schema", "name": ..., "schema": ...}`。
+pub fn encode_response_format(fmt: &IrResponseFormat, nested_json_schema: bool) -> Value {
+    match fmt {
+        IrResponseFormat::Text => json!({"type": "text"}),
+        IrResponseFormat::JsonObject => json!({"type": "json_object"}),
+        IrResponseFormat::JsonSchema {
+            name,
+            description,
+            schema,
+            strict,
+        } => {
+            let mut obj = Map::new();
+            if !nested_json_schema {
+                obj.insert("type".into(), json!("json_schema"));
+            }
+            obj.insert("name".into(), json!(name));
+            if let Some(desc) = description {
+                obj.insert("description".into(), json!(desc));
+            }
+            obj.insert("schema".into(), schema.clone());
+            if let Some(s) = strict {
+                obj.insert("strict".into(), json!(s));
+            }
+            if nested_json_schema {
+                json!({
+                    "type": "json_schema",
+                    "json_schema": Value::Object(obj)
+                })
+            } else {
+                Value::Object(obj)
+            }
+        }
+    }
+}
+
+/// 将文档来源与可选文件名编码为 OpenAI 协议文件块：
+/// - `nested_under_file == true`（Chat）：`{"type": "file", "file": {filename?, file_data|file_url}}`；
+/// - `nested_under_file == false`（Responses）：`{"type": "input_file", filename?, file_data|file_url}`。
+pub fn encode_openai_file_block(
+    source: &DocumentSource,
+    filename: Option<&str>,
+    nested_under_file: bool,
+) -> Value {
+    let mut fields = Map::new();
+    if !nested_under_file {
+        fields.insert("type".into(), json!("input_file"));
+    }
+    if let Some(name) = filename.filter(|s| !s.is_empty()) {
+        fields.insert("filename".into(), json!(name));
+    }
+    match source {
+        DocumentSource::Base64 { media_type, data } => {
+            fields.insert(
+                "file_data".into(),
+                json!(format!("data:{media_type};base64,{data}")),
+            );
+        }
+        DocumentSource::Url(url) => {
+            fields.insert("file_url".into(), json!(url));
+        }
+    }
+    if nested_under_file {
+        json!({"type": "file", "file": Value::Object(fields)})
+    } else {
+        Value::Object(fields)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSystemBlock {
     pub text: String,
@@ -3319,6 +3443,209 @@ mod tests {
 
         for (line, expected) in cases {
             assert_eq!(parse_apply_patch_file_header(line), expected, "line={line}");
+        }
+    }
+
+    #[test]
+    fn decode_response_format_and_json_schema_preserve_protocol_rules() {
+        let decode_cases = [
+            (json!({"type": "text"}), true, Some(IrResponseFormat::Text)),
+            (
+                json!({"type": "json_object"}),
+                false,
+                Some(IrResponseFormat::JsonObject),
+            ),
+            (
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "person",
+                        "description": "user card",
+                        "schema": {"type": "object", "required": ["id"]},
+                        "strict": true
+                    }
+                }),
+                true,
+                Some(IrResponseFormat::JsonSchema {
+                    name: "person".into(),
+                    description: Some("user card".into()),
+                    schema: json!({"type": "object", "required": ["id"]}),
+                    strict: Some(true),
+                }),
+            ),
+            (
+                json!({"type": "json_schema", "name": "fallback_flat"}),
+                true,
+                Some(IrResponseFormat::JsonSchema {
+                    name: "fallback_flat".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    strict: None,
+                }),
+            ),
+            (
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "ignored_when_flat"},
+                    "strict": false
+                }),
+                false,
+                Some(IrResponseFormat::JsonSchema {
+                    name: "response".into(),
+                    description: None,
+                    schema: json!({"type": "object"}),
+                    strict: Some(false),
+                }),
+            ),
+            (json!({"type": "unknown"}), false, None),
+        ];
+        for (input, nested, expected) in decode_cases {
+            assert_eq!(
+                decode_response_format(&input, nested),
+                expected,
+                "nested={nested}, input={input}"
+            );
+        }
+
+        let schema_input = json!({
+            "name": "report",
+            "description": "ignored for anthropic",
+            "schema": {"type": "array"},
+            "strict": false
+        });
+        for (force_strict, expected_desc, expected_strict) in [
+            (
+                false,
+                Some("ignored for anthropic".to_string()),
+                Some(false),
+            ),
+            (true, None, Some(true)),
+        ] {
+            assert_eq!(
+                decode_json_schema_response_format(&schema_input, force_strict),
+                IrResponseFormat::JsonSchema {
+                    name: "report".into(),
+                    description: expected_desc,
+                    schema: json!({"type": "array"}),
+                    strict: expected_strict,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn encode_response_format_preserves_nested_and_flat_layouts() {
+        let full = IrResponseFormat::JsonSchema {
+            name: "order".into(),
+            description: Some("desc".into()),
+            schema: json!({"type": "object"}),
+            strict: Some(true),
+        };
+        let minimal = IrResponseFormat::JsonSchema {
+            name: "bare".into(),
+            description: None,
+            schema: json!({"type": "string"}),
+            strict: None,
+        };
+        let cases = [
+            (IrResponseFormat::Text, true, json!({"type": "text"})),
+            (
+                IrResponseFormat::JsonObject,
+                false,
+                json!({"type": "json_object"}),
+            ),
+            (
+                full.clone(),
+                true,
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "order",
+                        "description": "desc",
+                        "schema": {"type": "object"},
+                        "strict": true
+                    }
+                }),
+            ),
+            (
+                full,
+                false,
+                json!({
+                    "type": "json_schema",
+                    "name": "order",
+                    "description": "desc",
+                    "schema": {"type": "object"},
+                    "strict": true
+                }),
+            ),
+            (
+                minimal,
+                false,
+                json!({
+                    "type": "json_schema",
+                    "name": "bare",
+                    "schema": {"type": "string"}
+                }),
+            ),
+        ];
+        for (fmt, nested, expected) in cases {
+            assert_eq!(encode_response_format(&fmt, nested), expected);
+        }
+    }
+
+    #[test]
+    fn encode_openai_file_block_preserves_chat_and_responses_shapes() {
+        let base64_doc = DocumentSource::Base64 {
+            media_type: "application/pdf".into(),
+            data: "JVBERi0=".into(),
+        };
+        let url_doc = DocumentSource::Url("https://example.com/spec.pdf".into());
+        let cases = [
+            (
+                &base64_doc,
+                Some("spec.pdf"),
+                true,
+                json!({
+                    "type": "file",
+                    "file": {
+                        "filename": "spec.pdf",
+                        "file_data": "data:application/pdf;base64,JVBERi0="
+                    }
+                }),
+            ),
+            (
+                &url_doc,
+                Some(""),
+                true,
+                json!({
+                    "type": "file",
+                    "file": {
+                        "file_url": "https://example.com/spec.pdf"
+                    }
+                }),
+            ),
+            (
+                &base64_doc,
+                Some("spec.pdf"),
+                false,
+                json!({
+                    "type": "input_file",
+                    "filename": "spec.pdf",
+                    "file_data": "data:application/pdf;base64,JVBERi0="
+                }),
+            ),
+            (
+                &url_doc,
+                None,
+                false,
+                json!({
+                    "type": "input_file",
+                    "file_url": "https://example.com/spec.pdf"
+                }),
+            ),
+        ];
+        for (source, filename, nested, expected) in cases {
+            assert_eq!(encode_openai_file_block(source, filename, nested), expected);
         }
     }
 }

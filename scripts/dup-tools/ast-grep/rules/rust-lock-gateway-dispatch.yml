@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(log_buffered_error_outcome)$
+    regex: ^(log_buffered_error_outcome|handle_buffered_http_response|handle_force_stream_collect_response|handle_non_streaming_http_response)$

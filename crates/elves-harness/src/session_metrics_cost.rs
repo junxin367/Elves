@@ -221,6 +221,42 @@ fn finite(value: &Value) -> Option<f64> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+/// 从价格表行对象解析命中的最高长上下文阶梯后缀（形如 `_above_200k_tokens`；未命中返回空串）。
+/// `tier` 为空串时仅匹配无档位后缀的字段；非空时同时接受无档位后缀与等于 `tier` 的档位字段。
+pub(crate) fn resolve_long_context_threshold_suffix(
+    object: &serde_json::Map<String, Value>,
+    context_tokens: f64,
+    tier: &str,
+) -> String {
+    let mut threshold = (0_f64, String::new());
+    for field in object.keys() {
+        let Some(suffix) = field.strip_prefix("input_cost_per_token_above_") else {
+            continue;
+        };
+        let Some((size, rest)) = suffix.split_once("_tokens") else {
+            continue;
+        };
+        if !rest.is_empty() && rest != tier {
+            continue;
+        }
+        let (digits, multiplier) = if let Some(n) = size.strip_suffix('k') {
+            (n, 1_000.0)
+        } else if let Some(n) = size.strip_suffix('m') {
+            (n, 1_000_000.0)
+        } else {
+            (size, 1.0)
+        };
+        let Ok(limit) = digits.parse::<f64>() else {
+            continue;
+        };
+        let limit = limit * multiplier;
+        if limit.is_finite() && limit > threshold.0 && context_tokens > limit {
+            threshold = (limit, format!("_above_{size}_tokens"));
+        }
+    }
+    threshold.1
+}
+
 fn part_rate(row: &Value, part: &Value, key: &str) -> Option<f64> {
     let tier = match part["serviceTier"].as_str() {
         None if part["serviceTier"].is_null() => "",
@@ -233,42 +269,14 @@ fn part_rate(row: &Value, part: &Value, key: &str) -> Option<f64> {
         _ => return None,
     };
     let object = row.as_object()?;
-    let mut threshold = (0_f64, String::new());
     // 用户要求（2026-12-09）：阶梯价模型在缺少单次上下文长度（如跨多步的 ACP prompt 汇总）时，
     // 不因无法精确判定长上下文阶梯就把本轮或累计金额置空为“—”，统一回退按基础档（未超阈值普通价）估算；
     // 已有真实单次 contextTokens 时仍按对应阶梯阈值精确计价（与 antigravity/transcript_metrics.rs、projection.rs 联动）。
-    if let Some(context) = count(&part["contextTokens"]) {
-        for field in object.keys() {
-            let Some(suffix) = field.strip_prefix("input_cost_per_token_above_") else {
-                continue;
-            };
-            let Some((size, rest)) = suffix.split_once("_tokens") else {
-                continue;
-            };
-            if !rest.is_empty() && rest != tier {
-                continue;
-            }
-            let (size, multiplier) = if let Some(n) = size.strip_suffix('k') {
-                (n, 1000.0)
-            } else if let Some(n) = size.strip_suffix('m') {
-                (n, 1_000_000.0)
-            } else {
-                (size, 1.0)
-            };
-            let Ok(limit) = size.parse::<f64>() else {
-                continue;
-            };
-            let limit = limit * multiplier;
-            if limit.is_finite() && limit > threshold.0 && context as f64 > limit {
-                threshold = (
-                    limit,
-                    format!("_above_{}_tokens", suffix.split("_tokens").next()?),
-                );
-            }
-        }
-    }
-    let mut price = finite(&row[format!("{key}{}{tier}", threshold.1)])
-        .or_else(|| finite(&row[format!("{key}{tier}{}", threshold.1)]))
+    let threshold_suffix = count(&part["contextTokens"])
+        .map(|context| resolve_long_context_threshold_suffix(object, context as f64, tier))
+        .unwrap_or_default();
+    let mut price = finite(&row[format!("{key}{threshold_suffix}{tier}")])
+        .or_else(|| finite(&row[format!("{key}{tier}{threshold_suffix}")]))
         .or_else(|| finite(&row[format!("{key}{tier}")]))?;
     // Fast、优先档位与地域价格只使用价格表中明确的规则，不套固定倍数或回退到普通档位。
     if part["speed"] == "fast" && tier.is_empty() {
@@ -1057,5 +1065,35 @@ mod tests {
         let gap_billed = with_prices(gap_metrics, &prices);
         close(&gap_billed["billing"]["totalCostUsd"], cost2);
         assert!(gap_billed["billing"]["sessionTotalCostUsd"].is_null());
+    }
+
+    #[test]
+    fn resolve_long_context_threshold_suffix_handles_tiers_units_and_boundaries() {
+        let row = json!({
+            "input_cost_per_token_above_128k_tokens": 2.0,
+            "input_cost_per_token_above_200k_tokens_priority": 3.0,
+            "input_cost_per_token_above_1m_tokens": 4.0,
+            "input_cost_per_token_above_500_tokens": 1.5,
+            "input_cost_per_token_above_badk_tokens": 9.0,
+            "input_cost_per_token_above_inf_tokens": 9.0,
+            "input_cost_per_token_above_200k_other": 9.0,
+        });
+        let obj = row.as_object().unwrap();
+        let cases = [
+            (500.0, "", ""),
+            (500.5, "", "_above_500_tokens"),
+            (200_001.0, "", "_above_128k_tokens"),
+            (200_001.0, "_priority", "_above_200k_tokens"),
+            (200_001.0, "_flex", "_above_128k_tokens"),
+            (1_000_001.0, "", "_above_1m_tokens"),
+            (1_000_001.0, "_priority", "_above_1m_tokens"),
+        ];
+        for (context_tokens, tier, expected) in cases {
+            assert_eq!(
+                resolve_long_context_threshold_suffix(obj, context_tokens, tier),
+                expected,
+                "context_tokens={context_tokens}, tier={tier}"
+            );
+        }
     }
 }

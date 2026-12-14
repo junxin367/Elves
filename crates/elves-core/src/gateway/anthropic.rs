@@ -17,12 +17,12 @@ use crate::gateway::ir::{
     IrResponseFormat, IrRole, IrStopReason, IrSystemBlock, IrTool, IrToolChoice,
     IrToolResultContent, IrUsage, ProtocolCodecContext, ToolCatalog,
     anthropic_model_max_tokens_cap, clamp_reasoning_effort_for_model, claude_major_minor,
-    default_anthropic_max_tokens, default_anthropic_reasoning_effort,
-    default_thinking_budget_for_effort, format_sse_frame, generate_id,
-    is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model, is_kimi_model,
-    is_swe_model, is_web_search_tool_type, join_non_empty_text_parts, join_tool_result_text,
-    parse_tool_args_object, resolve_replayable_anthropic_signature, restore_anthropic_call_id,
-    safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
+    decode_json_schema_response_format, default_anthropic_max_tokens,
+    default_anthropic_reasoning_effort, default_thinking_budget_for_effort, format_sse_frame,
+    generate_id, is_claude_adaptive_thinking_model, is_claude_model, is_claude_no_sampling_model,
+    is_kimi_model, is_swe_model, is_web_search_tool_type, join_non_empty_text_parts,
+    join_tool_result_text, parse_tool_args_object, resolve_replayable_anthropic_signature,
+    restore_anthropic_call_id, safe_anthropic_call_id, supports_anthropic_adaptive_thinking,
     supports_anthropic_reasoning_effort,
 };
 use crate::protocol_proxy::UpstreamResponseProtocol;
@@ -211,7 +211,8 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
 
     let response_format = body
         .pointer("/output_config/format")
-        .and_then(decode_anthropic_output_format);
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("json_schema"))
+        .map(|v| decode_json_schema_response_format(v, true));
 
     let mut req = IrRequest {
         model,
@@ -237,28 +238,6 @@ pub fn decode_request(body: &Value) -> anyhow::Result<IrRequest> {
     };
     req.finalize_tool_catalog();
     Ok(req)
-}
-
-fn decode_anthropic_output_format(val: &Value) -> Option<IrResponseFormat> {
-    match val.get("type").and_then(Value::as_str)? {
-        "json_schema" => {
-            let schema = val
-                .get("schema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object"}));
-            Some(IrResponseFormat::JsonSchema {
-                name: val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("response")
-                    .to_string(),
-                description: None,
-                schema,
-                strict: Some(true),
-            })
-        }
-        _ => None,
-    }
 }
 
 fn decode_anthropic_document(block: &Value) -> Option<(DocumentSource, Option<String>)> {
