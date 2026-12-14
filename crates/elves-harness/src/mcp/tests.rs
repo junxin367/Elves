@@ -1131,24 +1131,14 @@ async fn write_instance_entries_batch_respects_server_option_and_lock_policy() {
     std::fs::write(&cfg_path, initial).unwrap();
     let rev0 = registry::compute_revision(true, initial.as_bytes());
 
-    let controller = crate::HarnessController::new(state_dir).unwrap();
-    controller.auth.set_desktop_running_for_test(true);
-    let device = crate::Device {
-        id: "test-mcp-batch".into(),
-        name: "Test MCP Batch".into(),
-        token_hash: "tok".into(),
-        created_at_ms: 1,
-        expires_at_ms: u64::MAX,
-        last_seen_at_ms: 1,
-        key_id: crate::desktop::DEVICE_KEY_ID.into(),
-        public_origin: None,
-        client_id_hash: String::new(),
-    };
-    controller
-        .auth
-        .set_desktop_device_for_test(Some(device.clone()))
-        .await;
-    let auth = controller.authorization(device, Some("mcpSettings"));
+    let auth = crate::extension_store::tests::desktop_test_auth(
+        state_dir,
+        "test-mcp-batch",
+        "Test MCP Batch",
+        "tok",
+        "mcpSettings",
+    )
+    .await;
 
     let inst_id = format!("antigravity:test-batch-{}", uuid::Uuid::new_v4());
     let target = InstanceTarget {

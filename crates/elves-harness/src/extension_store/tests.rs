@@ -245,6 +245,33 @@ pub(crate) fn local_target<E>(backend: &str, name: &str, extra: E) -> ExtensionT
     }
 }
 
+pub(crate) async fn desktop_test_auth(
+    state_dir: std::path::PathBuf,
+    id: &str,
+    name: &str,
+    token_hash: &str,
+    scope: &str,
+) -> crate::RequestAuthorization {
+    let controller = crate::HarnessController::new(state_dir).unwrap();
+    controller.auth.set_desktop_running_for_test(true);
+    let device = crate::Device {
+        id: id.into(),
+        name: name.into(),
+        token_hash: token_hash.into(),
+        created_at_ms: 1,
+        expires_at_ms: u64::MAX,
+        last_seen_at_ms: 1,
+        key_id: crate::desktop::DEVICE_KEY_ID.into(),
+        public_origin: None,
+        client_id_hash: String::new(),
+    };
+    controller
+        .auth
+        .set_desktop_device_for_test(Some(device.clone()))
+        .await;
+    controller.authorization(device, Some(scope))
+}
+
 pub(crate) fn wsl_target<E>(
     backend: &str,
     name: &str,

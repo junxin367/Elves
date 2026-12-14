@@ -1747,24 +1747,14 @@ async fn antigravity_junction_write_instance_skill_local_integration() {
     .unwrap();
 
     // 使用隔离临时 state_dir 初始化 HarnessController 与本机桌面授权
-    let controller = crate::HarnessController::new(state_dir.clone()).unwrap();
-    controller.auth.set_desktop_running_for_test(true);
-    let device = crate::Device {
-        id: "test-desktop".into(),
-        name: "Test Desktop".into(),
-        token_hash: "test-token-hash".into(),
-        created_at_ms: 1,
-        expires_at_ms: u64::MAX,
-        last_seen_at_ms: 1,
-        key_id: crate::desktop::DEVICE_KEY_ID.into(),
-        public_origin: None,
-        client_id_hash: String::new(),
-    };
-    controller
-        .auth
-        .set_desktop_device_for_test(Some(device.clone()))
-        .await;
-    let auth = controller.authorization(device, Some("skillsSettings"));
+    let auth = crate::extension_store::tests::desktop_test_auth(
+        state_dir.clone(),
+        "test-desktop",
+        "Test Desktop",
+        "test-token-hash",
+        "skillsSettings",
+    )
+    .await;
 
     let target = crate::extension_store::tests::local_target(
         "antigravity",
