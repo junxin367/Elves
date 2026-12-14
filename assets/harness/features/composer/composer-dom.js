@@ -12,7 +12,7 @@ import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectValue } from "../../ui/select.js";
 import { isElvesClient } from "../main-navigation.js";
-import { newChatBackendOptions } from "../session/instances.js";
+import { listSessionInstanceOptions } from "../session/instances.js";
 import { creationInstanceId } from "./creation-state.js";
 
 export function createComposerDom({ pane, capabilities = {}, semanticIds = false, onRetryOwnership, onReleaseOwnership } = {}) {
@@ -87,7 +87,7 @@ export function createComposerDom({ pane, capabilities = {}, semanticIds = false
     backendSelect = selectControl(
       semanticIds ? "new-chat-backend" : "",
       "会话实例",
-      newChatBackendOptions(),
+      listSessionInstanceOptions({ requireReady: true, includeBackend: true }),
       creationInstanceId,
       "new-chat-backend",
       selected => {

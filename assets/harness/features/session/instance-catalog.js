@@ -14,7 +14,7 @@ import { privateInputScope } from "./capabilities.js";
 import {
   availableSessionInstances,
   migrateSessionInstances,
-  newChatBackendOptions,
+  listSessionInstanceOptions,
   reportClaudeRecapDefaults,
   sessionInstanceEnabled,
   sessionInstanceRequest,
@@ -65,7 +65,7 @@ export function applySessionPreferences() {
   if (JSON.stringify(appearance.sessionFilter) !== JSON.stringify(filter)) {
     appearance.sessionFilter = filter;
   }
-  const readyOptions = newChatBackendOptions();
+  const readyOptions = listSessionInstanceOptions({ requireReady: true, includeBackend: true });
   if (!readyOptions.some(option => option.value === creationInstanceId)) {
     const next = readyOptions[0];
     if (next && readMainSessionState().creating) setCreationBackend(next.value);

@@ -11,7 +11,7 @@ import { $, readCssPx } from "../ui/dom.js";
 import { icon, productLogoSrc } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_ENTER_MS, MOTION_EXIT_FALLBACK_MS, MOTION_EXIT_MS, canAnimateMotion, waitForMotionEnd } from "../ui/motion.js";
-import { applyConversationGpuShift, classifyPushTransition, clearConversationGpuShift } from "../ui/panel-push-motion.js";
+import { applyConversationGpuShift, clearConversationGpuShift, planWorkspacePushTransition } from "../ui/panel-push-motion.js";
 import { notice } from "../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
 import { setSelectOptions } from "../ui/select.js";
@@ -71,7 +71,7 @@ import {
   markMessageChannelUnavailable,
   setAuthenticationRequired,
 } from "./session/connection-state.js";
-import { availableSessionInstances, creationLocationText, newChatBackendOptions } from "./session/instances.js";
+import { availableSessionInstances, creationLocationText, listSessionInstanceOptions } from "./session/instances.js";
 import { mountWorkspaceOpenIn } from "./session/open-in.js";
 import { mountLazySessionTools } from "./session/lazy-session-tools.js";
 import { disconnect, refreshConnectionFromIndicator } from "./session/lifecycle.js";
@@ -225,7 +225,7 @@ export function shell() {
         const distribution = JSON.stringify([availableSessionInstances(), appearance.sessionInstances, creationInstanceId]);
         if (backendSelect && backendSelect.dataset.wslDistribution !== distribution) {
           backendSelect.dataset.wslDistribution = distribution;
-          setSelectOptions(backendSelect, newChatBackendOptions(), creationInstanceId);
+          setSelectOptions(backendSelect, listSessionInstanceOptions({ requireReady: true, includeBackend: true }), creationInstanceId);
         }
         // 用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换；实例目录异步补齐发行版名称后由此同步刷新。
         if (mainPane?.creating) {
@@ -304,35 +304,6 @@ export function shell() {
   const sidebarExitFallbackMs = typeof MOTION_EXIT_FALLBACK_MS === "number" ? MOTION_EXIT_FALLBACK_MS : 205;
   let desktopSidebarMotion = null;
   let desktopSidebarGpuShiftToken = null;
-  const planDesktopSidebarPush = (
-    prevOpen,
-    nextOpen,
-    {
-      readerOpenBefore = workspace.classList?.contains?.("workspace-reader-open") === true,
-      readerOpenAfter = readerOpenBefore,
-      readerWidthBefore = readerOpenBefore ? readCssPx(workspace, "--workspace-reader-width", 480) : 480,
-      readerWidthAfter = readerWidthBefore,
-    } = {},
-  ) => {
-    const hostWidth = workspace.clientWidth || workspace.getBoundingClientRect?.().width || 0;
-    const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
-    const maxContentWidth = readCssPx(workspace, "--conversation-max-width", 950);
-    const minEdgePadding = readCssPx(workspace, "--layout-content-gutter", 24);
-    return classifyPushTransition({
-      hostWidth,
-      viewportWidth,
-      sidebarOpenBefore: prevOpen,
-      sidebarOpenAfter: nextOpen,
-      readerOpenBefore,
-      readerOpenAfter,
-      sidebarWidth: 280,
-      readerWidth: readerWidthAfter,
-      readerWidthBefore,
-      readerWidthAfter,
-      maxContentWidth,
-      minEdgePadding,
-    });
-  };
   const finishDesktopSidebarMotion = ({ clearMotionClasses = true, clearGpuShift = true, forceClearGpuShift = false } = {}) => {
     const active = desktopSidebarMotion;
     desktopSidebarMotion = null;
@@ -450,7 +421,9 @@ export function shell() {
             ? syncedReaderWidth
             : readCssPx(workspace, "--workspace-reader-width", readerWidthBefore)
           : readerWidthBefore;
-        pushPlan = planDesktopSidebarPush(prevSidebarOpen, open, {
+        pushPlan = planWorkspacePushTransition(workspace, {
+          sidebarOpenBefore: prevSidebarOpen,
+          sidebarOpenAfter: open,
           readerOpenBefore,
           readerOpenAfter,
           readerWidthBefore,

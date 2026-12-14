@@ -3530,7 +3530,7 @@ function createSendDiagnosticFixture() {
       instances: {
         activeInstanceId: () => `${state.backendMode}:local`,
         conversationInstanceId: () => `${state.backendMode}:local`,
-        newChatBackendOptions: () => [],
+        listSessionInstanceOptions: () => [],
         sessionInstanceEnabled: () => true,
         threadInstanceConfirmed: () => true,
       },

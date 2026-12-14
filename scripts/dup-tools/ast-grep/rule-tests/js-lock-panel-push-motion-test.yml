@@ -1,0 +1,17 @@
+id: js-lock-panel-push-motion
+valid:
+  - 'import { planWorkspacePushTransition } from "../ui/panel-push-motion.js";'
+  - 'const plan = planWorkspacePushTransition(workspace, { sidebarOpenBefore: false, sidebarOpenAfter: true });'
+  - 'const helper = { planWorkspacePushTransition() {} };'
+  - 'function planWorkspacePushTransitionExtra() {}'
+  - 'export { planWorkspacePushTransitionExtra } from "./other.js";'
+invalid:
+  - 'function planWorkspacePushTransition(workspace) { return workspace; }'
+  - 'const planWorkspacePushTransition = workspace => workspace;'
+  - 'export { planWorkspacePushTransition } from "../ui/panel-push-motion.js";'
+  - 'export { plan as planWorkspacePushTransition };'
+  - 'function planDesktopSidebarPush(prev, next) { return [prev, next]; }'
+  - 'const planDesktopSidebarPush = (prev, next) => [prev, next];'
+  - 'export { planDesktopSidebarPush } from "./shell.js";'
+  - 'function planReaderPush(opening, width) { return [opening, width]; }'
+  - 'export { planReaderPush } from "./reader-layout.js";'

@@ -1526,7 +1526,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
         ...sharedWindowMocks,
         localFiles: {
           resolveFileCopyPaths: localFilesMod.resolveFileCopyPaths,
-          buildFileContextMenuOptions: localFilesMod.buildFileContextMenuOptions,
+          buildWorkspaceFileMenuOptions: localFilesMod.buildWorkspaceFileMenuOptions,
           openLocalFileInBrowser: (...args) => browsers.push(args),
           openPopupWithFileCapabilities: ({ trigger: t, buildOptions }) => {
             t.menuOptions = buildOptions(null);

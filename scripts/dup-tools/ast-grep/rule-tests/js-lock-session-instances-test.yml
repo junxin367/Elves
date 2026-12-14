@@ -1,7 +1,8 @@
 id: js-lock-session-instances
 valid:
-  - 'import { buildInstanceSelectOption } from "../session/instances.js";'
+  - 'import { buildInstanceSelectOption, listSessionInstanceOptions } from "../session/instances.js";'
   - 'const option = buildInstanceSelectOption(instance, { includeBackend: true });'
+  - 'const options = listSessionInstanceOptions({ requireReady: true, includeBackend: true });'
   - 'const helper = { buildInstanceSelectOption(item) { return item; } };'
   - 'function buildInstanceSelectOptionList(items) { return items; }'
   - 'export { buildInstanceSelectOptionList } from "./other.js";'
@@ -11,3 +12,10 @@ invalid:
   - 'export { buildInstanceSelectOption } from "../session/instances.js";'
   - 'export { build as buildInstanceSelectOption };'
   - 'export { build as buildInstanceSelectOption } from "../session/instances.js";'
+  - 'function listSessionInstanceOptions(opts) { return opts; }'
+  - 'const listSessionInstanceOptions = opts => opts;'
+  - 'export { listSessionInstanceOptions } from "../session/instances.js";'
+  - 'function newChatBackendOptions() { return []; }'
+  - 'export { newChatBackendOptions } from "../session/instances.js";'
+  - 'function sessionFilterOptions() { return []; }'
+  - 'export { sessionFilterOptions } from "./filters.js";'

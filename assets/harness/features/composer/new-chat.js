@@ -49,7 +49,7 @@ import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { isAntigravity, isClaude } from "../session/capabilities.js";
 import { syncConnectionForActiveBackend } from "../session/connection.js";
-import { availableSessionInstances, creationLocationText, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
+import { availableSessionInstances, creationLocationText, listSessionInstanceOptions, sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
 
 export function changeCreationProject() {
@@ -118,7 +118,7 @@ export function setCreationBackend(instanceId) {
   restoreDraft(targetKey);
   resetComposerOptions();
   const select = getMainPaneRef("backendSelect");
-  if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
+  if (select) setSelectOptions(select, listSessionInstanceOptions({ requireReady: true, includeBackend: true }), instance.id);
   // 用户要求切换新建会话实例时即时更新顶部本机/WSL 创建说明，与 startNewChat 及 shell.js 保持同步。
   const pathNode = $("#thread-path");
   if (pathNode) pathNode.textContent = creationLocationText(instance.id);

@@ -14,7 +14,7 @@ import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, s
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { getConnected, session, getSidebar } from "../../core/state.js";
 import {
-  buildFileContextMenuOptions,
+  buildWorkspaceFileMenuOptions,
   insertWorkspaceFileMentionFromMenu,
   openLocalFileInBrowser,
   openPopupWithFileCapabilities,
@@ -545,72 +545,56 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   trigger.popupClassName = "workspace-file-context-popup local-file-reference-popup thread-row-popup";
   trigger.popupWidth = 112;
   trigger.popupAutoWidth = true;
-  const buildOptions = capabilities =>
-    buildFileContextMenuOptions({
-      valid: owns(),
-      path: target.path,
-      kind: target.kind,
-      status,
-      size: Number.isFinite(size) ? size : null,
-      capabilities,
-      canOpenFile: !isDirectory && typeof openItem === "function",
-      onOpenFile: () => {
-        if (owns()) openItem?.();
-      },
-      showIndependentWindow,
-      canOpenIndependentWindow: showIndependentWindow,
-      onOpenIndependentWindow: () => {
-        // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
-        if (!independentWindowAvailable("openPreview") || !owns()) return;
-        openWorkspacePreviewWindow(target, session, message => notice(message, true));
-      },
-      canOpenBrowser,
-      onOpenBrowser: () => {
-        if (!owns() || !canOpenBrowser) return;
-        // Android 内置浏览器直接走 /api/workspace/view/<threadId>/<path>；文件树与变更列表的 relativePath 已相对工作区根，
-        // 避免 WSL 下拼接 //wsl.localhost/... 产生前导 %2F%2F。
-        const browserPath = isAndroidContainer() ? relativePath || target.path : servicePath;
-        void openLocalFileInBrowser(browserPath, target.threadId || null, target.projectId || null);
-      },
-      opening,
-      canQuoteFile: Boolean(
-        relativePath &&
-          (() => {
-            const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
-            return Boolean(targetPane?.composer?.canInsertFileMention?.() ?? targetPane?.composer?.insertFileMention);
-          })(),
-      ),
-      onQuoteFile: (relPath, info) => {
-        if (!owns()) return;
-        // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件；
-        // 用户选择方案 A：文件树/变更列表右键「引用此文件/目录到输入框」改为直接插入行内 `@` 工作区提及原子节点，
-        // 移动端全屏文件/变更页插入后仅弹轻提示，不误记顶部引用胶囊计数。
-        insertWorkspaceFileMentionFromMenu({
-          trigger,
-          relPath,
-          info,
-          capabilities,
-          isDirectory: target.kind === "directory",
-          sourceThreadId: target.threadId || "",
-          sourceProjectId: target.projectId || resolveThreadItem()?.projectId || "",
-          showMobileSuccessNotice: true,
-        });
-      },
-      fullPath,
-      relativePath,
-      onCopyFullPath: value => {
-        if (owns()) void copyText(value);
-      },
-      onCopyRelativePath: value => {
-        if (owns()) void copyText(value);
-      },
-    });
   const hasPoint =
     Number.isFinite(event.clientX) && Number.isFinite(event.clientY) && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
   const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
   const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
   const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
-  openPopupWithFileCapabilities({ trigger, position, owns, buildOptions, probe });
+  openPopupWithFileCapabilities({
+    trigger,
+    position,
+    owns,
+    buildOptions: capabilities =>
+      buildWorkspaceFileMenuOptions({
+        owns,
+        path: target.path,
+        kind: target.kind,
+        status,
+        size: Number.isFinite(size) ? size : null,
+        capabilities,
+        canOpenFile: !isDirectory && typeof openItem === "function",
+        onOpenFile: () => openItem?.(),
+        showIndependentWindow,
+        canOpenIndependentWindow: showIndependentWindow,
+        onOpenIndependentWindow: () => {
+          // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
+          if (!independentWindowAvailable("openPreview")) return;
+          openWorkspacePreviewWindow(target, session, message => notice(message, true));
+        },
+        canOpenBrowser,
+        onOpenBrowser: () => {
+          // Android 内置浏览器直接走 /api/workspace/view/<threadId>/<path>；文件树与变更列表的 relativePath 已相对工作区根，
+          // 避免 WSL 下拼接 //wsl.localhost/... 产生前导 %2F%2F。
+          const browserPath = isAndroidContainer() ? relativePath || target.path : servicePath;
+          void openLocalFileInBrowser(browserPath, target.threadId || null, target.projectId || null);
+        },
+        opening,
+        trigger,
+        quotePath: relativePath,
+        sourceThreadId: target.threadId || "",
+        sourceProjectId: target.projectId || resolveThreadItem()?.projectId || "",
+        // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件；
+        // 用户选择方案 A：文件树/变更列表右键「引用此文件/目录到输入框」改为直接插入行内 `@` 工作区提及原子节点，
+        // 移动端全屏文件/变更页插入后仅弹轻提示，不误记顶部引用胶囊计数。
+        quoteOptions: { isDirectory: target.kind === "directory", showMobileSuccessNotice: true },
+        resolveWritablePane: resolveTargetWritablePane,
+        insertMention: insertWorkspaceFileMentionFromMenu,
+        fullPath,
+        relativePath,
+        copy: copyText,
+      }),
+    probe,
+  });
 }
 openWorkspaceFileContextMenu.prefetch = prefetchWorkspaceFileContextMenu;
 function independentWindowAvailable(method) {

@@ -4148,7 +4148,7 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
       }),
       instances: {
         activeInstanceId: () => "claude:local",
-        newChatBackendOptions: () => [{ value: "claude:local", backend: "claude" }],
+        listSessionInstanceOptions: () => [{ value: "claude:local", backend: "claude" }],
       },
       relatedState: { sideCreationHistoryKey: "" },
     },

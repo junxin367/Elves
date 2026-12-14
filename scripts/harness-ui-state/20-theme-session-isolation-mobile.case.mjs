@@ -2514,7 +2514,7 @@ async function createSendingIsolationHarness(sessionObj) {
         privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
         queueCapability: () => false,
       },
-      instances: { newChatBackendOptions: () => [{ value: "codex:local", label: "Codex", backend: "codex" }] },
+      instances: { listSessionInstanceOptions: () => [{ value: "codex:local", label: "Codex", backend: "codex" }] },
       sharedState: { sharedSettingsState: { settings: { sendShortcut: "enter", sessionSendMode: "queue" } } },
       claudeUsage: { mountClaudeUsage: () => ({ update: noop, dispose: noop }) },
       composerComposer: { mountComposerScroll: () => ({ update: noop, dispose: noop }) },

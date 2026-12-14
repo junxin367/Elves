@@ -6,7 +6,7 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, renderPopup } from "../../ui/popup.js";
 import { renderSidebar, saveSharedSettings } from "../../core/actions.js";
 import { appearance } from "../appearance/theme.js";
-import { availableSessionInstances, buildInstanceSelectOption, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { availableSessionInstances, conversationInstanceId, listSessionInstanceOptions, sessionInstanceEnabled } from "../session/instances.js";
 import { projectVisibleThreadCounts, setRecentLimit } from "./list-state.js";
 
 export function sessionFilterValue(preferences = appearance) {
@@ -30,15 +30,6 @@ export function sessionFilterValue(preferences = appearance) {
   }
   return selected.length ? [...new Set(selected)] : "all";
 }
-function sessionFilterOptions() {
-  // 用户要求未开启的实例不出现在筛选菜单中；“全部会话”也只涵盖已开启实例。
-  return [
-    { value: "all", label: "全部会话", icon: "allSessions" },
-    ...availableSessionInstances()
-      .filter(instance => sessionInstanceEnabled(instance.id))
-      .map(instance => buildInstanceSelectOption(instance)),
-  ];
-}
 function toggleSessionFilter(value, preferences = appearance) {
   if (value === "all") {
     preferences.sessionFilter = "all";
@@ -57,7 +48,7 @@ export function renderSessionFilter() {
   const trigger = $("#sidebar-type-filter");
   if (!trigger) return;
   const filter = sessionFilterValue(),
-    options = sessionFilterOptions();
+    options = listSessionInstanceOptions({ prependAll: true });
   const instance = filter !== "all" && filter.length === 1 ? availableSessionInstances().find(value => value.id === filter[0]) : null;
   const label = filter === "all" ? "全部会话" : filter.length === 1 ? instance?.label || "实例暂不可用" : `已选 ${filter.length} 个会话实例`;
   // 会话状态刷新不重建未变化的多选菜单，避免替换用户正在点击的节点或打断键盘焦点。

@@ -1,4 +1,4 @@
-# ARCH-R45：文件右键菜单插入工作区行内文件提及，唯一实现位于 assets/harness/features/local-files.js。
+# ARCH-R45：文件右键菜单插入工作区行内文件提及与工作区文件菜单选项构造，唯一实现位于 assets/harness/features/local-files.js。
 id: js-lock-local-files
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:insertWorkspaceFileMentionFromMenu)$
+        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:insertWorkspaceFileMentionFromMenu)$
+        regex: ^(?:insertWorkspaceFileMentionFromMenu|buildWorkspaceFileMenuOptions)$

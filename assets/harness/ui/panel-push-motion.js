@@ -1,10 +1,11 @@
 // PC 左右推栏零逐帧重排纯 GPU 合成层原语（OPT-013 方案 A，归属 ui 层，零 core/features 依赖）。
 // 供 root 层 session-tools/reader-layout.js 与 features 层 features/shell.js 共同复用：
-// 1. classifyPushTransition：精确模拟 PC 端三列布局与主会话居中公式（含 52px 主导航 viewportWidth 偏差），自动分流未缩窄路径 A1（gpu-shift）与缩窄路径 A2（single-reflow-slide）；
+// 1. classifyPushTransition / planWorkspacePushTransition：精确模拟 PC 端三列布局与主会话居中公式（含 52px 主导航 viewportWidth 偏差），基于容器与 CSS 变量自动分流未缩窄路径 A1（gpu-shift）与缩窄路径 A2（single-reflow-slide）；
 // 2. applyConversationGpuShift / clearConversationGpuShift：绝不给 .conversation 外壳自身挂载 transform（避免顶栏裂边、滚动条飞出及污染 position: fixed），
 //    改为仅通过状态类与 CSS 变量驱动居中正文与输入子块纯 GPU 平移，并按递增所有权令牌隔离左右并发推栏释放权；
 // 3. createRafCoalescer：将分隔线指针拖拽连续 pointermove 合并为单帧一次写入，松手/键盘/双击立即 flush 收敛。
 
+import { readCssPx } from "./dom.js";
 import { MOTION_ENTER_MS, nowMs } from "./motion.js";
 
 const DEFAULT_MOTION_ENTER_MS = Number.isFinite(Number(MOTION_ENTER_MS)) ? Number(MOTION_ENTER_MS) : 220;
@@ -125,6 +126,41 @@ export function classifyPushTransition({
     mainColBefore: before.mainCol,
     mainColAfter: after.mainCol,
   };
+}
+
+/**
+ * 基于 PC 工作区容器当前宽度、视口宽度与 CSS 布局变量（--conversation-max-width / --layout-content-gutter），
+ * 统一规划左侧会话栏或右侧标签面板展开/收起的零逐帧重排推栏路径（A1 gpu-shift / A2 single-reflow-slide）。
+ */
+export function planWorkspacePushTransition(
+  workspace,
+  {
+    sidebarOpenBefore,
+    sidebarOpenAfter = sidebarOpenBefore,
+    readerOpenBefore = workspace?.classList?.contains?.("workspace-reader-open") === true,
+    readerOpenAfter = readerOpenBefore,
+    sidebarWidth = 280,
+    readerWidth,
+    readerWidthBefore = readerWidth ?? (readerOpenBefore ? readCssPx(workspace, "--workspace-reader-width", 480) : 480),
+    readerWidthAfter = readerWidth ?? readerWidthBefore,
+  } = {},
+) {
+  const hostWidth = workspace?.clientWidth || workspace?.getBoundingClientRect?.().width || 0;
+  const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
+  return classifyPushTransition({
+    hostWidth,
+    viewportWidth,
+    sidebarOpenBefore,
+    sidebarOpenAfter,
+    readerOpenBefore,
+    readerOpenAfter,
+    sidebarWidth,
+    readerWidth: readerWidth ?? readerWidthAfter,
+    readerWidthBefore,
+    readerWidthAfter,
+    maxContentWidth: readCssPx(workspace, "--conversation-max-width", 950),
+    minEdgePadding: readCssPx(workspace, "--layout-content-gutter", 24),
+  });
 }
 
 function findVisibleShiftChild(container, { excludeModelSettings = false } = {}) {

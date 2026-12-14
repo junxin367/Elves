@@ -74,7 +74,7 @@ import {
 } from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
 import { syncConnectionForActiveBackend } from "../session/connection.js";
-import { creationLocationText, newChatBackendOptions, threadLocation } from "../session/instances.js";
+import { creationLocationText, listSessionInstanceOptions, threadLocation } from "../session/instances.js";
 import {
   relatedMenuTimer,
   relatedNavigationOwner,
@@ -156,7 +156,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   // 先落位新建项目与实例再触发 rebind，确保 onRebind 读到新草稿键；
   // 并在 syncConnectionForActiveBackend（内部会触发 updateComposer）前先恢复新草稿与重置选项，避免用旧会话附件与新后端误触发转换或诊断。
   setCreationProject(projectSelectEl?.value || "");
-  const instance = newChatBackendOptions().find(value => value.value === creationInstanceId) || newChatBackendOptions()[0];
+  const readyOptions = listSessionInstanceOptions({ requireReady: true, includeBackend: true });
+  const instance = readyOptions.find(value => value.value === creationInstanceId) || readyOptions[0];
   setCreationInstanceId(instance?.value || "codex:local");
   assignCreationBackend(instance?.backend || "codex");
   getMainConversationPane()?.rebind?.({ threadId: null, creating: true });

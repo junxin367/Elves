@@ -2013,3 +2013,84 @@ test("[ARCH-R45 单元测试] file-mentions.js::scanInlineFileMentions 表驱动
     }
   }
 });
+
+test("[ARCH-R45 单元测试] local-files.js::buildWorkspaceFileMenuOptions 按参数守卫所有权、引用插入与复制回调", async () => {
+  const mocks = mockModules([
+    "platform",
+    "workspacePreview",
+    "notice",
+    "clipboard",
+    "popup",
+    "paneRegistry",
+    "coreState",
+    "api",
+    "capabilities",
+    "openIn",
+    "quotesSelection",
+    "relatedState",
+  ]);
+  await withHarnessMocks(
+    mocks,
+    async loader => {
+      const { buildWorkspaceFileMenuOptions } = await loader.importModule("features/local-files.js");
+      const cases = [
+        { name: "归属有效且可写时触发全部回调并透传 quoteOptions", owned: true, canInsert: true, quotePath: "src/app.js", expectQuote: true, expectCalls: 1 },
+        { name: "归属失效后全部动作回调被守卫拦截", owned: false, canInsert: true, quotePath: "src/app.js", expectQuote: true, expectCalls: 0 },
+        { name: "无 quotePath 或输入区不可插入时隐藏引用菜单项", owned: true, canInsert: false, quotePath: "src/app.js", expectQuote: false, expectCalls: 1 },
+      ];
+      for (const row of cases) {
+        const hits = { open: 0, preview: 0, browser: 0, quote: [], copy: [] };
+        let alive = true;
+        const options = buildWorkspaceFileMenuOptions({
+          owns: () => alive,
+          path: "src/index.html",
+          kind: "file",
+          status: "M",
+          size: 42,
+          canOpenFile: true,
+          onOpenFile: () => {
+            hits.open += 1;
+          },
+          showIndependentWindow: true,
+          canOpenIndependentWindow: true,
+          onOpenIndependentWindow: () => {
+            hits.preview += 1;
+          },
+          canOpenBrowser: true,
+          onOpenBrowser: () => {
+            hits.browser += 1;
+          },
+          trigger: { id: "t" },
+          quotePath: row.quotePath,
+          sourceThreadId: "th-1",
+          sourceProjectId: "pr-1",
+          quoteOptions: { showMobileSuccessNotice: true },
+          resolveWritablePane: () => ({ composer: { canInsertFileMention: () => row.canInsert } }),
+          insertMention: args => hits.quote.push(args),
+          fullPath: "E:/repo/src/index.html",
+          relativePath: "src/index.html",
+          copy: value => hits.copy.push(value),
+        });
+        const byValue = value => options.find(item => item.value === value);
+        assert.equal(Boolean(byValue("quoteFile")), row.expectQuote, row.name);
+        alive = row.owned;
+        byValue("openFile")?.action();
+        byValue("openPreviewWindow")?.action();
+        byValue("openBrowser")?.action();
+        byValue("quoteFile")?.action();
+        byValue("copyPath")?.action();
+        byValue("copyRelativePath")?.action();
+        assert.equal(hits.open, row.expectCalls, row.name);
+        assert.equal(hits.preview, row.expectCalls, row.name);
+        assert.equal(hits.browser, row.expectCalls, row.name);
+        assert.equal(hits.copy.length, row.expectCalls * 2, row.name);
+        assert.equal(hits.quote.length, row.expectQuote && row.owned ? 1 : 0, row.name);
+        if (hits.quote.length) {
+          assert.equal(hits.quote[0].showMobileSuccessNotice, true, row.name);
+          assert.equal(hits.quote[0].sourceProjectId, "pr-1", row.name);
+        }
+      }
+    },
+    { globals: { location: new URL("http://127.0.0.1:45223/") } },
+  );
+});

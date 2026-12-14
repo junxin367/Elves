@@ -175,11 +175,13 @@ export function buildInstanceSelectOption(instance, { includeBackend = false } =
   };
 }
 
-export function newChatBackendOptions() {
-  // 用户要求类型与环境实例分别控制；未接通的执行适配器只在设置中展示，不能悄悄改投默认实例。
-  return availableSessionInstances()
-    .filter(instance => instance.ready && sessionInstanceEnabled(instance.id))
-    .map(instance => buildInstanceSelectOption(instance, { includeBackend: true }));
+export function listSessionInstanceOptions({ requireReady = false, includeBackend = false, prependAll = false } = {}) {
+  // 用户要求类型与环境实例分别控制；未接通的执行适配器只在设置中展示，不能悄悄改投默认实例；
+  // 未开启的实例不出现在筛选菜单中，“全部会话”也只涵盖已开启实例。
+  const items = availableSessionInstances()
+    .filter(instance => (!requireReady || instance.ready) && sessionInstanceEnabled(instance.id))
+    .map(instance => buildInstanceSelectOption(instance, { includeBackend }));
+  return prependAll ? [{ value: "all", label: "全部会话", icon: "allSessions" }, ...items] : items;
 }
 export function threadLocation(value) {
   // 用户要求顶部路径前仅显示非本机实例的实际环境名（如发行版名），不拼接类型、“本机”或“WSL”标签。

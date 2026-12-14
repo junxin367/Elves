@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
 import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS, computePanelExitDurationMs } from "../assets/harness/ui/motion.js";
+import { planWorkspacePushTransition } from "../assets/harness/ui/panel-push-motion.js";
+import { startReaderPushMotion } from "../assets/harness/session-tools/reader-layout.js";
 import {
   MOBILE_SCREEN_ENTER_DURATION_MS,
   MOBILE_SCREEN_EXIT_DURATION_MS,
@@ -11341,4 +11343,150 @@ test("[ARCH-R45 单元测试] session-files.js::bindWorkspaceContextMenuGesture 
       },
     },
   );
+});
+
+test("[ARCH-R45 单元测试] panel-push-motion.js::planWorkspacePushTransition 按左右栏状态与 CSS 变量分流 A1/A2", () => {
+  const prevWin = globalThis.window;
+  const makeWorkspace = ({ width, readerOpen = false, readerVar = "", maxWidth = "950px", gutter = "24px" }) => ({
+    clientWidth: width,
+    classList: { contains: cls => cls === "workspace-reader-open" && readerOpen },
+    style: {
+      getPropertyValue: prop =>
+        ({ "--workspace-reader-width": readerVar, "--conversation-max-width": maxWidth, "--layout-content-gutter": gutter })[prop] || "",
+    },
+  });
+  const cases = [
+    {
+      name: "宽屏展开右栏走 gpu-shift（A1）且读取 CSS 变量",
+      innerWidth: 1920,
+      ws: makeWorkspace({ width: 1868 }),
+      opts: { sidebarOpenBefore: true, sidebarOpenAfter: true, readerOpenBefore: false, readerOpenAfter: true, sidebarWidth: 280, readerWidth: 480 },
+      expectedMode: "gpu-shift",
+    },
+    {
+      name: "窄屏展开左栏挤压正文走 single-reflow-slide（A2）并尊重右栏前后宽度差异",
+      innerWidth: 1200,
+      ws: makeWorkspace({ width: 1148, readerOpen: true, readerVar: "460px" }),
+      opts: { sidebarOpenBefore: false, sidebarOpenAfter: true, readerWidthBefore: 460, readerWidthAfter: 360 },
+      expectedMode: "single-reflow-slide",
+    },
+    {
+      name: "未传 readerWidth 时按 workspace-reader-open 类与 CSS 变量回退",
+      innerWidth: 1800,
+      ws: makeWorkspace({ width: 1748, readerOpen: true, readerVar: "420px" }),
+      opts: { sidebarOpenBefore: false, sidebarOpenAfter: true },
+      expectedMode: "gpu-shift",
+    },
+  ];
+  try {
+    for (const row of cases) {
+      globalThis.window = { innerWidth: row.innerWidth };
+      const plan = planWorkspacePushTransition(row.ws, row.opts);
+      assert.equal(plan.mode, row.expectedMode, row.name);
+      assert.equal(Number.isFinite(plan.shiftX), true, row.name);
+    }
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("[ARCH-R45 单元测试] reader-layout.js::startReaderPushMotion 覆盖入场/退场、反向打断与 A1/A2 清理", () => {
+  const prevSetTimeout = globalThis.setTimeout;
+  const timers = [];
+  globalThis.setTimeout = (fn, ms) => {
+    timers.push({ fn, ms });
+    return timers.length;
+  };
+  try {
+    const cases = [
+      {
+        name: "入场 A1：清旧类、回流锁定、加 open 类并建立 GPU 平移与 enter 兜底",
+        pushPlan: { mode: "gpu-shift", shiftX: 120 },
+        removeClasses: ["workspace-reader-closing", "workspace-reader-open"],
+        motionClass: "workspace-reader-entering",
+        lockInitialFrame: true,
+        openAfter: true,
+        completeExit: false,
+        fallbackMs: 280,
+        kind: "enter",
+        expectReflow: 1,
+        expectToken: true,
+      },
+      {
+        name: "退场 A2 反向打断：跳过回流、移 open 类、强制清残留 GPU 平移并挂 exit 兜底",
+        pushPlan: { mode: "single-reflow-slide", shiftX: -80 },
+        removeClasses: ["workspace-reader-entering"],
+        motionClass: "workspace-reader-closing",
+        lockInitialFrame: false,
+        openAfter: false,
+        completeExit: true,
+        fallbackMs: 205,
+        kind: "exit",
+        expectReflow: 0,
+        expectToken: false,
+      },
+    ];
+    for (const row of cases) {
+      timers.length = 0;
+      const classes = new Set(["workspace-reader-open"]);
+      const events = [];
+      let reflows = 0;
+      const finished = [];
+      const props = new Map();
+      const workspace = {
+        classList: {
+          add: (...xs) => xs.forEach(x => classes.add(x)),
+          remove: (...xs) => xs.forEach(x => classes.delete(x)),
+          contains: x => classes.has(x),
+        },
+      };
+      const dock = {
+        getBoundingClientRect: () => {
+          reflows += 1;
+          return { width: 480 };
+        },
+        addEventListener: (type, fn) => events.push({ type, fn }),
+      };
+      const convClasses = new Set(["push-motion-gpu-shift"]);
+      const conversation = {
+        children: [],
+        classList: {
+          add: (...xs) => xs.forEach(x => convClasses.add(x)),
+          remove: (...xs) => xs.forEach(x => convClasses.delete(x)),
+          contains: x => convClasses.has(x),
+        },
+        style: { setProperty: (k, v) => props.set(k, v), removeProperty: k => props.delete(k) },
+        getBoundingClientRect: () => ({ width: 800 }),
+      };
+      const res = startReaderPushMotion({
+        workspace,
+        dock,
+        conversation,
+        pushPlan: row.pushPlan,
+        removeClasses: row.removeClasses,
+        motionClass: row.motionClass,
+        lockInitialFrame: row.lockInitialFrame,
+        applyFinalOpenClass: () => (row.openAfter ? classes.add("workspace-reader-open") : classes.delete("workspace-reader-open")),
+        durationMs: 220,
+        easing: "ease",
+        previousToken: null,
+        onFinish: payload => finished.push(payload),
+        completeExit: row.completeExit,
+        fallbackMs: row.fallbackMs,
+        kind: row.kind,
+      });
+      assert.equal(reflows, row.expectReflow, row.name);
+      assert.equal(classes.has(row.motionClass), true, row.name);
+      assert.equal(classes.has("workspace-reader-open"), row.openAfter, row.name);
+      assert.equal(res.gpuShiftToken != null, row.expectToken, row.name);
+      assert.equal(res.readerMotion.kind, row.kind, row.name);
+      assert.equal(events.length, 1, row.name);
+      assert.equal(timers[0].ms, row.fallbackMs, row.name);
+      timers[0].fn();
+      assert.deepEqual(finished, [{ completeExit: row.completeExit }], row.name);
+    }
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+  }
 });

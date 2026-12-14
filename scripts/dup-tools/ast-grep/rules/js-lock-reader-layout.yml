@@ -1,4 +1,4 @@
-# ARCH-R45：PC 右侧标签面板入场/退场过渡结束事件过滤，唯一实现位于 assets/harness/session-tools/reader-layout.js。
+# ARCH-R45：PC 右侧标签面板入场/退场过渡结束事件过滤与推栏动效编排，唯一实现位于 assets/harness/session-tools/reader-layout.js。
 id: js-lock-reader-layout
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^createReaderTransitionFilter$
+        regex: ^(?:createReaderTransitionFilter|startReaderPushMotion)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^createReaderTransitionFilter$
+        regex: ^(?:createReaderTransitionFilter|startReaderPushMotion)$

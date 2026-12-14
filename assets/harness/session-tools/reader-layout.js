@@ -1,6 +1,6 @@
 import { readCssPx } from "../ui/dom.js";
 import * as motionModule from "../ui/motion.js";
-import { applyConversationGpuShift, classifyPushTransition, clearConversationGpuShift, createRafCoalescer } from "../ui/panel-push-motion.js";
+import { applyConversationGpuShift, clearConversationGpuShift, createRafCoalescer, planWorkspacePushTransition } from "../ui/panel-push-motion.js";
 
 const MOTION_ENTER_MS = Number.isFinite(Number(motionModule?.MOTION_ENTER_MS)) ? Number(motionModule.MOTION_ENTER_MS) : 220;
 const MOTION_EXIT_MS = Number.isFinite(Number(motionModule?.MOTION_EXIT_MS)) ? Number(motionModule.MOTION_EXIT_MS) : 165;
@@ -12,6 +12,50 @@ export function createReaderTransitionFilter(dock, finishReaderMotion, { complet
     if (event?.target && event.target !== dock) return;
     if (event?.propertyName && event.propertyName !== "transform" && event.propertyName !== "opacity") return;
     finishReaderMotion({ completeExit });
+  };
+}
+
+// 统一编排 PC 右侧标签面板入场/退场推栏动效（OPT-013 方案 A）：
+// 先切起始类并在非反向打断时强制回流锁定首帧，再切换终态 open 类、驱动路径 A1 GPU 平移或清理路径 A2 残留平移，并挂 transitionend 与兜底定时。
+export function startReaderPushMotion({
+  workspace,
+  dock,
+  conversation,
+  pushPlan,
+  removeClasses,
+  motionClass,
+  lockInitialFrame,
+  applyFinalOpenClass,
+  durationMs,
+  easing,
+  previousToken,
+  onFinish,
+  completeExit = false,
+  fallbackMs,
+  kind,
+}) {
+  workspace.classList.remove(...removeClasses);
+  workspace.classList.add(motionClass);
+  if (lockInitialFrame) dock.getBoundingClientRect?.();
+  applyFinalOpenClass();
+  let gpuShiftToken = null;
+  if (pushPlan.mode === "gpu-shift" && conversation) {
+    gpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, { durationMs, easing, previousToken });
+  } else {
+    // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
+    // 防止已重排正文按过期参考系继续偏移跳变。
+    clearConversationGpuShift(conversation, { force: true });
+  }
+  const onTransitionEnd = createReaderTransitionFilter(dock, onFinish, { completeExit });
+  dock.addEventListener?.("transitionend", onTransitionEnd);
+  return {
+    gpuShiftToken,
+    readerMotion: {
+      kind,
+      mode: pushPlan.mode,
+      onTransitionEnd,
+      timer: setTimeout(() => onFinish({ completeExit }), fallbackMs),
+    },
   };
 }
 
@@ -208,26 +252,6 @@ export function createReaderLayout({
     return getCurrentContext()?.width ?? preferredWidth;
   }
 
-  function planReaderPush(opening, readerWidth) {
-    const hostWidth = workspace.clientWidth || workspace.getBoundingClientRect?.().width || 0;
-    const viewportWidth = typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : hostWidth;
-    const sidebarState = readDesktopSidebarState();
-    const maxContentWidth = readCssPx(workspace, "--conversation-max-width", 950);
-    const minEdgePadding = readCssPx(workspace, "--layout-content-gutter", 24);
-    return classifyPushTransition({
-      hostWidth,
-      viewportWidth,
-      sidebarOpenBefore: sidebarState.open,
-      sidebarOpenAfter: sidebarState.open,
-      readerOpenBefore: !opening,
-      readerOpenAfter: opening,
-      sidebarWidth: sidebarState.trackWidth,
-      readerWidth,
-      maxContentWidth,
-      minEdgePadding,
-    });
-  }
-
   function finishReaderMotion({
     completeExit = false,
     restoreToggleHost = true,
@@ -383,35 +407,36 @@ export function createReaderLayout({
         setDisplayedContext(currentContext);
         hideMobileOverlay?.();
         const targetWidth = resize();
-        const pushPlan = planReaderPush(true, targetWidth);
+        const sidebarState = readDesktopSidebarState();
+        const pushPlan = planWorkspacePushTransition(workspace, {
+          sidebarOpenBefore: sidebarState.open,
+          sidebarOpenAfter: sidebarState.open,
+          readerOpenBefore: false,
+          readerOpenAfter: true,
+          sidebarWidth: sidebarState.trackWidth,
+          readerWidth: targetWidth,
+        });
         tablist.scrollLeft = currentContext.scrollLeft;
-        workspace.classList.remove("workspace-reader-closing", "workspace-reader-open");
-        workspace.classList.add("workspace-reader-entering");
-        if (!alreadyClosing) dock.getBoundingClientRect?.();
         // 用户拍板（OPT-013 方案 A）：首帧一次性切换至终态三列宽，零逐帧网格与 padding 过渡；
         // 路径 A1（未缩窄）仅对居中正文与输入子块施加纯 GPU FLIP 平移，路径 A2（缩窄）由外层 preserveHostWidth 执行单次滚动锚点校准。
-        workspace.classList.add("workspace-reader-open");
-        if (pushPlan.mode === "gpu-shift" && conversation) {
-          gpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, {
-            durationMs: MOTION_ENTER_MS,
-            easing: "var(--motion-ease-enter)",
-            previousToken: gpuShiftToken,
-          });
-        } else {
-          // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
-          // 防止已重排正文按过期参考系继续偏移跳变。
-          clearConversationGpuShift(conversation, { force: true });
-          gpuShiftToken = null;
-        }
-        const onTransitionEnd = createReaderTransitionFilter(dock, finishReaderMotion, { completeExit: false });
-        dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "entering";
-        readerMotion = {
+        ({ gpuShiftToken, readerMotion } = startReaderPushMotion({
+          workspace,
+          dock,
+          conversation,
+          pushPlan,
+          removeClasses: ["workspace-reader-closing", "workspace-reader-open"],
+          motionClass: "workspace-reader-entering",
+          lockInitialFrame: !alreadyClosing,
+          applyFinalOpenClass: () => workspace.classList.add("workspace-reader-open"),
+          durationMs: MOTION_ENTER_MS,
+          easing: "var(--motion-ease-enter)",
+          previousToken: gpuShiftToken,
+          onFinish: finishReaderMotion,
+          completeExit: false,
+          fallbackMs: READER_ENTER_FALLBACK_MS,
           kind: "enter",
-          mode: pushPlan.mode,
-          onTransitionEnd,
-          timer: setTimeout(() => finishReaderMotion({ completeExit: false }), READER_ENTER_FALLBACK_MS),
-        };
+        }));
         return;
       }
 
@@ -419,9 +444,17 @@ export function createReaderLayout({
         const alreadyEntering = motionPhase === "entering";
         const pinRect = captureTogglePinRect();
         const conversation = getConversationElement();
-        // 先收敛未完成的拖拽调宽，确保 planReaderPush 基于回滚后的真实面板宽度判定路径与位移。
+        // 先收敛未完成的拖拽调宽，确保 planWorkspacePushTransition 基于回滚后的真实面板宽度判定路径与位移。
         finishDrag(false);
-        const pushPlan = planReaderPush(false, readCurrentReaderWidth());
+        const sidebarState = readDesktopSidebarState();
+        const pushPlan = planWorkspacePushTransition(workspace, {
+          sidebarOpenBefore: sidebarState.open,
+          sidebarOpenAfter: sidebarState.open,
+          readerOpenBefore: true,
+          readerOpenAfter: false,
+          sidebarWidth: sidebarState.trackWidth,
+          readerWidth: readCurrentReaderWidth(),
+        });
         // 反向打断展开动画时同样暂留旧过渡类与 GPU shift，防止提前提交终值跳帧。
         finishReaderMotion({ completeExit: false, restoreToggleHost: false, clearMotionClasses: false, clearGpuShift: false });
         // 必须在 dock.inert = true 前将 toggle 移出 dock 挂至非 inert 的 workspace，
@@ -437,33 +470,26 @@ export function createReaderLayout({
         toggle.setAttribute("aria-label", toggle.title);
         toggle.setAttribute("aria-expanded", "false");
         setDisplayedContext(currentContext);
-        workspace.classList.remove("workspace-reader-entering");
-        workspace.classList.add("workspace-reader-closing");
         // 正常稳态关闭时，先在 workspace-reader-open 仍存在时锁定 dock 的 position:absolute 与起始 transform/opacity，
         // 再移除 workspace-reader-open 一次性将主会话归位，保证零逐帧网格重排且稳定触发纯 GPU 退场过渡。
-        if (!alreadyEntering) dock.getBoundingClientRect?.();
-        workspace.classList.remove("workspace-reader-open");
-        if (pushPlan.mode === "gpu-shift" && conversation) {
-          gpuShiftToken = applyConversationGpuShift(conversation, pushPlan.shiftX, {
-            durationMs: MOTION_EXIT_MS,
-            easing: "var(--motion-ease-exit)",
-            previousToken: gpuShiftToken,
-          });
-        } else {
-          // 进入 single-reflow-slide（A2）主列重排后，必须强制清除对侧可能在途的旧 A1 GPU 平移，
-          // 防止已重排正文按过期参考系继续偏移跳变。
-          clearConversationGpuShift(conversation, { force: true });
-          gpuShiftToken = null;
-        }
-        const onTransitionEnd = createReaderTransitionFilter(dock, finishReaderMotion, { completeExit: true });
-        dock.addEventListener?.("transitionend", onTransitionEnd);
         motionPhase = "closing";
-        readerMotion = {
+        ({ gpuShiftToken, readerMotion } = startReaderPushMotion({
+          workspace,
+          dock,
+          conversation,
+          pushPlan,
+          removeClasses: ["workspace-reader-entering"],
+          motionClass: "workspace-reader-closing",
+          lockInitialFrame: !alreadyEntering,
+          applyFinalOpenClass: () => workspace.classList.remove("workspace-reader-open"),
+          durationMs: MOTION_EXIT_MS,
+          easing: "var(--motion-ease-exit)",
+          previousToken: gpuShiftToken,
+          onFinish: finishReaderMotion,
+          completeExit: true,
+          fallbackMs: READER_EXIT_FALLBACK_MS,
           kind: "exit",
-          mode: pushPlan.mode,
-          onTransitionEnd,
-          timer: setTimeout(() => finishReaderMotion({ completeExit: true }), READER_EXIT_FALLBACK_MS),
-        };
+        }));
         return;
       }
 

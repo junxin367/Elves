@@ -774,6 +774,60 @@ export function insertWorkspaceFileMentionFromMenu({
   return res;
 }
 
+// 用户要求（UI-005）：会话正文文件链接与侧栏文件/变更共用同一右键菜单构造入口，
+// 按真实文件能力与场景隐藏不适用项（不置灰占位）并保持固定顺序；
+// 目录链接禁止误放行「打开文件」或独立文件预览窗口；
+// Android 浏览器路径优先工作区相对路径，旧会话/授权变更后禁止借用当前身份打开独立窗口、浏览器、插入提及或复制路径。
+export function buildWorkspaceFileMenuOptions({
+  owns,
+  trigger = null,
+  capabilities = null,
+  canOpenBrowser = false,
+  onOpenFile = null,
+  onOpenIndependentWindow = null,
+  onOpenBrowser = null,
+  quotePath = "",
+  sourceThreadId = "",
+  sourceProjectId = "",
+  quoteOptions = null,
+  resolveWritablePane = resolveTargetWritablePane,
+  insertMention = insertWorkspaceFileMentionFromMenu,
+  copy = copyText,
+  ...menuOptions
+} = {}) {
+  const isOwned = () => typeof owns === "function" && Boolean(owns());
+  const composer = quotePath ? resolveWritablePane(trigger, { sourceThreadId })?.composer : null;
+  const canQuoteFile = Boolean(
+    composer && (typeof composer.canInsertFileMention === "function" ? composer.canInsertFileMention() : typeof composer.insertFileMention === "function"),
+  );
+  return buildFileContextMenuOptions({
+    ...menuOptions,
+    valid: isOwned(),
+    capabilities,
+    canOpenBrowser,
+    onOpenFile: () => {
+      if (isOwned()) onOpenFile?.();
+    },
+    onOpenIndependentWindow: () => {
+      if (isOwned()) onOpenIndependentWindow?.();
+    },
+    onOpenBrowser: () => {
+      if (isOwned() && canOpenBrowser) onOpenBrowser?.();
+    },
+    canQuoteFile,
+    onQuoteFile: (relPath, info) => {
+      if (!isOwned()) return;
+      insertMention({ trigger, relPath, info, capabilities, sourceThreadId, sourceProjectId, ...(quoteOptions || {}) });
+    },
+    onCopyFullPath: value => {
+      if (isOwned()) void copy(value);
+    },
+    onCopyRelativePath: value => {
+      if (isOwned()) void copy(value);
+    },
+  });
+}
+
 export function localFileReferenceActions({ openFile, getThread = null, getThreadId = null, getParentThreadId = null } = {}) {
   // 用户要求缓存正文恢复后文件菜单正常可用：渲染时只固定授权和所属会话，完整工作区身份在打开菜单或点击时读取。
   // 不能永久捕获尚未返回的 thread，也不能让旧正文借用切换后的会话；每次打开的菜单仍固定自己的完整身份。
@@ -844,7 +898,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     if (!isOpenableSkillPath(normalized)) return;
     return openFile?.(normalized);
   };
-  const buildOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
+  const buildReferenceMenuOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
     const opening = fileOpenInMenu(path, { getItem: () => (owns(owner) ? owner.item : null) });
     const showIndependentWindow = independentFileWindowSupported();
     const baseDirs = expandWorkspaceBaseDirs(owner);
@@ -864,8 +918,10 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     // 用户要求（UI-005）：按真实文件能力与场景隐藏不适用项，保持固定顺序；
     // 目录链接禁止误放行「打开文件」或独立文件预览窗口；
     // 浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。
-    return buildFileContextMenuOptions({
-      valid: owns(owner),
+    // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，
+    // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
+    return buildWorkspaceFileMenuOptions({
+      owns: () => owns(owner),
       path,
       kind: fallbackKind,
       capabilities,
@@ -898,39 +954,12 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         void openLocalFileInBrowser(browserTarget, customOwner ? owner.item.id : null);
       },
       opening,
-      canQuoteFile: Boolean(
-        capabilities?.outsideWorkspace !== true &&
-          (capabilities?.workspaceRelativePath || relativePath) &&
-          (() => {
-            const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
-            if (!targetPane?.composer) return false;
-            if (typeof targetPane.composer.canInsertFileMention === "function") {
-              return Boolean(targetPane.composer.canInsertFileMention());
-            }
-            return typeof targetPane.composer.insertFileMention === "function";
-          })(),
-      ),
-      // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，
-      // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
-      onQuoteFile: (relPath, info) => {
-        if (!owns(owner)) return;
-        insertWorkspaceFileMentionFromMenu({
-          trigger: triggerNode,
-          relPath,
-          info,
-          capabilities,
-          sourceThreadId: owner?.item?.id || "",
-          sourceProjectId: owner?.item?.projectId || "",
-        });
-      },
+      trigger: triggerNode,
+      quotePath: capabilities?.outsideWorkspace !== true ? capabilities?.workspaceRelativePath || relativePath : "",
+      sourceThreadId: owner?.item?.id || "",
+      sourceProjectId: owner?.item?.projectId || "",
       fullPath,
       relativePath,
-      onCopyFullPath: value => {
-        if (owns(owner)) void copyText(value);
-      },
-      onCopyRelativePath: value => {
-        if (owns(owner)) void copyText(value);
-      },
     });
   };
   const probeThreadIdFor = owner => {
@@ -1005,7 +1034,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       });
     },
     getMenuOptions(path, line, capabilities = null) {
-      return buildOptions(path, line, currentOwner(), capabilities);
+      return buildReferenceMenuOptions(path, line, currentOwner(), capabilities);
     },
     prefetchContextMenu(path) {
       const owner = currentOwner();
@@ -1037,7 +1066,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         // 遵循 markdown.js 防误关约定：AI 流式输出或图片排版引发 .messages 自动滚屏时不得吞掉正文文件右键菜单。
         cancelOnScroll: false,
         owns: () => owns(owner),
-        buildOptions: capabilities => buildOptions(path, line, owner, capabilities, link),
+        buildOptions: capabilities => buildReferenceMenuOptions(path, line, owner, capabilities, link),
         probe,
         onOpen,
       });

@@ -139,7 +139,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 提示词优化项偏移量钳位与顺序保留克隆 | `js-lock-prompt-optimization-state` | `assets/harness/features/composer/prompt-optimization-state.js`：`clampPromptOptimizationOffsetItem` |
 | 输入区业务只读判定（含/不含未加载固定会话） | `js-lock-session-composer` | `assets/harness/features/composer/session-composer.js`：`evaluateComposerBusinessReadOnly`（同时锁定已删除旧名 `isPromptReadOnly`、`isOptimizationReadOnly` 防复活） |
 | 懒加载挂起态返回事件监听工厂 | `js-lock-lazy-page` | `assets/harness/core/lazy-page.js`：`createPendingBackListener`（同时锁定已删除旧名 `onPendingKeyDown`、`onPendingNativeBack` 防复活） |
-| PC 右侧标签面板入场/退场过渡结束事件过滤 | `js-lock-reader-layout` | `assets/harness/session-tools/reader-layout.js`：`createReaderTransitionFilter` |
+| PC 右侧标签面板入场/退场过渡结束事件过滤与推栏动效编排 | `js-lock-reader-layout` | `assets/harness/session-tools/reader-layout.js`：`createReaderTransitionFilter`、`startReaderPushMotion` |
 | PC 工作区标签页右键批量关闭目标选择 | `js-lock-reader-tabs` | `assets/harness/session-tools/reader-tabs.js`：`selectReaderBatchCloseTabs` |
 | 工作区“打开方式”菜单项列表构造 | `js-lock-open-in` | `assets/harness/features/session/open-in.js`：`buildOpenInMenuChoices` |
 | 自动跟底滚动容器与子滚动区位置恢复及可见性恢复状态同步 | `js-lock-scroll-follow` | `assets/harness/ui/scroll-follow.js`：`applyScrollFollowRestore`、`syncVisibleScrollRestore`（同时锁定已删除旧名 `applyRestore`、`applyTrackedRestore` 防复活） |
@@ -157,10 +157,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 定时任务加载失败状态渲染 | `js-lock-scheduled-tasks` | `assets/harness/features/scheduled-tasks.js`：`renderScheduledTasksLoadError` |
 | 活跃面板实时流存储初始化确保 | `js-lock-live-ingest` | `assets/harness/features/conversation/live-ingest.js`：`ensureActivePaneLiveStore` |
 | 设置页实例下拉选项构造 | `js-lock-permissions` | `assets/harness/permissions.js`：`buildSettingsInstanceOption` |
-| 会话与侧栏筛选实例下拉选项构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`buildInstanceSelectOption` |
+| 会话与侧栏筛选实例下拉选项及列表构造 | `js-lock-session-instances` | `assets/harness/features/session/instances.js`：`buildInstanceSelectOption`、`listSessionInstanceOptions`（同时锁定已删除旧名 `newChatBackendOptions`、`sessionFilterOptions` 防复活） |
 | 审批与异步问答请求数组按半区分区替换及阻塞审批参数归一化 | `js-lock-approval-state` | `assets/harness/features/approval-state.js`：`replaceApprovalRequests`、`normalizeBlockingApprovalParams`（同时锁定已删除旧名 `replaceBlockingRequests`、`replaceAsyncQuestions` 防复活） |
 | 模型目录 Ultra 思考深度选项过滤 | `js-lock-catalog-resource` | `assets/harness/features/composer/catalog-resource.js`：`filterModelUltraReasoningEfforts` |
-| 文件右键菜单插入工作区行内文件提及 | `js-lock-local-files` | `assets/harness/features/local-files.js`：`insertWorkspaceFileMentionFromMenu` |
+| 文件右键菜单插入工作区行内文件提及与工作区文件菜单选项构造 | `js-lock-local-files` | `assets/harness/features/local-files.js`：`insertWorkspaceFileMentionFromMenu`、`buildWorkspaceFileMenuOptions` |
 | 侧栏已读抑制窗口延迟后台刷新与抑制令牌执行协调器 | `js-lock-sidebar-list-state` | `assets/harness/features/sidebar/list-state.js`：`createDeferredSidebarReload`、`runWithSidebarReadSuppression` |
 | 发送操作失败回执收口与草稿恢复 | `js-lock-pending` | `assets/harness/features/conversation/pending.js`：`settleFailedPendingReceipt` |
 | 人工确认解除压缩锁定 | `js-lock-compaction` | `assets/harness/features/conversation/compaction.js`：`manuallyUnlockCompaction` |
@@ -179,6 +179,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Antigravity 跳过全量重读路径的尾读与回退水位清理 | `rust-lock-antigravity-occupancy-sync` | `crates/elves-harness/src/antigravity/occupancy_sync.rs`：`refresh_tail_and_clear_rewind_without_full_read` |
 | Windows 存活进程身份（创建时间与完整镜像路径）防 PID 复用校验与 ToolHelp 子孙进程树枚举 | `rust-lock-elves-core-process` | `crates/elves-core/src/process.rs`：`process_identity`、`descendant_process_ids` |
 | Windows 终端登录/引导信号目录 6 小时过期清理、WSL 退出信号原子写入 trap 块生成与 WSL 终端脚本参数校验构造 | `rust-lock-open-in-windows` | `crates/elves-harness/src/open_in/windows.rs`：`cleanup_stale_signal_files`、`push_wsl_exit_signal_trap_lines`、`build_wsl_terminal_script_args`（同时锁定已删除旧名 `cleanup_stale_login_signals`、`cleanup_stale_onboarding_signals` 防复活） |
+| PC 三列工作区左右推栏规划 | `js-lock-panel-push-motion` | `assets/harness/ui/panel-push-motion.js`：`planWorkspacePushTransition`（同时锁定已删除旧名 `planDesktopSidebarPush`、`planReaderPush` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

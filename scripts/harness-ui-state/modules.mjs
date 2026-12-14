@@ -1261,6 +1261,7 @@ const modules = {
   localFiles: [
     "features/local-files.js",
     () => ({
+      buildWorkspaceFileMenuOptions: () => [],
       cancelPendingFileContextMenu: noop,
       insertWorkspaceFileMentionFromMenu: noop,
       invalidateFileMenuCapabilities: noop,
@@ -1716,7 +1717,7 @@ const modules = {
         label: instance?.label ?? "",
         icon: ["codex", "claude", "antigravity"].includes(instance?.backend) ? instance.backend : "allSessions",
       }),
-      newChatBackendOptions: () => [],
+      listSessionInstanceOptions: () => [],
       threadInstanceConfirmed: () => true,
       threadLocation: () => "",
       installedSessionInstances: () => [],

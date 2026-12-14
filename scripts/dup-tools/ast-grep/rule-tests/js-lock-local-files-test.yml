@@ -1,7 +1,8 @@
 id: js-lock-local-files
 valid:
-  - 'import { insertWorkspaceFileMentionFromMenu } from "../local-files.js";'
+  - 'import { insertWorkspaceFileMentionFromMenu, buildWorkspaceFileMenuOptions } from "../local-files.js";'
   - 'const res = insertWorkspaceFileMentionFromMenu({ trigger, relPath: "src/a.js" });'
+  - 'const opts = buildWorkspaceFileMenuOptions({ owns: () => true, path: "src/a.js" });'
   - 'function insertWorkspaceFileMentionFromMenuLocal() {}'
   - 'export { insertWorkspaceFileMentionFromMenuLocal } from "./other.js";'
 invalid:
@@ -9,3 +10,7 @@ invalid:
   - 'export const insertWorkspaceFileMentionFromMenu = opts => opts;'
   - 'export { insertWorkspaceFileMentionFromMenu } from "../local-files.js";'
   - 'export { helper as insertWorkspaceFileMentionFromMenu };'
+  - 'function buildWorkspaceFileMenuOptions(opts) { return opts; }'
+  - 'export const buildWorkspaceFileMenuOptions = opts => opts;'
+  - 'export { buildWorkspaceFileMenuOptions } from "../local-files.js";'
+  - 'export { helper as buildWorkspaceFileMenuOptions };'

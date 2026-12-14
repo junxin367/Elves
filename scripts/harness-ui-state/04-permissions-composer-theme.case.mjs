@@ -1473,7 +1473,7 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
       instances: {
         activeInstanceId: () => currentInstanceId,
         conversationInstanceId: () => currentInstanceId,
-        newChatBackendOptions: () => [],
+        listSessionInstanceOptions: () => [],
         sessionInstanceEnabled: () => instanceEnabledFlag,
         threadInstanceConfirmed: () => true,
       },
@@ -1995,12 +1995,12 @@ test("三个 Claude 与两个 Codex 实例独立迁移、启用和筛选，新�
   assert.equal(filterMod.sessionTypeVisible({ backend: "claude", instanceId: "claude:wsl:1" }), false);
   assert.equal(filterMod.sessionTypeVisible({ backend: "claude", instanceId: "claude:wsl:2" }), true);
   assert.deepEqual(
-    Array.from(instMod.newChatBackendOptions(), option => option.value),
+    Array.from(instMod.listSessionInstanceOptions({ requireReady: true, includeBackend: true }), option => option.value),
     ["codex:local", "claude:wsl:2"],
   );
   instances.push({ id: "future:wsl:4", backend: "future", ready: true, label: "Future · WSL4" });
   preferences.sessionInstances["future:wsl:4"] = true;
-  assert.equal(instMod.newChatBackendOptions().at(-1).value, "future:wsl:4");
+  assert.equal(instMod.listSessionInstanceOptions({ requireReady: true, includeBackend: true }).at(-1).value, "future:wsl:4");
   assert.equal(filterMod.sessionTypeVisible({ backend: "future", instanceId: "future:wsl:4" }), true);
   preferences.sessionFilter = "claude";
   assert.equal(filterMod.sessionTypeVisible({ backend: "future", instanceId: "future:wsl:4" }), false);
@@ -2015,11 +2015,11 @@ test("三个 Claude 与两个 Codex 实例独立迁移、启用和筛选，新�
   preferences.sessionInstances["claude:wsl:third"] = true;
   assert.equal(instMod.enabledInstanceIds().includes("claude:wsl:third"), true);
   assert.equal(
-    instMod.newChatBackendOptions().some(option => option.value === "claude:wsl:third"),
+    instMod.listSessionInstanceOptions({ requireReady: true, includeBackend: true }).some(option => option.value === "claude:wsl:third"),
     true,
   );
   for (const id of Object.keys(preferences.sessionInstances)) preferences.sessionInstances[id] = false;
-  assert.equal(instMod.newChatBackendOptions().length, 0, "允许所有实例关闭，不暗中重新启用默认实例");
+  assert.equal(instMod.listSessionInstanceOptions({ requireReady: true, includeBackend: true }).length, 0, "允许所有实例关闭，不暗中重新启用默认实例");
 });
 
 test("实例偏好重新打开后保留全部关闭，新建草稿全局统一且模型上下文不跨 WSL 实例", async () => {
@@ -2068,7 +2068,7 @@ test("实例偏好重新打开后保留全部关闭，新建草稿全局统一�
   themeMod.setAppearance({ ...themeMod.readAppearance(), ...themeMod.legacySharedAppearance() });
 
   assert.equal(instMod.sessionInstanceEnabled("codex:local"), false);
-  assert.equal(instMod.newChatBackendOptions().length, 0);
+  assert.equal(instMod.listSessionInstanceOptions({ requireReady: true, includeBackend: true }).length, 0);
   const a = draftsMod.newDraftKey("project", "claude", "claude:wsl:1");
   const b = draftsMod.newDraftKey("project", "claude", "claude:wsl:2");
   assert.equal(a, "$new");
@@ -7460,5 +7460,48 @@ test("buildInstanceSelectOption 与 buildSettingsInstanceOption 按参数保留�
     [{ id: "agy:local", backend: "antigravity", label: "AGY" }, { disabled: true }, { value: "agy:local", label: "AGY", icon: "antigravity", disabled: true }],
   ]) {
     assert.deepEqual(buildSettingsInstanceOption(inst, opts), expected);
+  }
+});
+
+test("[ARCH-R45 单元测试] session/instances.js::listSessionInstanceOptions 按参数组合保留新建与筛选差异", async () => {
+  const prevDoc = globalThis.document;
+  if (!prevDoc) globalThis.document = { querySelector: () => null };
+  const [instMod, themeMod] = await Promise.all([
+    import("../../assets/harness/features/session/instances.js"),
+    import("../../assets/harness/features/appearance/theme.js"),
+  ]);
+  const prevInstances = [...instMod.sessionInstances];
+  const prevMap = themeMod.appearance.sessionInstances;
+  try {
+    instMod.setSessionInstances([
+      { id: "codex:local", backend: "codex", label: "Codex", ready: true },
+      { id: "claude:wsl:1", backend: "claude", label: "Claude · 未就绪", ready: false },
+      { id: "agy:local", backend: "antigravity", label: "AGY · 关闭", ready: true },
+    ]);
+    themeMod.appearance.sessionInstances = { "codex:local": true, "claude:wsl:1": true, "agy:local": false };
+    for (const [opts, expected] of [
+      [{ requireReady: true, includeBackend: true }, [{ value: "codex:local", backend: "codex", label: "Codex", icon: "codex" }]],
+      [
+        { prependAll: true },
+        [
+          { value: "all", label: "全部会话", icon: "allSessions" },
+          { value: "codex:local", label: "Codex", icon: "codex" },
+          { value: "claude:wsl:1", label: "Claude · 未就绪", icon: "claude" },
+        ],
+      ],
+      [
+        {},
+        [
+          { value: "codex:local", label: "Codex", icon: "codex" },
+          { value: "claude:wsl:1", label: "Claude · 未就绪", icon: "claude" },
+        ],
+      ],
+    ]) {
+      assert.deepEqual(instMod.listSessionInstanceOptions(opts), expected);
+    }
+  } finally {
+    instMod.setSessionInstances(prevInstances);
+    themeMod.appearance.sessionInstances = prevMap;
+    if (!prevDoc) delete globalThis.document;
   }
 });
