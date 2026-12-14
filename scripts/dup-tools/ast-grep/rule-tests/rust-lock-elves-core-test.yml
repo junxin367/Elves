@@ -15,6 +15,9 @@ valid:
   - 'fn clip(text: &str) -> String { elves_core::truncate_to_utf8_byte_limit(text, 16) }'
   - 'use elves_core::truncate_to_utf8_byte_limit;'
   - 'fn truncate_to_utf8_byte_limit_label() -> String { String::new() }'
+  - 'fn mtime_ns(meta: &std::fs::Metadata) -> u128 { elves_core::metadata_mtime_nanos(meta) }'
+  - 'use elves_core::metadata_mtime_nanos;'
+  - 'fn metadata_mtime_nanos_label() -> u128 { 0 }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -28,3 +31,6 @@ invalid:
   - 'fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String { String::new() }'
   - 'pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String { String::new() }'
   - 'fn truncate_for_diagnostic_summary(text: &str, max_bytes: usize) -> String { String::new() }'
+  - 'fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 { 0 }'
+  - 'pub fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 { 0 }'
+  - 'fn modified_ns(meta: &std::fs::Metadata) -> u128 { 0 }'

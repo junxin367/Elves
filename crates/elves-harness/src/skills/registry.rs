@@ -10,7 +10,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use std::time::UNIX_EPOCH;
 
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
@@ -62,14 +61,6 @@ pub(crate) fn invalidate_skill_dir_cache(dir: &Path) {
             guard.remove(&canonical);
         }
     }
-}
-
-fn modified_ns(meta: &fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
 }
 
 fn resolve_skill_dir_allow_root_link(dir: &Path) -> Result<PathBuf, SkillError> {
@@ -144,7 +135,7 @@ fn walk_fingerprint_dir(
             if *total_bytes as usize > MAX_BUNDLE_BYTES {
                 return Err(SkillError::new(413, "单个 Skill 总大小超过 10 MiB 上限"));
             }
-            files.insert(rel, (path, size, modified_ns(&meta)));
+            files.insert(rel, (path, size, elves_core::metadata_mtime_nanos(&meta)));
         }
     }
     Ok(())

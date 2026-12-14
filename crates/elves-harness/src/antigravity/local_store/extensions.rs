@@ -301,20 +301,12 @@ fn resolve_skill_folder_entry(folder: &Path) -> Option<PathBuf> {
     resolve_skill_entry_file(&resolved_folder)
 }
 
-fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 fn push_file_fingerprint(records: &mut Vec<String>, label: &str, path: &Path) {
     if let Ok(meta) = std::fs::metadata(path) {
         records.push(format!(
             "{label}|{}|{}",
             meta.len(),
-            metadata_mtime_nanos(&meta)
+            elves_core::metadata_mtime_nanos(&meta)
         ));
     } else {
         records.push(format!("{label}|missing"));
@@ -467,7 +459,7 @@ pub(crate) fn compute_skills_mcp_fingerprint(
                 continue;
             };
             let (len, mtime) = std::fs::metadata(&skill_file)
-                .map(|m| (m.len(), metadata_mtime_nanos(&m)))
+                .map(|m| (m.len(), elves_core::metadata_mtime_nanos(&m)))
                 .unwrap_or((0, 0));
             let name = entry.file_name().to_string_lossy().into_owned();
             dir_items.push(format!("{tag}|{name}|{len}|{mtime}"));

@@ -83,6 +83,15 @@ pub fn file_modified_time(path: &std::path::Path) -> Option<SystemTime> {
         .and_then(|metadata| metadata.modified().ok())
 }
 
+/// 从文件元数据读取自 `UNIX_EPOCH` 起的修改时间（纳秒）；平台不支持修改时间或时间早于 `UNIX_EPOCH` 时返回 `0`。
+pub fn metadata_mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 /// 按最大字节数 `max_bytes` 截断 UTF-8 字符串；若截断点落在多字节字符中间，则向左回退至最近的 UTF-8 字符边界。
 pub fn truncate_to_utf8_byte_limit(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
@@ -119,8 +128,8 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex,
-        truncate_to_utf8_byte_limit, unix_now_seconds,
+        file_modified_time, is_file_locked_error, metadata_mtime_nanos, now_ms, now_ms_i64,
+        sha256_hex, truncate_to_utf8_byte_limit, unix_now_seconds,
     };
     use std::io;
 
@@ -176,6 +185,24 @@ mod common_util_tests {
 
         assert_eq!(file_modified_time(&existing), Some(expected));
         assert_eq!(file_modified_time(&dir.path().join("missing.txt")), None);
+    }
+
+    #[test]
+    fn metadata_mtime_nanos_returns_nonzero_nanos_matching_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("sample.txt");
+        std::fs::write(&existing, b"hello").unwrap();
+        let meta = std::fs::metadata(&existing).unwrap();
+        let expected = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let actual = metadata_mtime_nanos(&meta);
+        assert!(actual > 0);
+        assert_eq!(actual, expected);
     }
 
     #[test]
