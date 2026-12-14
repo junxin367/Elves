@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(path_has_beta_query|is_assistant_role_message)$
+    regex: ^(path_has_beta_query|is_assistant_role_message|apply_anthropic_auth_headers|emit_sse_relay_chunk|forward_decoded_ir_events)$

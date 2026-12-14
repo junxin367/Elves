@@ -77,14 +77,14 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | Codex 轮次条目原生目标完成事件收集与完成记录去重判定 | `rust-lock-codex-goal-events` | `crates/elves-harness/src/codex/goal_events.rs`：`collect_native_goal_completions_from_items`、`has_goal_completion_record` |
 | Codex 存储轮次结构统一构造 | `rust-lock-codex-navigation` | `crates/elves-harness/src/codex/navigation.rs`：`build_codex_stored_turn` |
 | 协议网关 Anthropic thinking/tool_use 块解码与类型判定 | `rust-lock-gateway-anthropic` | `crates/elves-core/src/gateway/anthropic.rs`：`decode_anthropic_thinking_block`、`decode_anthropic_tool_use_block`、`is_anthropic_tool_use_block` |
-| 协议网关跨协议非空文本/工具结果拼接、图片 URL 提取、工具调用分片构造与已发出允许工具解析 | `rust-lock-gateway-ir` | `crates/elves-core/src/gateway/ir.rs`：`build_tool_call_part`、`extract_image_url_value`、`join_non_empty_text_parts`、`join_tool_result_text`、`resolve_emitted_allowed_tools` |
+| 协议网关跨协议非空文本/工具结果拼接、图片 URL 提取、工具调用分片构造、已发出允许工具解析、Base64 Data URI 解析、apply_patch 动作别名注册与补丁文件头解析 | `rust-lock-gateway-ir` | `crates/elves-core/src/gateway/ir.rs`：`build_tool_call_part`、`extract_image_url_value`、`join_non_empty_text_parts`、`join_tool_result_text`、`resolve_emitted_allowed_tools`、`parse_base64_data_uri`、`register_apply_patch_action_aliases`、`parse_apply_patch_file_header` |
 | 协议网关 Chat 工具调用解码、流式工具事件发射与助手分片聚合 | `rust-lock-gateway-chat` | `crates/elves-core/src/gateway/chat.rs`：`decode_chat_tool_calls`、`emit_tool_call_start_and_args`、`encode_chat_assistant_parts` |
 | 聚合中继活跃选择器解析与单中继回退状态机 | `rust-lock-relay-rotation` | `crates/elves-core/src/relay_rotation.rs`：`with_active_selector` |
 | 协议网关 Gemini 未完结调用冲刷与 candidates.finishReason 判定 | `rust-lock-gateway-gemini` | `crates/elves-core/src/gateway/gemini.rs`：`flush_interrupted_pending_calls`、`payload_has_finish_reason` |
-| 分层压缩输入/输出格式过滤与 Responses SSE 基础响应构造 | `rust-lock-layered-compaction` | `crates/elves-core/src/layered_compaction.rs`：`is_non_reasoning_input_item`、`is_non_text_output_format`、`build_responses_sse_base_response` |
+| 分层压缩输入/输出格式过滤、Responses SSE 基础响应构造与 CacheReuse 首次压缩尝试统一准备 | `rust-lock-layered-compaction` | `crates/elves-core/src/layered_compaction.rs`：`is_non_reasoning_input_item`、`is_non_text_output_format`、`build_responses_sse_base_response`、`prepare_cache_reuse_compaction_first_attempt` |
 | 协议网关缓冲错误结果日志记录 | `rust-lock-gateway-dispatch` | `crates/elves-core/src/gateway/dispatch.rs`：`log_buffered_error_outcome` |
 | 协议网关上游 WebSocket 连接池过期淘汰 | `rust-lock-gateway-upstream-ws` | `crates/elves-core/src/gateway/upstream_ws.rs`：`prune_expired_locked` |
-| 协议网关 beta 查询参数与 assistant 角色消息判定 | `rust-lock-gateway` | `crates/elves-core/src/gateway/mod.rs`：`path_has_beta_query`、`is_assistant_role_message` |
+| 协议网关 beta 查询参数判定、assistant 角色消息判定、Anthropic 鉴权头设置与流式 SSE/IR 事件转发 | `rust-lock-gateway` | `crates/elves-core/src/gateway/mod.rs`：`path_has_beta_query`、`is_assistant_role_message`、`apply_anthropic_auth_headers`、`emit_sse_relay_chunk`、`forward_decoded_ir_events` |
 | 中继模型目录条目 slug 忽略大小写匹配 | `rust-lock-relay-config` | `crates/elves-core/src/relay_config.rs`：`model_entry_matches_slug` |
 | Claude 本机图片分片判定与 duplex 写泵 | `rust-lock-claude-local` | `crates/elves-harness/src/claude_local/mod.rs`：`is_image_content_part`、`spawn_duplex_write_pump` |
 | Claude 本机 compact 原生命令状态迁移 | `rust-lock-claude-local-reader` | `crates/elves-harness/src/claude_local/reader.rs`：`transition_compact_command_states` |

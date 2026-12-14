@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_non_reasoning_input_item|is_non_text_output_format|build_responses_sse_base_response)$
+    regex: ^(is_non_reasoning_input_item|is_non_text_output_format|build_responses_sse_base_response|prepare_cache_reuse_compaction_first_attempt)$

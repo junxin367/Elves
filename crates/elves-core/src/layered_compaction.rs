@@ -552,18 +552,40 @@ fn tool_choice_forces_a_call(choice: &Value) -> bool {
     }
 }
 
-/// 协议转换层的兜底：未经代理压缩执行器准备的 V2 请求保留缓存前缀并使用默认提示词，
-/// 保证 `compaction_trigger` 不会原样发给不支持它的上游。非 V2 请求原样返回。
-pub fn prepare_remote_compaction_v2_bridge_request(request_json: &Value) -> Value {
-    if !is_remote_compaction_v2_request(Some(request_json)) {
+fn prepare_cache_reuse_compaction_first_attempt(
+    request_json: &Value,
+    kind: CompactionKind,
+    prompt_override: Option<&str>,
+    retain_recent_round: bool,
+) -> Value {
+    let matches_kind = match kind {
+        CompactionKind::Legacy => is_compaction_request(Some(request_json)),
+        CompactionKind::RemoteV2 => is_remote_compaction_v2_request(Some(request_json)),
+    };
+    if !matches_kind {
         return request_json.clone();
     }
     prepare_compaction_attempt_request(
         request_json,
-        CompactionKind::RemoteV2,
+        kind,
         CompactionRoute::CacheReuse,
-        &CompactionOptions::default(),
+        &CompactionOptions {
+            user_prompt: prompt_override.unwrap_or_default().to_string(),
+            retain_recent_round,
+            ..Default::default()
+        },
         CompactionAttempt::First,
+    )
+}
+
+/// 协议转换层的兜底：未经代理压缩执行器准备的 V2 请求保留缓存前缀并使用默认提示词，
+/// 保证 `compaction_trigger` 不会原样发给不支持它的上游。非 V2 请求原样返回。
+pub fn prepare_remote_compaction_v2_bridge_request(request_json: &Value) -> Value {
+    prepare_cache_reuse_compaction_first_attempt(
+        request_json,
+        CompactionKind::RemoteV2,
+        None,
+        false,
     )
 }
 
@@ -583,19 +605,11 @@ pub fn prepare_remote_compaction_v2_bridge_request_with_options(
     prompt_override: Option<&str>,
     retain_recent_round: bool,
 ) -> Value {
-    if !is_remote_compaction_v2_request(Some(request_json)) {
-        return request_json.clone();
-    }
-    prepare_compaction_attempt_request(
+    prepare_cache_reuse_compaction_first_attempt(
         request_json,
         CompactionKind::RemoteV2,
-        CompactionRoute::CacheReuse,
-        &CompactionOptions {
-            user_prompt: prompt_override.unwrap_or_default().to_string(),
-            retain_recent_round,
-            ..Default::default()
-        },
-        CompactionAttempt::First,
+        prompt_override,
+        retain_recent_round,
     )
 }
 
@@ -2840,19 +2854,11 @@ pub fn prepare_legacy_layered_compaction_request_with_options(
     prompt_override: &str,
     retain_recent_round: bool,
 ) -> Value {
-    if !is_compaction_request(Some(request_json)) {
-        return request_json.clone();
-    }
-    prepare_compaction_attempt_request(
+    prepare_cache_reuse_compaction_first_attempt(
         request_json,
         CompactionKind::Legacy,
-        CompactionRoute::CacheReuse,
-        &CompactionOptions {
-            user_prompt: prompt_override.to_string(),
-            retain_recent_round,
-            ..Default::default()
-        },
-        CompactionAttempt::First,
+        Some(prompt_override),
+        retain_recent_round,
     )
 }
 

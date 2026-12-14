@@ -1206,21 +1206,7 @@ fn apply_outbound_headers(
                     }
                 }
             }
-            if !key.is_empty() {
-                match anthropic_auth {
-                    AnthropicAuthStyle::Dual => {
-                        builder = builder
-                            .header("x-api-key", key)
-                            .header("authorization", format!("Bearer {key}"));
-                    }
-                    AnthropicAuthStyle::ApiKeyOnly => {
-                        builder = builder.header("x-api-key", key);
-                    }
-                    AnthropicAuthStyle::BearerOnly => {
-                        builder = builder.header("authorization", format!("Bearer {key}"));
-                    }
-                }
-            }
+            builder = apply_anthropic_auth_headers(builder, key, anthropic_auth);
         }
         RelayProtocol::Gemini => {
             // Google Gemini API 要求 API Key 仅通过 `x-goog-api-key` 发送，附带 Bearer 会触发 401。
@@ -1790,6 +1776,62 @@ impl StreamLogContext {
     }
 }
 
+struct SseRelayState {
+    captured: Vec<u8>,
+    total_bytes: usize,
+    truncated: bool,
+    observer: UpstreamResponseModelObserver,
+    log_proto: UpstreamResponseProtocol,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IrForwardStatus {
+    Continue,
+    Terminal,
+    ClientDisconnected,
+}
+
+async fn emit_sse_relay_chunk(
+    tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    state: &mut SseRelayState,
+    chunk: Bytes,
+) -> bool {
+    state.total_bytes = state.total_bytes.saturating_add(chunk.len());
+    if append_capture(&mut state.captured, &chunk) {
+        state.truncated = true;
+    }
+    state.observer.observe_sse_chunk(&chunk, state.log_proto);
+    tx.send(Ok(chunk)).await.is_ok()
+}
+
+async fn forward_decoded_ir_events(
+    events: impl IntoIterator<Item = IrEvent>,
+    encoder: &mut InboundEncoder,
+    tx: &mpsc::Sender<Result<Bytes, anyhow::Error>>,
+    state: &mut SseRelayState,
+    mut stream_error: Option<&mut Option<String>>,
+) -> IrForwardStatus {
+    for ev in events {
+        let is_terminal = if let Some(err_slot) = stream_error.as_deref_mut() {
+            if let IrEvent::Error { ref message, .. } = ev {
+                *err_slot = Some(message.clone());
+            }
+            matches!(ev, IrEvent::Done { .. } | IrEvent::Error { .. })
+        } else {
+            false
+        };
+        for out_bytes in encoder.encode_event(ev) {
+            if !emit_sse_relay_chunk(tx, state, Bytes::from(out_bytes)).await {
+                return IrForwardStatus::ClientDisconnected;
+            }
+        }
+        if is_terminal {
+            return IrForwardStatus::Terminal;
+        }
+    }
+    IrForwardStatus::Continue
+}
+
 fn build_streaming_gateway_response(
     mut upstream_stream: Pin<Box<dyn Stream<Item = Result<Bytes, anyhow::Error>> + Send>>,
     headers: Vec<(String, String)>,
@@ -1823,15 +1865,17 @@ fn build_streaming_gateway_response(
             ))
         };
 
-        let mut captured = Vec::new();
-        let mut total_bytes: usize = 0;
-        let mut truncated = false;
+        let mut relay = SseRelayState {
+            captured: Vec::new(),
+            total_bytes: 0,
+            truncated: false,
+            observer: UpstreamResponseModelObserver::default(),
+            log_proto: to_log_protocol(inbound_protocol),
+        };
         let mut first_token_ms: Option<u64> = None;
-        let mut observer = UpstreamResponseModelObserver::default();
         let mut stream_error: Option<String> = None;
         let mut client_disconnected = false;
         let mut done_emitted = false;
-        let log_proto = to_log_protocol(inbound_protocol);
 
         'stream_loop: loop {
             let next_item = tokio::select! {
@@ -1863,12 +1907,7 @@ fn build_streaming_gateway_response(
                         first_token_ms = Some(log_ctx.started_at.elapsed().as_millis() as u64);
                     }
                     if passthrough {
-                        total_bytes = total_bytes.saturating_add(chunk.len());
-                        if append_capture(&mut captured, &chunk) {
-                            truncated = true;
-                        }
-                        observer.observe_sse_chunk(&chunk, log_proto);
-                        if tx.send(Ok(chunk)).await.is_err() {
+                        if !emit_sse_relay_chunk(&tx, &mut relay, chunk).await {
                             client_disconnected = true;
                             break 'stream_loop;
                         }
@@ -1876,25 +1915,23 @@ fn build_streaming_gateway_response(
                         let dec = decoder.as_mut().expect("decoder");
                         let enc = encoder.as_mut().expect("encoder");
                         for frame in sse_parser.push(&chunk) {
-                            for ev in dec.decode_frame(frame.event.as_deref(), &frame.data) {
-                                let is_terminal =
-                                    matches!(ev, IrEvent::Done { .. } | IrEvent::Error { .. });
-                                if let IrEvent::Error { ref message, .. } = ev {
-                                    stream_error = Some(message.clone());
-                                }
-                                for out_bytes in enc.encode_event(ev) {
-                                    total_bytes = total_bytes.saturating_add(out_bytes.len());
-                                    if append_capture(&mut captured, &out_bytes) {
-                                        truncated = true;
-                                    }
-                                    observer.observe_sse_chunk(&out_bytes, log_proto);
-                                    if tx.send(Ok(Bytes::from(out_bytes))).await.is_err() {
-                                        client_disconnected = true;
-                                        break 'stream_loop;
-                                    }
-                                }
-                                if is_terminal {
+                            let events = dec.decode_frame(frame.event.as_deref(), &frame.data);
+                            match forward_decoded_ir_events(
+                                events,
+                                enc,
+                                &tx,
+                                &mut relay,
+                                Some(&mut stream_error),
+                            )
+                            .await
+                            {
+                                IrForwardStatus::Continue => {}
+                                IrForwardStatus::Terminal => {
                                     done_emitted = true;
+                                    break 'stream_loop;
+                                }
+                                IrForwardStatus::ClientDisconnected => {
+                                    client_disconnected = true;
                                     break 'stream_loop;
                                 }
                             }
@@ -1905,9 +1942,9 @@ fn build_streaming_gateway_response(
                     let msg = err.to_string();
                     stream_error = Some(msg.clone());
                     let err_frame = format_inbound_sse_error(inbound_protocol, &msg);
-                    total_bytes = total_bytes.saturating_add(err_frame.len());
-                    if append_capture(&mut captured, &err_frame) {
-                        truncated = true;
+                    relay.total_bytes = relay.total_bytes.saturating_add(err_frame.len());
+                    if append_capture(&mut relay.captured, &err_frame) {
+                        relay.truncated = true;
                     }
                     let _ = tx.send(Ok(Bytes::from(err_frame))).await;
                     break 'stream_loop;
@@ -1918,32 +1955,15 @@ fn build_streaming_gateway_response(
         if !passthrough && !client_disconnected && !done_emitted && stream_error.is_none() {
             let dec = decoder.as_mut().expect("decoder");
             let enc = encoder.as_mut().expect("encoder");
-            'finish_frames: for frame in sse_parser.finish() {
-                for ev in dec.decode_frame(frame.event.as_deref(), &frame.data) {
-                    for out_bytes in enc.encode_event(ev) {
-                        total_bytes = total_bytes.saturating_add(out_bytes.len());
-                        if append_capture(&mut captured, &out_bytes) {
-                            truncated = true;
-                        }
-                        observer.observe_sse_chunk(&out_bytes, log_proto);
-                        if tx.send(Ok(Bytes::from(out_bytes))).await.is_err() {
-                            break 'finish_frames;
-                        }
-                    }
+            for frame in sse_parser.finish() {
+                let events = dec.decode_frame(frame.event.as_deref(), &frame.data);
+                if forward_decoded_ir_events(events, enc, &tx, &mut relay, None).await
+                    == IrForwardStatus::ClientDisconnected
+                {
+                    break;
                 }
             }
-            'finish_dec: for ev in dec.finish() {
-                for out_bytes in enc.encode_event(ev) {
-                    total_bytes = total_bytes.saturating_add(out_bytes.len());
-                    if append_capture(&mut captured, &out_bytes) {
-                        truncated = true;
-                    }
-                    observer.observe_sse_chunk(&out_bytes, log_proto);
-                    if tx.send(Ok(Bytes::from(out_bytes))).await.is_err() {
-                        break 'finish_dec;
-                    }
-                }
-            }
+            let _ = forward_decoded_ir_events(dec.finish(), enc, &tx, &mut relay, None).await;
         }
 
         if let Some(obs) = cache_observer.take() {
@@ -1955,8 +1975,8 @@ fn build_streaming_gateway_response(
         }
 
         if log_ctx.enabled {
-            observer.finish_sse(log_proto);
-            log_ctx.audit.observe_response(&observer);
+            relay.observer.finish_sse(relay.log_proto);
+            log_ctx.audit.observe_response(&relay.observer);
             let record = ProxyRequestRecord {
                 id: log_ctx.record_id,
                 audit: log_ctx.audit,
@@ -1968,11 +1988,11 @@ fn build_streaming_gateway_response(
                 remote_addr: log_ctx.remote_addr,
                 model: (!log_ctx.model.is_empty()).then_some(log_ctx.model.clone()),
                 upstream_request_model: (!log_ctx.model.is_empty()).then_some(log_ctx.model),
-                upstream_response_model: observer.model(),
+                upstream_response_model: relay.observer.model(),
                 independent_compaction_model: None,
                 independent_compaction_usage: None,
                 reasoning_tokens: crate::proxy_log::extract_reasoning_tokens_from_response_body(
-                    &captured,
+                    &relay.captured,
                 ),
                 reasoning_effort: log_ctx.reasoning_effort,
                 reasoning_source: log_ctx.reasoning_source,
@@ -1997,11 +2017,11 @@ fn build_streaming_gateway_response(
                 duration_ms: Some(log_ctx.started_at.elapsed().as_millis() as u64),
                 stream: true,
                 request_bytes: log_ctx.request_bytes,
-                response_bytes: Some(total_bytes),
-                response_captured_bytes: Some(captured.len()),
-                response_truncated: truncated,
+                response_bytes: Some(relay.total_bytes),
+                response_captured_bytes: Some(relay.captured.len()),
+                response_truncated: relay.truncated,
                 request_body: log_ctx.request_body,
-                response_body: String::from_utf8_lossy(&captured).to_string(),
+                response_body: String::from_utf8_lossy(&relay.captured).to_string(),
                 error: stream_error,
             };
             let _ = enqueue_record_nonblocking(&record);
@@ -2079,6 +2099,23 @@ fn fill_dispatch_track(
     }
 }
 
+pub(super) fn apply_anthropic_auth_headers(
+    builder: reqwest::RequestBuilder,
+    key: &str,
+    anthropic_auth: AnthropicAuthStyle,
+) -> reqwest::RequestBuilder {
+    if key.is_empty() {
+        return builder;
+    }
+    match anthropic_auth {
+        AnthropicAuthStyle::Dual => builder
+            .header("x-api-key", key)
+            .header("authorization", format!("Bearer {key}")),
+        AnthropicAuthStyle::ApiKeyOnly => builder.header("x-api-key", key),
+        AnthropicAuthStyle::BearerOnly => builder.header("authorization", format!("Bearer {key}")),
+    }
+}
+
 pub(super) fn path_has_beta_query(path: &str) -> bool {
     path.split_once('?').is_some_and(|(_, q)| {
         q.split('&')
@@ -2103,5 +2140,104 @@ pub fn json_error_response(status: u16, code: &str, message: &str) -> GatewayRes
         content_type: "application/json; charset=utf-8".to_string(),
         headers: Vec::new(),
         body: Bytes::from(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_decoded_ir_events_handles_terminal_tracking_and_disconnect() {
+        let cases = [
+            (
+                "track_done_stops_after_terminal",
+                vec![
+                    IrEvent::TextDelta("hi".to_string()),
+                    IrEvent::Done {
+                        stop_reason: ir::IrStopReason::EndTurn,
+                        usage: None,
+                    },
+                    IrEvent::TextDelta("ignored".to_string()),
+                ],
+                true,
+                false,
+                IrForwardStatus::Terminal,
+                None,
+            ),
+            (
+                "track_error_records_stream_error_and_stops",
+                vec![
+                    IrEvent::Error {
+                        code: Some("502".to_string()),
+                        message: "upstream boom".to_string(),
+                    },
+                    IrEvent::TextDelta("ignored".to_string()),
+                ],
+                true,
+                false,
+                IrForwardStatus::Terminal,
+                Some("upstream boom"),
+            ),
+            (
+                "finish_mode_does_not_track_error_or_short_circuit",
+                vec![
+                    IrEvent::Error {
+                        code: Some("502".to_string()),
+                        message: "late err".to_string(),
+                    },
+                    IrEvent::Done {
+                        stop_reason: ir::IrStopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+                false,
+                false,
+                IrForwardStatus::Continue,
+                None,
+            ),
+            (
+                "closed_receiver_returns_client_disconnected",
+                vec![IrEvent::TextDelta("hi".to_string())],
+                true,
+                true,
+                IrForwardStatus::ClientDisconnected,
+                None,
+            ),
+        ];
+
+        for (label, events, track_terminal, drop_rx, expected_status, expected_error) in cases {
+            let (tx, mut rx) = mpsc::channel::<Result<Bytes, anyhow::Error>>(16);
+            if drop_rx {
+                drop(rx);
+            } else {
+                tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            }
+            let mut encoder = InboundEncoder::new(
+                RelayProtocol::ChatCompletions,
+                "gpt-5.4".to_string(),
+                ProtocolCodecContext::default(),
+            );
+            let mut state = SseRelayState {
+                captured: Vec::new(),
+                total_bytes: 0,
+                truncated: false,
+                observer: UpstreamResponseModelObserver::default(),
+                log_proto: UpstreamResponseProtocol::ChatCompletions,
+            };
+            let mut stream_error: Option<String> = None;
+            let status = forward_decoded_ir_events(
+                events,
+                &mut encoder,
+                &tx,
+                &mut state,
+                track_terminal.then_some(&mut stream_error),
+            )
+            .await;
+            assert_eq!(status, expected_status, "{label}");
+            assert_eq!(stream_error.as_deref(), expected_error, "{label}");
+            assert!(state.total_bytes > 0, "{label}");
+            assert!(!state.captured.is_empty(), "{label}");
+        }
     }
 }

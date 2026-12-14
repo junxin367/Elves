@@ -1047,21 +1047,7 @@ async fn execute_probe_http(
     match protocol {
         RelayProtocol::Anthropic => {
             req = req.header("anthropic-version", ANTHROPIC_VERSION);
-            if !key.is_empty() {
-                match anthropic_auth {
-                    AnthropicAuthStyle::Dual => {
-                        req = req
-                            .header("x-api-key", key)
-                            .header("authorization", format!("Bearer {key}"));
-                    }
-                    AnthropicAuthStyle::ApiKeyOnly => {
-                        req = req.header("x-api-key", key);
-                    }
-                    AnthropicAuthStyle::BearerOnly => {
-                        req = req.header("authorization", format!("Bearer {key}"));
-                    }
-                }
-            }
+            req = super::apply_anthropic_auth_headers(req, key, anthropic_auth);
         }
         RelayProtocol::Gemini => {
             // Google Gemini 官方接口拒绝在 API Key 场景附带 `Authorization: Bearer`，必须仅发 `x-goog-api-key`。
@@ -1904,6 +1890,52 @@ mod tests {
             (json!({}), false),
         ] {
             assert_eq!(super::super::is_assistant_role_message(&msg), expected);
+        }
+    }
+
+    #[test]
+    fn apply_anthropic_auth_headers_sets_expected_headers_by_style() {
+        let client = reqwest::Client::new();
+        let cases = [
+            ("", AnthropicAuthStyle::Dual, None, None),
+            (
+                "sk-ant-test",
+                AnthropicAuthStyle::Dual,
+                Some("sk-ant-test"),
+                Some("Bearer sk-ant-test"),
+            ),
+            (
+                "sk-ant-test",
+                AnthropicAuthStyle::ApiKeyOnly,
+                Some("sk-ant-test"),
+                None,
+            ),
+            (
+                "sk-ant-test",
+                AnthropicAuthStyle::BearerOnly,
+                None,
+                Some("Bearer sk-ant-test"),
+            ),
+        ];
+
+        for (key, style, expected_api_key, expected_auth) in cases {
+            let req = super::super::apply_anthropic_auth_headers(
+                client.post("http://127.0.0.1/v1/messages"),
+                key,
+                style,
+            )
+            .build()
+            .expect("request builds");
+            let actual_api_key = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+            let actual_auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                actual_api_key, expected_api_key,
+                "style={style:?} key={key}"
+            );
+            assert_eq!(actual_auth, expected_auth, "style={style:?} key={key}");
         }
     }
 }

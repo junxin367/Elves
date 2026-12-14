@@ -36,35 +36,38 @@ pub enum ImageSource {
     Url(String),
 }
 
+/// 解析 `data:<media>[;params];base64,<payload>`：
+/// 忽略 `;base64` 大小写、剥离 `;charset=...` 等附加参数、移除空白并将 URL-safe / 无 padding base64 规范化为标准 padded base64。
+fn parse_base64_data_uri(raw: &str, default_media_type: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("data:")
+        .or_else(|| trimmed.strip_prefix("DATA:"))?;
+    let (meta, raw_data) = rest.split_once(',')?;
+    let parts: Vec<&str> = meta.split(';').map(str::trim).collect();
+    let is_base64 = parts
+        .iter()
+        .skip(1)
+        .any(|p| p.eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return None;
+    }
+    let media_type = parts
+        .first()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_media_type)
+        .to_ascii_lowercase();
+    Some((media_type, normalize_base64_payload(raw_data)))
+}
+
 impl ImageSource {
     /// 解析 `data:<media>[;params];base64,<payload>` 或普通 HTTP(S) URL：
     /// 忽略 `;base64` 大小写、剥离 `;charset=...` 等附加参数、移除空白并将 URL-safe / 无 padding base64 规范化为标准 padded base64。
     pub fn from_url_or_data_uri(url: &str) -> Self {
         let trimmed = url.trim();
-        let rest_opt = trimmed
-            .strip_prefix("data:")
-            .or_else(|| trimmed.strip_prefix("DATA:"));
-        if let Some(rest) = rest_opt {
-            if let Some((meta, raw_data)) = rest.split_once(',') {
-                let parts: Vec<&str> = meta.split(';').map(str::trim).collect();
-                let is_base64 = parts
-                    .iter()
-                    .skip(1)
-                    .any(|p| p.eq_ignore_ascii_case("base64"));
-                if is_base64 {
-                    let media_type = parts
-                        .first()
-                        .copied()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("image/png")
-                        .to_ascii_lowercase();
-                    let normalized = normalize_base64_payload(raw_data);
-                    return Self::Base64 {
-                        media_type,
-                        data: normalized,
-                    };
-                }
-            }
+        if let Some((media_type, data)) = parse_base64_data_uri(trimmed, "image/png") {
+            return Self::Base64 { media_type, data };
         }
         Self::Url(trimmed.to_string())
     }
@@ -87,30 +90,8 @@ pub enum DocumentSource {
 impl DocumentSource {
     pub fn from_url_or_data_uri(raw: &str, default_media_type: &str) -> Self {
         let trimmed = raw.trim();
-        let rest_opt = trimmed
-            .strip_prefix("data:")
-            .or_else(|| trimmed.strip_prefix("DATA:"));
-        if let Some(rest) = rest_opt {
-            if let Some((meta, raw_data)) = rest.split_once(',') {
-                let parts: Vec<&str> = meta.split(';').map(str::trim).collect();
-                let is_base64 = parts
-                    .iter()
-                    .skip(1)
-                    .any(|p| p.eq_ignore_ascii_case("base64"));
-                if is_base64 {
-                    let media_type = parts
-                        .first()
-                        .copied()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(default_media_type)
-                        .to_ascii_lowercase();
-                    let normalized = normalize_base64_payload(raw_data);
-                    return Self::Base64 {
-                        media_type,
-                        data: normalized,
-                    };
-                }
-            }
+        if let Some((media_type, data)) = parse_base64_data_uri(trimmed, default_media_type) {
+            return Self::Base64 { media_type, data };
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             Self::Url(trimmed.to_string())
@@ -641,29 +622,13 @@ impl ToolCatalog {
 
             // `apply_patch` 在共享名称空间内预分配 5 个结构化动作工具别名，供 Anthropic/Chat/Gemini 对称展开与还原。
             if is_custom && custom_kind == CustomToolKind::ApplyPatch {
-                for action in ApplyPatchAction::ALL {
-                    let preferred_action = format!("{raw_base}_{}", action.suffix());
-                    let action_alias =
-                        allocate_unique_tool_alias(&preferred_action, &mut used_aliases);
-                    catalog.patch_action_aliases.insert(
-                        (ns.clone(), orig_name.clone(), action),
-                        action_alias.clone(),
-                    );
-                    catalog.by_alias.insert(
-                        action_alias.clone(),
-                        ToolAliasEntry {
-                            upstream_alias: action_alias,
-                            original_name: orig_name.clone(),
-                            namespace: ns.clone(),
-                            is_custom: true,
-                            custom_kind: CustomToolKind::ApplyPatch,
-                            patch_action: Some(action),
-                            is_tool_search: false,
-                            is_web_search: false,
-                            is_collaboration: false,
-                        },
-                    );
-                }
+                register_apply_patch_action_aliases(
+                    &mut catalog,
+                    &mut used_aliases,
+                    ns.as_deref(),
+                    &orig_name,
+                    &raw_base,
+                );
             }
         }
 
@@ -692,29 +657,7 @@ impl ToolCatalog {
                 .insert((None, name.clone()), name.clone());
             catalog.by_alias.insert(name.clone(), entry);
             if custom_kind == CustomToolKind::ApplyPatch {
-                for action in ApplyPatchAction::ALL {
-                    let action_alias = allocate_unique_tool_alias(
-                        &format!("{name}_{}", action.suffix()),
-                        &mut used,
-                    );
-                    catalog
-                        .patch_action_aliases
-                        .insert((None, name.clone(), action), action_alias.clone());
-                    catalog.by_alias.insert(
-                        action_alias.clone(),
-                        ToolAliasEntry {
-                            upstream_alias: action_alias,
-                            original_name: name.clone(),
-                            namespace: None,
-                            is_custom: true,
-                            custom_kind: CustomToolKind::ApplyPatch,
-                            patch_action: Some(action),
-                            is_tool_search: false,
-                            is_web_search: false,
-                            is_collaboration: false,
-                        },
-                    );
-                }
+                register_apply_patch_action_aliases(&mut catalog, &mut used, None, &name, &name);
             }
         }
         catalog
@@ -1409,6 +1352,50 @@ pub fn build_apply_patch_text(operations: &[Value]) -> String {
     text
 }
 
+/// 为 `apply_patch` 在共享名称空间内预分配 5 个结构化动作工具别名，供 Anthropic/Chat/Gemini 对称展开与还原。
+fn register_apply_patch_action_aliases(
+    catalog: &mut ToolCatalog,
+    used_aliases: &mut HashSet<String>,
+    namespace: Option<&str>,
+    original_name: &str,
+    raw_base: &str,
+) {
+    let ns_owned = namespace.map(ToOwned::to_owned);
+    for action in ApplyPatchAction::ALL {
+        let preferred_action = format!("{raw_base}_{}", action.suffix());
+        let action_alias = allocate_unique_tool_alias(&preferred_action, used_aliases);
+        catalog.patch_action_aliases.insert(
+            (ns_owned.clone(), original_name.to_string(), action),
+            action_alias.clone(),
+        );
+        catalog.by_alias.insert(
+            action_alias.clone(),
+            ToolAliasEntry {
+                upstream_alias: action_alias,
+                original_name: original_name.to_string(),
+                namespace: ns_owned.clone(),
+                is_custom: true,
+                custom_kind: CustomToolKind::ApplyPatch,
+                patch_action: Some(action),
+                is_tool_search: false,
+                is_web_search: false,
+                is_collaboration: false,
+            },
+        );
+    }
+}
+
+fn parse_apply_patch_file_header(raw_line: &str) -> Option<(&'static str, &str)> {
+    const HEADERS: [(&str, &str); 3] = [
+        ("*** Add File: ", "add_file"),
+        ("*** Delete File: ", "delete_file"),
+        ("*** Update File: ", "update_file"),
+    ];
+    HEADERS
+        .iter()
+        .find_map(|(prefix, op_type)| raw_line.strip_prefix(prefix).map(|path| (*op_type, path)))
+}
+
 pub fn parse_apply_patch_operations(input: &str) -> Vec<Value> {
     let mut operations = Vec::new();
     let mut current: Option<Map<String, Value>> = None;
@@ -1448,7 +1435,7 @@ pub fn parse_apply_patch_operations(input: &str) -> Vec<Value> {
         if raw_line == "*** Begin Patch" || raw_line == "*** End Patch" {
             continue;
         }
-        if let Some(path) = raw_line.strip_prefix("*** Add File: ") {
+        if let Some((op_type, path)) = parse_apply_patch_file_header(raw_line) {
             flush_hunk(&mut current_hunk, &mut hunk_lines, &mut hunks);
             flush_operation(
                 &mut current,
@@ -1457,35 +1444,7 @@ pub fn parse_apply_patch_operations(input: &str) -> Vec<Value> {
                 &mut operations,
             );
             current = Some(Map::from_iter([
-                ("type".to_string(), json!("add_file")),
-                ("path".to_string(), json!(path)),
-            ]));
-            continue;
-        }
-        if let Some(path) = raw_line.strip_prefix("*** Delete File: ") {
-            flush_hunk(&mut current_hunk, &mut hunk_lines, &mut hunks);
-            flush_operation(
-                &mut current,
-                &mut content_lines,
-                &mut hunks,
-                &mut operations,
-            );
-            current = Some(Map::from_iter([
-                ("type".to_string(), json!("delete_file")),
-                ("path".to_string(), json!(path)),
-            ]));
-            continue;
-        }
-        if let Some(path) = raw_line.strip_prefix("*** Update File: ") {
-            flush_hunk(&mut current_hunk, &mut hunk_lines, &mut hunks);
-            flush_operation(
-                &mut current,
-                &mut content_lines,
-                &mut hunks,
-                &mut operations,
-            );
-            current = Some(Map::from_iter([
-                ("type".to_string(), json!("update_file")),
+                ("type".to_string(), json!(op_type)),
                 ("path".to_string(), json!(path)),
             ]));
             continue;
@@ -3266,6 +3225,100 @@ mod tests {
                 resolve_emitted_allowed_tools(&catalog, &requested, &emitted),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn parse_base64_data_uri_covers_prefixes_params_defaults_and_non_base64() {
+        let cases = [
+            (
+                "  data:IMAGE/PNG;charset=utf-8;BASE64,YWJj\nZA ",
+                "image/png",
+                Some(("image/png", "YWJjZA==")),
+            ),
+            (
+                "DATA:;base64,SGVsbG8",
+                "application/pdf",
+                Some(("application/pdf", "SGVsbG8=")),
+            ),
+            ("data:text/plain,hello", "application/pdf", None),
+            ("data:image/png;base64", "image/png", None),
+            ("https://example.com/a.pdf", "application/pdf", None),
+        ];
+
+        for (raw, default_media_type, expected) in cases {
+            let actual = parse_base64_data_uri(raw, default_media_type);
+            let expected = expected.map(|(m, d)| (m.to_string(), d.to_string()));
+            assert_eq!(actual, expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn register_apply_patch_action_aliases_handles_namespace_and_collisions() {
+        let cases = [
+            (Some("codex"), "apply_patch", "codex__apply_patch", false),
+            (None, "apply_patch", "apply_patch", true),
+        ];
+
+        for (namespace, original_name, raw_base, pre_occupy_first) in cases {
+            let mut catalog = ToolCatalog::default();
+            let mut used = HashSet::new();
+            let first_preferred = format!("{raw_base}_{}", ApplyPatchAction::ALL[0].suffix());
+            if pre_occupy_first {
+                used.insert(first_preferred.clone());
+            }
+
+            register_apply_patch_action_aliases(
+                &mut catalog,
+                &mut used,
+                namespace,
+                original_name,
+                raw_base,
+            );
+
+            for (idx, action) in ApplyPatchAction::ALL.iter().copied().enumerate() {
+                let alias = catalog
+                    .patch_action_aliases
+                    .get(&(
+                        namespace.map(ToOwned::to_owned),
+                        original_name.to_string(),
+                        action,
+                    ))
+                    .expect("action alias registered");
+                if idx == 0 && pre_occupy_first {
+                    assert_ne!(alias, &first_preferred);
+                }
+                let entry = catalog.by_alias.get(alias).expect("by_alias registered");
+                assert_eq!(entry.upstream_alias, *alias);
+                assert_eq!(entry.original_name, original_name);
+                assert_eq!(entry.namespace.as_deref(), namespace);
+                assert!(entry.is_custom);
+                assert_eq!(entry.custom_kind, CustomToolKind::ApplyPatch);
+                assert_eq!(entry.patch_action, Some(action));
+            }
+        }
+    }
+
+    #[test]
+    fn parse_apply_patch_file_header_matches_three_operations_only() {
+        let cases = [
+            ("*** Add File: src/a.rs", Some(("add_file", "src/a.rs"))),
+            (
+                "*** Delete File: docs/old name.md",
+                Some(("delete_file", "docs/old name.md")),
+            ),
+            (
+                "*** Update File: Cargo.toml",
+                Some(("update_file", "Cargo.toml")),
+            ),
+            ("*** Add File: ", Some(("add_file", ""))),
+            ("*** Move to: src/b.rs", None),
+            ("*** Begin Patch", None),
+            ("*** add file: src/a.rs", None),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(parse_apply_patch_file_header(line), expected, "line={line}");
         }
     }
 }

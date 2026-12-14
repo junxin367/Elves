@@ -2,7 +2,13 @@ id: rust-lock-gateway
 valid:
   - 'use super::path_has_beta_query;'
   - 'fn check(path: &str, msg: &Value) -> bool { super::path_has_beta_query(path) && super::is_assistant_role_message(msg) }'
+  - 'fn auth(req: RequestBuilder, key: &str, style: AnthropicAuthStyle) -> RequestBuilder { super::apply_anthropic_auth_headers(req, key, style) }'
+  - 'async fn send(tx: &Sender, state: &mut SseRelayState, chunk: Bytes) -> bool { emit_sse_relay_chunk(tx, state, chunk).await }'
+  - 'async fn fwd(events: Vec<IrEvent>, enc: &mut InboundEncoder, tx: &Sender, state: &mut SseRelayState) { let _ = forward_decoded_ir_events(events, enc, tx, state, None).await; }'
   - 'fn path_has_beta_query_for_test() {}'
 invalid:
   - 'fn path_has_beta_query(path: &str) -> bool { false }'
   - 'pub(super) fn is_assistant_role_message(message: &Value) -> bool { false }'
+  - 'pub(super) fn apply_anthropic_auth_headers(builder: RequestBuilder, key: &str, style: AnthropicAuthStyle) -> RequestBuilder { builder }'
+  - 'async fn emit_sse_relay_chunk(tx: &Sender, state: &mut SseRelayState, chunk: Bytes) -> bool { false }'
+  - 'async fn forward_decoded_ir_events(events: Vec<IrEvent>) -> IrForwardStatus { IrForwardStatus::Continue }'
