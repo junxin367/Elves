@@ -452,101 +452,41 @@ mod tests {
     }
 
     #[test]
-    fn compare_numeric_components_pads_unequal_lengths_and_handles_empty_slices() {
-        assert_eq!(
-            compare_numeric_components(&[0, 150], &[0, 150, 0]),
-            Ordering::Equal
-        );
-        assert_eq!(
-            compare_numeric_components(&[0, 150, 0], &[0, 150]),
-            Ordering::Equal
-        );
-        assert_eq!(
-            compare_numeric_components(&[0, 150, 1], &[0, 150]),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_numeric_components(&[0, 150], &[0, 150, 1]),
-            Ordering::Less
-        );
-        assert_eq!(compare_numeric_components(&[], &[]), Ordering::Equal);
-        assert_eq!(compare_numeric_components(&[], &[0, 0]), Ordering::Equal);
-        assert_eq!(compare_numeric_components(&[0, 0], &[]), Ordering::Equal);
-        assert_eq!(compare_numeric_components(&[], &[0, 1]), Ordering::Less);
-        assert_eq!(compare_numeric_components(&[1], &[]), Ordering::Greater);
+    fn compare_codex_versions_handles_padding_case_folding_and_prerelease_ordering() {
+        for (left, right, expected) in [
+            (&[0u64, 150][..], &[0u64, 150, 0][..], Ordering::Equal),
+            (&[0, 150, 1][..], &[0, 150][..], Ordering::Greater),
+            (&[][..], &[0, 0][..], Ordering::Equal),
+            (&[][..], &[0, 1][..], Ordering::Less),
+        ] {
+            assert_eq!(compare_numeric_components(left, right), expected);
+            assert_eq!(compare_numeric_components(right, left), expected.reverse());
+        }
 
-        let short = parse_codex_cli_version("0.150").unwrap();
-        let padded = parse_codex_cli_version("0.150.0").unwrap();
-        let patch = parse_codex_cli_version("0.150.1").unwrap();
-        assert_eq!(compare_codex_versions(&short, &padded), Ordering::Equal);
-        assert_eq!(compare_codex_versions(&patch, &short), Ordering::Greater);
-    }
-
-    #[test]
-    fn prerelease_folds_ascii_case_and_orders_numeric_before_text() {
-        let upper = parse_codex_cli_version("0.150.0-ALPHA.5").unwrap();
-        let lower = parse_codex_cli_version("0.150.0-alpha.5").unwrap();
-        assert_eq!(compare_codex_versions(&upper, &lower), Ordering::Equal);
-
-        let numeric = parse_codex_cli_version("0.150.0-1").unwrap();
-        let text = parse_codex_cli_version("0.150.0-alpha").unwrap();
-        assert_eq!(compare_codex_versions(&numeric, &text), Ordering::Less);
-        assert_eq!(compare_codex_versions(&text, &numeric), Ordering::Greater);
-
-        let alpha_1 = parse_codex_cli_version("0.150.0-alpha.1").unwrap();
-        let alpha_9 = parse_codex_cli_version("0.150.0-alpha.9").unwrap();
-        let alpha_12 = parse_codex_cli_version("0.150.0-alpha.12").unwrap();
-        let alpha_beta = parse_codex_cli_version("0.150.0-alpha.beta").unwrap();
-        let alpha_1_0 = parse_codex_cli_version("0.150.0-alpha.1.0").unwrap();
-        let beta_upper = parse_codex_cli_version("0.150.0-Beta.1").unwrap();
-        let stable = parse_codex_cli_version("0.150.0").unwrap();
-
-        assert_eq!(
-            compare_codex_versions(&alpha_1, &alpha_beta),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_codex_versions(&alpha_beta, &alpha_1),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_codex_versions(&alpha_12, &alpha_9),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_codex_versions(&alpha_1_0, &alpha_1),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_codex_versions(&beta_upper, &alpha_12),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_codex_versions(&stable, &beta_upper),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_version_identifiers(
-                &VersionIdentifier::Numeric(2),
-                &VersionIdentifier::Text("alpha".to_string())
-            ),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_version_identifiers(
-                &VersionIdentifier::Text("alpha".to_string()),
-                &VersionIdentifier::Numeric(2)
-            ),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_prerelease(&None, &Some(vec![VersionIdentifier::Numeric(1)])),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_prerelease(&Some(vec![VersionIdentifier::Numeric(1)]), &None),
-            Ordering::Less
-        );
+        for (left, right, expected) in [
+            ("0.150", "0.150.0", Ordering::Equal),
+            ("0.150.1", "0.150", Ordering::Greater),
+            ("0.150.0-ALPHA.5", "0.150.0-alpha.5", Ordering::Equal),
+            ("0.150.0-1", "0.150.0-alpha", Ordering::Less),
+            ("0.150.0-alpha.1", "0.150.0-alpha.beta", Ordering::Less),
+            ("0.150.0-alpha.12", "0.150.0-alpha.9", Ordering::Greater),
+            ("0.150.0-alpha.1.0", "0.150.0-alpha.1", Ordering::Greater),
+            ("0.150.0-Beta.1", "0.150.0-alpha.12", Ordering::Greater),
+            ("0.150.0", "0.150.0-Beta.1", Ordering::Greater),
+        ] {
+            let lhs = parse_codex_cli_version(left).unwrap();
+            let rhs = parse_codex_cli_version(right).unwrap();
+            assert_eq!(
+                compare_codex_versions(&lhs, &rhs),
+                expected,
+                "{left} vs {right}"
+            );
+            assert_eq!(
+                compare_codex_versions(&rhs, &lhs),
+                expected.reverse(),
+                "{right} vs {left}"
+            );
+        }
     }
 
     #[cfg(windows)]

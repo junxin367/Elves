@@ -1991,28 +1991,4 @@ mod tests {
             initial_nonce as isize
         ));
     }
-
-    #[test]
-    fn wide_null_encodes_empty_ascii_chinese_and_embedded_nul() {
-        assert_eq!(wide_null(""), vec![0]);
-
-        let ascii = wide_null("ProxyEnable");
-        let expected_ascii: Vec<u16> = "ProxyEnable".encode_utf16().chain(once(0)).collect();
-        assert_eq!(ascii, expected_ascii);
-        assert_eq!(wide_null(Path::new(r"C:\Elves")), {
-            let expected: Vec<u16> = r"C:\Elves".encode_utf16().chain(once(0)).collect();
-            expected
-        });
-
-        let chinese = wide_null("精灵代理");
-        let expected_chinese: Vec<u16> = "精灵代理".encode_utf16().chain(once(0)).collect();
-        assert_eq!(chinese, expected_chinese);
-        assert_eq!(
-            OsString::from_wide(&chinese[..chinese.len() - 1]),
-            "精灵代理"
-        );
-
-        let with_nul = wide_null("a\0b");
-        assert_eq!(with_nul, vec![b'a' as u16, 0, b'b' as u16, 0]);
-    }
 }

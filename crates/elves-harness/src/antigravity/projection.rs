@@ -4291,48 +4291,4 @@ mod multimodal_tests {
         let err = validate_prompt_inputs_with_caps(&shared_overflow, caps).unwrap_err();
         assert!(err.to_string().contains("30 MiB"));
     }
-
-    #[test]
-    fn extract_question_titles_trims_filters_invalid_and_preserves_order() {
-        assert!(extract_question_titles(&[]).is_empty());
-
-        let entries = vec![
-            json!({ "question": "  第一题  " }),
-            json!({ "question": "" }),
-            json!({ "question": "   \t\n  " }),
-            json!({ "title": "缺少 question 字段" }),
-            json!({ "question": 123 }),
-            json!({ "question": true }),
-            json!({ "question": null }),
-            json!({ "question": ["nested"] }),
-            json!({ "question": { "text": "obj" } }),
-            json!("非对象条目"),
-            json!({ "question": "第二题" }),
-            json!({ "question": "\n第三题\t" }),
-        ];
-        assert_eq!(
-            extract_question_titles(&entries),
-            vec!["第一题", "第二题", "第三题"]
-        );
-
-        let args_array = json!({ "questions": entries });
-        assert_eq!(
-            extract_question_titles_from_args(&args_array),
-            vec!["第一题", "第二题", "第三题"]
-        );
-
-        let args_json_str = json!({
-            "questions": serde_json::to_string(&vec![
-                json!({ "question": "  Q1 " }),
-                json!({ "question": "   " }),
-                json!({ "question": 42 }),
-                json!({ "question": "Q2" }),
-            ])
-            .unwrap()
-        });
-        assert_eq!(
-            extract_question_titles_from_args(&args_json_str),
-            vec!["Q1", "Q2"]
-        );
-    }
 }

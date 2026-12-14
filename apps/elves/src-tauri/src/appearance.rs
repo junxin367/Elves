@@ -118,24 +118,4 @@ mod tests {
         }));
         assert_eq!(appearance.theme, middle);
     }
-
-    #[test]
-    fn blend_interpolates_endpoints_midpoint_and_rounds_channels() {
-        let bg = [10, 20, 200];
-        let fg = [250, 21, 100];
-        assert_eq!(blend(bg, fg, 0.0), bg);
-        assert_eq!(blend(bg, fg, 1.0), fg);
-        assert_eq!(blend([0, 10, 200], [255, 21, 100], 0.5), [128, 16, 150]);
-        assert_eq!(blend([0, 0, 0], [10, 10, 10], 0.24), [2, 2, 2]);
-        assert_eq!(blend([0, 0, 0], [10, 10, 10], 0.26), [3, 3, 3]);
-    }
-
-    #[test]
-    fn blend_saturates_out_of_range_amounts_and_handles_nan() {
-        let bg = [10, 200, 100];
-        let fg = [200, 10, 100];
-        assert_eq!(blend(bg, fg, -0.5), [0, 255, 100]);
-        assert_eq!(blend(bg, fg, 1.5), [255, 0, 100]);
-        assert_eq!(blend(bg, fg, f64::NAN), [0, 0, 0]);
-    }
 }

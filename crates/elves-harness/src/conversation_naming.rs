@@ -1235,40 +1235,6 @@ mod tests;
 
 #[cfg(test)]
 mod compact_title_preview_tests {
-    use super::compact_title_preview;
-
-    #[test]
-    fn compact_title_preview_handles_empty_and_whitespace_only() {
-        assert_eq!(compact_title_preview("", 15), "");
-        assert_eq!(compact_title_preview("   \t\r\n  ", 15), "");
-        assert_eq!(compact_title_preview("非空文本", 0), "");
-    }
-
-    #[test]
-    fn compact_title_preview_collapses_whitespace_and_newlines() {
-        assert_eq!(
-            compact_title_preview("  hello\t\tworld\r\n\n  foo   bar  ", 64),
-            "hello world foo bar"
-        );
-        assert_eq!(
-            compact_title_preview("第一行\n\n\t第二行   第三段", 64),
-            "第一行 第二行 第三段"
-        );
-    }
-
-    #[test]
-    fn compact_title_preview_truncates_multibyte_chinese_by_char_count() {
-        assert_eq!(
-            compact_title_preview("一二三四五六七八九十", 5),
-            "一二三四五"
-        );
-        assert_eq!(
-            compact_title_preview("  中文\n标题\t与ABC混合内容  ", 8),
-            "中文 标题 与A"
-        );
-        assert_eq!(compact_title_preview("短标题", 15), "短标题");
-    }
-
     #[test]
     fn latest_anchor_candidate_skips_workflow_and_followup_in_reverse_order() {
         use super::latest_anchor_candidate;

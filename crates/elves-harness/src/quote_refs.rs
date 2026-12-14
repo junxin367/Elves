@@ -3652,78 +3652,46 @@ mod tests {
 
     #[test]
     fn normalize_mention_cmp_path_respects_extended_prefixes_wsl_unc_and_lowercase_posix() {
-        // 1) WSL UNC 各种前缀变体归一到 //wsl/<distro_lower>/...，按 lowercase_posix 控制 tail 大小写
-        let variants = [
-            r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\",
-            r"\\?\unc\WSL$\Ubuntu\Home\Repo",
-            "//?/UNC/wsl.localhost/Ubuntu/Home/Repo/",
-            "//?/unc/wsl$/Ubuntu/Home/Repo",
-            r"\\WSL.LOCALHOST\Ubuntu\Home\Repo\",
-            "//wsl$/Ubuntu/Home/Repo",
-        ];
-        for raw in variants {
-            let expected_true = if cfg!(windows) {
-                "//wsl/ubuntu/home/repo"
-            } else {
-                "//wsl/ubuntu/Home/Repo"
-            };
-            assert_eq!(
-                normalize_mention_cmp_path(raw, true),
-                expected_true,
-                "raw={raw}"
-            );
-            assert_eq!(
-                normalize_mention_cmp_path(raw, false),
+        let win_case = |win: &'static str, non_win: &'static str| {
+            if cfg!(windows) { win } else { non_win }
+        };
+        for (raw, lowercase_posix, expected) in [
+            (
+                r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\",
+                true,
+                win_case("//wsl/ubuntu/home/repo", "//wsl/ubuntu/Home/Repo"),
+            ),
+            (
+                r"\\?\unc\WSL$\Ubuntu\Home\Repo",
+                false,
                 "//wsl/ubuntu/Home/Repo",
-                "raw={raw}"
+            ),
+            (r"\\wsl.localhost\Ubuntu\", true, "//wsl/ubuntu"),
+            ("//wsl$/Ubuntu///", false, "//wsl/ubuntu"),
+            (
+                r"  \\?\E:\Work\Repo\  ",
+                true,
+                win_case("e:/work/repo", "E:/Work/Repo"),
+            ),
+            (
+                "//?/E:/Work/Repo/",
+                false,
+                win_case("e:/work/repo", "E:/Work/Repo"),
+            ),
+            (
+                "/home/User/Repo/",
+                true,
+                win_case("/home/user/repo", "/home/User/Repo"),
+            ),
+            ("/home/User/Repo/", false, "/home/User/Repo"),
+            ("   ", false, ""),
+            (r"\\wsl.localhost\", true, "//wsl.localhost"),
+        ] {
+            assert_eq!(
+                normalize_mention_cmp_path(raw, lowercase_posix),
+                expected,
+                "raw={raw:?}, lowercase_posix={lowercase_posix}"
             );
         }
-
-        // 2) WSL 发行版根路径（无 tail 或仅含尾斜杠）统一输出 //wsl/<distro_lower>
-        assert_eq!(
-            normalize_mention_cmp_path(r"\\wsl.localhost\Ubuntu\", true),
-            "//wsl/ubuntu"
-        );
-        assert_eq!(
-            normalize_mention_cmp_path("//wsl$/Ubuntu///", false),
-            "//wsl/ubuntu"
-        );
-
-        // 3) Windows 本地盘符路径在 Windows 下无论 lowercase_posix 取值均小写化
-        let expected_win = if cfg!(windows) {
-            "e:/work/repo"
-        } else {
-            "E:/Work/Repo"
-        };
-        assert_eq!(
-            normalize_mention_cmp_path(r"  \\?\E:\Work\Repo\  ", true),
-            expected_win
-        );
-        assert_eq!(
-            normalize_mention_cmp_path("//?/E:/Work/Repo/", false),
-            expected_win
-        );
-
-        // 4) POSIX 路径：lowercase_posix=true 在 Windows 下小写化，false 时始终保留大小写
-        let expected_posix_true = if cfg!(windows) {
-            "/home/user/repo"
-        } else {
-            "/home/User/Repo"
-        };
-        assert_eq!(
-            normalize_mention_cmp_path("/home/User/Repo/", true),
-            expected_posix_true
-        );
-        assert_eq!(
-            normalize_mention_cmp_path("/home/User/Repo/", false),
-            "/home/User/Repo"
-        );
-
-        // 5) 空串与缺失 distro 边界
-        assert_eq!(normalize_mention_cmp_path("   ", false), "");
-        assert_eq!(
-            normalize_mention_cmp_path(r"\\wsl.localhost\", true),
-            "//wsl.localhost"
-        );
     }
 }

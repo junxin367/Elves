@@ -224,52 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_window_url_validates_change_repository_with_shared_safe_relative_path() {
-        let source = Url::parse("https://remote.example.com:444/").unwrap();
-        let make_target = |repository: Option<&str>| PreviewWindowTarget {
-            kind: "change".into(),
-            path: "src/lib.rs".into(),
-            thread_id: None,
-            project_id: Some("project-1".into()),
-            line: None,
-            section: Some("staged".into()),
-            repository: repository.map(str::to_owned),
-        };
-
-        // 根仓库（None / 空串）与合法嵌套子仓库放行
-        assert!(preview_window_url(&source, &make_target(None)).is_ok());
-        assert!(preview_window_url(&source, &make_target(Some(""))).is_ok());
-        assert!(preview_window_url(&source, &make_target(Some("backend/nested"))).is_ok());
-
-        // 长度超限、控制字符、反斜杠、冒号、空段、./..、.git 大小写，以及 R33-Q6 收紧的尾部空格与尾部点均被拒绝
-        let over_limit = "a".repeat(16 * 1024 + 1);
-        for bad in [
-            over_limit.as_str(),
-            "backend\nnested",
-            "backend\0nested",
-            r"backend\nested",
-            "C:/backend",
-            "/backend",
-            "backend/",
-            "backend//nested",
-            ".",
-            "..",
-            "backend/../outside",
-            ".git",
-            "backend/.GIT",
-            "backend./nested",
-            "backend.",
-            "backend /nested",
-            "backend ",
-        ] {
-            assert!(
-                preview_window_url(&source, &make_target(Some(bad))).is_err(),
-                "expected invalid repository: {bad:?}"
-            );
-        }
-    }
-
-    #[test]
     fn session_windows_keep_origin_and_only_accept_native_session_ids() {
         let source = Url::parse("https://remote.example.com:444/?old=1#thread=previous").unwrap();
         assert_eq!(

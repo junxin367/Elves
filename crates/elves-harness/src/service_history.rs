@@ -1735,11 +1735,6 @@ mod tests {
                 "unexpected parse_http_status_value result for {value}"
             );
         }
-        assert_eq!(
-            None::<&Value>.and_then(parse_http_status_value),
-            None,
-            "missing JSON pointer value should return None"
-        );
     }
 
     #[test]

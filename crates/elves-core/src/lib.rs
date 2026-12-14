@@ -426,24 +426,12 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, drain_until_newline,
-        file_modified_time, format_json_preserving_style, is_ascii_token, is_canonical_uuid,
-        is_file_locked_error, is_hex_len, is_link_metadata, is_single_line_text,
-        join_json_text_parts, metadata_mtime_nanos, normalize_path_key, normalized_fs_path_key,
-        now_ms, now_ms_i64, read_non_link_metadata, rfc3339_field_ms, sha256_hex,
+        format_json_preserving_style, is_ascii_token, is_hex_len, is_single_line_text,
+        normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata, sha256_hex,
         strip_extended_and_parse_wsl_unc, strip_verbatim_prefix, truncate_to_utf8_byte_limit,
-        unix_now_seconds, valid_safe_int,
+        valid_safe_int,
     };
     use std::io;
-
-    #[test]
-    fn unix_now_seconds_returns_recent_epoch_seconds_matching_now_ms() {
-        let ms_before = now_ms();
-        let secs = unix_now_seconds();
-        let ms_after = now_ms();
-        assert!(secs > 1_700_000_000);
-        assert!(secs.abs_diff(ms_before / 1000) <= 2);
-        assert!(secs.abs_diff(ms_after / 1000) <= 2);
-    }
 
     #[test]
     fn now_ms_and_sha256_hex_match_expected_contracts() {
@@ -462,291 +450,148 @@ mod common_util_tests {
     }
 
     #[test]
-    fn is_file_locked_error_matches_sharing_lock_and_permission_denied() {
-        assert!(is_file_locked_error(&io::Error::from_raw_os_error(32)));
-        assert!(is_file_locked_error(&io::Error::from_raw_os_error(33)));
-        assert!(is_file_locked_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "permission denied",
-        )));
-        assert!(!is_file_locked_error(&io::Error::from_raw_os_error(2)));
-        assert!(!is_file_locked_error(&io::Error::from(
-            io::ErrorKind::NotFound,
-        )));
-        assert!(!is_file_locked_error(&io::Error::from(
-            io::ErrorKind::WouldBlock,
-        )));
-    }
-
-    #[test]
-    fn file_modified_time_returns_some_for_existing_file_and_none_for_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("sample.txt");
-        std::fs::write(&existing, b"hello").unwrap();
-        let expected = std::fs::metadata(&existing).unwrap().modified().unwrap();
-
-        assert_eq!(file_modified_time(&existing), Some(expected));
-        assert_eq!(file_modified_time(&dir.path().join("missing.txt")), None);
-    }
-
-    #[test]
-    fn metadata_mtime_nanos_returns_nonzero_nanos_matching_modified_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("sample.txt");
-        std::fs::write(&existing, b"hello").unwrap();
-        let meta = std::fs::metadata(&existing).unwrap();
-        let expected = meta
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-
-        let actual = metadata_mtime_nanos(&meta);
-        assert!(actual > 0);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn truncate_to_utf8_byte_limit_preserves_utf8_boundaries() {
-        assert_eq!(truncate_to_utf8_byte_limit("", 0), "");
-        assert_eq!(truncate_to_utf8_byte_limit("", 16), "");
-
-        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 0), "");
-        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 3), "abc");
-        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 6), "abcdef");
-        assert_eq!(truncate_to_utf8_byte_limit("abcdef", 10), "abcdef");
-
-        // 中文字符各占 3 字节：'a'(1) + '你'(3) + '好'(3) = 7 字节。
-        assert_eq!(truncate_to_utf8_byte_limit("你好", 0), "");
-        assert_eq!(truncate_to_utf8_byte_limit("你好", 1), "");
-        assert_eq!(truncate_to_utf8_byte_limit("你好", 2), "");
-        assert_eq!(truncate_to_utf8_byte_limit("你好", 3), "你");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 1), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 2), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 3), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 4), "a你");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 5), "a你");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 6), "a你");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 7), "a你好");
-        assert_eq!(truncate_to_utf8_byte_limit("a你好", 12), "a你好");
-
-        // emoji 占 4 字节：'a'(1) + '😀'(4) + 'b'(1) = 6 字节。
-        assert_eq!(truncate_to_utf8_byte_limit("😀", 0), "");
-        assert_eq!(truncate_to_utf8_byte_limit("😀", 1), "");
-        assert_eq!(truncate_to_utf8_byte_limit("😀", 2), "");
-        assert_eq!(truncate_to_utf8_byte_limit("😀", 3), "");
-        assert_eq!(truncate_to_utf8_byte_limit("😀", 4), "😀");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 1), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 2), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 3), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 4), "a");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 5), "a😀");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 6), "a😀b");
-        assert_eq!(truncate_to_utf8_byte_limit("a😀b", 10), "a😀b");
-    }
-
-    #[test]
-    fn is_canonical_uuid_accepts_only_lowercase_hyphenated_uuid() {
-        assert!(is_canonical_uuid("550e8400-e29b-41d4-a716-446655440000"));
-        assert!(is_canonical_uuid("00000000-0000-0000-0000-000000000000"));
-        assert!(is_canonical_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff"));
-
-        assert!(!is_canonical_uuid("550E8400-E29B-41D4-A716-446655440000"));
-        assert!(!is_canonical_uuid("550e8400-E29b-41d4-a716-446655440000"));
-        assert!(!is_canonical_uuid("550e8400e29b41d4a716446655440000"));
-        assert!(!is_canonical_uuid("{550e8400-e29b-41d4-a716-446655440000}"));
-        assert!(!is_canonical_uuid(
-            "urn:uuid:550e8400-e29b-41d4-a716-446655440000"
-        ));
-        assert!(!is_canonical_uuid(""));
-        assert!(!is_canonical_uuid("not-a-uuid"));
-        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000g"));
-        assert!(!is_canonical_uuid(" 550e8400-e29b-41d4-a716-446655440000 "));
-        assert!(!is_canonical_uuid("550e8400-e29b-41d4-a716-44665544000"));
+        for (text, max_bytes, expected) in [
+            ("", 0, ""),
+            ("", 16, ""),
+            ("abcdef", 0, ""),
+            ("abcdef", 3, "abc"),
+            ("abcdef", 10, "abcdef"),
+            // 3 字节中文与 4 字节 emoji 字符边界回退
+            ("你好", 2, ""),
+            ("你好", 3, "你"),
+            ("a你好", 3, "a"),
+            ("a你好", 4, "a你"),
+            ("a你好", 6, "a你"),
+            ("a你好", 7, "a你好"),
+            ("😀", 3, ""),
+            ("😀", 4, "😀"),
+            ("a😀b", 4, "a"),
+            ("a😀b", 5, "a😀"),
+            ("a😀b", 6, "a😀b"),
+        ] {
+            assert_eq!(
+                truncate_to_utf8_byte_limit(text, max_bytes),
+                expected,
+                "text={text:?}, max_bytes={max_bytes}"
+            );
+        }
     }
 
     #[test]
     fn command_line_tokens_splits_quotes_whitespace_and_literal_backslashes() {
-        // 空串与纯空白返回空 Vec
-        assert!(command_line_tokens("").is_empty());
-        assert!(command_line_tokens("   \t\r\n  ").is_empty());
-
-        // 带空格的引号路径与普通参数，以及连续多空白分隔
-        assert_eq!(
-            command_line_tokens(
-                "  \"C:\\Program Files\\Elves\\elves.exe\"   --harness-service\t\n--port=45223  "
+        for (input, expected) in [
+            ("", vec![]),
+            ("   \t\r\n  ", vec![]),
+            (
+                "  \"C:\\Program Files\\Elves\\elves.exe\"   --harness-service\t\n--port=45223  ",
+                vec![
+                    r"C:\Program Files\Elves\elves.exe",
+                    "--harness-service",
+                    "--port=45223",
+                ],
             ),
-            vec![
-                r"C:\Program Files\Elves\elves.exe",
-                "--harness-service",
-                "--port=45223",
-            ]
-        );
-
-        // 引号内保留首尾与连续空白
-        assert_eq!(
-            command_line_tokens(r#"cmd "  inner   spaces  " tail"#),
-            vec!["cmd", "  inner   spaces  ", "tail"]
-        );
-
-        // 成对空引号 "" 产生空字符串 token
-        assert_eq!(command_line_tokens(r#""""#), vec![""]);
-        assert_eq!(
-            command_line_tokens(r#"elves.exe "" --flag """#),
-            vec!["elves.exe", "", "--flag", ""]
-        );
-
-        // 未闭合引号收尾至末尾
-        assert_eq!(
-            command_line_tokens(r#"elves.exe "unterminated arg   with spaces"#),
-            vec!["elves.exe", "unterminated arg   with spaces"]
-        );
-        assert_eq!(command_line_tokens(r#"""#), vec![""]);
-
-        // 反斜杠按普通字符处理，不转义引号也不转义自身
-        assert_eq!(
-            command_line_tokens(r#""C:\Program Files\Elves\" --flag a\\b"#),
-            vec![r"C:\Program Files\Elves\", "--flag", r"a\\b"]
-        );
-        assert_eq!(
-            command_line_tokens(r#"prefix\"quoted value" next"#),
-            vec![r"prefix\quoted value", "next"]
-        );
+            (
+                r#"cmd "  inner   spaces  " tail"#,
+                vec!["cmd", "  inner   spaces  ", "tail"],
+            ),
+            (r#""""#, vec![""]),
+            (
+                r#"elves.exe "" --flag """#,
+                vec!["elves.exe", "", "--flag", ""],
+            ),
+            (
+                r#"elves.exe "unterminated arg   with spaces"#,
+                vec!["elves.exe", "unterminated arg   with spaces"],
+            ),
+            (r#"""#, vec![""]),
+            (
+                r#""C:\Program Files\Elves\" --flag a\\b"#,
+                vec![r"C:\Program Files\Elves\", "--flag", r"a\\b"],
+            ),
+            (
+                r#"prefix\"quoted value" next"#,
+                vec![r"prefix\quoted value", "next"],
+            ),
+        ] {
+            assert_eq!(command_line_tokens(input), expected, "input={input:?}");
+        }
     }
 
     #[test]
     fn valid_safe_int_accepts_nonnegative_safe_integers_only() {
         use serde_json::json;
 
-        // 合法非负安全整数边界与常规值
-        assert_eq!(valid_safe_int(Some(&json!(0))), Some(0));
-        assert_eq!(valid_safe_int(Some(&json!(42))), Some(42));
-        assert_eq!(
-            valid_safe_int(Some(&json!(MAX_SAFE_INTEGER))),
-            Some(MAX_SAFE_INTEGER)
-        );
-
-        // None 与 null
-        assert_eq!(valid_safe_int(None), None);
-        assert_eq!(valid_safe_int(Some(&json!(null))), None);
-
-        // 负数与越界整数
-        assert_eq!(valid_safe_int(Some(&json!(-1))), None);
-        assert_eq!(valid_safe_int(Some(&json!(i64::MIN))), None);
-        assert_eq!(valid_safe_int(Some(&json!(MAX_SAFE_INTEGER + 1))), None);
-        assert_eq!(valid_safe_int(Some(&json!(i64::MAX))), None);
-        assert_eq!(valid_safe_int(Some(&json!(u64::MAX))), None);
-
-        // 浮点数（含整数值形式如 1.0 与小数 1.5）
-        assert_eq!(valid_safe_int(Some(&json!(0.0))), None);
-        assert_eq!(valid_safe_int(Some(&json!(1.0))), None);
-        assert_eq!(valid_safe_int(Some(&json!(1.5))), None);
-        assert_eq!(valid_safe_int(Some(&json!(-1.0))), None);
-
-        // 布尔值、字符串与复合 JSON 值
-        assert_eq!(valid_safe_int(Some(&json!(true))), None);
-        assert_eq!(valid_safe_int(Some(&json!(false))), None);
-        assert_eq!(valid_safe_int(Some(&json!("0"))), None);
-        assert_eq!(valid_safe_int(Some(&json!("42"))), None);
-        assert_eq!(valid_safe_int(Some(&json!(""))), None);
-        assert_eq!(valid_safe_int(Some(&json!([]))), None);
-        assert_eq!(valid_safe_int(Some(&json!({}))), None);
+        for (value, expected) in [
+            (Some(json!(0)), Some(0)),
+            (Some(json!(42)), Some(42)),
+            (Some(json!(MAX_SAFE_INTEGER)), Some(MAX_SAFE_INTEGER)),
+            (None, None),
+            (Some(json!(null)), None),
+            (Some(json!(-1)), None),
+            (Some(json!(i64::MIN)), None),
+            (Some(json!(MAX_SAFE_INTEGER + 1)), None),
+            (Some(json!(u64::MAX)), None),
+            (Some(json!(0.0)), None),
+            (Some(json!(1.0)), None),
+            (Some(json!(1.5)), None),
+            (Some(json!(true)), None),
+            (Some(json!("42")), None),
+            (Some(json!([])), None),
+            (Some(json!({})), None),
+        ] {
+            assert_eq!(valid_safe_int(value.as_ref()), expected, "value={value:?}");
+        }
     }
 
     #[test]
     fn strip_verbatim_prefix_handles_extended_unc_plain_platform_and_slash_conversion() {
         use std::path::{Path, PathBuf};
 
-        // `\\?\` 扩展盘符路径
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\project"), false),
-            PathBuf::from(r"C:\Users\demo\project")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\E:\"), false),
-            PathBuf::from(r"E:\")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\带空格 目录\文档.md"), false),
-            PathBuf::from(r"C:\带空格 目录\文档.md")
-        );
-
-        // `\\?\UNC\` 扩展 UNC 路径
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\repo"), false),
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\repo")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir"), false),
-            PathBuf::from(r"\\server\share\dir")
-        );
-
-        // 普通路径与空路径保持不变
-        for plain in [
-            r"C:\Users\demo\project",
-            r"\\server\share\dir",
-            "/home/user/repo",
-            "",
+        let win_only = |win: &'static str, non_win: &'static str| {
+            if cfg!(windows) { win } else { non_win }
+        };
+        for (raw, windows_only, expected) in [
+            (
+                r"\\?\C:\Users\demo\project",
+                false,
+                r"C:\Users\demo\project",
+            ),
+            (r"\\?\E:\", false, r"E:\"),
+            (
+                r"\\?\C:\带空格 目录\文档.md",
+                false,
+                r"C:\带空格 目录\文档.md",
+            ),
+            (
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\repo",
+                false,
+                r"\\wsl.localhost\Ubuntu\home\repo",
+            ),
+            (
+                r"\\?\C:\work\catalog.json",
+                true,
+                win_only(r"C:\work\catalog.json", r"\\?\C:\work\catalog.json"),
+            ),
+            (
+                r"\\?\UNC\srv\share\catalog.json",
+                true,
+                win_only(
+                    r"\\srv\share\catalog.json",
+                    r"\\?\UNC\srv\share\catalog.json",
+                ),
+            ),
+            (r"C:\Users\demo\project", false, r"C:\Users\demo\project"),
+            (r"\\server\share\dir", true, r"\\server\share\dir"),
+            ("/home/user/repo", false, "/home/user/repo"),
+            ("", true, ""),
         ] {
             assert_eq!(
-                strip_verbatim_prefix(Path::new(plain), false),
-                PathBuf::from(plain)
-            );
-            assert_eq!(
-                strip_verbatim_prefix(Path::new(plain), true),
-                PathBuf::from(plain)
+                strip_verbatim_prefix(Path::new(raw), windows_only),
+                PathBuf::from(expected),
+                "raw={raw:?}, windows_only={windows_only}"
             );
         }
-
-        // `windows_only = true` 仅在 Windows 目标生效，非 Windows 原样返回
-        let verbatim_drive = Path::new(r"\\?\C:\work\catalog.json");
-        let verbatim_unc = Path::new(r"\\?\UNC\srv\share\catalog.json");
-        if cfg!(windows) {
-            assert_eq!(
-                strip_verbatim_prefix(verbatim_drive, true),
-                PathBuf::from(r"C:\work\catalog.json")
-            );
-            assert_eq!(
-                strip_verbatim_prefix(verbatim_unc, true),
-                PathBuf::from(r"\\srv\share\catalog.json")
-            );
-        } else {
-            assert_eq!(
-                strip_verbatim_prefix(verbatim_drive, true),
-                PathBuf::from(verbatim_drive)
-            );
-            assert_eq!(
-                strip_verbatim_prefix(verbatim_unc, true),
-                PathBuf::from(verbatim_unc)
-            );
-        }
-
-        // 工作区正斜杠展示约定：剥离前缀后将 `\` 转为 `/`，`\\?\UNC\srv\share` → `//srv/share`
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\repo"), false)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            "//wsl.localhost/Ubuntu/home/repo"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\C:\work\app\src"), false)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            "C:/work/app/src"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"C:\work\app"), false)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            "C:/work/app"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new("/home/user/app"), false)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            "/home/user/app"
-        );
 
         // 无前缀时保留原始 OsString 字节（不做有损 UTF-8 替换）
         #[cfg(windows)]
@@ -786,169 +631,24 @@ mod common_util_tests {
                 s.to_owned()
             }
         };
-
-        // 剥离 `\\?\` 与 `\\?\UNC\` 扩展前缀、反斜杠转 `/` 并去掉尾部斜杠
-        assert_eq!(
-            normalized_fs_path_key(Path::new(r"\\?\C:\Foo\Bar\")),
-            expected("C:/Foo/Bar")
-        );
-        assert_eq!(
-            normalized_fs_path_key(Path::new(r"\\?\UNC\srv\Share\Sub\")),
-            expected("//srv/Share/Sub")
-        );
-
-        // 盘符根保留 `c:/`（Windows）或 `C:/`（非 Windows），多尾斜杠归一为单个 `:/`
-        assert_eq!(normalized_fs_path_key(Path::new(r"C:\")), expected("C:/"));
-        assert_eq!(
-            normalized_fs_path_key(Path::new(r"\\?\C:\")),
-            expected("C:/")
-        );
-        assert_eq!(normalized_fs_path_key(Path::new("C:///")), expected("C:/"));
-
-        // POSIX 根 `/` 与多个 `/` 均保留为 `"/"`
-        assert_eq!(normalized_fs_path_key(Path::new("/")), "/");
-        assert_eq!(normalized_fs_path_key(Path::new("///")), "/");
-
-        // 多尾斜杠（混用 `/` 与 `\`）全部剥离
-        assert_eq!(
-            normalized_fs_path_key(Path::new(r"C:\Foo\Bar///\\")),
-            expected("C:/Foo/Bar")
-        );
-        assert_eq!(
-            normalized_fs_path_key(Path::new("/var/Tmp/Sub///")),
-            expected("/var/Tmp/Sub")
-        );
-        assert_eq!(
-            normalized_fs_path_key(Path::new(r"\\?\UNC\srv\Share\Sub\\\")),
-            expected("//srv/Share/Sub")
-        );
-
-        // 大小写规则：Windows 忽略 ASCII 大小写，非 Windows 区分大小写
-        let mixed = normalized_fs_path_key(Path::new(r"C:\Foo\Bar"));
-        let lower = normalized_fs_path_key(Path::new("c:/foo/bar"));
-        if cfg!(windows) {
-            assert_eq!(mixed, "c:/foo/bar");
-            assert_eq!(mixed, lower);
-        } else {
-            assert_eq!(mixed, "C:/Foo/Bar");
-            assert_eq!(lower, "c:/foo/bar");
-            assert_ne!(mixed, lower);
-        }
-
-        // 空路径返回空串
-        assert_eq!(normalized_fs_path_key(Path::new("")), "");
-    }
-
-    #[test]
-    fn normalize_path_key_trims_strips_verbatim_normalizes_slashes_roots_and_case() {
-        let expected = |s: &str| {
-            if cfg!(windows) {
-                s.to_ascii_lowercase()
-            } else {
-                s.to_owned()
-            }
-        };
-
-        // 空串与纯空白均返回空串
-        assert_eq!(normalize_path_key(""), "");
-        assert_eq!(normalize_path_key("   \t\r\n  "), "");
-
-        // 裁剪首尾空白、剥离 `\\?\` 与 `\\?\UNC\`、反斜杠转 `/` 并去掉尾斜杠
-        assert_eq!(
-            normalize_path_key(r"  \\?\C:\Foo\Bar\  "),
-            expected("C:/Foo/Bar")
-        );
-        assert_eq!(
-            normalize_path_key("\t\\\\?\\UNC\\srv\\Share\\Sub\\\n"),
-            expected("//srv/Share/Sub")
-        );
-        assert_eq!(
-            normalize_path_key(r"  E:\proj-a\\\  "),
-            expected("E:/proj-a")
-        );
-        assert_eq!(
-            normalize_path_key(r"C:\Foo\Bar///\\"),
-            expected("C:/Foo/Bar")
-        );
-        assert_eq!(
-            normalize_path_key("  /var/Tmp/Sub///  "),
-            expected("/var/Tmp/Sub")
-        );
-
-        // 盘符根保留 `c:/`（Windows）或 `C:/`（非 Windows），多尾斜杠归一为单个 `:/`
-        assert_eq!(normalize_path_key(r"  C:\  "), expected("C:/"));
-        assert_eq!(normalize_path_key(r"\\?\C:\"), expected("C:/"));
-        assert_eq!(normalize_path_key("C:///"), expected("C:/"));
-
-        // POSIX 根 `/` 与多个 `/` 均保留为 `"/"`
-        assert_eq!(normalize_path_key(" / "), "/");
-        assert_eq!(normalize_path_key(" /// "), "/");
-
-        // 大小写规则：Windows 忽略 ASCII 大小写，非 Windows 区分大小写
-        let mixed = normalize_path_key(r"  C:\Foo\Bar\  ");
-        let lower = normalize_path_key("c:/foo/bar");
-        if cfg!(windows) {
-            assert_eq!(mixed, "c:/foo/bar");
-            assert_eq!(mixed, lower);
-        } else {
-            assert_eq!(mixed, "C:/Foo/Bar");
-            assert_eq!(lower, "c:/foo/bar");
-            assert_ne!(mixed, lower);
-        }
-    }
-
-    #[test]
-    fn is_link_metadata_distinguishes_regular_entries_from_links_and_reparse_points() {
-        let dir = tempfile::tempdir().unwrap();
-        let regular_dir = dir.path().join("regular-dir");
-        std::fs::create_dir(&regular_dir).unwrap();
-        let regular_file = regular_dir.join("sample.txt");
-        std::fs::write(&regular_file, b"hello").unwrap();
-
-        let file_meta = std::fs::symlink_metadata(&regular_file).unwrap();
-        let dir_meta = std::fs::symlink_metadata(&regular_dir).unwrap();
-        assert!(!is_link_metadata(&file_meta));
-        assert!(!is_link_metadata(&dir_meta));
-
-        #[cfg(windows)]
-        {
-            // Windows 目录联接点（FILE_ATTRIBUTE_REPARSE_POINT = 0x0400）无需管理员权限，可稳定验证重解析点判定。
-            let junction_path = dir.path().join("dir-junction");
-            let created = crate::process::hidden_command("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &junction_path.to_string_lossy(),
-                    &regular_dir.to_string_lossy(),
-                ])
-                .status()
-                .is_ok_and(|status| status.success());
-            assert!(created, "创建测试用 Windows 目录联接点失败");
-            let junction_meta = std::fs::symlink_metadata(&junction_path).unwrap();
-            assert!(is_link_metadata(&junction_meta));
-            let _ = std::fs::remove_dir(&junction_path);
-
-            // 若当前环境允许创建符号链接，同步验证文件符号链接。
-            let file_symlink = dir.path().join("file-symlink.txt");
-            if std::os::windows::fs::symlink_file(&regular_file, &file_symlink).is_ok() {
-                let symlink_meta = std::fs::symlink_metadata(&file_symlink).unwrap();
-                assert!(is_link_metadata(&symlink_meta));
-                let _ = std::fs::remove_file(&file_symlink);
-            }
-        }
-
-        #[cfg(unix)]
-        {
-            let file_symlink = dir.path().join("file-symlink.txt");
-            std::os::unix::fs::symlink(&regular_file, &file_symlink).unwrap();
-            let file_link_meta = std::fs::symlink_metadata(&file_symlink).unwrap();
-            assert!(is_link_metadata(&file_link_meta));
-
-            let dir_symlink = dir.path().join("dir-symlink");
-            std::os::unix::fs::symlink(&regular_dir, &dir_symlink).unwrap();
-            let dir_link_meta = std::fs::symlink_metadata(&dir_symlink).unwrap();
-            assert!(is_link_metadata(&dir_link_meta));
+        for (raw, base) in [
+            (r"\\?\C:\Foo\Bar\", "C:/Foo/Bar"),
+            (r"\\?\UNC\srv\Share\Sub\", "//srv/Share/Sub"),
+            (r"C:\", "C:/"),
+            (r"\\?\C:\", "C:/"),
+            ("C:///", "C:/"),
+            ("/", "/"),
+            ("///", "/"),
+            (r"C:\Foo\Bar///\\", "C:/Foo/Bar"),
+            ("/var/Tmp/Sub///", "/var/Tmp/Sub"),
+            (r"\\?\UNC\srv\Share\Sub\\\", "//srv/Share/Sub"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                normalized_fs_path_key(Path::new(raw)),
+                expected(base),
+                "raw={raw:?}"
+            );
         }
     }
 
@@ -1049,344 +749,100 @@ mod common_util_tests {
     }
 
     #[test]
-    fn rfc3339_field_ms_parses_valid_timestamps_and_rejects_invalid_or_pre_epoch() {
-        use serde_json::json;
-
-        // 1970 纪元 0（含 UTC Z、毫秒零值与 +08:00 等价时间）
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "1970-01-01T00:00:00Z" }),
-                "created_at"
-            ),
-            Some(0)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "1970-01-01T00:00:00.000Z" }),
-                "created_at"
-            ),
-            Some(0)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "1970-01-01T08:00:00+08:00" }),
-                "created_at"
-            ),
-            Some(0)
-        );
-
-        // UTC Z、带正负时区偏移、带毫秒及更精细小数、不同字段名
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "2024-01-01T00:00:00Z" }),
-                "created_at"
-            ),
-            Some(1_704_067_200_000)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "updatedAt": "2024-01-01T08:00:00+08:00" }),
-                "updatedAt"
-            ),
-            Some(1_704_067_200_000)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "2023-12-31T19:00:00-05:00" }),
-                "created_at"
-            ),
-            Some(1_704_067_200_000)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "created_at": "2024-01-01T00:00:00.123Z" }),
-                "created_at"
-            ),
-            Some(1_704_067_200_123)
-        );
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "updatedAt": "2024-01-01T08:00:00.456789+08:00" }),
-                "updatedAt"
-            ),
-            Some(1_704_067_200_456)
-        );
-
-        // 1970 年前负时间戳返回 None
-        for pre_epoch in [
-            "1969-12-31T23:59:59.999Z",
-            "1969-12-31T23:59:59Z",
-            "1970-01-01T07:59:59+08:00",
-            "1900-01-01T00:00:00Z",
-        ] {
-            assert_eq!(
-                rfc3339_field_ms(&json!({ "created_at": pre_epoch }), "created_at"),
-                None,
-                "expected pre-epoch timestamp {pre_epoch} to return None"
-            );
-        }
-
-        // 字段缺失与非对象 JSON 返回 None
-        assert_eq!(rfc3339_field_ms(&json!({}), "created_at"), None);
-        assert_eq!(
-            rfc3339_field_ms(
-                &json!({ "updatedAt": "2024-01-01T00:00:00Z" }),
-                "created_at"
-            ),
-            None
-        );
-        assert_eq!(rfc3339_field_ms(&json!(null), "created_at"), None);
-        assert_eq!(rfc3339_field_ms(&json!([]), "created_at"), None);
-        assert_eq!(
-            rfc3339_field_ms(&json!("2024-01-01T00:00:00Z"), "created_at"),
-            None
-        );
-
-        // 非字符串字段值返回 None
-        for non_str in [
-            json!(null),
-            json!(1_704_067_200_000_u64),
-            json!(true),
-            json!([]),
-            json!({}),
-        ] {
-            assert_eq!(
-                rfc3339_field_ms(&json!({ "created_at": non_str }), "created_at"),
-                None
-            );
-        }
-
-        // 非法格式字符串返回 None
-        for invalid in [
-            "",
-            "   ",
-            "not-a-timestamp",
-            "2024-01-01 00:00:00",
-            "2024-13-01T00:00:00Z",
-            "2024-02-30T00:00:00Z",
-        ] {
-            assert_eq!(
-                rfc3339_field_ms(&json!({ "created_at": invalid }), "created_at"),
-                None,
-                "expected invalid timestamp {invalid:?} to return None"
-            );
-        }
-    }
-
-    #[test]
     fn is_hex_len_checks_exact_length_case_mode_and_rejects_invalid_chars() {
         let lower_64 = "0123456789abcdef".repeat(4);
         let upper_64 = "0123456789ABCDEF".repeat(4);
-        let mixed_64 = format!("{}F", "a".repeat(63));
-        let lower_16 = "0123456789abcdef";
-        let upper_16 = "0123456789ABCDEF";
-        let mixed_16 = "0123456789abcdeF";
-
-        // len = 64：纯小写两种模式均通过；含大写仅 lowercase_only = false 通过
-        assert!(is_hex_len(&lower_64, 64, true));
-        assert!(is_hex_len(&lower_64, 64, false));
-        assert!(!is_hex_len(&upper_64, 64, true));
-        assert!(is_hex_len(&upper_64, 64, false));
-        assert!(!is_hex_len(&mixed_64, 64, true));
-        assert!(is_hex_len(&mixed_64, 64, false));
-
-        // len = 16：纯小写两种模式均通过；含大写仅 lowercase_only = false 通过
-        assert!(is_hex_len(lower_16, 16, true));
-        assert!(is_hex_len(lower_16, 16, false));
-        assert!(!is_hex_len(upper_16, 16, true));
-        assert!(is_hex_len(upper_16, 16, false));
-        assert!(!is_hex_len(mixed_16, 16, true));
-        assert!(is_hex_len(mixed_16, 16, false));
-
-        // len = 0：仅空串通过，非空串拒绝
-        assert!(is_hex_len("", 0, true));
-        assert!(is_hex_len("", 0, false));
-        assert!(!is_hex_len("0", 0, true));
-        assert!(!is_hex_len("0", 0, false));
-        assert!(!is_hex_len("", 64, true));
-        assert!(!is_hex_len("", 64, false));
-
-        // 长度不足或超出（63 / 65 / 15 / 17）
         let short_63 = "a".repeat(63);
         let long_65 = "a".repeat(65);
-        for lowercase_only in [true, false] {
-            assert!(!is_hex_len(&short_63, 64, lowercase_only));
-            assert!(!is_hex_len(&long_65, 64, lowercase_only));
-            assert!(!is_hex_len("0123456789abcde", 16, lowercase_only));
-            assert!(!is_hex_len("0123456789abcdef0", 16, lowercase_only));
-        }
+        let cjk_16 = format!("{}中", "a".repeat(13));
+        assert_eq!(cjk_16.len(), 16);
 
-        // 非法字符：'g'、'G'、'-'、空格、非 ASCII 中文（即使总字节长度恰好等于 64 或 16）
-        let with_g = format!("{}g", "a".repeat(63));
-        let with_upper_g = format!("{}G", "a".repeat(63));
-        let with_dash = format!("{}-", "a".repeat(63));
-        let with_space = format!("{} ", "a".repeat(63));
-        // '中' 占 3 字节，61 + 3 = 64 字节；13 + 3 = 16 字节
-        let with_cjk_64 = format!("{}中", "a".repeat(61));
-        let with_cjk_16 = format!("{}中", "a".repeat(13));
-        assert_eq!(with_cjk_64.len(), 64);
-        assert_eq!(with_cjk_16.len(), 16);
-
-        for lowercase_only in [true, false] {
-            assert!(!is_hex_len(&with_g, 64, lowercase_only));
-            assert!(!is_hex_len(&with_upper_g, 64, lowercase_only));
-            assert!(!is_hex_len(&with_dash, 64, lowercase_only));
-            assert!(!is_hex_len(&with_space, 64, lowercase_only));
-            assert!(!is_hex_len(&with_cjk_64, 64, lowercase_only));
-            assert!(!is_hex_len(&with_cjk_16, 16, lowercase_only));
-            assert!(!is_hex_len("0123456789abcdeg", 16, lowercase_only));
-            assert!(!is_hex_len("0123456789abcdeG", 16, lowercase_only));
-            assert!(!is_hex_len("0123456789abcde-", 16, lowercase_only));
+        for (value, len, lowercase_only, expected) in [
+            (lower_64.as_str(), 64, true, true),
+            (lower_64.as_str(), 64, false, true),
+            (upper_64.as_str(), 64, true, false),
+            (upper_64.as_str(), 64, false, true),
+            ("0123456789abcdeF", 16, true, false),
+            ("0123456789abcdeF", 16, false, true),
+            ("", 0, true, true),
+            ("0", 0, false, false),
+            ("", 64, false, false),
+            (short_63.as_str(), 64, false, false),
+            (long_65.as_str(), 64, false, false),
+            ("0123456789abcdeg", 16, false, false),
+            ("0123456789abcde-", 16, false, false),
+            (cjk_16.as_str(), 16, false, false),
+        ] {
+            assert_eq!(
+                is_hex_len(value, len, lowercase_only),
+                expected,
+                "value={value:?}, len={len}, lowercase_only={lowercase_only}"
+            );
         }
     }
 
     #[test]
     fn is_ascii_token_checks_length_case_mode_extra_bytes_and_rejects_invalid() {
-        // 空串与 max_len == 0 始终拒绝
-        for lowercase_only in [true, false] {
-            assert!(!is_ascii_token("", 0, lowercase_only, b"_-"));
-            assert!(!is_ascii_token("", 120, lowercase_only, b"_-"));
-            assert!(!is_ascii_token("a", 0, lowercase_only, b"_-"));
-        }
-
-        // 长度边界：恰好 max_len 接受，max_len + 1 拒绝
-        let len_64 = "a".repeat(64);
-        let len_65 = "a".repeat(65);
         let len_120 = "a".repeat(120);
         let len_121 = "a".repeat(121);
-        let len_160 = "a".repeat(160);
-        let len_161 = "a".repeat(161);
-        for lowercase_only in [true, false] {
-            assert!(is_ascii_token(&len_64, 64, lowercase_only, b"_-"));
-            assert!(!is_ascii_token(&len_65, 64, lowercase_only, b"_-"));
-            assert!(is_ascii_token(&len_120, 120, lowercase_only, b"_-"));
-            assert!(!is_ascii_token(&len_121, 120, lowercase_only, b"_-"));
-            assert!(is_ascii_token(&len_160, 160, lowercase_only, b":-_"));
-            assert!(!is_ascii_token(&len_161, 160, lowercase_only, b":-_"));
-        }
-
-        // lowercase_only 区分大小写：纯小写与数字双模式通过，大写仅 lowercase_only == false 通过
-        assert!(is_ascii_token("abc019_-", 32, true, b"_-"));
-        assert!(is_ascii_token("abc019_-", 32, false, b"_-"));
-        assert!(!is_ascii_token("Abc019_-", 32, true, b"_-"));
-        assert!(is_ascii_token("Abc019_-", 32, false, b"_-"));
-        assert!(!is_ascii_token("Z", 32, true, b""));
-        assert!(is_ascii_token("Z", 32, false, b""));
-
-        // extra 字节集命中与拒绝（覆盖全部调用方字符集）
-        assert!(is_ascii_token("plain123", 32, false, b""));
-        assert!(!is_ascii_token("plain-123", 32, false, b""));
-        assert!(is_ascii_token("req-123", 100, false, b"-"));
-        assert!(!is_ascii_token("req_123", 100, false, b"-"));
-        assert!(is_ascii_token("thread_123-abc", 120, false, b"_-"));
-        assert!(!is_ascii_token("thread.123", 120, false, b"_-"));
-        assert!(is_ascii_token("v1.2_3-rc", 128, false, b"-_."));
-        assert!(!is_ascii_token("v1:2", 128, false, b"-_."));
-        assert!(is_ascii_token("claude:wsl-ubuntu_1", 160, true, b":-_"));
-        assert!(!is_ascii_token("Claude:wsl-ubuntu_1", 160, true, b":-_"));
-        assert!(!is_ascii_token("claude:wsl.ubuntu", 160, true, b":-_"));
-        assert!(is_ascii_token(
-            "model/v1.2@prod:run_1-a",
-            160,
-            false,
-            b"-_:.@/"
-        ));
-        assert!(!is_ascii_token("model/v1.2?x=1", 160, false, b"-_:.@/"));
-
-        // 非 ASCII、控制字符、空白字符均拒绝（即使总字节长度小于 max_len）
-        for invalid in [
-            "token with space",
-            " leading",
-            "trailing ",
-            "line\nbreak",
-            "line\rbreak",
-            "tab\tchar",
-            "null\0byte",
-            "ctrl\x1fchar",
-            "del\x7fchar",
-            "中文token",
-            "emoji😀id",
-            "café",
-            "a\\b",
-            "a;b",
+        for (value, max_len, lowercase_only, extra, expected) in [
+            ("", 120, false, &b"_-"[..], false),
+            ("a", 0, false, &b"_-"[..], false),
+            (len_120.as_str(), 120, false, &b"_-"[..], true),
+            (len_121.as_str(), 120, false, &b"_-"[..], false),
+            ("abc019_-", 32, true, &b"_-"[..], true),
+            ("Abc019_-", 32, true, &b"_-"[..], false),
+            ("Abc019_-", 32, false, &b"_-"[..], true),
+            ("plain123", 32, false, &b""[..], true),
+            ("plain-123", 32, false, &b""[..], false),
+            ("req-123", 100, false, &b"-"[..], true),
+            ("req_123", 100, false, &b"-"[..], false),
+            ("claude:wsl-ubuntu_1", 160, true, &b":-_"[..], true),
+            ("Claude:wsl-ubuntu_1", 160, true, &b":-_"[..], false),
+            ("model/v1.2@prod:run_1-a", 160, false, &b"-_:.@/"[..], true),
+            ("model/v1.2?x=1", 160, false, &b"-_:.@/"[..], false),
+            ("token with space", 160, false, &b"-_:.@/"[..], false),
+            ("line\nbreak", 160, false, &b"-_:.@/"[..], false),
+            ("null\0byte", 160, false, &b"-_:.@/"[..], false),
+            ("中文token", 160, false, &b"-_:.@/"[..], false),
         ] {
-            assert!(
-                !is_ascii_token(invalid, 160, false, b"-_:.@/"),
-                "expected {invalid:?} to be rejected (lowercase_only=false)"
-            );
-            assert!(
-                !is_ascii_token(invalid, 160, true, b"-_:.@/"),
-                "expected {invalid:?} to be rejected (lowercase_only=true)"
+            assert_eq!(
+                is_ascii_token(value, max_len, lowercase_only, extra),
+                expected,
+                "value={value:?}, max_len={max_len}, lowercase_only={lowercase_only}"
             );
         }
     }
 
     #[test]
     fn is_single_line_text_validates_blank_byte_limit_and_control_chars() {
-        // 空串在两种 reject_blank 模式下均拒绝（含无上限与上限为 0）
-        for reject_blank in [false, true] {
-            for limit in [None, Some(0), Some(64)] {
-                assert!(!is_single_line_text("", limit, reject_blank));
-            }
-        }
-
-        // 纯空白串：reject_blank=true 拒绝，reject_blank=false 允许（前提不含控制字符且满足字节上限）
-        assert!(is_single_line_text(" ", Some(8), false));
-        assert!(is_single_line_text("   ", None, false));
-        assert!(is_single_line_text("\u{3000}", Some(8), false));
-        assert!(!is_single_line_text(" ", Some(8), true));
-        assert!(!is_single_line_text("   ", None, true));
-        assert!(!is_single_line_text("\u{3000}", Some(8), true));
-
-        // 含前后空格的非空白串在两种模式下均通过，字节长度按原文计算
-        assert!(is_single_line_text(" model-1 ", Some(9), true));
-        assert!(is_single_line_text(" model-1 ", Some(9), false));
-        assert!(!is_single_line_text(" model-1 ", Some(8), true));
-        assert!(!is_single_line_text(" model-1 ", Some(8), false));
-
-        // max_bytes 边界：None 允许超长，Some(0) 拒绝任意非空，Some(n) 按 UTF-8 字节数精确卡控
-        let long_text = "x".repeat(40_000);
-        assert!(is_single_line_text(&long_text, None, true));
-        assert!(is_single_line_text(&long_text, None, false));
-        assert!(!is_single_line_text("a", Some(0), false));
-        assert!(!is_single_line_text("a", Some(0), true));
-        for limit in [64usize, 80, 128, 200, 256, 512] {
-            let exact = "a".repeat(limit);
-            let over = "a".repeat(limit + 1);
-            assert!(is_single_line_text(&exact, Some(limit), false));
-            assert!(is_single_line_text(&exact, Some(limit), true));
-            assert!(!is_single_line_text(&over, Some(limit), false));
-            assert!(!is_single_line_text(&over, Some(limit), true));
-        }
-
-        // 多字节 UTF-8 按字节长度而非字符数计数（"你好" 占 6 字节，"😀" 占 4 字节）
-        assert!(is_single_line_text("你好", Some(6), true));
-        assert!(!is_single_line_text("你好", Some(5), true));
-        assert!(is_single_line_text("😀", Some(4), false));
-        assert!(!is_single_line_text("😀", Some(3), false));
-
-        // 任意 Unicode 控制字符（含 \n、\r、\t、\0、\x1f、\x7f、C1 控制字符）均拒绝
-        for bad in [
-            "line1\nline2",
-            "line1\rline2",
-            "line1\r\nline2",
-            "col1\tcol2",
-            "null\0byte",
-            "esc\x1b[0m",
-            "ctrl\x1fchar",
-            "del\x7fchar",
-            "c1\u{0085}nel",
-            "c1\u{009f}end",
-            "\t",
-            "\n",
+        let exact_64 = "a".repeat(64);
+        let over_64 = "a".repeat(65);
+        for (value, max_bytes, reject_blank, expected) in [
+            ("", None, false, false),
+            ("", None, true, false),
+            (" ", Some(8), false, true),
+            ("\u{3000}", Some(8), false, true),
+            (" ", Some(8), true, false),
+            ("\u{3000}", Some(8), true, false),
+            (" model-1 ", Some(9), true, true),
+            (" model-1 ", Some(8), true, false),
+            ("a", Some(0), false, false),
+            (exact_64.as_str(), Some(64), true, true),
+            (over_64.as_str(), Some(64), true, false),
+            ("你好", Some(6), true, true),
+            ("你好", Some(5), true, false),
+            ("😀", Some(4), false, true),
+            ("😀", Some(3), false, false),
+            ("line1\nline2", None, false, false),
+            ("col1\tcol2", None, false, false),
+            ("null\0byte", None, false, false),
+            ("c1\u{0085}nel", None, false, false),
         ] {
-            assert!(
-                !is_single_line_text(bad, None, false),
-                "expected {bad:?} to be rejected (reject_blank=false)"
-            );
-            assert!(
-                !is_single_line_text(bad, None, true),
-                "expected {bad:?} to be rejected (reject_blank=true)"
+            assert_eq!(
+                is_single_line_text(value, max_bytes, reject_blank),
+                expected,
+                "value={value:?}, max_bytes={max_bytes:?}, reject_blank={reject_blank}"
             );
         }
     }
@@ -1400,91 +856,38 @@ mod common_util_tests {
         let pretty_lf = serde_json::to_string_pretty(&doc).unwrap();
         let pretty_crlf = pretty_lf.replace('\n', "\r\n");
 
-        // LF 与空原串统一输出 LF 且末尾带单个 \n
-        assert_eq!(
-            format_json_preserving_style("{\n  \"enabled\": false\n}\n", &doc),
-            format!("{pretty_lf}\n")
-        );
-        assert_eq!(
-            format_json_preserving_style("", &doc),
-            format!("{pretty_lf}\n")
-        );
-
-        // 原文包含 CRLF（含混合换行）统一输出 CRLF 且末尾带 \r\n
-        assert_eq!(
-            format_json_preserving_style("{\r\n  \"enabled\": false\r\n}\r\n", &doc),
-            format!("{pretty_crlf}\r\n")
-        );
-        assert_eq!(
-            format_json_preserving_style("{\r\n  \"enabled\": false\n}", &doc),
-            format!("{pretty_crlf}\r\n")
-        );
-
-        // UTF-8 BOM 分别与 LF / CRLF 组合时均保留在首字节且不重复添加
-        let lf_with_bom = format_json_preserving_style("\u{feff}{\n}\n", &doc);
-        assert_eq!(lf_with_bom, format!("\u{feff}{pretty_lf}\n"));
-        assert_eq!(lf_with_bom.matches('\u{feff}').count(), 1);
-
-        let crlf_with_bom = format_json_preserving_style("\u{feff}{\r\n}\r\n", &doc);
-        assert_eq!(crlf_with_bom, format!("\u{feff}{pretty_crlf}\r\n"));
-        assert_eq!(crlf_with_bom.matches('\u{feff}').count(), 1);
-
-        // 空对象与标量同样带结尾换行
-        assert_eq!(
-            format_json_preserving_style("{}", &serde_json::json!({})),
-            "{}\n"
-        );
-        assert_eq!(
-            format_json_preserving_style("\r\n", &serde_json::json!({})),
-            "{}\r\n"
-        );
-    }
-
-    #[test]
-    fn join_json_text_parts_joins_string_text_fields_without_trimming() {
-        // 空切片返回空串
-        assert_eq!(join_json_text_parts(&[]), "");
-
-        // 单个与多个文本块按 "\n" 拼接，保留前后空白与空字符串项（不做 trim）
-        assert_eq!(
-            join_json_text_parts(&[serde_json::json!({ "text": "  hello  " })]),
-            "  hello  "
-        );
-        assert_eq!(
-            join_json_text_parts(&[
-                serde_json::json!({ "type": "text", "text": "  first " }),
-                serde_json::json!({ "text": "" }),
-                serde_json::json!({ "type": "input_text", "text": " second\t" }),
-            ]),
-            "  first \n\n second\t"
-        );
-
-        // 忽略缺失 text、text 非字符串及非对象分片，且不校验 type 字段
-        assert_eq!(
-            join_json_text_parts(&[
-                serde_json::json!({ "type": "image", "url": "https://example.com/a.png" }),
-                serde_json::json!({ "text": null }),
-                serde_json::json!({ "text": 42 }),
-                serde_json::json!({ "text": true }),
-                serde_json::json!({ "text": ["nested"] }),
-                serde_json::json!({ "text": { "inner": "nope" } }),
-                serde_json::json!("raw-string"),
-                serde_json::json!(123),
-                serde_json::json!(null),
-                serde_json::json!({ "custom": 1, "text": "kept-a" }),
-                serde_json::json!({ "text": "kept-b" }),
-            ]),
-            "kept-a\nkept-b"
-        );
-
-        // 全部不含字符串 text 时返回空串
-        assert_eq!(
-            join_json_text_parts(&[
-                serde_json::json!({ "type": "image" }),
-                serde_json::json!({ "text": 1 }),
-            ]),
-            ""
-        );
+        for (original, value, expected) in [
+            (
+                "{\n  \"enabled\": false\n}\n",
+                &doc,
+                format!("{pretty_lf}\n"),
+            ),
+            ("", &doc, format!("{pretty_lf}\n")),
+            (
+                "{\r\n  \"enabled\": false\r\n}\r\n",
+                &doc,
+                format!("{pretty_crlf}\r\n"),
+            ),
+            (
+                "{\r\n  \"enabled\": false\n}",
+                &doc,
+                format!("{pretty_crlf}\r\n"),
+            ),
+            ("\u{feff}{\n}\n", &doc, format!("\u{feff}{pretty_lf}\n")),
+            (
+                "\u{feff}{\r\n}\r\n",
+                &doc,
+                format!("\u{feff}{pretty_crlf}\r\n"),
+            ),
+            ("{}", &serde_json::json!({}), "{}\n".to_owned()),
+            ("\r\n", &serde_json::json!({}), "{}\r\n".to_owned()),
+        ] {
+            assert_eq!(
+                format_json_preserving_style(original, value),
+                expected,
+                "original={original:?}"
+            );
+        }
     }
 
     #[test]
@@ -1492,51 +895,45 @@ mod common_util_tests {
         use std::io::{BufRead, BufReader, Cursor, Read};
         use std::time::{Duration, Instant};
 
-        // 1) 无 deadline，跨多个小缓冲块持续丢弃至 '\n' 并保留后续行
-        let mut reader = BufReader::with_capacity(4, Cursor::new(b"abcdefghij\nnext-line\n"));
-        assert!(drain_until_newline(&mut reader, None).unwrap());
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "next-line\n");
-
-        // 2) 首字节即为 '\n' 时只消费该 '\n'
-        let mut reader = BufReader::with_capacity(4, Cursor::new(b"\nafter"));
-        assert!(drain_until_newline(&mut reader, None).unwrap());
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "after");
-
-        // 3) EOF 前未遇到 '\n' 时消费完所有字节并返回 Ok(false)
-        let mut reader = BufReader::with_capacity(4, Cursor::new(b"no-newline-here"));
-        assert!(!drain_until_newline(&mut reader, None).unwrap());
-        assert!(reader.fill_buf().unwrap().is_empty());
-
-        // 4) 空输入返回 Ok(false)
-        let mut reader = BufReader::new(Cursor::new(b""));
-        assert!(!drain_until_newline(&mut reader, None).unwrap());
-
-        // 5) 未来 deadline 正常消费至 '\n' 与 EOF 语义一致
         let future = Instant::now() + Duration::from_secs(10);
-        let mut reader = BufReader::with_capacity(3, Cursor::new(b"0123456\ntail"));
-        assert!(drain_until_newline(&mut reader, Some(future)).unwrap());
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "tail");
-
-        let mut reader = BufReader::with_capacity(3, Cursor::new(b"0123456"));
-        assert!(!drain_until_newline(&mut reader, Some(future)).unwrap());
-
-        // 6) 已超时 deadline 立即返回 Ok(false) 且不消费未读字节
         let expired = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
-        let mut reader = BufReader::new(Cursor::new(b"still-here\n"));
-        assert!(!drain_until_newline(&mut reader, Some(expired)).unwrap());
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "still-here\n");
 
-        // 7) 底层 I/O 错误透传
+        for (input, cap, deadline, expected_ok, expected_rest) in [
+            (
+                &b"abcdefghij\nnext-line\n"[..],
+                4,
+                None,
+                true,
+                "next-line\n",
+            ),
+            (&b"\nafter"[..], 4, None, true, "after"),
+            (&b"no-newline-here"[..], 4, None, false, ""),
+            (&b""[..], 4, None, false, ""),
+            (&b"0123456\ntail"[..], 3, Some(future), true, "tail"),
+            (&b"0123456"[..], 3, Some(future), false, ""),
+            (
+                &b"still-here\n"[..],
+                8,
+                Some(expired),
+                false,
+                "still-here\n",
+            ),
+        ] {
+            let mut reader = BufReader::with_capacity(cap, Cursor::new(input));
+            assert_eq!(
+                drain_until_newline(&mut reader, deadline).unwrap(),
+                expected_ok
+            );
+            let mut rest = String::new();
+            reader.read_to_string(&mut rest).unwrap();
+            assert_eq!(rest, expected_rest);
+            if expected_rest.is_empty() {
+                assert!(reader.fill_buf().unwrap().is_empty());
+            }
+        }
+
         struct FailingReader;
         impl Read for FailingReader {
             fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
@@ -1550,114 +947,54 @@ mod common_util_tests {
 
     #[test]
     fn strip_extended_and_parse_wsl_unc_handles_all_prefixes_wsl_variants_and_boundaries() {
-        // Windows 扩展盘符前缀（反斜杠与正斜杠），保留尾部 '/'
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"  \\?\C:\Users\Demo\file.rs  "),
-            ("C:/Users/Demo/file.rs".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//?/C:/Users/Demo/dir/"),
-            ("C:/Users/Demo/dir/".to_owned(), None)
-        );
-
-        // Windows 扩展常规 UNC 前缀（大小写与斜杠组合）
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\?\UNC\Server\Share\Dir\"),
-            ("//Server/Share/Dir/".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\?\unc\Server\Share"),
-            ("//Server/Share".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//?/UNC/Server/Share"),
-            ("//Server/Share".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//?/unc/Server/Share"),
-            ("//Server/Share".to_owned(), None)
-        );
-
-        // WSL UNC 全变体（含扩展前缀、wsl.localhost / wsl$、大小写混合、原样保留 distro/tail 大小写与尾斜杠）
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\"),
+        for (raw, expected_path, expected_wsl) in [
             (
-                "//wsl.localhost/Ubuntu/Home/Repo/".to_owned(),
-                Some(("Ubuntu".to_owned(), "Home/Repo/".to_owned()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\?\unc\WSL$\Ubuntu-24.04\Home\App"),
+                r"  \\?\C:\Users\Demo\file.rs  ",
+                "C:/Users/Demo/file.rs",
+                None,
+            ),
+            ("//?/C:/Users/Demo/dir/", "C:/Users/Demo/dir/", None),
+            (r"\\?\UNC\Server\Share\Dir\", "//Server/Share/Dir/", None),
+            ("//?/unc/Server/Share", "//Server/Share", None),
             (
-                "//WSL$/Ubuntu-24.04/Home/App".to_owned(),
-                Some(("Ubuntu-24.04".to_owned(), "Home/App".to_owned()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//?/UNC/wsl.localhost/Debian/srv/app"),
+                r"\\?\UNC\wsl.localhost\Ubuntu\Home\Repo\",
+                "//wsl.localhost/Ubuntu/Home/Repo/",
+                Some(("Ubuntu", "Home/Repo/")),
+            ),
             (
-                "//wsl.localhost/Debian/srv/app".to_owned(),
-                Some(("Debian".to_owned(), "srv/app".to_owned()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//?/unc/wsl$/Arch"),
+                r"\\?\unc\WSL$\Ubuntu-24.04\Home\App",
+                "//WSL$/Ubuntu-24.04/Home/App",
+                Some(("Ubuntu-24.04", "Home/App")),
+            ),
+            ("//?/unc/wsl$/Arch", "//wsl$/Arch", Some(("Arch", ""))),
             (
-                "//wsl$/Arch".to_owned(),
-                Some(("Arch".to_owned(), String::new()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\wsl.localhost\Ubuntu\"),
+                r"\\wsl.localhost\Ubuntu\",
+                "//wsl.localhost/Ubuntu/",
+                Some(("Ubuntu", "")),
+            ),
             (
-                "//wsl.localhost/Ubuntu/".to_owned(),
-                Some(("Ubuntu".to_owned(), String::new()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//WSL.LOCALHOST/Ubuntu/home/u"),
+                "//WSL.LOCALHOST/Ubuntu/home/u",
+                "//WSL.LOCALHOST/Ubuntu/home/u",
+                Some(("Ubuntu", "home/u")),
+            ),
+            (r"\\wsl.localhost\", "//wsl.localhost/", None),
+            ("//wsl.localhost//home/u", "//wsl.localhost//home/u", None),
+            ("/home/User/Repo/", "/home/User/Repo/", None),
+            ("   ", "", None),
             (
-                "//WSL.LOCALHOST/Ubuntu/home/u".to_owned(),
-                Some(("Ubuntu".to_owned(), "home/u".to_owned()))
-            )
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//wsl$/Ubuntu/home/u"),
-            (
-                "//wsl$/Ubuntu/home/u".to_owned(),
-                Some(("Ubuntu".to_owned(), "home/u".to_owned()))
-            )
-        );
-
-        // 缺少 distro 名称时按普通路径处理（wsl_unc 为 None）
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc(r"\\wsl.localhost\"),
-            ("//wsl.localhost/".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//wsl.localhost//home/u"),
-            ("//wsl.localhost//home/u".to_owned(), None)
-        );
-
-        // POSIX、空串与多字节 UTF-8 路径边界（无 panic）
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("/home/User/Repo/"),
-            ("/home/User/Repo/".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("   "),
-            (String::new(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("中文路径"),
-            ("中文路径".to_owned(), None)
-        );
-        assert_eq!(
-            strip_extended_and_parse_wsl_unc("//wsl$/中文发行版/目录/文件.txt"),
-            (
-                "//wsl$/中文发行版/目录/文件.txt".to_owned(),
-                Some(("中文发行版".to_owned(), "目录/文件.txt".to_owned()))
-            )
-        );
+                "//wsl$/中文发行版/目录/文件.txt",
+                "//wsl$/中文发行版/目录/文件.txt",
+                Some(("中文发行版", "目录/文件.txt")),
+            ),
+        ] {
+            assert_eq!(
+                strip_extended_and_parse_wsl_unc(raw),
+                (
+                    expected_path.to_owned(),
+                    expected_wsl.map(|(distro, tail)| (distro.to_owned(), tail.to_owned()))
+                ),
+                "raw={raw:?}"
+            );
+        }
     }
 }

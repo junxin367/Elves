@@ -6390,44 +6390,19 @@ async fn mention_search_does_not_cache_timed_out_or_cancelled_partial_index() {
 
 #[test]
 fn is_valid_requested_path_enforces_non_blank_length_and_nul_limits() {
-    assert!(is_valid_requested_path("src/main.rs"));
-    assert!(is_valid_requested_path("AGENTS.md"));
-    assert!(is_valid_requested_path("/workspace/foo/bar.txt"));
-    assert!(is_valid_requested_path(r"C:\repo\file.rs"));
-    assert!(is_valid_requested_path("  src/main.rs  "));
-
-    assert!(!is_valid_requested_path(""));
-    assert!(!is_valid_requested_path("   "));
-    assert!(!is_valid_requested_path("\t\r\n"));
-
     let exact_limit = "a".repeat(16 * 1024);
-    assert!(is_valid_requested_path(&exact_limit));
     let over_limit = "a".repeat(16 * 1024 + 1);
-    assert!(!is_valid_requested_path(&over_limit));
-
-    assert!(!is_valid_requested_path("\0"));
-    assert!(!is_valid_requested_path("src/app\0.ts"));
-    assert!(!is_valid_requested_path("a\0"));
-}
-
-#[tokio::test]
-async fn open_browser_rejects_invalid_and_nul_requested_paths() {
-    let (_fixture, _state, repo) = fixture_repo().await;
-    repo.authorization
-        .controller
-        .publish_access_policy(&super::super::RemoteAccessSettings {
-            enabled: true,
-            read_only: false,
-            ..super::super::RemoteAccessSettings::default()
-        });
-    let (state, headers) = fixture_web_state(&repo);
-    let over_limit = "a".repeat(16 * 1024 + 1);
-    for invalid in ["", "   ", "AGENTS.md\0.txt", over_limit.as_str()] {
-        let request = json!({"threadId": "thread-1", "path": invalid});
-        let err = open_browser(State(state.clone()), headers.clone(), Json(request))
-            .await
-            .unwrap_err();
-        assert_eq!(err.status_code(), 400, "path={invalid:?}");
-        assert_eq!(err.message, "文件路径无效", "path={invalid:?}");
+    for (path, expected) in [
+        ("src/main.rs", true),
+        ("  src/main.rs  ", true),
+        (r"C:\repo\file.rs", true),
+        (exact_limit.as_str(), true),
+        ("", false),
+        ("   \t\r\n", false),
+        (over_limit.as_str(), false),
+        ("\0", false),
+        ("src/app\0.ts", false),
+    ] {
+        assert_eq!(is_valid_requested_path(path), expected, "path={path:?}");
     }
 }

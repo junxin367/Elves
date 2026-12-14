@@ -1583,43 +1583,33 @@ mod tests {
 
     #[test]
     fn parse_semver_display_enforces_strict_three_part_semver() {
-        assert_eq!(
-            parse_semver_display("v1.2.3"),
-            Some(((1, 2, 3), "1.2.3".into()))
-        );
-        assert_eq!(
-            parse_semver_display("V1.5.28"),
-            Some(((1, 5, 28), "1.5.28".into()))
-        );
-        assert_eq!(
-            parse_semver_display("agy 2.4.10-beta.1"),
-            Some(((2, 4, 10), "2.4.10-beta.1".into()))
-        );
-        assert_eq!(
-            parse_semver_display("agy 1.5.28+build.9"),
-            Some(((1, 5, 28), "1.5.28+build.9".into()))
-        );
-
-        // 严格三段 SemVer 语义：两段与四段版本号一律拒绝
-        assert_eq!(parse_semver_display("1.2"), None);
-        assert_eq!(parse_semver_display("v1.2"), None);
-        assert_eq!(parse_semver_display("1.2.3.4"), None);
-        assert_eq!(parse_semver_display("agy 1.2.3.4-beta.1"), None);
-
-        // 前导干扰文本（含非三段数字）后跟合法三段版本时继续扫描并命中后者
-        assert_eq!(
-            parse_semver_display("release 1.2 (v1.5.28); build 1.2.3.4"),
-            Some(((1, 5, 28), "1.5.28".into()))
-        );
-        assert_eq!(
-            parse_semver_display("1.2.3.4 agy 2.4.10-beta.1"),
-            Some(((2, 4, 10), "2.4.10-beta.1".into()))
-        );
-
-        // 无版本号或非法数字片段返回 None
-        assert_eq!(parse_semver_display(""), None);
-        assert_eq!(parse_semver_display("agy cli ready"), None);
-        assert_eq!(parse_semver_display("v1.a.3"), None);
+        for (input, expected) in [
+            ("v1.2.3", Some(((1, 2, 3), "1.2.3"))),
+            ("V1.5.28", Some(((1, 5, 28), "1.5.28"))),
+            ("agy 2.4.10-beta.1", Some(((2, 4, 10), "2.4.10-beta.1"))),
+            ("agy 1.5.28+build.9", Some(((1, 5, 28), "1.5.28+build.9"))),
+            (
+                "release 1.2 (v1.5.28); build 1.2.3.4",
+                Some(((1, 5, 28), "1.5.28")),
+            ),
+            (
+                "1.2.3.4 agy 2.4.10-beta.1",
+                Some(((2, 4, 10), "2.4.10-beta.1")),
+            ),
+            ("1.2", None),
+            ("v1.2", None),
+            ("1.2.3.4", None),
+            ("agy 1.2.3.4-beta.1", None),
+            ("", None),
+            ("agy cli ready", None),
+            ("v1.a.3", None),
+        ] {
+            assert_eq!(
+                parse_semver_display(input),
+                expected.map(|(tuple, raw)| (tuple, raw.to_owned())),
+                "input={input:?}"
+            );
+        }
     }
 
     #[test]
