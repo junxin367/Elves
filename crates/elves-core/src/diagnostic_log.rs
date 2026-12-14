@@ -104,15 +104,7 @@ fn append_diagnostic_log_with_mode(
         detail,
     };
     let line = serde_json::to_string(&record).unwrap_or_else(|error| {
-        json!({
-            "timestamp_ms": crate::now_ms(),
-            "pid": std::process::id(),
-            "event": "diagnostic_log.serialization_failed",
-            "detail": {
-                "message": error.to_string()
-            }
-        })
-        .to_string()
+        diagnostic_error_line("diagnostic_log.serialization_failed", &error)
     });
     let line = bound_diagnostic_line(event, line);
 
@@ -268,7 +260,14 @@ fn start_log_writer() -> SyncSender<LogWrite> {
                             &batch[index].path,
                             incoming_bytes,
                         )? {
-                            writeln!(file, "{}", rotation_failed_line(&error))?;
+                            writeln!(
+                                file,
+                                "{}",
+                                diagnostic_error_line(
+                                    "diagnostic_log.history_write_failed",
+                                    &error
+                                )
+                            )?;
                         }
                         for write in &batch[index..end] {
                             writeln!(file, "{}", write.line)?;
@@ -299,18 +298,22 @@ fn write_log_line(path: &PathBuf, line: &str) -> std::io::Result<()> {
     if let Some(error) =
         crate::log_limits::rotate_if_append_would_exceed(&mut file, path, line.len() as u64 + 1)?
     {
-        writeln!(file, "{}", rotation_failed_line(&error))?;
+        writeln!(
+            file,
+            "{}",
+            diagnostic_error_line("diagnostic_log.history_write_failed", &error)
+        )?;
     }
     writeln!(file, "{line}")?;
     file.unlock()?;
     Ok(())
 }
 
-fn rotation_failed_line(error: &std::io::Error) -> String {
+fn diagnostic_error_line(event: &str, error: &impl std::fmt::Display) -> String {
     json!({
         "timestamp_ms": crate::now_ms(),
         "pid": std::process::id(),
-        "event": "diagnostic_log.history_write_failed",
+        "event": event,
         "detail": { "message": error.to_string() }
     })
     .to_string()
@@ -532,5 +535,59 @@ mod tests {
         assert!(bounded.len() as u64 + 1 <= crate::log_limits::MAX_LOG_FILE_BYTES);
         assert!(bounded.contains("diagnostic_log.entry_too_large"));
         assert!(bounded.contains("renderer.large_payload"));
+    }
+
+    #[test]
+    fn diagnostic_error_line_formats_serialization_and_history_write_failures() {
+        let before = crate::now_ms();
+        let serde_error = serde_json::from_str::<serde_json::Value>("{invalid").unwrap_err();
+        let serialization_line =
+            super::diagnostic_error_line("diagnostic_log.serialization_failed", &serde_error);
+        let io_error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk locked");
+        let history_line =
+            super::diagnostic_error_line("diagnostic_log.history_write_failed", &io_error);
+        let after = crate::now_ms();
+
+        for (line, expected_event, expected_message) in [
+            (
+                serialization_line,
+                "diagnostic_log.serialization_failed",
+                serde_error.to_string(),
+            ),
+            (
+                history_line,
+                "diagnostic_log.history_write_failed",
+                io_error.to_string(),
+            ),
+        ] {
+            assert!(!line.contains('\n'));
+            let parsed: serde_json::Value =
+                serde_json::from_str(&line).expect("diagnostic error line must be valid JSON");
+            let timestamp_ms = parsed["timestamp_ms"].as_u64().expect("timestamp_ms u64");
+            assert!(timestamp_ms >= before && timestamp_ms <= after);
+            assert_eq!(parsed["pid"].as_u64(), Some(std::process::id() as u64));
+            assert_eq!(parsed["event"].as_str(), Some(expected_event));
+            assert_eq!(
+                parsed["detail"]["message"].as_str(),
+                Some(expected_message.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_error_line_escapes_quotes_backslashes_and_newlines_as_single_json_line() {
+        let raw_message = "failed at \"C:\\logs\\elves.log\"\nline 2\r\tdetail";
+        let error = std::io::Error::other(raw_message);
+        let line = super::diagnostic_error_line("diagnostic_log.history_write_failed", &error);
+
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("escaped diagnostic error line must be valid JSON");
+        assert_eq!(
+            parsed["event"].as_str(),
+            Some("diagnostic_log.history_write_failed")
+        );
+        assert_eq!(parsed["detail"]["message"].as_str(), Some(raw_message));
     }
 }

@@ -1,0 +1,11 @@
+id: rust-lock-diagnostic-log
+valid:
+  - 'fn log_error(error: &std::io::Error) -> String { diagnostic_error_line("diagnostic_log.history_write_failed", error) }'
+  - 'fn diagnostic_error_line_for_test() -> String { String::new() }'
+  - 'fn rotation_failed_line_helper() -> String { String::new() }'
+invalid:
+  - 'fn diagnostic_error_line(event: &str, error: &impl std::fmt::Display) -> String { String::new() }'
+  - 'pub(crate) fn diagnostic_error_line(event: &str, error: &impl std::fmt::Display) -> String { String::new() }'
+  - 'fn outer() { fn diagnostic_error_line(event: &str, error: &str) -> String { String::new() } }'
+  - 'fn rotation_failed_line(error: &std::io::Error) -> String { String::new() }'
+  - 'pub(crate) fn rotation_failed_line(error: &std::io::Error) -> String { String::new() }'
