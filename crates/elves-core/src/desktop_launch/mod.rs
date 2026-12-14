@@ -9,6 +9,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::strip_verbatim_prefix;
+
 #[cfg(windows)]
 mod assoc;
 #[cfg(windows)]
@@ -187,16 +189,6 @@ impl fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
-/// 将 Windows 扩展路径前缀（`\\?\`、`\\?\UNC\`）还原为常规展示/传参路径。
-pub fn display_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
-    }
-}
-
 /// 校验允许交给默认浏览器打开的 URL 协议与字符边界（纵深防御，阻止非预期协议与控制字符）。
 #[cfg(any(windows, test))]
 pub(crate) fn validate_browser_url(raw: &str) -> Result<&str, LaunchError> {
@@ -240,7 +232,9 @@ pub fn path_title_hint(path: &Path) -> String {
     if let Some(name) = path.file_name() {
         return name.to_string_lossy().to_lowercase();
     }
-    let normalized = display_path(path);
+    let normalized = strip_verbatim_prefix(path, false)
+        .to_string_lossy()
+        .into_owned();
     let trimmed = normalized.trim_end_matches(['\\', '/']);
     let bytes = trimmed.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -389,9 +383,8 @@ pub fn start_visible_app(request: &LaunchRequest) -> Result<PendingForeground, L
             let explorer = assoc::explorer_executable();
             let snapshot = foreground::Snapshot::capture(Some(&explorer), &[], false);
             foreground::allow_existing_owners(Some(&explorer), &[]);
-            let target = display_path(path);
-            let child =
-                start::launch_executable(&explorer, &[OsString::from(target)], None, false, false)?;
+            let target = strip_verbatim_prefix(path, false).into_os_string();
+            let child = start::launch_executable(&explorer, &[target], None, false, false)?;
             Ok(PendingForeground {
                 snapshot,
                 expected_executable: Some(explorer),

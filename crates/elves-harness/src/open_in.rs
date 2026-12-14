@@ -5,6 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
+use elves_core::strip_verbatim_prefix;
 use serde_json::{Value, json};
 
 use super::{ApiError, WebState};
@@ -650,7 +651,10 @@ pub(super) async fn targets_value(
                 .collect()
         };
         // 只公开应用 ID、名称、程序图标 PNG 和原生确认的目录，不向网页暴露安装路径。
-        let mut value = json!({"ok": true, "root": display_path(&root), "targets": targets});
+        let root_text = strip_verbatim_prefix(&root, false)
+            .to_string_lossy()
+            .into_owned();
+        let mut value = json!({"ok": true, "root": root_text, "targets": targets});
         if let Some(file) = file {
             value["path"] = json!(file.requested);
         }
@@ -834,7 +838,10 @@ pub(super) async fn dispatch(
     let target = payload["target"].as_str().expect("validated target");
     let (root, metadata) = super::workspace_file_context(&state, &identity, authorization).await?;
     let file = resolve_file(&state, &root, &metadata, &payload, authorization).await?;
-    let mut result = json!({"ok": true, "root": display_path(&root), "target": target});
+    let root_text = strip_verbatim_prefix(&root, false)
+        .to_string_lossy()
+        .into_owned();
+    let mut result = json!({"ok": true, "root": root_text, "target": target});
     if let Some(file) = &file {
         result["path"] = json!(file.requested);
     }
@@ -972,15 +979,6 @@ pub(super) async fn dispatch(
     // 仍如实回执 foreground 状态，激活未确认时不返回 warning，也不触发重复启动。
     result["foreground"] = json!(outcome.foreground);
     Ok(result)
-}
-
-fn display_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
-    }
 }
 
 #[cfg(windows)]

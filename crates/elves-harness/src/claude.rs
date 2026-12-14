@@ -1958,12 +1958,18 @@ impl Claude {
         config.validate()?;
         if config.is_local() {
             if cwd.is_empty() {
-                return Ok(crate::desktop_launch::display_path(&Self::local_home_dir()?));
+                return Ok(
+                    elves_core::strip_verbatim_prefix(&Self::local_home_dir()?, false)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
             if super::preferences::wsl_distribution(Path::new(cwd)).is_some() {
                 anyhow::bail!("所选项目位于 WSL 文件系统，请选择本机目录或对应 WSL 实例");
             }
-            let normalized = crate::desktop_launch::display_path(Path::new(cwd));
+            let normalized = elves_core::strip_verbatim_prefix(Path::new(cwd), false)
+                .to_string_lossy()
+                .into_owned();
             anyhow::ensure!(
                 !normalized.is_empty()
                     && !normalized.contains('\0')

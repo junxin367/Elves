@@ -162,6 +162,25 @@ pub fn valid_safe_int(value: Option<&serde_json::Value>) -> Option<i64> {
     (0..=MAX_SAFE_INTEGER).contains(&n).then_some(n)
 }
 
+/// 剥离 Windows 扩展长度路径前缀（`\\?\` 与 `\\?\UNC\`），还原为常规路径：
+/// - 当 `windows_only` 为 `true` 且当前编译目标不是 Windows（`!cfg!(windows)`）时，直接返回原路径副本；
+/// - 若路径以 `\\?\UNC\` 开头，还原为常规 UNC 路径 `\\<rest>`；
+/// - 若路径以 `\\?\` 开头，去掉前缀返回 `<rest>`；
+/// - 不含上述前缀时返回原路径副本（保留原始 `OsString` 字节，不做有损替换）。
+pub fn strip_verbatim_prefix(path: &std::path::Path, windows_only: bool) -> std::path::PathBuf {
+    if windows_only && !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -187,7 +206,7 @@ mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, command_line_tokens, file_modified_time, is_canonical_uuid,
         is_file_locked_error, metadata_mtime_nanos, now_ms, now_ms_i64, sha256_hex,
-        truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
+        strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
     };
     use std::io;
 
@@ -408,5 +427,126 @@ mod common_util_tests {
         assert_eq!(valid_safe_int(Some(&json!(""))), None);
         assert_eq!(valid_safe_int(Some(&json!([]))), None);
         assert_eq!(valid_safe_int(Some(&json!({}))), None);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_extended_unc_plain_platform_and_slash_conversion() {
+        use std::path::{Path, PathBuf};
+
+        // `\\?\` 扩展盘符路径
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\project"), false),
+            PathBuf::from(r"C:\Users\demo\project")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\E:\"), false),
+            PathBuf::from(r"E:\")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\带空格 目录\文档.md"), false),
+            PathBuf::from(r"C:\带空格 目录\文档.md")
+        );
+
+        // `\\?\UNC\` 扩展 UNC 路径
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\repo"), false),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dir"), false),
+            PathBuf::from(r"\\server\share\dir")
+        );
+
+        // 普通路径与空路径保持不变
+        for plain in [
+            r"C:\Users\demo\project",
+            r"\\server\share\dir",
+            "/home/user/repo",
+            "",
+        ] {
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(plain), false),
+                PathBuf::from(plain)
+            );
+            assert_eq!(
+                strip_verbatim_prefix(Path::new(plain), true),
+                PathBuf::from(plain)
+            );
+        }
+
+        // `windows_only = true` 仅在 Windows 目标生效，非 Windows 原样返回
+        let verbatim_drive = Path::new(r"\\?\C:\work\catalog.json");
+        let verbatim_unc = Path::new(r"\\?\UNC\srv\share\catalog.json");
+        if cfg!(windows) {
+            assert_eq!(
+                strip_verbatim_prefix(verbatim_drive, true),
+                PathBuf::from(r"C:\work\catalog.json")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(verbatim_unc, true),
+                PathBuf::from(r"\\srv\share\catalog.json")
+            );
+        } else {
+            assert_eq!(
+                strip_verbatim_prefix(verbatim_drive, true),
+                PathBuf::from(verbatim_drive)
+            );
+            assert_eq!(
+                strip_verbatim_prefix(verbatim_unc, true),
+                PathBuf::from(verbatim_unc)
+            );
+        }
+
+        // 工作区正斜杠展示约定：剥离前缀后将 `\` 转为 `/`，`\\?\UNC\srv\share` → `//srv/share`
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\repo"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "//wsl.localhost/Ubuntu/home/repo"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\work\app\src"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "C:/work/app/src"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\work\app"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "C:/work/app"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new("/home/user/app"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "/home/user/app"
+        );
+
+        // 无前缀时保留原始 OsString 字节（不做有损 UTF-8 替换）
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+
+            let raw_os = OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800]);
+            let raw_path = PathBuf::from(&raw_os);
+            assert_eq!(
+                strip_verbatim_prefix(&raw_path, false).as_os_str(),
+                raw_os.as_os_str()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let raw_os = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF]);
+            let raw_path = PathBuf::from(&raw_os);
+            assert_eq!(
+                strip_verbatim_prefix(&raw_path, false).as_os_str(),
+                raw_os.as_os_str()
+            );
+        }
     }
 }

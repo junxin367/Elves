@@ -12,7 +12,9 @@ struct HtmlPreviewTestBackend {
 #[async_trait]
 impl TestRemoteBackend for HtmlPreviewTestBackend {
     async fn call(&self, action: &str, payload: Value) -> anyhow::Result<Value> {
-        let cwd = display_project_path(&self.cwd);
+        let cwd = elves_core::strip_verbatim_prefix(&self.cwd, false)
+            .to_string_lossy()
+            .replace('\\', "/");
         match action {
             "workspaceContext" => Ok(json!({
                 "ok": true,
@@ -548,7 +550,10 @@ async fn desktop_html_preview_end_to_end_isolation_assets_and_revocation() {
     );
 
     // 8. 工作区外本机 HTML 仅开放同目录资源，不能向上越界读取父目录文件。
-    let outside_html = display_project_path(&outside_root.join("child/standalone.html"));
+    let outside_html =
+        elves_core::strip_verbatim_prefix(&outside_root.join("child/standalone.html"), false)
+            .to_string_lossy()
+            .replace('\\', "/");
     let outside_resp: Value = client
         .post(format!("{local_base}/api/workspace/html-preview-session"))
         .header(header::ORIGIN, &local_base)

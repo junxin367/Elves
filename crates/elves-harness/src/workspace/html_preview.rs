@@ -13,11 +13,12 @@ use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use elves_core::strip_verbatim_prefix;
 use serde_json::{Value, json};
 
 use super::{
     ApiError, HarnessAuthorization, PathBase, REQUEST_TIMEOUT, WebState,
-    apply_no_store_safe_headers, browser_file_mime, display_project_path, no_store, read_local,
+    apply_no_store_safe_headers, browser_file_mime, no_store, read_local,
     resolve_file_target_with_registered_projects,
 };
 
@@ -283,8 +284,16 @@ fn ensure_strict_root_containment(root: &Path, relative: &str) -> Result<(), Api
     }) {
         return Err(ApiError::new(403, "不允许在 HTML 预览中访问 Git 内部文件"));
     }
-    let norm_root = PathBuf::from(display_project_path(&canonical_root));
-    let norm_target = PathBuf::from(display_project_path(&canonical_target));
+    let norm_root = PathBuf::from(
+        strip_verbatim_prefix(&canonical_root, false)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
+    let norm_target = PathBuf::from(
+        strip_verbatim_prefix(&canonical_target, false)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
     if !norm_target.starts_with(&norm_root) {
         return Err(ApiError::new(403, "HTML 预览资源不能越出当前预览边界"));
     }
@@ -333,9 +342,10 @@ fn register_lease(
     let mut guard = registry.0.lock().unwrap_or_else(|error| error.into_inner());
     prune_expired_leases(&mut guard, now);
 
-    let canonical_root_key = std::fs::canonicalize(&root)
-        .map(|path| display_project_path(&path))
-        .unwrap_or_else(|_| display_project_path(&root));
+    let root_for_key = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let canonical_root_key = strip_verbatim_prefix(&root_for_key, false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let full_digest = elves_core::sha256_hex(&format!(
         "{}\n{}\n{}\n{}",
         guard.secret, desktop_port, owner, canonical_root_key

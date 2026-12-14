@@ -1022,7 +1022,9 @@ where
         .map_err(crate::authorization_error)?;
     Ok(json!({
         "ok": true,
-        "root": display_project_path(&root),
+        "root": elves_core::strip_verbatim_prefix(&root, false)
+            .to_string_lossy()
+            .replace('\\', "/"),
         "query": query,
         "truncated": snapshot.truncated || result_truncated,
         "items": items,

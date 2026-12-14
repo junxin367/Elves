@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
+use elves_core::strip_verbatim_prefix;
 use image::ImageEncoder as _;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
@@ -22,7 +23,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::PCWSTR;
 
-use super::{ApiError, Application, CliSessionLaunch, FileTarget, WslShellContext, display_path};
+use super::{ApiError, Application, CliSessionLaunch, FileTarget, WslShellContext};
 use crate::desktop_launch::{
     ForegroundPolicy, LaunchAction, LaunchError, LaunchRequest, PendingForeground, path_title_hint,
     start_visible_app,
@@ -636,7 +637,11 @@ fn window_title(application: &Application, root: &Path) -> String {
     if let Some(shell) = application.wsl_shell.as_ref() {
         return format!("WSL · {} · {}", shell.distribution, shell.linux_cwd);
     }
-    format!("{} · {}", application.label, display_path(root))
+    format!(
+        "{} · {}",
+        application.label,
+        strip_verbatim_prefix(root, false).display()
+    )
 }
 
 #[derive(Debug)]
@@ -652,7 +657,9 @@ fn command_spec(
     terminal: Option<&Path>,
     file: Option<&Path>,
 ) -> LaunchCommandSpec {
-    let path = display_path(file.unwrap_or(root));
+    let path = strip_verbatim_prefix(file.unwrap_or(root), false)
+        .to_string_lossy()
+        .into_owned();
     // 正文打开编辑器时传入原文件；终端进入文件所在目录，会话 CLI（WSL 与本机 CLI）仍按原会话身份恢复，不能执行文件内容或另建对话。
     let directory =
         if is_cli_session_target(application.target) || application.target == "githubDesktop" {
@@ -660,7 +667,9 @@ fn command_spec(
         } else {
             file.and_then(Path::parent).unwrap_or(root)
         };
-    let directory_path = display_path(directory);
+    let directory_path = strip_verbatim_prefix(directory, false)
+        .to_string_lossy()
+        .into_owned();
     let local_cli_batch = matches!(
         application.target,
         "codexCli" | "claudeCli" | "antigravityCli"
@@ -688,7 +697,7 @@ fn command_spec(
         "githubDesktop" => {
             // GitHub Desktop 原生 CLI 使用 --cli-open；--path 只会启动程序而不会切到指定仓库。
             args.push(OsString::from("--cli-open"));
-            args.push(OsString::from(display_path(root)));
+            args.push(strip_verbatim_prefix(root, false).into_os_string());
         }
         "gitBash" => {
             args.push(OsString::from(format!("--cd={directory_path}")));
@@ -895,7 +904,9 @@ pub(super) fn start_default_file(
 }
 
 fn safe_windows_onboarding_path(path: &Path) -> Option<String> {
-    let raw = display_path(path);
+    let raw = strip_verbatim_prefix(path, false)
+        .to_string_lossy()
+        .into_owned();
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3
@@ -1039,8 +1050,12 @@ pub(super) async fn launch_agy_onboarding(
     };
 
     let is_local = config.is_local();
-    // 本机 Windows 分支先经 display_path 剥离 `\\?\` / `\\?\UNC\` 扩展路径前缀，避免 `cmd.exe` 的 `call "\\?\C:\..."` 报错。
-    let normalized_local_exe = is_local.then(|| display_path(Path::new(config.executable.trim())));
+    // 本机 Windows 分支先经 elves_core::strip_verbatim_prefix 剥离 `\\?\` / `\\?\UNC\` 扩展路径前缀，避免 `cmd.exe` 的 `call "\\?\C:\..."` 报错。
+    let normalized_local_exe = is_local.then(|| {
+        strip_verbatim_prefix(Path::new(config.executable.trim()), false)
+            .to_string_lossy()
+            .into_owned()
+    });
     let exe = normalized_local_exe
         .as_deref()
         .unwrap_or(config.executable.trim())
@@ -1063,7 +1078,7 @@ pub(super) async fn launch_agy_onboarding(
         .unwrap_or_else(std::env::temp_dir);
     let terminal = find_windows_terminal();
     let pick_signal_dir = |candidate: PathBuf| -> Option<PathBuf> {
-        let normalized = PathBuf::from(display_path(&candidate));
+        let normalized = strip_verbatim_prefix(&candidate, false);
         let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
         let usable = if is_local {
             safe_windows_onboarding_path(&probe).is_some()

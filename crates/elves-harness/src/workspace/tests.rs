@@ -62,13 +62,20 @@ fn harness_file_access_reads_config_and_shared_skills_with_bounded_roots() {
         (&roots[1], "skills/example/SKILL.md", "共享 Skill"),
     ] {
         std::fs::write(root.join(path), text).unwrap();
-        let requested = display_project_path(&root.join(path));
+        let requested = elves_core::strip_verbatim_prefix(&root.join(path), false)
+            .to_string_lossy()
+            .replace('\\', "/");
         let (resolved, relative) = harness_file_target(&roots, &requested).unwrap();
         assert_eq!(relative, path);
         let result = project_file_content(&resolved, &relative).unwrap();
         assert_eq!(result["kind"], "text");
         assert_eq!(result["text"], text);
-        assert_eq!(result["root"], display_project_path(root));
+        assert_eq!(
+            result["root"],
+            elves_core::strip_verbatim_prefix(root, false)
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
         assert_eq!(
             local_browser_file_url(&resolved, &relative).unwrap(),
             reqwest::Url::from_file_path(root.join(path)).unwrap()
@@ -84,7 +91,13 @@ fn harness_file_access_reads_config_and_shared_skills_with_bounded_roots() {
         roots[0].join("config.toml:stream"),
     ] {
         assert!(
-            harness_file_target(&roots, &display_project_path(&outside)).is_err(),
+            harness_file_target(
+                &roots,
+                &elves_core::strip_verbatim_prefix(&outside, false)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            )
+            .is_err(),
             "{outside:?}"
         );
     }
@@ -101,12 +114,18 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
     std::fs::create_dir_all(outside_root.join(".git")).unwrap();
     std::fs::write(outside_root.join("docs/note.md"), "项目外的说明").unwrap();
     std::fs::write(outside_root.join(".git/config"), "[core]").unwrap();
-    let requested = display_project_path(&outside_root.join("docs/note.md"));
+    let requested = elves_core::strip_verbatim_prefix(&outside_root.join("docs/note.md"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let (root, relative) = local_unrestricted_target(&project_root, &requested).unwrap();
     assert_eq!(relative, "note.md");
     assert_eq!(
-        display_project_path(&root),
-        display_project_path(&outside_root.join("docs"))
+        elves_core::strip_verbatim_prefix(&root, false)
+            .to_string_lossy()
+            .replace('\\', "/"),
+        elves_core::strip_verbatim_prefix(&outside_root.join("docs"), false)
+            .to_string_lossy()
+            .replace('\\', "/")
     );
     let content = project_file_content(&root, &relative).unwrap();
     assert_eq!(content["kind"], "text");
@@ -118,7 +137,9 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
     // 目录同样可以预览，下一级沿用同一规则。
     let (dir_root, dir_name) = local_unrestricted_target(
         &project_root,
-        &display_project_path(&outside_root.join("docs/sub")),
+        &elves_core::strip_verbatim_prefix(&outside_root.join("docs/sub"), false)
+            .to_string_lossy()
+            .replace('\\', "/"),
     )
     .unwrap();
     assert_eq!(dir_name, "sub");
@@ -135,11 +156,18 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
         (
             format!(
                 "{}/docs/../docs/note.md",
-                display_project_path(&outside_root)
+                elves_core::strip_verbatim_prefix(&outside_root, false)
+                    .to_string_lossy()
+                    .replace('\\', "/")
             ),
             400,
         ),
-        (display_project_path(&outside_root.join(".git/config")), 403),
+        (
+            elves_core::strip_verbatim_prefix(&outside_root.join(".git/config"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            403,
+        ),
         (format!("{}:stream", requested), 400),
         // 不能指定磁盘根目录本身，相对路径和“当前盘相对”写法不属于外部绝对路径。
         (drive_root.to_owned(), 400),
@@ -164,7 +192,9 @@ fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
     assert_eq!(
         local_unrestricted_target(
             &project_root,
-            &display_project_path(&outside_root.join("missing/none.md"))
+            &elves_core::strip_verbatim_prefix(&outside_root.join("missing/none.md"), false)
+                .to_string_lossy()
+                .replace('\\', "/"),
         )
         .unwrap_err()
         .status_code(),
@@ -178,7 +208,9 @@ async fn outside_project_files_are_readable_only_by_the_local_desktop_client() {
     let outside = fixture_dir();
     let outside_root = std::fs::canonicalize(outside.path()).unwrap();
     std::fs::write(outside_root.join("secret.txt"), "本机文件").unwrap();
-    let requested = display_project_path(&outside_root.join("secret.txt"));
+    let requested = elves_core::strip_verbatim_prefix(&outside_root.join("secret.txt"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
     // 远程设备（网页、PWA、Android）仍只能访问项目与所属引擎目录。
     let remote = resolve_file_target_with_base(
         repo.root.clone(),
@@ -245,8 +277,12 @@ fn paths_exist_confirms_outside_files_only_for_the_local_desktop_client() {
     let outside = fixture_dir();
     let outside_root = std::fs::canonicalize(outside.path()).unwrap();
     std::fs::write(outside_root.join("note.md"), "x").unwrap();
-    let existing = display_project_path(&outside_root.join("note.md"));
-    let missing = display_project_path(&outside_root.join("missing.md"));
+    let existing = elves_core::strip_verbatim_prefix(&outside_root.join("note.md"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let missing = elves_core::strip_verbatim_prefix(&outside_root.join("missing.md"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let evaluate = |local: bool| {
         let (classified, needs) = classify_paths_exist_targets(
             &project_root,
@@ -527,13 +563,20 @@ fn assert_linked_dir_preview_search_and_harness_target(root: &Path) {
     );
     // 引擎目录根本身为链接/联接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
     let logical_harness_root = root.join("link-dir");
-    let requested = display_project_path(&logical_harness_root.join("inner"));
+    let requested = elves_core::strip_verbatim_prefix(&logical_harness_root.join("inner"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let (resolved_root, resolved_rel) =
         harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
     assert_eq!(resolved_root, logical_harness_root);
     assert_eq!(resolved_rel, "inner");
     let preview = preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
-    assert_eq!(preview["root"], display_project_path(&logical_harness_root));
+    assert_eq!(
+        preview["root"],
+        elves_core::strip_verbatim_prefix(&logical_harness_root, false)
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
     let drill_target = format!(
         "{}/{}",
         preview["root"].as_str().unwrap(),
@@ -1071,7 +1114,12 @@ async fn workspace_branch_context_tracks_unborn_switch_detached_and_authorizatio
             .unwrap(),
     )
     .await;
-    assert_eq!(current["root"], display_project_path(&repo.root));
+    assert_eq!(
+        current["root"],
+        elves_core::strip_verbatim_prefix(&repo.root, false)
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
     assert_eq!(current["git"]["branch"], "feature/新建会话");
     assert!(current["git"]["detachedHead"].is_null());
     let listing = fixture_response_json(
@@ -1577,7 +1625,7 @@ async fn project_files_read_content_and_revalidate_without_git_changes() {
     assert_eq!(changed["text"], "修改后的内容");
     assert_ne!(changed["revision"], first["revision"]);
     let absolute = fixture_response_json(file(State(state.clone()), headers.clone(),
-        Json(json!({"threadId":"thread-1","path":display_project_path(&repo.root.join("docs/说明.md"))})))
+        Json(json!({"threadId":"thread-1","path":elves_core::strip_verbatim_prefix(&repo.root.join("docs/说明.md"), false).to_string_lossy().replace('\\', "/")})))
         .await.unwrap()).await;
     assert_eq!(absolute["path"], "docs/说明.md");
     assert_eq!(absolute["text"], changed["text"]);
@@ -2036,7 +2084,7 @@ async fn project_files_reject_outside_paths_and_revoked_devices() {
     let outside = fixture_dir();
     std::fs::write(outside.path().join("secret.txt"), "must not leak").unwrap();
     let error = file(State(state.clone()), headers.clone(),
-        Json(json!({"threadId":"thread-1","path":display_project_path(&outside.path().join("secret.txt"))})))
+        Json(json!({"threadId":"thread-1","path":elves_core::strip_verbatim_prefix(&outside.path().join("secret.txt"), false).to_string_lossy().replace('\\', "/")})))
         .await.unwrap_err();
     assert_eq!(error.status_code(), 403);
     assert_eq!(
@@ -5655,13 +5703,19 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     // 真实创建工作区外文件与引擎目录文件，验证不泄露工作区外存在性且相对路径绝不落入引擎目录
     let outside_file = root.parent().unwrap().join("outside-secret-check.md");
     std::fs::write(&outside_file, "secret\n").unwrap();
-    let outside_abs = display_project_path(&outside_file);
+    let outside_abs = elves_core::strip_verbatim_prefix(&outside_file, false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let harness_dir = root.parent().unwrap().join("fake-harness-root");
     std::fs::create_dir_all(&harness_dir).unwrap();
     std::fs::write(harness_dir.join("config.toml"), "ok = true\n").unwrap();
-    let harness_abs = display_project_path(&harness_dir.join("config.toml"));
+    let harness_abs = elves_core::strip_verbatim_prefix(&harness_dir.join("config.toml"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
 
-    let abs_existing = display_project_path(&root.join("src").join("app.ts"));
+    let abs_existing = elves_core::strip_verbatim_prefix(&root.join("src").join("app.ts"), false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let res = paths_exist_value(
         &web_state,
         device.clone(),
@@ -5812,7 +5866,10 @@ async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_i
     {
         let link_root = root.parent().unwrap().join("fake-harness-symlink");
         if std::os::unix::fs::symlink(&harness_dir, &link_root).is_ok() {
-            let logical_file = display_project_path(&link_root.join("config.toml"));
+            let logical_file =
+                elves_core::strip_verbatim_prefix(&link_root.join("config.toml"), false)
+                    .to_string_lossy()
+                    .replace('\\', "/");
             let (sym_map, _) = eval_batch(
                 &sub_cwd,
                 vec![logical_file.clone(), harness_abs.clone()],
@@ -5899,7 +5956,9 @@ async fn paths_exist_include_directories_returns_kinds_and_rejects_escapes() {
     assert!(default_res.get("kinds").is_none());
 
     // includeDirectories=true 时对文件/目录返回 kinds，严格拒绝 .git、工作区外路径与越界符号链接
-    let outside_abs = display_project_path(&outside_file);
+    let outside_abs = elves_core::strip_verbatim_prefix(&outside_file, false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let mut query_paths = vec![
         "src/app.ts".to_owned(),
         "src".to_owned(),

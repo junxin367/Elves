@@ -1984,7 +1984,9 @@ fn parse_login_signal(content: &str) -> LoginSignalOutcome {
 fn safe_windows_signal_path(path: &Path) -> Option<String> {
     // 先剥离 Windows Verbatim `\\?\` 前缀并强制要求盘符绝对路径（`X:\` 或 `X:/`），
     // 避免相对 `state_dir` 与 `local_home` 错位，或 `\\?\` / UNC 破坏 `cmd.exe /c` 与 WSL `/mnt/<drive>/` 转换。
-    let raw = crate::desktop_launch::display_path(path);
+    let raw = elves_core::strip_verbatim_prefix(path, false)
+        .to_string_lossy()
+        .into_owned();
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3
@@ -2807,8 +2809,7 @@ pub(super) async fn launch_instance_login(
         // 优先使用 state_dir/login-signals；同时校验盘符绝对路径（剥离 `\\?\`）与真实可写性，
         // 若目录只读或路径含不兼容字符则自动回退到系统临时目录。
         let pick_signal_dir = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
-            let normalized =
-                std::path::PathBuf::from(crate::desktop_launch::display_path(&candidate));
+            let normalized = elves_core::strip_verbatim_prefix(&candidate, false);
             let probe = normalized.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4()));
             let usable = if environment.distribution.trim().is_empty() {
                 safe_windows_signal_path(&probe).is_some()

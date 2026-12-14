@@ -50,18 +50,6 @@ pub(crate) fn local_occupancy_stripe_for_path(path: &Path) -> &'static std::sync
     &stripes[(hasher.finish() as usize) % STRIPE_COUNT]
 }
 
-#[cfg(windows)]
-pub(super) fn strip_extended_prefix_for_rm(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        stripped.to_owned()
-    } else {
-        raw.into_owned()
-    }
-}
-
 /// 通过 Windows 官方 Restart Manager（`RmStartSession` / `RmRegisterResources` / `RmGetList`）
 /// 免管理员权限精确查询当前持有目标文件句柄的所有进程 PID（去重）。
 ///
@@ -105,7 +93,9 @@ pub(super) fn windows_file_holder_pids_unlocked(path: &Path) -> Result<Vec<u32>,
     }
     let _guard = RmSessionGuard(session_handle);
 
-    let normalized = strip_extended_prefix_for_rm(path);
+    let normalized = elves_core::strip_verbatim_prefix(path, false)
+        .to_string_lossy()
+        .into_owned();
     let mut wide: Vec<u16> = std::ffi::OsStr::new(&normalized).encode_wide().collect();
     wide.push(0);
     let files = [PCWSTR(wide.as_ptr())];

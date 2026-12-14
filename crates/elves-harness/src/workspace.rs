@@ -16,6 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use elves_core::strip_verbatim_prefix;
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -424,7 +425,10 @@ pub(super) async fn context_value(
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let root = resolve_workspace_root(cwd, &authorization).await?;
         let git = branch_metadata(&root, &authorization).await;
-        Ok::<_, ApiError>(json!({"ok": true, "root": display_project_path(&root), "git": git}))
+        let root_text = strip_verbatim_prefix(&root, false)
+            .to_string_lossy()
+            .replace('\\', "/");
+        Ok::<_, ApiError>(json!({"ok": true, "root": root_text, "git": git}))
     })
     .await
     .map_err(|_| ApiError::new(504, "读取项目分支超时，请稍后重试"))??;
@@ -1621,16 +1625,6 @@ async fn browse_workspace_value(
     revision_payload(result, revision)
 }
 
-fn display_project_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return format!("//{}", unc.replace('\\', "/"));
-    }
-    path.strip_prefix(r"\\?\")
-        .unwrap_or(&path)
-        .replace('\\', "/")
-}
-
 // 统一校验本机磁盘路径与同一 WSL 发行版 UNC 路径，禁止普通 SMB/网络路径或跨发行版越界。
 fn is_allowed_local_or_same_wsl(anchor: &Path, candidate: &Path) -> bool {
     super::canonical_path_is_local(candidate)
@@ -1676,7 +1670,9 @@ pub(super) fn resolve_relative_against_cwd(cwd: &Path, requested: &str) -> Strin
         .filter(|part| *part != ".")
         .collect::<Vec<_>>()
         .join("/");
-    let base = display_project_path(cwd);
+    let base = strip_verbatim_prefix(cwd, false)
+        .to_string_lossy()
+        .replace('\\', "/");
     let base = base.trim_end_matches(['/', '\\']);
     if relative.is_empty() {
         base.to_owned()
@@ -2262,10 +2258,10 @@ fn wsl_unc_display(candidate: &str, distribution: &str) -> Result<String, ApiErr
             .collect::<Vec<_>>()
             .join("/")
     );
-    Ok(display_project_path(&super::preferences::wsl_path(
-        distribution,
-        &linux,
-    )?))
+    let wsl = super::preferences::wsl_path(distribution, &linux)?;
+    Ok(strip_verbatim_prefix(&wsl, false)
+        .to_string_lossy()
+        .replace('\\', "/"))
 }
 
 // 把客户端提交的路径归一化为统一的显示写法（正斜杠、去掉 \\?\ 前缀，并按 root 所在环境换算 /mnt/<盘符> 与 WSL UNC）。
@@ -2284,7 +2280,10 @@ fn normalize_requested_path(root: &Path, requested: &str) -> Result<String, ApiE
     // 用户要求 Linux 文件引用、/mnt/<盘符> 和 WSL UNC 都识别为同一项目；最终仍做完整根目录和路径穿越校验。
     if cfg!(windows) && path.starts_with('/') && !path.starts_with("//") {
         if let Some(distribution) = super::preferences::wsl_distribution(root) {
-            path = display_project_path(&super::preferences::wsl_path(&distribution, &path)?);
+            let wsl = super::preferences::wsl_path(&distribution, &path)?;
+            path = strip_verbatim_prefix(&wsl, false)
+                .to_string_lossy()
+                .replace('\\', "/");
         } else if path.starts_with("/mnt/")
             && path.as_bytes().get(5).is_some_and(u8::is_ascii_alphabetic)
             && path.as_bytes().get(6) == Some(&b'/')
@@ -2308,7 +2307,9 @@ fn project_relative_path(
     allow_root: bool,
 ) -> Result<String, ApiError> {
     let mut path = normalize_requested_path(root, requested)?;
-    let mut root_name = display_project_path(root);
+    let mut root_name = strip_verbatim_prefix(root, false)
+        .to_string_lossy()
+        .replace('\\', "/");
     // 同步归一化 \\wsl$\<distro>\... 与大小写不同的 WSL UNC 根，避免同发行版根目录前缀比较失配误返 403。
     if cfg!(windows)
         && let Some(distribution) = super::preferences::wsl_distribution(root)
@@ -2402,10 +2403,11 @@ fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
     if !relative.is_empty() {
         safe_local_path(root, relative)?;
     }
-    Ok(
-        json!({"ok": true, "root": display_project_path(root), "path": relative,
-        "files": files, "truncated": truncated}),
-    )
+    let root_text = strip_verbatim_prefix(root, false)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(json!({"ok": true, "root": root_text, "path": relative,
+        "files": files, "truncated": truncated}))
 }
 
 pub(super) fn project_directory_preview(
@@ -2548,7 +2550,7 @@ fn project_search(root: &Path, query: &str) -> Result<Value, ApiError> {
     }
     Ok(json!({
         "ok": true,
-        "root": display_project_path(root),
+        "root": strip_verbatim_prefix(root, false).to_string_lossy().replace('\\', "/"),
         "path": "",
         "query": query,
         "files": files,
@@ -2595,7 +2597,10 @@ fn file_content_from_side(
     }
     let side_truncated = side.is_truncated();
     let bytes = side.bytes();
-    let mut result = json!({"ok": true, "root": display_project_path(root), "path": path,
+    let root_text = strip_verbatim_prefix(root, false)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut result = json!({"ok": true, "root": root_text, "path": path,
         "size": side.size, "kind": "unsupported", "truncated": side_truncated});
     if side.is_unsupported() {
         result["message"] = json!("设备、管道等操作系统特殊文件不提供内容预览");

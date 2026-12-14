@@ -12,10 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use super::{
-    FileStat, file_stat, is_reparse_or_symlink, is_valid_local_cwd, normalized_path_key,
-    strip_verbatim_prefix,
-};
+use super::{FileStat, file_stat, is_reparse_or_symlink, is_valid_local_cwd, normalized_path_key};
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -36,7 +33,7 @@ fn default_config_path() -> anyhow::Result<PathBuf> {
 
 /// 格式化为本机 Claude `.claude.json` 规范路径键（剥离 `\\?\`、统一 `/`、Windows 盘符大写）。
 pub(super) fn canonical_claude_project_key(path: &Path) -> String {
-    let stripped = strip_verbatim_prefix(path);
+    let stripped = elves_core::strip_verbatim_prefix(path, false);
     let mut text = stripped.to_string_lossy().replace('\\', "/");
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
@@ -51,7 +48,10 @@ pub(super) fn canonical_claude_project_key(path: &Path) -> String {
 
 fn resolve_path(path: &Path, strict: bool) -> anyhow::Result<PathBuf> {
     if path.exists() {
-        return Ok(strip_verbatim_prefix(&fs::canonicalize(path)?));
+        return Ok(elves_core::strip_verbatim_prefix(
+            &fs::canonicalize(path)?,
+            false,
+        ));
     }
     if strict {
         bail!("项目目录不存在");
@@ -69,7 +69,7 @@ fn resolve_path(path: &Path, strict: bool) -> anyhow::Result<PathBuf> {
         };
         cur = parent.to_path_buf();
     }
-    let mut resolved = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
+    let mut resolved = elves_core::strip_verbatim_prefix(&fs::canonicalize(&cur)?, false);
     for seg in missing.into_iter().rev() {
         resolved.push(seg);
     }

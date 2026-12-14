@@ -27,19 +27,8 @@ fn is_link_meta(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn strip_verbatim(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
-
 fn norm_key(path: &Path) -> String {
-    let stripped = strip_verbatim(path);
+    let stripped = elves_core::strip_verbatim_prefix(path, false);
     let mut text = stripped.to_string_lossy().replace('\\', "/");
     while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
         text.pop();
@@ -200,7 +189,10 @@ fn canonical_root(root: &Path) -> anyhow::Result<PathBuf> {
     let meta = fs::symlink_metadata(root).context("原生会话目录不存在，未删除")?;
     ensure!(!is_link_meta(&meta), "原生会话目录是符号链接，未删除");
     ensure!(meta.is_dir(), "原生会话目录不存在，未删除");
-    Ok(strip_verbatim(&fs::canonicalize(root)?))
+    Ok(elves_core::strip_verbatim_prefix(
+        &fs::canonicalize(root)?,
+        false,
+    ))
 }
 
 fn collect_tree(

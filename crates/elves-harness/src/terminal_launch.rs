@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::antigravity::agy_update::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
-use crate::desktop_launch::{ForegroundPolicy, display_path};
+use crate::desktop_launch::ForegroundPolicy;
 
 /// 零双引号 Bash `exec "$@"` 封装：经 `wt.exe` 重拼命令行传给 `wsl.exe` 时不会丢失引号保护。
 pub(crate) const BASH_EXEC_ARGS_ZERO_DQ: &str = r"eval $'exec \x22$@\x22'";
@@ -79,12 +79,15 @@ pub(crate) fn wt_new_tab_prefix(
     title: &str,
     direct_program: &Path,
 ) -> Vec<OsString> {
+    let working_dir_display = elves_core::strip_verbatim_prefix(working_dir, false)
+        .to_string_lossy()
+        .into_owned();
     let mut args: Vec<OsString> = [
         "-w",
         "new",
         "new-tab",
         "-d",
-        &display_path(working_dir),
+        working_dir_display.as_str(),
         "--title",
         title,
         "--suppressApplicationTitle",

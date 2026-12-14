@@ -14,9 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{
-    default_claude_root, file_stat, is_reparse_or_symlink, open_shared_read, strip_verbatim_prefix,
-};
+use super::{default_claude_root, file_stat, is_reparse_or_symlink, open_shared_read};
 
 const SAFE_FLOAT_MAX: f64 = 9_007_199_254_740_991.0;
 const MAX_LINE: usize = 32 * 1024 * 1024;
@@ -943,7 +941,7 @@ pub(crate) fn collect_in(
 pub(crate) fn collect(now_ms: u64, windows: &Value, prices: &Value) -> anyhow::Result<Value> {
     let projects_root = default_claude_root().join("projects");
     let scope_source = fs::canonicalize(&projects_root)
-        .map(|p| strip_verbatim_prefix(&p))
+        .map(|p| elves_core::strip_verbatim_prefix(&p, false))
         .unwrap_or_else(|_| projects_root.clone());
     let digest = Sha256::digest(scope_source.to_string_lossy().as_bytes());
     let mut scope = String::with_capacity(16);

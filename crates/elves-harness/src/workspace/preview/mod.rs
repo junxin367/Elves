@@ -591,7 +591,11 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
         return Err(changed());
     }
     result["ok"] = json!(true);
-    result["root"] = json!(display_project_path(root));
+    result["root"] = json!(
+        elves_core::strip_verbatim_prefix(root, false)
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
     result["path"] = json!(path);
     result["size"] = json!(size);
     result["format"] = json!(if ext.is_empty() {

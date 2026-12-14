@@ -234,7 +234,9 @@ pub(crate) fn build_minimal_codex_config(
             };
             if is_regular_file(&resolved) {
                 let normalized = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-                let normalized_str = strip_windows_verbatim_prefix(&normalized);
+                let normalized_str = elves_core::strip_verbatim_prefix(&normalized, true)
+                    .to_string_lossy()
+                    .into_owned();
                 target.insert(
                     "model_catalog_json".to_owned(),
                     toml::Value::String(normalized_str),
@@ -268,18 +270,6 @@ pub(crate) fn build_minimal_codex_config(
     }
 
     toml::to_string(&target).context("序列化隔离 Codex config.toml 失败")
-}
-
-fn strip_windows_verbatim_prefix(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    #[cfg(windows)]
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        if let Some(unc) = stripped.strip_prefix(r"UNC\") {
-            return format!(r"\\{unc}");
-        }
-        return stripped.to_owned();
-    }
-    raw.into_owned()
 }
 
 /// 合并 `config/read(includeLayers: true)` 中有效配置与所有配置层声明的 MCP 服务器，全部显式置为禁用。

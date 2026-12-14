@@ -69,21 +69,9 @@ pub(super) struct FileStat {
     pub mtime_ns: u128,
 }
 
-/// 剥离 Windows 扩展长度路径前缀 `\\?\` / `\\?\UNC\`。
-pub(super) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
-}
-
 /// 规范化用于路径相等/归属比较的键：剥离 `\\?\`、统一 `/`、Windows 下忽略大小写。
 pub(super) fn normalized_path_key(path: &Path) -> String {
-    let stripped = strip_verbatim_prefix(path);
+    let stripped = elves_core::strip_verbatim_prefix(path, false);
     let mut text = stripped.to_string_lossy().replace('\\', "/");
     while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
         text.pop();
@@ -584,9 +572,10 @@ mod tests {
         let config = dir.path().join(".claude.json");
 
         // 历史反斜杠键必须能被识别为已信任。
-        let backslash_key = strip_verbatim_prefix(&fs::canonicalize(&project).unwrap())
-            .to_string_lossy()
-            .into_owned();
+        let backslash_key =
+            elves_core::strip_verbatim_prefix(&fs::canonicalize(&project).unwrap(), false)
+                .to_string_lossy()
+                .into_owned();
         fs::write(
             &config,
             serde_json::to_string_pretty(&json!({

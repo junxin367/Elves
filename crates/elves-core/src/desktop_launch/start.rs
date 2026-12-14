@@ -14,7 +14,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::PCWSTR;
 
-use super::{LaunchError, display_path};
+use super::LaunchError;
+use crate::strip_verbatim_prefix;
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
@@ -25,7 +26,11 @@ struct ShellFileItem(*mut ITEMIDLIST);
 impl ShellFileItem {
     fn parse(path: &Path) -> Result<Self, LaunchError> {
         // 文件协议的相对路径使用 /；交给 Windows Shell 前转换为 \，仍使用已经校验过的根目录和原文件。
-        let path = wide(OsStr::new(&display_path(path).replace('/', r"\")));
+        let path = wide(OsStr::new(
+            &strip_verbatim_prefix(path, false)
+                .to_string_lossy()
+                .replace('/', r"\"),
+        ));
         let mut item = std::ptr::null_mut();
         unsafe { SHParseDisplayName(PCWSTR(path.as_ptr()), None, &mut item, 0, None) }
             .map_err(|error| LaunchError::LaunchFailed(error.to_string()))?;
@@ -58,7 +63,11 @@ pub(super) fn reveal_file(path: &Path) -> Result<(), LaunchError> {
 
 pub(super) fn open_with_default_app(path: &Path) -> Result<Option<u32>, LaunchError> {
     crate::windows_integration::ComApartment::run_in_sta(|| {
-        let file = wide(OsStr::new(&display_path(path).replace('/', r"\")));
+        let file = wide(OsStr::new(
+            &strip_verbatim_prefix(path, false)
+                .to_string_lossy()
+                .replace('/', r"\"),
+        ));
         // 用户要求本机独立客户端直接使用 Windows 当前默认关联，包括程序、脚本、安装包和快捷方式；
         // 不在 Elves 再做二次扩展名/危险关联拦截，但仍只交给 Shell 打开已授权、已校验的原文件。
         let mut info = SHELLEXECUTEINFOW {
@@ -196,7 +205,8 @@ pub(super) fn launch_executable(
 
     crate::windows_integration::ComApartment::run_in_sta(|| {
         let file = wide(program.as_os_str());
-        let directory = current_dir.map(|path| wide(OsStr::new(&display_path(path))));
+        let directory =
+            current_dir.map(|path| wide(strip_verbatim_prefix(path, false).as_os_str()));
         let mut parameters = Vec::new();
         for argument in &effective_args {
             if !parameters.is_empty() {
@@ -322,7 +332,11 @@ mod tests {
             std::fs::write(&file, b"shell file identity").unwrap();
             for path in [
                 file.clone(),
-                std::path::PathBuf::from(display_path(&file).replace('\\', "/")),
+                std::path::PathBuf::from(
+                    strip_verbatim_prefix(&file, false)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                ),
             ] {
                 let item = ShellFileItem::parse(&path)
                     .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
