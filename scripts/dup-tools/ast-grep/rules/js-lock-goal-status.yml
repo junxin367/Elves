@@ -1,4 +1,4 @@
-# ARCH-R45：目标编辑弹窗输入框微任务聚焦辅助，唯一实现位于 assets/harness/features/goal/status.js。
+# ARCH-R45：目标编辑弹窗输入框微任务聚焦与确认解除目标操作锁定辅助，唯一实现位于 assets/harness/features/goal/status.js。
 id: js-lock-goal-status
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^focusGoalEditInput$
+        regex: ^(?:focusGoalEditInput|confirmUnlockGoalEditPending)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^focusGoalEditInput$
+        regex: ^(?:focusGoalEditInput|confirmUnlockGoalEditPending)$

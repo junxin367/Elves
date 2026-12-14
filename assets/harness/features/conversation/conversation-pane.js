@@ -390,6 +390,12 @@ export function resolveSessionPanelCapabilities(mode = "subagent", overrides = n
   return Object.freeze(merged);
 }
 
+export function returnPaneToLiveTail(dataController, options) {
+  return typeof dataController?.returnToLiveTail === "function"
+    ? dataController.returnToLiveTail(options)
+    : Promise.resolve({ ok: false, reason: "unsupported" });
+}
+
 export function createSessionPanel({
   container = null,
   mode = "subagent",
@@ -1538,10 +1544,7 @@ export function createSessionPanel({
       },
       scrollToRenderedTurn,
       scheduleWindowSyncOnScroll,
-      returnToLiveTail: options =>
-        typeof dataController.returnToLiveTail === "function"
-          ? dataController.returnToLiveTail(options)
-          : Promise.resolve({ ok: false, reason: "unsupported" }),
+      returnToLiveTail: options => returnPaneToLiveTail(dataController, options),
       onRenderComplete: notifyTranscriptRender,
       getSortedTurns: () =>
         capabilities.writable ? withSentMessageDisplays([...state.turns.values()], id, { knownTurnIds: state.claudeOrder }) : [...state.turns.values()],
@@ -2517,8 +2520,7 @@ export function createSessionPanel({
     onTranscriptRender,
     jumpToTurn: options =>
       typeof dataController.jumpToTurn === "function" ? dataController.jumpToTurn(options) : Promise.resolve({ ok: false, reason: "unsupported" }),
-    returnToLiveTail: options =>
-      typeof dataController.returnToLiveTail === "function" ? dataController.returnToLiveTail(options) : Promise.resolve({ ok: false, reason: "unsupported" }),
+    returnToLiveTail: options => returnPaneToLiveTail(dataController, options),
     get composerScroll() {
       return composerController?.composerScroll || null;
     },

@@ -1070,6 +1070,30 @@ function orderRecentPriorityByStatus(scope, baseIds, pendingById) {
   return { order: next.order, effectivePending: next.pending, demotedIds };
 }
 
+export function createPriorityHoverDeactivateHandler(root, hoverGuard, setHovering) {
+  return () => {
+    if (!root.isConnected) {
+      hoverGuard.dispose();
+      return;
+    }
+    setHovering(false);
+  };
+}
+
+export function loadNextSidebarPage(deps = null) {
+  const loadPage = typeof deps?.loadPage === "function" ? deps.loadPage : loadSidebar;
+  const readSidebar = typeof deps?.readSidebar === "function" ? deps.readSidebar : getSidebar;
+  const notifyError = typeof deps?.notifyError === "function" ? deps.notifyError : notice;
+  void loadPage(readSidebar().nextCursor).catch(error => notifyError(error.message, true));
+}
+
+export function createPrioritySortSwitchAction(targetSort, currentSort, allowPendingSortSwitch, changePrioritySort) {
+  return () => {
+    const allowPending = typeof allowPendingSortSwitch === "function" ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
+    if (currentSort !== targetSort || allowPending) changePrioritySort?.(targetSort);
+  };
+}
+
 export function recentPriorityMenuOptions(
   showPinned,
   togglePinnedSection,
@@ -1107,10 +1131,7 @@ export function recentPriorityMenuOptions(
       selected: currentSort === "default",
       keepOpen: true,
       disabled,
-      action: () => {
-        const allowPending = typeof allowPendingSortSwitch === "function" ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
-        if (currentSort !== "default" || allowPending) changePrioritySort?.("default");
-      },
+      action: createPrioritySortSwitchAction("default", currentSort, allowPendingSortSwitch, changePrioritySort),
     },
     {
       value: "prioritySort:status",
@@ -1121,10 +1142,7 @@ export function recentPriorityMenuOptions(
       selected: currentSort === "status",
       keepOpen: true,
       disabled,
-      action: () => {
-        const allowPending = typeof allowPendingSortSwitch === "function" ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
-        if (currentSort !== "status" || allowPending) changePrioritySort?.("status");
-      },
+      action: createPrioritySortSwitchAction("status", currentSort, allowPendingSortSwitch, changePrioritySort),
     },
   ];
 }
@@ -1333,31 +1351,12 @@ export function renderSidebar() {
       if (event.pointerType === "touch") return;
       setHovering(inPriorityArea(event.target));
     };
+    const onHoverDeactivate = createPriorityHoverDeactivateHandler(root, hoverGuard, setHovering);
     root.addEventListener("pointermove", onPointerTrack, hoverOpts);
     root.addEventListener("pointerover", onPointerTrack, hoverOpts);
-    root.addEventListener(
-      "pointerleave",
-      () => {
-        if (!root.isConnected) {
-          hoverGuard.dispose();
-          return;
-        }
-        setHovering(false);
-      },
-      hoverOpts,
-    );
+    root.addEventListener("pointerleave", onHoverDeactivate, hoverOpts);
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      window.addEventListener(
-        "blur",
-        () => {
-          if (!root.isConnected) {
-            hoverGuard.dispose();
-            return;
-          }
-          setHovering(false);
-        },
-        hoverOpts,
-      );
+      window.addEventListener("blur", onHoverDeactivate, hoverOpts);
     }
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener(
@@ -2064,22 +2063,13 @@ export function renderSidebar() {
               renderSidebar();
             }),
           );
-        else if (getSidebar().nextCursor)
-          children.push(
-            reuseLoadMore("recent:load-more", "加载更多会话", "load-more", () => {
-              void loadSidebar(getSidebar().nextCursor).catch(error => notice(error.message, true));
-            }),
-          );
+        else if (getSidebar().nextCursor) children.push(reuseLoadMore("recent:load-more", "加载更多会话", "load-more", loadNextSidebarPage));
       }
       appendSection(`list:${group.key}`, group.label, children);
     }
   }
   if (preferences.mode === "project" && getSidebar().nextCursor)
-    rootChildren.push(
-      reuseLoadMore("project:load-more", "加载更多会话", "load-more", () => {
-        void loadSidebar(getSidebar().nextCursor).catch(error => notice(error.message, true));
-      }),
-    );
+    rootChildren.push(reuseLoadMore("project:load-more", "加载更多会话", "load-more", loadNextSidebarPage));
   reconcileDomChildren(root, rootChildren);
   if (!root.querySelector(".thread-row, .project-group")) {
     const empty = reuseEmpty("root:empty", "p", "empty-project", search ? "没有匹配的会话或项目" : "暂无最近会话");

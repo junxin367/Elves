@@ -1,0 +1,12 @@
+id: js-lock-conversation-pane
+valid:
+  - 'import { returnPaneToLiveTail } from "./conversation-pane.js";'
+  - 'const res = returnPaneToLiveTail(dataController, { smooth: true });'
+  - 'function returnToLiveTail(options) { return options; }'
+  - 'export { returnToLiveTail } from "./other.js";'
+invalid:
+  - 'function returnPaneToLiveTail(dc, options) { return dc.returnToLiveTail(options); }'
+  - 'export const returnPaneToLiveTail = (dc, options) => dc.returnToLiveTail(options);'
+  - 'export { returnPaneToLiveTail } from "./conversation-pane.js";'
+  - 'export { helper as returnPaneToLiveTail };'
+  - 'export { helper as returnPaneToLiveTail } from "./conversation-pane.js";'

@@ -6,7 +6,7 @@ import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.j
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
-import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
+import { flushMicrotasks, remoteBrowserGlobals } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 
 const noop = () => {};
@@ -2352,5 +2352,248 @@ test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统
     commandGuard,
     /"markRead"\s*=>\s*"read"[\s\S]*"markUnread"\s*=>\s*"unread"[\s\S]*_\s*=>\s*"metadata"/,
     "Claude 与 Antigravity 共享的 metadata_sidebar_reason 必须统一输出 read / unread / metadata",
+  );
+});
+
+test("ARCH-R45 r45-11-1: sidebar/list.js 唯一辅助函数覆盖悬停失活、下一页加载与排序切换动作", async () => {
+  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { createPriorityHoverDeactivateHandler, loadNextSidebarPage, createPrioritySortSwitchAction } =
+        await loader.importModule("features/sidebar/list.js");
+
+      // 1) createPriorityHoverDeactivateHandler: root 断连释放 hoverGuard，已连接仅重置悬停态
+      let disposed = 0;
+      const hoverStates = [];
+      const hoverGuard = {
+        dispose() {
+          disposed += 1;
+        },
+      };
+      const setHovering = next => hoverStates.push(next);
+      const disconnectedHandler = createPriorityHoverDeactivateHandler({ isConnected: false }, hoverGuard, setHovering);
+      disconnectedHandler();
+      assert.equal(disposed, 1);
+      assert.deepEqual(hoverStates, []);
+
+      const connectedHandler = createPriorityHoverDeactivateHandler({ isConnected: true }, hoverGuard, setHovering);
+      connectedHandler();
+      assert.equal(disposed, 1);
+      assert.deepEqual(hoverStates, [false]);
+
+      // 2) loadNextSidebarPage: 正常加载下一页 & 失败时 notice 提示
+      const loadedCursors = [];
+      const notices = [];
+      loadNextSidebarPage({
+        loadPage: async cursor => {
+          loadedCursors.push(cursor);
+        },
+        readSidebar: () => ({ nextCursor: "cursor-page-2" }),
+        notifyError: (message, isError) => notices.push({ message, isError }),
+      });
+      await flushMicrotasks();
+      assert.deepEqual(loadedCursors, ["cursor-page-2"]);
+      assert.deepEqual(notices, []);
+
+      loadNextSidebarPage({
+        loadPage: async cursor => {
+          loadedCursors.push(cursor);
+          throw new Error("sidebar page load failed");
+        },
+        readSidebar: () => ({ nextCursor: "cursor-page-3" }),
+        notifyError: (message, isError) => notices.push({ message, isError }),
+      });
+      await flushMicrotasks();
+      assert.deepEqual(loadedCursors, ["cursor-page-2", "cursor-page-3"]);
+      assert.deepEqual(notices, [{ message: "sidebar page load failed", isError: true }]);
+
+      // 3) createPrioritySortSwitchAction: "default" 与 "status" 切换、同值屏蔽及 allowPending 放行
+      const switches = [];
+      const toStatus = createPrioritySortSwitchAction("status", "default", false, next => switches.push(next));
+      toStatus();
+      assert.deepEqual(switches, ["status"]);
+
+      const sameBlocked = createPrioritySortSwitchAction("default", "default", false, next => switches.push(next));
+      sameBlocked();
+      assert.deepEqual(switches, ["status"]);
+
+      const sameAllowedBool = createPrioritySortSwitchAction("default", "default", true, next => switches.push(next));
+      sameAllowedBool();
+      assert.deepEqual(switches, ["status", "default"]);
+
+      let pendingFlag = false;
+      const sameAllowedFn = createPrioritySortSwitchAction(
+        "status",
+        "status",
+        () => pendingFlag,
+        next => switches.push(next),
+      );
+      sameAllowedFn();
+      assert.deepEqual(switches, ["status", "default"]);
+      pendingFlag = true;
+      sameAllowedFn();
+      assert.deepEqual(switches, ["status", "default", "status"]);
+
+      assert.doesNotThrow(() => {
+        createPrioritySortSwitchAction("default", "status", false, null)();
+      });
+    },
+    { globals },
+  );
+});
+
+test("ARCH-R45 r45-11-2: serializeClaudeMappingRow 剥离 1m 后缀并归一化设置行", async () => {
+  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { serializeClaudeMappingRow } = await loader.importModule("features/settings/instance-api-settings.js");
+      assert.deepEqual(
+        serializeClaudeMappingRow({
+          role: "sonnet",
+          alias: "  Sonnet 4.5  ",
+          request: "  claude-sonnet-4-5[1M]  ",
+          supports1m: false,
+        }),
+        {
+          role: "sonnet",
+          alias: "Sonnet 4.5",
+          request: "claude-sonnet-4-5",
+          supports1m: true,
+        },
+      );
+      assert.deepEqual(
+        serializeClaudeMappingRow({
+          role: "opus",
+          alias: "Opus",
+          request: "claude-opus-4-1[1m]",
+          supports1m: undefined,
+        }),
+        {
+          role: "opus",
+          alias: "Opus",
+          request: "claude-opus-4-1",
+          supports1m: true,
+        },
+      );
+      assert.deepEqual(
+        serializeClaudeMappingRow({
+          role: "custom",
+          alias: "  My Model ",
+          request: "  custom-model  ",
+          supports1m: true,
+        }),
+        {
+          role: "custom",
+          alias: "My Model",
+          request: "custom-model",
+          supports1m: true,
+        },
+      );
+      assert.deepEqual(
+        serializeClaudeMappingRow({
+          role: "haiku",
+          alias: "Haiku",
+          request: "claude-haiku-4-5",
+          supports1m: 1,
+        }),
+        {
+          role: "haiku",
+          alias: "Haiku",
+          request: "claude-haiku-4-5",
+          supports1m: false,
+        },
+      );
+    },
+    { globals },
+  );
+});
+
+test("ARCH-R45 r45-11-5: confirmUnlockGoalEditPending 覆盖弹窗确认、并发重验、状态清空与可选局部刷新回调", async () => {
+  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { confirmUnlockGoalEditPending } = await loader.importModule("features/goal/status.js");
+
+      // 1) 弹窗参数核对 + 用户取消时不清空不通知不回调
+      const confirmCalls = [];
+      const events = [];
+      const recordA = { id: "rec-1" };
+      const cancelled = await confirmUnlockGoalEditPending("thread-goal-1", {
+        confirm: async (title, message, okLabel, danger) => {
+          confirmCalls.push({ title, message, okLabel, danger });
+          return false;
+        },
+        getPending: () => recordA,
+        setPending: (...args) => events.push(["setPending", ...args]),
+        setDraft: (...args) => events.push(["setDraft", ...args]),
+        notifyChanged: id => events.push(["notifyChanged", id]),
+        onUnlocked: () => events.push(["onUnlocked"]),
+      });
+      assert.equal(cancelled, false);
+      assert.deepEqual(confirmCalls, [
+        {
+          title: "解除目标操作锁定",
+          message: "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
+          okLabel: "已核对，解除锁定",
+          danger: true,
+        },
+      ]);
+      assert.deepEqual(events, []);
+
+      // 2) 等待确认期间 pending 并发变化时不清空不刷新
+      let livePending = { id: "rec-before" };
+      const stale = await confirmUnlockGoalEditPending("thread-goal-2", {
+        confirm: async () => {
+          livePending = { id: "rec-after" };
+          return true;
+        },
+        getPending: () => livePending,
+        setPending: (...args) => events.push(["setPending", ...args]),
+        setDraft: (...args) => events.push(["setDraft", ...args]),
+        notifyChanged: id => events.push(["notifyChanged", id]),
+        onUnlocked: () => events.push(["onUnlocked"]),
+      });
+      assert.equal(stale, false);
+      assert.deepEqual(events, []);
+
+      // 3) 确认通过且未并发变化：无 onUnlocked（编辑弹窗路径）
+      const editorPending = { id: "rec-editor" };
+      const unlockedWithoutCb = await confirmUnlockGoalEditPending("thread-goal-3", {
+        confirm: async () => true,
+        getPending: () => editorPending,
+        setPending: (...args) => events.push(["setPending", ...args]),
+        setDraft: (...args) => events.push(["setDraft", ...args]),
+        notifyChanged: id => events.push(["notifyChanged", id]),
+      });
+      assert.equal(unlockedWithoutCb, true);
+      assert.deepEqual(events, [
+        ["setPending", "thread-goal-3", null],
+        ["setDraft", "thread-goal-3", null],
+        ["notifyChanged", "thread-goal-3"],
+      ]);
+
+      // 4) 确认通过且未并发变化：带 onUnlocked（紧凑回执区路径）
+      events.length = 0;
+      const compactPending = { id: "rec-compact" };
+      const unlockedWithCb = await confirmUnlockGoalEditPending("thread-goal-4", {
+        confirm: async () => true,
+        getPending: () => compactPending,
+        setPending: (...args) => events.push(["setPending", ...args]),
+        setDraft: (...args) => events.push(["setDraft", ...args]),
+        notifyChanged: id => events.push(["notifyChanged", id]),
+        onUnlocked: () => events.push(["onUnlocked"]),
+      });
+      assert.equal(unlockedWithCb, true);
+      assert.deepEqual(events, [
+        ["setPending", "thread-goal-4", null],
+        ["setDraft", "thread-goal-4", null],
+        ["notifyChanged", "thread-goal-4"],
+        ["onUnlocked"],
+      ]);
+    },
+    { globals },
   );
 });

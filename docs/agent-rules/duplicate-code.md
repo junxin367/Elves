@@ -92,7 +92,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 只读快照在途写入叠加层按 opId 安全清理与实例独立串行 Promise 队列工厂 | `js-lock-recovery-store` | `assets/harness/recovery-store.js`：`clearPendingWriteIfCurrent`、`createSerialQueue` |
 | 变更面板项目缓存与详情引用清理 | `js-lock-changes-store` | `assets/harness/session-tools/changes-store.js`：`clearChangesProjects` |
 | 输入区目标前缀剥离偏移量条目批量前移 | `js-lock-composer-view-model` | `assets/harness/features/composer/composer-view-model.js`：`shiftOffsetItems` |
-| 目标编辑弹窗输入框微任务聚焦 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput` |
+| 目标编辑弹窗输入框微任务聚焦与确认解除目标操作锁定 | `js-lock-goal-status` | `assets/harness/features/goal/status.js`：`focusGoalEditInput`、`confirmUnlockGoalEditPending` |
 | HTTP 辅助并发槽位释放与队列唤醒 | `js-lock-request-scheduler` | `assets/harness/core/request-scheduler.js`：`releaseAuxSlot` |
 | 行内标签指针 6px 位移与非折叠选区防误触点击守卫 | `js-lock-messages-media` | `assets/harness/features/messages/media.js`：`bindGuardedClick` |
 | 附件缩略图与原图多候选线路回退恢复启动 | `js-lock-attachments` | `assets/harness/attachments.js`：`startImageRecovery` |
@@ -121,6 +121,10 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | FRP 配置字段更新并按自定义公网来源标志清空 publicOrigin | `js-lock-remote-access` | `assets/harness/features/remote-access.js`：`patchFrpConfigWithAutoOrigin` |
 | 日历月份步进与跨年回绕 | `js-lock-ui-datetime` | `assets/harness/ui/datetime.js`：`stepCalendarMonth` |
 | 渲染消息条目与 `turnId:id` 数据键匹配 | `js-lock-media-state` | `assets/harness/features/messages/media-state.js`：`matchesRenderedMessageItem` |
+| 侧栏优先事项悬停失活回调、侧栏下一页加载回调与优先级排序切换动作 | `js-lock-sidebar-list` | `assets/harness/features/sidebar/list.js`：`createPriorityHoverDeactivateHandler`、`loadNextSidebarPage`、`createPrioritySortSwitchAction` |
+| Claude 实例 API 模型映射行 1m 后缀剥离与归一化 | `js-lock-instance-api-settings` | `assets/harness/features/settings/instance-api-settings.js`：`serializeClaudeMappingRow` |
+| 会话面板回底实时流委托与不支持降级返回 | `js-lock-conversation-pane` | `assets/harness/features/conversation/conversation-pane.js`：`returnPaneToLiveTail`（因其他模块仍有同名方法，不锁 `returnToLiveTail`） |
+| 用户消息导航高亮闪烁样式移除与定时器重置 | `js-lock-user-message-nav` | `assets/harness/features/conversation/user-message-nav.js`：`clearFlashHighlight` |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

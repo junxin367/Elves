@@ -1,0 +1,14 @@
+id: js-lock-sidebar-list
+valid:
+  - 'import { createPriorityHoverDeactivateHandler, loadNextSidebarPage, createPrioritySortSwitchAction } from "./list.js";'
+  - 'const action = createPrioritySortSwitchAction("status", "default", false, changeSort);'
+  - 'function createPriorityHoverDeactivateHandlerLocal() {}'
+  - 'function loadNextSidebarPageLocal() {}'
+  - 'export { loadNextSidebarPageLocal } from "./other.js";'
+invalid:
+  - 'function createPriorityHoverDeactivateHandler(root, guard, setHovering) { return () => {}; }'
+  - 'export const loadNextSidebarPage = () => {};'
+  - 'export function createPrioritySortSwitchAction(target) { return () => target; }'
+  - 'export { loadNextSidebarPage } from "./list.js";'
+  - 'export { helper as createPrioritySortSwitchAction };'
+  - 'export { helper as createPriorityHoverDeactivateHandler } from "./list.js";'

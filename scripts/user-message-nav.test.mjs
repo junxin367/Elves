@@ -2639,3 +2639,84 @@ test("ARCH-R22: 4 处网络失败调用点统一使用 isNetworkFailure 且原�
     { globals: loginGlobals },
   );
 });
+
+test("ARCH-R45 r45-11-3: returnPaneToLiveTail 委托 dataController.returnToLiveTail 并在不支持时返回降级结果", async () => {
+  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
+  await withHarnessMocks(
+    {},
+    async loader => {
+      const { returnPaneToLiveTail } = await loader.importModule("features/conversation/conversation-pane.js");
+      const received = [];
+      const supported = await returnPaneToLiveTail(
+        {
+          returnToLiveTail: async options => {
+            received.push(options);
+            return { ok: true, mode: "live" };
+          },
+        },
+        { smooth: false },
+      );
+      assert.deepEqual(received, [{ smooth: false }]);
+      assert.deepEqual(supported, { ok: true, mode: "live" });
+
+      assert.deepEqual(await returnPaneToLiveTail({}, { smooth: true }), { ok: false, reason: "unsupported" });
+      assert.deepEqual(await returnPaneToLiveTail(null, { smooth: true }), { ok: false, reason: "unsupported" });
+    },
+    { globals },
+  );
+});
+
+test("ARCH-R45 r45-11-4: clearFlashHighlight 复用于定时器到期、重复触发切换与 dispose 清理", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    await runWithNavModule(async (mod, { doc }) => {
+      const { hostEl, messagesEl } = createNavStage(doc, { clientHeight: 500 });
+      const turns = Array.from({ length: 4 }, (_, i) => makeTurn(i));
+      const nodeMap = attachRenderedTurnNodes(doc, messagesEl, turns, { spacingPx: 260, contentLeft: 80 });
+
+      const nav = mod.createUserMessageNav({
+        hostEl,
+        messagesEl,
+        getThreadId: () => "t-flash-dedup",
+        getOwnerScope: () => "local",
+        getTurns: () => turns,
+        getTurnNode: id => nodeMap.get(id) || null,
+        getLeftGutterPx: () => 80,
+        isDesktopMain: () => true,
+        isReducedMotion: () => false,
+        flashDurationMs: 100,
+      });
+
+      nav.mount();
+      nav.refresh({ immediate: true });
+      const ticks = nav.getState().railEl.querySelectorAll(".user-msg-nav-tick");
+      const bubble1 = nodeMap.get("turn-1").querySelector(".user-bubble");
+      const bubble2 = nodeMap.get("turn-2").querySelector(".user-bubble");
+
+      // 首次触发高亮后，在 60ms 处切换到另一气泡：旧气泡立刻清理，100ms（旧到期点）不误清第二个气泡，160ms（新到期点）才经 clearFlashHighlight 清理
+      ticks[1].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), true);
+
+      t.mock.timers.tick(60);
+      ticks[2].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false);
+      assert.equal(bubble2.classList.contains("user-msg-nav-flash"), true);
+
+      t.mock.timers.tick(50);
+      assert.equal(bubble2.classList.contains("user-msg-nav-flash"), true);
+
+      t.mock.timers.tick(60);
+      await flushMicrotasks();
+      assert.equal(bubble2.classList.contains("user-msg-nav-flash"), false);
+
+      // 到期前 dispose() 立即清理并取消定时器
+      ticks[1].dispatchEvent({ type: "click", bubbles: true });
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), true);
+      nav.dispose();
+      assert.equal(bubble1.classList.contains("user-msg-nav-flash"), false);
+      t.mock.timers.tick(150);
+    });
+  } finally {
+    t.mock.timers.reset();
+  }
+});

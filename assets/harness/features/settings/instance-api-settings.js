@@ -79,6 +79,16 @@ function roleLabel(role) {
   return CLAUDE_FIXED_ROLES.find(item => item.role === role)?.label || "自定义";
 }
 
+export function serializeClaudeMappingRow(row) {
+  const { base, had1m } = strip1mSuffix(row.request);
+  return {
+    role: row.role,
+    alias: row.alias.trim(),
+    request: base,
+    supports1m: row.supports1m === true || had1m,
+  };
+}
+
 function serializeDraft(draft, isClaude) {
   if (isClaude) {
     return JSON.stringify({
@@ -86,15 +96,7 @@ function serializeDraft(draft, isClaude) {
       url: draft.url.trim(),
       key: draft.key.trim(),
       authMode: draft.authMode === "api_key" ? "api_key" : "auth_token",
-      mappings: draft.mappings.map(row => {
-        const { base, had1m } = strip1mSuffix(row.request);
-        return {
-          role: row.role,
-          alias: row.alias.trim(),
-          request: base,
-          supports1m: row.supports1m === true || had1m,
-        };
-      }),
+      mappings: draft.mappings.map(serializeClaudeMappingRow),
     });
   }
   return JSON.stringify({
@@ -1069,15 +1071,7 @@ export function mountInstanceApiSettings({ container, instanceId, instanceLabel,
         url,
         key,
         authMode: draft.authMode === "api_key" ? "api_key" : "auth_token",
-        mappings: draft.mappings.map(row => {
-          const { base, had1m } = strip1mSuffix(row.request);
-          return {
-            role: row.role,
-            alias: row.alias.trim(),
-            request: base,
-            supports1m: row.supports1m === true || had1m,
-          };
-        }),
+        mappings: draft.mappings.map(serializeClaudeMappingRow),
       };
     }
 

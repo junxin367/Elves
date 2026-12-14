@@ -245,6 +245,35 @@ export function focusGoalEditInput() {
     if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus();
   });
 }
+export async function confirmUnlockGoalEditPending(
+  threadId,
+  {
+    onUnlocked = null,
+    confirm = confirmAction,
+    getPending = goalEditPendingFor,
+    setPending = setGoalEditPendingFor,
+    setDraft = setGoalEditDraftFor,
+    notifyChanged = notifyGoalStatusChanged,
+  } = {},
+) {
+  const current = getPending(threadId);
+  if (
+    !(await confirm(
+      "解除目标操作锁定",
+      "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
+      "已核对，解除锁定",
+      true,
+    )) ||
+    getPending(threadId) !== current
+  ) {
+    return false;
+  }
+  setPending(threadId, null);
+  setDraft(threadId, null);
+  notifyChanged(threadId);
+  onUnlocked?.();
+  return true;
+}
 function beginGoalEdit(goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅当轮只读展示，禁止编辑。
   if (goal?.source === "antigravity") return;
@@ -460,22 +489,7 @@ function renderGoalEditor(goal, pendingRecord) {
     label: "已在桌面核对",
     accessibleLabel: "确认在桌面核对后解除目标操作锁定",
     variant: "secondary",
-    onClick: async () => {
-      const current = goalEditPendingFor(draft.threadId);
-      if (
-        (await confirmAction(
-          "解除目标操作锁定",
-          "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-          "已核对，解除锁定",
-          true,
-        )) &&
-        goalEditPendingFor(draft.threadId) === current
-      ) {
-        setGoalEditPendingFor(draft.threadId, null);
-        setGoalEditDraftFor(draft.threadId, null);
-        notifyGoalStatusChanged(draft.threadId);
-      }
-    },
+    onClick: () => confirmUnlockGoalEditPending(draft.threadId),
   });
   const save = createButton({ label: "保存", accessibleLabel: "保存目标内容", variant: "primary", onClick: () => void submitGoalEdit() });
   receiptActions.append(check, unlock);
@@ -658,23 +672,12 @@ export function createGoalStatusController({
         accessibleLabel: "确认在桌面核对后解除目标操作锁定",
         variant: "text",
         size: "sm",
-        onClick: async () => {
-          const current = goalEditPendingFor(threadId);
-          if (
-            (await confirmAction(
-              "解除目标操作锁定",
-              "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-              "已核对，解除锁定",
-              true,
-            )) &&
-            goalEditPendingFor(threadId) === current
-          ) {
-            setGoalEditPendingFor(threadId, null);
-            setGoalEditDraftFor(threadId, null);
-            notifyGoalStatusChanged(threadId);
-            if (!isDisposed()) render();
-          }
-        },
+        onClick: () =>
+          confirmUnlockGoalEditPending(threadId, {
+            onUnlocked: () => {
+              if (!isDisposed()) render();
+            },
+          }),
       });
       container.append(unlock);
     }

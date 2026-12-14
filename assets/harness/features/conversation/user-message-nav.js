@@ -1294,13 +1294,7 @@ export function createUserMessageNav(options = {}) {
     target.classList.remove("user-msg-nav-flash");
     target.classList.add("user-msg-nav-flash");
     flashTargetNode = target;
-    flashTimer = setTimeout(() => {
-      flashTimer = null;
-      if (flashTargetNode) {
-        flashTargetNode.classList?.remove?.("user-msg-nav-flash");
-        flashTargetNode = null;
-      }
-    }, flashDurationMs);
+    flashTimer = setTimeout(clearFlashHighlight, flashDurationMs);
   }
 
   function computeTargetScrollTop(node) {
