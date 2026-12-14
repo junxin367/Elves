@@ -65,6 +65,9 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
 | 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
 | 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
+| 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
+| 工作区相对路径提及归属匹配 | `js-lock-quotes-model` | `assets/harness/features/quotes/model.js`：`matchesWorkspaceRelativeMentionPath` |
+| 文件提及选择数组校验 | `js-lock-file-mentions` | `assets/harness/features/composer/file-mentions.js`：`validFileMentionSelection`（同时锁定已删除旧名 `validOptionalFileMentions` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

@@ -1,0 +1,14 @@
+id: js-lock-quotes-model
+valid:
+  - 'import { matchesWorkspaceRelativeMentionPath } from "../quotes/model.js";'
+  - 'if (matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel)) return true;'
+  - 'function matchesWorkspaceRelativeMentionPathLike(a, b, c) { return Boolean(a && b && c); }'
+  - 'export { matchesWorkspaceRelativeMentionPathLike } from "./other.js";'
+invalid:
+  - 'function matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel) { return false; }'
+  - 'export function matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel) { return false; }'
+  - 'const matchesWorkspaceRelativeMentionPath = (normPath, normCwd, cmpRel) => false;'
+  - 'export { matchesWorkspaceRelativeMentionPath } from "../quotes/model.js";'
+  - 'export { matchesWorkspaceRelativeMentionPath };'
+  - 'export { helper as matchesWorkspaceRelativeMentionPath };'
+  - 'export { helper as matchesWorkspaceRelativeMentionPath } from "../quotes/model.js";'

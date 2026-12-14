@@ -25,6 +25,7 @@ import { TestElement } from "./harness-ui-state/element.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
 import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
+import { normalizeWorkspaceRelativePath } from "../assets/harness/file-reference.js";
 import {
   MAX_INLINE_QUOTES,
   MAX_INLINE_QUOTE_CHARS,
@@ -38,8 +39,8 @@ import {
   isGoalSlashPrompt,
   isInlineQuoteCandidate,
   isLeadingSlashSkillPrompt,
+  matchesWorkspaceRelativeMentionPath,
   normalizeQuoteInput,
-  normalizeWorkspaceRelativePath,
   reconcileInlineQuotesForPlainEdit,
   sameQuotesList,
   serializeQuotesPayload,
@@ -2153,6 +2154,7 @@ async function evalPcQuoteCoreInPage(cdp) {
 async function evalPcQuoteRegressionsInPage(cdp) {
   return cdp.eval(`(async () => {
       const { model, selection, render, registry, mainPane, messagesEl, quotesBar, sel, mdMod, selectRange } = window.__quoteE2eCtx;
+      const fileRef = await import("/file-reference.js");
 
       // 场景 E（R3 架构收口回归）：路径安全对齐、Git 子目录/软链接/UNC 单源去重、同面板双容器 Popover 隔离、折叠活动组 manualOpen 同步与隐藏面板拒静默
       const badRelRejected = [
@@ -2160,7 +2162,7 @@ async function evalPcQuoteRegressionsInPage(cdp) {
         "FILE:///etc/passwd",
         ".git./config",
         "src/foo:ads"
-      ].every(p => model.normalizeWorkspaceRelativePath(p) === "");
+      ].every(p => fileRef.normalizeWorkspaceRelativePath(p) === "");
       const subdirQuote = [{ kind: "workspaceFile", path: "packages/app/src/index.ts" }];
       const symlinkQuote = [{ kind: "workspaceFile", path: "src/alias.rs", resolvedPath: "E:\\\\repo\\\\real\\\\impl.rs" }];
       const repoInputFilesQuote = [{ kind: "workspaceFile", path: "tests/input-files/case1.json", resolvedPath: "E:\\\\repo\\\\tests\\\\input-files\\\\case1.json" }];
@@ -3244,4 +3246,41 @@ test("[OPT-011 真实无头 Chromium 行内短引用 E2E 回归] 短引用插光
       );
     },
   );
+});
+
+test("[ARCH-R45 单元测试] normalizeWorkspaceRelativePath 与 matchesWorkspaceRelativeMentionPath 边界与非法输入", () => {
+  // 1) file-reference.js::normalizeWorkspaceRelativePath 唯一实现直接校验
+  assert.equal(normalizeWorkspaceRelativePath("README.md"), "README.md");
+  assert.equal(normalizeWorkspaceRelativePath("./a\\\\b///c/./d.ts"), "a/b/c/d.ts");
+  assert.equal(normalizeWorkspaceRelativePath(""), "");
+  assert.equal(normalizeWorkspaceRelativePath(null), "");
+  assert.equal(normalizeWorkspaceRelativePath(undefined), "");
+  assert.equal(normalizeWorkspaceRelativePath("a".repeat(1025)), "");
+  assert.equal(normalizeWorkspaceRelativePath("a".repeat(1024)), "a".repeat(1024));
+  assert.equal(normalizeWorkspaceRelativePath(" src/lib.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/lib.rs "), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/\u0000lib.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/\u200blib.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("/abs/path.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("\\abs\\path.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("C:\\repo\\a.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath("file:///etc/passwd"), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/foo:ads"), "");
+  assert.equal(normalizeWorkspaceRelativePath("a/../b.rs"), "");
+  assert.equal(normalizeWorkspaceRelativePath(".GIT/config"), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/.git./config"), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/file "), "");
+  assert.equal(normalizeWorkspaceRelativePath("src/dir./a.rs"), "");
+
+  // 2) quotes/model.js::matchesWorkspaceRelativeMentionPath 唯一实现直接校验
+  assert.equal(matchesWorkspaceRelativeMentionPath("", "e:/repo", "src/a.js"), false);
+  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/src/a.js", "e:/repo", ""), false);
+  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/src/a.js", "e:/repo", "src/a.js"), true);
+  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/packages/app/src/index.ts", "e:/repo/packages/app", "packages/app/src/index.ts"), true);
+  assert.equal(matchesWorkspaceRelativeMentionPath("e:/repo/other/src/index.ts", "e:/repo/packages/app", "other/src/index.ts"), true);
+  assert.equal(matchesWorkspaceRelativeMentionPath("e:/other/src/a.js", "e:/repo/packages/app", "src/a.js"), false);
+  assert.equal(matchesWorkspaceRelativeMentionPath("/src/a.js", "/repo", "src/a.js"), false);
+  assert.equal(matchesWorkspaceRelativeMentionPath("src/a.js", "", "src/a.js"), true);
+  assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/src/a.js", "", "src/a.js"), true);
+  assert.equal(matchesWorkspaceRelativeMentionPath("/workspace/my-src/a.js", "", "src/a.js"), false);
 });

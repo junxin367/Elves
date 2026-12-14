@@ -22,6 +22,7 @@ import {
   parseFileMentionPath,
   sameFileMentionsList,
   serializeFileMentionDraftEntry,
+  validFileMentionSelection,
 } from "../assets/harness/features/composer/file-mentions.js";
 import { parsePastedFileMentionsFromHtml, readAtQuery } from "../assets/harness/features/composer/composer-rules.js";
 import { appearanceContrastRatio, appearanceThemeColors, mixColor } from "../assets/harness/features/appearance/theme.js";
@@ -127,6 +128,7 @@ function createLocalFileActionsMocks({
     overrides.fileReference = {
       localFileReference: value => ({ path: value, name: value.split(/[\\/]/).at(-1) || value, line: null }),
       normalizeAbsoluteMentionPath: value => value,
+      normalizeWorkspaceRelativePath: normalizeFileMentionPath,
     };
     overrides.skillPath = { isOpenableSkillPath: () => false, normalizeSkillFilePath: value => value };
     overrides.dom = createDomOverrides(dom.makeEl, dom.document);
@@ -135,7 +137,6 @@ function createLocalFileActionsMocks({
     overrides.position = {
       menuHorizontalLeft: (box, w, vp, pad) => Math.max(vp.left + pad, Math.min(box.left, vp.left + vp.width - w - pad)),
     };
-    overrides.model = { normalizeWorkspaceRelativePath: normalizeFileMentionPath };
   }
   if (popupOverrides) overrides.popup = popupOverrides;
   return mockModules(plain, overrides);
@@ -1569,4 +1570,35 @@ test("[R1-P1] ARCH-005 local-files.js：目录链接禁止误放行「打开文�
     },
     { globals: { document: dom.document, window: dom.window } },
   );
+});
+
+test("[ARCH-R45 单元测试] validFileMentionSelection 边界与非法输入", () => {
+  assert.equal(validFileMentionSelection(null), true);
+  assert.equal(validFileMentionSelection(undefined), true);
+  assert.equal(validFileMentionSelection([]), true);
+  assert.equal(validFileMentionSelection("src/app.js"), false);
+  assert.equal(validFileMentionSelection({}), false);
+  assert.equal(validFileMentionSelection(123), false);
+
+  assert.equal(
+    validFileMentionSelection([
+      { path: "src/app.js", name: "app.js", isDir: false, _offset: 0 },
+      { path: "src/components/", isDir: true, _offset: 12 },
+    ]),
+    true,
+  );
+
+  // 非法条目、非对象、越权路径必须拒绝
+  assert.equal(validFileMentionSelection([null]), false);
+  assert.equal(validFileMentionSelection(["src/app.js"]), false);
+  assert.equal(validFileMentionSelection([{ path: "" }]), false);
+  assert.equal(validFileMentionSelection([{ path: "../secret.txt" }]), false);
+  assert.equal(validFileMentionSelection([{ path: "C:\\Windows\\win.ini" }]), false);
+  assert.equal(validFileMentionSelection([{ path: ".git/config" }]), false);
+  assert.equal(validFileMentionSelection([{ path: "src/ok.js" }, { path: "/etc/passwd" }]), false);
+
+  // 上限边界：等于 MAX_FILE_MENTIONS 放行，超过 MAX_FILE_MENTIONS 拒绝
+  const atLimit = Array.from({ length: MAX_FILE_MENTIONS }, (_, idx) => ({ path: `src/f${idx}.js` }));
+  assert.equal(validFileMentionSelection(atLimit), true);
+  assert.equal(validFileMentionSelection([...atLimit, { path: "src/extra.js" }]), false);
 });

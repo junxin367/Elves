@@ -1,7 +1,7 @@
 // 在系统默认浏览器中打开会话工作区内的本机文件。
 
 import { desktopWindowBridge, isAndroidContainer, openAndroidBrowser } from "../platform.js";
-import { localFileReference, normalizeAbsoluteMentionPath } from "../file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../file-reference.js";
 import { isOpenableSkillPath, normalizeSkillFilePath } from "../skill-path.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
@@ -13,7 +13,6 @@ import { buildWorkspaceTargetMenuDescriptors, inferWorkspaceTargetFallbackCapabi
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
-import { normalizeWorkspaceRelativePath } from "./quotes/model.js";
 import { resolveTargetWritablePane } from "./quotes/selection.js";
 import { relatedSessionView } from "./session/related-state.js";
 

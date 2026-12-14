@@ -3,7 +3,7 @@
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
-import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "../composer/file-mentions.js";
+import { validFileMentionSelection } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry } from "../quotes/model.js";
@@ -63,11 +63,6 @@ export let queuedEditCheckVersion = 0;
 export function setQueuedEditCheckVersion(value) {
   return (queuedEditCheckVersion = value);
 }
-function validOptionalFileMentions(value) {
-  if (value == null) return true;
-  if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
-  return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
-}
 function validOptionalInlineQuotes(value) {
   if (value == null) return true;
   if (!Array.isArray(value) || value.length > MAX_INLINE_QUOTES) return false;
@@ -84,11 +79,11 @@ export function validQueuedMessageEdit(edit, depth = 0) {
     typeof edit.originalText === "string" &&
     typeof edit.text === "string" &&
     validSkillSelection(edit.skills) &&
-    validOptionalFileMentions(edit.fileMentions) &&
+    validFileMentionSelection(edit.fileMentions) &&
     validOptionalInlineQuotes(edit.inlineQuotes) &&
     typeof edit.backup?.text === "string" &&
     validSkillSelection(edit.backup.skills) &&
-    validOptionalFileMentions(edit.backup.fileMentions) &&
+    validFileMentionSelection(edit.backup.fileMentions) &&
     validOptionalInlineQuotes(edit.backup.inlineQuotes) &&
     (edit.backup.goalMode == null || (typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))) &&
     (!(edit.imageRemoval === true || edit.imageEditing === true) || (validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))) &&

@@ -1,0 +1,15 @@
+id: js-lock-file-mentions
+valid:
+  - 'import { validFileMentionSelection } from "./file-mentions.js";'
+  - 'const ok = validFileMentionSelection(draft.fileMentions);'
+  - 'function validFileMentionSelectionLike(value) { return Array.isArray(value); }'
+  - 'export { validFileMentionSelectionLike } from "./other.js";'
+invalid:
+  - 'function validFileMentionSelection(value) { return Array.isArray(value); }'
+  - 'export function validFileMentionSelection(value) { return Array.isArray(value); }'
+  - 'function validOptionalFileMentions(value) { return value == null || Array.isArray(value); }'
+  - 'const validFileMentionSelection = value => value == null;'
+  - 'export { validFileMentionSelection } from "./file-mentions.js";'
+  - 'export { validFileMentionSelection };'
+  - 'export { helper as validFileMentionSelection };'
+  - 'export { helper as validOptionalFileMentions } from "./file-mentions.js";'

@@ -1460,7 +1460,6 @@ async function createSessionComposerSendHarness({
         smallInputStorageRecord: () => null,
         snapshotDraft: () => ({ text: promptValue, skills: [], attachments: [], quotes: [] }),
         storedDraft: () => ({ text: "", skills: [], attachments: [], quotes: [] }),
-        validFileMentionSelection: () => [],
         validInlineQuoteSelection: () => [],
       },
       fileMentions: {
@@ -1471,6 +1470,7 @@ async function createSessionComposerSendHarness({
         normalizeFileMentionPath: v => v || "",
         renderFileMentionChips: noop,
         syncFileMentionState: noop,
+        validFileMentionSelection: () => true,
       },
       metrics: createMetricsMock(),
       modelCatalog: createModelCatalogMock(),

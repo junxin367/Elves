@@ -50,10 +50,9 @@ import {
   storeDraft,
   storedDraft,
   submittedDrafts,
-  validFileMentionSelection,
   validInlineQuoteSelection,
 } from "./drafts.js";
-import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "./file-mentions.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, validFileMentionSelection } from "./file-mentions.js";
 import { shouldResetComposerModelChoice } from "./composer-rules.js";
 import { MAX_INLINE_QUOTES, normalizeInlineQuoteEntry, normalizeQuoteInput, splitQuotesByPlacement } from "../quotes/model.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";

@@ -2,9 +2,10 @@
 // 覆盖会话正文/代码块/用户历史/展开态工具输出、工作区文件源码/Markdown/表格/富文档/提取文字态 PDF、Git Diff；
 // 严格遵守隐私边界（项目外文件降级纯文本不带路径）与跨面板规则（PC 宽屏支持右侧只读子智能体引用到左侧可写主会话）。
 
+import { normalizeWorkspaceRelativePath } from "../../file-reference.js";
 import { conversationPaneFromNode, getConversationPanesForThread, getLastActiveWritablePane, getMainConversationPane } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
-import { normalizeQuoteInput, normalizeWorkspaceRelativePath } from "./model.js";
+import { normalizeQuoteInput } from "./model.js";
 
 const FORBIDDEN_SELECTION_SELECTOR = [
   "textarea",

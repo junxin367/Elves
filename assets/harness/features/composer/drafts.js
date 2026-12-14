@@ -10,7 +10,7 @@ import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { creationBackend, creationInstanceId, creationProject } from "./creation-state.js";
-import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList } from "./file-mentions.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry, sameFileMentionsList, validFileMentionSelection } from "./file-mentions.js";
 import { draftPermissionBackends, draftPermissionChoices } from "./options-state.js";
 import { sameSkills, serializeComposerPromptParts, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
@@ -74,11 +74,6 @@ export function newDraftKey(_projectId, _backend = "codex", _instanceId = "") {
   // 用户要求对齐 Codex App（方案 B）：新建会话使用全局单一草稿槽位 `$new`，
   // 切换项目或切换会话实例时不再按 (实例, 项目) 拆分隔离草稿导致已填写正文与附件消失。
   return NEW_DRAFT_KEY;
-}
-export function validFileMentionSelection(value) {
-  if (value == null) return true;
-  if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
-  return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
 }
 export function validInlineQuoteSelection(value) {
   if (value == null) return true;

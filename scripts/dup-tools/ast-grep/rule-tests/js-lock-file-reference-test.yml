@@ -1,0 +1,14 @@
+id: js-lock-file-reference
+valid:
+  - 'import { normalizeWorkspaceRelativePath } from "./file-reference.js";'
+  - 'const normalized = normalizeWorkspaceRelativePath("src/app.js");'
+  - 'function normalizeWorkspaceRelativePathLike(raw) { return String(raw ?? ""); }'
+  - 'export { normalizeWorkspaceRelativePathLike } from "./other.js";'
+invalid:
+  - 'function normalizeWorkspaceRelativePath(raw) { return String(raw ?? ""); }'
+  - 'export function normalizeWorkspaceRelativePath(raw) { return String(raw ?? ""); }'
+  - 'const normalizeWorkspaceMentionRelativePath = raw => String(raw ?? "");'
+  - 'export { normalizeWorkspaceRelativePath } from "../../file-reference.js";'
+  - 'export { normalizeWorkspaceRelativePath };'
+  - 'export { helper as normalizeWorkspaceRelativePath };'
+  - 'export { helper as normalizeWorkspaceMentionRelativePath } from "./file-reference.js";'

@@ -5,6 +5,8 @@
 // 3. 旁路仅存 0-based 行号区间与轻量预览（<1KB），前端按 lineRange 从原消息文本脱壳还原完整摘录供历史行内编辑重发；
 // 4. 仅工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝或降级纯文本。
 
+import { normalizeWorkspaceRelativePath } from "../../file-reference.js";
+
 export const MAX_QUOTES = 5;
 // 用户要求（2026-12-09）：短内容引用直接内联在编辑信息中，长内容放顶部；单条消息最多 10 处行内短引用，单条上限 60 字符。
 // 同步核对：crates/elves-harness/src/quote_refs.rs（MAX_INLINE_QUOTES / MAX_INLINE_QUOTE_CHARS）。
@@ -56,22 +58,6 @@ export function sanitizeSingleLine(text, maxChars = MAX_QUOTE_PREVIEW_CHARS) {
   return [...collapsed].slice(0, maxChars).join("");
 }
 
-export function normalizeWorkspaceRelativePath(raw) {
-  const value = String(raw ?? "");
-  if (!value || value.length > 1024) return "";
-  if (/[\x00-\x1f\x7f\u200b]/.test(value) || /^\s|\s$/.test(value)) return "";
-  // 与后端 workspace::safe_relative_path / quote_refs::validate_workspace_relative_path 保持单一安全口径：
-  // 禁止静默裁剪首尾空白，拦截前导斜杠、任何冒号（含盘符、大小写 file:、NTFS ADS）、..、.git 以及 Windows 尾随空格或点（如 .git.）。
-  if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
-  const parts = [];
-  for (const segment of value.replaceAll("\\", "/").split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
-    parts.push(segment);
-  }
-  return parts.join("/");
-}
-
 /**
  * 统一规范化工作区物理/mention 路径供前后端一致比对：
  * 先将 `\\?\UNC\` / `//?/UNC/` 归一为 `//`，再剥离 `\\?\` / `//?/`，统一 `/` 并对 Windows 盘符与 UNC 忽略大小写。
@@ -87,6 +73,27 @@ export function normalizeMentionPathForCompare(raw) {
   }
   const unified = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
   return /^[a-z]:(?:\/|$)/i.test(unified) || unified.startsWith("//") ? unified.toLowerCase() : unified;
+}
+
+/**
+ * 判断规范化后的原生提及路径 `normPath` 是否归属于相对路径 `cmpRel`：
+ * 有 `normCwd` 时支持直接拼接及 Git 仓库子目录会话（工作区根 `rootPrefix` 可为 `normCwd` 本身或其祖先目录）；
+ * 无 `normCwd` 时按完整匹配或 `/${cmpRel}` 后缀兜底。
+ */
+export function matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel) {
+  if (!normPath || !cmpRel) return false;
+  if (normCwd) {
+    if (normPath === `${normCwd}/${cmpRel}`) return true;
+    const suffix = `/${cmpRel}`;
+    if (normPath.endsWith(suffix)) {
+      const rootPrefix = normPath.slice(0, -suffix.length);
+      // 支持 Git 仓库子目录会话：工作区根 rootPrefix 可以是当前会话目录 normCwd 本身或其祖先目录。
+      if (rootPrefix && (normCwd === rootPrefix || normCwd.startsWith(`${rootPrefix}/`))) return true;
+    }
+  } else if (normPath === cmpRel || normPath.endsWith(`/${cmpRel}`)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -116,17 +123,7 @@ export function isMentionOwnedByWorkspaceQuotes(mentionPath, quotedRefs, threadC
     const rel = q.path.trim().replaceAll("\\", "/").replace(/^\/+/, "");
     if (!rel) continue;
     const cmpRel = isCaseInsensitive ? rel.toLowerCase() : rel;
-    if (normCwd) {
-      if (normPath === `${normCwd}/${cmpRel}`) return true;
-      const suffix = `/${cmpRel}`;
-      if (normPath.endsWith(suffix)) {
-        const rootPrefix = normPath.slice(0, -suffix.length);
-        // 支持 Git 仓库子目录会话：工作区根 rootPrefix 可以是当前会话目录 normCwd 本身或其祖先目录。
-        if (rootPrefix && (normCwd === rootPrefix || normCwd.startsWith(`${rootPrefix}/`))) return true;
-      }
-    } else if (normPath === cmpRel || normPath.endsWith(`/${cmpRel}`)) {
-      return true;
-    }
+    if (matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel)) return true;
   }
   return false;
 }

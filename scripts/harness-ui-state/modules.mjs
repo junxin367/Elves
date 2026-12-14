@@ -1,4 +1,5 @@
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
+import * as realFileReference from "../../assets/harness/file-reference.js";
 import * as realFormat from "../../assets/harness/format.js";
 import { applyThreadSettingsUpdate } from "../../assets/harness/features/conversation/session-model.js";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
@@ -419,7 +420,6 @@ const modules = {
       draftWrites: new Map(),
       setRecoveryGeneration: noop,
       NEW_DRAFT_KEY: "$new",
-      validFileMentionSelection: () => true,
       validInlineQuoteSelection: () => true,
       persistInputDraft: noop,
       ordinaryInputRecord: value => value,
@@ -440,6 +440,7 @@ const modules = {
       computeFileMentionDisplayMap: () => new Map(),
       extractInlineFileMentionPaths: () => [],
       serializeFileMentionDraftEntry: value => value,
+      validFileMentionSelection: () => true,
     }),
   ],
   inputContent: ["features/composer/input-content.js", () => ({ queuedMessageInputDraft: () => ({}), composerInputContent: () => ({ prompt: "" }) })],
@@ -1382,7 +1383,7 @@ const modules = {
       MAX_QUOTES: 5,
       normalizeQuoteInput: value => value,
       isGoalSlashPrompt: () => false,
-      normalizeWorkspaceRelativePath: value => value,
+      matchesWorkspaceRelativeMentionPath: () => false,
       isMentionOwnedByWorkspaceQuotes: () => false,
       extractEditableQuotesFromItem: () => [],
       sameInlineQuotesList: () => true,
@@ -1983,7 +1984,7 @@ const modules = {
       renderUnavailableFile: noop,
     }),
   ],
-  fileReference: ["file-reference.js"],
+  fileReference: ["file-reference.js", () => ({ ...realFileReference })],
   fileViewer: ["file-viewer.js"],
   format: [
     "format.js",

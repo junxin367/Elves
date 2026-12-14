@@ -4,8 +4,8 @@
 // 2. 负责工作区相对路径规范化、Token 格式化、正文行内提取（跳过围栏代码块与行内反引号）、
 //    同消息最短唯一展示名消歧、草稿条目规整（含后端严格 4 键序列化）以及 Codex 原生 Mention 去重判定。
 
-import { normalizeAbsoluteMentionPath } from "../../file-reference.js";
-import { normalizeMentionPathForCompare, normalizeWorkspaceRelativePath } from "../quotes/model.js";
+import { normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "../../file-reference.js";
+import { matchesWorkspaceRelativeMentionPath, normalizeMentionPathForCompare } from "../quotes/model.js";
 
 export const MAX_FILE_MENTIONS = 32;
 
@@ -472,6 +472,16 @@ export function serializeFileMentionDraftEntry(entry, textLength = null) {
 }
 
 /**
+ * 校验文件提及选择数组（草稿与排队编辑共用单源规则）：
+ * 允许 `null`/`undefined`，否则必须为不超过 `MAX_FILE_MENTIONS` 的数组且每项可被 `normalizeFileMentionEntry` 规范化。
+ */
+export function validFileMentionSelection(value) {
+  if (value == null) return true;
+  if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
+  return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
+}
+
+/**
  * 比较两份文件提及列表是否一致（用于草稿与队列编辑变更检测，忽略瞬态 `unresolved` 字段）。
  */
 export function sameFileMentionsList(left, right) {
@@ -632,17 +642,7 @@ export function isMentionOwnedByInlineFileMentions(mentionPath, text, threadCwd 
     const rel = item.path;
     if (!rel) continue;
     const cmpRel = isCaseInsensitive ? rel.toLowerCase() : rel;
-    if (normCwd) {
-      if (normPath === `${normCwd}/${cmpRel}`) return true;
-      const suffix = `/${cmpRel}`;
-      if (normPath.endsWith(suffix)) {
-        const rootPrefix = normPath.slice(0, -suffix.length);
-        // 兼容 Git 仓库子目录会话：工作区根可以是当前 cwd 本身或其祖先目录。
-        if (rootPrefix && (normCwd === rootPrefix || normCwd.startsWith(`${rootPrefix}/`))) return true;
-      }
-    } else if (normPath === cmpRel || normPath.endsWith(`/${cmpRel}`)) {
-      return true;
-    }
+    if (matchesWorkspaceRelativeMentionPath(normPath, normCwd, cmpRel)) return true;
   }
   return false;
 }

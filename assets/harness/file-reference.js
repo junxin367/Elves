@@ -190,9 +190,10 @@ export function normalizeWslUncFileReference(value) {
   return { path, name: parts.at(-1), line: null };
 }
 
-// 行内 `@path` 提及的工作区相对路径单源规范化（不含盘符/冒号/绝对前缀、`..`、`.git` 与非法控制字符），
-// 供 markdown-renderer、markdown 气泡绑定与 local-files 共用，杜绝多处平行正则漂移。
-export function normalizeWorkspaceMentionRelativePath(raw) {
+// 工作区相对路径单源规范化（与后端 workspace::safe_relative_path / quote_refs::validate_workspace_relative_path 保持单一安全口径）：
+// 禁止静默裁剪首尾空白，拦截前导斜杠、任何冒号（含盘符、大小写 file:、NTFS ADS）、..、.git、控制字符以及 Windows 尾随空格或点（如 .git.）；
+// 供 markdown-renderer、markdown 气泡绑定、quotes/model、quotes/selection、composer/file-mentions 与 local-files 共用，杜绝多处平行正则漂移。
+export function normalizeWorkspaceRelativePath(raw) {
   const value = String(raw ?? "");
   if (!value || value.length > 1024) return "";
   if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";

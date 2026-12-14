@@ -1,5 +1,5 @@
 import { videoPreviewMarkup } from "./attachments.js";
-import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceMentionRelativePath } from "./file-reference.js";
+import { localFileReference, normalizeAbsoluteMentionPath, normalizeWorkspaceRelativePath } from "./file-reference.js";
 import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
@@ -273,7 +273,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const value = String(raw ?? "");
     const isDirHint = /[\\/]+$/.test(value);
     const stripped = value.replace(/[\\/]+$/, "");
-    const relPath = stripped ? normalizeWorkspaceMentionRelativePath(stripped) : "";
+    const relPath = stripped ? normalizeWorkspaceRelativePath(stripped) : "";
     if (relPath) return { path: relPath, isDirHint: Boolean(isDirHint), isAbsolute: false };
     const absPath = stripped ? normalizeAbsoluteMentionPath(stripped) : "";
     if (absPath) return { path: absPath, isDirHint: Boolean(isDirHint), isAbsolute: true };
@@ -934,8 +934,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       data.keepAttr = false;
     }
     if (data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path") {
-      const validMentionPath =
-        isFileMentionNode && Boolean(normalizeWorkspaceMentionRelativePath(data.attrValue) || normalizeAbsoluteMentionPath(data.attrValue));
+      const validMentionPath = isFileMentionNode && Boolean(normalizeWorkspaceRelativePath(data.attrValue) || normalizeAbsoluteMentionPath(data.attrValue));
       if (!validMentionPath && !localFileReference(data.attrValue, true, true, { decode: false })) {
         data.keepAttr = false;
       }
@@ -948,7 +947,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     }
     if (
       data.attrName === "data-file-mention-path" &&
-      (!isFileMentionNode || (!normalizeWorkspaceMentionRelativePath(data.attrValue) && !normalizeAbsoluteMentionPath(data.attrValue)))
+      (!isFileMentionNode || (!normalizeWorkspaceRelativePath(data.attrValue) && !normalizeAbsoluteMentionPath(data.attrValue)))
     ) {
       data.keepAttr = false;
     }

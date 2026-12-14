@@ -401,6 +401,7 @@ const PARTIAL_MOCK_DEFAULTS = {
     normalizeAbsoluteFileMentionPath: v => String(v || ""),
     fileMentionDisplayKey: p => String(p || ""),
     formatFileMentionToken: p => `@${p}`,
+    validFileMentionSelection: () => true,
   }),
   theme: () => ({
     appearance: {},
@@ -734,8 +735,8 @@ const PARTIAL_MOCK_DEFAULTS = {
     normalizeQuoteNewlines: v => String(v || ""),
     cleanQuoteBody: v => String(v || ""),
     sanitizeSingleLine: v => String(v || ""),
-    normalizeWorkspaceRelativePath: v => String(v || ""),
     normalizeMentionPathForCompare: v => String(v || ""),
+    matchesWorkspaceRelativeMentionPath: () => false,
     quoteBaseName: v => String(v || ""),
     quoteRoleLabel: () => "",
     quoteShortLabel: () => "",

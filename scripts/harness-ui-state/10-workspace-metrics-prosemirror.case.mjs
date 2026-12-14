@@ -3463,7 +3463,6 @@ function createSelectionSwitchFixture() {
         setRecoveryGeneration: v => v,
         setRecoveryScope: v => v,
         isNewDraftKey: k => k === "$new",
-        validFileMentionSelection: () => [],
         validInlineQuoteSelection: () => [],
         snapshotDraft: () => ({ text: "" }),
         draftKey: id => id,
