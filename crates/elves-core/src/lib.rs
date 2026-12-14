@@ -181,6 +181,25 @@ pub fn strip_verbatim_prefix(path: &std::path::Path, windows_only: bool) -> std:
     }
 }
 
+/// 规范化用于文件系统路径相等/归属比较的键：
+/// 剥离 `\\?\` / `\\?\UNC\`、反斜杠统一为 `/`、去除尾部多余 `/`（保留 `"/"` 与 `":/"`）、
+/// Windows 下执行 ASCII 小写化。
+pub fn normalized_fs_path_key(path: &std::path::Path) -> String {
+    let stripped = strip_verbatim_prefix(path, false);
+    let mut text = stripped.to_string_lossy().replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
+        text.pop();
+    }
+    #[cfg(windows)]
+    {
+        text.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -205,8 +224,9 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         MAX_SAFE_INTEGER, command_line_tokens, file_modified_time, is_canonical_uuid,
-        is_file_locked_error, metadata_mtime_nanos, now_ms, now_ms_i64, sha256_hex,
-        strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds, valid_safe_int,
+        is_file_locked_error, metadata_mtime_nanos, normalized_fs_path_key, now_ms, now_ms_i64,
+        sha256_hex, strip_verbatim_prefix, truncate_to_utf8_byte_limit, unix_now_seconds,
+        valid_safe_int,
     };
     use std::io;
 
@@ -548,5 +568,69 @@ mod common_util_tests {
                 raw_os.as_os_str()
             );
         }
+    }
+
+    #[test]
+    fn normalized_fs_path_key_normalizes_verbatim_slashes_roots_and_case() {
+        use std::path::Path;
+
+        let expected = |s: &str| {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+
+        // 剥离 `\\?\` 与 `\\?\UNC\` 扩展前缀、反斜杠转 `/` 并去掉尾部斜杠
+        assert_eq!(
+            normalized_fs_path_key(Path::new(r"\\?\C:\Foo\Bar\")),
+            expected("C:/Foo/Bar")
+        );
+        assert_eq!(
+            normalized_fs_path_key(Path::new(r"\\?\UNC\srv\Share\Sub\")),
+            expected("//srv/Share/Sub")
+        );
+
+        // 盘符根保留 `c:/`（Windows）或 `C:/`（非 Windows），多尾斜杠归一为单个 `:/`
+        assert_eq!(normalized_fs_path_key(Path::new(r"C:\")), expected("C:/"));
+        assert_eq!(
+            normalized_fs_path_key(Path::new(r"\\?\C:\")),
+            expected("C:/")
+        );
+        assert_eq!(normalized_fs_path_key(Path::new("C:///")), expected("C:/"));
+
+        // POSIX 根 `/` 与多个 `/` 均保留为 `"/"`
+        assert_eq!(normalized_fs_path_key(Path::new("/")), "/");
+        assert_eq!(normalized_fs_path_key(Path::new("///")), "/");
+
+        // 多尾斜杠（混用 `/` 与 `\`）全部剥离
+        assert_eq!(
+            normalized_fs_path_key(Path::new(r"C:\Foo\Bar///\\")),
+            expected("C:/Foo/Bar")
+        );
+        assert_eq!(
+            normalized_fs_path_key(Path::new("/var/Tmp/Sub///")),
+            expected("/var/Tmp/Sub")
+        );
+        assert_eq!(
+            normalized_fs_path_key(Path::new(r"\\?\UNC\srv\Share\Sub\\\")),
+            expected("//srv/Share/Sub")
+        );
+
+        // 大小写规则：Windows 忽略 ASCII 大小写，非 Windows 区分大小写
+        let mixed = normalized_fs_path_key(Path::new(r"C:\Foo\Bar"));
+        let lower = normalized_fs_path_key(Path::new("c:/foo/bar"));
+        if cfg!(windows) {
+            assert_eq!(mixed, "c:/foo/bar");
+            assert_eq!(mixed, lower);
+        } else {
+            assert_eq!(mixed, "C:/Foo/Bar");
+            assert_eq!(lower, "c:/foo/bar");
+            assert_ne!(mixed, lower);
+        }
+
+        // 空路径返回空串
+        assert_eq!(normalized_fs_path_key(Path::new("")), "");
     }
 }

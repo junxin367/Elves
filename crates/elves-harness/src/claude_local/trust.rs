@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use super::{FileStat, file_stat, is_reparse_or_symlink, is_valid_local_cwd, normalized_path_key};
+use super::{FileStat, file_stat, is_reparse_or_symlink, is_valid_local_cwd};
 
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -115,8 +115,8 @@ fn run_git_toplevel(directory: &Path) -> Option<PathBuf> {
 }
 
 fn is_ancestor_or_same(ancestor: &Path, child: &Path) -> bool {
-    let anc_key = normalized_path_key(ancestor);
-    let child_key = normalized_path_key(child);
+    let anc_key = elves_core::normalized_fs_path_key(ancestor);
+    let child_key = elves_core::normalized_fs_path_key(child);
     if anc_key == child_key {
         return true;
     }
@@ -151,7 +151,9 @@ fn project_paths(cwd: &str, managed: bool) -> anyhow::Result<(PathBuf, PathBuf)>
     let is_home = super::super::Claude::local_home_dir()
         .ok()
         .and_then(|h| resolve_path(&h, true).ok())
-        .is_some_and(|h| normalized_path_key(&boundary) == normalized_path_key(&h));
+        .is_some_and(|h| {
+            elves_core::normalized_fs_path_key(&boundary) == elves_core::normalized_fs_path_key(&h)
+        });
     if is_root || is_home {
         bail!("请选择具体项目目录，不能在此确认整个主目录或磁盘");
     }
@@ -185,9 +187,9 @@ fn read_config(path: &Path, writable: bool) -> anyhow::Result<(Value, Option<Fil
 }
 
 fn is_path_trusted_in_projects(projects: &Map<String, Value>, target: &Path) -> bool {
-    let target_key = normalized_path_key(target);
+    let target_key = elves_core::normalized_fs_path_key(target);
     projects.iter().any(|(k, entry)| {
-        normalized_path_key(Path::new(k)) == target_key
+        elves_core::normalized_fs_path_key(Path::new(k)) == target_key
             && entry
                 .as_object()
                 .and_then(|o| o.get("hasTrustDialogAccepted"))
@@ -206,13 +208,13 @@ pub(super) fn inspect_in(cwd: &str, managed: bool, file: Option<&Path>) -> anyho
     let mut trusted = false;
     if let Some(projects) = projects {
         let mut current = directory.clone();
-        let boundary_key = normalized_path_key(&boundary);
+        let boundary_key = elves_core::normalized_fs_path_key(&boundary);
         loop {
             if is_path_trusted_in_projects(projects, &current) {
                 trusted = true;
                 break;
             }
-            if normalized_path_key(&current) == boundary_key {
+            if elves_core::normalized_fs_path_key(&current) == boundary_key {
                 break;
             }
             let Some(parent) = current.parent() else {
@@ -241,7 +243,8 @@ pub(super) fn confirm_in(
     };
     let (directory, boundary) = project_paths(cwd, managed)?;
     let trust_path_str = canonical_claude_project_key(&boundary);
-    if normalized_path_key(Path::new(expected)) != normalized_path_key(&boundary)
+    if elves_core::normalized_fs_path_key(Path::new(expected))
+        != elves_core::normalized_fs_path_key(&boundary)
         || expected != trust_path_str
     {
         bail!("项目目录已变化，请重新确认信任");
@@ -288,12 +291,12 @@ pub(super) fn confirm_in(
         .context("Claude 项目配置格式无效，未修改目录信任")?;
 
     // 优先沿用与规范正斜杠一致的已有键，其次复用任意大小写/反斜杠等价键，否则写入正斜杠新键。
-    let boundary_norm = normalized_path_key(&boundary);
+    let boundary_norm = elves_core::normalized_fs_path_key(&boundary);
     let target_key = if projects.contains_key(&trust_path_str) {
         trust_path_str.clone()
     } else if let Some(existing_key) = projects
         .keys()
-        .find(|k| normalized_path_key(Path::new(k)) == boundary_norm)
+        .find(|k| elves_core::normalized_fs_path_key(Path::new(k)) == boundary_norm)
         .cloned()
     {
         existing_key

@@ -27,22 +27,6 @@ fn is_link_meta(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn norm_key(path: &Path) -> String {
-    let stripped = elves_core::strip_verbatim_prefix(path, false);
-    let mut text = stripped.to_string_lossy().replace('\\', "/");
-    while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
-        text.pop();
-    }
-    #[cfg(windows)]
-    {
-        text.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        text
-    }
-}
-
 fn validate_uuid(sid: &str) -> anyhow::Result<String> {
     let parsed = uuid::Uuid::parse_str(sid).context("原生会话 ID 无效")?;
     ensure!(parsed.to_string() == sid, "原生会话 ID 无效");
@@ -64,8 +48,8 @@ fn safe_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
             Err(e) => return Err(e.into()),
         }
     }
-    let root_key = norm_key(root);
-    let cur_key = norm_key(&cur);
+    let root_key = elves_core::normalized_fs_path_key(root);
+    let cur_key = elves_core::normalized_fs_path_key(&cur);
     let prefix = if root_key.ends_with('/') {
         root_key.clone()
     } else {
@@ -445,7 +429,8 @@ fn validate_plan(root: &Path, plan: &Value) -> anyhow::Result<Vec<String>> {
     );
     let plan_root = plan["root"].as_str().context("原生会话所属环境已变化")?;
     ensure!(
-        norm_key(Path::new(plan_root)) == norm_key(root),
+        elves_core::normalized_fs_path_key(Path::new(plan_root))
+            == elves_core::normalized_fs_path_key(root),
         "原生会话所属环境已变化"
     );
     let ids: Vec<String> = serde_json::from_value(plan["ids"].clone())?;

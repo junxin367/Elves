@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     FileIdentity, NativeError, file_stat, find_session_jsonl, html_unescape, is_reparse_or_symlink,
-    is_within_root, normalized_path_key, open_shared_read, strip_ansi,
+    is_within_root, open_shared_read, strip_ansi,
 };
 
 pub(super) const ROW_LINK_LIMIT: usize = 4096;
@@ -1155,7 +1155,9 @@ pub(super) fn remote_upload_path(line: &str, uploads: &Path) -> Option<PathBuf> 
         return None;
     }
     let grand_parent = parent.parent()?;
-    if normalized_path_key(grand_parent) != normalized_path_key(uploads) {
+    if elves_core::normalized_fs_path_key(grand_parent)
+        != elves_core::normalized_fs_path_key(uploads)
+    {
         return None;
     }
     if is_reparse_or_symlink(uploads)
@@ -1167,16 +1169,14 @@ pub(super) fn remote_upload_path(line: &str, uploads: &Path) -> Option<PathBuf> 
     let canon_uploads = fs::canonicalize(uploads).ok()?;
     let canon_parent = fs::canonicalize(parent).ok()?;
     let canon_file = fs::canonicalize(&path).ok()?;
-    if canon_parent
-        .parent()
-        .is_none_or(|p| normalized_path_key(p) != normalized_path_key(&canon_uploads))
-    {
+    if canon_parent.parent().is_none_or(|p| {
+        elves_core::normalized_fs_path_key(p) != elves_core::normalized_fs_path_key(&canon_uploads)
+    }) {
         return None;
     }
-    if canon_file
-        .parent()
-        .is_none_or(|p| normalized_path_key(p) != normalized_path_key(&canon_parent))
-    {
+    if canon_file.parent().is_none_or(|p| {
+        elves_core::normalized_fs_path_key(p) != elves_core::normalized_fs_path_key(&canon_parent)
+    }) {
         return None;
     }
     Some(path)
@@ -1231,7 +1231,10 @@ pub(super) fn native_question_answers(
                 lines.push(line);
                 continue;
             };
-            let pkey = path.parent().map(normalized_path_key).unwrap_or_default();
+            let pkey = path
+                .parent()
+                .map(elves_core::normalized_fs_path_key)
+                .unwrap_or_default();
             if folder_key
                 .as_deref()
                 .is_some_and(|existing| existing != pkey)
@@ -2000,7 +2003,10 @@ impl NativeSubagents {
                 || fs::canonicalize(&directory)
                     .ok()
                     .zip(fs::canonicalize(&expected).ok())
-                    .is_none_or(|(a, b)| normalized_path_key(&a) != normalized_path_key(&b))
+                    .is_none_or(|(a, b)| {
+                        elves_core::normalized_fs_path_key(&a)
+                            != elves_core::normalized_fs_path_key(&b)
+                    })
             {
                 return Err(NativeError::new("EACCES", "原生子代理目录不属于当前会话"));
             }

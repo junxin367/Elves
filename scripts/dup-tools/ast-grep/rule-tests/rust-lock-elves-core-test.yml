@@ -30,6 +30,10 @@ valid:
   - 'fn normalize_path(path: &std::path::Path) -> std::path::PathBuf { elves_core::strip_verbatim_prefix(path, false) }'
   - 'use elves_core::strip_verbatim_prefix;'
   - 'fn strip_verbatim_prefix_label() -> std::path::PathBuf { std::path::PathBuf::new() }'
+  - 'fn path_key(path: &std::path::Path) -> String { elves_core::normalized_fs_path_key(path) }'
+  - 'use elves_core::normalized_fs_path_key;'
+  - 'fn normalized_fs_path_key_label() -> String { String::new() }'
+  - 'fn norm_key_label() -> String { String::new() }'
 invalid:
   - 'fn now_ms() -> u64 { 0 }'
   - 'pub fn now_ms_i64() -> i64 { 0 }'
@@ -61,3 +65,6 @@ invalid:
   - 'fn display_path(path: &std::path::Path) -> String { String::new() }'
   - 'fn display_project_path(path: &std::path::Path) -> String { String::new() }'
   - 'fn strip_extended_prefix_for_rm(path: &std::path::Path) -> String { String::new() }'
+  - 'fn normalized_fs_path_key(path: &std::path::Path) -> String { String::new() }'
+  - 'pub fn normalized_fs_path_key(path: &std::path::Path) -> String { String::new() }'
+  - 'fn norm_key(path: &std::path::Path) -> String { String::new() }'

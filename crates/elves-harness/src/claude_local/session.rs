@@ -29,7 +29,7 @@ use super::history::{
 };
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
-    is_reparse_or_symlink, is_valid_local_cwd, normalized_path_key, open_shared_read, strip_ansi,
+    is_reparse_or_symlink, is_valid_local_cwd, open_shared_read, strip_ansi,
 };
 
 /// Claude CLI 系统提示中的 Goal 纯文本状态通知（上游无结构化枚举，收敛到单一纯函数分类）。
@@ -1765,7 +1765,7 @@ impl NativeSession {
         };
         let uploads = self.root.join("remote-attachments");
         let mut folder_key = if is_valid_client_id(client) {
-            Some(normalized_path_key(&uploads.join(client)))
+            Some(elves_core::normalized_fs_path_key(&uploads.join(client)))
         } else {
             None
         };
@@ -1775,12 +1775,15 @@ impl NativeSession {
             let Some(path) = remote_upload_path(line, &uploads) else {
                 continue;
             };
-            let pkey = path.parent().map(normalized_path_key).unwrap_or_default();
+            let pkey = path
+                .parent()
+                .map(elves_core::normalized_fs_path_key)
+                .unwrap_or_default();
             if folder_key.is_none() {
                 folder_key = Some(pkey.clone());
             }
             if folder_key.as_deref() == Some(pkey.as_str())
-                && seen_keys.insert(normalized_path_key(&path))
+                && seen_keys.insert(elves_core::normalized_fs_path_key(&path))
             {
                 paths.push(path);
             }
@@ -1894,7 +1897,7 @@ impl NativeSession {
 
         let uploads_prefix = format!(
             "{}/",
-            normalized_path_key(&self.root.join("remote-attachments"))
+            elves_core::normalized_fs_path_key(&self.root.join("remote-attachments"))
         );
         self.read_new_log_lines(&log_path, &uploads_prefix);
 
@@ -2084,7 +2087,7 @@ impl NativeSession {
         let b64 = source.get("base64").and_then(Value::as_str)?;
         let filename = att.get("filename").and_then(Value::as_str).unwrap_or("");
         let remote_upload = !filename.is_empty()
-            && normalized_path_key(Path::new(filename)).starts_with(uploads_prefix);
+            && elves_core::normalized_fs_path_key(Path::new(filename)).starts_with(uploads_prefix);
         Some(json!({
             "type": "attachment",
             "uuid": uuid,

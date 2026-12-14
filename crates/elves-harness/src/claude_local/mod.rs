@@ -69,23 +69,6 @@ pub(super) struct FileStat {
     pub mtime_ns: u128,
 }
 
-/// 规范化用于路径相等/归属比较的键：剥离 `\\?\`、统一 `/`、Windows 下忽略大小写。
-pub(super) fn normalized_path_key(path: &Path) -> String {
-    let stripped = elves_core::strip_verbatim_prefix(path, false);
-    let mut text = stripped.to_string_lossy().replace('\\', "/");
-    while text.len() > 1 && text.ends_with('/') && !text.ends_with(":/") {
-        text.pop();
-    }
-    #[cfg(windows)]
-    {
-        text.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        text
-    }
-}
-
 /// 检查路径本身是否为符号链接或 Windows 危险重解析点（symlink/junction/LX_SYMLINK/AppExecLink 等）。
 /// Windows 下采用严格白名单：通过 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `FileAttributeTagInfo`
 /// 仅放行透明云盘/压缩重解析点（`IO_REPARSE_TAG_CLOUD*` / `WOF` / `DEDUP`），保留 `\\?\` 长路径支持，
@@ -177,8 +160,8 @@ pub(super) fn is_within_root(path: &Path, root: &Path) -> bool {
     let Ok(canon_path) = fs::canonicalize(path) else {
         return false;
     };
-    let root_key = normalized_path_key(&canon_root);
-    let path_key = normalized_path_key(&canon_path);
+    let root_key = elves_core::normalized_fs_path_key(&canon_root);
+    let path_key = elves_core::normalized_fs_path_key(&canon_path);
     if path_key == root_key {
         return true;
     }
