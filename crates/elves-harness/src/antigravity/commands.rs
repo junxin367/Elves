@@ -1651,7 +1651,7 @@ impl Antigravity {
         // 用户要求补齐 Antigravity 问答回复气泡：答复被原生管道确认接收后，
         // 就地把已确认的结构化问答写入对应 ask_question 工具项（无匹配工具项时补写稳定已完成项）、
         // 持久化当前会话轮次到磁盘并清理内部字段后推送前端；若后台流已抢先写入匹配的原生气泡则直接复用避免竞态双气泡。
-        let answer_titles = projection::extract_question_titles_from_answers(&answers);
+        let answer_titles = projection::extract_question_titles(&answers);
         let mut emitted: Option<(String, Value)> = None;
         {
             let mut saved = self.saved.lock().await;
@@ -1694,9 +1694,8 @@ impl Antigravity {
                                                 .get("questionAnswers")
                                                 .and_then(Value::as_array)
                                                 .is_some_and(|existing| {
-                                                    projection::extract_question_titles_from_answers(
-                                                        existing,
-                                                    ) == answer_titles
+                                                    projection::extract_question_titles(existing)
+                                                        == answer_titles
                                                 })
                                     })
                                 })

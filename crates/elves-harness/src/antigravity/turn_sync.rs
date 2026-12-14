@@ -1351,7 +1351,7 @@ pub(super) fn sync_turn_question_answers_from_transcript<T: crate::turn_cache::T
             })
             .filter_map(|item| {
                 let answers = item["questionAnswers"].as_array()?;
-                let titles = projection::extract_question_titles_from_answers(answers);
+                let titles = projection::extract_question_titles(answers);
                 (!titles.is_empty()).then(|| (titles, item["questionAnswers"].clone()))
             })
             .collect();

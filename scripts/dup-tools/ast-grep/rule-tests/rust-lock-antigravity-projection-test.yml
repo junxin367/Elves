@@ -1,0 +1,11 @@
+id: rust-lock-antigravity-projection
+valid:
+  - 'use super::projection::extract_question_titles;'
+  - 'fn collect(entries: &[serde_json::Value]) -> Vec<String> { super::projection::extract_question_titles(entries) }'
+  - 'fn extract_question_titles_from_args(args: &serde_json::Value) -> Vec<String> { Vec::new() }'
+  - 'fn extract_question_titles_for_test() {}'
+invalid:
+  - 'fn extract_question_titles(entries: &[serde_json::Value]) -> Vec<String> { Vec::new() }'
+  - 'pub(crate) fn extract_question_titles(entries: &[serde_json::Value]) -> Vec<String> { Vec::new() }'
+  - 'fn outer() { fn extract_question_titles_from_answers(answers: &[serde_json::Value]) -> Vec<String> { Vec::new() } }'
+  - 'pub(crate) fn extract_question_titles_from_answers(answers: &[serde_json::Value]) -> Vec<String> { Vec::new() }'

@@ -2117,6 +2117,19 @@ fn project_tool_call(
     item
 }
 
+pub(crate) fn extract_question_titles(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(crate) fn extract_question_titles_from_args(args: &Value) -> Vec<String> {
     let Some(raw) = args.get("questions") else {
         return Vec::new();
@@ -2128,29 +2141,7 @@ pub(crate) fn extract_question_titles_from_args(args: &Value) -> Vec<String> {
     } else {
         Vec::new()
     };
-    parsed
-        .iter()
-        .filter_map(|q| {
-            q["question"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_owned)
-        .collect()
-}
-
-pub(crate) fn extract_question_titles_from_answers(answers: &[Value]) -> Vec<String> {
-    answers
-        .iter()
-        .filter_map(|entry| {
-            entry["question"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_owned)
-        .collect()
+    extract_question_titles(&parsed)
 }
 
 fn find_matching_agy_question_fallback_by_titles(
@@ -2170,7 +2161,7 @@ fn find_matching_agy_question_fallback_by_titles(
         let Some(answers) = candidate["questionAnswers"].as_array() else {
             continue;
         };
-        if extract_question_titles_from_answers(answers) == target_titles {
+        if extract_question_titles(answers) == target_titles {
             return Some(idx);
         }
     }
@@ -2181,7 +2172,7 @@ fn find_matching_agy_question_fallback_by_titles(
 /// `agy-question-reply-*` 临时兜底项索引；绝不凭题数盲删，避免误删同轮其它已确认问答，且支持乱序到达去重。
 fn find_matching_agy_question_fallback(items: &[Value], projected: &Value) -> Option<usize> {
     let target_answers = projected["questionAnswers"].as_array()?;
-    let target_titles = extract_question_titles_from_answers(target_answers);
+    let target_titles = extract_question_titles(target_answers);
     find_matching_agy_question_fallback_by_titles(items, &target_titles)
 }
 
@@ -4319,5 +4310,49 @@ mod multimodal_tests {
         });
         let err = validate_prompt_inputs_with_caps(&shared_overflow, caps).unwrap_err();
         assert!(err.to_string().contains("30 MiB"));
+    }
+
+    #[test]
+    fn extract_question_titles_trims_filters_invalid_and_preserves_order() {
+        assert!(extract_question_titles(&[]).is_empty());
+
+        let entries = vec![
+            json!({ "question": "  第一题  " }),
+            json!({ "question": "" }),
+            json!({ "question": "   \t\n  " }),
+            json!({ "title": "缺少 question 字段" }),
+            json!({ "question": 123 }),
+            json!({ "question": true }),
+            json!({ "question": null }),
+            json!({ "question": ["nested"] }),
+            json!({ "question": { "text": "obj" } }),
+            json!("非对象条目"),
+            json!({ "question": "第二题" }),
+            json!({ "question": "\n第三题\t" }),
+        ];
+        assert_eq!(
+            extract_question_titles(&entries),
+            vec!["第一题", "第二题", "第三题"]
+        );
+
+        let args_array = json!({ "questions": entries });
+        assert_eq!(
+            extract_question_titles_from_args(&args_array),
+            vec!["第一题", "第二题", "第三题"]
+        );
+
+        let args_json_str = json!({
+            "questions": serde_json::to_string(&vec![
+                json!({ "question": "  Q1 " }),
+                json!({ "question": "   " }),
+                json!({ "question": 42 }),
+                json!({ "question": "Q2" }),
+            ])
+            .unwrap()
+        });
+        assert_eq!(
+            extract_question_titles_from_args(&args_json_str),
+            vec!["Q1", "Q2"]
+        );
     }
 }
