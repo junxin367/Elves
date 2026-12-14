@@ -143,6 +143,38 @@ import { scheduledTimeLabel } from "./scheduled-state.js";
 import { prepareClaudeProjectCreation, sendSyncSatisfied } from "./send-state.js";
 import { beginSendTiming } from "./send-timing.js";
 
+export function isSendPaneOnline(pane, { getBackend = null, isBackendConnected = backendConnected, isMainConnected = getConnected } = {}) {
+  return typeof pane !== "undefined" && pane && !pane.primaryMain && typeof getBackend === "function" ? isBackendConnected(getBackend()) : isMainConnected();
+}
+
+export function reportSendSidebarFailure(err, { isAuthorized, record = recordDiagnostic } = {}) {
+  if (typeof isAuthorized === "function" && isAuthorized()) {
+    record("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
+  }
+}
+
+export function isSameSendOwnershipTarget({
+  isScopeValid,
+  currentThreadId,
+  expectedThreadId,
+  pane,
+  expectedBindingToken,
+  expectedBindingEpoch,
+  currentScope,
+  expectedScope,
+  getConnectionVersion = getNativeConnectionVersion,
+  expectedConnectionVersion,
+}) {
+  return (
+    isScopeValid() &&
+    currentThreadId() === expectedThreadId &&
+    pane.bindingToken === expectedBindingToken &&
+    pane.bindingEpoch === expectedBindingEpoch &&
+    currentScope() === expectedScope &&
+    getConnectionVersion() === expectedConnectionVersion
+  );
+}
+
 function canOpenPromptOptimizationSettingsNow() {
   return (
     !isAndroidContainer() &&
@@ -200,8 +232,6 @@ export function createSessionSendController({
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
   const currentKey = () => getDraftKey();
   const currentScope = () => getOwnerScope();
-  const isPaneOnlineNow = () =>
-    typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function" ? backendConnected(activePaneBackend()) : getConnected();
 
   // ARCH-003 / UI-010 集中式门禁快照：发送、定时发送、目标模式与停止任务统一向 core/action-guards.js 输送同源状态，
   // 消除发送控制器、+ 菜单与定时时间弹窗之间各自拼装条件导致的可用性漂移。
@@ -242,7 +272,7 @@ export function createSessionSendController({
     const rawSnapshot = {
       thread: t,
       threadId: id || null,
-      connected: Boolean(isPaneOnlineNow()),
+      connected: Boolean(isSendPaneOnline(pane, { getBackend: activePaneBackend })),
       instanceEnabled,
       readOnly: Boolean(isReadOnly()),
       ownedElsewhere: Boolean(t && isThreadOwnedElsewhere(t)),
@@ -1407,28 +1437,28 @@ export function createSessionSendController({
       typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function" ? backendConnected(activePaneBackend()) : getConnected();
     if (ownershipOp || !isScopeValid() || !paneOnline) return;
     const startId = currentThreadId();
-    const startToken = pane.bindingToken;
-    const startEpoch = pane.bindingEpoch;
-    const startScope = currentScope();
-    const startConnectionVersion = getNativeConnectionVersion();
-    const sameTarget = () =>
-      isScopeValid() &&
-      currentThreadId() === startId &&
-      pane.bindingToken === startToken &&
-      pane.bindingEpoch === startEpoch &&
-      currentScope() === startScope &&
-      getNativeConnectionVersion() === startConnectionVersion;
+    const ownershipTarget = {
+      isScopeValid,
+      currentThreadId,
+      expectedThreadId: startId,
+      pane,
+      expectedBindingToken: pane.bindingToken,
+      expectedBindingEpoch: pane.bindingEpoch,
+      currentScope,
+      expectedScope: currentScope(),
+      expectedConnectionVersion: getNativeConnectionVersion(),
+    };
     const op = { action: "retry", id: startId };
     ownershipOp = op;
     syncOwnershipButtons();
     try {
       // 用户要求这里只重新核对占用；不恢复其他客户端的会话、不创建分支，也不重发草稿或排队消息。
       await pane.reloadThread();
-      if (sameTarget() && !isThreadOwnedElsewhere(activeThread()) && !isReadOnly()) {
+      if (isSameSendOwnershipTarget(ownershipTarget) && !isThreadOwnedElsewhere(activeThread()) && !isReadOnly()) {
         focusPromptEndIfAllowed(false);
       }
     } catch (error) {
-      if (sameTarget()) notice(`检查会话占用失败：${error?.message || "未知错误"}`, true);
+      if (isSameSendOwnershipTarget(ownershipTarget)) notice(`检查会话占用失败：${error?.message || "未知错误"}`, true);
     } finally {
       if (ownershipOp === op) ownershipOp = null;
       if (!isDisposed()) {
@@ -1444,17 +1474,17 @@ export function createSessionSendController({
     const paneOnline =
       typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function" ? backendConnected(activePaneBackend()) : getConnected();
     if (!id || ownershipOp || !isScopeValid() || !paneOnline || !isThreadReleasableElsewhere(t, session)) return;
-    const startToken = pane.bindingToken;
-    const startEpoch = pane.bindingEpoch;
-    const startScope = currentScope();
-    const startConnectionVersion = getNativeConnectionVersion();
-    const sameTarget = () =>
-      isScopeValid() &&
-      currentThreadId() === id &&
-      pane.bindingToken === startToken &&
-      pane.bindingEpoch === startEpoch &&
-      currentScope() === startScope &&
-      getNativeConnectionVersion() === startConnectionVersion;
+    const ownershipTarget = {
+      isScopeValid,
+      currentThreadId,
+      expectedThreadId: id,
+      pane,
+      expectedBindingToken: pane.bindingToken,
+      expectedBindingEpoch: pane.bindingEpoch,
+      currentScope,
+      expectedScope: currentScope(),
+      expectedConnectionVersion: getNativeConnectionVersion(),
+    };
     const holders = (t.externalHolders || []).map(externalHolderLabelFor);
     const scopeText = holders.length ? ` ${holders.length} 个进程：${holders.join("、")}` : "其他进程";
     // 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
@@ -1468,7 +1498,7 @@ export function createSessionSendController({
     )
       return;
     // 弹窗期间会话、授权或连接可能已变化；确认后重新核对，不能把旧确认用于另一个会话。
-    if (ownershipOp || !sameTarget() || !isThreadReleasableElsewhere(activeThread(), session)) return;
+    if (ownershipOp || !isSameSendOwnershipTarget(ownershipTarget) || !isThreadReleasableElsewhere(activeThread(), session)) return;
     const op = { action: "release", id };
     ownershipOp = op;
     syncOwnershipButtons();
@@ -1484,12 +1514,12 @@ export function createSessionSendController({
       try {
         await pane.reloadThread();
       } catch (reloadError) {
-        if (sameTarget()) {
+        if (isSameSendOwnershipTarget(ownershipTarget)) {
           notice(`已关闭其他占用，但重新读取会话失败：${reloadError?.message || "未知错误"}，请点“重试”核对。`, true);
         }
         return;
       }
-      if (sameTarget()) {
+      if (isSameSendOwnershipTarget(ownershipTarget)) {
         if (isThreadOwnedElsewhere(activeThread())) {
           notice("已结束其他进程，但这个会话仍被占用，请点“重试”再核对。", true);
         } else {
@@ -1498,7 +1528,7 @@ export function createSessionSendController({
         }
       }
     } catch (error) {
-      if (sameTarget()) {
+      if (isSameSendOwnershipTarget(ownershipTarget)) {
         notice(`关闭其他占用失败：${error?.message || "未知错误"}`, true);
         void pane.reloadThread().catch(() => {});
       }
@@ -1531,8 +1561,6 @@ export function createSessionSendController({
     }
     const readActiveQueuedEdit = () => (capabilities.queuedEdit === true ? getPaneEditingQueuedMessage(pane) : null);
     if (capabilities.allowEdit === true && editingMessage) return;
-    const isOnlineNow = () =>
-      typeof pane !== "undefined" && !pane.primaryMain && typeof activePaneBackend === "function" ? backendConnected(activePaneBackend()) : getConnected();
     const notifyPreSendBlock = guard => {
       const codes = actionGuards.ACTION_GUARD_CODES || null;
       if (guard.code === (codes?.PENDING_RECEIPT || "pending_receipt")) {
@@ -1635,7 +1663,7 @@ export function createSessionSendController({
         postDefaultsActivity?.busy ||
         postDefaultsActivity?.stopping ||
         hasPendingReceipt() ||
-        !isOnlineNow()
+        !isSendPaneOnline(pane, { getBackend: activePaneBackend })
       )
         return;
     }
@@ -1681,7 +1709,7 @@ export function createSessionSendController({
         postIsolatedActivity?.busy ||
         postIsolatedActivity?.stopping ||
         hasPendingReceipt() ||
-        !isOnlineNow()
+        !isSendPaneOnline(pane, { getBackend: activePaneBackend })
       )
         return;
       if (needsModels && Array.isArray(loadedModels) && !loadedModels.length && !(typeof modelsLoadedAt === "number" && modelsLoadedAt > 0)) {
@@ -2171,9 +2199,7 @@ export function createSessionSendController({
             if (currentAuthorization()) recordDiagnostic("remote.send.reload", { phase: "failure", errorType: err?.name || "Error" });
           });
           if (capabilities.allowCreating) {
-            void loadSidebar(null, { fresh: true }).catch(err => {
-              if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
-            });
+            void loadSidebar(null, { fresh: true }).catch(err => reportSendSidebarFailure(err, { isAuthorized: currentAuthorization }));
           }
           return;
         }
@@ -2182,18 +2208,14 @@ export function createSessionSendController({
           if (needsSwitch && typeof finishActivity.rebind === "function") finishActivity.rebind({ threadId: targetThreadId });
           else updateComposer();
           const syncTask = needsSwitch ? (wasCreating ? selectCreatedThread(targetThreadId) : selectThread(targetThreadId)) : pane.reloadThread();
-          void loadSidebar(null, { fresh: true }).catch(err => {
-            if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
-          });
+          void loadSidebar(null, { fresh: true }).catch(err => reportSendSidebarFailure(err, { isAuthorized: currentAuthorization }));
           await syncTask;
         } else {
           pane.scheduleMessages();
           void pane.reloadThread().catch(() => {});
         }
       } else if (capabilities.allowCreating) {
-        void loadSidebar(null, { fresh: true }).catch(err => {
-          if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
-        });
+        void loadSidebar(null, { fresh: true }).catch(err => reportSendSidebarFailure(err, { isAuthorized: currentAuthorization }));
       }
       timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
     } catch (error) {

@@ -1,13 +1,18 @@
 id: js-lock-object-capabilities
 valid:
-  - 'import { utf8ByteLength } from "./core/object-capabilities.js";'
+  - 'import { utf8ByteLength, buildCopyPathMenuItem } from "./core/object-capabilities.js";'
   - 'const size = utf8ByteLength(text);'
-  - 'const helper = { utf8ByteLength() { return 0; } };'
+  - 'const item = buildCopyPathMenuItem({ value: "copyPath", label: "复制路径", pathValue: "/a", canCopy: true });'
+  - 'const helper = { utf8ByteLength() { return 0; }, buildCopyPathMenuItem() { return null; } };'
   - 'function utf8ByteLengthLimit(text) { return text.length; }'
   - 'export { utf8ByteLengthLimit } from "./other.js";'
 invalid:
   - 'function utf8ByteLength(value) { return String(value).length; }'
   - 'const utf8ByteLength = value => String(value).length;'
+  - 'function buildCopyPathMenuItem(opts) { return opts; }'
+  - 'const buildCopyPathMenuItem = opts => opts;'
   - 'export { utf8ByteLength } from "./core/object-capabilities.js";'
+  - 'export { buildCopyPathMenuItem } from "./core/object-capabilities.js";'
   - 'export { byteLen as utf8ByteLength };'
   - 'export { byteLen as utf8ByteLength } from "./core/object-capabilities.js";'
+  - 'export { makeCopyItem as buildCopyPathMenuItem } from "./core/object-capabilities.js";'

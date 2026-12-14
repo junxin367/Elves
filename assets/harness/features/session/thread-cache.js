@@ -176,20 +176,16 @@ export const relatedMenuCache = {
 export function validModelCatalogSnapshot(saved) {
   return Boolean(normalizeCachedModelCatalog(saved));
 }
+export function isValidModelCatalogEntry(model) {
+  return Boolean(
+    model &&
+      typeof model.model === "string" &&
+      (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
+      (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
+  );
+}
 export function normalizeCachedModelCatalog(saved) {
-  if (
-    !saved ||
-    typeof saved !== "object" ||
-    !Array.isArray(saved.models) ||
-    !saved.models.every(
-      model =>
-        model &&
-        typeof model.model === "string" &&
-        (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
-        (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
-    ) ||
-    !catalogUsable(saved)
-  ) {
+  if (!saved || typeof saved !== "object" || !Array.isArray(saved.models) || !saved.models.every(isValidModelCatalogEntry) || !catalogUsable(saved)) {
     return null;
   }
   if (saved.version === modelCatalogCacheVersion) {
@@ -352,6 +348,15 @@ export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
     (Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target => readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {})),
   );
 }
+export async function backfillStaleDiskModelCache({ readEntries, isCurrent, updatedIds = null, canBackfill, persistStale }) {
+  const entries = await readEntries();
+  if (!isCurrent()) return;
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry.id !== "string" || updatedIds?.has?.(entry.id)) continue;
+    if (!canBackfill(entry.id, entry.value)) continue;
+    await persistStale(entry.id, { ...entry.value, needsRevalidate: true });
+  }
+}
 // 软失效：保留当前可展示的模型目录并打上 needsRevalidate 标记，同时仅在剩余有效期内回写持久化快照（绝不延长 7 天回退上限），
 // 并同步推进软失效水印、补标尚未加载进 L1 内存的磁盘记录，使服务重启（epoch 变更）或 CLI 升级后无需清空界面且不漏标任何实例。
 export function markCachedModelCatalogStale(scope, targetId = null) {
@@ -422,26 +427,25 @@ export function markCachedModelCatalogStale(scope, targetId = null) {
   // 补标尚在 IndexedDB 中但未预热进 L1 的记录，避免后续切入该实例时读到未标脏的 55 分钟新鲜快照。
   if (scope === readScope && scope === privateInputScope(session)) {
     const generation = readGeneration;
+    const isCurrentBackfill = () => generation === readGeneration && scope === readScope && scope === privateInputScope(session);
     if (targetCacheId && !updatedIds.has(targetCacheId) && typeof readCache?.get === "function") {
       persistTasks.push(
-        (async () => {
-          const disk = await readCache.get(scope, "models", targetCacheId).catch(() => null);
-          if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
-          if (!canBackfillDiskRecord(targetCacheId, disk)) return;
-          await persistStale(targetCacheId, { ...disk, needsRevalidate: true });
-        })(),
+        backfillStaleDiskModelCache({
+          readEntries: async () => [{ id: targetCacheId, value: await readCache.get(scope, "models", targetCacheId).catch(() => null) }],
+          isCurrent: isCurrentBackfill,
+          canBackfill: canBackfillDiskRecord,
+          persistStale,
+        }),
       );
     } else if (!targetCacheId && typeof readCache?.list === "function") {
       persistTasks.push(
-        (async () => {
-          const entries = await readCache.list(scope, "models").catch(() => []);
-          if (generation !== readGeneration || scope !== readScope || scope !== privateInputScope(session)) return;
-          for (const entry of Array.isArray(entries) ? entries : []) {
-            if (!entry || typeof entry.id !== "string" || updatedIds.has(entry.id)) continue;
-            if (!canBackfillDiskRecord(entry.id, entry.value)) continue;
-            await persistStale(entry.id, { ...entry.value, needsRevalidate: true });
-          }
-        })(),
+        backfillStaleDiskModelCache({
+          readEntries: () => readCache.list(scope, "models").catch(() => []),
+          isCurrent: isCurrentBackfill,
+          updatedIds,
+          canBackfill: canBackfillDiskRecord,
+          persistStale,
+        }),
       );
     }
   }

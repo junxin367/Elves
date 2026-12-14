@@ -1,0 +1,13 @@
+id: js-lock-prompt-optimization-state
+valid:
+  - 'import { clampPromptOptimizationOffsetItem } from "./prompt-optimization-state.js";'
+  - 'const items = list.map(item => clampPromptOptimizationOffsetItem(item, maxOffset));'
+  - 'const helper = { clampPromptOptimizationOffsetItem(item) { return item; } };'
+  - 'function clampPromptOptimizationOffsetItemList(list) { return list; }'
+  - 'export { clampPromptOptimizationOffsetItemList } from "./other.js";'
+invalid:
+  - 'function clampPromptOptimizationOffsetItem(item, maxOffset) { return item; }'
+  - 'const clampPromptOptimizationOffsetItem = (item, maxOffset) => item;'
+  - 'export { clampPromptOptimizationOffsetItem } from "./prompt-optimization-state.js";'
+  - 'export { clampItem as clampPromptOptimizationOffsetItem };'
+  - 'export { clampItem as clampPromptOptimizationOffsetItem } from "./prompt-optimization-state.js";'

@@ -1,0 +1,14 @@
+id: js-lock-session-composer
+valid:
+  - 'import { evaluateComposerBusinessReadOnly } from "./session-composer.js";'
+  - 'const readOnly = evaluateComposerBusinessReadOnly({ isCreating, getThreadId, getActiveThread, isMissing });'
+  - 'const opts = { isPromptReadOnly: () => false, isOptimizationReadOnly: () => false };'
+  - 'function evaluateComposerBusinessReadOnlyState() { return false; }'
+  - 'export { evaluateComposerBusinessReadOnlyState } from "./other.js";'
+invalid:
+  - 'function evaluateComposerBusinessReadOnly() { return false; }'
+  - 'const isPromptReadOnly = () => false;'
+  - 'const isOptimizationReadOnly = () => false;'
+  - 'export { evaluateComposerBusinessReadOnly } from "./session-composer.js";'
+  - 'export { checkReadOnly as evaluateComposerBusinessReadOnly };'
+  - 'export { checkReadOnly as isOptimizationReadOnly } from "./session-composer.js";'

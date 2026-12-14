@@ -1,0 +1,14 @@
+id: js-lock-lazy-page
+valid:
+  - 'import { createPendingBackListener } from "./core/lazy-page.js";'
+  - 'const listener = createPendingBackListener({ isBlocked: () => false, onBack, requiredKey: "Escape" });'
+  - 'const helper = { createPendingBackListener() { return () => {}; }, onPendingKeyDown() {} };'
+  - 'function createPendingBackListenerSet() { return []; }'
+  - 'export { createPendingBackListenerSet } from "./other.js";'
+invalid:
+  - 'function createPendingBackListener(opts) { return () => opts; }'
+  - 'const onPendingKeyDown = event => event;'
+  - 'const onPendingNativeBack = event => event;'
+  - 'export { createPendingBackListener } from "./core/lazy-page.js";'
+  - 'export { handler as createPendingBackListener };'
+  - 'export { handler as onPendingKeyDown } from "./core/lazy-page.js";'

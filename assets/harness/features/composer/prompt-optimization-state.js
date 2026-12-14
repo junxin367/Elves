@@ -21,49 +21,31 @@ export function normalizePromptOptimizationText(text) {
   return String(text ?? "").replace(/\r\n?/g, "\n");
 }
 
+export function clampPromptOptimizationOffsetItem(item, maxOffset) {
+  if (!item || typeof item !== "object") return item;
+  const next = { ...item };
+  if (Number.isFinite(item._offset)) {
+    next._offset = Math.min(maxOffset, Math.max(0, item._offset));
+  }
+  if (Number.isFinite(item._order)) {
+    next._order = item._order;
+  }
+  return next;
+}
+
 export function clampPromptOptimizationSkills(text, skills) {
   const maxOffset = normalizePromptOptimizationText(text).length;
-  return (Array.isArray(skills) ? skills : []).map(skill => {
-    if (!skill || typeof skill !== "object") return skill;
-    const next = { ...skill };
-    if (Number.isFinite(skill._offset)) {
-      next._offset = Math.min(maxOffset, Math.max(0, skill._offset));
-    }
-    if (Number.isFinite(skill._order)) {
-      next._order = skill._order;
-    }
-    return next;
-  });
+  return (Array.isArray(skills) ? skills : []).map(skill => clampPromptOptimizationOffsetItem(skill, maxOffset));
 }
 
 export function clampPromptOptimizationFileMentions(text, fileMentions) {
   const maxOffset = normalizePromptOptimizationText(text).length;
-  return (Array.isArray(fileMentions) ? fileMentions : []).map(item => {
-    if (!item || typeof item !== "object") return item;
-    const next = { ...item };
-    if (Number.isFinite(item._offset)) {
-      next._offset = Math.min(maxOffset, Math.max(0, item._offset));
-    }
-    if (Number.isFinite(item._order)) {
-      next._order = item._order;
-    }
-    return next;
-  });
+  return (Array.isArray(fileMentions) ? fileMentions : []).map(item => clampPromptOptimizationOffsetItem(item, maxOffset));
 }
 
 export function clampPromptOptimizationInlineQuotes(text, inlineQuotes) {
   const maxOffset = normalizePromptOptimizationText(text).length;
-  return (Array.isArray(inlineQuotes) ? inlineQuotes : []).map(item => {
-    if (!item || typeof item !== "object") return item;
-    const next = { ...item };
-    if (Number.isFinite(item._offset)) {
-      next._offset = Math.min(maxOffset, Math.max(0, item._offset));
-    }
-    if (Number.isFinite(item._order)) {
-      next._order = item._order;
-    }
-    return next;
-  });
+  return (Array.isArray(inlineQuotes) ? inlineQuotes : []).map(item => clampPromptOptimizationOffsetItem(item, maxOffset));
 }
 
 // 统一正文换行、Skill、工作区文件提及与行内短引用偏移（及存在时的内联顺序 _order）签名，确保前景 ProseMirror 文档与后台 storedDraft / queuedEdit 之间比对完全一致。

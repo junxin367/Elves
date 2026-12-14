@@ -84,6 +84,32 @@ import {
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import { ensureAntigravityCommandCatalog, syncPaneSkills } from "./skills.js";
 
+export function buildLiveTriggerContext(snapshot, readQuery) {
+  if (!snapshot) return { rawQuery: null, promptText: "", boundaryOffsets: null, selection: null };
+  return {
+    rawQuery: snapshot.collapsed === false ? null : readQuery(snapshot, { minStart: snapshot.minStart }),
+    promptText: snapshot.value,
+    boundaryOffsets: snapshot.tokenOffsets || null,
+    selection: snapshot.selection || null,
+  };
+}
+
+// 保留原始大小写及原串码元长度（rawLen），避免查询词内部含变长小写化字符（如 `/İopen`）时 tailLen 错位。
+export function buildEscapedMenuSuppressionEntry(activeQuery, promptText, scope) {
+  if (!activeQuery) return null;
+  const queryRaw = String(activeQuery.raw ?? activeQuery.query ?? "");
+  const rawLen = 1 + queryRaw.length;
+  const textLen = String(promptText ?? "").length;
+  return {
+    reason: "escaped",
+    start: activeQuery.start,
+    queryRaw,
+    rawLen,
+    tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
+    scope,
+  };
+}
+
 export function createSessionMenuController({
   pane,
   capabilities = pane.capabilities || {},
@@ -180,17 +206,6 @@ export function createSessionMenuController({
     return isDisposed() || !pane.visible || isReadOnly() || editingMsg || isQueuedSkillBlocked();
   }
 
-  function readLiveSlashContext() {
-    const snapshot = promptSlashSnapshot(prompt);
-    if (!snapshot) return { rawQuery: null, promptText: "", boundaryOffsets: null, selection: null };
-    return {
-      rawQuery: snapshot.collapsed === false ? null : readSlashQuery(snapshot, { minStart: snapshot.minStart }),
-      promptText: snapshot.value,
-      boundaryOffsets: snapshot.tokenOffsets || null,
-      selection: snapshot.selection || null,
-    };
-  }
-
   function resolveUnsuppressedSlashQuery(rawQuery, promptText = promptPlainText(prompt), boundaryOffsets = null) {
     const result = evaluateSlashSuppression(suppressedSlash, rawQuery, {
       promptText,
@@ -203,7 +218,7 @@ export function createSessionMenuController({
   }
 
   function readActiveSlashState() {
-    const { rawQuery, promptText, boundaryOffsets } = readLiveSlashContext();
+    const { rawQuery, promptText, boundaryOffsets } = buildLiveTriggerContext(promptSlashSnapshot(prompt), readSlashQuery);
     return {
       query: resolveUnsuppressedSlashQuery(rawQuery, promptText, boundaryOffsets),
       promptText,
@@ -219,22 +234,6 @@ export function createSessionMenuController({
     });
   }
 
-  function recordEscapedSlash(activeQuery, promptText = promptPlainText(prompt)) {
-    if (!activeQuery) return;
-    // 保留原始大小写及原串码元长度（rawLen），避免查询词内部含变长小写化字符（如 `/İopen`）时 tailLen 错位。
-    const queryRaw = String(activeQuery.raw ?? activeQuery.query ?? "");
-    const rawLen = 1 + queryRaw.length;
-    const textLen = String(promptText ?? "").length;
-    suppressedSlash = recordSlashSuppression(suppressedSlash, {
-      reason: "escaped",
-      start: activeQuery.start,
-      queryRaw,
-      rawLen,
-      tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
-      scope: currentSlashSuppressionScope(),
-    });
-  }
-
   function resetSlashSuppression() {
     suppressedSlash = null;
     pendingComposedSlash = null;
@@ -244,17 +243,6 @@ export function createSessionMenuController({
     const editingMsg = capabilities.allowEdit === true && !!editingMessage;
     // 断网离线期间仅拦截业务只读与消息编辑态，允许进入 updateSessionFileMentionMenu 的 !connected 分支展示本地文件/离线提示。
     return !fileMentionMenu || isDisposed() || !pane.visible || isPromptReadOnly() || editingMsg;
-  }
-
-  function readLiveAtContext() {
-    const snapshot = promptSlashSnapshot(prompt);
-    if (!snapshot) return { rawQuery: null, promptText: "", boundaryOffsets: null, selection: null };
-    return {
-      rawQuery: snapshot.collapsed === false ? null : readAtQuery(snapshot, { minStart: snapshot.minStart }),
-      promptText: snapshot.value,
-      boundaryOffsets: snapshot.tokenOffsets || null,
-      selection: snapshot.selection || null,
-    };
   }
 
   function resolveUnsuppressedAtQuery(rawQuery, promptText = promptPlainText(prompt), boundaryOffsets = null) {
@@ -268,27 +256,12 @@ export function createSessionMenuController({
   }
 
   function readActiveAtState() {
-    const { rawQuery, promptText, boundaryOffsets, selection } = readLiveAtContext();
+    const { rawQuery, promptText, boundaryOffsets, selection } = buildLiveTriggerContext(promptSlashSnapshot(prompt), readAtQuery);
     return {
       query: resolveUnsuppressedAtQuery(rawQuery, promptText, boundaryOffsets),
       promptText,
       selection,
     };
-  }
-
-  function recordEscapedAt(activeQuery, promptText = promptPlainText(prompt)) {
-    if (!activeQuery) return;
-    const queryRaw = String(activeQuery.raw ?? activeQuery.query ?? "");
-    const rawLen = 1 + queryRaw.length;
-    const textLen = String(promptText ?? "").length;
-    suppressedAt = recordAtSuppression(suppressedAt, {
-      reason: "escaped",
-      start: activeQuery.start,
-      queryRaw,
-      rawLen,
-      tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
-      scope: currentSlashSuppressionScope(),
-    });
   }
 
   function cancelPendingFileMentionRequest() {
@@ -466,8 +439,9 @@ export function createSessionMenuController({
         if (reason === "escape") {
           event?.preventDefault?.();
           // Esc 关闭时记录当前起点抑制与尾部锚定长度（不覆写已有 committed 列表），退格删改原文或切换作用域后自动恢复。
-          const live = readLiveSlashContext();
-          recordEscapedSlash(live.rawQuery, live.promptText);
+          const live = buildLiveTriggerContext(promptSlashSnapshot(prompt), readSlashQuery);
+          const entry = buildEscapedMenuSuppressionEntry(live.rawQuery, live.promptText, currentSlashSuppressionScope());
+          if (entry) suppressedSlash = recordSlashSuppression(suppressedSlash, entry);
         }
         closeSessionSkillMenu();
         if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
@@ -489,8 +463,9 @@ export function createSessionMenuController({
           if (reason === "escape" && isPromptComposing()) return false;
           if (reason === "escape") {
             event?.preventDefault?.();
-            const live = readLiveAtContext();
-            recordEscapedAt(live.rawQuery, live.promptText);
+            const live = buildLiveTriggerContext(promptSlashSnapshot(prompt), readAtQuery);
+            const entry = buildEscapedMenuSuppressionEntry(live.rawQuery, live.promptText, currentSlashSuppressionScope());
+            if (entry) suppressedAt = recordAtSuppression(suppressedAt, entry);
           }
           closeSessionFileMentionMenu();
           if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
@@ -986,7 +961,7 @@ export function createSessionMenuController({
 
   function applySessionSlashEntry(entry) {
     if (isSlashContextBlocked() || prompt.disabled) return;
-    const live = readLiveSlashContext();
+    const live = buildLiveTriggerContext(promptSlashSnapshot(prompt), readSlashQuery);
     const query = live.rawQuery;
     if (!entry || !entry.enabled || !query) return;
     if (isPromptComposing()) {
@@ -1536,7 +1511,7 @@ export function createSessionMenuController({
 
   function applySessionFileMentionEntry(entry) {
     if (isAtContextBlocked() || prompt.disabled || !entry?.path) return;
-    const live = readLiveAtContext();
+    const live = buildLiveTriggerContext(promptSlashSnapshot(prompt), readAtQuery);
     const query = live.rawQuery;
     if (!query) return;
     const mentionProjectId = creatingNow()

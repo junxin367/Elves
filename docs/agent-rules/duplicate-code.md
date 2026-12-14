@@ -79,7 +79,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 弹出层坐标与键盘右键判定 | `js-lock-ui-popup` | `assets/harness/ui/popup.js`：`contextMenuPointerPosition`、`hasFiniteContextPoint`、`isKeyboardContextMenuEvent`、`resolveContextMenuPopupOptions`（同时锁定已删除旧名 `isKeyboardContextMenu` 防复活） |
 | 格式化、类型判断、PNG 图标校验、字符计数、Base64 编码、定时时间解析与媒体时长格式化 | `js-lock-format` | `assets/harness/format.js`：`duration`、`finiteTime`、`formatMediaTime`、`isPlainObject`、`nonempty`、`pad2`、`isValidNonNegativeNumber`、`nativePngIconData`、`countChar`、`encodeBase64Bytes`、`parseDateTimeLocalInputMs`、`resolveTomorrowLocalTimeMs`（同时锁定已删除旧名 `claudeUsageNumber`、`composerMetricsNumber`、`nativeIconData`、`countCharInString`、`bytesToBase64`、`scheduleInputValueMs`、`scheduledFromLocalInput`、`videoTime`、`formatTime` 防复活；`base64` 词面过泛暂不纳入正则） |
 | 会话状态类型 | `js-lock-session-status` | `assets/harness/session-status.js`：`isActiveStatusType`、`statusTypeOf` |
-| UTF-8 字节长度计算 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength` |
+| UTF-8 字节长度计算与工作区目标复制类右键菜单项构造 | `js-lock-object-capabilities` | `assets/harness/core/object-capabilities.js`：`utf8ByteLength`、`buildCopyPathMenuItem` |
 | 后端标识归一化 | `js-lock-action-guards` | `assets/harness/core/action-guards.js`：`normalizeBackend` |
 | 消息分片文本提取 | `js-lock-windowed-transcript` | `assets/harness/features/conversation/windowed-transcript.js`：`textFromParts` |
 | 工作区相对路径单源规范化 | `js-lock-file-reference` | `assets/harness/file-reference.js`：`normalizeWorkspaceRelativePath`（同时锁定已删除旧名 `normalizeWorkspaceMentionRelativePath` 防复活） |
@@ -106,6 +106,12 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 | 6 条件连接代次与上下文一致性校验 | `js-lock-connection-state` | `assets/harness/features/session/connection-state.js`：`isCurrentConnectionContext` |
 | 审批与问答视图刷新辅助 | `js-lock-approval-requests` | `assets/harness/features/approval-requests.js`：`refreshApprovalRequestView` |
 | ProseMirror 历史作用域切换重置辅助 | `js-lock-prompt-edit-history` | `assets/harness/features/composer/prompt-edit-history.js`：`resetPromptHistoryForScope` |
+| 模型目录条目结构校验与磁盘模型缓存软失效异步回填 | `js-lock-thread-cache` | `assets/harness/features/session/thread-cache.js`：`isValidModelCatalogEntry`、`backfillStaleDiskModelCache` |
+| 发送面板在线判定、侧栏失败诊断上报与占用操作目标一致性校验 | `js-lock-session-send-controller` | `assets/harness/features/composer/session-send-controller.js`：`isSendPaneOnline`、`reportSendSidebarFailure`、`isSameSendOwnershipTarget`（`isPaneOnlineNow`、`isOnlineNow`、`sameTarget` 因表外模块存在同名定义暂不纳入全仓禁用正则） |
+| 输入区触发菜单上下文组装与 Esc 抑制条目构造 | `js-lock-session-menu-controller` | `assets/harness/features/composer/session-menu-controller.js`：`buildLiveTriggerContext`、`buildEscapedMenuSuppressionEntry`（同时锁定已删除旧名 `readLiveSlashContext`、`readLiveAtContext`、`recordEscapedSlash`、`recordEscapedAt` 防复活） |
+| 提示词优化项偏移量钳位与顺序保留克隆 | `js-lock-prompt-optimization-state` | `assets/harness/features/composer/prompt-optimization-state.js`：`clampPromptOptimizationOffsetItem` |
+| 输入区业务只读判定（含/不含未加载固定会话） | `js-lock-session-composer` | `assets/harness/features/composer/session-composer.js`：`evaluateComposerBusinessReadOnly`（同时锁定已删除旧名 `isPromptReadOnly`、`isOptimizationReadOnly` 防复活） |
+| 懒加载挂起态返回事件监听工厂 | `js-lock-lazy-page` | `assets/harness/core/lazy-page.js`：`createPendingBackListener`（同时锁定已删除旧名 `onPendingKeyDown`、`onPendingNativeBack` 防复活） |
 
 未用函数名锁定、但同样先复用的共享模块：`crates/elves-harness/src/turn_list.rs`（Claude 与 Antigravity 共用的 `TurnList<P>` 轮次 COW/LRU 容器与 `SqliteTurnLoader`）。存量重复由首次全量盘点登记，不在本文件维护。
 

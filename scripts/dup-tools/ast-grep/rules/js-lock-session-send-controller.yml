@@ -1,0 +1,25 @@
+# ARCH-R45：发送面板在线判定、侧栏失败诊断上报与占用操作目标一致性校验，唯一实现位于 assets/harness/features/composer/session-send-controller.js。
+id: js-lock-session-send-controller
+language: JavaScript
+severity: error
+message: 这个函数已合并为唯一实现（assets/harness/features/composer/session-send-controller.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "assets/harness/**/*.js"
+  - "apps/elves/web/**/*.js"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "assets/harness/features/composer/session-send-controller.js"
+rule:
+  any:
+    - matches: js-function-definition
+      has:
+        field: name
+        regex: ^(isSendPaneOnline|reportSendSidebarFailure|isSameSendOwnershipTarget)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(isSendPaneOnline|reportSendSidebarFailure|isSameSendOwnershipTarget)$

@@ -116,6 +116,17 @@ export function loadDeferredModule(cacheKey, loadModule, { preloadDeps = [] } = 
   return request;
 }
 
+export function createPendingBackListener({ isBlocked, onBack, requiredKey = null }) {
+  return event => {
+    if (isBlocked() || event.defaultPrevented) return;
+    if (requiredKey !== null && event.key !== requiredKey) return;
+    if (typeof onBack !== "function") return;
+    event.preventDefault();
+    event.stopImmediatePropagation?.();
+    onBack();
+  };
+}
+
 export function mountLazyPage(container, cacheKey, loadModule, mountLoaded, { loadingText = "正在加载…", onBack = null, preloadDeps = [] } = {}) {
   const cached = moduleCache.get(cacheKey);
   if (cached) {
@@ -125,27 +136,24 @@ export function mountLazyPage(container, cacheKey, loadModule, mountLoaded, { lo
   let unmount = null;
   let attempt = 0;
 
-  const onPendingKeyDown = event => {
-    if (disposed || unmount || event.defaultPrevented || event.key !== "Escape") return;
-    if (typeof onBack !== "function") return;
-    event.preventDefault();
-    event.stopImmediatePropagation?.();
-    onBack();
-  };
-  const onPendingNativeBack = event => {
-    if (disposed || unmount || event.defaultPrevented || typeof onBack !== "function") return;
-    event.preventDefault();
-    event.stopImmediatePropagation?.();
-    onBack();
-  };
+  const isPendingBackBlocked = () => disposed || Boolean(unmount);
+  const pendingKeyDownListener = createPendingBackListener({
+    isBlocked: isPendingBackBlocked,
+    onBack,
+    requiredKey: "Escape",
+  });
+  const pendingNativeBackListener = createPendingBackListener({
+    isBlocked: isPendingBackBlocked,
+    onBack,
+  });
   const detachPendingBackListeners = () => {
     if (typeof window === "undefined") return;
-    window.removeEventListener("keydown", onPendingKeyDown, true);
-    window.removeEventListener("elves-native-back", onPendingNativeBack, true);
+    window.removeEventListener("keydown", pendingKeyDownListener, true);
+    window.removeEventListener("elves-native-back", pendingNativeBackListener, true);
   };
   if (typeof onBack === "function" && typeof window !== "undefined") {
-    window.addEventListener("keydown", onPendingKeyDown, true);
-    window.addEventListener("elves-native-back", onPendingNativeBack, true);
+    window.addEventListener("keydown", pendingKeyDownListener, true);
+    window.addEventListener("elves-native-back", pendingNativeBackListener, true);
   }
 
   const startLoad = () => {

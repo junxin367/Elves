@@ -42,7 +42,13 @@ import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable }
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { hasPersistentModelCatalogReader, peekCachedModelCatalog, readCachedModelCatalog, rememberCachedModelCatalog } from "../session/thread-cache.js";
+import {
+  hasPersistentModelCatalogReader,
+  isValidModelCatalogEntry,
+  peekCachedModelCatalog,
+  readCachedModelCatalog,
+  rememberCachedModelCatalog,
+} from "../session/thread-cache.js";
 
 export async function loadModels(
   force = false,
@@ -286,16 +292,7 @@ export async function loadModels(
     if (request) request.force = effectiveForce;
     const result = await api("/api/read/models", { ...context, forceReload: effectiveForce, includeAvailable }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !isInstanceValid() || slot.getPromise() !== request) return [];
-    if (
-      !Array.isArray(result.data) ||
-      !result.data.every(
-        model =>
-          model &&
-          typeof model.model === "string" &&
-          (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean") &&
-          (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)),
-      )
-    ) {
+    if (!Array.isArray(result.data) || !result.data.every(isValidModelCatalogEntry)) {
       throw new Error("模型列表返回格式无效");
     }
     // 历史当前模型属于会话展示，不是可用模型目录；不能缓存它或覆盖实例的全局默认值。

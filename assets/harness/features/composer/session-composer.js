@@ -36,6 +36,35 @@ import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
 import { createSessionSendController } from "./session-send-controller.js";
 
+// 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
+// 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。
+// 提示词优化的只读拦截排除侧边面板尚未完成首次加载的短暂 (fixedThread && !t) 态（includeUnloadedFixedThread: false），
+// 避免重开侧边会话标签时把后台仍在执行的优化误判为只读取消。
+export function evaluateComposerBusinessReadOnly({
+  isCreating,
+  getSession = () => session,
+  getThreadId,
+  getActiveThread,
+  isMissing,
+  fixedThread = false,
+  includeUnloadedFixedThread = true,
+  isThreadReadOnly = threadReadOnly,
+}) {
+  const currentSession = getSession();
+  if (isCreating()) return !currentSession || currentSession.readOnly === true || isThreadReadOnly("");
+  const id = getThreadId();
+  if (!id) return !currentSession || isThreadReadOnly("");
+  const t = getActiveThread();
+  return (
+    isMissing() ||
+    (includeUnloadedFixedThread && fixedThread && !t) ||
+    t?.sideThreadClosed === true ||
+    (t?.ephemeral !== false && isSideThreadExpired(t)) ||
+    isThreadOwnedElsewhere(t) ||
+    isThreadReadOnly(id)
+  );
+}
+
 export function createSessionComposer(pane, capabilities = pane.capabilities || {}, options = {}) {
   const semanticIds = capabilities?.semanticIds === true;
   const fixedThread = capabilities?.fixedThread === true;
@@ -94,33 +123,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
   const getDraftKey = () => (isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : getThreadId() || "");
   const isMissing = () => isSessionMissing(pane.state.lifecycle);
-  // 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
-  // 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。
-  const isPromptReadOnly = () => {
-    if (isCreating()) return !session || session.readOnly === true || threadReadOnly("");
-    const id = getThreadId();
-    if (!id) return !session || threadReadOnly("");
-    const t = activeThread();
-    return (
-      isMissing() ||
-      (fixedThread && !t) ||
-      t?.sideThreadClosed === true ||
-      (t?.ephemeral !== false && isSideThreadExpired(t)) ||
-      isThreadOwnedElsewhere(t) ||
-      threadReadOnly(id)
-    );
-  };
-  // 提示词优化的只读拦截排除侧边面板尚未完成首次加载的短暂 (fixedThread && !t) 态，
-  // 避免重开侧边会话标签时把后台仍在执行的优化误判为只读取消。
-  const isOptimizationReadOnly = () => {
-    if (isCreating()) return !session || session.readOnly === true || threadReadOnly("");
-    const id = getThreadId();
-    if (!id) return !session || threadReadOnly("");
-    const t = activeThread();
-    return isMissing() || t?.sideThreadClosed === true || (t?.ephemeral !== false && isSideThreadExpired(t)) || isThreadOwnedElsewhere(t) || threadReadOnly(id);
+  const readOnlyDeps = {
+    isCreating,
+    getSession: () => session,
+    getThreadId,
+    getActiveThread: activeThread,
+    isMissing,
+    fixedThread,
   };
   const isPaneConnected = () => (pane.primaryMain ? getConnected() : backendConnected(activePaneBackend()));
-  const isReadOnly = () => !isPaneConnected() || isPromptReadOnly();
+  const isReadOnly = () => !isPaneConnected() || evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true });
 
   const { refs, dom, elements, attachAttachments } = createComposerDom({
     pane,
@@ -132,7 +144,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const { composerArea, composerDockStage, form, prompt, contextInfoBtn, modelMenu, skillMenu, fileMentionMenu, metricsNode, claudeUsageBtn } = refs;
 
   const isComposerReady = () => {
-    if (disposed || !pane.visible || document.hidden || getPageLeaving() || isMissing() || isPromptReadOnly()) return false;
+    if (
+      disposed ||
+      !pane.visible ||
+      document.hidden ||
+      getPageLeaving() ||
+      isMissing() ||
+      evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true })
+    )
+      return false;
     if (!isCreating() && !getThreadId()) return false;
     return prompt.isConnected && !prompt.disabled && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
   };
@@ -224,7 +244,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isDisposed,
     isScopeValid,
     isReadOnly,
-    isOptimizationReadOnly,
+    isOptimizationReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: false }),
     activeThread,
     activePaneBackend,
     activePaneInstanceId,
@@ -256,7 +276,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     lifecycleAbort,
     isDisposed,
     isReadOnly,
-    isPromptReadOnly,
+    isPromptReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true }),
     activeThread,
     activePaneBackend,
     activePaneInstanceId,
@@ -312,7 +332,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     lifecycleAbort,
     composerScroll,
     isDisposed,
-    isPromptReadOnly,
+    isPromptReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true }),
     isComposerReady,
     canTakeFocus,
     isInComposerPass: () => viewUpdater.isInComposerPass(),
@@ -331,7 +351,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isDisposed,
     isCreating,
     getThreadId,
-    isPromptReadOnly,
+    isPromptReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true }),
     expandComposerFromApproval: (target, opts) => approvalFocus.expandComposerFromApproval(target, opts),
     closeFileMentionMenu: () => menuController.closeFileMentionMenu(),
     rememberDraft: () => sendController.rememberDraft(),
@@ -353,7 +373,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     activeThread,
     activePaneBackend,
     activePaneInstanceId,
-    isPromptReadOnly,
+    isPromptReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true }),
     isReadOnly,
     activeEditingQueued,
     effectiveModelId,
@@ -387,7 +407,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     getDraftKey,
     activePaneBackend,
     activePaneInstanceId,
-    isPromptReadOnly,
+    isPromptReadOnly: () => evaluateComposerBusinessReadOnly({ ...readOnlyDeps, includeUnloadedFixedThread: true }),
     isPaneConnected,
     isReadOnly,
     activeEditingQueued,

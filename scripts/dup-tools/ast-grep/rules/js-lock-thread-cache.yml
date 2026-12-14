@@ -1,0 +1,25 @@
+# ARCH-R45：模型目录条目结构校验与磁盘模型缓存软失效回填，唯一实现位于 assets/harness/features/session/thread-cache.js。
+id: js-lock-thread-cache
+language: JavaScript
+severity: error
+message: 这个函数已合并为唯一实现（assets/harness/features/session/thread-cache.js），不得在此重新定义或重导出，请直接从唯一实现文件导入。
+note: |
+  唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
+  确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本或重导出壳。
+files:
+  - "assets/harness/**/*.js"
+  - "apps/elves/web/**/*.js"
+ignores:
+  - "assets/harness/vendor/**"
+  - "assets/harness/management/**"
+  - "assets/harness/features/session/thread-cache.js"
+rule:
+  any:
+    - matches: js-function-definition
+      has:
+        field: name
+        regex: ^(isValidModelCatalogEntry|backfillStaleDiskModelCache)$
+    - kind: export_specifier
+      has:
+        kind: identifier
+        regex: ^(isValidModelCatalogEntry|backfillStaleDiskModelCache)$
