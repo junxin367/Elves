@@ -12,6 +12,26 @@ const UNKNOWN_END: &str = "上次任务未确认正常结束，待发送消息�
 const INTERRUPTED_END: &str = "上次任务被中断或失败，待发送消息已暂停；请手动重试。";
 
 impl Data {
+    /// 暂停指定会话中正在进行编辑的原始排队项（含手动暂停项同步升级为系统暂停）：
+    /// - `pause_queue` 传入 `None`（暂停全部编辑项），返回是否有项状态变更以触发广播；
+    /// - `authorize_queue_edit` 传入 `Some(message_id)`，冻结同会话其他并发编辑，防止单条授权覆写门禁后撤销另一条误复活为可执行 `queued` 或绕过重启/系统暂停保护。
+    fn pause_editing_originals(&mut self, id: &str, excluded_message_id: Option<&str>) -> bool {
+        let mut paused = false;
+        for edit in self.edits.values_mut() {
+            if edit.thread_id == id
+                && edit.state == "editing"
+                && excluded_message_id.is_none_or(|excluded| edit.message_id != excluded)
+                && (edit.original.state == "queued"
+                    || (edit.original.state == "paused" && edit.original.manual_paused))
+            {
+                edit.original.state = "paused".into();
+                edit.original.manual_paused = false;
+                paused = true;
+            }
+        }
+        paused
+    }
+
     pub(super) fn pause_queue(&mut self, id: &str, reason: &str) -> bool {
         let mut paused = false;
         for message in self.queues.get_mut(id).into_iter().flatten() {
@@ -25,17 +45,7 @@ impl Data {
         }
         // 多条并发编辑期间发生暂停：同步将进行中的原始消息状态标记为 paused（并清除手动暂停标记），
         // 避免后续提交其中一条并清除 gate.phase 后，撤销另一条（Ctrl+Z）误复活为可执行 queued 或掩盖系统原因。
-        for edit in self.edits.values_mut() {
-            if edit.thread_id == id
-                && edit.state == "editing"
-                && (edit.original.state == "queued"
-                    || (edit.original.state == "paused" && edit.original.manual_paused))
-            {
-                edit.original.state = "paused".into();
-                edit.original.manual_paused = false;
-                paused = true;
-            }
-        }
+        paused |= self.pause_editing_originals(id, None);
         if self.has_queue(id) {
             let gate = self.queue_gates.entry(id.to_owned()).or_default();
             if gate.phase != "paused" || gate.reason != reason {
@@ -113,17 +123,7 @@ impl Data {
             }
             // 同会话其他并发编辑在原暂停/恢复期内须继续保持取消后暂停（含原手动暂停项同步升级为系统暂停），
             // 不能因本次单条授权覆写门禁而绕过重启或系统暂停保护。
-            for edit in self.edits.values_mut() {
-                if edit.thread_id == id
-                    && edit.state == "editing"
-                    && edit.message_id != message_id
-                    && (edit.original.state == "queued"
-                        || (edit.original.state == "paused" && edit.original.manual_paused))
-                {
-                    edit.original.state = "paused".into();
-                    edit.original.manual_paused = false;
-                }
-            }
+            self.pause_editing_originals(id, Some(message_id));
         }
         // 用户重新点击发送属于明确提交；仍在执行或压缩时继续等待该任务，不自动解除其它消息的暂停。
         self.queue_gates.insert(
@@ -1109,5 +1109,70 @@ mod tests {
         assert_eq!(recovering.queues["thread-rec"][0].state, "paused");
         assert!(!recovering.edits["e3"].original.manual_paused);
         assert_eq!(recovering.edits["e3"].original.state, "paused");
+    }
+
+    #[test]
+    fn pause_editing_originals_supports_optional_exclusion_and_change_flag() {
+        use super::super::store::Edit;
+
+        let make = |id: &str, state: &str, manual_paused: bool| Queued {
+            id: id.into(),
+            payload: json!({"prompt": id, "clientUserMessageId": id}),
+            compact: false,
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused,
+            request_id: None,
+        };
+        let make_edit =
+            |thread: &str, msg_id: &str, edit_state: &str, orig_state: &str, manual: bool| Edit {
+                thread_id: thread.into(),
+                message_id: msg_id.into(),
+                state: edit_state.into(),
+                original: make(msg_id, orig_state, manual),
+                result: Value::Null,
+                terminal_fingerprint: None,
+            };
+
+        let mut data = Data::default();
+        data.edits.insert(
+            "e-queued".into(),
+            make_edit("t1", "m1", "editing", "queued", false),
+        );
+        data.edits.insert(
+            "e-manual".into(),
+            make_edit("t1", "m2", "editing", "paused", true),
+        );
+        data.edits.insert(
+            "e-system".into(),
+            make_edit("t1", "m3", "editing", "paused", false),
+        );
+        data.edits.insert(
+            "e-committed".into(),
+            make_edit("t1", "m4", "committed", "queued", false),
+        );
+        data.edits.insert(
+            "e-other".into(),
+            make_edit("t2", "m5", "editing", "queued", false),
+        );
+
+        // 1) 传入 Some("m1")：排除 m1，仅将 m2 从手动暂停升级为系统暂停，返回 true。
+        assert!(data.pause_editing_originals("t1", Some("m1")));
+        assert_eq!(data.edits["e-queued"].original.state, "queued");
+        assert_eq!(data.edits["e-manual"].original.state, "paused");
+        assert!(!data.edits["e-manual"].original.manual_paused);
+        assert_eq!(data.edits["e-committed"].original.state, "queued");
+        assert_eq!(data.edits["e-other"].original.state, "queued");
+
+        // 2) 再次传入 Some("m1")：仅剩被排除的 m1 与已系统暂停项，返回 false。
+        assert!(!data.pause_editing_originals("t1", Some("m1")));
+
+        // 3) 传入 None：不排除任何项，将剩余的 m1 暂停并返回 true；再次调用幂等返回 false。
+        assert!(data.pause_editing_originals("t1", None));
+        assert_eq!(data.edits["e-queued"].original.state, "paused");
+        assert!(!data.pause_editing_originals("t1", None));
+        assert_eq!(data.edits["e-other"].original.state, "queued");
     }
 }

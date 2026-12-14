@@ -1,0 +1,8 @@
+id: rust-lock-codex-reads
+valid:
+  - 'fn check(turn: &Value) -> Option<(bool, Value)> { find_turn_send_evidence(turn, "t1", "c1") }'
+  - 'fn find_turn_send_evidence_for_test() {}'
+  - 'fn collect_ephemeral_sides_for_sidebar_for_test() {}'
+invalid:
+  - 'fn find_turn_send_evidence(turn: &Value, id: &str, client: &str) -> Option<(bool, Value)> { None }'
+  - 'fn collect_ephemeral_sides_for_sidebar() -> anyhow::Result<()> { Ok(()) }'

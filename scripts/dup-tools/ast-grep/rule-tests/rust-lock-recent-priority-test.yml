@@ -3,6 +3,9 @@ valid:
   - 'use crate::recent_priority::has_active_visible_queue;'
   - 'fn is_busy() -> bool { crate::recent_priority::has_active_visible_queue() }'
   - 'fn has_active_visible_queue_for_test() -> bool { false }'
+  - 'fn update(store: &RecentPriority) { store.mutate_ids_and_persist(|_| false); }'
 invalid:
   - 'fn has_active_visible_queue() -> bool { false }'
   - 'impl Store { fn has_active_visible_queue(&self) -> bool { false } }'
+  - 'impl RecentPriority { fn mutate_ids_and_persist(&self, mutate: impl FnOnce(&mut Vec<String>) -> bool) {} }'
+  - 'fn mutate_ids_and_persist() {}'

@@ -1,0 +1,8 @@
+id: rust-lock-service-transport
+valid:
+  - 'use crate::service_transport::is_confirmed_not_sent;'
+  - 'fn failed(err: &anyhow::Error) -> bool { crate::service_transport::is_confirmed_not_sent(err) }'
+  - 'fn is_confirmed_not_sent_for_test() -> bool { false }'
+invalid:
+  - 'fn is_confirmed_not_sent(err: &anyhow::Error) -> bool { false }'
+  - 'fn definite_failure(failure: &anyhow::Error) -> bool { false }'

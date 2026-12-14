@@ -385,23 +385,19 @@ impl RecentPriority {
             .revision += 1;
     }
 
-    pub(crate) fn promote(&self, id: &str) {
-        if notification_thread_id(&json!(id)).is_none() {
-            return;
-        }
+    fn mutate_ids_and_persist(&self, mutate: impl FnOnce(&mut Vec<String>) -> bool) {
         let pending_save = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.revision += 1;
-            if state.load_failed || state.ids.iter().any(|current| current == id) {
-                None
-            } else {
-                state.ids.insert(0, id.to_owned());
+            if !state.load_failed && mutate(&mut state.ids) {
                 state.revision += 1;
                 state.persist_seq += 1;
                 Some((state.persist_seq, state.ids.clone()))
+            } else {
+                None
             }
         };
         if let Some((seq, ids)) = pending_save {
@@ -409,25 +405,29 @@ impl RecentPriority {
         }
     }
 
-    pub(crate) fn forget(&self, id: &str) {
-        let pending_save = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.revision += 1;
-            if !state.load_failed && state.ids.iter().any(|current| current == id) {
-                state.ids.retain(|current| current != id);
-                state.revision += 1;
-                state.persist_seq += 1;
-                Some((state.persist_seq, state.ids.clone()))
-            } else {
-                None
-            }
-        };
-        if let Some((seq, ids)) = pending_save {
-            self.persist_async(seq, ids);
+    pub(crate) fn promote(&self, id: &str) {
+        if notification_thread_id(&json!(id)).is_none() {
+            return;
         }
+        self.mutate_ids_and_persist(|ids| {
+            if ids.iter().any(|current| current == id) {
+                false
+            } else {
+                ids.insert(0, id.to_owned());
+                true
+            }
+        });
+    }
+
+    pub(crate) fn forget(&self, id: &str) {
+        self.mutate_ids_and_persist(|ids| {
+            if ids.iter().any(|current| current == id) {
+                ids.retain(|current| current != id);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub(crate) fn annotate(&self, sidebar: &mut Value, observed: u64) -> bool {
@@ -1372,5 +1372,57 @@ mod tests {
             writes.lock().unwrap().last(),
             Some(&vec!["C".to_owned(), "A".to_owned()])
         );
+    }
+
+    #[test]
+    fn mutate_ids_and_persist_preserves_revision_load_failed_and_promote_forget_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let writes = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let writes_hook = Arc::clone(&writes);
+        let writer: TestWriter = Arc::new(move |ids: &[String]| {
+            writes_hook.lock().unwrap().push(ids.to_vec());
+            Ok(())
+        });
+        let priority = RecentPriority::new_with_test_writer(dir.path(), writer);
+
+        // 1) promote 校验非法 id 直接返回，不推进 revision；forget 对非法/不存在 id 仍推进 revision +1 但不落盘。
+        let rev0 = priority.revision();
+        priority.promote("");
+        assert_eq!(priority.revision(), rev0);
+        assert!(writes.lock().unwrap().is_empty());
+
+        priority.forget("");
+        assert_eq!(priority.revision(), rev0 + 1);
+        assert!(writes.lock().unwrap().is_empty());
+
+        // 2) mutate 返回 true：双 revision (+2)、persist_seq +1 并触发落盘；返回 false：单 revision (+1) 且不落盘。
+        let rev1 = priority.revision();
+        priority.promote("t-1");
+        assert_eq!(priority.revision(), rev1 + 2);
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        assert_eq!(writes.lock().unwrap().last(), Some(&vec!["t-1".to_owned()]));
+
+        let rev2 = priority.revision();
+        priority.promote("t-1");
+        assert_eq!(priority.revision(), rev2 + 1);
+        assert_eq!(writes.lock().unwrap().len(), 1);
+
+        let rev3 = priority.revision();
+        priority.forget("t-1");
+        assert_eq!(priority.revision(), rev3 + 2);
+        assert_eq!(writes.lock().unwrap().len(), 2);
+        assert_eq!(writes.lock().unwrap().last(), Some(&Vec::<String>::new()));
+
+        // 3) load_failed == true：不调用 mutate、仅单 revision (+1) 且不落盘。
+        priority.state.lock().unwrap().load_failed = true;
+        let rev4 = priority.revision();
+        let mut called = false;
+        priority.mutate_ids_and_persist(|_| {
+            called = true;
+            true
+        });
+        assert!(!called);
+        assert_eq!(priority.revision(), rev4 + 1);
+        assert_eq!(writes.lock().unwrap().len(), 2);
     }
 }

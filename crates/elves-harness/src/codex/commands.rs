@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::super::HarnessAuthorization;
-use super::store::{Edit, Queued};
+use super::store::{Data, Edit, Queued};
 use super::{CodexHarness, error, required, sent_key};
 use crate::codex_service::{
     attached_parent_id, normalize_session_response, normalize_thread_response,
@@ -662,6 +662,141 @@ mod timing_tests {
                 .manual_unread_threads
                 .contains(&thread_id),
             "离线 markRead 必须成功清除本地叠加层"
+        );
+    }
+
+    #[test]
+    fn apply_direct_dispatch_commit_handles_accepted_deferred_not_sent_and_unknown_outcomes() {
+        let make = |id: &str, state: &str, payload: Value| Queued {
+            compact: false,
+            id: id.into(),
+            payload,
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused: false,
+            request_id: None,
+        };
+
+        // 1) Ok(Some(response))：写入 sent 回执并从队列移除直发占位项。
+        let mut data = Data::default();
+        let msg = make(
+            "m-ok",
+            "direct-sending",
+            json!({"prompt": "hi", "clientUserMessageId": "c-ok"}),
+        );
+        data.queues.insert("t1".into(), vec![msg.clone()]);
+        let response = json!({"ok": true, "turnId": "turn-1"});
+        apply_direct_dispatch_commit(
+            &mut data,
+            "t1",
+            &msg,
+            &Ok(Some(response.clone())),
+            true,
+            None,
+        );
+        assert!(data.queues["t1"].is_empty());
+        assert_eq!(data.sent.get("t1:c-ok"), Some(&response));
+
+        // 2) Ok(None)：降级为 queued、按锚点重排并写入 queue_gates 等待状态。
+        let mut data = Data::default();
+        let first = make(
+            "m-first",
+            "queued",
+            json!({"prompt": "first", "clientUserMessageId": "c-1"}),
+        );
+        let second = make(
+            "m-second",
+            "queued",
+            json!({"prompt": "second", "clientUserMessageId": "c-2"}),
+        );
+        let deferred = make(
+            "m-def",
+            "direct-sending",
+            json!({
+                "prompt": "between",
+                "clientUserMessageId": "c-def",
+                "queueInsertBeforeIds": ["m-second"]
+            }),
+        );
+        data.queues
+            .insert("t1".into(), vec![first, second, deferred.clone()]);
+        apply_direct_dispatch_commit(
+            &mut data,
+            "t1",
+            &deferred,
+            &Ok(None),
+            false,
+            Some((Some("turn-comp".into()), true)),
+        );
+        assert_eq!(
+            data.queues["t1"]
+                .iter()
+                .map(|q| (q.id.as_str(), q.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("m-first", "queued"),
+                ("m-def", "queued"),
+                ("m-second", "queued"),
+            ]
+        );
+        assert_eq!(data.queue_gates["t1"].kind, "compaction");
+        assert_eq!(data.queue_gates["t1"].phase, "waiting");
+        assert_eq!(data.queue_gates["t1"].turn_id.as_deref(), Some("turn-comp"));
+
+        // 3) Err + !attempted 或明确未发出（ApiError / DispatchFailure::unwritten）：直接移除占位项。
+        let mut data = Data::default();
+        let m_unattempted = make(
+            "m-unattempted",
+            "direct-sending",
+            json!({"prompt": "a", "clientUserMessageId": "c-a"}),
+        );
+        let m_not_sent = make(
+            "m-not-sent",
+            "direct-sending",
+            json!({"prompt": "b", "clientUserMessageId": "c-b"}),
+        );
+        let m_unknown = make(
+            "m-unknown",
+            "direct-sending",
+            json!({"prompt": "c", "clientUserMessageId": "c-c"}),
+        );
+        data.queues.insert(
+            "t1".into(),
+            vec![m_unattempted.clone(), m_not_sent.clone(), m_unknown.clone()],
+        );
+        apply_direct_dispatch_commit(
+            &mut data,
+            "t1",
+            &m_unattempted,
+            &Err(anyhow::anyhow!("failed before dispatch")),
+            false,
+            None,
+        );
+        apply_direct_dispatch_commit(
+            &mut data,
+            "t1",
+            &m_not_sent,
+            &Err(crate::ApiError::new(409, "rejected").into()),
+            true,
+            None,
+        );
+        // 4) Err + attempted 且结果未知：保留为 direct-unknown 保护项。
+        apply_direct_dispatch_commit(
+            &mut data,
+            "t1",
+            &m_unknown,
+            &Err(anyhow::anyhow!("connection dropped after write")),
+            true,
+            None,
+        );
+        assert_eq!(
+            data.queues["t1"]
+                .iter()
+                .map(|q| (q.id.as_str(), q.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("m-unknown", "direct-unknown")]
         );
     }
 }
@@ -1720,44 +1855,7 @@ impl CodexHarness {
         .await;
         let post_commit_started = std::time::Instant::now();
         self.store.lock().await.commit(|data| {
-            match &result {
-                Ok(Some(response)) => {
-                    data.record_sent_and_remove_queued(id, &message, response.clone());
-                }
-                Ok(None) => {
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
-                            queued.state = "queued".into();
-                        }
-                        crate::queue_input::reposition_for_anchors(
-                            queue,
-                            &message.id,
-                            |q| {
-                                !matches!(
-                                    q.state.as_str(),
-                                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                                )
-                            },
-                            |q| q.id.as_str(),
-                            |q| &q.payload,
-                        );
-                    }
-                    if let Some((turn, compacting)) = deferred_anchor {
-                        data.wait_queue(id, turn, compacting);
-                    }
-                }
-                Err(failure) => {
-                    let not_sent =
-                        !attempted || crate::service_transport::is_confirmed_not_sent(failure);
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        if not_sent {
-                            queue.retain(|q| q.id != message.id);
-                        } else if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
-                            queued.state = "direct-unknown".into();
-                        }
-                    }
-                }
-            }
+            apply_direct_dispatch_commit(data, id, message, &result, attempted, deferred_anchor);
             Ok(())
         })?;
         self.queue_changed(id).await;
@@ -1817,44 +1915,7 @@ impl CodexHarness {
         .await;
         let post_commit_started = std::time::Instant::now();
         self.store.lock().await.commit(|data| {
-            match &result {
-                Ok(Some(response)) => {
-                    data.record_sent_and_remove_queued(id, &message, response.clone());
-                }
-                Ok(None) => {
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
-                            queued.state = "queued".into();
-                        }
-                        crate::queue_input::reposition_for_anchors(
-                            queue,
-                            &message.id,
-                            |q| {
-                                !matches!(
-                                    q.state.as_str(),
-                                    "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                                )
-                            },
-                            |q| q.id.as_str(),
-                            |q| &q.payload,
-                        );
-                    }
-                    if let Some((turn, compacting)) = deferred_anchor {
-                        data.wait_queue(id, turn, compacting);
-                    }
-                }
-                Err(failure) => {
-                    let not_sent =
-                        !attempted || crate::service_transport::is_confirmed_not_sent(failure);
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        if not_sent {
-                            queue.retain(|q| q.id != message.id);
-                        } else if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
-                            queued.state = "direct-unknown".into();
-                        }
-                    }
-                }
-            }
+            apply_direct_dispatch_commit(data, id, message, &result, attempted, deferred_anchor);
             Ok(())
         })?;
         crate::send_timing::record_stage("codexPostStartMs", post_commit_started.elapsed());
@@ -3193,6 +3254,53 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
         return Err(error(400, "消息不能为空"));
     }
     Ok(input)
+}
+
+fn apply_direct_dispatch_commit(
+    data: &mut Data,
+    id: &str,
+    message: &Queued,
+    result: &anyhow::Result<Option<Value>>,
+    attempted: bool,
+    deferred_anchor: Option<(Option<String>, bool)>,
+) {
+    match result {
+        Ok(Some(response)) => {
+            data.record_sent_and_remove_queued(id, message, response.clone());
+        }
+        Ok(None) => {
+            if let Some(queue) = data.queues.get_mut(id) {
+                if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
+                    queued.state = "queued".into();
+                }
+                crate::queue_input::reposition_for_anchors(
+                    queue,
+                    &message.id,
+                    |q| {
+                        !matches!(
+                            q.state.as_str(),
+                            "sending" | "unknown" | "direct-sending" | "direct-unknown"
+                        )
+                    },
+                    |q| q.id.as_str(),
+                    |q| &q.payload,
+                );
+            }
+            if let Some((turn, compacting)) = deferred_anchor {
+                data.wait_queue(id, turn, compacting);
+            }
+        }
+        Err(failure) => {
+            let not_sent = !attempted || crate::service_transport::is_confirmed_not_sent(failure);
+            if let Some(queue) = data.queues.get_mut(id) {
+                if not_sent {
+                    queue.retain(|q| q.id != message.id);
+                } else if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
+                    queued.state = "direct-unknown".into();
+                }
+            }
+        }
+    }
 }
 
 fn approval_response(

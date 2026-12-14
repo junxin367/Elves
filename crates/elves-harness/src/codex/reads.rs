@@ -117,6 +117,85 @@ fn merge_side_waiting_kinds(flags: &mut Value, summary: &Value, waiting: bool) {
         json!(flags["waitingUnknown"] == true || unknown || waiting && !approval && !reply);
 }
 
+fn find_turn_send_evidence(turn: &Value, id: &str, client: &str) -> Option<(bool, Value)> {
+    turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|item| {
+            let matches_client =
+                item["clientUserMessageId"] == client || item["clientId"] == client;
+            if !matches_client {
+                return None;
+            }
+            if item["type"] == "userMessage"
+                || (item["type"] == "steeringUserMessage" && item["status"] == "accepted")
+            {
+                Some((
+                    true,
+                    json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
+                        "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
+                ))
+            } else if item["type"] == "steeringUserMessage"
+                && matches!(
+                    item["status"].as_str(),
+                    Some("rejected" | "failed" | "cancelled")
+                )
+            {
+                // OPT-003：原生历史已明确记录引导消息为拒绝终态时核销待核对保护项（含主会话 direct-unknown / unknown 与侧边队列），防止永久锁死会话。
+                Some((
+                    false,
+                    json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
+                        "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
+                ))
+            } else {
+                None
+            }
+        })
+}
+
+fn collect_ephemeral_sides_for_sidebar(
+    projection: &super::projection::Projection,
+    side_ids: &mut Vec<String>,
+    side_parents: &mut serde_json::Map<String, Value>,
+    unread_sides: &mut Vec<Value>,
+    side_attention: &mut std::collections::HashMap<String, Value>,
+    mut seen_sides: Option<&mut HashSet<String>>,
+) -> anyhow::Result<()> {
+    for (id, side) in &projection.sides.threads {
+        if side.closed {
+            continue;
+        }
+        let summary = projection.thread(id, side.view()?);
+        let active = summary["priority"]["active"] == true;
+        let waiting = summary["priority"]["attentionState"] == "waiting";
+        let unread = side.unread && !active && !waiting;
+        let has_active_queue = !side.expired && !side.closing && side.queue.has_active_queue(id);
+        let should_record_side = match seen_sides.as_deref_mut() {
+            Some(seen) => seen.insert(id.clone()),
+            None => true,
+        };
+        if should_record_side {
+            side_ids.push(id.clone());
+            side_parents.insert(id.clone(), json!(side.parent));
+        }
+        if unread {
+            unread_sides.push(json!({"id":id,"parentThreadId":side.parent}));
+        }
+        let flags = side_attention
+            .entry(side.parent.clone())
+            .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
+        flags["active"] = json!(flags["active"] == true || active);
+        flags["waiting"] = json!(flags["waiting"] == true || waiting);
+        merge_side_waiting_kinds(flags, &summary, waiting);
+        flags["unread"] = json!(flags["unread"] == true || unread);
+        flags["error"] =
+            json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+        flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod session_status_tests {
     use super::*;
@@ -183,6 +262,138 @@ mod session_status_tests {
         );
         merge_side_waiting_kinds(&mut fresh, &json!({}), true);
         assert_eq!(fresh["waitingUnknown"], true);
+    }
+
+    #[test]
+    fn find_turn_send_evidence_matches_accepted_and_rejected_steering_items() {
+        let turn = json!({
+            "id": "turn-1",
+            "items": [
+                {"id": "item-user", "type": "userMessage", "clientUserMessageId": "c-user"},
+                {"id": "item-steer-ok", "type": "steeringUserMessage", "status": "accepted", "clientId": "c-steer-ok"},
+                {"id": "item-steer-rej", "type": "steeringUserMessage", "status": "rejected", "clientUserMessageId": "c-steer-rej"},
+                {"id": "item-steer-fail", "type": "steeringUserMessage", "status": "failed", "clientId": "c-steer-fail"},
+                {"id": "item-steer-cancel", "type": "steeringUserMessage", "status": "cancelled", "clientUserMessageId": "c-steer-cancel"},
+                {"id": "item-steer-pending", "type": "steeringUserMessage", "status": "pending", "clientUserMessageId": "c-steer-pending"}
+            ]
+        });
+
+        let (accepted, receipt) = find_turn_send_evidence(&turn, "t1", "c-user").unwrap();
+        assert!(accepted);
+        assert_eq!(receipt["deliveryState"], "accepted");
+        assert_eq!(receipt["turnId"], "turn-1");
+        assert_eq!(receipt["messageId"], "item-user");
+
+        let (accepted, receipt) = find_turn_send_evidence(&turn, "t1", "c-steer-ok").unwrap();
+        assert!(accepted);
+        assert_eq!(receipt["deliveryState"], "accepted");
+        assert_eq!(receipt["messageId"], "item-steer-ok");
+
+        for (client, item_id) in [
+            ("c-steer-rej", "item-steer-rej"),
+            ("c-steer-fail", "item-steer-fail"),
+            ("c-steer-cancel", "item-steer-cancel"),
+        ] {
+            let (accepted, receipt) = find_turn_send_evidence(&turn, "t1", client).unwrap();
+            assert!(!accepted);
+            assert_eq!(receipt["deliveryState"], "notSent");
+            assert_eq!(receipt["rejected"], true);
+            assert_eq!(receipt["messageId"], item_id);
+        }
+
+        assert!(find_turn_send_evidence(&turn, "t1", "c-steer-pending").is_none());
+        assert!(find_turn_send_evidence(&turn, "t1", "c-missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn collect_ephemeral_sides_for_sidebar_respects_optional_seen_dedup_and_closed_sides() {
+        let (_directory, authorization) = crate::tests::harness_fixture().await;
+        let controller = &authorization.controller;
+        let main = controller
+            .call_authorized(
+                "create",
+                json!({"projectId": "project-a", "prompt": "main"}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let parent_id = main["threadId"].as_str().unwrap().to_owned();
+        let side_open = controller
+            .call_authorized(
+                "createSideThread",
+                json!({"threadId": parent_id}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let side_open_id = side_open["threadId"].as_str().unwrap().to_owned();
+        let side_closed = controller
+            .call_authorized(
+                "createSideThread",
+                json!({"threadId": parent_id}),
+                &authorization,
+            )
+            .await
+            .unwrap();
+        let side_closed_id = side_closed["threadId"].as_str().unwrap().to_owned();
+
+        let codex = controller.engines.codex();
+        {
+            let mut proj = codex.projection.write().await;
+            proj.active.remove(&side_open_id);
+            if let Some(side) = proj.sides.threads.get_mut(&side_open_id) {
+                side.unread = true;
+            }
+            if let Some(side) = proj.sides.threads.get_mut(&side_closed_id) {
+                side.closed = true;
+                side.unread = true;
+            }
+        }
+
+        let proj = codex.projection.read().await;
+        // 1) seen_sides = Some(&mut seen) 且已含 side_open_id：不重复追加 side_ids/side_parents，但仍聚合 unread 与 side_attention。
+        let mut side_ids = Vec::new();
+        let mut side_parents = serde_json::Map::new();
+        let mut unread_sides = Vec::new();
+        let mut side_attention = std::collections::HashMap::new();
+        let mut seen = HashSet::from([side_open_id.clone()]);
+        collect_ephemeral_sides_for_sidebar(
+            &proj,
+            &mut side_ids,
+            &mut side_parents,
+            &mut unread_sides,
+            &mut side_attention,
+            Some(&mut seen),
+        )
+        .unwrap();
+        assert!(side_ids.is_empty());
+        assert!(side_parents.is_empty());
+        assert_eq!(unread_sides.len(), 1);
+        assert_eq!(unread_sides[0]["id"], side_open_id);
+        assert_eq!(side_attention[&parent_id]["unread"], true);
+
+        // 2) seen_sides = None：直接记录未关闭侧边到 side_ids 与 side_parents，跳过已关闭侧边。
+        let mut side_ids_no_dedup = Vec::new();
+        let mut side_parents_no_dedup = serde_json::Map::new();
+        let mut unread_no_dedup = Vec::new();
+        let mut attention_no_dedup = std::collections::HashMap::new();
+        collect_ephemeral_sides_for_sidebar(
+            &proj,
+            &mut side_ids_no_dedup,
+            &mut side_parents_no_dedup,
+            &mut unread_no_dedup,
+            &mut attention_no_dedup,
+            None,
+        )
+        .unwrap();
+        assert_eq!(side_ids_no_dedup, vec![side_open_id.clone()]);
+        assert_eq!(
+            side_parents_no_dedup.get(&side_open_id),
+            Some(&json!(parent_id))
+        );
+        assert!(!side_parents_no_dedup.contains_key(&side_closed_id));
+        drop(proj);
+        codex.release().await;
     }
 }
 
@@ -264,34 +475,14 @@ impl CodexHarness {
             side_ids.push(id.clone());
             side_parents.insert(id.clone(), json!(parent));
         }
-        for (id, side) in &projection.sides.threads {
-            if side.closed {
-                continue;
-            }
-            let summary = projection.thread(id, side.view()?);
-            let active = summary["priority"]["active"] == true;
-            let waiting = summary["priority"]["attentionState"] == "waiting";
-            let unread = side.unread && !active && !waiting;
-            let has_active_queue =
-                !side.expired && !side.closing && side.queue.has_active_queue(id);
-            if seen_sides.insert(id.clone()) {
-                side_ids.push(id.clone());
-                side_parents.insert(id.clone(), json!(side.parent));
-            }
-            if unread {
-                unread_sides.push(json!({"id":id,"parentThreadId":side.parent}));
-            }
-            let flags = side_attention
-                .entry(side.parent.clone())
-                .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
-            flags["active"] = json!(flags["active"] == true || active);
-            flags["waiting"] = json!(flags["waiting"] == true || waiting);
-            merge_side_waiting_kinds(flags, &summary, waiting);
-            flags["unread"] = json!(flags["unread"] == true || unread);
-            flags["error"] =
-                json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
-            flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
-        }
+        collect_ephemeral_sides_for_sidebar(
+            &projection,
+            &mut side_ids,
+            &mut side_parents,
+            &mut unread_sides,
+            &mut side_attention,
+            Some(&mut seen_sides),
+        )?;
         let mut recent = Vec::new();
         for row in rows {
             let raw_id = row["id"].as_str().unwrap_or("");
@@ -488,32 +679,14 @@ impl CodexHarness {
             flags["activeQueue"] =
                 json!(flags["activeQueue"] == true || active_queue_threads.contains(id));
         }
-        for (id, side) in &projection.sides.threads {
-            if side.closed {
-                continue;
-            }
-            let summary = projection.thread(id, side.view()?);
-            let active = summary["priority"]["active"] == true;
-            let waiting = summary["priority"]["attentionState"] == "waiting";
-            let unread = side.unread && !active && !waiting;
-            let has_active_queue =
-                !side.expired && !side.closing && side.queue.has_active_queue(id);
-            side_ids.push(id.clone());
-            side_parents.insert(id.clone(), json!(side.parent));
-            if unread {
-                unread_sides.push(json!({"id":id,"parentThreadId":side.parent}));
-            }
-            let flags = side_attention
-                .entry(side.parent.clone())
-                .or_insert_with(|| json!({"active":false,"waiting":false,"unread":false}));
-            flags["active"] = json!(flags["active"] == true || active);
-            flags["waiting"] = json!(flags["waiting"] == true || waiting);
-            merge_side_waiting_kinds(flags, &summary, waiting);
-            flags["unread"] = json!(flags["unread"] == true || unread);
-            flags["error"] =
-                json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
-            flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
-        }
+        collect_ephemeral_sides_for_sidebar(
+            &projection,
+            &mut side_ids,
+            &mut side_parents,
+            &mut unread_sides,
+            &mut side_attention,
+            None,
+        )?;
         for row in rows {
             if projection.is_deleted(row["id"].as_str().unwrap_or("")) {
                 continue;
@@ -1103,48 +1276,14 @@ impl CodexHarness {
 
     pub(super) async fn send_state(self: &Arc<Self>, payload: &Value) -> anyhow::Result<Value> {
         let id = required(payload, "threadId")?;
-        required(payload, "clientUserMessageId")?;
+        let client = required(payload, "clientUserMessageId")?;
         if self.known_side(id).await {
             let mut projection = self.projection.write().await;
             let side = projection.sides.threads.get_mut(id).unwrap();
-            let client = payload["clientUserMessageId"].as_str().unwrap();
-            let evidence = side.turns.iter().find_map(|turn| {
-                turn["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find_map(|item| {
-                        let matches_client = item["clientUserMessageId"] == client
-                            || item["clientId"] == client;
-                        if !matches_client {
-                            return None;
-                        }
-                        if item["type"] == "userMessage"
-                            || (item["type"] == "steeringUserMessage"
-                                && item["status"] == "accepted")
-                        {
-                            Some((
-                                true,
-                                json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
-                                "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
-                            ))
-                        } else if item["type"] == "steeringUserMessage"
-                            && matches!(
-                                item["status"].as_str(),
-                                Some("rejected" | "failed" | "cancelled")
-                            )
-                        {
-                            // OPT-003：引导消息在原生历史中明确为拒绝终态时核销待核对保护项，防止卡死侧边队列。
-                            Some((
-                                false,
-                                json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
-                                "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-            });
+            let evidence = side
+                .turns
+                .iter()
+                .find_map(|turn| find_turn_send_evidence(turn, id, client));
             if let Some((accepted, result)) = evidence {
                 let naming_message = if accepted {
                     side.queue
@@ -1237,40 +1376,7 @@ impl CodexHarness {
                 .await
             {
                 for turn in history["data"].as_array().into_iter().flatten() {
-                    if let Some((accepted, result)) =
-                        turn["items"].as_array().into_iter().flatten().find_map(|item| {
-                            let matches_client = item["clientUserMessageId"]
-                                == payload["clientUserMessageId"]
-                                || item["clientId"] == payload["clientUserMessageId"];
-                            if !matches_client {
-                                return None;
-                            }
-                            if item["type"] == "userMessage"
-                                || (item["type"] == "steeringUserMessage"
-                                    && item["status"] == "accepted")
-                            {
-                                Some((
-                                    true,
-                                    json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
-                                        "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]}),
-                                ))
-                            } else if item["type"] == "steeringUserMessage"
-                                && matches!(
-                                    item["status"].as_str(),
-                                    Some("rejected" | "failed" | "cancelled")
-                                )
-                            {
-                                // OPT-003：原生历史已明确记录引导被拒绝时核销 direct-unknown / unknown 保护项，避免永久锁死会话。
-                                Some((
-                                    false,
-                                    json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
-                                        "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]}),
-                                ))
-                            } else {
-                                None
-                            }
-                        })
-                    {
+                    if let Some((accepted, result)) = find_turn_send_evidence(turn, id, client) {
                         let harness = self.clone();
                         let id_owned = id.to_owned();
                         let result_owned = result.clone();
@@ -1290,7 +1396,8 @@ impl CodexHarness {
                             // 同一待核对消息补到原生接收证据后才计数；被拒终态不计入自动命名。
                             if accepted
                                 && !message_owned.compact
-                                && let Some(controller) = harness.controller.get().and_then(std::sync::Weak::upgrade)
+                                && let Some(controller) =
+                                    harness.controller.get().and_then(std::sync::Weak::upgrade)
                             {
                                 controller.engines.conversation_naming().accepted(
                                     "send",

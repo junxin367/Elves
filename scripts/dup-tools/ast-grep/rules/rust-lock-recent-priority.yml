@@ -1,4 +1,4 @@
-# ARCH-R26 / ARCH-R39：三后端“存在可见排队”判定，唯一实现位于 crates/elves-harness/src/recent_priority.rs。
+# ARCH-R26 / ARCH-R39 / ARCH-R42：三后端“存在可见排队”判定与优先事项持锁事务落盘，唯一实现位于 crates/elves-harness/src/recent_priority.rs。
 id: rust-lock-recent-priority
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(has_active_visible_queue)$
+    regex: ^(has_active_visible_queue|mutate_ids_and_persist)$

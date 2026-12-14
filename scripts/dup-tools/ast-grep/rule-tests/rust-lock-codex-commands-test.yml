@@ -1,0 +1,6 @@
+id: rust-lock-codex-commands
+valid:
+  - 'fn finish(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Option<Value>>) { apply_direct_dispatch_commit(data, id, message, result, true, None); }'
+  - 'fn apply_direct_dispatch_commit_for_test() {}'
+invalid:
+  - 'fn apply_direct_dispatch_commit(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Option<Value>>, attempted: bool, deferred_anchor: Option<(Option<String>, bool)>) {}'

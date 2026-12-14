@@ -28,15 +28,6 @@ pub(super) fn decorate_items(turn_id: &str, items: &mut [Value]) {
     }
 }
 
-fn definite_failure(failure: &anyhow::Error) -> bool {
-    failure
-        .downcast_ref::<super::super::ApiError>()
-        .is_some_and(|failure| !failure.outcome_unknown)
-        || failure
-            .downcast_ref::<crate::service_transport::DispatchFailure>()
-            .is_some_and(|failure| !failure.dispatched)
-}
-
 impl CodexHarness {
     pub(super) async fn message_edit_ready(&self, id: &str, thread: &Value) -> bool {
         let status = &thread["status"];
@@ -524,7 +515,7 @@ impl CodexHarness {
                     data.sent_hashes
                         .insert(key.clone(), payload_hash(&followup));
                 }
-                Err(failure) if definite_failure(failure) => {
+                Err(failure) if crate::service_transport::is_confirmed_not_sent(failure) => {
                     queue.retain(|message| message.id != intent.id);
                 }
                 Err(_) => {
