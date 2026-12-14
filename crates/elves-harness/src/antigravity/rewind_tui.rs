@@ -742,7 +742,7 @@ fn build_command(
     linux_cwd: &str,
     directory: &Path,
 ) -> anyhow::Result<(CommandBuilder, bool)> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     let local_cwd = if config.is_local() {
         if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
             Some(std::path::PathBuf::from(cwd))

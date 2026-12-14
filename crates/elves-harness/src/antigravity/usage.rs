@@ -187,7 +187,7 @@ impl Antigravity {
         _bootstrap_group: Option<&str>,
         verify_account: bool,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let initial = self.quota_identity(&config).await;
         let request_scope = initial.scope.clone();
         let binding = crate::quota_snapshot::binding("antigravity", &config);
@@ -535,7 +535,7 @@ impl Antigravity {
         owner: &Identity,
         intent: PendingQuotaProbe,
     ) {
-        if !self.is_accepting() || config.validate().is_err() {
+        if !self.is_accepting() || crate::instances::validate_instance_env_config(config).is_err() {
             return;
         }
         let instance = config.instance_id();
@@ -723,7 +723,7 @@ impl Antigravity {
         watch_token: u64,
         terminal_email: Option<String>,
     ) {
-        if !self.is_accepting() || config.validate().is_err() {
+        if !self.is_accepting() || crate::instances::validate_instance_env_config(config).is_err() {
             return;
         }
         let instance = config.instance_id();
@@ -798,8 +798,7 @@ impl Antigravity {
         self: &Arc<Self>,
         config: &EnvConfig,
     ) -> Result<(), crate::ApiError> {
-        config
-            .validate()
+        crate::instances::validate_instance_env_config(config)
             .map_err(|err| crate::ApiError::new(400, format!("Antigravity 实例配置无效：{err}")))?;
         let instance = config.instance_id();
         // 串行化同实例退出登录请求，避免并发登出与进程回收竞态。
@@ -870,7 +869,10 @@ impl Antigravity {
     ) -> (Option<String>, Option<String>) {
         let identity = self.quota_identity(config).await;
         let profile = super::quota_identity::format_account_profile(&identity);
-        if !allow_probe || !self.is_accepting() || config.validate().is_err() {
+        if !allow_probe
+            || !self.is_accepting()
+            || crate::instances::validate_instance_env_config(config).is_err()
+        {
             return profile;
         }
         let instance = config.instance_id();
@@ -2098,7 +2100,7 @@ impl Antigravity {
 async fn probe_quota_tier_acp(
     config: &EnvConfig,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     let home_cwd = if config.is_local() {
         directories::BaseDirs::new()
             .map(|d| d.home_dir().to_string_lossy().into_owned())
@@ -2480,7 +2482,7 @@ fn build_isolated_cli_command(
     config: &EnvConfig,
     home_mode: CliHomeMode,
 ) -> anyhow::Result<Command> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     anyhow::ensure!(
         config.is_local(),
         "WSL Antigravity 实例必须经 wsl_lifecycle::build_wsl_graceful_command 启动"

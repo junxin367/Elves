@@ -610,7 +610,7 @@ impl Claude {
         config: WslConfig,
         cwd: &str,
     ) -> anyhow::Result<()> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let key = config.instance_id();
         let probe_lock =
             crate::keyed_locks::keyed_lock(&self.locks, &format!("models:{key}")).await;
@@ -666,7 +666,7 @@ impl Claude {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         // 用户要求同一类型实例共用模型目录；项目及会话不参与缓存键，刷新仍沿用五分钟有效期。
         let key = config.instance_id();
         if !force {
@@ -870,7 +870,7 @@ impl Claude {
         if confirmed_path.is_some() && authorization.is_none() {
             return Err(error(403, "确认目录信任需要当前写入授权"));
         }
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let managed = cwd.is_empty();
         let directory = if managed {
             self.directory.join("claude-workspaces")

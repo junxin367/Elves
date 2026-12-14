@@ -1,4 +1,6 @@
 //! 会话类型注册表与运行环境实例；连接方式是实例能力，不是会话类型开关。
+use std::path::Path;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -230,6 +232,51 @@ pub(crate) fn is_ready_enabled_backend_instance(
     instance.backend == backend && instance.ready && enabled.iter().any(|id| id == &instance.id)
 }
 
+/// 运行环境配置校验规则：由各配置类型声明本机用户约束与错误文案，唯一实现内不按后端分支。
+pub(crate) struct InstanceEnvValidationRules {
+    pub invalid_executable_error: Option<&'static str>,
+    pub require_empty_local_user: bool,
+    pub invalid_local_error: &'static str,
+    pub invalid_wsl_error: &'static str,
+}
+
+/// 运行环境配置只读视图与校验规则声明（供 Claude / Antigravity 共用环境校验）。
+pub(crate) trait InstanceEnvConfig {
+    const VALIDATION_RULES: InstanceEnvValidationRules;
+    fn env_fields(&self) -> (&str, &str, &str);
+}
+
+/// 校验本机或 WSL 运行环境配置（绝对路径、空字节与 WSL 发行版/用户参数）。
+/// 用户要求支持本机 Windows 实例完整接入，并保持所有 WSL 发行版共用统一名称、用户和程序路径校验，不按名称区分权限。
+pub(crate) fn validate_instance_env_config<T: InstanceEnvConfig>(config: &T) -> anyhow::Result<()> {
+    let rules = T::VALIDATION_RULES;
+    let (distribution, user, executable) = config.env_fields();
+    let valid_exec = !executable.is_empty() && !executable.contains('\0');
+    if let Some(err) = rules.invalid_executable_error {
+        anyhow::ensure!(valid_exec, "{err}");
+    }
+    if distribution.is_empty() {
+        anyhow::ensure!(
+            (!rules.require_empty_local_user || user.is_empty())
+                && valid_exec
+                && Path::new(executable).is_absolute(),
+            "{}",
+            rules.invalid_local_error
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        super::preferences::valid_distribution_name(distribution)
+            && !user.is_empty()
+            && !user.contains('\0')
+            && executable.starts_with('/')
+            && valid_exec,
+        "{}",
+        rules.invalid_wsl_error
+    );
+    Ok(())
+}
+
 /// 历史会话已知实例配置的轻量只读视图（供 Claude / Antigravity 共用实例回填）。
 pub(crate) struct KnownInstanceConfig<'a> {
     pub id: String,
@@ -248,7 +295,7 @@ macro_rules! impl_known_instance_config_source {
     ($ty:ty) => {
         impl crate::instances::KnownInstanceConfigSource for $ty {
             fn known_instance_config(&self) -> Option<crate::instances::KnownInstanceConfig<'_>> {
-                self.validate().ok()?;
+                crate::instances::validate_instance_env_config(self).ok()?;
                 Some(crate::instances::KnownInstanceConfig {
                     id: self.instance_id(),
                     distribution: &self.distribution,
@@ -413,5 +460,185 @@ mod tests {
             assert_eq!(actual, expected_id, "{name}");
         }
         assert!(find_sidebar_project_by_id(&json!({}), &json!("proj-1"), &four_keys).is_none());
+    }
+
+    #[test]
+    fn validate_instance_env_config_respects_rules_and_error_messages() {
+        let local_abs = if cfg!(windows) {
+            "C:\\tools\\cli.exe"
+        } else {
+            "/usr/local/bin/cli"
+        };
+        let claude_cases = [
+            ("claude_local_ok", "", "", local_abs, None),
+            (
+                "claude_local_non_empty_user",
+                "",
+                "alice",
+                local_abs,
+                Some("本机 Claude 配置无效"),
+            ),
+            (
+                "claude_local_empty_exec",
+                "",
+                "",
+                "",
+                Some("本机 Claude 配置无效"),
+            ),
+            (
+                "claude_local_nul_exec",
+                "",
+                "",
+                "/bin/cl\0aude",
+                Some("本机 Claude 配置无效"),
+            ),
+            (
+                "claude_local_relative_exec",
+                "",
+                "",
+                "relative/claude",
+                Some("本机 Claude 配置无效"),
+            ),
+            ("claude_wsl_ok", "Ubuntu", "alice", "/usr/bin/claude", None),
+            (
+                "claude_wsl_bad_distro",
+                "../Ubuntu",
+                "alice",
+                "/usr/bin/claude",
+                Some("Claude WSL 配置无效"),
+            ),
+            (
+                "claude_wsl_empty_user",
+                "Ubuntu",
+                "",
+                "/usr/bin/claude",
+                Some("Claude WSL 配置无效"),
+            ),
+            (
+                "claude_wsl_nul_user",
+                "Ubuntu",
+                "al\0ice",
+                "/usr/bin/claude",
+                Some("Claude WSL 配置无效"),
+            ),
+            (
+                "claude_wsl_relative_exec",
+                "Ubuntu",
+                "alice",
+                "claude",
+                Some("Claude WSL 配置无效"),
+            ),
+            (
+                "claude_wsl_empty_exec",
+                "Ubuntu",
+                "alice",
+                "",
+                Some("Claude WSL 配置无效"),
+            ),
+            (
+                "claude_wsl_nul_exec",
+                "Ubuntu",
+                "alice",
+                "/usr/bin/cl\0aude",
+                Some("Claude WSL 配置无效"),
+            ),
+        ];
+        for (name, distribution, user, executable, expected_err) in claude_cases {
+            let cfg = crate::claude::WslConfig {
+                distribution: distribution.into(),
+                user: user.into(),
+                executable: executable.into(),
+            };
+            let actual = validate_instance_env_config(&cfg)
+                .err()
+                .map(|err| err.to_string());
+            assert_eq!(actual.as_deref(), expected_err, "{name}");
+        }
+
+        let agy_cases = [
+            ("agy_local_ok", "", "", local_abs, None),
+            (
+                "agy_local_allows_non_empty_user",
+                "",
+                "alice",
+                local_abs,
+                None,
+            ),
+            (
+                "agy_local_empty_exec",
+                "",
+                "",
+                "",
+                Some("Antigravity 可执行文件路径无效"),
+            ),
+            (
+                "agy_local_nul_exec",
+                "",
+                "",
+                "/bin/a\0gy",
+                Some("Antigravity 可执行文件路径无效"),
+            ),
+            (
+                "agy_local_relative_exec",
+                "",
+                "",
+                "relative/agy",
+                Some("本机 Antigravity 可执行文件路径必须为绝对路径"),
+            ),
+            ("agy_wsl_ok", "Ubuntu", "alice", "/usr/bin/agy", None),
+            (
+                "agy_wsl_empty_exec_precedes_distro",
+                "../Ubuntu",
+                "",
+                "",
+                Some("Antigravity 可执行文件路径无效"),
+            ),
+            (
+                "agy_wsl_nul_exec_precedes_distro",
+                "../Ubuntu",
+                "",
+                "/usr/bin/a\0gy",
+                Some("Antigravity 可执行文件路径无效"),
+            ),
+            (
+                "agy_wsl_bad_distro",
+                "../Ubuntu",
+                "alice",
+                "/usr/bin/agy",
+                Some("Antigravity WSL 配置无效"),
+            ),
+            (
+                "agy_wsl_empty_user",
+                "Ubuntu",
+                "",
+                "/usr/bin/agy",
+                Some("Antigravity WSL 配置无效"),
+            ),
+            (
+                "agy_wsl_nul_user",
+                "Ubuntu",
+                "al\0ice",
+                "/usr/bin/agy",
+                Some("Antigravity WSL 配置无效"),
+            ),
+            (
+                "agy_wsl_relative_exec",
+                "Ubuntu",
+                "alice",
+                "agy",
+                Some("Antigravity WSL 配置无效"),
+            ),
+        ];
+        for (name, distribution, user, executable, expected_err) in agy_cases {
+            let cfg = crate::antigravity::acp::EnvConfig {
+                distribution: distribution.into(),
+                user: user.into(),
+                executable: executable.into(),
+            };
+            let actual = validate_instance_env_config(&cfg)
+                .err()
+                .map(|err| err.to_string());
+            assert_eq!(actual.as_deref(), expected_err, "{name}");
+        }
     }
 }

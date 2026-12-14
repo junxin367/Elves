@@ -91,7 +91,7 @@ impl Antigravity {
         config: &EnvConfig,
         mut request: Value,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             #[cfg(test)]
             let test_override = self.test_gemini_root.lock().ok().and_then(|g| g.clone());
@@ -911,7 +911,7 @@ impl Antigravity {
             }
             let Ok(config) = permanent::parse_deletion_config::<EnvConfig>(
                 &latest,
-                EnvConfig::validate,
+                crate::instances::validate_instance_env_config,
                 EnvConfig::instance_id,
             ) else {
                 continue;
@@ -1154,8 +1154,11 @@ impl permanent::Backend for Antigravity {
     }
 
     async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
-        let config: EnvConfig =
-            permanent::parse_deletion_config(record, EnvConfig::validate, EnvConfig::instance_id)?;
+        let config: EnvConfig = permanent::parse_deletion_config(
+            record,
+            crate::instances::validate_instance_env_config,
+            EnvConfig::instance_id,
+        )?;
         self.native_delete_call(
             &config,
             json!({
@@ -1169,8 +1172,11 @@ impl permanent::Backend for Antigravity {
     }
 
     async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
-        let config: EnvConfig =
-            permanent::parse_deletion_config(record, EnvConfig::validate, EnvConfig::instance_id)?;
+        let config: EnvConfig = permanent::parse_deletion_config(
+            record,
+            crate::instances::validate_instance_env_config,
+            EnvConfig::instance_id,
+        )?;
         self.native_delete_call(
             &config,
             json!({"backend":"antigravity","action":"verify","plan":record.plan}),

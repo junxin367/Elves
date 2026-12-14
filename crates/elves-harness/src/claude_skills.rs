@@ -75,7 +75,7 @@ impl Claude {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let key = catalog_key(&config, cwd);
         let lock = crate::keyed_locks::keyed_lock(&self.locks, &format!("skills:{key}")).await;
         let _guard = lock.lock().await;

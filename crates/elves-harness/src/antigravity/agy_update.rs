@@ -482,7 +482,7 @@ async fn wait_for_updates_matching(wait: Duration, matches: impl Fn(&str) -> boo
 }
 
 fn update_command(config: &EnvConfig) -> anyhow::Result<tokio::process::Command> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     if config.is_local() {
         // `agy update` 本身必须能更新：显式清除可能继承来的禁用变量。
         Ok(

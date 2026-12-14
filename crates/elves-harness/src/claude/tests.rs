@@ -24,7 +24,7 @@ fn background_task_view_uses_server_time_and_keeps_missing_time_unknown() {
 
 #[test]
 fn configured_and_saved_wsl_environments_share_the_same_validation_rules() {
-    assert!(WslConfig::default().validate().is_ok());
+    assert!(crate::instances::validate_instance_env_config(&WslConfig::default()).is_ok());
     // 只验证内存配置；不启动任何真实发行版或程序。
     for distribution in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
         let config = WslConfig {
@@ -32,14 +32,14 @@ fn configured_and_saved_wsl_environments_share_the_same_validation_rules() {
             user: "fixture-user".into(),
             executable: "/fixture/bin/claude".into(),
         };
-        assert!(config.validate().is_ok());
+        assert!(crate::instances::validate_instance_env_config(&config).is_ok());
     }
     for distribution in ["", ".", "..", "../Ubuntu", "Ubuntu/other"] {
         let config = WslConfig {
             distribution: distribution.into(),
             ..WslConfig::default()
         };
-        assert!(config.validate().is_err());
+        assert!(crate::instances::validate_instance_env_config(&config).is_err());
         assert!(Claude::wsl(&config).is_err());
     }
 }

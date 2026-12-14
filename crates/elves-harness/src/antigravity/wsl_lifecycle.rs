@@ -481,7 +481,7 @@ pub(crate) fn build_wsl_graceful_command(
     home_mode: CliHomeMode,
     program_args: &[&str],
 ) -> anyhow::Result<Command> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     anyhow::ensure!(!config.is_local(), "仅 WSL 实例使用 WSL 优雅退出包装命令");
     anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
     anyhow::ensure!(

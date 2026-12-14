@@ -27,7 +27,7 @@ impl Claude {
         if self.is_storage_failed() {
             return Err(Self::storage_failed_error());
         }
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         crate::send_timing::set_cold_start(true);
         crate::send_timing::set_instance_id(&config.instance_id());
         if let Some(mode) = payload.get("permissionMode") {

@@ -382,7 +382,7 @@ pub(super) async fn probe_antigravity_version(
             return result.clone();
         }
     }
-    if let Err(err) = config.validate() {
+    if let Err(err) = crate::instances::validate_instance_env_config(config) {
         return Err(err.to_string());
     }
     #[cfg(test)]

@@ -45,8 +45,7 @@ async fn claude_help(
     {
         return Ok(text.clone());
     }
-    config
-        .validate()
+    crate::instances::validate_instance_env_config(config)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     // 用户要求能力查询只走所属实例原生 CLI（本机或 WSL），并固定在对应用户 Home 目录，不加载项目上下文。
     let mut command = crate::claude::Claude::home_probe_command(config)
@@ -73,8 +72,7 @@ async fn claude_option_capabilities(
     {
         return Ok(value.clone());
     }
-    config
-        .validate()
+    crate::instances::validate_instance_env_config(config)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     let probe = CLAUDE_BOOLEAN_OPTIONS
         .iter()

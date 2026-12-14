@@ -481,7 +481,7 @@ impl Claude {
             .await;
         if profile.needs_revalidate()
             && self.controller.get().is_some()
-            && config.validate().is_ok()
+            && crate::instances::validate_instance_env_config(config).is_ok()
         {
             self.spawn_account_profile_refresh(config, false).await;
         }
@@ -631,7 +631,7 @@ impl Claude {
             }
         }
         let pair = self.cached_account_profile(config).await;
-        if !allow_probe || config.validate().is_err() {
+        if !allow_probe || crate::instances::validate_instance_env_config(config).is_err() {
             return pair;
         }
         let signed_out = profile.as_ref().is_some_and(|p| p.signed_out);
@@ -687,7 +687,7 @@ impl Claude {
         include_local: bool,
         manual_refresh: bool,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let mut response = self
             .account_usage(&config, allow_probe, manual_refresh)
             .await?;

@@ -1190,7 +1190,7 @@ pub(super) fn hidden_conpty_command(program: &str) -> CommandBuilder {
 }
 
 fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilder> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     let mut cmd;
     let trusted_workspace;
     if config.is_local() {

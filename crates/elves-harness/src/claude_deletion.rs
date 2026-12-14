@@ -135,8 +135,11 @@ impl permanent::Backend for Claude {
     }
 
     async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
-        let config: WslConfig =
-            permanent::parse_deletion_config(record, WslConfig::validate, WslConfig::instance_id)?;
+        let config: WslConfig = permanent::parse_deletion_config(
+            record,
+            crate::instances::validate_instance_env_config,
+            WslConfig::instance_id,
+        )?;
         if config.is_local() {
             let plan = record.plan.clone();
             Ok(tokio::task::spawn_blocking(move || permanent::claude::delete(&plan)).await?)
@@ -151,8 +154,11 @@ impl permanent::Backend for Claude {
     }
 
     async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
-        let config: WslConfig =
-            permanent::parse_deletion_config(record, WslConfig::validate, WslConfig::instance_id)?;
+        let config: WslConfig = permanent::parse_deletion_config(
+            record,
+            crate::instances::validate_instance_env_config,
+            WslConfig::instance_id,
+        )?;
         if config.is_local() {
             let plan = record.plan.clone();
             tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))

@@ -69,27 +69,19 @@ impl EnvConfig {
     pub(crate) fn instance_id(&self) -> String {
         super::super::instances::id("antigravity", &self.distribution, &self.user)
     }
+}
 
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.executable.is_empty() && !self.executable.contains('\0'),
-            "Antigravity 可执行文件路径无效"
-        );
-        if self.is_local() {
-            anyhow::ensure!(
-                Path::new(&self.executable).is_absolute(),
-                "本机 Antigravity 可执行文件路径必须为绝对路径"
-            );
-            return Ok(());
-        }
-        anyhow::ensure!(
-            super::super::preferences::valid_distribution_name(&self.distribution)
-                && !self.user.is_empty()
-                && !self.user.contains('\0')
-                && self.executable.starts_with('/'),
-            "Antigravity WSL 配置无效"
-        );
-        Ok(())
+impl crate::instances::InstanceEnvConfig for EnvConfig {
+    const VALIDATION_RULES: crate::instances::InstanceEnvValidationRules =
+        crate::instances::InstanceEnvValidationRules {
+            invalid_executable_error: Some("Antigravity 可执行文件路径无效"),
+            require_empty_local_user: false,
+            invalid_local_error: "本机 Antigravity 可执行文件路径必须为绝对路径",
+            invalid_wsl_error: "Antigravity WSL 配置无效",
+        };
+
+    fn env_fields(&self) -> (&str, &str, &str) {
+        (&self.distribution, &self.user, &self.executable)
     }
 }
 
@@ -1220,7 +1212,7 @@ impl AcpClient {
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
     ) -> anyhow::Result<Arc<Self>> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let host_id = uuid::Uuid::new_v4().to_string();
         let lease = super::agy_update::lease(config);
         let mut command = Self::acp_command_with_conn_id(
@@ -1302,7 +1294,7 @@ impl AcpClient {
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         // 登记这个 agy 进程，更新据此让路。登记只是计数：用户要求启动会话任何情况下都不能被更新拖住，
         // 所以这里既不加锁也不等待，更新进行中也立即往下启动。
         let lease = match kind {

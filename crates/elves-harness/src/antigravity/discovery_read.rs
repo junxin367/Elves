@@ -99,7 +99,7 @@ impl Antigravity {
         config: &EnvConfig,
         sidebar: &Value,
     ) -> anyhow::Result<bool> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         if !self.is_accepting() {
             return Ok(false);
         }
@@ -960,7 +960,7 @@ impl Antigravity {
         force: bool,
         need_commands: bool,
     ) -> anyhow::Result<(CachedCatalog, CachedCommands)> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let inst_id = config.instance_id();
         let cwd_key = Self::command_catalog_cwd_key(config, cwd);
         let cmd_cache_key = (inst_id.clone(), cwd_key.clone());
@@ -1606,7 +1606,7 @@ impl Antigravity {
         config: EnvConfig,
         allow_probe: bool,
     ) -> anyhow::Result<Value> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         let inst_id = config.instance_id();
         let inst_label = crate::instances::label("antigravity", &config.distribution, &config.user);
 
@@ -1976,8 +1976,7 @@ impl Antigravity {
         if c.deleted {
             return Err(error(404, "Antigravity 会话不存在或已删除"));
         }
-        c.config
-            .validate()
+        crate::instances::validate_instance_env_config(&c.config)
             .map_err(|err| error(409, format!("Antigravity 实例配置无效：{err}")))?;
         Ok(c.config)
     }
@@ -1992,7 +1991,9 @@ impl Antigravity {
             return Ok(None);
         }
         let c = self.conversation(id).await?;
-        if c.deleted || !local_store::valid_native_id(&c.native_id) || c.config.validate().is_err()
+        if c.deleted
+            || !local_store::valid_native_id(&c.native_id)
+            || crate::instances::validate_instance_env_config(&c.config).is_err()
         {
             return Ok(None);
         }

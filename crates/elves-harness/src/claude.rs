@@ -139,30 +139,21 @@ impl WslConfig {
     pub fn instance_id(&self) -> String {
         super::instances::id("claude", &self.distribution, &self.user)
     }
+}
 
-    pub(super) fn validate(&self) -> anyhow::Result<()> {
-        if self.is_local() {
-            // 用户要求支持本机 Windows Claude 完整接入：本机实例无 WSL 发行版与 Linux 用户，
-            // 可执行路径必须为本机绝对路径且不含空字节。
-            anyhow::ensure!(
-                self.user.is_empty()
-                    && !self.executable.is_empty()
-                    && !self.executable.contains('\0')
-                    && Path::new(&self.executable).is_absolute(),
-                "本机 Claude 配置无效"
-            );
-            return Ok(());
-        }
-        // 所有发行版共用名称、用户和程序路径校验，不增加按名称区分的产品权限。
-        anyhow::ensure!(
-            super::preferences::valid_distribution_name(&self.distribution)
-                && !self.user.is_empty()
-                && !self.user.contains('\0')
-                && self.executable.starts_with('/')
-                && !self.executable.contains('\0'),
-            "Claude WSL 配置无效"
-        );
-        Ok(())
+impl crate::instances::InstanceEnvConfig for WslConfig {
+    // 用户要求支持本机 Windows Claude 完整接入：本机实例无 WSL 发行版与 Linux 用户，
+    // 可执行路径必须为本机绝对路径且不含空字节；WSL 发行版共用统一校验。
+    const VALIDATION_RULES: crate::instances::InstanceEnvValidationRules =
+        crate::instances::InstanceEnvValidationRules {
+            invalid_executable_error: None,
+            require_empty_local_user: true,
+            invalid_local_error: "本机 Claude 配置无效",
+            invalid_wsl_error: "Claude WSL 配置无效",
+        };
+
+    fn env_fields(&self) -> (&str, &str, &str) {
+        (&self.distribution, &self.user, &self.executable)
     }
 }
 
@@ -1790,7 +1781,7 @@ impl Claude {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => WslConfig::default(),
             Err(e) => return Err(e.into()),
         };
-        config.validate()?;
+        crate::instances::validate_instance_env_config(&config)?;
         Ok(config)
     }
 
@@ -1827,7 +1818,7 @@ impl Claude {
         &self,
         config: &WslConfig,
     ) -> anyhow::Result<Arc<Mutex<DiscoveryState>>> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let key = serde_json::to_string(config)?;
         Ok(self.discovery.lock().await.entry(key).or_default().clone())
     }
@@ -1855,7 +1846,7 @@ impl Claude {
     /// 构造工作在指定项目目录或目标实例用户 Home 目录的无窗口 Claude CLI 命令（兼容本机与 WSL）。
     /// 当 `cwd` 为 `None` 或空串时，本机回退 `local_home_dir`，WSL 统一回退 `"~"`。
     pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) -> anyhow::Result<Command> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let effective_cwd = cwd.filter(|dir| !dir.is_empty());
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
@@ -1879,7 +1870,7 @@ impl Claude {
     /// 构造用于只读能力/版本探测的 Claude CLI 命令：在 `cli_command(..., None)` 基础上禁用自动更新与非必要联网
     /// （用户要求提升设置页切换实例速度：避免 `claude doctor` / `--help` / `--version` 发起外网连通性探测）。
     pub(super) fn home_probe_command(config: &WslConfig) -> anyhow::Result<Command> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             let mut command = crate::process::hidden_tokio_command(&config.executable);
             command
@@ -1906,7 +1897,7 @@ impl Claude {
     pub(super) fn wsl(config: &WslConfig) -> anyhow::Result<Command> {
         anyhow::ensure!(cfg!(windows), "当前 Claude 接入需要 Windows WSL2");
         anyhow::ensure!(!config.is_local(), "本机 Claude 实例不使用 WSL");
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args([
             "--distribution",
@@ -1927,7 +1918,7 @@ impl Claude {
     }
 
     async fn linux_cwd(config: &WslConfig, cwd: &str) -> anyhow::Result<String> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         if config.is_local() {
             if cwd.is_empty() {
                 return Ok(
@@ -2848,7 +2839,9 @@ impl Claude {
         }
         let c = self.conversation(id).await?;
         // 用户拍板（R26-Q1）：与 Antigravity 对齐，会话配置失效时温和返回 Ok(None) 隐藏该终端入口而非抛 409。
-        if c.deleted || c.config.validate().is_err() || uuid::Uuid::parse_str(&c.native_id).is_err()
+        if c.deleted
+            || crate::instances::validate_instance_env_config(&c.config).is_err()
+            || uuid::Uuid::parse_str(&c.native_id).is_err()
         {
             return Ok(None);
         }
@@ -2948,7 +2941,7 @@ impl Claude {
         &self,
         config: &WslConfig,
     ) -> anyhow::Result<Arc<Mutex<FastReaderState>>> {
-        config.validate()?;
+        crate::instances::validate_instance_env_config(config)?;
         let mut readers = self.fast_readers.lock().await;
         Ok(readers
             .entry(config.instance_id())

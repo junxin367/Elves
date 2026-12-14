@@ -169,7 +169,7 @@ fn build_isolated_claude_command(
     local_cwd: &Path,
     args: &[String],
 ) -> anyhow::Result<Command> {
-    config.validate()?;
+    crate::instances::validate_instance_env_config(config)?;
     if config.is_local() {
         let mut command = crate::process::hidden_tokio_command(&config.executable);
         command.current_dir(local_cwd);
