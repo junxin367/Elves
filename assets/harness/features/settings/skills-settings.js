@@ -10,6 +10,7 @@
 // 4. 用户要求设置里 Skills 图标统一为双层技能卡 skillCard（与左侧设置菜单及会话技能行保持一致）；
 // 5. 用户要求（2026-12-10）：操作正常完成不再弹出信息通知，仅失败或目录冲突保留异常通知。
 
+import { formatByteSize } from "../../format.js";
 import { createBadge } from "../../ui/badge.js";
 import { createButton } from "../../ui/button.js";
 import { element } from "../../ui/dom.js";
@@ -18,7 +19,7 @@ import { refreshSkillCatalog } from "../../core/actions.js";
 import { api } from "../api.js";
 import { instanceDisplayLabel } from "./extension-matrix-model.js";
 import { createExtensionHotCacheStore, mountExtensionMatrixSettings } from "./extension-settings-shell.js";
-import { filterSkills, formatSkillBytes } from "./skills-header-model.js";
+import { filterSkills } from "./skills-header-model.js";
 import { openSkillDetailModal, openSkillEditModal, openSkillImportModal } from "./skills-modals.js";
 
 const skillsHotCacheStore = createExtensionHotCacheStore({
@@ -177,7 +178,7 @@ export function mountSkillsSettings(host) {
           filesBadge.setAttribute("data-tip-title", `${skill.name || skill.id} 目录包`);
           filesBadge.setAttribute(
             "data-tip-text",
-            `共 ${skill.fileCount} 个文件（${formatSkillBytes(skill.totalBytes || 0)}），保存在 ~/.agents/skills/ 并由各实例原生直读或软链接共享。`,
+            `共 ${skill.fileCount} 个文件（${formatByteSize(skill.totalBytes || 0)}），保存在 ~/.agents/skills/ 并由各实例原生直读或软链接共享。`,
           );
         }
         mainLine.append(filesBadge);

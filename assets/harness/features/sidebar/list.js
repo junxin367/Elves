@@ -10,6 +10,7 @@ import { mutate, reloadThread, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { getPageLeaving, session, setSidebar, getSidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
+import { normalizeUnixTimestampMs } from "../../format.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { newChatProjectOptions } from "../composer/creation-state.js";
@@ -72,7 +73,6 @@ import {
   sidebarRecentDateGroups,
   sidebarRequest,
   sidebarSideActiveQueues,
-  sidebarTimestamp,
   sidebarUpdatedAt,
   sidebarVersion,
 } from "./list-state.js";
@@ -96,7 +96,7 @@ function reconcileSelectedThread(row) {
   const decision = selectedThreadReconciler.evaluate({
     scope: session?.device.id,
     id: row.id,
-    row: { externalWriter: row.externalWriter, updatedAt: sidebarTimestamp(row.updatedAt) || null },
+    row: { externalWriter: row.externalWriter, updatedAt: normalizeUnixTimestampMs(row.updatedAt) },
     thread: { id: thread.id, externalWriter: thread.externalWriter },
     active: isActiveThread(),
     busy: !!selectionController || !!getMainConversationPane()?.hasInFlightRead?.(),
@@ -1508,7 +1508,7 @@ export function renderSidebar() {
       ? [...items].sort(
           (left, right) =>
             sidebarUpdatedAt(right) - sidebarUpdatedAt(left) ||
-            sidebarTimestamp(right.createdAt) - sidebarTimestamp(left.createdAt) ||
+            normalizeUnixTimestampMs(right.createdAt, 0) - normalizeUnixTimestampMs(left.createdAt, 0) ||
             left.id.localeCompare(right.id),
         )
       : [...items];

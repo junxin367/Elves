@@ -9,6 +9,7 @@
 /** @typedef {"en" | "zh"} DurationLocale */
 /** @typedef {{ day: string, hour: string, minute: string, second: string, millisecond: string }} DurationUnits */
 /** @typedef {{ fallback?: string }} FormatTokenOptions */
+/** @typedef {{ units?: readonly string[], kiloDecimals?: number | null }} FormatByteSizeOptions */
 /** @typedef {{ minSeconds?: number, locale?: DurationLocale, fallback?: string | null }} FormatDurationOptions */
 /** @typedef {{ precision?: "auto" | "seconds", minSeconds?: number, locale?: DurationLocale, fallback?: string | null }} FormatDurationMsOptions */
 /** @typedef {{ fullWindow?: string }} FormatQuotaResetOptions */
@@ -211,6 +212,28 @@ export function formatExactTokenCount(value, { fallback = "—" } = {}) {
   return Math.round(value).toLocaleString("zh-CN");
 }
 
+// 统一按 1024 进制格式化字节数（非有限数或 <= 0 统一回退为 `0 <units[0]>`，字节档四舍五入取整）。
+// 默认使用 IEC 单位 ["B", "KiB", "MiB"] 且千字节档 <10 保留 1 位小数 / >=10 取整 0 位小数；
+// 可通过 units（如 ["B", "KB", "MB"] 或两档 ["B", "KiB"]）与 kiloDecimals（如固定 1 位小数）精确表达调用方文案约定。
+/**
+ * @param {unknown} bytes
+ * @param {FormatByteSizeOptions} [options]
+ * @returns {string}
+ */
+export function formatByteSize(bytes, { units = ["B", "KiB", "MiB"], kiloDecimals = null } = {}) {
+  const byteUnit = units[0] || "B";
+  const kiloUnit = units[1];
+  const megaUnit = units[2];
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return `0 ${byteUnit}`;
+  if (!kiloUnit || value < 1024) return `${Math.round(value)} ${byteUnit}`;
+  if (!megaUnit || value < 1024 * 1024) {
+    const digits = typeof kiloDecimals === "number" ? kiloDecimals : value < 10 * 1024 ? 1 : 0;
+    return `${(value / 1024).toFixed(digits)} ${kiloUnit}`;
+  }
+  return `${(value / (1024 * 1024)).toFixed(1)} ${megaUnit}`;
+}
+
 // 用户要求整秒耗时默认使用紧凑英文 d/h/m/s（如 0s、1s、1m32s、1h37m56s、1d1h1m1s），
 // 并支持通过 locale="zh" 输出中文格式（如 0秒、1秒、3分35秒、1小时37分56秒、1天1小时1分1秒）。
 // minSeconds 用于需要展示下限的场景（如会话活动耗时按规范至少显示 1秒）。
@@ -396,6 +419,20 @@ export function formatDateTimeLocalInput(value) {
   if (!date) return "";
   const parts = extractDateTimeParts(date);
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+// 将 Unix 秒或毫秒时间戳归一化为毫秒：兼容标准 Unix 秒（Codex/Claude/新版 AGY 与旧缓存）与毫秒时间戳，
+// 防止毫秒被重复乘 1000 锁死在 0s；阈值 1e11（100_000_000_000）与服务端时间戳转换及
+// crates/elves-harness/src/codex_service.rs 的 UNIX_SECONDS_LIMIT 同步核对。
+/**
+ * @template {number | null} [T=null]
+ * @param {unknown} value
+ * @param {T} [fallback]
+ * @returns {number | T}
+ */
+export function normalizeUnixTimestampMs(value, fallback = /** @type {T} */ (null)) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return value < 100_000_000_000 ? value * 1000 : value;
 }
 
 // 解析原生 <input type="datetime-local">（或可被 Date.parse 识别的时间字符串）为毫秒时间戳，非法值返回 0。

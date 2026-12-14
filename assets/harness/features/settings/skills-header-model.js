@@ -75,13 +75,6 @@ export function filterSkills(skills = [], instances = [], { query = "", filter =
   });
 }
 
-export function formatSkillBytes(bytes = 0) {
-  const num = Number(bytes) || 0;
-  if (num < 1024) return `${num} B`;
-  if (num < 1024 * 1024) return `${(num / 1024).toFixed(num < 10 * 1024 ? 1 : 0)} KiB`;
-  return `${(num / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
 export function validateSkillDraft(draft, { mode = "create", existingIds = new Set() } = {}) {
   const errors = { id: "", name: "", description: "", body: "" };
   const id = String(draft?.id || "").trim();

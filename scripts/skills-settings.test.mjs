@@ -17,7 +17,7 @@ import {
   toggleCellCheckbox,
 } from "./extension-settings-test-helper.mjs";
 
-import { nativePngIconData } from "../assets/harness/format.js";
+import { formatByteSize, nativePngIconData } from "../assets/harness/format.js";
 import {
   SKILL_ICON_ONLY_THRESHOLD,
   bulkToggleTargetInstances,
@@ -28,7 +28,6 @@ import {
   enabledCountForSkill,
   executeBatchToggle,
   filterSkills,
-  formatSkillBytes,
   groupInstancesByEnv,
   instanceColumnWidth,
   isIconOnlyHeader,
@@ -63,9 +62,9 @@ test("Skills 筛选、大小格式化与表单校验", () => {
   assert.equal(filterSkills(skills, LOCAL_3, { filter: "enabled" }).length, 1);
   assert.equal(filterSkills(skills, LOCAL_3, { filter: "disabled" }).length, 1);
   assert.equal(filterSkills(skills, LOCAL_3, { query: "故障" }).length, 1);
-  assert.equal(formatSkillBytes(512), "512 B");
-  assert.equal(formatSkillBytes(2048), "2.0 KiB");
-  assert.equal(formatSkillBytes(2 * 1024 * 1024), "2.0 MiB");
+  assert.equal(formatByteSize(512), "512 B");
+  assert.equal(formatByteSize(2048), "2.0 KiB");
+  assert.equal(formatByteSize(2 * 1024 * 1024), "2.0 MiB");
 
   const dup = validateSkillDraft(
     { id: "Root-Cause", name: "Root Cause", description: "", body: "# Steps" },

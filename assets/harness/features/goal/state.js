@@ -2,7 +2,7 @@
 
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
+import { formatDuration, formatExactTokenCount, formatTokenCount, normalizeUnixTimestampMs } from "../../format.js";
 import { getMainPaneComposer, isWorkspaceVisible, readMainSessionState } from "../../core/pane-registry.js";
 import { getPageLeaving, session } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
@@ -59,11 +59,6 @@ function formatGoalTokens(value) {
 export function formatGoalDuration(seconds) {
   return formatDuration(seconds);
 }
-function goalTimestampMs(value) {
-  if (!Number.isFinite(value) || value <= 0) return null;
-  // 兼容标准 Unix 秒（Codex/Claude/新版 AGY）与旧版毫秒时间戳，防止毫秒被重复乘 1000 锁死在 0s。
-  return value >= 1e11 ? value : value * 1000;
-}
 let goalLiveTimer = null;
 // 架构统一（2026-12-09）：主窗格与侧边窗格共享单一 1s 目标计时调度器，按 root 注册绑定，
 // 避免每个侧边面板重复创建 setInterval 与 document visibilitychange 监听，并统一按 backendConnected 判定在线态。
@@ -75,7 +70,7 @@ export function goalDurationSeconds(goal, now = Date.now()) {
   if (!goal || typeof goal !== "object") return null;
   if (goal.source === "antigravity") {
     const baseSeconds = Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : 0;
-    const anchorMs = goalTimestampMs(goal.startedAtMs) ?? goalTimestampMs(goal.updatedAt) ?? goalTimestampMs(goal.createdAt);
+    const anchorMs = normalizeUnixTimestampMs(goal.startedAtMs) ?? normalizeUnixTimestampMs(goal.updatedAt) ?? normalizeUnixTimestampMs(goal.createdAt);
     if (goal.status !== "active" || anchorMs == null) {
       return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 ? goal.timeUsedSeconds : null;
     }
@@ -86,7 +81,7 @@ export function goalDurationSeconds(goal, now = Date.now()) {
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   // Claude 仅展示原生评估上报耗时，不自行补造秒表。
   if (goal.source === "claude") return seconds;
-  const updatedMs = goalTimestampMs(goal.updatedAt);
+  const updatedMs = normalizeUnixTimestampMs(goal.updatedAt);
   if (goal.status !== "active" || updatedMs == null) return seconds;
   const milliseconds = seconds * 1000 + now - updatedMs;
   return Number.isFinite(milliseconds) ? Math.max(milliseconds, 0) / 1000 : seconds;
@@ -94,9 +89,9 @@ export function goalDurationSeconds(goal, now = Date.now()) {
 export function goalSupportsLiveTimer(goal) {
   if (!goal || goal.source === "claude" || goal.status !== "active") return false;
   if (goal.source === "antigravity") {
-    return (goalTimestampMs(goal.startedAtMs) ?? goalTimestampMs(goal.updatedAt) ?? goalTimestampMs(goal.createdAt)) != null;
+    return (normalizeUnixTimestampMs(goal.startedAtMs) ?? normalizeUnixTimestampMs(goal.updatedAt) ?? normalizeUnixTimestampMs(goal.createdAt)) != null;
   }
-  return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 && goalTimestampMs(goal.updatedAt) != null;
+  return Number.isFinite(goal.timeUsedSeconds) && goal.timeUsedSeconds >= 0 && normalizeUnixTimestampMs(goal.updatedAt) != null;
 }
 export function stopGoalLiveTimer(root = null) {
   if (root) {

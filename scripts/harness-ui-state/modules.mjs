@@ -2069,7 +2069,6 @@ const modules = {
         setClientUnreadBadgeTimer: noop,
         setClientUnreadBadgeRequest: noop,
         clientUnreadThreadCount: () => 0,
-        sidebarTimestamp: () => 0,
         sidebarUpdatedAt: () => 0,
         sidebarAttentionState: () => "idle",
       };
@@ -2382,6 +2381,7 @@ const modules = {
     "ui/mobile-screen.js",
     () => ({
       clearMobileScreenRoutes: s => s || {},
+      clearOwnedMobileHistoryRoute: noop,
       enterMobileScreen: noop,
       hasTopModalOrPopup: () => false,
       trapMobileScreenTabFocus: noop,

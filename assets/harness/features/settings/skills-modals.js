@@ -1,6 +1,7 @@
 // 跨实例统一 Skills 管理弹窗集合：新增/编辑表单、从实例导入、SKILL.md 与目录详情查看。
 // 公共表单字段工具与弹窗外壳统一复用 extension-modals-common.js。
 
+import { formatByteSize } from "../../format.js";
 import { createBadge } from "../../ui/badge.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -23,7 +24,7 @@ import {
   setDynamicError,
   setFieldError,
 } from "./extension-modals-common.js";
-import { formatSkillBytes, validateSkillDraft } from "./skills-header-model.js";
+import { validateSkillDraft } from "./skills-header-model.js";
 
 /**
  * 打开新增或编辑统一 Skill 弹窗（遵循 DESIGN.md：表单弹窗禁点遮罩关闭、未保存关闭二次确认；
@@ -261,7 +262,7 @@ export function openSkillEditModal({
             element(
               "span",
               "",
-              `此 Skill 源目录还包含 ${extraCount} 个附带文件（共 ${formatSkillBytes(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留，全部已启用实例即时共享。`,
+              `此 Skill 源目录还包含 ${extraCount} 个附带文件（共 ${formatByteSize(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留，全部已启用实例即时共享。`,
             ),
           );
         }
@@ -426,11 +427,11 @@ export function openSkillDetailModal({ skill, fetchDetail, onClose = null, retur
         pathsBox.append(list);
       }
       if (Array.isArray(detail?.files) && detail.files.length) {
-        filesBox.append(element("div", "mcp-form-label", `目录包含文件（${detail.files.length} 个，共 ${formatSkillBytes(detail.totalBytes || 0)}）`));
+        filesBox.append(element("div", "mcp-form-label", `目录包含文件（${detail.files.length} 个，共 ${formatByteSize(detail.totalBytes || 0)}）`));
         const list = element("div", "skill-detail-files");
         for (const file of detail.files) {
           const chip = element("span", "skill-detail-file-chip");
-          chip.append(element("code", "", file.path || ""), element("span", "skill-detail-file-size", formatSkillBytes(file.bytes || 0)));
+          chip.append(element("code", "", file.path || ""), element("span", "skill-detail-file-size", formatByteSize(file.bytes || 0)));
           list.append(chip);
         }
         filesBox.append(list);

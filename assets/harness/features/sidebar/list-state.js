@@ -2,6 +2,7 @@
 
 import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { getSidebar } from "../../core/state.js";
+import { normalizeUnixTimestampMs } from "../../format.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
 
@@ -624,18 +625,11 @@ export function clientUnreadThreadCount(value) {
   }
   return unread.size;
 }
-// 用户要求最近视图按优先事项、可选置顶、今天、昨天、前天、近四个星期日历日和历史分组；
-// 服务端已统一输出毫秒，
-// 这里兼容旧缓存中的 Unix 秒。阈值 1e11 与服务时间戳转换及
-// codex_service.rs UNIX_SECONDS_LIMIT 同步。
-export function sidebarTimestamp(value) {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  return value < 100_000_000_000 ? value * 1000 : value;
-}
+// 用户要求最近视图按优先事项、可选置顶、今天、昨天、前天、近四个星期日历日和历史分组。
 export function sidebarUpdatedAt(item) {
   // 用户要求区分桌面浏览与真实活动：打开/恢复旧会话可能更新 updatedAt，
   // 排序和日期分组须优先使用原生 recencyAt；仅旧数据缺失时回退。与服务目录的 recency_at 分页保持一致。
-  return sidebarTimestamp(item.recencyAt) || sidebarTimestamp(item.updatedAt) || sidebarTimestamp(item.createdAt);
+  return normalizeUnixTimestampMs(item.recencyAt, 0) || normalizeUnixTimestampMs(item.updatedAt, 0) || normalizeUnixTimestampMs(item.createdAt, 0);
 }
 export function sidebarRecentDateGroups(items, now = Date.now()) {
   const today = new Date(now);

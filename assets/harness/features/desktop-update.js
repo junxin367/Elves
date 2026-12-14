@@ -8,6 +8,7 @@
 // - 单一持久 20×20px SVG（外圆半径 r=10.2，视觉体量与下方设置齿轮齐平），所有状态切换 0px 尺寸变化、不重建 DOM；
 // - 下载中左键点击不取消（防误触），且不弹出正常进度轻提示（悬停 Tooltip 与圆环实时展示进度）；已下载待安装再次点击直接打开本地安装包。
 
+import { formatByteSize } from "../format.js";
 import { element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 
@@ -24,13 +25,7 @@ function createSvgElement(tag, attrs = {}) {
   return node;
 }
 
-export function formatBytesCompact(bytes) {
-  const value = Number(bytes) || 0;
-  if (value <= 0) return "0 B";
-  if (value < 1024) return `${Math.round(value)} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
+const DESKTOP_BYTE_FORMAT = { units: ["B", "KB", "MB"], kiloDecimals: 1 };
 
 export function formatSpeedCompact(bytesPerSecond) {
   const speed = Number(bytesPerSecond) || 0;
@@ -80,7 +75,7 @@ export function formatDownloadProgressDetail(snapshot) {
   const ver = snapshot?.latestVersion ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild) : "新版本";
   const parts = [];
   if (Number(snapshot?.totalBytes) > 0) {
-    parts.push(`${formatBytesCompact(snapshot.downloadedBytes)} / ${formatBytesCompact(snapshot.totalBytes)}`);
+    parts.push(`${formatByteSize(snapshot.downloadedBytes, DESKTOP_BYTE_FORMAT)} / ${formatByteSize(snapshot.totalBytes, DESKTOP_BYTE_FORMAT)}`);
   }
   const speed = formatSpeedCompact(snapshot?.bytesPerSecond);
   if (speed) parts.push(speed);
@@ -91,7 +86,7 @@ export function formatDesktopUpdateTooltip(snapshot) {
   const status = String(snapshot?.status || "idle");
   const ver = snapshot?.latestVersion ? formatDesktopUpdateVersionLabel(snapshot.latestVersion, snapshot.latestBuild) : "新版本";
   const patch = isSameVersionPatchUpdate(snapshot);
-  const size = Number(snapshot?.totalBytes) > 0 ? ` (${formatBytesCompact(snapshot.totalBytes)})` : "";
+  const size = Number(snapshot?.totalBytes) > 0 ? ` (${formatByteSize(snapshot.totalBytes, DESKTOP_BYTE_FORMAT)})` : "";
   switch (status) {
     case "available":
       return patch ? `发现补丁更新 ${ver}${size} · 点击下载更新` : `发现新版本 ${ver}${size} · 点击下载更新`;

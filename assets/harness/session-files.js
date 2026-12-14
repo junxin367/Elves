@@ -11,12 +11,12 @@ import {
   acquireWorkspaceInertLock,
   cancelMobileScreenExit,
   clearMobileScreenRoutes,
+  clearOwnedMobileHistoryRoute,
   enterMobileScreen,
   exitMobileScreen,
   hasTopModalOrPopup,
   releaseWorkspaceInertLock,
   restoreMobileScreenFocus,
-  stripRelatedReturnToParent,
   trapMobileScreenTabFocus,
 } from "./ui/mobile-screen.js";
 import { createWorkspaceBranch, setWorkspaceBranch, workspaceBranchLabel } from "./ui/workspace-branch.js";
@@ -2282,14 +2282,6 @@ export function mountSessionFiles({
     returnView = null;
     if (!embedded && returning && restoreFocus && isAvailable()) restoreMobileScreenFocus(trigger, workspace);
   }
-  function clearCurrentFileRoute() {
-    if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
-    const state = stripRelatedReturnToParent({ ...history.state });
-    delete state[historyKey];
-    try {
-      history.replaceState(state, "", location.href);
-    } catch {}
-  }
   function hideAll(immediate = false, { restoreFocus = !immediate } = {}) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
     closeOwnedFilePopup();
@@ -2307,7 +2299,7 @@ export function mountSessionFiles({
     if (immediate || embedded) {
       cancelAllScreenExits();
       for (const screen of screens) hide(screen, { animate: false });
-      clearCurrentFileRoute();
+      clearOwnedMobileHistoryRoute(historyKey, navigationOwner, { embedded });
       finishExit({ restoreFocus });
       return;
     }

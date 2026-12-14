@@ -18,7 +18,13 @@ import { createStateBlock, syncStateStage } from "../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
 import { getSidebar } from "../core/state.js";
-import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput, parseDateTimeLocalInputMs, resolveTomorrowLocalTimeMs } from "../format.js";
+import {
+  formatByteSize,
+  formatDateTime as formatUnifiedDateTime,
+  formatDateTimeLocalInput,
+  parseDateTimeLocalInputMs,
+  resolveTomorrowLocalTimeMs,
+} from "../format.js";
 import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
@@ -78,11 +84,6 @@ function scheduledUtf8Bytes(text = "") {
   const value = String(text ?? "");
   if (typeof TextEncoder === "function") return new TextEncoder().encode(value).length;
   return encodeURIComponent(value).replace(/%[0-9A-Fa-f]{2}/g, "x").length;
-}
-
-function scheduledFormatBytes(bytes) {
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(bytes >= 10 * 1024 ? 0 : 1)} KiB`;
-  return `${bytes} B`;
 }
 
 function scheduledLocalTimezone() {
@@ -962,7 +963,7 @@ export function mountScheduledTasksPage(root) {
     }
 
     const promptBytes = scheduledUtf8Bytes(promptInput.value);
-    promptCounter.textContent = `${scheduledFormatBytes(promptBytes)} / 128 KiB`;
+    promptCounter.textContent = `${formatByteSize(promptBytes, { units: ["B", "KiB"] })} / 128 KiB`;
     promptCounter.classList.toggle("is-over", promptBytes > SCHEDULED_MAX_PROMPT_BYTES);
 
     const backend = String(instanceSelect.value || "").split(":")[0];

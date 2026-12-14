@@ -51,6 +51,15 @@ export function stripRelatedReturnToParent(state) {
   return state;
 }
 
+export function clearOwnedMobileHistoryRoute(historyKey, navigationOwner, { embedded = false } = {}) {
+  if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
+  const state = stripRelatedReturnToParent({ ...history.state });
+  delete state[historyKey];
+  try {
+    history.replaceState(state, "", location.href);
+  } catch {}
+}
+
 function collectWorkspaceLockTargets(workspace, exclude) {
   if (!workspace) return [];
   const excluded = new Set(Array.isArray(exclude) ? exclude : exclude ? [exclude] : []);

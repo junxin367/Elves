@@ -8,12 +8,12 @@ import {
   acquireWorkspaceInertLock,
   cancelMobileScreenExit,
   clearMobileScreenRoutes,
+  clearOwnedMobileHistoryRoute,
   enterMobileScreen,
   exitMobileScreen,
   hasTopModalOrPopup,
   releaseWorkspaceInertLock,
   restoreMobileScreenFocus,
-  stripRelatedReturnToParent,
   trapMobileScreenTabFocus,
 } from "../ui/mobile-screen.js";
 import { control, detailKey, fileParts, listResponse, missingChangeMessage, node, status } from "./changes-protocol.js";
@@ -297,15 +297,6 @@ export function mountSessionToolPages({
     if (embedded) return;
     inertLocked = true;
     acquireWorkspaceInertLock(workspace, lockOwner, { exclude: [panel, detailPanel] });
-  }
-
-  function clearCurrentToolRoute() {
-    if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
-    const state = stripRelatedReturnToParent({ ...history.state });
-    delete state[historyKey];
-    try {
-      history.replaceState(state, "", location.href);
-    } catch {}
   }
 
   function hideChangesImmediate({ restoreFocus = false } = {}) {
@@ -772,7 +763,7 @@ export function mountSessionToolPages({
     },
     hide() {
       projectFiles?.close();
-      clearCurrentToolRoute();
+      clearOwnedMobileHistoryRoute(historyKey, navigationOwner, { embedded });
       hideChangesImmediate({ restoreFocus: false });
     },
     close: requestBack,

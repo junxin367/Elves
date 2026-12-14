@@ -21,7 +21,7 @@ import { createReaderTransitionFilter } from "../assets/harness/session-tools/re
 import { applyScrollFollowRestore } from "../assets/harness/ui/scroll-follow.js";
 import { stagedVideoUrl } from "../assets/harness/local-inputs.js";
 import { stepCalendarMonth } from "../assets/harness/ui/datetime.js";
-import { maskAccountEmail } from "../assets/harness/format.js";
+import { formatByteSize, maskAccountEmail, normalizeUnixTimestampMs } from "../assets/harness/format.js";
 import {
   ACTION_GUARD_CODES,
   SCHEDULE_MAX_WINDOW_MS,
@@ -5225,5 +5225,65 @@ test("[ARCH-R45] format.js::maskAccountEmail 表驱动边界校验", () => {
   ];
   for (const [input, expected] of cases) {
     assert.equal(maskAccountEmail(input), expected);
+  }
+});
+
+test("[ARCH-R45] format.js::formatByteSize 表驱动参数矩阵与边界校验", () => {
+  const desktopOpts = { units: ["B", "KB", "MB"], kiloDecimals: 1 };
+  const scheduledOpts = { units: ["B", "KiB"] };
+  const cases = [
+    [0, undefined, "0 B"],
+    [-16, undefined, "0 B"],
+    [Number.NaN, undefined, "0 B"],
+    [Number.POSITIVE_INFINITY, undefined, "0 B"],
+    [null, undefined, "0 B"],
+    [512, undefined, "512 B"],
+    [512.6, undefined, "513 B"],
+    [1024, undefined, "1.0 KiB"],
+    [2048, undefined, "2.0 KiB"],
+    [9.9 * 1024, undefined, "9.9 KiB"],
+    [10 * 1024, undefined, "10 KiB"],
+    [24 * 1024, undefined, "24 KiB"],
+    [2 * 1024 * 1024, undefined, "2.0 MiB"],
+    [0, desktopOpts, "0 B"],
+    [-1, desktopOpts, "0 B"],
+    [512.4, desktopOpts, "512 B"],
+    [1536, desktopOpts, "1.5 KB"],
+    [15 * 1024, desktopOpts, "15.0 KB"],
+    [44 * 1024 * 1024, desktopOpts, "44.0 MB"],
+    [0, scheduledOpts, "0 B"],
+    [1023, scheduledOpts, "1023 B"],
+    [1536, scheduledOpts, "1.5 KiB"],
+    [10 * 1024, scheduledOpts, "10 KiB"],
+    [128 * 1024, scheduledOpts, "128 KiB"],
+    [2 * 1024 * 1024, scheduledOpts, "2048 KiB"],
+  ];
+  for (const [bytes, options, expected] of cases) {
+    assert.equal(formatByteSize(bytes, options), expected);
+  }
+});
+
+test("[ARCH-R45] format.js::normalizeUnixTimestampMs 表驱动秒/毫秒/非法值与 fallback 校验", () => {
+  const cases = [
+    [1_700_000_000, undefined, 1_700_000_000_000],
+    [99_999_999_999, undefined, 99_999_999_999_000],
+    [100_000_000_000, undefined, 100_000_000_000],
+    [1_700_000_000_123, undefined, 1_700_000_000_123],
+    [0, undefined, null],
+    [-10, undefined, null],
+    [Number.NaN, undefined, null],
+    [Number.POSITIVE_INFINITY, undefined, null],
+    ["1700000000", undefined, null],
+    [null, undefined, null],
+    [undefined, undefined, null],
+    [0, 0, 0],
+    [-5, 0, 0],
+    [Number.NaN, 0, 0],
+    [null, 0, 0],
+    [1_700_000_000, 0, 1_700_000_000_000],
+    [1_700_000_000_123, 0, 1_700_000_000_123],
+  ];
+  for (const [input, fallback, expected] of cases) {
+    assert.equal(fallback === undefined ? normalizeUnixTimestampMs(input) : normalizeUnixTimestampMs(input, fallback), expected);
   }
 });

@@ -1,0 +1,15 @@
+id: js-lock-ui-mobile-screen
+valid:
+  - 'import { clearOwnedMobileHistoryRoute } from "./ui/mobile-screen.js";'
+  - 'clearOwnedMobileHistoryRoute("elvesFiles", owner, { embedded });'
+  - 'const api = { clearOwnedMobileHistoryRoute() {} };'
+  - 'function clearOwnedMobileHistoryRouteState() {}'
+  - 'export { clearOwnedMobileHistoryRouteState } from "./other.js";'
+invalid:
+  - 'function clearOwnedMobileHistoryRoute(key, owner) {}'
+  - 'function clearCurrentFileRoute() {}'
+  - 'const clearCurrentToolRoute = () => {};'
+  - 'export function clearOwnedMobileHistoryRoute(key, owner) {}'
+  - 'export { clearOwnedMobileHistoryRoute } from "./ui/mobile-screen.js";'
+  - 'export { clearCurrentFileRoute };'
+  - 'export { clearRoute as clearCurrentToolRoute } from "./ui/mobile-screen.js";'
