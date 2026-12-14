@@ -1624,20 +1624,11 @@ pub(super) fn workspace_identity(payload: &Value) -> Result<Value, ApiError> {
     {
         return Err(ApiError::new(400, "变更缓存版本无效"));
     }
-    fn valid_workspace_entity_id(value: &Value) -> Option<&str> {
-        value.as_str().filter(|id| {
-            !id.is_empty()
-                && id.len() <= 120
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        })
-    }
     match (object.get("threadId"), object.get("projectId")) {
-        (Some(value), None) => valid_workspace_entity_id(value)
+        (Some(value), None) => notification_thread_id(value)
             .map(|id| json!({"threadId": id}))
             .ok_or_else(|| ApiError::new(400, "会话 ID 无效")),
-        (None, Some(value)) => valid_workspace_entity_id(value)
+        (None, Some(value)) => notification_thread_id(value)
             .map(|id| json!({"projectId": id}))
             .ok_or_else(|| ApiError::new(400, "项目 ID 无效")),
         _ => Err(ApiError::new(400, "请指定一个会话或本机项目")),
