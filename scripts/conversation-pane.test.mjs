@@ -3172,34 +3172,20 @@ test("session-reader 前台读有效性守卫精确保留 reloadQueue(!isDispose
           lifecycle: modelMod.createSessionLifecycleState({ availability: "active" }),
         },
       };
-      const controller = readerMod.createSessionDataController({
-        paneId: `guard-${name}`,
-        paneMode: "side",
-        fixedThreadId: "t-guard",
-        ownerScope: scope,
-        state: ctx.paneState,
-        getMessagesEl: () => null,
-        isDisposed: () => ctx.disposed,
-        isVisible: () => ctx.visible,
-        isScopeValid: () => true,
-        isActiveThread: () => false,
-        onRenderMessages() {},
-        onScheduleMessages() {},
-        onStreamItemUpdate() {},
-        onSyncHistoryButtons() {},
-        onSyncTabState() {},
-        onSyncPresence() {},
-        onSyncSubagentMetaBar() {},
-        onThreadLoaded() {},
-        onUpdateComposer() {},
-        onUpdateContextUsage() {},
-        onRenderGoalStatus() {},
-        onRenderQueueArea() {},
-        onRequestsChanged() {},
-        onAsyncQuestionsChanged() {},
-        onScheduledMessagesChanged() {},
-        onMarkVisibleRead() {},
-      });
+      const controller = readerMod.createSessionDataController(
+        createDataControllerOptions({
+          paneId: `guard-${name}`,
+          paneMode: "side",
+          fixedThreadId: "t-guard",
+          ownerScope: scope,
+          state: ctx.paneState,
+          getMessagesEl: () => null,
+          isDisposed: () => ctx.disposed,
+          isVisible: () => ctx.visible,
+          isScopeValid: () => true,
+          isActiveThread: () => false,
+        }),
+      );
       try {
         const pendingRead = kind === "queue" ? controller.reloadQueue() : controller.reloadThread();
         await flushMicrotasks();
