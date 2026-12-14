@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::cli_wrapper::{CodexCliVersion, compare_codex_versions, parse_codex_cli_version};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,19 +49,6 @@ struct ExportedCatalog {
     catalog: Value,
     source_executable: String,
     source_version: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CodexCliVersion {
-    core: Vec<u64>,
-    prerelease: Option<Vec<VersionIdentifier>>,
-    raw: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum VersionIdentifier {
-    Numeric(u64),
-    Text(String),
 }
 
 #[derive(Debug, Clone)]
@@ -280,41 +268,6 @@ async fn probe_codex_cli_version(executable: &Path) -> Option<CodexCliVersion> {
     parse_codex_cli_version(&version_text)
 }
 
-fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> {
-    let raw = output.split_whitespace().find(|token| {
-        token
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_digit())
-    })?;
-    let (core, prerelease) = raw
-        .split_once('-')
-        .map_or((raw, None), |(core, suffix)| (core, Some(suffix)));
-    let core = core
-        .split('.')
-        .map(str::parse::<u64>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    if core.is_empty() {
-        return None;
-    }
-    let prerelease = prerelease.map(|suffix| {
-        suffix
-            .split('.')
-            .map(|part| {
-                part.parse::<u64>()
-                    .map(VersionIdentifier::Numeric)
-                    .unwrap_or_else(|_| VersionIdentifier::Text(part.to_ascii_lowercase()))
-            })
-            .collect::<Vec<_>>()
-    });
-    Some(CodexCliVersion {
-        core,
-        prerelease,
-        raw: raw.to_string(),
-    })
-}
-
 fn compare_codex_candidates(left: &CodexCandidate, right: &CodexCandidate) -> Ordering {
     let source_order = left.path_fallback.cmp(&right.path_fallback);
     if source_order != Ordering::Equal {
@@ -349,61 +302,6 @@ fn current_codex_candidates(mut candidates: Vec<CodexCandidate>) -> Vec<CodexCan
         })
     });
     candidates
-}
-
-fn compare_codex_versions(left: &CodexCliVersion, right: &CodexCliVersion) -> Ordering {
-    compare_numeric_components(&left.core, &right.core)
-        .then_with(|| compare_prerelease(&left.prerelease, &right.prerelease))
-}
-
-fn compare_numeric_components(left: &[u64], right: &[u64]) -> Ordering {
-    let length = left.len().max(right.len());
-    (0..length)
-        .map(|index| {
-            left.get(index)
-                .copied()
-                .unwrap_or_default()
-                .cmp(&right.get(index).copied().unwrap_or_default())
-        })
-        .find(|ordering| *ordering != Ordering::Equal)
-        .unwrap_or(Ordering::Equal)
-}
-
-fn compare_prerelease(
-    left: &Option<Vec<VersionIdentifier>>,
-    right: &Option<Vec<VersionIdentifier>>,
-) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => {
-            let length = left.len().max(right.len());
-            for index in 0..length {
-                match (left.get(index), right.get(index)) {
-                    (Some(left), Some(right)) => {
-                        let ordering = compare_version_identifiers(left, right);
-                        if ordering != Ordering::Equal {
-                            return ordering;
-                        }
-                    }
-                    (Some(_), None) => return Ordering::Greater,
-                    (None, Some(_)) => return Ordering::Less,
-                    (None, None) => break,
-                }
-            }
-            Ordering::Equal
-        }
-    }
-}
-
-fn compare_version_identifiers(left: &VersionIdentifier, right: &VersionIdentifier) -> Ordering {
-    match (left, right) {
-        (VersionIdentifier::Numeric(left), VersionIdentifier::Numeric(right)) => left.cmp(right),
-        (VersionIdentifier::Numeric(_), VersionIdentifier::Text(_)) => Ordering::Less,
-        (VersionIdentifier::Text(_), VersionIdentifier::Numeric(_)) => Ordering::Greater,
-        (VersionIdentifier::Text(left), VersionIdentifier::Text(right)) => left.cmp(right),
-    }
 }
 
 async fn export_bundled_catalog_from(executable: &Path) -> anyhow::Result<Value> {

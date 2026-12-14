@@ -1,0 +1,12 @@
+id: rust-lock-cli-wrapper
+valid:
+  - 'use crate::cli_wrapper::{CodexCliVersion, compare_codex_versions, parse_codex_cli_version};'
+  - 'fn parse_version(output: &str) -> Option<CodexCliVersion> { crate::cli_wrapper::parse_codex_cli_version(output) }'
+  - 'fn compare_versions(a: &CodexCliVersion, b: &CodexCliVersion) -> Ordering { crate::cli_wrapper::compare_codex_versions(a, b) }'
+invalid:
+  - 'fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> { None }'
+  - 'pub(crate) fn compare_codex_versions(a: &CodexCliVersion, b: &CodexCliVersion) -> Ordering { Ordering::Equal }'
+  - 'fn compare_numeric_components(left: &[u64], right: &[u64]) -> Ordering { Ordering::Equal }'
+  - 'fn compare_prerelease(left: &Option<Vec<VersionIdentifier>>, right: &Option<Vec<VersionIdentifier>>) -> Ordering { Ordering::Equal }'
+  - 'fn compare_version_identifiers(left: &VersionIdentifier, right: &VersionIdentifier) -> Ordering { Ordering::Equal }'
+  - 'fn outer() { fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> { None } }'
