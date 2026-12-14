@@ -440,6 +440,17 @@ impl PassiveWakeupState {
         self.baseline_tail = None;
     }
 
+    /// 将已确认推进的空闲转录尾游标写入基线，并同步清空脏态、旧基线与一次性放行水位。
+    pub(super) fn settle_tail_cursor(&mut self, cursor: local_store::TranscriptTailCursor) {
+        self.last_known_tail = Some(cursor);
+        self.dirty_since_sync = false;
+        self.pre_dirty_baseline = None;
+        self.allow_unbaselined_idle_capture = false;
+        self.dirty_authorization_consumed = false;
+        self.confirmed_no_transcript_on_disk = false;
+        self.last_canonical_watermark = None;
+    }
+
     /// 轨迹切换/回退/重载或启动新受管轮次时彻底清空运行态与旧转录尾游标，防止旧分支较大 `step_index` 污染后续收敛判断。
     pub(super) fn reset_all(&mut self) {
         self.clear_active();
@@ -617,16 +628,7 @@ pub(super) fn finalize_lingering_passive_items(
         return updated;
     };
     for item in items.iter_mut() {
-        if matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
-            && item["status"] == "inProgress"
-        {
-            item["status"] = json!("completed");
-            if item["type"] == "agentMessage"
-                && item["sentAtMs"].is_null()
-                && let Some(started) = item["startedAtMs"].as_u64().filter(|&v| v > 0)
-            {
-                item["sentAtMs"] = json!(started);
-            }
+        if projection::try_close_in_progress_text_item(item) {
             updated.push(item.clone());
         } else if !matches!(
             item["type"].as_str(),

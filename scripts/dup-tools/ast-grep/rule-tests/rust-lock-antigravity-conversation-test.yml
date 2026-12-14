@@ -7,3 +7,4 @@ invalid:
   - 'pub(super) fn transcript_origin(&self) {}'
   - 'fn transcript_origin_for_dispatch(&self) {}'
   - 'fn transcript_origin_for_steering(&self) {}'
+  - 'pub(super) fn settle_tail_cursor(&mut self, cursor: TranscriptTailCursor) {}'

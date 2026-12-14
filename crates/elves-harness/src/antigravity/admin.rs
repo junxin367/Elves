@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// 校验同一实例下是否存在其他未删除会话已绑定目标 `new_native_id`，存在时返回 409 冲突错误。
+fn ensure_no_rebind_native_id_conflict(
+    saved: &SavedStore,
+    thread_id: &str,
+    inst_id: &str,
+    new_native_id: &str,
+) -> anyhow::Result<()> {
+    if let Some(conflict) = saved.conversations.values().find(|other| {
+        !other.deleted
+            && other.id != thread_id
+            && other.config.instance_id() == inst_id
+            && other.native_id == new_native_id
+    }) {
+        return Err(error(
+            409,
+            format!(
+                "目标 nativeId 已被另一会话 {} 占用，拒绝重复绑定",
+                conflict.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl Antigravity {
     /// 本机 `/admin/diagnostics` 只读单会话体检：汇总内存 `SavedStore`、磁盘 `harness.db`、运行中 ACP 连接、
     /// 当前绑定原生转录及同实例最近原生轨迹候选，支持 AI 在不退出 Elves 的情况下排查会话指向与缓存偏差。
@@ -571,20 +595,7 @@ impl Antigravity {
         self.deletions.barrier(&inst_id, new_native_id)?;
         {
             let saved = self.saved.lock().await;
-            if let Some(conflict) = saved.conversations.values().find(|other| {
-                !other.deleted
-                    && other.id != thread_id
-                    && other.config.instance_id() == inst_id
-                    && other.native_id == new_native_id
-            }) {
-                return Err(error(
-                    409,
-                    format!(
-                        "目标 nativeId 已被另一会话 {} 占用，拒绝重复绑定",
-                        conflict.id
-                    ),
-                ));
-            }
+            ensure_no_rebind_native_id_conflict(&saved, thread_id, &inst_id, new_native_id)?;
         }
         // 原会话允许当前线程自己持有的同 native_id 连接豁免；目标 new_native_id 绝不允许任何已有连接豁免！
         self.ensure_maintenance_unoccupied(Some(thread_id), &c.config, &c.native_id, "原会话")
@@ -686,20 +697,7 @@ impl Antigravity {
                 !has_requests,
                 error(409, "目标会话出现待处理交互，取消本次重绑")
             );
-            if let Some(conflict) = saved.conversations.values().find(|other| {
-                !other.deleted
-                    && other.id != thread_id
-                    && other.config.instance_id() == inst_id
-                    && other.native_id == new_native_id
-            }) {
-                return Err(error(
-                    409,
-                    format!(
-                        "目标 nativeId 已被另一会话 {} 占用，拒绝重复绑定",
-                        conflict.id
-                    ),
-                ));
-            }
+            ensure_no_rebind_native_id_conflict(&saved, thread_id, &inst_id, new_native_id)?;
             let conv = saved
                 .conversations
                 .get_mut(thread_id)

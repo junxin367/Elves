@@ -381,6 +381,48 @@ pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Disc
 /// 1. 逐级校验主库与 `-wal`/`-shm` 旁路文件非符号链接/NTFS Junction；无活跃 WAL/SHM 时以 `immutable=1` 打开避免写入或生成 `-shm`；
 /// 2. 先查 `PRAGMA table_info` 适配列演进，将 `COALESCE` 过滤下推至 SQL `WHERE`（在 `LIMIT 2000` 之前），并按行容错解码；
 /// 3. 先查库得到有序候选集，再逐条经 `safe_descendant_path` 核对归属目录下的对话文件在盘存在，避免无序目录预扫截断丢失最新会话。
+/// 探测 `gemini_root` 下指定目录段内是否存在至少一个满足路径安全校验的普通候选文件（非符号链接/Junction）。
+fn has_any_safe_descendant_file(
+    gemini_root: &Path,
+    dir_components: &[&str],
+    candidates: &[impl AsRef<str>],
+) -> bool {
+    let mut components = Vec::with_capacity(dir_components.len() + 1);
+    components.extend_from_slice(dir_components);
+    candidates.iter().any(|file| {
+        components.truncate(dir_components.len());
+        components.push(file.as_ref());
+        safe_descendant_path(gemini_root, &components).is_some_and(|(_, meta)| meta.is_file())
+    })
+}
+
+/// 校验 `conversation_summaries.db` 的 SQLite WAL 旁路文件（`-wal`/`-shm`）：
+/// - 存在 `-wal`/`-shm` 且为符号链接/Junction/非普通文件或元数据读取失败（非 `NotFound`）时返回 `None`，拒绝打开该库；
+/// - 全部安全时返回 `Some(has_active_wal_or_shm)`：存在 `-shm`（哪怕 0 字节）或非空 `-wal` 时为 `true`，不得使用 `immutable=1`。
+fn inspect_summary_db_sidecars(gemini_root: &Path, db_path: &Path, product: &str) -> Option<bool> {
+    let mut has_active_wal_or_shm = false;
+    for sidecar in [
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+    ] {
+        let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
+        match std::fs::symlink_metadata(&side_path) {
+            Ok(_) => {
+                let (_, meta) = safe_descendant_path(gemini_root, &[product, sidecar])?;
+                if !meta.is_file() {
+                    return None;
+                }
+                if sidecar.ends_with("-shm") || meta.len() > 0 {
+                    has_active_wal_or_shm = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(has_active_wal_or_shm)
+}
+
 fn discover_product_sessions(
     gemini_root: &Path,
     product: &'static str,
@@ -393,29 +435,10 @@ fn discover_product_sessions(
     if !db_meta.is_file() {
         return Ok(Vec::new());
     }
-    // 校验 SQLite WAL 旁路文件（-wal/-shm）：若存在必须是普通文件且非符号链接/Junction，否则拒绝打开。
-    let mut has_active_wal_or_shm = false;
-    for sidecar in [
-        "conversation_summaries.db-wal",
-        "conversation_summaries.db-shm",
-    ] {
-        let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
-        match std::fs::symlink_metadata(&side_path) {
-            Ok(_) => {
-                let Some((_, meta)) = safe_descendant_path(gemini_root, &[product, sidecar]) else {
-                    return Ok(Vec::new());
-                };
-                if !meta.is_file() {
-                    return Ok(Vec::new());
-                }
-                if sidecar.ends_with("-shm") || meta.len() > 0 {
-                    has_active_wal_or_shm = true;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Ok(Vec::new()),
-        }
-    }
+    let Some(has_active_wal_or_shm) = inspect_summary_db_sidecars(gemini_root, &db_path, product)
+    else {
+        return Ok(Vec::new());
+    };
 
     let uri = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm)?;
     let conn = rusqlite::Connection::open_with_flags(
@@ -493,12 +516,11 @@ fn discover_product_sessions(
             owner
         };
         // 按需校验归属目录下的轨迹文件在盘存在且非符号链接/Junction，彻底消除无序目录预扫截断问题。
-        let on_disk = [format!("{cid}.db"), format!("{cid}.pb")]
-            .iter()
-            .any(|file| {
-                safe_descendant_path(gemini_root, &[owner, "conversations", file])
-                    .is_some_and(|(_, meta)| meta.is_file())
-            });
+        let on_disk = has_any_safe_descendant_file(
+            gemini_root,
+            &[owner, "conversations"],
+            &[format!("{cid}.db"), format!("{cid}.pb")],
+        );
         if !on_disk {
             continue;
         }
@@ -563,24 +585,15 @@ pub(super) fn probe_summary_db_watermark(gemini_root: &Path) -> u64 {
 }
 
 fn summary_child_has_on_disk_files(gemini_root: &Path, owner: &str, cid: &str) -> bool {
-    let conv_exists = [format!("{cid}.db"), format!("{cid}.pb")]
-        .iter()
-        .any(|file| {
-            safe_descendant_path(gemini_root, &[owner, "conversations", file])
-                .is_some_and(|(_, meta)| meta.is_file())
-        });
-    if conv_exists {
-        return true;
-    }
-    ["transcript_full.jsonl", "transcript.jsonl"]
-        .iter()
-        .any(|file| {
-            safe_descendant_path(
-                gemini_root,
-                &[owner, "brain", cid, ".system_generated", "logs", file],
-            )
-            .is_some_and(|(_, meta)| meta.is_file())
-        })
+    has_any_safe_descendant_file(
+        gemini_root,
+        &[owner, "conversations"],
+        &[format!("{cid}.db"), format!("{cid}.pb")],
+    ) || has_any_safe_descendant_file(
+        gemini_root,
+        &[owner, "brain", cid, ".system_generated", "logs"],
+        &["transcript_full.jsonl", "transcript.jsonl"],
+    )
 }
 
 pub(super) struct SummaryChildrenLookup {
@@ -643,42 +656,12 @@ pub(super) fn find_summary_children_with_limit(
         if !meta.is_file() || meta.len() == 0 {
             continue;
         }
-        // 与 discover_product_sessions 保持完全一致的 WAL 旁路安全校验：
-        // - 存在 -wal/-shm 且为符号链接/Junction/非普通文件/读取失败时拒绝打开该库；
-        // - 存在 -shm（哪怕 0 字节）或非空 -wal 时一律视为活跃 WAL，不得使用 immutable=1。
-        let mut has_active_wal_or_shm = false;
-        let mut sidecar_unsafe = false;
-        for sidecar in [
-            "conversation_summaries.db-wal",
-            "conversation_summaries.db-shm",
-        ] {
-            let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
-            match std::fs::symlink_metadata(&side_path) {
-                Ok(_) => {
-                    let Some((_, m)) = safe_descendant_path(gemini_root, &[product, sidecar])
-                    else {
-                        sidecar_unsafe = true;
-                        break;
-                    };
-                    if !m.is_file() {
-                        sidecar_unsafe = true;
-                        break;
-                    }
-                    if sidecar.ends_with("-shm") || m.len() > 0 {
-                        has_active_wal_or_shm = true;
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    sidecar_unsafe = true;
-                    break;
-                }
-            }
-        }
-        if sidecar_unsafe {
+        let Some(has_active_wal_or_shm) =
+            inspect_summary_db_sidecars(gemini_root, &db_path, product)
+        else {
             read_incomplete = true;
             continue;
-        }
+        };
         let Ok(uri) = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm) else {
             read_incomplete = true;
             continue;
@@ -2303,3 +2286,160 @@ pub(crate) use transcript_parser::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r43_p09_local_store_tests {
+    use super::*;
+
+    #[test]
+    fn has_any_safe_descendant_file_table_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conv_dir = root.join("antigravity-cli").join("conversations");
+        let logs_dir = root
+            .join("antigravity-cli")
+            .join("brain")
+            .join("cid-1")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(conv_dir.join("a.db"), b"db").unwrap();
+        std::fs::write(conv_dir.join("b.pb"), b"pb").unwrap();
+        std::fs::create_dir_all(conv_dir.join("dir_as_file.db")).unwrap();
+        std::fs::write(logs_dir.join("transcript.jsonl"), b"{}\n").unwrap();
+
+        struct Case<'a> {
+            name: &'a str,
+            base: &'a Path,
+            dirs: &'a [&'a str],
+            candidates: &'a [&'a str],
+            expected: bool,
+        }
+        let cases = [
+            Case {
+                name: "first candidate file exists",
+                base: root,
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &["a.db", "a.pb"],
+                expected: true,
+            },
+            Case {
+                name: "second candidate file exists",
+                base: root,
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &["b.db", "b.pb"],
+                expected: true,
+            },
+            Case {
+                name: "nested brain logs transcript matches",
+                base: root,
+                dirs: &[
+                    "antigravity-cli",
+                    "brain",
+                    "cid-1",
+                    ".system_generated",
+                    "logs",
+                ],
+                candidates: &["transcript_full.jsonl", "transcript.jsonl"],
+                expected: true,
+            },
+            Case {
+                name: "missing candidates return false",
+                base: root,
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &["missing.db", "missing.pb"],
+                expected: false,
+            },
+            Case {
+                name: "directory matching candidate name is rejected",
+                base: root,
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &["dir_as_file.db"],
+                expected: false,
+            },
+            Case {
+                name: "empty candidate list returns false",
+                base: root,
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &[],
+                expected: false,
+            },
+            Case {
+                name: "path traversal component is rejected",
+                base: root,
+                dirs: &["antigravity-cli", "..", "antigravity-cli", "conversations"],
+                candidates: &["a.db"],
+                expected: false,
+            },
+            Case {
+                name: "relative root is rejected",
+                base: Path::new("relative-gemini-root"),
+                dirs: &["antigravity-cli", "conversations"],
+                candidates: &["a.db"],
+                expected: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                has_any_safe_descendant_file(case.base, case.dirs, case.candidates),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_summary_db_sidecars_table_cases() {
+        enum Setup {
+            None,
+            EmptyWal,
+            NonEmptyWal,
+            EmptyShm,
+            DirAsWal,
+            DirAsShm,
+        }
+        let cases = [
+            ("no sidecars", Setup::None, Some(false)),
+            ("empty wal is inactive", Setup::EmptyWal, Some(false)),
+            ("non-empty wal is active", Setup::NonEmptyWal, Some(true)),
+            ("empty shm is active", Setup::EmptyShm, Some(true)),
+            ("dir as wal is unsafe", Setup::DirAsWal, None),
+            ("dir as shm is unsafe", Setup::DirAsShm, None),
+        ];
+        for (name, setup, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let prod_dir = root.join("antigravity-cli");
+            std::fs::create_dir_all(&prod_dir).unwrap();
+            let db_path = prod_dir.join("conversation_summaries.db");
+            std::fs::write(&db_path, b"sqlite").unwrap();
+            match setup {
+                Setup::None => {}
+                Setup::EmptyWal => {
+                    std::fs::write(prod_dir.join("conversation_summaries.db-wal"), b"").unwrap();
+                }
+                Setup::NonEmptyWal => {
+                    std::fs::write(prod_dir.join("conversation_summaries.db-wal"), b"wal").unwrap();
+                }
+                Setup::EmptyShm => {
+                    std::fs::write(prod_dir.join("conversation_summaries.db-shm"), b"").unwrap();
+                }
+                Setup::DirAsWal => {
+                    std::fs::create_dir_all(prod_dir.join("conversation_summaries.db-wal"))
+                        .unwrap();
+                }
+                Setup::DirAsShm => {
+                    std::fs::create_dir_all(prod_dir.join("conversation_summaries.db-shm"))
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                inspect_summary_db_sidecars(root, &db_path, "antigravity-cli"),
+                expected,
+                "{name}"
+            );
+        }
+    }
+}

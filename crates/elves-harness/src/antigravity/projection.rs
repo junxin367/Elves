@@ -57,6 +57,12 @@ pub(super) fn turn_has_redundant_settled_dynamic_tool_text(turn: &Value) -> bool
         .any(dynamic_tool_item_has_redundant_settled_text)
 }
 
+fn raw_output_matches_settled_text(raw: &Value, text: &str) -> bool {
+    raw.as_str() == Some(text)
+        || ((raw.is_object() || raw.is_array())
+            && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text))
+}
+
 fn dynamic_tool_item_has_redundant_settled_text(item: &Value) -> bool {
     if item.get("type").and_then(Value::as_str) != Some("dynamicToolCall")
         || !matches!(
@@ -69,11 +75,9 @@ fn dynamic_tool_item_has_redundant_settled_text(item: &Value) -> bool {
     let Some(text) = single_text_content_item(item) else {
         return false;
     };
-    let raw_dup = ItemRef::new(item).acp_raw_output().is_some_and(|raw| {
-        raw.as_str() == Some(text)
-            || ((raw.is_object() || raw.is_array())
-                && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text))
-    });
+    let raw_dup = ItemRef::new(item)
+        .acp_raw_output()
+        .is_some_and(|raw| raw_output_matches_settled_text(raw, text));
     let result_dup = item
         .get("result")
         .and_then(Value::as_object)
@@ -115,11 +119,9 @@ fn dedup_settled_dynamic_tool_items(items: &mut [Value]) -> usize {
             continue;
         };
         let mut item_map = ItemMapMut::new(obj);
-        let raw_dup = item_map.acp_raw_output().is_some_and(|raw| {
-            raw.as_str() == Some(text.as_str())
-                || ((raw.is_object() || raw.is_array())
-                    && serde_json::to_string_pretty(raw).ok().as_deref() == Some(text.as_str()))
-        });
+        let raw_dup = item_map
+            .acp_raw_output()
+            .is_some_and(|raw| raw_output_matches_settled_text(raw, text.as_str()));
         if raw_dup && item_map.remove_acp_raw_output().is_some() {
             removed += 1;
         }
@@ -1428,21 +1430,58 @@ fn next_projected_item_id(items: &[Value], prefix: &str) -> String {
     }
 }
 
+/// 将单个处于未定态的条目落定为终态 `terminal`，并在需要时补齐 `completedAtMs` 与助手消息的 `sentAtMs`。
+///
+/// - 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
+///   流式期间不提前写 `sentAtMs`，仅在正文结束进入终态时优先按已观测的 `startedAtMs` 落位；
+/// - `completed_at_ms`：`Some(ms)` 时在 `completedAtMs` 为空时写入 `ms`，`None` 时不写入；
+/// - `sent_at_fallback_ms`：`Some(fallback)` 时对 `agentMessage`（`skip_async_delivery` 为真时排除 `delivery == "async"`）
+///   按 `startedAtMs > 0` 优先、缺失时回退至 `fallback` 写入 `sentAtMs`（仅结果 `> 0` 时写入）；
+///   `None` 时禁止写入 `sentAtMs`（如无原生时间戳的 ACP `session/load` 回放轮次）。
+pub(super) fn settle_item_terminal_status(
+    item: &mut Value,
+    terminal: &str,
+    completed_at_ms: Option<u64>,
+    sent_at_fallback_ms: Option<u64>,
+    skip_async_delivery: bool,
+) {
+    item["status"] = json!(terminal);
+    if let Some(now_ms) = completed_at_ms
+        && item["completedAtMs"].is_null()
+    {
+        item["completedAtMs"] = json!(now_ms);
+    }
+    if let Some(fallback_ms) = sent_at_fallback_ms
+        && item["type"] == "agentMessage"
+        && (!skip_async_delivery || item["delivery"] != "async")
+        && item["sentAtMs"].is_null()
+    {
+        let observed = item["startedAtMs"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback_ms);
+        if observed > 0 {
+            item["sentAtMs"] = json!(observed);
+        }
+    }
+}
+
+/// 若条目是进行中的正文/思考条目（`agentMessage` / `reasoning` 且 `status == "inProgress"`），
+/// 将其收尾为 `completed` 并按 `startedAtMs` 补齐 `sentAtMs`，返回是否发生了状态变更。
+pub(super) fn try_close_in_progress_text_item(item: &mut Value) -> bool {
+    if !matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
+        || item["status"] != "inProgress"
+    {
+        return false;
+    }
+    settle_item_terminal_status(item, "completed", None, Some(0), false);
+    true
+}
+
 pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
     let mut closed = Vec::new();
     for item in items.iter_mut() {
-        if matches!(item["type"].as_str(), Some("agentMessage" | "reasoning"))
-            && item["status"] == "inProgress"
-        {
-            item["status"] = json!("completed");
-            // 用户要求 Antigravity 助手回复与 Codex/Claude 一致展示真实时间：
-            // 流式期间不提前写 sentAtMs，仅在正文结束并转为终态时按已观测的 startedAtMs 落位。
-            if item["type"] == "agentMessage"
-                && item["sentAtMs"].is_null()
-                && let Some(started) = item["startedAtMs"].as_u64().filter(|&v| v > 0)
-            {
-                item["sentAtMs"] = json!(started);
-            }
+        if try_close_in_progress_text_item(item) {
             closed.push(item.clone());
         }
     }
@@ -1479,26 +1518,13 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
                 continue;
             }
             if item["status"] == "inProgress" || item["status"] == "pending" {
-                item["status"] = json!(terminal);
-                if item["completedAtMs"].is_null() {
-                    item["completedAtMs"] = json!(now_ms);
-                }
-                // 与 Codex/Claude 对齐：助手回复仅在退出流式态进入终态时落位 sentAtMs，
-                // 优先采用回复开始时刻 startedAtMs，缺失时才回退至本轮原生收尾时刻 now_ms；
-                // 无原生时间戳的 ACP session/load 回放轮次严禁把回放时刻写入 sentAtMs。
-                if !skip_timestamps
-                    && item["type"] == "agentMessage"
-                    && item["delivery"] != "async"
-                    && item["sentAtMs"].is_null()
-                {
-                    let observed = item["startedAtMs"]
-                        .as_u64()
-                        .filter(|&v| v > 0)
-                        .unwrap_or(now_ms);
-                    if observed > 0 {
-                        item["sentAtMs"] = json!(observed);
-                    }
-                }
+                settle_item_terminal_status(
+                    item,
+                    terminal,
+                    Some(now_ms),
+                    (!skip_timestamps).then_some(now_ms),
+                    true,
+                );
             }
         }
         // MEM-001 M6：轮次收尾后对已终结 `dynamicToolCall` 移除逐字重复的 `_acpRawOutput` 与 `result.text`。
@@ -4403,6 +4429,155 @@ mod multimodal_tests {
             assert_eq!(
                 effect.changed_items.len(),
                 case.chunks.len(),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn settle_item_terminal_status_table_cases() {
+        struct Case {
+            name: &'static str,
+            item: Value,
+            terminal: &'static str,
+            completed_at_ms: Option<u64>,
+            sent_at_fallback_ms: Option<u64>,
+            skip_async_delivery: bool,
+            expected_status: &'static str,
+            expected_completed_at: Option<u64>,
+            expected_sent_at: Option<u64>,
+        }
+        let cases = [
+            Case {
+                name: "text close mode uses startedAtMs without completedAtMs",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "inProgress",
+                    "startedAtMs": 1200,
+                    "delivery": "async"
+                }),
+                terminal: "completed",
+                completed_at_ms: None,
+                sent_at_fallback_ms: Some(0),
+                skip_async_delivery: false,
+                expected_status: "completed",
+                expected_completed_at: None,
+                expected_sent_at: Some(1200),
+            },
+            Case {
+                name: "text close mode does not fabricate sentAtMs when startedAtMs missing",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "inProgress"
+                }),
+                terminal: "completed",
+                completed_at_ms: None,
+                sent_at_fallback_ms: Some(0),
+                skip_async_delivery: false,
+                expected_status: "completed",
+                expected_completed_at: None,
+                expected_sent_at: None,
+            },
+            Case {
+                name: "turn finalize falls back to now_ms when startedAtMs is zero",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "pending",
+                    "startedAtMs": 0
+                }),
+                terminal: "interrupted",
+                completed_at_ms: Some(5000),
+                sent_at_fallback_ms: Some(5000),
+                skip_async_delivery: true,
+                expected_status: "interrupted",
+                expected_completed_at: Some(5000),
+                expected_sent_at: Some(5000),
+            },
+            Case {
+                name: "turn finalize skips sentAtMs for async delivery when skip_async_delivery is true",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "inProgress",
+                    "delivery": "async",
+                    "startedAtMs": 1200
+                }),
+                terminal: "completed",
+                completed_at_ms: Some(5000),
+                sent_at_fallback_ms: Some(5000),
+                skip_async_delivery: true,
+                expected_status: "completed",
+                expected_completed_at: Some(5000),
+                expected_sent_at: None,
+            },
+            Case {
+                name: "replayed without timestamps skips sentAtMs",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "inProgress",
+                    "startedAtMs": 1200
+                }),
+                terminal: "failed",
+                completed_at_ms: Some(5000),
+                sent_at_fallback_ms: None,
+                skip_async_delivery: true,
+                expected_status: "failed",
+                expected_completed_at: Some(5000),
+                expected_sent_at: None,
+            },
+            Case {
+                name: "preserves existing completedAtMs and sentAtMs",
+                item: json!({
+                    "type": "agentMessage",
+                    "status": "inProgress",
+                    "completedAtMs": 3333,
+                    "sentAtMs": 2222,
+                    "startedAtMs": 1200
+                }),
+                terminal: "completed",
+                completed_at_ms: Some(5000),
+                sent_at_fallback_ms: Some(5000),
+                skip_async_delivery: true,
+                expected_status: "completed",
+                expected_completed_at: Some(3333),
+                expected_sent_at: Some(2222),
+            },
+            Case {
+                name: "reasoning item never writes sentAtMs",
+                item: json!({
+                    "type": "reasoning",
+                    "status": "inProgress",
+                    "startedAtMs": 1200
+                }),
+                terminal: "completed",
+                completed_at_ms: Some(5000),
+                sent_at_fallback_ms: Some(5000),
+                skip_async_delivery: true,
+                expected_status: "completed",
+                expected_completed_at: Some(5000),
+                expected_sent_at: None,
+            },
+        ];
+
+        for case in cases {
+            let mut item = case.item;
+            settle_item_terminal_status(
+                &mut item,
+                case.terminal,
+                case.completed_at_ms,
+                case.sent_at_fallback_ms,
+                case.skip_async_delivery,
+            );
+            assert_eq!(item["status"], case.expected_status, "{}", case.name);
+            assert_eq!(
+                item["completedAtMs"].as_u64(),
+                case.expected_completed_at,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                item["sentAtMs"].as_u64(),
+                case.expected_sent_at,
                 "{}",
                 case.name
             );

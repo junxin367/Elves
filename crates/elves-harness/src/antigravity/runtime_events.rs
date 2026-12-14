@@ -755,13 +755,7 @@ impl Antigravity {
                     && service.current_passive_settle_gen(&tid) == expected_settle_gen
                     && c.passive_wakeup.can_capture_idle_tail(&snap)
             }) {
-                c.passive_wakeup.last_known_tail = Some(snap.cursor());
-                c.passive_wakeup.dirty_since_sync = false;
-                c.passive_wakeup.pre_dirty_baseline = None;
-                c.passive_wakeup.allow_unbaselined_idle_capture = false;
-                c.passive_wakeup.dirty_authorization_consumed = false;
-                c.passive_wakeup.confirmed_no_transcript_on_disk = false;
-                c.passive_wakeup.last_canonical_watermark = None;
+                c.passive_wakeup.settle_tail_cursor(snap.cursor());
             }
         });
     }
@@ -1017,13 +1011,7 @@ impl Antigravity {
             let was_stop_requested = c.passive_wakeup.stop_requested;
             let turn_id = c.passive_wakeup.turn_id.clone().unwrap();
             if let Some(cursor) = settled_tail {
-                c.passive_wakeup.last_known_tail = Some(cursor);
-                c.passive_wakeup.dirty_since_sync = false;
-                c.passive_wakeup.pre_dirty_baseline = None;
-                c.passive_wakeup.allow_unbaselined_idle_capture = false;
-                c.passive_wakeup.dirty_authorization_consumed = false;
-                c.passive_wakeup.confirmed_no_transcript_on_disk = false;
-                c.passive_wakeup.last_canonical_watermark = None;
+                c.passive_wakeup.settle_tail_cursor(cursor);
             } else {
                 // 无新游标收敛（AfterStop/看门狗/断连）时，先将进入本波前的未消费基线保留到 pre_dirty_baseline，
                 // 若上一脏态工作单元已消费过旧基线/一次性许可则同步撤销并置脏，确保后续同步拒绝回填更早轮次旧 DONE。
