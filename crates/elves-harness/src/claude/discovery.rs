@@ -1338,36 +1338,19 @@ impl Claude {
             Ok(turn)
         };
         // 与 Codex/Antigravity 一致支持按 turnId 返回 scope="items"，供重试失效图片重新向内存注册。
-        if !payload["turnId"].is_null() {
-            let turn_id = payload["turnId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| error(400, "Claude 轮次标识无效"))?;
-            if !payload["itemCursor"].is_null() {
-                return Err(error(400, "Claude 消息分页游标无效"));
-            }
-            let (seq, turn) = turns_slice
-                .iter()
-                .enumerate()
-                .find(|(_, turn)| turn.borrow()["id"] == turn_id)
-                .map(|(seq, turn)| (seq, turn.borrow()))
-                .ok_or_else(|| error(404, "Claude 会话轮次不存在"))?;
-            let items = project_one(seq, turn)?["items"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            return Ok(json!({
-                "ok": true,
-                "scope": "items",
-                "threadId": id,
-                "turnId": turn_id,
-                "data": items,
-                "itemsPageComplete": true,
-                "itemsComplete": true,
-                "itemsNextCursor": Value::Null,
-                "transcriptEvents": [],
-                "backend": "claude",
-            }));
+        if let Some(response) = crate::service_history::resolve_turn_items_from_slice(
+            turns_slice,
+            id,
+            "claude",
+            payload,
+            crate::service_history::TurnItemsMessages {
+                invalid_turn_id: "Claude 轮次标识无效",
+                invalid_item_cursor: "Claude 消息分页游标无效",
+                turn_not_found: "Claude 会话轮次不存在",
+            },
+            |seq, turn| project_one(seq, turn).map(std::borrow::Cow::Owned),
+        )? {
+            return Ok(response);
         }
         let end = match &payload["cursor"] {
             Value::Null => turns_slice.len(),

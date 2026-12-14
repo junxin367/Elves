@@ -783,6 +783,105 @@ mod tests {
         assert_eq!(edits[0]["editState"], "editing");
         assert_eq!(edits[0]["originalText"], "侧边编辑草稿");
     }
+
+    #[test]
+    fn resolve_side_idempotent_receipt_respects_fingerprint_sending_and_queued_merge() {
+        let s = side();
+        let err = resolve_side_idempotent_receipt(&s, "h1", &json!({"ok": true}), "h2", true)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::ApiError>().unwrap().message,
+            "消息标识已用于其他内容"
+        );
+
+        let sending = json!({"ok": false, "deliveryState": "sending", "code": 409});
+        let err = resolve_side_idempotent_receipt(&s, "h1", &sending, "h1", true).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::ApiError>().unwrap().message,
+            "原消息送达状态待核对，不会重复发送"
+        );
+        assert_eq!(
+            resolve_side_idempotent_receipt(&s, "h1", &sending, "h1", false).unwrap(),
+            sending
+        );
+
+        let queued = json!({"ok": true, "deliveryState": "queued", "messageId": "m-1"});
+        let merged = resolve_side_idempotent_receipt(&s, "h1", &queued, "h1", true).unwrap();
+        assert_eq!(merged["deliveryState"], "queued");
+        assert_eq!(merged["messageId"], "m-1");
+        assert!(merged["queuedMessages"].is_array());
+
+        let accepted = json!({"ok": true, "deliveryState": "accepted"});
+        assert_eq!(
+            resolve_side_idempotent_receipt(&s, "h1", &accepted, "h1", true).unwrap(),
+            accepted
+        );
+    }
+
+    #[test]
+    fn commit_side_queue_enqueue_handles_wait_ready_paused_gates_and_fallback_fields() {
+        let make_msg = |id: &str, prompt: &str| Queued {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": prompt}),
+            created_at: 1,
+            device_id: "d".into(),
+            key_id: "k".into(),
+            state: "queued".into(),
+            manual_paused: false,
+            request_id: None,
+        };
+        let mut s = side();
+        let resp = commit_side_queue_enqueue(
+            &mut s,
+            "side",
+            make_msg("m-wait", "first"),
+            SideQueueEnqueueOptions {
+                client: "c-1",
+                fingerprint: "fp-1".into(),
+                wait_gate: Some((Some("turn-1".into()), true)),
+                steering_fallback_reason: None,
+            },
+        );
+        assert_eq!(s.queue_revision, 2);
+        assert_eq!(s.queue.queue_gates["side"].kind, "compaction");
+        assert_eq!(s.queue.queue_gates["side"].phase, "waiting");
+        assert!(resp.get("steeringFallback").is_none());
+        assert_eq!(s.sent["c-1"].0, "fp-1");
+
+        // 无活跃轮次与压缩时，非 paused 门禁重置为 ready，并写入 steeringFallback 字段。
+        let resp2 = commit_side_queue_enqueue(
+            &mut s,
+            "side",
+            make_msg("m-ready", "second"),
+            SideQueueEnqueueOptions {
+                client: "c-2",
+                fingerprint: "fp-2".into(),
+                wait_gate: None,
+                steering_fallback_reason: Some("pending_requests"),
+            },
+        );
+        assert_eq!(s.queue.queue_gates["side"].phase, "ready");
+        assert_eq!(s.queue.queue_gates["side"].turn_id, None);
+        assert_eq!(resp2["steeringFallback"], true);
+        assert_eq!(resp2["steeringFallbackReason"], "pending_requests");
+
+        // 已处于 paused 的门禁在 wait_gate=None 时必须保持 paused。
+        s.queue.pause_queue("side", "kept-paused");
+        commit_side_queue_enqueue(
+            &mut s,
+            "side",
+            make_msg("m-keep-paused", "third"),
+            SideQueueEnqueueOptions {
+                client: "c-3",
+                fingerprint: "fp-3".into(),
+                wait_gate: None,
+                steering_fallback_reason: Some("pending_requests"),
+            },
+        );
+        assert_eq!(s.queue.queue_gates["side"].phase, "paused");
+        assert_eq!(s.queue.queue_gates["side"].reason, "kept-paused");
+    }
 }
 
 #[derive(Default)]
@@ -2368,20 +2467,7 @@ impl CodexHarness {
             ));
         }
         if let Some((hash, result)) = side.sent.get(client) {
-            if hash != &fingerprint {
-                return Err(error(409, "消息标识已用于其他内容"));
-            }
-            if result["deliveryState"] == "sending" {
-                return Err(error(409, "原消息送达状态待核对，不会重复发送"));
-            }
-            if result["deliveryState"] == "queued" {
-                let mut response = side.queue_snapshot();
-                for (key, value) in result.as_object().into_iter().flatten() {
-                    response[key] = value.clone();
-                }
-                return Ok(response);
-            }
-            return Ok(result.clone());
+            return resolve_side_idempotent_receipt(side, hash, result, &fingerprint, true);
         }
         if side.sent.len() >= 4096 {
             return Err(error(429, "临时侧边会话消息已达上限，请新建侧边会话"));
@@ -2416,34 +2502,17 @@ impl CodexHarness {
                 ));
             }
             let response = permit.commit(|| {
-                let queue = side.queue.queues.entry(id.to_owned()).or_default();
-                let insert_idx = crate::queue_input::insert_index_for_anchors(
-                    queue,
-                    &message.payload,
-                    |q| {
-                        !matches!(
-                            q.state.as_str(),
-                            "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                        )
+                Ok(commit_side_queue_enqueue(
+                    side,
+                    id,
+                    message,
+                    SideQueueEnqueueOptions {
+                        client,
+                        fingerprint,
+                        wait_gate: Some((anchor, compaction.is_some())),
+                        steering_fallback_reason,
                     },
-                    |q| q.id.as_str(),
-                );
-                queue.insert(insert_idx, message.clone());
-                side.queue.wait_queue(id, anchor, compaction.is_some());
-                side.queue_revision += 1;
-                let mut receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
-                    "clientUserMessageId":client,"deliveryState":"queued","confirmed":true});
-                if let Some(reason) = steering_fallback_reason {
-                    receipt["steeringFallback"] = json!(true);
-                    receipt["steeringFallbackReason"] = json!(reason);
-                }
-                let mut response = side.queue_snapshot();
-                for (key, value) in receipt.as_object().unwrap() {
-                    response[key] = value.clone();
-                }
-                // 回执只保存消息身份；队列图片和完整快照仅保留一份，避免每次入队重复缓存整条队列。
-                side.sent.insert(client.to_owned(), (fingerprint, receipt));
-                Ok(response)
+                ))
             })?;
             projection.side_changed(id);
             return Ok(response);
@@ -2509,17 +2578,13 @@ impl CodexHarness {
                     && result["deliveryState"] == "sending"
                     && hash == &fingerprint;
                 if !is_own_placeholder {
-                    if hash != &fingerprint {
-                        return Err(error(409, "消息标识已用于其他内容"));
-                    }
-                    if result["deliveryState"] == "queued" {
-                        let mut response = side.queue_snapshot();
-                        for (key, value) in result.as_object().into_iter().flatten() {
-                            response[key] = value.clone();
-                        }
-                        return Ok(response);
-                    }
-                    return Ok(result.clone());
+                    return resolve_side_idempotent_receipt(
+                        side,
+                        hash,
+                        result,
+                        &fingerprint,
+                        false,
+                    );
                 }
             }
             if !side.sent.contains_key(client) && side.sent.len() >= 4096 {
@@ -2552,42 +2617,18 @@ impl CodexHarness {
                 ));
             }
             let response = permit.commit(|| {
-                let queue = side.queue.queues.entry(id.to_owned()).or_default();
-                let insert_idx = crate::queue_input::insert_index_for_anchors(
-                    queue,
-                    &message.payload,
-                    |q| {
-                        !matches!(
-                            q.state.as_str(),
-                            "sending" | "unknown" | "direct-sending" | "direct-unknown"
-                        )
+                Ok(commit_side_queue_enqueue(
+                    side,
+                    id,
+                    message,
+                    SideQueueEnqueueOptions {
+                        client,
+                        fingerprint,
+                        wait_gate: (live_active.is_some() || live_compaction.is_some())
+                            .then_some((anchor, live_compaction.is_some())),
+                        steering_fallback_reason: Some(reason),
                     },
-                    |q| q.id.as_str(),
-                );
-                queue.insert(insert_idx, message.clone());
-                if live_active.is_some() || live_compaction.is_some() {
-                    side.queue.wait_queue(id, anchor, live_compaction.is_some());
-                } else {
-                    // 无活跃轮次且无压缩、仅因待处理审批/问答降级入队：避免写入 turn_id=None 的 waiting 门禁导致永不推进；
-                    // 保持非 paused 门禁为 ready，待审批/问答结束后由 dispatch_side_queued 正常自动续发。
-                    let gate = side.queue.queue_gates.entry(id.to_owned()).or_default();
-                    if gate.phase != "paused" {
-                        gate.kind = "turn".into();
-                        gate.turn_id = None;
-                        gate.phase = "ready".into();
-                        gate.reason.clear();
-                    }
-                }
-                side.queue_revision += 1;
-                let receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
-                    "clientUserMessageId":client,"deliveryState":"queued","confirmed":true,
-                    "steeringFallback":true,"steeringFallbackReason":reason});
-                let mut response = side.queue_snapshot();
-                for (key, value) in receipt.as_object().unwrap() {
-                    response[key] = value.clone();
-                }
-                side.sent.insert(client.to_owned(), (fingerprint, receipt));
-                Ok(response)
+                ))
             })?;
             projection.side_changed(id);
             Ok(response)
@@ -3122,4 +3163,85 @@ enum SideSteerRequestPolicy {
     FallbackOnRestricted,
     RejectOnRestricted,
     AllowPendingRequests,
+}
+
+fn resolve_side_idempotent_receipt(
+    side: &SideThread,
+    hash: &str,
+    result: &Value,
+    fingerprint: &str,
+    reject_sending: bool,
+) -> anyhow::Result<Value> {
+    if hash != fingerprint {
+        return Err(error(409, "消息标识已用于其他内容"));
+    }
+    if reject_sending && result["deliveryState"] == "sending" {
+        return Err(error(409, "原消息送达状态待核对，不会重复发送"));
+    }
+    if result["deliveryState"] == "queued" {
+        let mut response = side.queue_snapshot();
+        for (key, value) in result.as_object().into_iter().flatten() {
+            response[key] = value.clone();
+        }
+        return Ok(response);
+    }
+    Ok(result.clone())
+}
+
+struct SideQueueEnqueueOptions<'a> {
+    client: &'a str,
+    fingerprint: String,
+    /// `Some((anchor, compacting))` 时写入等待门禁；`None` 时表示无活跃轮次与压缩，将非 paused 门禁保持为 ready。
+    wait_gate: Option<(Option<String>, bool)>,
+    steering_fallback_reason: Option<&'static str>,
+}
+
+fn commit_side_queue_enqueue(
+    side: &mut SideThread,
+    id: &str,
+    message: Queued,
+    options: SideQueueEnqueueOptions<'_>,
+) -> Value {
+    let message_id = message.id.clone();
+    let queue = side.queue.queues.entry(id.to_owned()).or_default();
+    let insert_idx = crate::queue_input::insert_index_for_anchors(
+        queue,
+        &message.payload,
+        |q| {
+            !matches!(
+                q.state.as_str(),
+                "sending" | "unknown" | "direct-sending" | "direct-unknown"
+            )
+        },
+        |q| q.id.as_str(),
+    );
+    queue.insert(insert_idx, message);
+    if let Some((anchor, compacting)) = options.wait_gate {
+        side.queue.wait_queue(id, anchor, compacting);
+    } else {
+        // 无活跃轮次且无压缩、仅因待处理审批/问答降级入队：避免写入 turn_id=None 的 waiting 门禁导致永不推进；
+        // 保持非 paused 门禁为 ready，待审批/问答结束后由 dispatch_side_queued 正常自动续发。
+        let gate = side.queue.queue_gates.entry(id.to_owned()).or_default();
+        if gate.phase != "paused" {
+            gate.kind = "turn".into();
+            gate.turn_id = None;
+            gate.phase = "ready".into();
+            gate.reason.clear();
+        }
+    }
+    side.queue_revision += 1;
+    let mut receipt = json!({"ok":true,"threadId":id,"messageId":message_id,
+        "clientUserMessageId":options.client,"deliveryState":"queued","confirmed":true});
+    if let Some(reason) = options.steering_fallback_reason {
+        receipt["steeringFallback"] = json!(true);
+        receipt["steeringFallbackReason"] = json!(reason);
+    }
+    let mut response = side.queue_snapshot();
+    for (key, value) in receipt.as_object().unwrap() {
+        response[key] = value.clone();
+    }
+    // 回执只保存消息身份；队列图片和完整快照仅保留一份，避免每次入队重复缓存整条队列。
+    side.sent
+        .insert(options.client.to_owned(), (options.fingerprint, receipt));
+    response
 }

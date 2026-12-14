@@ -1,4 +1,4 @@
-# ARCH-R42：Codex 直发 / 直发引导结果提交事务唯一实现位于 crates/elves-harness/src/codex/commands.rs。
+# ARCH-R42：Codex 直发 / 直发引导结果与队列派发结果提交事务唯一实现位于 crates/elves-harness/src/codex/commands.rs。
 id: rust-lock-codex-commands
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(apply_direct_dispatch_commit)$
+    regex: ^(apply_direct_dispatch_commit|commit_queued_dispatch_outcome)$

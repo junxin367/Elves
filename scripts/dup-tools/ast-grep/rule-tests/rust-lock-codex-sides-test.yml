@@ -1,0 +1,8 @@
+id: rust-lock-codex-sides
+valid:
+  - 'fn check(side: &SideThread, result: &Value) -> anyhow::Result<Value> { resolve_side_idempotent_receipt(side, "h", result, "h", true) }'
+  - 'fn enqueue(side: &mut SideThread, id: &str, msg: Queued, opts: SideQueueEnqueueOptions) -> Value { commit_side_queue_enqueue(side, id, msg, opts) }'
+  - 'fn resolve_side_idempotent_receipt_for_test() {}'
+invalid:
+  - 'fn resolve_side_idempotent_receipt(side: &SideThread, hash: &str, result: &Value, fingerprint: &str, reject_sending: bool) -> anyhow::Result<Value> { Ok(Value::Null) }'
+  - 'fn commit_side_queue_enqueue(side: &mut SideThread, id: &str, message: Queued, options: SideQueueEnqueueOptions) -> Value { Value::Null }'

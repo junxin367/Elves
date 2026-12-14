@@ -1,6 +1,8 @@
 id: rust-lock-codex-commands
 valid:
   - 'fn finish(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Option<Value>>) { apply_direct_dispatch_commit(data, id, message, result, true, None); }'
+  - 'fn finish_queued(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Value>) { commands::commit_queued_dispatch_outcome(data, id, message, result, "reason"); }'
   - 'fn apply_direct_dispatch_commit_for_test() {}'
 invalid:
   - 'fn apply_direct_dispatch_commit(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Option<Value>>, attempted: bool, deferred_anchor: Option<(Option<String>, bool)>) {}'
+  - 'pub(super) fn commit_queued_dispatch_outcome(data: &mut Data, id: &str, message: &Queued, result: &anyhow::Result<Value>, pause_reason: &str) {}'

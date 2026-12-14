@@ -3239,31 +3239,19 @@ impl Antigravity {
         }
 
         // 与主会话一致支持按 turnId 返回 scope="items"，使子智能体正文内失效图片可重试重新注册。
-        if !payload["turnId"].is_null() {
-            let turn_id = payload["turnId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| error(400, "Antigravity 子代理轮次标识无效"))?;
-            if !payload["itemCursor"].is_null() {
-                return Err(error(400, "Antigravity 子代理消息分页游标无效"));
-            }
-            let turn = turns
-                .into_iter()
-                .find(|turn| turn["id"] == turn_id)
-                .ok_or_else(|| error(404, "Antigravity 子代理轮次不存在"))?;
-            let items = turn["items"].as_array().cloned().unwrap_or_default();
-            return Ok(json!({
-                "ok": true,
-                "scope": "items",
-                "threadId": child,
-                "turnId": turn_id,
-                "data": items,
-                "itemsPageComplete": true,
-                "itemsComplete": true,
-                "itemsNextCursor": Value::Null,
-                "transcriptEvents": [],
-                "backend": "antigravity",
-            }));
+        if let Some(response) = crate::service_history::resolve_turn_items_from_slice(
+            &turns,
+            child,
+            "antigravity",
+            payload,
+            crate::service_history::TurnItemsMessages {
+                invalid_turn_id: "Antigravity 子代理轮次标识无效",
+                invalid_item_cursor: "Antigravity 子代理消息分页游标无效",
+                turn_not_found: "Antigravity 子代理轮次不存在",
+            },
+            |_, turn| Ok(std::borrow::Cow::Borrowed(turn)),
+        )? {
+            return Ok(response);
         }
 
         let end = match &payload["cursor"] {
@@ -3292,28 +3280,10 @@ impl Antigravity {
     pub(crate) async fn subagent_models(&self, child: &str) -> anyhow::Result<Value> {
         // 子代理详情只读：复用本地转录提取的模型元数据，绝不为查看记录启动 ACP。
         let detail = self.subagent_detail_impl(child, None).await?;
-        let thread = &detail["thread"];
-        let data: Vec<Value> = thread["model"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(|m| {
-                json!({
-                    "id": m,
-                    "model": m,
-                    "displayName": m,
-                    "supportedReasoningEfforts": [],
-                })
-            })
-            .into_iter()
-            .collect();
-        Ok(json!({
-            "ok": true,
-            "backend": "antigravity",
-            "readOnly": true,
-            "data": data,
-            "defaultModel": thread["model"],
-            "defaultReasoningEffort": thread["reasoningEffort"],
-        }))
+        Ok(crate::service_history::build_subagent_models_response(
+            &detail["thread"],
+            "antigravity",
+        ))
     }
 }
 

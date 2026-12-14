@@ -1184,7 +1184,9 @@ impl CodexHarness {
             match native_execution(&thread) {
                 NativeExecution::Running => {
                     // 等待审批或用户输入的轮次交接后无法再响应（重新接上时协议不会补发请求），单独标记。
-                    let kind = if waiting_on_user(&thread["status"]) {
+                    let kind = if crate::service_history::status_has_waiting_active_flags(
+                        &thread["status"],
+                    ) {
                         "turn_waiting"
                     } else {
                         "turn_active"
@@ -2055,34 +2057,13 @@ impl CodexHarness {
         {
             self.accept_queued_conversation_naming(&message.payload, response, authorization);
         }
+        let pause_reason = if message.compact {
+            "压缩未确认完成，后续操作已暂停；请核对后手动重试"
+        } else {
+            "队列消息派发失败或结果待核对，后续操作已暂停；请核对后手动重试"
+        };
         self.store.lock().await.commit(|data| {
-            match &result {
-                Ok(response) => {
-                    data.record_sent_and_remove_queued(id, &message, response.clone());
-                }
-                Err(error) => {
-                    if let Some(queued) = data
-                        .queues
-                        .get_mut(id)
-                        .and_then(|q| q.iter_mut().find(|q| q.id == message.id))
-                    {
-                        queued.state = if crate::service_transport::is_confirmed_not_sent(error) {
-                            "paused"
-                        } else {
-                            "unknown"
-                        }
-                        .into();
-                        queued.manual_paused = false;
-                    }
-                    // 任何队列消息派发失败或结果未知时均暂停后续队列，不能让后续排队消息越过出错项继续发出。
-                    let pause_reason = if message.compact {
-                        "压缩未确认完成，后续操作已暂停；请核对后手动重试"
-                    } else {
-                        "队列消息派发失败或结果待核对，后续操作已暂停；请核对后手动重试"
-                    };
-                    data.pause_queue(id, pause_reason);
-                }
-            }
+            commands::commit_queued_dispatch_outcome(data, id, message, &result, pause_reason);
             Ok(())
         })?;
         self.queue_changed(id).await;
@@ -2165,11 +2146,12 @@ fn server_thread_blockers(
         let id = thread["id"].as_str().unwrap_or_default();
         match native_execution(thread) {
             NativeExecution::Running => {
-                let kind = if waiting_on_user(&thread["status"]) {
-                    "turn_waiting"
-                } else {
-                    "turn_active"
-                };
+                let kind =
+                    if crate::service_history::status_has_waiting_active_flags(&thread["status"]) {
+                        "turn_waiting"
+                    } else {
+                        "turn_active"
+                    };
                 blockers.push(json!({"kind":kind,"threadId":id,"status":thread["status"],
                     "name":thread["name"],"transport":"private_server"}));
             }
@@ -2323,14 +2305,6 @@ impl ShutdownPlan {
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
-}
-
-fn waiting_on_user(status: &Value) -> bool {
-    status["activeFlags"].as_array().is_some_and(|flags| {
-        flags
-            .iter()
-            .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
-    })
 }
 
 /// 把 release_blockers 的单条原因转成面向用户的中文说明，供托盘退出弹窗和安装器日志逐行展示。

@@ -114,13 +114,7 @@ fn attention(item: &Value) -> Option<u8> {
         || status(item) == Some("waiting")
         || side["waiting"] == true
         || item["requests"].as_array().is_some_and(|r| !r.is_empty())
-        || item["status"]["activeFlags"]
-            .as_array()
-            .is_some_and(|flags| {
-                flags
-                    .iter()
-                    .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
-            })
+        || crate::service_history::status_has_waiting_active_flags(&item["status"])
     {
         Some(0)
     } else if own == Some("unread") || item["hasUnreadTurn"] == true || side["unread"] == true {

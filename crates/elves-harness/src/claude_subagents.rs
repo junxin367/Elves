@@ -258,31 +258,19 @@ impl Claude {
             );
         }
         // 与主会话一致支持按 turnId 返回 scope="items"，使子代理正文内失效图片可单轮重试恢复。
-        if !payload["turnId"].is_null() {
-            let turn_id = payload["turnId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| error(400, "Claude 子代理轮次标识无效"))?;
-            if !payload["itemCursor"].is_null() {
-                return Err(error(400, "Claude 子代理消息分页游标无效"));
-            }
-            let turn = turns
-                .into_iter()
-                .find(|turn| turn["id"] == turn_id)
-                .ok_or_else(|| error(404, "Claude 子代理轮次不存在"))?;
-            let items = turn["items"].as_array().cloned().unwrap_or_default();
-            return Ok(json!({
-                "ok": true,
-                "scope": "items",
-                "threadId": child,
-                "turnId": turn_id,
-                "data": items,
-                "itemsPageComplete": true,
-                "itemsComplete": true,
-                "itemsNextCursor": Value::Null,
-                "transcriptEvents": [],
-                "backend": "claude",
-            }));
+        if let Some(response) = crate::service_history::resolve_turn_items_from_slice(
+            &turns,
+            child,
+            "claude",
+            payload,
+            crate::service_history::TurnItemsMessages {
+                invalid_turn_id: "Claude 子代理轮次标识无效",
+                invalid_item_cursor: "Claude 子代理消息分页游标无效",
+                turn_not_found: "Claude 子代理轮次不存在",
+            },
+            |_, turn| Ok(std::borrow::Cow::Borrowed(turn)),
+        )? {
+            return Ok(response);
         }
         let end = match &payload["cursor"] {
             Value::Null => turns.len(),
@@ -310,14 +298,10 @@ impl Claude {
     ) -> anyhow::Result<Value> {
         // 子代理详情为只读；读取模型名复用详情元数据，不为查看记录启动 CLI、Hooks 或 MCP。
         let detail = self.subagent_detail(child).await?;
-        let thread = &detail["thread"];
-        let data: Vec<_> = thread["model"].as_str().filter(|model| !model.is_empty())
-            .map(|model| json!({"id":model,"model":model,"displayName":model,"supportedReasoningEfforts":[]}))
-            .into_iter().collect();
-        Ok(
-            json!({"ok":true,"backend":"claude","readOnly":true,"data":data,
-            "defaultModel":thread["model"],"defaultReasoningEffort":thread["reasoningEffort"]}),
-        )
+        Ok(crate::service_history::build_subagent_models_response(
+            &detail["thread"],
+            "claude",
+        ))
     }
 }
 

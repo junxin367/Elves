@@ -394,12 +394,7 @@ impl Projection {
     /// OPT-003：判断快照 `status` 是否处于审批或问答等待态（兼容重连/重启后内存请求表清空但原生 `activeFlags` 仍保留等待态的场景）。
     pub(super) fn status_waiting_interaction(status: &Value) -> bool {
         let kind = status.as_str().or_else(|| status["type"].as_str());
-        kind == Some("waiting")
-            || status["activeFlags"].as_array().is_some_and(|flags| {
-                flags
-                    .iter()
-                    .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
-            })
+        kind == Some("waiting") || crate::service_history::status_has_waiting_active_flags(status)
     }
 
     /// OPT-003：综合内存实时请求与快照 `status.activeFlags` 判断会话是否存在待处理审批或问答。
@@ -468,13 +463,7 @@ impl Projection {
             .as_array()
             .is_some_and(|requests| !requests.is_empty())
             || status == Some("waiting")
-            || thread["status"]["activeFlags"]
-                .as_array()
-                .is_some_and(|flags| {
-                    flags
-                        .iter()
-                        .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
-                });
+            || crate::service_history::status_has_waiting_active_flags(&thread["status"]);
         let failed = matches!(
             thread["lastTurnOutcome"]["kind"].as_str(),
             Some("failed" | "rateLimit")

@@ -1,8 +1,8 @@
-# ARCH-R41：HTTP 4xx/5xx 状态码 JSON 值解析唯一实现位于 crates/elves-harness/src/service_history.rs。
+# ARCH-R41 / ARCH-R42：HTTP 状态码解析、等待态 activeFlags 判定、切片单轮项定位与子代理模型响应唯一实现位于 crates/elves-harness/src/service_history.rs。
 id: rust-lock-service-history
 language: Rust
 severity: error
-message: 这个函数已合并为唯一实现（crates/elves-harness/src/service_history.rs），不得在此重新定义，请调用 service_history::parse_http_status_value。
+message: 这个函数已合并为唯一实现（crates/elves-harness/src/service_history.rs），不得在此重新定义，请调用 service_history 中的函数。
 note: |
   唯一实现位置见 docs/agent-rules/duplicate-code.md「唯一实现归属表」。
   确实需要不同行为时，给唯一实现加参数，不要另写一份同名副本。
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(parse_http_status_value)$
+    regex: ^(parse_http_status_value|status_has_waiting_active_flags|waiting_on_user|resolve_turn_items_from_slice|build_subagent_models_response)$

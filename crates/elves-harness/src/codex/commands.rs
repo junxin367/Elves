@@ -799,6 +799,67 @@ mod timing_tests {
             vec![("m-unknown", "direct-unknown")]
         );
     }
+
+    #[test]
+    fn commit_queued_dispatch_outcome_records_sent_hash_and_pauses_with_given_reason() {
+        let new_item = |id: &str, prompt: &str, client: &str| Queued {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": prompt, "clientUserMessageId": client}),
+            created_at: 1,
+            device_id: "d".into(),
+            key_id: "k".into(),
+            state: "sending".into(),
+            manual_paused: true,
+            request_id: None,
+        };
+        let mut data = Data::default();
+        let ok_msg = new_item("m-ok", "hello", "c-ok");
+        let paused_msg = new_item("m-paused", "not-sent", "c-p");
+        let unknown_msg = new_item("m-unk", "dropped", "c-u");
+        data.queues.insert(
+            "t1".into(),
+            vec![ok_msg.clone(), paused_msg.clone(), unknown_msg.clone()],
+        );
+
+        let resp = json!({"ok": true, "turnId": "turn-1"});
+        commit_queued_dispatch_outcome(&mut data, "t1", &ok_msg, &Ok(resp.clone()), "unused");
+        let key = sent_key("t1", &ok_msg.payload);
+        assert_eq!(data.sent.get(&key), Some(&resp));
+        assert_eq!(
+            data.sent_hashes.get(&key).map(String::as_str),
+            Some(payload_hash(&ok_msg.payload).as_str())
+        );
+        assert!(data.queues["t1"].iter().all(|q| q.id != "m-ok"));
+
+        commit_queued_dispatch_outcome(
+            &mut data,
+            "t1",
+            &paused_msg,
+            &Err(crate::ApiError::new(409, "rejected").into()),
+            "原因-明确未发",
+        );
+        let p = data.queues["t1"]
+            .iter()
+            .find(|q| q.id == "m-paused")
+            .unwrap();
+        assert_eq!(p.state, "paused");
+        assert!(!p.manual_paused);
+        assert_eq!(data.queue_gates["t1"].phase, "paused");
+        assert_eq!(data.queue_gates["t1"].reason, "原因-明确未发");
+
+        commit_queued_dispatch_outcome(
+            &mut data,
+            "t1",
+            &unknown_msg,
+            &Err(anyhow::anyhow!("eof after write")),
+            "原因-结果未知",
+        );
+        let u = data.queues["t1"].iter().find(|q| q.id == "m-unk").unwrap();
+        assert_eq!(u.state, "unknown");
+        assert!(!u.manual_paused);
+        assert_eq!(data.queue_gates["t1"].reason, "原因-结果未知");
+    }
 }
 
 impl CodexHarness {
@@ -1489,31 +1550,13 @@ impl CodexHarness {
         })?;
         let result = self.steer(id, input, &message.payload, authorization).await;
         self.store.lock().await.commit(|data| {
-            match &result {
-                Ok(response) => {
-                    if let Some(queue) = data.queues.get_mut(id) {
-                        queue.retain(|q| q.id != message_id);
-                    }
-                    data.sent
-                        .insert(sent_key(id, &message.payload), response.clone());
-                }
-                Err(failure) => {
-                    // 架构收敛（R3-4）：使用统一明确未发送判定，避免通道满/参数拒绝等未发出错误误入 unknown 锁死队列。
-                    let not_sent = crate::service_transport::is_confirmed_not_sent(failure);
-                    if let Some(queued) = data
-                        .queues
-                        .get_mut(id)
-                        .and_then(|queue| queue.iter_mut().find(|q| q.id == message_id))
-                    {
-                        queued.state = if not_sent { "paused" } else { "unknown" }.into();
-                        queued.manual_paused = false;
-                    }
-                    data.pause_queue(
-                        id,
-                        "队列消息引导失败或结果待核对，后续操作已暂停；请核对后手动重试",
-                    );
-                }
-            }
+            commit_queued_dispatch_outcome(
+                data,
+                id,
+                &message,
+                &result,
+                "队列消息引导失败或结果待核对，后续操作已暂停；请核对后手动重试",
+            );
             Ok(())
         })?;
         self.queue_changed(id).await;
@@ -3113,6 +3156,37 @@ fn apply_direct_dispatch_commit(
                     queued.state = "direct-unknown".into();
                 }
             }
+        }
+    }
+}
+
+/// 提交 Codex 队列消息的派发或引导结果：
+/// 成功时统一写入 `sent` 回执与 `sent_hashes` 内容哈希并移出队列；
+/// 失败时按明确未送达判定置为 `paused` 或 `unknown`，并按给定原因暂停后续队列。
+pub(super) fn commit_queued_dispatch_outcome(
+    data: &mut Data,
+    id: &str,
+    message: &Queued,
+    result: &anyhow::Result<Value>,
+    pause_reason: &str,
+) {
+    match result {
+        Ok(response) => {
+            data.record_sent_and_remove_queued(id, message, response.clone());
+        }
+        Err(failure) => {
+            // 架构收敛（R3-4）：使用统一明确未发送判定，避免通道满/参数拒绝等未发出错误误入 unknown 锁死队列。
+            let not_sent = crate::service_transport::is_confirmed_not_sent(failure);
+            if let Some(queued) = data
+                .queues
+                .get_mut(id)
+                .and_then(|queue| queue.iter_mut().find(|q| q.id == message.id))
+            {
+                queued.state = if not_sent { "paused" } else { "unknown" }.into();
+                queued.manual_paused = false;
+            }
+            // 任何队列消息派发失败或结果未知时均暂停后续队列，不能让后续排队消息越过出错项继续发出。
+            data.pause_queue(id, pause_reason);
         }
     }
 }

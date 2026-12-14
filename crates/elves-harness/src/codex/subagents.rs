@@ -697,8 +697,8 @@ impl CodexHarness {
                 .or_else(|| ThreadRef::new(&raw).latest_turn_raw())
                 .unwrap_or(&Value::Null);
             let status = raw["status"].as_str().or_else(|| raw["status"]["type"].as_str()).unwrap_or("");
-            let waiting = status == "waiting" || raw["status"]["activeFlags"].as_array()
-                .is_some_and(|flags| flags.iter().any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput"));
+            let waiting = status == "waiting"
+                || crate::service_history::status_has_waiting_active_flags(&raw["status"]);
             let terminal = matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted" | "cancelled" | "canceled"));
             let state = if ThreadRef::new(&raw).is_unavailable() && !terminal { "unknown" }
                 else if waiting { "waiting" } else if status == "active" || turn["status"] == "inProgress" { "active" }

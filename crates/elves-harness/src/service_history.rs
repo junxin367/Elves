@@ -470,6 +470,15 @@ pub(crate) fn waiting_active_flags_from_requests(requests: &[Value]) -> Vec<&'st
     flags
 }
 
+/// 判断原生 `status.activeFlags` 是否包含等待审批（`waitingOnApproval`）或等待用户输入（`waitingOnUserInput`）标记。
+pub(crate) fn status_has_waiting_active_flags(status: &Value) -> bool {
+    status["activeFlags"].as_array().is_some_and(|flags| {
+        flags
+            .iter()
+            .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
+    })
+}
+
 fn is_streaming_item(item: ItemRef<'_>) -> bool {
     matches!(
         item.status_str(),
@@ -618,6 +627,85 @@ pub fn parse_history_page_limit(
         },
         _ => Err("历史分页条数无效"),
     }
+}
+
+pub(crate) struct TurnItemsMessages {
+    pub(crate) invalid_turn_id: &'static str,
+    pub(crate) invalid_item_cursor: &'static str,
+    pub(crate) turn_not_found: &'static str,
+}
+
+/// 按 `payload["turnId"]` 从内存轮次切片定位单轮并构造 `scope = "items"` 响应，
+/// 使主会话与子代理正文内失效图片可单轮重试恢复。
+/// 若 `payload["turnId"]` 为 null 则返回 `Ok(None)`，由调用方继续常规历史分页；
+/// 命中轮次通过 `project_turn` 惰性投影，不按后端名分支。
+pub(crate) fn resolve_turn_items_from_slice<'a, T, F>(
+    turns: &'a [T],
+    thread_id: &str,
+    backend: &str,
+    payload: &Value,
+    messages: TurnItemsMessages,
+    project_turn: F,
+) -> anyhow::Result<Option<Value>>
+where
+    T: std::borrow::Borrow<Value>,
+    F: FnOnce(usize, &'a Value) -> anyhow::Result<std::borrow::Cow<'a, Value>>,
+{
+    if payload["turnId"].is_null() {
+        return Ok(None);
+    }
+    let turn_id = payload["turnId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| crate::api_error::ApiError::new(400, messages.invalid_turn_id))?;
+    if !payload["itemCursor"].is_null() {
+        return Err(crate::api_error::ApiError::new(400, messages.invalid_item_cursor).into());
+    }
+    let (seq, turn) = turns
+        .iter()
+        .enumerate()
+        .find(|(_, turn)| turn.borrow()["id"] == turn_id)
+        .map(|(seq, turn)| (seq, turn.borrow()))
+        .ok_or_else(|| crate::api_error::ApiError::new(404, messages.turn_not_found))?;
+    let projected = project_turn(seq, turn)?;
+    let items = projected["items"].as_array().cloned().unwrap_or_default();
+    Ok(Some(json!({
+        "ok": true,
+        "scope": "items",
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "data": items,
+        "itemsPageComplete": true,
+        "itemsComplete": true,
+        "itemsNextCursor": Value::Null,
+        "transcriptEvents": [],
+        "backend": backend,
+    })))
+}
+
+/// 构造只读子代理模型列表响应：从 `thread["model"]` 提取非空模型元数据，不触发 CLI/ACP 启动。
+pub(crate) fn build_subagent_models_response(thread: &Value, backend: &str) -> Value {
+    let data: Vec<Value> = thread["model"]
+        .as_str()
+        .filter(|model| !model.is_empty())
+        .map(|model| {
+            json!({
+                "id": model,
+                "model": model,
+                "displayName": model,
+                "supportedReasoningEfforts": [],
+            })
+        })
+        .into_iter()
+        .collect();
+    json!({
+        "ok": true,
+        "backend": backend,
+        "readOnly": true,
+        "data": data,
+        "defaultModel": thread["model"],
+        "defaultReasoningEffort": thread["reasoningEffort"],
+    })
 }
 
 fn is_terminal_lifecycle_status(status: Option<&str>) -> bool {
@@ -1652,5 +1740,137 @@ mod tests {
             None,
             "missing JSON pointer value should return None"
         );
+    }
+
+    #[test]
+    fn status_has_waiting_active_flags_detects_only_waiting_flags() {
+        for (status, expected) in [
+            (json!({"activeFlags": ["waitingOnApproval"]}), true),
+            (json!({"activeFlags": ["waitingOnUserInput"]}), true),
+            (json!({"activeFlags": ["other", "waitingOnApproval"]}), true),
+            (json!({"activeFlags": ["running"]}), false),
+            (json!({"activeFlags": []}), false),
+            (json!({"activeFlags": "waitingOnApproval"}), false),
+            (json!({"type": "waiting"}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(status_has_waiting_active_flags(&status), expected);
+        }
+    }
+
+    #[test]
+    fn resolve_turn_items_from_slice_validates_and_projects_lazily() {
+        let turns = vec![
+            json!({"id": "t-0", "items": [{"type": "userMessage", "text": "a"}]}),
+            json!({"id": "t-1", "items": [{"type": "agentMessage", "text": "b"}]}),
+        ];
+        let msgs = || TurnItemsMessages {
+            invalid_turn_id: "bad-turn",
+            invalid_item_cursor: "bad-cursor",
+            turn_not_found: "missing-turn",
+        };
+        assert_eq!(
+            resolve_turn_items_from_slice(&turns, "th-1", "claude", &json!({}), msgs(), |_, _| {
+                unreachable!("null turnId must not project")
+            })
+            .unwrap(),
+            None
+        );
+        for (payload, expected_status, expected_msg) in [
+            (json!({"turnId": ""}), 400u16, "bad-turn"),
+            (json!({"turnId": 123}), 400, "bad-turn"),
+            (
+                json!({"turnId": "t-1", "itemCursor": "0"}),
+                400,
+                "bad-cursor",
+            ),
+            (json!({"turnId": "t-9"}), 404, "missing-turn"),
+        ] {
+            let err = resolve_turn_items_from_slice(
+                &turns,
+                "th-1",
+                "antigravity",
+                &payload,
+                msgs(),
+                |_, _| unreachable!("error path must not project"),
+            )
+            .unwrap_err();
+            let api = err.downcast_ref::<crate::api_error::ApiError>().unwrap();
+            assert_eq!(api.status_code(), expected_status);
+            assert_eq!(api.message, expected_msg);
+        }
+        let mut projected_seq = None;
+        let out = resolve_turn_items_from_slice(
+            &turns,
+            "th-1",
+            "claude",
+            &json!({"turnId": "t-1"}),
+            msgs(),
+            |seq, turn| {
+                projected_seq = Some(seq);
+                let mut cloned = turn.clone();
+                cloned["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type": "projected"}));
+                Ok(std::borrow::Cow::Owned(cloned))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(projected_seq, Some(1));
+        assert_eq!(
+            out,
+            json!({
+                "ok": true,
+                "scope": "items",
+                "threadId": "th-1",
+                "turnId": "t-1",
+                "data": [{"type": "agentMessage", "text": "b"}, {"type": "projected"}],
+                "itemsPageComplete": true,
+                "itemsComplete": true,
+                "itemsNextCursor": Value::Null,
+                "transcriptEvents": [],
+                "backend": "claude",
+            })
+        );
+    }
+
+    #[test]
+    fn build_subagent_models_response_handles_present_empty_and_missing_models() {
+        for (thread, backend, expected_len, expected_default) in [
+            (
+                json!({"model": "claude-sonnet", "reasoningEffort": "high"}),
+                "claude",
+                1usize,
+                json!("claude-sonnet"),
+            ),
+            (
+                json!({"model": "", "reasoningEffort": "medium"}),
+                "antigravity",
+                0,
+                json!(""),
+            ),
+            (json!({}), "antigravity", 0, Value::Null),
+        ] {
+            let resp = build_subagent_models_response(&thread, backend);
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["backend"], backend);
+            assert_eq!(resp["readOnly"], true);
+            assert_eq!(resp["data"].as_array().unwrap().len(), expected_len);
+            assert_eq!(resp["defaultModel"], expected_default);
+            assert_eq!(resp["defaultReasoningEffort"], thread["reasoningEffort"]);
+            if expected_len == 1 {
+                assert_eq!(
+                    resp["data"][0],
+                    json!({
+                        "id": "claude-sonnet",
+                        "model": "claude-sonnet",
+                        "displayName": "claude-sonnet",
+                        "supportedReasoningEfforts": [],
+                    })
+                );
+            }
+        }
     }
 }
