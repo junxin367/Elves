@@ -820,7 +820,9 @@ fn copy_webview_dir(
 ) -> anyhow::Result<()> {
     let entries = match fs::read_dir(source) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound || is_file_locked_error(&error) => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound || crate::is_file_locked_error(&error) =>
+        {
             stats.skipped_locked_files += 1;
             return Ok(());
         }
@@ -838,7 +840,7 @@ fn copy_webview_dir(
         let metadata = match fs::symlink_metadata(&source_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) if is_file_locked_error(&error) => {
+            Err(error) if crate::is_file_locked_error(&error) => {
                 stats.skipped_locked_files += 1;
                 continue;
             }
@@ -879,7 +881,7 @@ fn copy_generic_dir(
     let entries = match fs::read_dir(source) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if allow_locked_skip && is_file_locked_error(&error) => {
+        Err(error) if allow_locked_skip && crate::is_file_locked_error(&error) => {
             stats.skipped_locked_files += 1;
             return Ok(());
         }
@@ -995,7 +997,7 @@ fn copy_single_file(
     let mut reader = match File::open(source) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-        Err(error) if allow_locked_skip && is_file_locked_error(&error) => {
+        Err(error) if allow_locked_skip && crate::is_file_locked_error(&error) => {
             stats.skipped_locked_files += 1;
             return;
         }
@@ -1015,7 +1017,7 @@ fn copy_single_file(
 
     if let Err(error) = io::copy(&mut reader, &mut temp) {
         drop(temp);
-        if allow_locked_skip && is_file_locked_error(&error) {
+        if allow_locked_skip && crate::is_file_locked_error(&error) {
             stats.skipped_locked_files += 1;
             return;
         }
@@ -1099,10 +1101,6 @@ fn matches_any_ignore_case(name: &str, candidates: &[&str]) -> bool {
     candidates
         .iter()
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
-}
-
-fn is_file_locked_error(error: &io::Error) -> bool {
-    matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::PermissionDenied
 }
 
 #[cfg(test)]

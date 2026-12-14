@@ -28,7 +28,7 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 
 | 职责 | 锁定规则 ID | 唯一实现位置与锁定函数 |
 | --- | --- | --- |
-| 当前 Unix 毫秒、SHA-256 十六进制 | `rust-lock-elves-core` | `crates/elves-core/src/lib.rs`：`now_ms`、`now_ms_i64`、`sha256_hex`（两份 `build.rs` 在构建脚本阶段不能依赖 elves-core，保留各自的 `sha256_hex`） |
+| 当前 Unix 毫秒、SHA-256 十六进制、文件占用/锁定 IO 错误判定 | `rust-lock-elves-core` | `crates/elves-core/src/lib.rs`：`now_ms`、`now_ms_i64`、`sha256_hex`、`is_file_locked_error`（同时锁定已删除旧名 `is_locked_io_error` 防复活；两份 `build.rs` 在构建脚本阶段不能依赖 elves-core，保留各自的 `sha256_hex`） |
 | Windows UTF-16 空终止编码 | `rust-lock-windows-integration` | `crates/elves-core/src/windows_integration.rs`：`wide_null` |
 | Elves 原生外观 RGB 线性混色 | `rust-lock-elves-appearance` | `apps/elves/src-tauri/src/appearance.rs`：`blend` |
 | 跨实例扩展矩阵协调器辅助 | `rust-lock-extension-store` | `crates/elves-harness/src/extension_store.rs`：`batch_failure_item`、`dedup_toggle_batch_targets`、`sorted_sidebar_key`、`with_snapshot_seq` |

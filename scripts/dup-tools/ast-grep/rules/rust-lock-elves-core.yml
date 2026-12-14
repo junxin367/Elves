@@ -17,4 +17,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(now_ms|now_ms_i64|sha256_hex)$
+    regex: ^(now_ms|now_ms_i64|sha256_hex|is_file_locked_error|is_locked_io_error)$

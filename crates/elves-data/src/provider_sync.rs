@@ -1061,7 +1061,7 @@ fn collect_session_changes(home: &Path, target_provider: &str) -> anyhow::Result
     for path in files {
         let metadata_before = match fs::metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if is_locked_io_error(&error) => {
+            Err(error) if elves_core::is_file_locked_error(&error) => {
                 collected.skipped_locked_rollout_files.push(path.clone());
                 collected.issues.push(SessionRepairIssue {
                     path,
@@ -1093,7 +1093,7 @@ fn collect_session_changes(home: &Path, target_provider: &str) -> anyhow::Result
                 });
                 continue;
             }
-            Err(error) if is_locked_io_error(&error) => {
+            Err(error) if elves_core::is_file_locked_error(&error) => {
                 collected.skipped_locked_rollout_files.push(path.clone());
                 collected.issues.push(SessionRepairIssue {
                     path,
@@ -1653,11 +1653,6 @@ fn to_desktop_workspace_path(value: &str) -> Option<String> {
     Some(stripped.to_string())
 }
 
-fn is_locked_io_error(error: &std::io::Error) -> bool {
-    matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
-        || matches!(error.raw_os_error(), Some(32 | 33))
-}
-
 fn build_encrypted_content_warning(
     encrypted_content_counts: &HashMap<String, usize>,
     target_provider: &str,
@@ -2142,7 +2137,7 @@ fn apply_session_changes(
     for change in changes {
         let metadata = match fs::metadata(&change.path) {
             Ok(metadata) => metadata,
-            Err(error) if is_locked_io_error(&error) => {
+            Err(error) if elves_core::is_file_locked_error(&error) => {
                 applied
                     .skipped_locked_rollout_files
                     .push(change.path.clone());
@@ -2178,7 +2173,7 @@ fn apply_session_changes(
                 });
                 continue;
             }
-            Err(error) if is_locked_io_error(&error) => {
+            Err(error) if elves_core::is_file_locked_error(&error) => {
                 applied
                     .skipped_locked_rollout_files
                     .push(change.path.clone());

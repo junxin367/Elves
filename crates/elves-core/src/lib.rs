@@ -62,6 +62,12 @@ pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
 
+/// 判断 `std::io::Error` 是否表示文件被占用或锁定（Windows 共享/锁冲突错误码 `32` / `33`，或 `ErrorKind::PermissionDenied`）。
+pub fn is_file_locked_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32 | 33))
+        || error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -84,7 +90,8 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 
 #[cfg(test)]
 mod common_util_tests {
-    use super::{now_ms, now_ms_i64, sha256_hex};
+    use super::{is_file_locked_error, now_ms, now_ms_i64, sha256_hex};
+    use std::io;
 
     #[test]
     fn now_ms_and_sha256_hex_match_expected_contracts() {
@@ -100,5 +107,22 @@ mod common_util_tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn is_file_locked_error_matches_sharing_lock_and_permission_denied() {
+        assert!(is_file_locked_error(&io::Error::from_raw_os_error(32)));
+        assert!(is_file_locked_error(&io::Error::from_raw_os_error(33)));
+        assert!(is_file_locked_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        assert!(!is_file_locked_error(&io::Error::from_raw_os_error(2)));
+        assert!(!is_file_locked_error(&io::Error::from(
+            io::ErrorKind::NotFound,
+        )));
+        assert!(!is_file_locked_error(&io::Error::from(
+            io::ErrorKind::WouldBlock,
+        )));
     }
 }
