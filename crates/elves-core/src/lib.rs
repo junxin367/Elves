@@ -68,6 +68,13 @@ pub fn is_file_locked_error(error: &std::io::Error) -> bool {
         || error.kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// 读取路径对应文件或目录的修改时间（`SystemTime`）；元数据不可读或平台不支持修改时间时返回 `None`。
+pub fn file_modified_time(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+}
+
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
@@ -90,7 +97,7 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 
 #[cfg(test)]
 mod common_util_tests {
-    use super::{is_file_locked_error, now_ms, now_ms_i64, sha256_hex};
+    use super::{file_modified_time, is_file_locked_error, now_ms, now_ms_i64, sha256_hex};
     use std::io;
 
     #[test]
@@ -124,5 +131,16 @@ mod common_util_tests {
         assert!(!is_file_locked_error(&io::Error::from(
             io::ErrorKind::WouldBlock,
         )));
+    }
+
+    #[test]
+    fn file_modified_time_returns_some_for_existing_file_and_none_for_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("sample.txt");
+        std::fs::write(&existing, b"hello").unwrap();
+        let expected = std::fs::metadata(&existing).unwrap().modified().unwrap();
+
+        assert_eq!(file_modified_time(&existing), Some(expected));
+        assert_eq!(file_modified_time(&dir.path().join("missing.txt")), None);
     }
 }

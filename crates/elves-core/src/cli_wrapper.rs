@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
@@ -174,8 +174,8 @@ pub(crate) fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> {
         .filter(|path| path.is_file())
         .collect::<Vec<_>>();
     nested.sort_by(|left, right| {
-        file_modified_time(right)
-            .cmp(&file_modified_time(left))
+        crate::file_modified_time(right)
+            .cmp(&crate::file_modified_time(left))
             .then_with(|| left.cmp(right))
     });
     candidates.extend(nested);
@@ -412,18 +412,12 @@ fn sort_codex_paths(paths: &mut Vec<PathBuf>) {
             (None, None) => left.2.cmp(&right.2),
         }
         .then_with(|| {
-            file_modified_time(&right.0)
-                .cmp(&file_modified_time(&left.0))
+            crate::file_modified_time(&right.0)
+                .cmp(&crate::file_modified_time(&left.0))
                 .then_with(|| left.0.cmp(&right.0))
         })
     });
     paths.extend(ranked.into_iter().map(|(path, _, _)| path));
-}
-
-fn file_modified_time(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
 }
 
 #[cfg(test)]

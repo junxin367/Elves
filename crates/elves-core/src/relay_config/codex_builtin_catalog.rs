@@ -239,8 +239,8 @@ fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> {
         .filter(|path| path.is_file())
         .collect::<Vec<_>>();
     nested.sort_by(|left, right| {
-        file_modified_time(right)
-            .cmp(&file_modified_time(left))
+        crate::file_modified_time(right)
+            .cmp(&crate::file_modified_time(left))
             .then_with(|| left.cmp(right))
     });
     candidates.extend(nested);
@@ -254,13 +254,6 @@ fn candidate_key(path: &Path) -> String {
     } else {
         key
     }
-}
-
-#[cfg(test)]
-fn file_modified_time(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
 }
 
 async fn probe_codex_cli_version(executable: &Path) -> Option<CodexCliVersion> {
