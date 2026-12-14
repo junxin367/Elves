@@ -94,6 +94,7 @@ const modules = {
       canSendMessage: () => false,
       canStartGoal: () => false,
       normalizeBackend: value => (value === "claude" || value === "antigravity" ? value : "codex"),
+      hasThreadUnfinishedGoal: () => false,
     }),
   ],
   coreActions: [
@@ -468,6 +469,7 @@ const modules = {
       sameFileMentionsList: () => true,
       computeFileMentionDisplayMap: () => new Map(),
       extractInlineFileMentionPaths: () => [],
+      scanQuotedFileMention: () => null,
       serializeFileMentionDraftEntry: value => value,
       validFileMentionSelection: () => true,
     }),
@@ -940,7 +942,10 @@ const modules = {
     "features/conversation/history.js",
     () => ({ scheduleHistoryLoad: noop, applyHistoryPageToState: noop, createMainSessionPanelCallbacks: () => ({}) }),
   ],
-  liveIngest: ["features/conversation/live-ingest.js", () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop })],
+  liveIngest: [
+    "features/conversation/live-ingest.js",
+    () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop, ensureActivePaneLiveStore: () => null }),
+  ],
   liveStore: [
     "features/conversation/live-store.js",
     () => ({
@@ -1638,6 +1643,12 @@ const modules = {
       activeInstanceId: () => "codex:local",
       conversationInstanceId: () => "codex:local",
       availableSessionInstances: () => [],
+      buildInstanceSelectOption: (instance, { includeBackend = false } = {}) => ({
+        value: instance?.id ?? "",
+        ...(includeBackend ? { backend: instance?.backend } : {}),
+        label: instance?.label ?? "",
+        icon: ["codex", "claude", "antigravity"].includes(instance?.backend) ? instance.backend : "allSessions",
+      }),
       newChatBackendOptions: () => [],
       threadInstanceConfirmed: () => true,
       threadLocation: () => "",
@@ -2114,6 +2125,7 @@ const modules = {
       permissionModeKnown: () => true,
       permissionOptions: () => [],
       permissionLabel: () => "",
+      buildSettingsInstanceOption: instance => ({ value: instance?.id ?? "", label: instance?.label ?? "" }),
       mountInstancePermissions: () => ({ show: noop, hide: noop, refreshInstance: noop, dispose: noop }),
     }),
   ],
