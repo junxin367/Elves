@@ -4026,17 +4026,14 @@ test("[ARCH-R45] composer-view-model / goal/status / request-scheduler / message
       focusCalls++;
     },
   };
+  const resolveGoalDom = selector => {
+    if (selector === "#goal-edit-dialog") return dialogPresent ? { open: dialogOpen } : null;
+    if (selector === "#goal-edit-input") return fakeInput;
+    return null;
+  };
   await withHarnessMocks(
     mockModules(["api", "notice", "coreActions", "paneRegistry", "pwa"], {
-      dom: {
-        $: selector => {
-          if (selector === "#goal-edit-dialog") return dialogPresent ? { open: dialogOpen } : null;
-          if (selector === "#goal-edit-input") return fakeInput;
-          return null;
-        },
-        button: () => ({}),
-        element: () => ({}),
-      },
+      dom: { $: resolveGoalDom },
     }),
     async loader => {
       const { focusGoalEditInput } = await loader.importModule("features/goal/status.js");
