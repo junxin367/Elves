@@ -71,6 +71,23 @@ pub(crate) fn parse_http_status_value(value: &Value) -> Option<u16> {
     (400..=599).contains(&code).then_some(code)
 }
 
+/// 从 `"API Error:"` 或 `"API error:"` 前缀后的文本中提取 3 位 400～599 HTTP 状态码。
+pub(crate) fn parse_api_error_http_status(text: &str) -> Option<u16> {
+    let trimmed = text.trim();
+    let rest = trimmed
+        .strip_prefix("API Error:")
+        .or_else(|| trimmed.strip_prefix("API error:"))
+        .map(str::trim_start)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3
+        && let Ok(code) = digits.parse::<u16>()
+        && (400..=599).contains(&code)
+    {
+        return Some(code);
+    }
+    None
+}
+
 fn parse_http_status_from_text(raw: &str, depth: u8) -> Option<u16> {
     if depth >= 3 {
         return None;
@@ -1866,6 +1883,32 @@ mod tests {
                     })
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parse_api_error_http_status_handles_prefixes_digit_lengths_and_bounds() {
+        for (raw, expected) in [
+            ("API Error: 400 bad request", Some(400)),
+            ("API error: 429 rate limited", Some(429)),
+            ("  API Error:   529 {\"type\":\"overloaded\"}  ", Some(529)),
+            ("API error: 599", Some(599)),
+            ("API Error: 399 too low", None),
+            ("API Error: 600 too high", None),
+            ("API Error: 42 short", None),
+            ("API Error: 0429 four digits", None),
+            ("API Error: 4290 four digits", None),
+            ("api error: 429 lowercase prefix", None),
+            ("API ERROR: 500 uppercase prefix", None),
+            ("Error: 500 wrong prefix", None),
+            ("API Error: abc", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                parse_api_error_http_status(raw),
+                expected,
+                "unexpected parse_api_error_http_status result for {raw:?}"
+            );
         }
     }
 }

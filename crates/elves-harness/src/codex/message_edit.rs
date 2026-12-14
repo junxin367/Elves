@@ -358,33 +358,13 @@ impl CodexHarness {
             let inline_candidates = tokio::task::spawn_blocking(move || {
                 let mut paths = Vec::new();
                 if let Some(ws_root) = ws_root {
-                    let canon_root = std::fs::canonicalize(&ws_root).ok();
-                    for rel in &rels_for_fs {
-                        let joined = ws_root.join(rel);
-                        paths.push(joined.to_string_lossy().into_owned());
-                        if let Some(canon) = &canon_root {
-                            paths.push(canon.join(rel).to_string_lossy().into_owned());
-                            if let Ok(canon_target) = std::fs::canonicalize(&joined)
-                                && canon_target.starts_with(canon)
-                            {
-                                paths.push(canon_target.to_string_lossy().into_owned());
-                            }
-                        }
-                    }
+                    crate::workspace::expand_contained_relative_paths(
+                        &ws_root,
+                        &rels_for_fs,
+                        &mut paths,
+                    );
                 }
-                let canon_cwd = std::fs::canonicalize(&cwd).ok();
-                for rel in &rels_for_fs {
-                    let cwd_joined = cwd.join(rel);
-                    paths.push(cwd_joined.to_string_lossy().into_owned());
-                    if let Some(canon) = &canon_cwd {
-                        paths.push(canon.join(rel).to_string_lossy().into_owned());
-                        if let Ok(canon_target) = std::fs::canonicalize(&cwd_joined)
-                            && canon_target.starts_with(canon)
-                        {
-                            paths.push(canon_target.to_string_lossy().into_owned());
-                        }
-                    }
-                }
+                crate::workspace::expand_contained_relative_paths(&cwd, &rels_for_fs, &mut paths);
                 paths
             })
             .await

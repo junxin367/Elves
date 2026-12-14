@@ -475,3 +475,55 @@ pub(crate) fn batch_failure_item(
     }
     item
 }
+
+/// `toggleBatch` 多实例并发写入的汇总结果：
+/// 仅当全部目标实例均成功且均产出完整快照时，才保留 `patch_snapshots` 供原地增量更新读缓存。
+pub(crate) struct ToggleBatchSummary<S> {
+    pub succeeded: Vec<String>,
+    pub failed: Vec<Value>,
+    pub patch_snapshots: Option<Vec<S>>,
+}
+
+/// 统一汇总 MCP 与 Skills `toggleBatch` 各实例并发写入结果，提取成功实例 ID、失败项与原地补丁快照。
+pub(crate) fn summarize_toggle_batch_outcomes<S>(
+    outcomes: Vec<(
+        String,
+        String,
+        Result<transport::WrittenInstanceSnapshot<S>, http::ExtensionError>,
+    )>,
+) -> ToggleBatchSummary<S> {
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    let mut updated_snapshots = Vec::new();
+    let mut all_succeeded_have_snapshots = true;
+    for (inst_id, label, res) in outcomes {
+        match res {
+            Ok(written) => {
+                succeeded.push(inst_id);
+                if let Some(snap) = written.snapshot {
+                    updated_snapshots.push(snap);
+                } else {
+                    all_succeeded_have_snapshots = false;
+                }
+            }
+            Err(err) => failed.push(batch_failure_item(
+                inst_id,
+                label,
+                err.status_code(),
+                err.message.clone(),
+                err.error_code,
+                err.outcome_unknown,
+                err.conflict_instance_id,
+            )),
+        }
+    }
+    // 仅当全部目标实例均成功且返回完整实例快照时才原地补丁缓存；
+    // 存在任何失败项（尤其外部冲突或结果未知）时返回 None，由调用方强制失效缓存并全量重扫。
+    let patch_snapshots =
+        (failed.is_empty() && all_succeeded_have_snapshots).then_some(updated_snapshots);
+    ToggleBatchSummary {
+        succeeded,
+        failed,
+        patch_snapshots,
+    }
+}

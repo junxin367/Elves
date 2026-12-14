@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_valid_requested_path)$
+    regex: ^(is_valid_requested_path|expand_contained_relative_paths)$

@@ -2,7 +2,9 @@
 use axum::response::Response;
 use serde_json::{Value, json};
 
-use crate::extension_store::http::{ExtensionReadHandler, ExtensionRequestCtx, no_store};
+use crate::extension_store::http::{
+    ExtensionReadHandler, ExtensionRequestCtx, handle_extension_read, no_store,
+};
 
 use super::driver::render_native_previews;
 use super::model::{McpError, parse_server_input, validate_server_id};
@@ -11,34 +13,23 @@ use super::{McpEndpoint, build_matrix_json, load_live_state_cached};
 
 impl ExtensionReadHandler for McpEndpoint {
     async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-        handle_read(ctx, payload).await
-    }
-}
-
-async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, McpError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    let force = payload["force"].as_bool().unwrap_or(false);
-    let (live, seq) = load_live_state_cached(&state, force).await?;
-    // 慢速环境探测完成后返回前再次校验设备授权，防止已吊销设备拿到活态快照。
-    state
-        .controller
-        .authorization(device, None)
-        .check()
+        handle_extension_read(
+            ctx,
+            payload,
+            |state, force| async move { load_live_state_cached(&state, force).await },
+            |live, seq, is_desktop, read_only| {
+                build_matrix_json(
+                    &live.doc,
+                    &live.rev,
+                    &live.snapshots,
+                    seq,
+                    is_desktop,
+                    read_only,
+                )
+            },
+        )
         .await
-        .map_err(super::super::authorization_error)?;
-    Ok(no_store(build_matrix_json(
-        &live.doc,
-        &live.rev,
-        &live.snapshots,
-        seq,
-        is_desktop,
-        read_only,
-    )))
+    }
 }
 
 pub(super) async fn handle_preview(

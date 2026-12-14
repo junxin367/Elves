@@ -428,3 +428,170 @@ where
         },
     }
 }
+
+/// MCP 与 Skills 只读查询统一执行路径：解析 `force` 参数、经单飞缓存加载活态快照、
+/// 返回前二次校验设备授权，并统一附加 `Cache-Control: no-store` 响应头。
+pub(crate) async fn handle_extension_read<Live, Err, LoadFn, LoadFut, BuildFn>(
+    ctx: ExtensionRequestCtx,
+    payload: &Value,
+    load_live: LoadFn,
+    build_matrix: BuildFn,
+) -> Result<Response, Err>
+where
+    Err: From<ApiError>,
+    LoadFn: FnOnce(WebState, bool) -> LoadFut,
+    LoadFut: Future<Output = Result<(Arc<Live>, u64), Err>>,
+    BuildFn: FnOnce(&Live, u64, bool, bool) -> Value,
+{
+    let ExtensionRequestCtx {
+        state,
+        device,
+        is_desktop,
+        read_only,
+    } = ctx;
+    let force = payload["force"].as_bool().unwrap_or(false);
+    let (live, seq) = load_live(state.clone(), force).await?;
+    // 慢速环境探测完成后返回前再次校验设备授权，防止已吊销设备拿到活态快照。
+    state
+        .controller
+        .authorization(device, None)
+        .check()
+        .await
+        .map_err(crate::authorization_error)?;
+    Ok(no_store(build_matrix(&live, seq, is_desktop, read_only)))
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::sync::Arc;
+
+    use axum::body::to_bytes;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use serde_json::{Value, json};
+
+    use super::{ExtensionError, ExtensionRequestCtx, handle_extension_read};
+    use crate::{Device, HarnessController, RemoteAccessSettings, WebState, authorized};
+
+    async fn desktop_ctx() -> (tempfile::TempDir, WebState, Device) {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = HarnessController::new(dir.path().to_owned()).unwrap();
+        controller.auth.set_desktop_running_for_test(true);
+        controller
+            .auth
+            .set_desktop_port_for_test(crate::desktop::DEFAULT_PORT);
+        let state = WebState {
+            desktop: true,
+            controller,
+            settings: RemoteAccessSettings {
+                port: crate::desktop::DEFAULT_PORT,
+                ..Default::default()
+            },
+        };
+        let resp = crate::desktop::connect(state.clone()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(
+                resp.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:45223"));
+        let device = authorized(&state, &headers).await.unwrap();
+        (dir, state, device)
+    }
+
+    #[tokio::test]
+    async fn handle_extension_read_forwards_force_closures_auth_and_no_store() {
+        let (_dir, state, device) = desktop_ctx().await;
+
+        for (payload, is_desktop, read_only, expected_force, kind) in [
+            (json!({}), true, false, false, "mcp"),
+            (json!({"force": true}), false, true, true, "skills"),
+            (json!({"force": "yes"}), true, true, false, "mcp"),
+        ] {
+            let ctx = ExtensionRequestCtx {
+                state: state.clone(),
+                device: device.clone(),
+                is_desktop,
+                read_only,
+            };
+            let resp = handle_extension_read(
+                ctx,
+                &payload,
+                |_st, force| async move { Ok::<_, ExtensionError>((Arc::new(force), 42u64)) },
+                |loaded_force, seq, desktop, ro| {
+                    json!({
+                        "kind": kind,
+                        "force": *loaded_force,
+                        "seq": seq,
+                        "desktop": desktop,
+                        "readOnly": ro,
+                    })
+                },
+            )
+            .await
+            .expect("authorized read should succeed");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let bytes = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "kind": kind,
+                    "force": expected_force,
+                    "seq": 42,
+                    "desktop": is_desktop,
+                    "readOnly": read_only,
+                })
+            );
+        }
+
+        // 加载失败时直接透传错误。
+        let load_err = handle_extension_read(
+            ExtensionRequestCtx {
+                state: state.clone(),
+                device: device.clone(),
+                is_desktop: true,
+                read_only: false,
+            },
+            &json!({"force": true}),
+            |_st, _force| async move {
+                Err::<(Arc<()>, u64), ExtensionError>(ExtensionError::new(503, "load failed"))
+            },
+            |_, _, _, _| json!({}),
+        )
+        .await
+        .expect_err("load error should propagate");
+        assert_eq!(load_err.status_code(), 503);
+
+        // 加载完成后二次校验授权失败时拒绝返回快照。
+        let mut revoked = device;
+        revoked.key_id = "revoked-key".into();
+        let auth_err = handle_extension_read(
+            ExtensionRequestCtx {
+                state,
+                device: revoked,
+                is_desktop: true,
+                read_only: false,
+            },
+            &json!({}),
+            |_st, _force| async move { Ok::<_, ExtensionError>((Arc::new(()), 1u64)) },
+            |_, _, _, _| json!({"shouldNotReturn": true}),
+        )
+        .await
+        .expect_err("revoked device must be rejected");
+        assert_eq!(auth_err.status_code(), 401);
+    }
+}

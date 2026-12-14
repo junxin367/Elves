@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(api_error_code|check_instance_revision_conflict|desktop_management_allowed|dispatch_extension_endpoint|enabled_sidebar_ids|extension_error_response|failed_instance_item|finalize_mutated_live_state|load_cached_with_sidebar|offline_skip_item|parse_expected_instance_revisions|require_registry_revision)$
+    regex: ^(api_error_code|check_instance_revision_conflict|desktop_management_allowed|dispatch_extension_endpoint|enabled_sidebar_ids|extension_error_response|failed_instance_item|finalize_mutated_live_state|handle_extension_read|load_cached_with_sidebar|offline_skip_item|parse_expected_instance_revisions|require_registry_revision)$

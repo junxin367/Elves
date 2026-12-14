@@ -47,20 +47,11 @@ impl HarnessController {
                     let rels_for_fs = legacy_rel_paths.clone();
                     let extra = tokio::task::spawn_blocking(move || {
                         let mut paths = Vec::new();
-                        let canon_root = std::fs::canonicalize(&ws_root).ok();
-                        for rel in &rels_for_fs {
-                            let joined = ws_root.join(rel);
-                            paths.push(joined.to_string_lossy().into_owned());
-                            if let Some(canon) = &canon_root {
-                                paths.push(canon.join(rel).to_string_lossy().into_owned());
-                                // 对工作区内软链接文件本体同步做 canonicalize，匹配写入时解析出的真实物理目标路径。
-                                if let Ok(canon_target) = std::fs::canonicalize(&joined)
-                                    && canon_target.starts_with(canon)
-                                {
-                                    paths.push(canon_target.to_string_lossy().into_owned());
-                                }
-                            }
-                        }
+                        workspace::expand_contained_relative_paths(
+                            &ws_root,
+                            &rels_for_fs,
+                            &mut paths,
+                        );
                         paths
                     })
                     .await

@@ -9,3 +9,4 @@ invalid:
   - 'fn parse_expected_instance_revisions() {}'
   - 'async fn dispatch_extension_endpoint() {}'
   - 'impl Handler { fn check_instance_revision_conflict(&self) {} }'
+  - 'async fn handle_extension_read() {}'

@@ -8,3 +8,4 @@ invalid:
   - 'pub(crate) fn with_snapshot_seq(body: Value, _seq: u64) -> Value { body }'
   - 'fn dedup_toggle_batch_targets() {}'
   - 'fn batch_failure_item() {}'
+  - 'fn summarize_toggle_batch_outcomes() {}'

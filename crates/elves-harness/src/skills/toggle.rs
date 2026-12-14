@@ -13,7 +13,10 @@ use crate::extension_store::http::{
     require_registry_revision,
 };
 use crate::extension_store::transport::WrittenInstanceSnapshot;
-use crate::extension_store::{batch_failure_item, dedup_toggle_batch_targets, sorted_sidebar_key};
+use crate::extension_store::{
+    ToggleBatchSummary, dedup_toggle_batch_targets, sorted_sidebar_key,
+    summarize_toggle_batch_outcomes,
+};
 use crate::{WebState, preferences};
 
 use super::model::{
@@ -322,42 +325,18 @@ async fn handle_toggle_batch(
     )
     .await;
 
-    let mut succeeded = Vec::new();
-    let mut failed = Vec::new();
-    let mut updated_snapshots = Vec::new();
-    let mut all_succeeded_have_snapshots = true;
-    for (inst_id, label, res) in outcomes {
-        match res {
-            Ok(written) => {
-                succeeded.push(inst_id);
-                if let Some(snap) = written.snapshot {
-                    updated_snapshots.push(snap);
-                } else {
-                    all_succeeded_have_snapshots = false;
-                }
-            }
-            Err(err) => failed.push(batch_failure_item(
-                inst_id,
-                label,
-                err.status_code(),
-                err.message.clone(),
-                err.error_code,
-                err.outcome_unknown,
-                err.conflict_instance_id,
-            )),
-        }
-    }
+    let ToggleBatchSummary {
+        succeeded,
+        failed,
+        patch_snapshots,
+    } = summarize_toggle_batch_outcomes(outcomes);
 
     let mut body_json = if !succeeded.is_empty() {
-        // 仅当全部目标实例均成功且返回完整实例快照时才原地补丁缓存；
-        // 存在任何失败项（尤其外部冲突或结果未知）时强制失效缓存并全量重扫，杜绝把过期失败实例带入新 snapshotSeq。
-        let patch_snaps =
-            (failed.is_empty() && all_succeeded_have_snapshots).then_some(updated_snapshots);
         finalize_mutated_matrix_response(
             &state,
             sidebar_key.as_ref(),
             &current_registry_rev,
-            patch_snaps,
+            patch_snapshots,
             is_desktop,
             read_only,
         )

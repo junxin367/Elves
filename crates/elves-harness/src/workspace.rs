@@ -1650,6 +1650,26 @@ pub(crate) fn is_valid_requested_path(path: &str) -> bool {
     !path.trim().is_empty() && path.len() <= MAX_REQUESTED_PATH_BYTES && !path.contains('\0')
 }
 
+/// 将相对路径列表按给定根目录展开为候选绝对路径集合：
+/// 依次收集 `root.join(rel)`、规范根 `canon_root.join(rel)`，并对目标本体做 `canonicalize`
+/// （仅当规范目标仍位于 `canon_root` 内时纳入，防止软链接或 `..` 越界逃逸）。
+pub(crate) fn expand_contained_relative_paths(root: &Path, rels: &[String], out: &mut Vec<String>) {
+    let canon_root = std::fs::canonicalize(root).ok();
+    for rel in rels {
+        let joined = root.join(rel);
+        out.push(joined.to_string_lossy().into_owned());
+        if let Some(canon) = &canon_root {
+            out.push(canon.join(rel).to_string_lossy().into_owned());
+            // 对工作区内软链接文件本体同步做 canonicalize，匹配写入时解析出的真实物理目标路径。
+            if let Ok(canon_target) = std::fs::canonicalize(&joined)
+                && canon_target.starts_with(canon)
+            {
+                out.push(canon_target.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
 pub(in crate::workspace) fn parse_path_base(payload: &Value) -> Result<PathBase, ApiError> {
     parse_path_base_value(payload.get("pathBase"))
 }
@@ -2769,3 +2789,44 @@ pub(super) use mention_index::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod expand_contained_relative_paths_tests {
+    use super::expand_contained_relative_paths;
+
+    #[test]
+    fn expand_contained_relative_paths_collects_contained_and_rejects_escaped_targets() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("workspace");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let inside = root.join("sub").join("inside.txt");
+        let outside = outer.path().join("outside.txt");
+        std::fs::write(&inside, b"ok").unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let canon_inside = std::fs::canonicalize(&inside).unwrap();
+        for (rel, expected_len, expect_canon_inside) in [
+            ("sub/inside.txt", 3usize, true),
+            ("../outside.txt", 2usize, false),
+            ("sub/missing.txt", 2usize, false),
+        ] {
+            let mut out = Vec::new();
+            expand_contained_relative_paths(&root, &[rel.to_owned()], &mut out);
+            assert_eq!(out.len(), expected_len, "rel={rel}, out={out:?}");
+            assert_eq!(out[0], root.join(rel).to_string_lossy().into_owned());
+            assert_eq!(out[1], canon_root.join(rel).to_string_lossy().into_owned());
+            if expect_canon_inside {
+                assert_eq!(out[2], canon_inside.to_string_lossy().into_owned());
+            }
+        }
+
+        let missing_root = outer.path().join("missing-root");
+        let mut out = Vec::new();
+        expand_contained_relative_paths(&missing_root, &["a.txt".to_owned()], &mut out);
+        assert_eq!(
+            out,
+            vec![missing_root.join("a.txt").to_string_lossy().into_owned()]
+        );
+    }
+}

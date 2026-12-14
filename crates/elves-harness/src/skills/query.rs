@@ -2,7 +2,9 @@
 use axum::response::Response;
 use serde_json::{Value, json};
 
-use crate::extension_store::http::{ExtensionReadHandler, ExtensionRequestCtx, no_store};
+use crate::extension_store::http::{
+    ExtensionReadHandler, ExtensionRequestCtx, handle_extension_read, no_store,
+};
 
 use super::frontmatter::split_skill_md;
 use super::model::{SkillError, validate_skill_id};
@@ -16,28 +18,14 @@ impl ExtensionReadHandler for SkillsEndpoint {
         ctx: ExtensionRequestCtx,
         payload: &Value,
     ) -> Result<Response, SkillError> {
-        handle_read(ctx, payload).await
-    }
-}
-
-async fn handle_read(ctx: ExtensionRequestCtx, payload: &Value) -> Result<Response, SkillError> {
-    let ExtensionRequestCtx {
-        state,
-        device,
-        is_desktop,
-        read_only,
-    } = ctx;
-    let force = payload["force"].as_bool().unwrap_or(false);
-    let (live, seq) = load_live_state_cached(&state, force).await?;
-    state
-        .controller
-        .authorization(device, None)
-        .check()
+        handle_extension_read(
+            ctx,
+            payload,
+            |state, force| async move { load_live_state_cached(&state, force).await },
+            build_matrix_json,
+        )
         .await
-        .map_err(super::super::authorization_error)?;
-    Ok(no_store(build_matrix_json(
-        &live, seq, is_desktop, read_only,
-    )))
+    }
 }
 
 pub(super) async fn handle_detail(

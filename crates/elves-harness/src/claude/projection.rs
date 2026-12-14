@@ -1448,18 +1448,8 @@ pub(super) fn extract_claude_http_status_code(row: Option<&Value>, message: &str
         }
     }
     let trimmed = message.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("API Error:")
-        .or_else(|| trimmed.strip_prefix("API error:"))
-        .map(str::trim_start)
-    {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.len() == 3
-            && let Ok(code) = digits.parse::<u16>()
-            && (400..=599).contains(&code)
-        {
-            return Some(code);
-        }
+    if let Some(code) = crate::service_history::parse_api_error_http_status(trimmed) {
+        return Some(code);
     }
     if trimmed.starts_with('{')
         && trimmed.ends_with('}')
