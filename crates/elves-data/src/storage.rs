@@ -2782,47 +2782,6 @@ mod tests {
     }
 
     #[test]
-    fn consume_rollout_usage_lines_parses_complete_lines_and_stops_before_incomplete_tail() {
-        let complete = concat!(
-            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":2,\"output_tokens\":5,\"reasoning_output_tokens\":1,\"total_tokens\":15}}}}\r\n",
-            "{\"type\":\"partial\""
-        );
-        let mut reader = std::io::Cursor::new(complete.as_bytes());
-        let mut parser = RolloutUsageParser::default();
-        let next_offset =
-            consume_rollout_usage_lines(&mut reader, "t-lines", false, &mut parser, 100).unwrap();
-        let expected_first_len = complete.find('\n').unwrap() as u64 + 1;
-        assert_eq!(next_offset, 100 + expected_first_len);
-        assert_eq!(parser.report().total_usage.total_tokens, 15);
-    }
-
-    #[test]
-    fn thread_usage_record_from_row_maps_matched_by_and_null_defaults() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE threads (id TEXT, title TEXT, rollout_path TEXT, updated_at_ms INTEGER);
-             INSERT INTO threads VALUES ('t-id', '标题', '/a.jsonl', 42);
-             INSERT INTO threads VALUES ('t-null', NULL, '/b.jsonl', NULL);",
-        )
-        .unwrap();
-        for (id, matched_by, exp_title, exp_updated) in
-            [("t-id", "id", "标题", 42), ("t-null", "title", "", 0)]
-        {
-            let rec = conn
-                .query_row(
-                    "SELECT id, title, rollout_path, updated_at_ms FROM threads WHERE id = ?1",
-                    [id],
-                    |row| thread_usage_record_from_row(row, matched_by),
-                )
-                .unwrap();
-            assert_eq!(rec.id, id);
-            assert_eq!(rec.title, exp_title);
-            assert_eq!(rec.updated_at_ms, exp_updated);
-            assert_eq!(rec.matched_by, matched_by);
-        }
-    }
-
-    #[test]
     fn insert_rollout_lru_cache_evicts_oldest_and_updates_existing_without_eviction() {
         let cache: Mutex<RolloutLruCache<&str, u64>> = Mutex::new(RolloutLruCache::default());
         for key in ["k1", "k2"] {

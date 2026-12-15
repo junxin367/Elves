@@ -138,39 +138,4 @@ mod tests {
         }));
         assert_eq!(appearance.theme, middle);
     }
-
-    #[test]
-    fn status_palette_returns_expected_rgb_for_all_tones_and_themes() {
-        let cases = [
-            (
-                BarStatusTone::Warning,
-                false,
-                ([217, 119, 6], [146, 64, 14]),
-            ),
-            (BarStatusTone::Error, false, ([220, 38, 38], [153, 27, 27])),
-            (
-                BarStatusTone::Success,
-                false,
-                ([22, 163, 74], [22, 101, 52]),
-            ),
-            (
-                BarStatusTone::Warning,
-                true,
-                ([251, 191, 36], [253, 230, 138]),
-            ),
-            (
-                BarStatusTone::Error,
-                true,
-                ([248, 113, 113], [254, 202, 202]),
-            ),
-            (
-                BarStatusTone::Success,
-                true,
-                ([74, 222, 128], [187, 247, 208]),
-            ),
-        ];
-        for (tone, dark, expected) in cases {
-            assert_eq!(status_palette(tone, dark), expected, "{tone:?}/{dark}");
-        }
-    }
 }

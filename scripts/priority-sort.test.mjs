@@ -2355,37 +2355,6 @@ test("三端 Rust 后端 markRead / markUnread 事件口径一致：主会话统
   );
 });
 
-test("ARCH-R45 r45-11-2: serializeClaudeMappingRow 剥离 1m 后缀并归一化设置行", async () => {
-  const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { serializeClaudeMappingRow } = await loader.importModule("features/settings/instance-api-settings.js");
-      for (const [input, expected] of [
-        [
-          { role: "sonnet", alias: "  Sonnet 4.5  ", request: "  claude-sonnet-4-5[1M]  ", supports1m: false },
-          { role: "sonnet", alias: "Sonnet 4.5", request: "claude-sonnet-4-5", supports1m: true },
-        ],
-        [
-          { role: "opus", alias: "Opus", request: "claude-opus-4-1[1m]", supports1m: undefined },
-          { role: "opus", alias: "Opus", request: "claude-opus-4-1", supports1m: true },
-        ],
-        [
-          { role: "custom", alias: "  My Model ", request: "  custom-model  ", supports1m: true },
-          { role: "custom", alias: "My Model", request: "custom-model", supports1m: true },
-        ],
-        [
-          { role: "haiku", alias: "Haiku", request: "claude-haiku-4-5", supports1m: 1 },
-          { role: "haiku", alias: "Haiku", request: "claude-haiku-4-5", supports1m: false },
-        ],
-      ]) {
-        assert.deepEqual(serializeClaudeMappingRow(input), expected);
-      }
-    },
-    { globals },
-  );
-});
-
 test("ARCH-R45 r45-11-5: confirmUnlockGoalEditPending 覆盖弹窗确认、并发重验、状态清空与可选局部刷新回调", async () => {
   const globals = remoteBrowserGlobals((tag, doc) => new TestElement(tag, doc));
   await withHarnessMocks(

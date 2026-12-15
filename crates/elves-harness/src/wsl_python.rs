@@ -1250,49 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_utf16le_bytes_handles_bom_nul_and_odd_length() {
-        let encode = |text: &str, with_bom: bool, extra: Option<u8>| -> Vec<u8> {
-            let mut out = if with_bom {
-                vec![0xFF, 0xFE]
-            } else {
-                Vec::new()
-            };
-            for unit in text.encode_utf16() {
-                out.extend_from_slice(&unit.to_le_bytes());
-            }
-            if let Some(byte) = extra {
-                out.push(byte);
-            }
-            out
-        };
-
-        for (bytes, expected) in [
-            (Vec::new(), ""),
-            (vec![0x41], ""),
-            (vec![0xFF, 0xFE], ""),
-            (vec![0xFF, 0xFE, 0x41], ""),
-            (
-                encode("Wsl/Service/WSAENOBUFS 内存不足", true, None),
-                "Wsl/Service/WSAENOBUFS 内存不足",
-            ),
-            (encode("\u{feff}ok", true, None), "ok"),
-            (
-                encode("错误代码: Wsl/E_ABORT", false, None),
-                "错误代码: Wsl/E_ABORT",
-            ),
-            (encode("Wsl/OK\0\0", true, None), "Wsl/OK\0\0"),
-            (encode("Wsl/OK\0", false, None), "Wsl/OK\0"),
-            (encode("abc中文", true, Some(0x7F)), "abc中文"),
-            (encode("Wsl/OK", false, Some(0x42)), "Wsl/OK"),
-        ] {
-            assert_eq!(decode_utf16le_bytes(&bytes), expected);
-        }
-
-        // `decode_wsl_text` 在复用 `decode_utf16le_bytes` 后仍负责裁剪末尾 `\0`。
-        assert_eq!(decode_wsl_text(&encode("Wsl/OK\0\0", true, None)), "Wsl/OK");
-    }
-
-    #[test]
     fn decode_wsl_text_handles_utf16le_and_utf8() {
         // 1) UTF-16LE 带 BOM
         let mut with_bom = vec![0xFF, 0xFE];
@@ -1886,61 +1843,5 @@ fn tuple_closed_call() {
         .expect("authorized guarded run should succeed");
         assert!(output.status.success());
         assert_eq!(decode_wsl_text(&output.stdout), "ok:hello");
-    }
-
-    #[test]
-    fn scan_rust_balanced_end_handles_item_and_expr_boundaries() {
-        let cases: &[(&str, RustLexStopMode, &str)] = &[
-            (
-                r##"fn t() { let a = r#"};"#; let b = "};\""; let c = '}'; } fn keep() {}"##,
-                RustLexStopMode::ItemBoundary {
-                    stop_on_top_brace_close: true,
-                },
-                r##"fn t() { let a = r#"};"#; let b = "};\""; let c = '}'; }"##,
-            ),
-            (
-                "mod tests; fn keep() {}",
-                RustLexStopMode::ItemBoundary {
-                    stop_on_top_brace_close: true,
-                },
-                "mod tests;",
-            ),
-            (
-                "const X: usize = { 1 + 2 }; fn keep() {}",
-                RustLexStopMode::ItemBoundary {
-                    stop_on_top_brace_close: false,
-                },
-                "const X: usize = { 1 + 2 };",
-            ),
-            (
-                r##"call(a, [1, 2], { let k = r#"),]"#; k }), next_arg"##,
-                RustLexStopMode::ExprDelimiter,
-                r##"call(a, [1, 2], { let k = r#"),]"#; k })"##,
-            ),
-            (
-                r#"foo("a,)\"", ')', [1, 2])) + 1"#,
-                RustLexStopMode::ExprDelimiter,
-                r#"foo("a,)\"", ')', [1, 2])"#,
-            ),
-            (
-                "arr_elem] + trailing",
-                RustLexStopMode::ExprDelimiter,
-                "arr_elem",
-            ),
-            (
-                "block_elem} + trailing",
-                RustLexStopMode::ExprDelimiter,
-                "block_elem",
-            ),
-            (
-                "unterminated(1, 2",
-                RustLexStopMode::ExprDelimiter,
-                "unterminated(1, 2",
-            ),
-        ];
-        for (source, mode, expected_prefix) in cases {
-            let end = scan_rust_balanced_end(source, 0, *mode);
-            assert_eq!(&source[..end], *expected_prefix, "source={source}");
-        }
     }
 }

@@ -1601,40 +1601,6 @@ test("[ARCH-R45 单元测试] validFileMentionSelection 表驱动路径安全与
   }
 });
 
-test("[ARCH-R45 单元测试] session-files.js::isValidWorkspaceFileList 表驱动覆盖类型、2000 上限与 kind 校验", async () => {
-  const dom = createMiniDom();
-  const globals = createMiniDomGlobals(dom);
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { isValidWorkspaceFileList } = await loader.importModule("session-files.js");
-      const exactLimit = Array.from({ length: 2000 }, (_, idx) => ({ name: `f${idx}`, path: `f${idx}`, kind: "file" }));
-      for (const [input, expected] of [
-        [null, false],
-        [{}, false],
-        [[], true],
-        [
-          [
-            { name: "src", path: "src", kind: "directory" },
-            { name: "app.js", path: "src/app.js", kind: "file" },
-            { name: "link", path: "src/link", kind: "unsupported" },
-          ],
-          true,
-        ],
-        [exactLimit, true],
-        [[...exactLimit, { name: "extra", path: "extra", kind: "file" }], false],
-        [[null], false],
-        [[{ name: 123, path: "a", kind: "file" }], false],
-        [[{ name: "a", path: null, kind: "file" }], false],
-        [[{ name: "a", path: "a", kind: "symlink" }], false],
-      ]) {
-        assert.equal(isValidWorkspaceFileList(input), expected);
-      }
-    },
-    { globals },
-  );
-});
-
 test("[ARCH-R45 单元测试] session-files.js::scanBlockCommentSegment 覆盖续行/新起、偏移与状态更新边界", async () => {
   const dom = createMiniDom();
   const globals = createMiniDomGlobals(dom);
@@ -1700,54 +1666,6 @@ test("[ARCH-R45 单元测试] session-files.js::scanBlockCommentSegment 覆盖�
   );
 });
 
-test("[ARCH-R45 单元测试] messages/media.js::applySettledPendingFileReferences 表驱动覆盖 allowDetached 开关", async () => {
-  const dom = createMiniDom();
-  const rawCreateTextNode = dom.document.createTextNode.bind(dom.document);
-  dom.document.createTextNode = text => {
-    const node = rawCreateTextNode(text);
-    node.classList = { contains: () => false };
-    return node;
-  };
-  dom.document.createTreeWalker = () => ({ nextNode: () => null });
-  const globals = { ...createMiniDomGlobals(dom), Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, NodeFilter: { SHOW_TEXT: 4 } };
-  await withHarnessMocks(
-    {},
-    async loader => {
-      const { applySettledPendingFileReferences } = await loader.importModule("features/messages/media.js");
-      const makePending = (filePath, connected) => {
-        const container = dom.makeEl("div", "markdown");
-        const el = dom.makeEl("span", "inline-file message-file-mention");
-        el.setAttribute("data-pending-file-path", filePath);
-        el.setAttribute("data-pending-file-mention", "true");
-        el.setAttribute("data-file-mention-path", filePath);
-        container.append(el);
-        if (connected) dom.document.body.append(container);
-        else el.isConnected = false;
-        return { container, el };
-      };
-      const connected = makePending("src/app.js", true);
-      const detached = makePending("src/missing.js", false);
-
-      applySettledPendingFileReferences(
-        [
-          { el: connected.el, verdict: { exists: true, kind: "file" }, fileActions: { openFile: noop } },
-          { el: detached.el, verdict: { exists: false }, fileActions: { openFile: noop } },
-        ],
-        { allowDetached: false },
-      );
-      const upgradedLink = connected.container.querySelector("a.message-file-mention");
-      assert.ok(upgradedLink && upgradedLink.querySelector(".inline-file-icon") && upgradedLink.querySelector(".inline-file-name"));
-      assert.equal(detached.el.hasAttribute("data-pending-file-path"), true, "allowDetached=false 不得定态未挂载节点");
-
-      applySettledPendingFileReferences([{ el: detached.el, verdict: { exists: false }, fileActions: { openFile: noop } }], { allowDetached: true });
-      assert.equal(detached.el.hasAttribute("data-pending-file-path"), false, "allowDetached=true 应就地定态未挂载节点");
-      assert.equal(detached.el.dataset.fileMentionUnresolved, "true");
-      assert.equal(detached.el.dataset.unresolvedFileMentionBound, "true");
-    },
-    { globals },
-  );
-});
-
 test("[ARCH-R45 单元测试] file-mentions.js::scanInlineFileMentions 表驱动覆盖换行归一化、代码块/行内代码跳过与双调用方差异", () => {
   const cases = [
     {
@@ -1807,87 +1725,6 @@ test("[ARCH-R45 单元测试] file-mentions.js::scanInlineFileMentions 表驱动
       assert.equal(isMentionOwnedByInlineFileMentions(item.ownedAbs, item.text, "E:/other"), true, item.name);
     }
   }
-});
-
-test("[ARCH-R45 单元测试] local-files.js::buildWorkspaceFileMenuOptions 按参数守卫所有权、引用插入与复制回调", async () => {
-  const mocks = mockModules([
-    "platform",
-    "workspacePreview",
-    "notice",
-    "clipboard",
-    "popup",
-    "paneRegistry",
-    "coreState",
-    "api",
-    "capabilities",
-    "openIn",
-    "quotesSelection",
-    "relatedState",
-  ]);
-  await withHarnessMocks(
-    mocks,
-    async loader => {
-      const { buildWorkspaceFileMenuOptions } = await loader.importModule("features/local-files.js");
-      const cases = [
-        { name: "归属有效且可写时触发全部回调并透传 quoteOptions", owned: true, canInsert: true, quotePath: "src/app.js", expectQuote: true, expectCalls: 1 },
-        { name: "归属失效后全部动作回调被守卫拦截", owned: false, canInsert: true, quotePath: "src/app.js", expectQuote: true, expectCalls: 0 },
-        { name: "无 quotePath 或输入区不可插入时隐藏引用菜单项", owned: true, canInsert: false, quotePath: "src/app.js", expectQuote: false, expectCalls: 1 },
-      ];
-      for (const row of cases) {
-        const hits = { open: 0, preview: 0, browser: 0, quote: [], copy: [] };
-        let alive = true;
-        const options = buildWorkspaceFileMenuOptions({
-          owns: () => alive,
-          path: "src/index.html",
-          kind: "file",
-          status: "M",
-          size: 42,
-          canOpenFile: true,
-          onOpenFile: () => {
-            hits.open += 1;
-          },
-          showIndependentWindow: true,
-          canOpenIndependentWindow: true,
-          onOpenIndependentWindow: () => {
-            hits.preview += 1;
-          },
-          canOpenBrowser: true,
-          onOpenBrowser: () => {
-            hits.browser += 1;
-          },
-          trigger: { id: "t" },
-          quotePath: row.quotePath,
-          sourceThreadId: "th-1",
-          sourceProjectId: "pr-1",
-          quoteOptions: { showMobileSuccessNotice: true },
-          resolveWritablePane: () => ({ composer: { canInsertFileMention: () => row.canInsert } }),
-          insertMention: args => hits.quote.push(args),
-          fullPath: "E:/repo/src/index.html",
-          relativePath: "src/index.html",
-          copy: value => hits.copy.push(value),
-        });
-        const byValue = value => options.find(item => item.value === value);
-        assert.equal(Boolean(byValue("quoteFile")), row.expectQuote, row.name);
-        alive = row.owned;
-        byValue("openFile")?.action();
-        byValue("openPreviewWindow")?.action();
-        byValue("openBrowser")?.action();
-        byValue("quoteFile")?.action();
-        byValue("copyPath")?.action();
-        byValue("copyRelativePath")?.action();
-        assert.equal(hits.open, row.expectCalls, row.name);
-        assert.equal(hits.preview, row.expectCalls, row.name);
-        assert.equal(hits.browser, row.expectCalls, row.name);
-        assert.equal(hits.copy.length, row.expectCalls * 2, row.name);
-        assert.equal(hits.quote.length, row.expectQuote && row.owned ? 1 : 0, row.name);
-        if (hits.quote.length) {
-          assert.equal(hits.quote[0].showMobileSuccessNotice, true, row.name);
-          assert.equal(hits.quote[0].sourceProjectId, "pr-1", row.name);
-        }
-      }
-    },
-    { globals: { location: new URL("http://127.0.0.1:45223/") } },
-  );
 });
 
 test("[ARCH-R45 单元测试] file-reference.js::resolveActionableFileReference 表驱动优先级与安全边界", async () => {

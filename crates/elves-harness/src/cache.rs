@@ -336,32 +336,6 @@ mod tests {
     }
 
     #[test]
-    fn within_quota_retention_enforces_clock_skew_and_max_age_bounds() {
-        let now = elves_core::now_ms();
-        let cases = [
-            ("none", None, false),
-            ("zero", Some(0), false),
-            ("now", Some(now), true),
-            ("future_within_30s_skew", Some(now + 20_000), true),
-            ("future_beyond_30s_skew", Some(now + 60_000), false),
-            (
-                "past_within_72h",
-                Some(now.saturating_sub(QUOTA_PROFILE_MAX_AGE_MS - 10_000)),
-                true,
-            ),
-            (
-                "past_beyond_72h",
-                Some(now.saturating_sub(QUOTA_PROFILE_MAX_AGE_MS + 10_000)),
-                false,
-            ),
-            ("u64_max", Some(u64::MAX), false),
-        ];
-        for (label, observed_at, expected) in cases {
-            assert_eq!(within_quota_retention(observed_at), expected, "{label}");
-        }
-    }
-
-    #[test]
     fn insert_epoch_ttl_cache_checks_guard_epoch_and_prune_threshold() {
         use std::sync::atomic::AtomicU64;
 

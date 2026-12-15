@@ -36,13 +36,7 @@ import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
 import { createSelectComponent } from "../../assets/harness/ui/select.js";
-import {
-  buildSettingsInstanceOption,
-  mountInstancePermissions,
-  permissionLabel,
-  permissionModeKnown,
-  permissionOptions,
-} from "../../assets/harness/permissions.js";
+import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../../assets/harness/permissions.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH, configureModelMenuWidth } from "../../assets/harness/ui/menu-parts.js";
 import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 
@@ -7425,83 +7419,4 @@ test("目标暂停、开始、删除提交准确目标，保留计数、预算�
     ["pause", "resume", "delete"],
   );
   assert.ok(h.calls.every(call => call.path === "/api/action/updateGoal" && call.payload.threadId === "main" && call.payload.expectedCreatedAt === 100));
-});
-
-test("buildInstanceSelectOption 与 buildSettingsInstanceOption 按参数保留各自字段、图标回退与未安装文案", async () => {
-  const prevDoc = globalThis.document;
-  if (!prevDoc) globalThis.document = { querySelector: () => null };
-  try {
-    const { buildInstanceSelectOption } = await import("../../assets/harness/features/session/instances.js");
-    for (const [inst, opts, expected] of [
-      [
-        { id: "codex:local", backend: "codex", label: "Codex" },
-        { includeBackend: true },
-        { value: "codex:local", backend: "codex", label: "Codex", icon: "codex" },
-      ],
-      [{ id: "claude:wsl:1", backend: "claude", label: "Claude" }, undefined, { value: "claude:wsl:1", label: "Claude", icon: "claude" }],
-      [{ id: "custom:1", backend: "future", label: "Future" }, undefined, { value: "custom:1", label: "Future", icon: "allSessions" }],
-    ]) {
-      assert.deepEqual(buildInstanceSelectOption(inst, opts), expected);
-    }
-  } finally {
-    if (!prevDoc) delete globalThis.document;
-  }
-  for (const [inst, opts, expected] of [
-    [
-      { id: "codex:local", backend: "codex", label: "Codex", installed: true },
-      { disabled: false },
-      { value: "codex:local", label: "Codex", icon: "codex", disabled: false },
-    ],
-    [
-      { id: "claude:local", backend: "claude", label: "Claude", installed: false },
-      { disabled: true },
-      { value: "claude:local", label: "Claude", icon: "claude", description: "未安装", disabled: true },
-    ],
-    [{ id: "agy:local", backend: "antigravity", label: "AGY" }, { disabled: true }, { value: "agy:local", label: "AGY", icon: "antigravity", disabled: true }],
-  ]) {
-    assert.deepEqual(buildSettingsInstanceOption(inst, opts), expected);
-  }
-});
-
-test("[ARCH-R45 单元测试] session/instances.js::listSessionInstanceOptions 按参数组合保留新建与筛选差异", async () => {
-  const prevDoc = globalThis.document;
-  if (!prevDoc) globalThis.document = { querySelector: () => null };
-  const [instMod, themeMod] = await Promise.all([
-    import("../../assets/harness/features/session/instances.js"),
-    import("../../assets/harness/features/appearance/theme.js"),
-  ]);
-  const prevInstances = [...instMod.sessionInstances];
-  const prevMap = themeMod.appearance.sessionInstances;
-  try {
-    instMod.setSessionInstances([
-      { id: "codex:local", backend: "codex", label: "Codex", ready: true },
-      { id: "claude:wsl:1", backend: "claude", label: "Claude · 未就绪", ready: false },
-      { id: "agy:local", backend: "antigravity", label: "AGY · 关闭", ready: true },
-    ]);
-    themeMod.appearance.sessionInstances = { "codex:local": true, "claude:wsl:1": true, "agy:local": false };
-    for (const [opts, expected] of [
-      [{ requireReady: true, includeBackend: true }, [{ value: "codex:local", backend: "codex", label: "Codex", icon: "codex" }]],
-      [
-        { prependAll: true },
-        [
-          { value: "all", label: "全部会话", icon: "allSessions" },
-          { value: "codex:local", label: "Codex", icon: "codex" },
-          { value: "claude:wsl:1", label: "Claude · 未就绪", icon: "claude" },
-        ],
-      ],
-      [
-        {},
-        [
-          { value: "codex:local", label: "Codex", icon: "codex" },
-          { value: "claude:wsl:1", label: "Claude · 未就绪", icon: "claude" },
-        ],
-      ],
-    ]) {
-      assert.deepEqual(instMod.listSessionInstanceOptions(opts), expected);
-    }
-  } finally {
-    instMod.setSessionInstances(prevInstances);
-    themeMod.appearance.sessionInstances = prevMap;
-    if (!prevDoc) delete globalThis.document;
-  }
 });

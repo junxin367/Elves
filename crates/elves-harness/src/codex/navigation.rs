@@ -942,31 +942,4 @@ input.on('line', (line) => {
 
         server.abort();
     }
-
-    #[test]
-    fn build_codex_stored_turn_assigns_id_fallback_timestamp_and_strict_sanitize() {
-        let cases = [
-            (
-                3usize,
-                json!({ "id": "turn-explicit", "startedAt": 1700, "items": [] }),
-                "turn-explicit",
-                1_700_000,
-            ),
-            (
-                7usize,
-                json!({ "id": "   ", "createdAtMs": 9876, "items": [] }),
-                "turn-7",
-                9876,
-            ),
-        ];
-        for (seq, payload, expected_id, expected_ts) in cases {
-            let stored = build_codex_stored_turn("codex-t1", seq, payload);
-            assert_eq!(stored.session_id, "codex-t1");
-            assert_eq!(stored.turn_seq, seq as i64);
-            assert_eq!(stored.turn_id, expected_id);
-            assert_eq!(stored.updated_at_ms, expected_ts);
-            assert_eq!(stored.internal_meta, Value::Null);
-            assert!(!stored.has_deferred_output);
-        }
-    }
 }

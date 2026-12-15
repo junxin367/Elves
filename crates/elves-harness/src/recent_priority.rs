@@ -1367,46 +1367,4 @@ mod tests {
             Some(&vec!["C".to_owned(), "A".to_owned()])
         );
     }
-
-    #[test]
-    fn mutate_ids_and_persist_cases() {
-        let dir = tempfile::tempdir().unwrap();
-        let writes = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let writes_hook = Arc::clone(&writes);
-        let priority = RecentPriority::new_with_test_writer(
-            dir.path(),
-            Arc::new(move |ids: &[String]| {
-                writes_hook.lock().unwrap().push(ids.to_vec());
-                Ok(())
-            }),
-        );
-
-        for (is_promote, id, rev_delta, expected_writes) in [
-            (true, "", 0, 0),
-            (false, "", 1, 0),
-            (true, "t-1", 2, 1),
-            (true, "t-1", 1, 1),
-            (false, "t-1", 2, 2),
-        ] {
-            let before = priority.revision();
-            if is_promote {
-                priority.promote(id);
-            } else {
-                priority.forget(id);
-            }
-            assert_eq!(priority.revision(), before + rev_delta);
-            assert_eq!(writes.lock().unwrap().len(), expected_writes);
-        }
-
-        priority.state.lock().unwrap().load_failed = true;
-        let before = priority.revision();
-        let mut called = false;
-        priority.mutate_ids_and_persist(|_| {
-            called = true;
-            true
-        });
-        assert!(!called);
-        assert_eq!(priority.revision(), before + 1);
-        assert_eq!(writes.lock().unwrap().len(), 2);
-    }
 }

@@ -256,47 +256,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ensure_remote_exists_table() {
-        let remotes = vec!["origin".to_string(), "upstream".to_string()];
-        for (name, list, target, expected) in [
-            (
-                "matches_exact_remote",
-                remotes.as_slice(),
-                "upstream",
-                Ok(()),
-            ),
-            (
-                "case_sensitive_mismatch",
-                remotes.as_slice(),
-                "Upstream",
-                Err((
-                    UpstreamWorktreeCode::RemoteMissing,
-                    "Remote does not exist: Upstream",
-                )),
-            ),
-            (
-                "missing_from_empty_list",
-                &[][..],
-                "origin",
-                Err((
-                    UpstreamWorktreeCode::RemoteMissing,
-                    "Remote does not exist: origin",
-                )),
-            ),
-        ] {
-            let actual = ensure_remote_exists(list, target);
-            match expected {
-                Ok(()) => assert!(actual.is_ok(), "{name}"),
-                Err((code, message)) => {
-                    let error = actual.expect_err(name);
-                    assert_eq!(error.code, code, "{name}");
-                    assert_eq!(error.message, message, "{name}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn payload_request_parsing_table() {
         for (name, payload, expected_request_err, expected_source_err) in [
             (

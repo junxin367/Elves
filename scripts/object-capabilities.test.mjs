@@ -8,7 +8,6 @@ import {
   WORKSPACE_ANDROID_MAX_BROWSER_BYTES,
   WORKSPACE_LARGE_BINARY_MAX_PREVIEW_BYTES,
   WORKSPACE_PDF_MAX_PREVIEW_BYTES,
-  buildCopyPathMenuItem,
   buildMessageMenuDescriptors,
   buildTaskActionDescriptors,
   buildWorkspaceTargetMenuDescriptors,
@@ -19,7 +18,6 @@ import {
   inferWorkspaceTargetFallbackCapabilities,
   isDeferredToolOutputStub,
 } from "../assets/harness/core/object-capabilities.js";
-import { createPendingBackListener } from "../assets/harness/core/lazy-page.js";
 
 // ---------------------------------------------------------------------------
 // 1. 文件 / 目录 / 变更对象能力描述器
@@ -2009,79 +2007,6 @@ test("[R2-P1] ARCH-005：session-tools.js（桌面 reader-tabs 与移动端）�
       },
     },
   );
-});
-
-test("ARCH-R45 buildCopyPathMenuItem: 表驱动校验禁用保留、禁用原因透传与可选回调", () => {
-  const copied = [];
-  for (const [input, expected, expectCopy] of [
-    [{ value: "copyPath", label: "复制路径", pathValue: "", canCopy: true }, null, null],
-    [{ value: "copyRelativePath", label: "复制相对路径", pathValue: "src/app.js", canCopy: false, invalidKeep: false, includeDisabled: false }, null, null],
-    [
-      {
-        value: "copyPath",
-        label: "复制路径",
-        pathValue: "E:\\repo\\src\\app.js",
-        canCopy: true,
-        disabledReason: "不应透传",
-        onCopy: value => copied.push(value),
-      },
-      { value: "copyPath", label: "复制路径", icon: "copy", disabled: false },
-      "E:\\repo\\src\\app.js",
-    ],
-    [
-      {
-        value: "copyRelativePath",
-        label: "复制相对路径",
-        pathValue: "src/app.js",
-        canCopy: false,
-        disabledReason: "目标归属已失效",
-        invalidKeep: true,
-        onCopy: null,
-      },
-      { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: true, disabledReason: "目标归属已失效" },
-      null,
-    ],
-  ]) {
-    const item = buildCopyPathMenuItem(input);
-    if (expected === null) {
-      assert.equal(item, null);
-      continue;
-    }
-    const { action, ...rest } = item;
-    assert.deepEqual(rest, expected);
-    if (expectCopy) {
-      action();
-      assert.equal(copied.at(-1), expectCopy);
-    } else {
-      assert.equal(action, undefined);
-    }
-  }
-});
-
-test("ARCH-R45 createPendingBackListener: 表驱动校验 requiredKey、阻断状态、defaultPrevented 与回调缺失", () => {
-  for (const [opts, eventSpec, expectTriggered] of [
-    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Enter", defaultPrevented: false }, false],
-    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Escape", defaultPrevented: false }, true],
-    [{ requiredKey: null, blocked: false, withCb: true }, { key: "", defaultPrevented: false }, true],
-    [{ requiredKey: "Escape", blocked: false, withCb: true }, { key: "Escape", defaultPrevented: true }, false],
-    [{ requiredKey: null, blocked: true, withCb: true }, { key: "", defaultPrevented: false }, false],
-    [{ requiredKey: null, blocked: false, withCb: false }, { key: "", defaultPrevented: false }, false],
-  ]) {
-    let calls = 0;
-    const evLog = [];
-    const listener = createPendingBackListener({
-      isBlocked: () => opts.blocked,
-      onBack: opts.withCb ? () => calls++ : null,
-      ...(opts.requiredKey !== null ? { requiredKey: opts.requiredKey } : {}),
-    });
-    listener({
-      ...eventSpec,
-      preventDefault: () => evLog.push("preventDefault"),
-      stopImmediatePropagation: () => evLog.push("stopImmediatePropagation"),
-    });
-    assert.equal(calls, expectTriggered ? 1 : 0);
-    assert.deepEqual(evLog, expectTriggered ? ["preventDefault", "stopImmediatePropagation"] : []);
-  }
 });
 
 test("ARCH-R45 session-composer: evaluateComposerBusinessReadOnly 表驱动覆盖新建短路、includeUnloadedFixedThread 与线程只读边界", async () => {

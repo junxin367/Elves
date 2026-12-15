@@ -1013,10 +1013,7 @@ const modules = {
     "features/conversation/history.js",
     () => ({ scheduleHistoryLoad: noop, applyHistoryPageToState: noop, createMainSessionPanelCallbacks: () => ({}) }),
   ],
-  liveIngest: [
-    "features/conversation/live-ingest.js",
-    () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop, ensureActivePaneLiveStore: () => null }),
-  ],
+  liveIngest: ["features/conversation/live-ingest.js", () => ({ applyAnchoredCompactionsToLiveStore: noop, pruneLiveStoreBranch: noop })],
   liveStore: [
     "features/conversation/live-store.js",
     () => ({
@@ -1734,12 +1731,6 @@ const modules = {
       activeInstanceId: () => "codex:local",
       conversationInstanceId: () => "codex:local",
       availableSessionInstances: () => [],
-      buildInstanceSelectOption: (instance, { includeBackend = false } = {}) => ({
-        value: instance?.id ?? "",
-        ...(includeBackend ? { backend: instance?.backend } : {}),
-        label: instance?.label ?? "",
-        icon: ["codex", "claude", "antigravity"].includes(instance?.backend) ? instance.backend : "allSessions",
-      }),
       listSessionInstanceOptions: () => [],
       threadInstanceConfirmed: () => true,
       threadLocation: () => "",

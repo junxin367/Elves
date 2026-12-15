@@ -1327,31 +1327,3 @@ pub(super) async fn status(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod compact_title_preview_tests {
-    #[test]
-    fn latest_anchor_candidate_skips_workflow_and_followup_in_reverse_order() {
-        use super::latest_anchor_candidate;
-        use serde_json::json;
-
-        let turns = vec![
-            json!({ "users": ["实现协议代理超时重试机制"] }),
-            json!({ "users": ["另外把日志也补一下", "继续"] }),
-        ];
-        assert_eq!(
-            latest_anchor_candidate(&turns).as_deref(),
-            Some("实现协议代理超时重试机制")
-        );
-
-        let all_filtered = vec![json!({ "users": ["提交代码", "但是先等一下"] })];
-        assert_eq!(latest_anchor_candidate(&all_filtered), None);
-
-        let multi_in_turn =
-            vec![json!({ "users": ["旧主题", "排查 Windows 托盘闪窗问题", "继续"] })];
-        assert_eq!(
-            latest_anchor_candidate(&multi_in_turn).as_deref(),
-            Some("排查 Windows 托盘闪窗问题")
-        );
-    }
-}

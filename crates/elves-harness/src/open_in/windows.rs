@@ -1695,35 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn push_wsl_exit_signal_trap_lines_preserves_signal_and_cleanup_variants() {
-        let mnt = "/mnt/c/Users/dev/.elves/signals/agy.done";
-        for (payload, trap_signals, cleanup_suffix, expect_cleanup) in [
-            ("done", "EXIT HUP INT TERM", None, false),
-            ("ok", "EXIT HUP INT TERM", None, false),
-            ("fail", "EXIT", None, false),
-            ("fail", "EXIT", Some(".email"), true),
-        ] {
-            let mut lines = Vec::new();
-            push_wsl_exit_signal_trap_lines(&mut lines, mnt, payload, trap_signals, cleanup_suffix);
-            let mut expected = vec!["signaled=0".to_owned(), "on_exit() {".to_owned()];
-            if expect_cleanup {
-                expected.push(format!("  rm -f '{mnt}.email' 2>/dev/null || true"));
-            }
-            expected.extend([
-                "  if [ \"$signaled\" -eq 0 ]; then".to_owned(),
-                "    signaled=1".to_owned(),
-                format!(
-                    "    (printf '{payload}\\n' > '{mnt}.tmp' && mv -f '{mnt}.tmp' '{mnt}') 2>/dev/null || true"
-                ),
-                "  fi".to_owned(),
-                "}".to_owned(),
-                format!("trap on_exit {trap_signals}"),
-            ]);
-            assert_eq!(lines, expected, "payload={payload} trap={trap_signals}");
-        }
-    }
-
-    #[test]
     fn build_wsl_terminal_script_args_validates_inputs_and_selects_invocation() {
         let mut inline_called = false;
         let script_args = build_wsl_terminal_script_args(

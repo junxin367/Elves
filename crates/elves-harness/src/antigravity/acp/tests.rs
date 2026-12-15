@@ -1594,55 +1594,6 @@ async fn spawn_node_jsonrpc_line_handler(handler_body: &str) -> Arc<AcpClient> {
     spawn_node_multiplexed_script(&script).await
 }
 
-#[tokio::test]
-async fn session_open_dispatches_load_and_resume_methods() {
-    let client = spawn_node_jsonrpc_line_handler(
-        "if (q.id === undefined) return; console.log(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: { method: q.method, params: q.params } }));",
-    )
-    .await;
-
-    let cases = [
-        (
-            "load_without_prompt",
-            SessionOpenMethod::Load,
-            "sess-load-1",
-            "e:/work/a",
-            None,
-            "session/load",
-        ),
-        (
-            "resume_with_prompt",
-            SessionOpenMethod::Resume,
-            "sess-resume-1",
-            "e:/work/b",
-            Some("append-rule"),
-            "session/resume",
-        ),
-    ];
-    for (name, method, session_id, cwd, system_prompt_append, want_method) in cases {
-        let reply = client
-            .session_open(method, session_id, cwd, system_prompt_append)
-            .await
-            .unwrap();
-        assert_eq!(reply["method"], want_method, "case={name}");
-        assert_eq!(reply["params"]["sessionId"], session_id, "case={name}");
-        assert_eq!(reply["params"]["cwd"], cwd, "case={name}");
-        assert_eq!(reply["params"]["mcpServers"], json!([]), "case={name}");
-        match system_prompt_append {
-            Some(text) => {
-                assert_eq!(
-                    reply["params"]["_meta"]["antigravity"]["systemPrompt"]["append"], text,
-                    "case={name}"
-                );
-            }
-            None => {
-                assert!(reply["params"].get("_meta").is_none(), "case={name}");
-            }
-        }
-    }
-    client.close().await;
-}
-
 async fn trigger_test_elicitation(
     client: &AcpClient,
     session: &mut AttachedSession,

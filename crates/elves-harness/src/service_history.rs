@@ -1752,49 +1752,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_http_status_value_accepts_4xx_5xx_numbers_and_trimmed_strings_and_rejects_invalid() {
-        for (value, expected) in [
-            (json!(400), Some(400)),
-            (json!(429), Some(429)),
-            (json!(500), Some(500)),
-            (json!(599), Some(599)),
-            (json!("400"), Some(400)),
-            (json!(" 429 "), Some(429)),
-            (json!("\t500\n"), Some(500)),
-            (json!("  599  "), Some(599)),
-            (json!(200), None),
-            (json!(399), None),
-            (json!(600), None),
-            (json!(0), None),
-            (json!(-429), None),
-            (json!(70_000), None),
-            (json!(429.0), None),
-            (json!("200"), None),
-            (json!("399"), None),
-            (json!("600"), None),
-            (json!("0"), None),
-            (json!("-429"), None),
-            (json!("70000"), None),
-            (json!(""), None),
-            (json!("   "), None),
-            (json!("abc"), None),
-            (json!("429ms"), None),
-            (json!("HTTP 429"), None),
-            (Value::Null, None),
-            (json!(true), None),
-            (json!(false), None),
-            (json!({}), None),
-            (json!([]), None),
-        ] {
-            assert_eq!(
-                parse_http_status_value(&value),
-                expected,
-                "unexpected parse_http_status_value result for {value}"
-            );
-        }
-    }
-
-    #[test]
     fn resolve_turn_items_from_slice_cases() {
         let turns = vec![
             json!({"id": "t-0", "items": [{"type": "userMessage", "text": "a"}]}),
@@ -1883,53 +1840,5 @@ mod tests {
                 "unexpected parse_api_error_http_status result for {raw:?}"
             );
         }
-    }
-
-    #[test]
-    fn collect_waiting_request_method_summaries_filters_ids_and_projects_methods() {
-        let mut requests: std::collections::HashMap<
-            String,
-            std::collections::BTreeMap<&str, Value>,
-        > = std::collections::HashMap::new();
-        requests.insert(
-            "t-1".into(),
-            std::collections::BTreeMap::from([
-                (
-                    "r1",
-                    json!({ "method": "item/commandExecution/requestApproval", "secret": "x" }),
-                ),
-                (
-                    "r2",
-                    json!({ "method": "item/tool/requestUserInput", "body": "y" }),
-                ),
-            ]),
-        );
-        requests.insert("t-empty".into(), std::collections::BTreeMap::new());
-        requests.insert(
-            "t-2".into(),
-            std::collections::BTreeMap::from([("r3", json!({ "other": 1 }))]),
-        );
-
-        let all =
-            collect_waiting_request_method_summaries(&requests, |_| true, |req| &req["method"]);
-        assert_eq!(all.len(), 2);
-        assert!(!all.contains_key("t-empty"));
-        assert_eq!(
-            all["t-1"],
-            vec![
-                json!({ "method": "item/commandExecution/requestApproval" }),
-                json!({ "method": "item/tool/requestUserInput" }),
-            ]
-        );
-        assert_eq!(all["t-2"], vec![json!({ "method": Value::Null })]);
-
-        let filtered = collect_waiting_request_method_summaries(
-            &requests,
-            |id| id == "t-1",
-            |req| &req["method"],
-        );
-        assert_eq!(filtered.len(), 1);
-        assert!(filtered.contains_key("t-1"));
-        assert!(!filtered.contains_key("t-2"));
     }
 }

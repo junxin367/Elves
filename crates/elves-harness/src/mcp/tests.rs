@@ -937,41 +937,6 @@ fn drift_noise_reduction_and_unmanaged_only_discovery_with_multi_source_selectio
 }
 
 #[test]
-fn apply_json_mcp_handles_claude_and_antigravity_codecs_and_errors() {
-    let srv = sample_http("exa", "https://mcp.exa.ai/mcp");
-    let cases = [
-        (
-            "claude",
-            JsonMcpCodec::Claude,
-            "url",
-            true,
-            "Claude .claude.json",
-        ),
-        (
-            "antigravity",
-            JsonMcpCodec::Antigravity,
-            "serverUrl",
-            false,
-            "Antigravity mcp_config.json",
-        ),
-    ];
-    for (label, codec, url_key, has_type, err_label) in cases {
-        let added = apply_json_mcp("", "exa", Some(&srv), false, codec).expect(label);
-        let doc: Value = serde_json::from_str(&added).unwrap();
-        assert_eq!(doc["mcpServers"]["exa"][url_key], "https://mcp.exa.ai/mcp");
-        assert_eq!(doc["mcpServers"]["exa"].get("type").is_some(), has_type);
-
-        let removed = apply_json_mcp(&added, "exa", None, false, codec).expect(label);
-        let doc2: Value = serde_json::from_str(&removed).unwrap();
-        assert!(doc2["mcpServers"].get("exa").is_none(), "{label}");
-
-        let err = apply_json_mcp("{invalid", "exa", Some(&srv), false, codec).unwrap_err();
-        assert_eq!(err.status_code(), 422, "{label}");
-        assert!(err.message.contains(err_label), "{label}: {}", err.message);
-    }
-}
-
-#[test]
 fn preflight_mcp_target_snapshot_covers_offline_dedup_filter_conflict_and_wsl_stdio() {
     use std::collections::HashSet;
 

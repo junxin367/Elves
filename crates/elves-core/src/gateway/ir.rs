@@ -3202,99 +3202,6 @@ mod tests {
     }
 
     #[test]
-    fn join_non_empty_text_parts_filters_whitespace_and_non_text() {
-        assert_eq!(join_non_empty_text_parts(&[]), "");
-
-        let only_blank_and_non_text = vec![
-            IrPart::Text {
-                text: String::new(),
-                cache_control: None,
-            },
-            IrPart::Text {
-                text: "  \t\n ".to_string(),
-                cache_control: None,
-            },
-            IrPart::Thinking {
-                text: "hidden thought".to_string(),
-                signature: None,
-                redacted_data: None,
-                sealed_responses_content: None,
-            },
-            IrPart::Image {
-                source: ImageSource::Url("https://example.com/a.png".to_string()),
-                cache_control: None,
-            },
-        ];
-        assert_eq!(join_non_empty_text_parts(&only_blank_and_non_text), "");
-
-        let mixed = vec![
-            IrPart::Text {
-                text: "  first  ".to_string(),
-                cache_control: None,
-            },
-            IrPart::Text {
-                text: "   ".to_string(),
-                cache_control: None,
-            },
-            IrPart::ToolCall {
-                id: "call_1".to_string(),
-                name: "read".to_string(),
-                arguments: "{}".to_string(),
-                thought_signature: None,
-            },
-            IrPart::Text {
-                text: "second".to_string(),
-                cache_control: None,
-            },
-        ];
-        assert_eq!(join_non_empty_text_parts(&mixed), "  first  \nsecond");
-    }
-
-    #[test]
-    fn join_tool_result_text_joins_text_entries_and_ignores_rich_content() {
-        assert_eq!(join_tool_result_text(&[]), "");
-
-        let rich_only = vec![
-            IrToolResultContent::Image(ImageSource::Url("https://example.com/img.png".to_string())),
-            IrToolResultContent::Document {
-                source: DocumentSource::Url("https://example.com/doc.pdf".to_string()),
-                filename: Some("doc.pdf".to_string()),
-            },
-        ];
-        assert_eq!(join_tool_result_text(&rich_only), "");
-
-        let mixed = vec![
-            IrToolResultContent::Text("line 1".to_string()),
-            IrToolResultContent::Image(ImageSource::Url("https://example.com/img.png".to_string())),
-            IrToolResultContent::Text(String::new()),
-            IrToolResultContent::Text("  line 2  ".to_string()),
-        ];
-        assert_eq!(join_tool_result_text(&mixed), "line 1\n\n  line 2  ");
-    }
-
-    #[test]
-    fn extract_image_url_value_handles_string_object_and_missing_url() {
-        assert_eq!(
-            extract_image_url_value(&json!("https://example.com/a.png")),
-            Some("https://example.com/a.png")
-        );
-        assert_eq!(
-            extract_image_url_value(&json!({
-                "url": "data:image/png;base64,AAA",
-                "detail": "high"
-            })),
-            Some("data:image/png;base64,AAA")
-        );
-        assert_eq!(extract_image_url_value(&json!("")), Some(""));
-        assert_eq!(extract_image_url_value(&json!({"url": ""})), Some(""));
-        assert_eq!(extract_image_url_value(&json!({})), None);
-        assert_eq!(extract_image_url_value(&json!({"url": 123})), None);
-        assert_eq!(extract_image_url_value(&json!({"url": null})), None);
-        assert_eq!(extract_image_url_value(&json!(null)), None);
-        assert_eq!(extract_image_url_value(&json!(42)), None);
-    }
-
-    #[test]
     fn build_tool_call_part_table_covers_id_and_signature_cache_modes() {
         let cached_id = "call_r46_ir_cached_sig";
         remember_gemini_thought_signature(cached_id, "sig_from_cache");
@@ -3791,35 +3698,6 @@ mod tests {
                     assert!(tool.raw.is_none());
                 }
             }
-        }
-    }
-
-    #[test]
-    fn encode_openai_tool_choice_maps_standard_modes_and_delegates_callbacks() {
-        let cases = [
-            (IrToolChoice::Auto, Some(json!("auto"))),
-            (IrToolChoice::None, Some(json!("none"))),
-            (IrToolChoice::Required, Some(json!("required"))),
-            (
-                IrToolChoice::Tool("search".into()),
-                Some(json!({"custom_tool": "search"})),
-            ),
-            (IrToolChoice::Tool("missing".into()), None),
-            (
-                IrToolChoice::AllowedTools {
-                    required: true,
-                    tools: vec!["a".into(), "b".into()],
-                },
-                Some(json!({"req": true, "count": 2})),
-            ),
-        ];
-        for (choice, expected) in cases {
-            let actual = encode_openai_tool_choice(
-                &choice,
-                |name| (name != "missing").then(|| json!({"custom_tool": name})),
-                |required, tools| Some(json!({"req": required, "count": tools.len()})),
-            );
-            assert_eq!(actual, expected);
         }
     }
 

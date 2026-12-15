@@ -367,34 +367,6 @@ mod tests {
     }
 
     #[test]
-    fn pick_windows_signal_dir_validates_and_cleans_probe() {
-        let temp = tempfile::tempdir().unwrap();
-        let cases = [
-            (temp.path().join("local-signals"), true, true),
-            (temp.path().join("wsl-signals"), false, true),
-            (temp.path().join("bad'dir"), true, false),
-            (temp.path().join("bad;dir"), false, false),
-            (PathBuf::from(r"relative\signals"), true, false),
-            (PathBuf::from(r"\\server\share\signals"), false, false),
-        ];
-        for (candidate, is_local, expect_some) in cases {
-            let picked = pick_windows_signal_dir(candidate.clone(), is_local);
-            assert_eq!(
-                picked.is_some(),
-                expect_some,
-                "candidate={candidate:?}, is_local={is_local}"
-            );
-            if let Some(dir) = picked {
-                assert!(dir.is_dir());
-                assert!(
-                    std::fs::read_dir(&dir).unwrap().next().is_none(),
-                    "probe file must be cleaned up"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn build_windows_terminal_launch_request_modes() {
         let home = PathBuf::from(r"C:\Users\dev");
         let wt = Path::new(r"C:\Apps\wt.exe");

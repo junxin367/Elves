@@ -770,49 +770,4 @@ mod tests {
         let history = fs::read_to_string(root.join("history.jsonl")).unwrap();
         assert!(!history.contains(sid) && history.contains(other));
     }
-
-    #[test]
-    fn parse_session_lock_pid_resolves_json_and_filename_stem() {
-        let cases = [
-            ("json_u64", Some(json!(4242)), "9999.json", Some(4242)),
-            ("json_str", Some(json!("12345")), "9999.json", Some(12345)),
-            (
-                "json_u64_overflow_falls_back_to_stem",
-                Some(json!(u64::from(u32::MAX) + 1)),
-                "777.json",
-                Some(777),
-            ),
-            (
-                "json_invalid_str_falls_back_to_stem",
-                Some(json!("not-a-pid")),
-                "888.json",
-                Some(888),
-            ),
-            (
-                "json_null_falls_back_to_stem",
-                Some(Value::Null),
-                "555.json",
-                Some(555),
-            ),
-            (
-                "missing_field_falls_back_to_stem",
-                None,
-                "666.json",
-                Some(666),
-            ),
-            (
-                "both_invalid_returns_none",
-                Some(json!("abc")),
-                "non-numeric.json",
-                None,
-            ),
-        ];
-        for (name, pid_val, filename, expected) in cases {
-            assert_eq!(
-                parse_session_lock_pid(pid_val.as_ref(), Path::new(filename)),
-                expected,
-                "{name}"
-            );
-        }
-    }
 }

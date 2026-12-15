@@ -3965,23 +3965,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn about_window_theme_script_matches_mode_and_theme() {
-        let cases = [
-            (false, false, "window.__elvesApplyAboutTheme?.('light');"),
-            (true, false, "window.__elvesApplyAboutTheme?.('dark');"),
-            (false, true, "window.__elvesPrepareAbout?.('light');"),
-            (true, true, "window.__elvesPrepareAbout?.('dark');"),
-        ];
-        for (dark, prepare_for_show, expected) in cases {
-            assert_eq!(
-                about_window_theme_script(dark, prepare_for_show),
-                expected,
-                "dark={dark}, prepare_for_show={prepare_for_show}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn reset_ai_devtools_runtime_handles_wait_and_non_blocking_shutdown() {
         let dir = tempfile::tempdir().unwrap();

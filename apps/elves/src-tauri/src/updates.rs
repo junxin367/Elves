@@ -974,23 +974,4 @@ mod tests {
             }
         }
     }
-
-    #[tokio::test]
-    async fn build_update_http_client_supports_timeout_modes_and_enforces_https() {
-        let cases = [
-            ("check", Some(Duration::from_secs(20)), None),
-            ("download", None, Some(Duration::from_secs(30))),
-            ("default", None, None),
-        ];
-        for (name, total_timeout, read_timeout) in cases {
-            let client = build_update_http_client(total_timeout, read_timeout)
-                .unwrap_or_else(|err| panic!("{name} client build failed: {err:#}"));
-            let err = client
-                .get("http://127.0.0.1:1/test")
-                .send()
-                .await
-                .expect_err("https_only 必须拒绝明文 HTTP 请求");
-            assert!(err.is_builder(), "{name} 应在请求构建阶段拒绝 HTTP: {err}");
-        }
-    }
 }

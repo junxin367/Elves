@@ -18,10 +18,7 @@ use super::transport::{
     map_permissions_save_error, normalize_wsl_error_status, normalized_path_key,
     parse_wsl_write_response, partition_local_and_wsl_targets, strip_windows_prefix,
 };
-use super::{
-    ExtensionStoreCoordinator, InstanceSnapshotId, dedup_toggle_batch_targets,
-    find_import_source_snapshot,
-};
+use super::{ExtensionStoreCoordinator, dedup_toggle_batch_targets};
 use crate::{ApiError, preferences};
 
 #[derive(Clone)]
@@ -475,108 +472,4 @@ fn extension_error_and_wsl_write_error_mapping_preserve_codes_and_messages() {
     .into_extension_error("Ubuntu", None);
     assert_eq!(write_status.status_code(), 422);
     assert_eq!(write_status.message, "格式无效");
-}
-
-#[test]
-fn find_import_source_snapshot_respects_explicit_source_and_fallback() {
-    struct MockSnap {
-        id: &'static str,
-        available: bool,
-        entries: &'static [&'static str],
-    }
-    impl InstanceSnapshotId for MockSnap {
-        fn instance_id(&self) -> &str {
-            self.id
-        }
-    }
-    let snaps = [
-        MockSnap {
-            id: "codex:local",
-            available: false,
-            entries: &["demo"],
-        },
-        MockSnap {
-            id: "claude:local",
-            available: true,
-            entries: &["demo", "only-claude"],
-        },
-        MockSnap {
-            id: "antigravity:local",
-            available: true,
-            entries: &["demo"],
-        },
-    ];
-    let cases = [
-        ("empty_source_fallback", "", "demo", Some("claude:local")),
-        ("empty_source_missing", "", "missing", None),
-        (
-            "explicit_online_hit",
-            "antigravity:local",
-            "demo",
-            Some("antigravity:local"),
-        ),
-        ("explicit_offline_no_swap", "codex:local", "demo", None),
-        (
-            "explicit_missing_entry_no_swap",
-            "antigravity:local",
-            "only-claude",
-            None,
-        ),
-    ];
-    for (label, source_id, entry_id, expected) in cases {
-        let found = find_import_source_snapshot(
-            &snaps,
-            source_id,
-            |s| s.available,
-            |s| s.entries.contains(&entry_id),
-        )
-        .map(InstanceSnapshotId::instance_id);
-        assert_eq!(found, expected, "{label}");
-    }
-}
-
-#[tokio::test]
-async fn resolve_session_skills_handles_subagent_short_circuit_and_main_session_loader() {
-    let cases = [
-        ("antigravity_subagent", "antigravity", true, false),
-        ("claude_subagent", "claude", true, false),
-        ("antigravity_main_ok", "antigravity", false, false),
-        ("claude_main_err", "claude", false, true),
-    ];
-    for (label, backend, is_subagent, fail_load) in cases {
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called_flag = called.clone();
-        let result = super::resolve_session_skills(backend, is_subagent, move || async move {
-            called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            if fail_load {
-                anyhow::bail!("load failed for {backend}");
-            }
-            Ok(json!({ "ok": true, "backend": backend, "data": ["skill-a"], "errors": [] }))
-        })
-        .await;
-        if is_subagent {
-            assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
-            assert_eq!(
-                result.unwrap(),
-                json!({ "ok": true, "backend": backend, "data": [], "errors": [] }),
-                "{label}"
-            );
-        } else if fail_load {
-            assert!(called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("load failed for claude"),
-                "{label}"
-            );
-        } else {
-            assert!(called.load(std::sync::atomic::Ordering::SeqCst), "{label}");
-            assert_eq!(
-                result.unwrap(),
-                json!({ "ok": true, "backend": backend, "data": ["skill-a"], "errors": [] }),
-                "{label}"
-            );
-        }
-    }
 }

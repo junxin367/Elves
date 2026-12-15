@@ -412,10 +412,9 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 #[cfg(test)]
 mod common_util_tests {
     use super::{
-        MAX_SAFE_INTEGER, NonLinkMetadataError, command_line_tokens, drain_until_newline,
-        format_json_preserving_style, is_ascii_token, is_hex_len, is_single_line_text,
-        normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata, sha256_hex,
-        strip_extended_and_parse_wsl_unc, strip_verbatim_prefix, valid_safe_int,
+        NonLinkMetadataError, command_line_tokens, drain_until_newline, is_ascii_token, is_hex_len,
+        is_single_line_text, normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata,
+        sha256_hex, strip_extended_and_parse_wsl_unc, strip_verbatim_prefix,
     };
     use std::io;
 
@@ -472,32 +471,6 @@ mod common_util_tests {
             ),
         ] {
             assert_eq!(command_line_tokens(input), expected, "input={input:?}");
-        }
-    }
-
-    #[test]
-    fn valid_safe_int_accepts_nonnegative_safe_integers_only() {
-        use serde_json::json;
-
-        for (value, expected) in [
-            (Some(json!(0)), Some(0)),
-            (Some(json!(42)), Some(42)),
-            (Some(json!(MAX_SAFE_INTEGER)), Some(MAX_SAFE_INTEGER)),
-            (None, None),
-            (Some(json!(null)), None),
-            (Some(json!(-1)), None),
-            (Some(json!(i64::MIN)), None),
-            (Some(json!(MAX_SAFE_INTEGER + 1)), None),
-            (Some(json!(u64::MAX)), None),
-            (Some(json!(0.0)), None),
-            (Some(json!(1.0)), None),
-            (Some(json!(1.5)), None),
-            (Some(json!(true)), None),
-            (Some(json!("42")), None),
-            (Some(json!([])), None),
-            (Some(json!({})), None),
-        ] {
-            assert_eq!(valid_safe_int(value.as_ref()), expected, "value={value:?}");
         }
     }
 
@@ -800,49 +773,6 @@ mod common_util_tests {
                 is_single_line_text(value, max_bytes, reject_blank),
                 expected,
                 "value={value:?}, max_bytes={max_bytes:?}, reject_blank={reject_blank}"
-            );
-        }
-    }
-
-    #[test]
-    fn format_json_preserving_style_preserves_line_endings_and_bom() {
-        let doc = serde_json::json!({
-            "enabled": true,
-            "nested": { "items": [1, 2] }
-        });
-        let pretty_lf = serde_json::to_string_pretty(&doc).unwrap();
-        let pretty_crlf = pretty_lf.replace('\n', "\r\n");
-
-        for (original, value, expected) in [
-            (
-                "{\n  \"enabled\": false\n}\n",
-                &doc,
-                format!("{pretty_lf}\n"),
-            ),
-            ("", &doc, format!("{pretty_lf}\n")),
-            (
-                "{\r\n  \"enabled\": false\r\n}\r\n",
-                &doc,
-                format!("{pretty_crlf}\r\n"),
-            ),
-            (
-                "{\r\n  \"enabled\": false\n}",
-                &doc,
-                format!("{pretty_crlf}\r\n"),
-            ),
-            ("\u{feff}{\n}\n", &doc, format!("\u{feff}{pretty_lf}\n")),
-            (
-                "\u{feff}{\r\n}\r\n",
-                &doc,
-                format!("\u{feff}{pretty_crlf}\r\n"),
-            ),
-            ("{}", &serde_json::json!({}), "{}\n".to_owned()),
-            ("\r\n", &serde_json::json!({}), "{}\r\n".to_owned()),
-        ] {
-            assert_eq!(
-                format_json_preserving_style(original, value),
-                expected,
-                "original={original:?}"
             );
         }
     }

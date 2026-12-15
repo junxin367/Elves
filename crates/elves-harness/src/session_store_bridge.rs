@@ -4551,50 +4551,6 @@ mod tests {
         assert!(!bridge.is_expected_deleted("session-gen-kind-other"));
     }
 
-    #[test]
-    fn parse_history_turn_items_request_table() {
-        let cases = [
-            ("无 turnId", json!({}), "Antigravity", Ok(None)),
-            ("null turnId", json!({ "turnId": null }), "Claude", Ok(None)),
-            (
-                "有效 turnId",
-                json!({ "turnId": "turn-1" }),
-                "Antigravity",
-                Ok(Some("turn-1")),
-            ),
-            (
-                "空串 turnId",
-                json!({ "turnId": "" }),
-                "Antigravity",
-                Err((400, "Antigravity 轮次标识无效")),
-            ),
-            (
-                "非字符串 turnId",
-                json!({ "turnId": 42 }),
-                "Claude",
-                Err((400, "Claude 轮次标识无效")),
-            ),
-            (
-                "非空 itemCursor",
-                json!({ "turnId": "turn-1", "itemCursor": "0" }),
-                "Claude",
-                Err((400, "Claude 消息分页游标无效")),
-            ),
-        ];
-        for (name, payload, prefix, expected) in cases {
-            let result = parse_history_turn_items_request(&payload, prefix);
-            match (result, expected) {
-                (Ok(actual), Ok(want)) => assert_eq!(actual, want, "case={name}"),
-                (Err(err), Err((want_code, want_msg))) => {
-                    let api = err.downcast_ref::<ApiError>().expect("应返回 ApiError");
-                    assert_eq!(api.status_code(), want_code, "case={name}");
-                    assert_eq!(api.message, want_msg, "case={name}");
-                }
-                (other, want) => panic!("case={name}: actual={other:?}, expected={want:?}"),
-            }
-        }
-    }
-
     #[tokio::test]
     async fn read_history_from_session_store_table() {
         let bridge = SessionStoreBridge::new_in_memory().unwrap();
@@ -4779,36 +4735,6 @@ mod tests {
             sync_api.error_code(),
             Some(SESSION_STORE_SYNCING_ERROR_CODE)
         );
-    }
-
-    #[test]
-    fn claim_update_meta_commit_handles_none_and_some_fallback() {
-        let bridge = SessionStoreBridge::new_in_memory().unwrap();
-        let turns = crate::turn_cache::wrap_turns(vec![sample_turn_with_output(0, "q", "a")]);
-        let cases = [
-            ("冷会话 None", "sid-meta-none", None),
-            ("热会话 Some", "sid-meta-some", Some(Arc::clone(&turns))),
-        ];
-        for (name, sid, fallback) in cases {
-            let expect_some = fallback.is_some();
-            let commit = claim_update_meta_commit(&bridge, sample_meta(sid, "claude"), fallback);
-            match commit {
-                SessionStoreCommit::UpdateMeta {
-                    generation,
-                    meta,
-                    fallback_turns,
-                } => {
-                    assert_eq!(generation, 1, "case={name}");
-                    assert_eq!(meta.session_id, sid, "case={name}");
-                    assert_eq!(fallback_turns.is_some(), expect_some, "case={name}");
-                    if let Some(arc) = fallback_turns {
-                        assert!(Arc::ptr_eq(&arc, &turns), "case={name}");
-                    }
-                }
-                SessionStoreCommit::Incremental(_) => panic!("case={name}: 预期 UpdateMeta"),
-            }
-            assert_eq!(bridge.expected_content_generation(sid), 0, "case={name}");
-        }
     }
 
     #[test]

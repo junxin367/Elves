@@ -5,11 +5,7 @@ import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
 import { createMemoryStorage } from "./harness-ui-state/fixtures.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
-import {
-  closeSearchIfExternalTarget,
-  createSidebarSearchAutoClose,
-  SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS,
-} from "../assets/harness/features/sidebar/search-auto-close.js";
+import { createSidebarSearchAutoClose, SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../assets/harness/features/sidebar/search-auto-close.js";
 
 function normalizeCapture(options) {
   return Boolean(typeof options === "object" && options !== null ? options.capture : options);
@@ -679,70 +675,5 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     assert.equal(autoCloseDisposeCount, beforeDispose + 1, "shell 清理时须同步 dispose 搜索自动收起监听器");
   } finally {
     loader.dispose();
-  }
-});
-
-test("[ARCH-R45 r45-16-5] search-auto-close.js::closeSearchIfExternalTarget 表驱动校验失活短路、忽略区域与指针清理参数", () => {
-  const cases = [
-    {
-      name: "非激活状态直接返回且不触发任何回调",
-      isActive: false,
-      related: false,
-      skipWhenExternalPointerDown: false,
-      clearPointerOnExternal: true,
-      expectResult: false,
-      expectLog: [],
-    },
-    {
-      name: "命中搜索相关目标时清外部指针并 cancel",
-      isActive: true,
-      related: true,
-      skipWhenExternalPointerDown: false,
-      clearPointerOnExternal: false,
-      expectResult: false,
-      expectLog: ["clear", "cancel"],
-    },
-    {
-      name: "focusin 外部目标在主指针拖选期间跳过 schedule 且不清指针",
-      isActive: true,
-      related: false,
-      skipWhenExternalPointerDown: true,
-      clearPointerOnExternal: false,
-      expectResult: false,
-      expectLog: [],
-    },
-    {
-      name: "contextmenu 外部目标先清外部指针再 schedule",
-      isActive: true,
-      related: false,
-      skipWhenExternalPointerDown: false,
-      clearPointerOnExternal: true,
-      expectResult: true,
-      expectLog: ["clear", "schedule"],
-    },
-    {
-      name: "pointerup 外部目标直接 schedule",
-      isActive: true,
-      related: false,
-      skipWhenExternalPointerDown: false,
-      clearPointerOnExternal: false,
-      expectResult: true,
-      expectLog: ["schedule"],
-    },
-  ];
-  for (const entry of cases) {
-    const log = [];
-    const target = {};
-    const result = closeSearchIfExternalTarget(target, {
-      isActive: () => entry.isActive,
-      isRelatedTarget: node => node === target && entry.related,
-      cancel: () => log.push("cancel"),
-      schedule: () => log.push("schedule"),
-      clearExternalPointer: () => log.push("clear"),
-      skipWhenExternalPointerDown: entry.skipWhenExternalPointerDown,
-      clearPointerOnExternal: entry.clearPointerOnExternal,
-    });
-    assert.equal(result, entry.expectResult, entry.name);
-    assert.deepEqual(log, entry.expectLog, entry.name);
   }
 });

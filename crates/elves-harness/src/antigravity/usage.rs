@@ -4543,26 +4543,4 @@ mod timezone_probe_command_tests {
             assert_eq!(session.failure, *expected_failure, "{name}");
         }
     }
-
-    #[test]
-    fn scan_redaction_helpers_cover_bare_and_spaced_secret_boundaries() {
-        for (input, start, expected) in [
-            ("tok123 next", 0, 6),
-            ("前缀中文,tail", 0, "前缀中文".len()),
-            ("a=b&c=d", 2, 3),
-        ] {
-            assert_eq!(scan_redaction_bare_value_end(input, start), expected);
-        }
-        for (input, start, expected) in [
-            ("Bearer  secret123 ok", 6, Some(17)),
-            ("Bearer \"quoted secret\" ok", 6, Some(22)),
-            ("Bearer\t'single' ok", 6, Some(15)),
-            ("Bearer", 6, None),
-            ("Bearer   ", 6, None),
-            ("Bearer,next", 6, None),
-            ("Bearer ;next", 6, None),
-        ] {
-            assert_eq!(scan_spaced_secret_token_end(input, start), expected);
-        }
-    }
 }

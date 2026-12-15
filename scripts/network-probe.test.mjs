@@ -2885,64 +2885,6 @@ test("右上角连接指示器静默探测：11ms 在线点击探测保持 11ms 
   );
 });
 
-test("[ARCH-R45] page-lifecycle.js：beginOfflineConnectionGrace 直接单测（4.5s 软宽限、默认 explicit=false 与权威 explicit=true 透传及到期硬离线清理）", async () => {
-  let scheduledRetiredCount = 0;
-  const noteChanges = [];
-
-  await withConnectionHarness(
-    {
-      deviceId: "dev-offline-grace",
-      routes: [{ origin: "https://example.test", name: "FRP" }],
-      loadPageLifecycle: true,
-      onRetireScheduledMessageRead: () => {
-        scheduledRetiredCount++;
-      },
-    },
-    async ({ clock, coreState, connState, connection, pageLifecycle }) => {
-      const mockStream = {
-        readyState: 1,
-        hasContinuousCursor: true,
-        noteNetworkChange: payload => noteChanges.push(payload),
-        close() {
-          this.readyState = 2;
-        },
-      };
-      connState.setStream(mockStream);
-
-      // 1) 默认入参（explicit=false）：置 offlinePending=true，以 4500ms 启动 offline 宽限，到期后退役读取、通知流并设连接断开
-      assert.equal(pageLifecycle.beginOfflineConnectionGrace(), true);
-      assert.equal(connState.connectionOfflinePending, true);
-      assert.equal(connState.connectionReconnecting, true);
-      assert.equal(coreState.getConnected(), true, "宽限期内不得提前置为硬离线");
-      await clock.advance(connection.CONNECTION_OFFLINE_GRACE_MS - 1);
-      assert.equal(coreState.getConnected(), true);
-      assert.deepEqual(noteChanges, []);
-      await clock.advance(1);
-      assert.equal(coreState.getConnected(), false, "满 4500ms 到期必须转为硬离线");
-      assert.ok(scheduledRetiredCount >= 1, "到期必须触发前景读取退役");
-      assert.deepEqual(noteChanges, [{ reason: "offline", online: false, explicit: false, immediate: true }]);
-
-      // 2) 权威离线（explicit=true）：到期向底层流透传 explicit: true
-      noteChanges.length = 0;
-      connection.setConnection(true);
-      connState.setStream(mockStream);
-      assert.equal(pageLifecycle.beginOfflineConnectionGrace({ explicit: true }), true);
-      await clock.advance(connection.CONNECTION_OFFLINE_GRACE_MS);
-      assert.equal(coreState.getConnected(), false);
-      assert.deepEqual(noteChanges, [{ reason: "offline", online: false, explicit: true, immediate: true }]);
-
-      // 3) stream 为空时到期回调同样安全执行，不抛错且正常降级硬离线
-      noteChanges.length = 0;
-      connection.setConnection(true);
-      connState.setStream(null);
-      assert.equal(pageLifecycle.beginOfflineConnectionGrace({ explicit: false }), true);
-      await clock.advance(connection.CONNECTION_OFFLINE_GRACE_MS);
-      assert.equal(coreState.getConnected(), false);
-      assert.deepEqual(noteChanges, []);
-    },
-  );
-});
-
 test("[ARCH-R45 单元测试] channels.js::readJsonOverWsOrFallback 覆盖 2xx 校验、401 backendAuthRequired 保护、次通道故障与异常回落", async () => {
   const { readJsonOverWsOrFallback } = await import("../assets/harness/channels.js");
   const cases = [

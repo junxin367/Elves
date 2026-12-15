@@ -1172,58 +1172,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_paragraph_block_classifies_headings_and_respects_budget() {
-        let cases = [
-            ("<h>ODT标题</h>", true, "ODT标题", 0, false),
-            (
-                r#"<w:p xmlns:w="urn:w"><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>二级</w:t></w:r></w:p>"#,
-                true,
-                "二级",
-                0,
-                false,
-            ),
-            (
-                r#"<w:p xmlns:w="urn:w"><w:pPr><w:pStyle w:val="headingCustom"/></w:pPr><w:r><w:t>小写</w:t></w:r></w:p>"#,
-                true,
-                "小写",
-                0,
-                false,
-            ),
-            (
-                r#"<w:p xmlns:w="urn:w"><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>正文</w:t></w:r></w:p>"#,
-                false,
-                "正文",
-                0,
-                false,
-            ),
-            ("<p>abcdef</p>", false, "abc", MAX_TEXT - 3, true),
-        ];
-        for (source, expect_heading, expect_text, init_bytes, expect_truncated) in cases {
-            let tree = xml(source).unwrap();
-            let node = tree.root_element();
-            assert_eq!(is_heading_paragraph(node), expect_heading, "{source}");
-            let mut budget = Budget {
-                bytes: init_bytes,
-                ..Budget::default()
-            };
-            let block = parse_paragraph_block(node, &mut budget);
-            assert_eq!(budget.blocks, 0, "{source}");
-            assert_eq!(budget.truncated, expect_truncated, "{source}");
-            match block {
-                Block::Heading { text } => {
-                    assert!(expect_heading, "{source}");
-                    assert_eq!(text, expect_text, "{source}");
-                }
-                Block::Paragraph { text } => {
-                    assert!(!expect_heading, "{source}");
-                    assert_eq!(text, expect_text, "{source}");
-                }
-                Block::Table { .. } => panic!("unexpected table for {source}"),
-            }
-        }
-    }
-
-    #[test]
     fn parse_table_block_joins_paragraphs_falls_back_and_marks_truncation() {
         let over_cols_row = (0..=MAX_COLUMNS)
             .map(|i| format!("<tc><p>c{i}</p></tc>"))

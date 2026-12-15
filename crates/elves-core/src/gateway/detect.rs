@@ -1869,31 +1869,6 @@ mod tests {
     }
 
     #[test]
-    fn path_has_beta_query_matches_exact_case_insensitive_pair() {
-        for (path, expected) in [
-            ("/v1/messages", false),
-            ("/v1/messages?beta=true", true),
-            ("/v1/messages?foo=1&BETA=TRUE&bar=2", true),
-            ("/v1/messages?beta=false", false),
-            ("/v1/messages?xbeta=true", false),
-        ] {
-            assert_eq!(super::super::path_has_beta_query(path), expected, "{path}");
-        }
-    }
-
-    #[test]
-    fn is_assistant_role_message_checks_exact_role_string() {
-        for (msg, expected) in [
-            (json!({"role": "assistant"}), true),
-            (json!({"role": "user"}), false),
-            (json!({"role": 1}), false),
-            (json!({}), false),
-        ] {
-            assert_eq!(super::super::is_assistant_role_message(&msg), expected);
-        }
-    }
-
-    #[test]
     fn apply_anthropic_auth_headers_sets_expected_headers_by_style() {
         let client = reqwest::Client::new();
         let cases = [

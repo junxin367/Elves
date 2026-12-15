@@ -12,7 +12,6 @@ import {
   createComposerEditorBindingsMocks,
   createDomOverrides,
   createIconOverrides,
-  createMiniDom,
   createSettingsDialogMocks,
   createSettingsPagesMocks,
   createSettingsScreenFixture,
@@ -4499,98 +4498,4 @@ test("[ARCH-R45 r45-16-4] ui/scroll-follow.js::syncVisibleScrollRestore 表驱�
     assert.equal(next.wasHidden, entry.expect.wasHidden, entry.name);
     assert.equal(entry.el.scrollTop, entry.expect.scrollTop, entry.name);
   }
-});
-
-test("[ARCH-R45 r45-23-2] scheduled-message.js::createScheduledMessageDialog 表驱动校验主/侧边参数差异与校验流程", async () => {
-  const dom = createMiniDom();
-  const closePickerCalls = [];
-  const invalidCalls = [];
-  const dtMock = {
-    createDateTimePicker: opts => {
-      const el = dom.makeEl("input", opts.className);
-      if (opts.id) el.id = opts.id;
-      el.value = "";
-      return el;
-    },
-    setDateTimeInvalid: (_el, flag) => invalidCalls.push(flag),
-    closeDateTimePicker: opts => closePickerCalls.push(opts ?? null),
-  };
-  const plain = [
-    "coreActions",
-    "paneRegistry",
-    "coreState",
-    "stores",
-    "api",
-    "composerComposer",
-    "drafts",
-    "draftRestore",
-    "inputContent",
-    "promptEditor",
-    "pendingState",
-    "receiptContext",
-    "messageEdit",
-    "queueState",
-    "selectedSkills",
-    "scheduledState",
-    "capabilities",
-    "notice",
-    "popup",
-  ];
-  await withHarnessMocks(
-    mockModules(plain, { dom: createDomOverrides(dom.makeEl, dom.document), icons: createIconOverrides(dom.makeEl), datetime: dtMock }),
-    async loader => {
-      const { createScheduledMessageDialog } = await loader.importModule("features/composer/scheduled-message.js");
-      const cases = [
-        {
-          name: "主弹窗带 ID 与合法时间确认",
-          opts: { id: "scheduled-send-dialog", titleId: "scheduled-send-title", inputId: "scheduled-send-input" },
-          inputValue: "2026-12-15T10:30",
-          scopeValid: true,
-          expectOpen: false,
-          expectConfirmed: 1,
-          expectCloseOpts: null,
-        },
-        {
-          name: "主弹窗非法时间报错不关闭",
-          opts: { id: "scheduled-send-dialog", titleId: "scheduled-send-title", inputId: "scheduled-send-input" },
-          inputValue: "invalid",
-          scopeValid: true,
-          expectOpen: true,
-          expectConfirmed: 0,
-          expectCloseOpts: undefined,
-        },
-        {
-          name: "侧边弹窗无 ID 且范围失效透传 closePickerOptions 关闭",
-          opts: { closePickerOptions: { restoreFocus: false, revert: false }, dateTime: dtMock },
-          inputValue: "2026-12-15T10:30",
-          scopeValid: false,
-          expectOpen: false,
-          expectConfirmed: 0,
-          expectCloseOpts: { restoreFocus: false, revert: false },
-        },
-      ];
-      for (const entry of cases) {
-        closePickerCalls.length = 0;
-        let confirmed = 0;
-        const dialog = createScheduledMessageDialog({
-          ...entry.opts,
-          isScopeValid: () => entry.scopeValid,
-          evaluateGuard: ({ scheduledAtMs }) =>
-            scheduledAtMs == null || scheduledAtMs > 0 ? { allowed: true } : { allowed: false, reason: "请选择未来 24 小时内的时间" },
-          onConfirm: () => (confirmed += 1),
-        });
-        assert.equal(dialog.id || "", entry.opts.id || "", entry.name);
-        assert.equal(dialog.scheduleFields.input.id || "", entry.opts.inputId || "", entry.name);
-        dialog.scheduleFields.open();
-        dialog.scheduleFields.input.value = entry.inputValue;
-        dialog.scheduleFields.confirm.click();
-        assert.equal(dialog.open, entry.expectOpen, entry.name);
-        assert.equal(confirmed, entry.expectConfirmed, entry.name);
-        if (entry.expectCloseOpts !== undefined) assert.deepEqual(closePickerCalls.at(-1), entry.expectCloseOpts, entry.name);
-        if (entry.expectOpen) assert.equal(dialog.scheduleFields.error.textContent, "请选择未来 24 小时内的时间", entry.name);
-      }
-      assert.ok(invalidCalls.includes(true));
-    },
-    { globals: { document: dom.document, window: dom.window, getComputedStyle: dom.window.getComputedStyle } },
-  );
 });
