@@ -17,6 +17,7 @@ import {
   validateStyleEntryLayerPrelude,
 } from "./check-harness-assets.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
+import { missingTypeScriptPackage } from "./harness-ui-state/fixtures.mjs";
 import {
   buildSafeErrorMirror,
   exceedsAssertDiffBudget,
@@ -643,7 +644,7 @@ test("harness-test-hygiene：拦截多参数 join/resolve 拆段绕过，按括�
   assert.deepEqual(checkTestHygieneEntries([["scripts/clean-cross-paren.test.mjs", crossParenClean]]), []);
 });
 
-test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号失明、排除非路径 resolve/join 误报且不吞嵌套 readFile", () => {
+test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号失明、排除非路径 resolve/join 误报且不吞嵌套 readFile", t => {
   // 1) 单引号/双引号/反引号正则字面量后紧跟 readFile 必须精准检出 1（修复手写扫描器末尾失明根因）
   const afterSingleQuoteRegex = ["const re1 = /closeOthers:\\s*'<path /;", 'const css = await readFile("assets/harness/styles/features.css", "utf8");'].join(
     "\n",
@@ -721,7 +722,7 @@ test("harness-test-hygiene（TS AST）：免疫正则字面量引号/反引号�
   );
 
   // 7) 环境中缺少 TypeScript 时必须明确抛错，严禁静默返回 0 放行
-  const missingPkg = resolve(import.meta.dirname, "__missing_ts_hygiene__/package.json");
+  const missingPkg = missingTypeScriptPackage(t);
   assert.throws(
     () => countTestHygieneDebt("const ok = 1;", { tsPackageJson: missingPkg }),
     /未找到 TypeScript/,

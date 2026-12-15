@@ -1,29 +1,40 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { afterEach } from "node:test";
 
 // 分片入口和按名称筛选的同进程入口都要隔离清理栈；按注册的逆序还原嵌套的全局对象。
 export function cleanupStack({ async: waitForCleanup = false } = {}) {
   const callbacks = [];
-  function drain() {
+  afterEach(async () => {
+    const errors = [];
     while (callbacks.length) {
       const cleanup = callbacks.pop();
       try {
-        cleanup();
-      } catch {}
+        const result = cleanup();
+        if (waitForCleanup || typeof result?.then === "function") await result;
+      } catch (error) {
+        errors.push(error);
+      }
     }
-  }
-  async function drainAsync() {
-    while (callbacks.length) {
-      const cleanup = callbacks.pop();
-      try {
-        await cleanup();
-      } catch {}
-    }
-  }
-  afterEach(waitForCleanup ? drainAsync : drain);
+    // 单个卸载失败也要继续还原其余环境，最后让当前用例报告清理错误。
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, `测试清理失败：${errors.map(error => error?.message ?? String(error)).join("；")}`);
+  });
   return fn => {
     if (typeof fn === "function") callbacks.push(fn);
     return fn;
   };
+}
+
+export function missingTypeScriptPackage(t) {
+  // 用包自引用锁定一个不存在的入口，避免从上级 node_modules 或 NODE_PATH 借到真实 TypeScript。
+  const root = resolve(import.meta.dirname, "../../temp");
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, "missing-typescript-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = join(dir, "package.json");
+  writeFileSync(pkg, JSON.stringify({ name: "typescript", exports: "./missing.cjs" }));
+  return pkg;
 }
 
 export function deferred() {

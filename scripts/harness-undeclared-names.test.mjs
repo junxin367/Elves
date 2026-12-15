@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
+import { missingTypeScriptPackage } from "./harness-ui-state/fixtures.mjs";
 import { resolve } from "node:path";
 import { findDuplicateObjectKeys, findRedeclaredNames, findUndeclaredNames, findUnusedNames, loadTypeScript } from "./harness-undeclared-names.mjs";
 
@@ -17,15 +18,17 @@ function check(files) {
   return findUndeclaredNames(requireTs(), sources).map(({ file, line, name }) => `${file.slice("/virtual/".length)}:${line}:${name}`);
 }
 
-test("缺少 TypeScript 时 check-harness-assets 硬门禁必须非零退出且不得输出“均有效”", () => {
+test("缺少 TypeScript 时 check-harness-assets 硬门禁必须非零退出且不得输出“均有效”", t => {
   requireTs();
   const checkScript = resolve(import.meta.dirname, "check-harness-assets.mjs");
-  const missingPkg = resolve(import.meta.dirname, "__missing_ts_dep__/package.json");
+  const missingPkg = missingTypeScriptPackage(t);
+  assert.equal(loadTypeScript(missingPkg), null, "负例不能解析到宿主环境的 TypeScript");
   const res = spawnHiddenSync(process.execPath, [checkScript], {
     encoding: "utf8",
     env: { ...process.env, HARNESS_TS_PACKAGE_JSON: missingPkg },
   });
-  assert.notEqual(res.status, 0, `缺少 TypeScript 时必须以非零状态退出，实际 status=${res.status}`);
+  assert.ifError(res.error);
+  assert.ok(Number.isInteger(res.status) && res.status !== 0, `缺少 TypeScript 时必须以非零状态退出，实际 status=${res.status}`);
   assert.match(res.stderr || "", /未找到 TypeScript/, `stderr 应明确提示缺少 TypeScript，实得：${res.stderr}`);
   assert.doesNotMatch(res.stdout || "", /均有效/, `缺少 TypeScript 时绝不得输出“均有效”，实得：${res.stdout}`);
 });

@@ -63,6 +63,18 @@ class SharedFixtureTests(unittest.TestCase):
                     self.assertEqual(done.returncode, 0, done.stderr)
                     output = json.loads(done.stdout)
                     self.assertEqual(sorted({item["sessionId"] for item in output["sessions"]}), case["expect"]["ids"])
+                    # WSL 需原样交给 Rust 各副本的标题和更新时间，不在测试中另写一套取新逻辑。
+                    expected_rows = [
+                        (sid, title, modified)
+                        for product in case["products"].values()
+                        for sid, title, _, modified, _ in product.get("rows", [])
+                        if sid in case["expect"]["ids"]
+                    ]
+                    self.assertCountEqual(
+                        [(item["sessionId"], item.get("title"), item.get("lastModifiedTime")) for item in output["sessions"]],
+                        expected_rows,
+                        "会话副本的 sessionId、title 和 lastModifiedTime 必须一一对应",
+                    )
                     self.assertEqual(len(output["errors"]), case["expect"]["errors"], output["errors"])
 
 

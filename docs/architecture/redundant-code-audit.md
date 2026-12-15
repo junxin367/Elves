@@ -2,6 +2,12 @@
 
 ## 预计删除行数
 
+**测试维护实施（202，2026-12-15）**：落实 186–188、190–192。相对 `59909c95b`，不含台账共 8 个测试和夹具文件，**删 64、增 65、净增 1 行**，产品和依赖 0 行。修改 8 个现有测试场景，无新增、删除测试或测试文件，不计作纯删除收益。
+
+**Mock 与断言复核（190–201，2026-12-15）**：基于 `59909c95b`，12 项裁决中，**6 项在已测范围内漏报、3 项局部漏报但其他用例能拦截、3 项驳回**。其中只有 190 对故障版运行了完整前端清单。建议整删 **0 条**，预计纯删除 **0 行**，产品与正式测试增删均为 0。测试应保留原职责并校正验证方式，不重复计入 185–189。
+
+**测试维护性复核（185–189，2026-12-15）**：基于 `59909c95b`，复现 2 类业务回归漏报、1 类清理异常漏报、1 类环境误报，另列 1 项既有时序风险。本轮建议整删用例 **0 条**，计入预计冗余删除 **0 行**；审计时产品和正式测试增删均为 0。后续实施范围见 202。
+
 **测试维护 P2 实施（184，2026-12-15）**：相对 `965cc4953`，不含台账共 4 个文件，**删 102、增 220、净增 118 行**。测试源码净增 51 行，开发依赖声明和锁文件净增 67 行，产品代码 0 行。原有测试行为没有取消，不把替换的 102 行计作废弃代码清理收益。
 
 | 编号 | 按改动分摊，含对应测试依赖 | 删除 | 新增 | 净变化 |
@@ -880,3 +886,124 @@ validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_ev
 - Rust 用 `cargo test --offline --locked -j 8 --config profile.test.debug=0 -p elves-harness --lib --no-run` 生成测试程序。并行会话在试验期间提交了 `6b71e182d`（只改 `elves-core`）；另取该提交归档叠加同一补丁做最终集成验收。两个副本和工作区的 4 个改动文件按统一换行核对相同。集成版定向 **17/17**。
 - 默认并行对照：`965cc4953` 原版 **1,722 通过、2 失败、21 忽略**，`6b71e182d` 加 P2 **1,737 通过、1 失败、21 忽略**。共同失败为 `crates/elves-harness/src/codex/commands.rs:417` 的 `codex_mark_unread_persists_overlays_projection_rejects_side_or_active_and_clears_on_read_and_send`，预期忙碌时 409 却收到成功。`crates/elves-harness/src/tests/helpers.rs:364` 对该用例的普通提示词在 20 ms 后结束模拟轮次，调用前未固定忙碌状态。仅基线另有 `local_store/tests.rs` 的 `windows_concurrent_pid_exempt_probe_never_reports_self_pid_as_external_holder` 预期子进程 PID 却得到空列表。两项在原版和同基线 P2 版各自单线程复跑均 **2/2**。初次原版 4 线程运行被临时外层 270 秒上限中断，不计入以上结果。
 - 最终复核：同一集成版测试程序 `--quiet --test-threads=8`，完整 1,759 项，**1,738 通过、0 失败、21 忽略、0 过滤**，230.45 秒。只改变这一次本地运行的并行度，未修改 CI、超时、用例断言或忽略清单，不据此宣称默认并行已经稳定。
+
+## 185–189：测试能否识别真实回归
+
+2026-12-15，Windows x64、Node `v22.23.4`。以 `git archive 59909c95b` 副本做故障注入，环境对照只改变进程变量。浏览器使用隔离的 Chromium、模拟 HTTP/WS 和虚拟设备，不操作真实授权或会话。185、186 是人为损坏产品后的漏报，不代表当前产品已有这些故障；187、188 是测试自身的问题。189 只复核第 184 项已有记录和源码。
+
+### 185：空闲队列恢复补刷由测试替身自行判定
+
+- `scripts/harness-ui-state/06-sidebar-prompt-queue-receipts.case.mjs:5122` 的 `createQueuedReceiptHarness` 在 `:5175–5178` 自行判断 `resumeQueued` 且空闲就写入 `scheduleReload`，`:5495–5512` 又以这条记录证明补刷。真实路径是 `assets/harness/features/conversation/pending.js:626–650` 分发回执，`conversation-pane.js:2758–2774` 和 `:425–430` 处理队列，主面板经 `history.js:1175`、`event-sync.js:24–59` 重新读取会话。
+- 对照：原用例 **1/1**。只切断真实面板的恢复补刷，原用例仍 **1/1**，`scripts/conversation-pane-parity-receipts.test.mjs` 也 **2/2**（含父套件）。只去掉替身写入的标记，产品正常却 **0/1**。现有浏览器回执套件覆盖了暂停，不能代替此处的恢复检查。
+- 真实面板反证：PC 主面板 1280×860，空闲会话收到不含 `messageId`、含已解除暂停队列快照的成功回执。经 `savePending → resolvePending`，对同一线程记录 `/api/read/queue` 和 `/api/read/thread`。正常、切断、恢复三次的请求数分别为 **1/1、1/0、1/1**，补刷定时器分别为有、无、有，页面均无异常。缺的是正文补读，未证明消息丢失。
+- 优先调整已有浏览器回执用例，要求同一会话实际补读，切断补刷必须失败。分片保留请求分发、旧快照兼容、错误消息 ID、404 和防重复写断言，不让替身替产品决定是否补刷。
+
+### 186：设备撤销测试接受后端不认的字段，未检查确认对象
+
+- `scripts/harness-ui-state/13-context-menu-live-store.case.mjs:1315` 的 `verifyRemoteAccessDevicesInPlaceReuse` 模拟轮询将 d1 改名、移除 d2。`:1387` 按路径后缀返回成功，`:1435` 接受 `deviceId` 或 `id`；`modules.mjs:2316` 的确认框直接同意。`assets/harness/features/remote-access.js:1603–1622、1285–1297` 应读取最新设备显示名称并发送 `{deviceId}`。`crates/elves-harness/src/http_api.rs:404–406` 经 `desktop_remote_access.rs:163–165` 原样转发，`lib.rs:1285–1287` 只读 `deviceId`，缺少时返回“缺少设备 ID”。
+- 分别只改一处：正常 **1/1**；改发 `{id:"d1"}` 仍 **1/1**；让点击闭包引用旧对象，按钮已显示“手机 A（新）”但确认框仍显示“手机 A”，也 **1/1**。改发 `{deviceId:"d2"}` 则 **0/1**，证明原断言仍能识别错误设备。
+- 保留按钮原位复用、未卸载、标签和目标 ID 检查。让现有替身记录确认内容，校验最新名称及 `/api/desktop/remote-access/revoke` 的实际请求字段和次数。错字段、旧名称、错设备三种故障都应分别失败。
+
+### 187：共享清理栈吞掉了两项真实异常
+
+`scripts/harness-ui-state/fixtures.mjs:4–22` 的 `cleanupStack` 同步和异步清理都用空 `catch`。20 个分片有 18 个使用它。人为令一项清理回调抛错，原测试仍通过；改为倒序执行完所有回调后汇总抛错，才报 `hookFailed`。撤去人为异常后，在完整归档运行 `node --test --test-concurrency=8 --test-reporter=tap "scripts/harness-ui-state/*.case.mjs"`，三次均将 `NODE_PATH` 指向同一管理器依赖目录。
+
+| 同一批 20 个分片 | 通过 | 失败 | 跳过 / 取消 |
+| --- | ---: | ---: | ---: |
+| 原版 | 1,238 | 0 | 0 / 0 |
+| 只让清理失败可见 | 1,236 | 2 | 0 / 0 |
+| 保持严格清理，只修正下列两处测试环境 | 1,238 | 0 | 0 / 0 |
+
+- `scripts/harness-ui-state/03-files-subagents-filters.case.mjs:5235、5297–5300` 用纯尺寸对象替换视口，`assets/harness/features/session/open-in.js:569` 卸载时调用 `removeEventListener` 抛 `TypeError`。副本改用带相同尺寸的 `EventTarget`。
+- `scripts/harness-ui-state/20-theme-session-isolation-mobile.case.mjs:80、1421、1456–1457` 登记自动清理后又提前卸载页面和加载器。再次卸载时 `assets/harness/features/scheduled-tasks.js:2247` 报 `window is not defined`。副本去掉两行重复手工释放，保留已登记的倒序清理。
+- 两项定向 **0/2 → 2/2**。三次完整清单各 1,238 个唯一名称，排序后以换行连接的 SHA-256 前 16 位均为 `a44e773da15bcae8`，产品资源无差异。建议保留全部清理动作并报告异常，不用产品兜底适配残缺的测试对象。未据此认定产品存在资源泄漏。
+
+### 188：缺少 TypeScript 的负例取决于开发机模块路径
+
+- `scripts/harness-test-infra.test.mjs:723–734` 和 `scripts/harness-undeclared-names.test.mjs:20–28` 用不存在的 `package.json` 模拟缺依赖。`scripts/harness-undeclared-names.mjs:15–20` 的 `loadTypeScript` 从该位置解析模块，仍可沿 `NODE_PATH` 找到已安装的 TypeScript；`scripts/harness-test-hygiene.mjs:23–32` 指定路径也不能排除此来源。
+- 同一工作区运行 `node --test --test-name-pattern="harness-test-hygiene（TS AST）|缺少 TypeScript 时 check-harness-assets" scripts/harness-test-infra.test.mjs scripts/harness-undeclared-names.test.mjs`。默认环境 **2/2**，只把 `NODE_PATH` 设为 `apps/elves-management/node_modules` 的绝对路径则 **0/2**。解析结果由 `MODULE_NOT_FOUND` 变成实际的 `typescript/lib/typescript.js`，一个未抛预期异常，另一个进程退出码为 0。
+- 应隔离这两个负例的模块解析路径，先证明依赖确实不可解析，再验证必须抛错或非零退出。验收要求两种宿主环境下结果一致，不能放宽门禁或把依赖实际存在误报为门禁失效。
+
+### 189：忙碌断言依赖模拟轮次持续时间（已有风险）
+
+第 184 项默认并行对照中，`crates/elves-harness/src/codex/commands.rs:407–425` 在发送普通消息后预期标记未读返回 409，但两版都曾收到成功。`crates/elves-harness/src/tests/helpers.rs:341–368` 的普通模拟轮次 20 ms 后自动结束，断言时未确保仍在执行。建议复用已有 `wait` 模式，确认执行中再断言 409，显式结束后再验空闲成功；不通过延长等待或降低并行度掩盖问题。本轮未重跑 Rust，不能断言历史失败均由该时间窗口造成。另一次 Windows 占用探测返回空 PID 列表的原因仍不明，不调整相关安全断言。
+
+## 190–201：全项目 Mock 业务逻辑复制与无效断言
+
+2026-12-15，Windows x64，`git archive 59909c95b`。本轮只审计。故障均为隔离副本的人为变异，用来检验现有测试，**不是当前产品已经出现这些故障**。优先级按回归影响、能否被其他用例发现排序，不用代码行数或执行速度判断。
+
+### 范围与判据
+
+| 范围 | 本轮实际检查 |
+| --- | --- |
+| JS、TS 与管理器 | 对 107 个 `scripts/**/*.mjs` 和 `apps/elves-management/scripts/manager-fixture.jsx` 做语法树筛查，含 46 个 `.test.mjs` 和 20 个 `.case.mjs`；对照 272 个非 vendor 前端源文件。检查同名实现、重复条件、同源期望、空集合与条件断言。 |
+| Rust | 扫描 395 个 `.rs`，在含测试属性、测试模块或测试路径的 274 个文件中按词元筛查相同表达式、宽松条件、默认值与条件断言，包含内嵌测试。定向编译运行 Harness，未全跑 Rust 工作区。 |
+| Python、Android、工具 | 检查 4 个 Python 测试文件的 130 个测试方法和 3 个 Java 测试文件的 40 个测试方法，定向运行 WSL 发现和 HEIF 用例。另清点 64 份规则正反例，未把文档中的模型评估题当作产品测试。 |
+
+静态命中只用于选取候选。先核对业务调用及断言意图，再分别改变产品行为、测试替身或输入，最后查找能推翻结论的其他用例。**全仓筛查不等于对所有断言逐条注入故障**。下文行号均指原版。`分片/` 指 `scripts/harness-ui-state/`，`会话/` 指 `assets/harness/features/conversation/`，`AGY/` 指 `crates/elves-harness/src/antigravity/`。
+
+### 在已测范围内漏报
+
+**190，优先处理：新建会话慢回执的归属由 Mock 自行判断。** `分片/20-theme-session-isolation-mobile.case.mjs:3403–3414、3446–3472、3687` 的 `verifySlowCreateReceiptAutoSelect` 手写 `receiptOwnerKey` 和 `receiptInView`。实际 `会话/pending.js:388、742–760` 根据 `会话/receipt-context.js:45–75` 的设备、授权范围、项目和实例决定是否进入新会话。发起创建后切去会话 B，再切回原项目，新建目标没变，但 `selectionToken` 已从 `tok-1` 变为 `tok-3`。
+
+- 仅给真实 `receiptInView` 增加“记录的选择令牌与当前不同就返回 false”，保留所有测试原文。正常与故障版前端均 **1,854/1,854**，均执行了该用例。相邻的发送中状态和普通创建成功用例也未识别这个慢回执错误。
+- 副本中只取消这一场景的 `receiptContext` 替身，继续模拟网络，不改原断言。正常版 **1/1**，会进入 `created-thread-1`；同一故障 **0/1**，实际选择列表为 `[]`。应让现有用例经过真实归属判断，保留切回原项目、创建后首轮失败以及切到其他项目不抢焦点三条检查。
+
+**191，优先处理：WSL 会话发现只比 ID，没验证跨端取新所需的时间。** `scripts/agy-discovery.test.py:50–66` 比较去重 ID 和错误数；`AGY/local_store/tests.rs:2115、2201、2252` 校验本机发现和共享夹具，本机并不消费 Python 输出。真实 `AGY/wsl_discover.py:103–108` 返回 `lastModifiedTime`，`AGY/local_store.rs:1482–1496、336–350` 解析时间并按 ID 取较新记录，相同时间保留首条。
+
+- 只把 Python 输出键改成 `lastModifiedAt`。原 Python 测试前后 **1/1**（各 5 个子场景），本机发现 **4/4**。共享夹具首场景仍有 5 行，带正确时间键的行数 **5 → 0**。
+- 将两次脚本真实输出按上述字段映射交给 Rust 的 `normalize_summary_timestamp` 和 `merge_discovery_entries`。同一 `app-b` 原来保留 11:00 的“App 会话”，变异后时间为空，选中了先出现的 09:00“App 会话旧副本”。这不是完整 WSL 服务联调。建议在原共享夹具核对两份记录各自的原始时间和标题，仍允许 Python 返回重复 ID，合并规则只由 Rust 执行。
+
+**192，优先处理：Android 图片内存上限与测试期望一起变化。** `apps/elves-android/app/src/test/java/com/junxin367/elves/HeifImagePolicyTest.java:144–150` 用生产 `MAX_DECODE_PIXELS` 校验 25MP 约束。对应 `app/src/main/java/com/junxin367/elves/HeifImagePolicy.java:21、133–159`、`HeifImageConverter.java:213` 和 `docs/product-standards/core/product-behavior.md:863`。
+
+- 同一 8160×6120 输入，25MP 上限输出 5773×4330（24,997,090 像素），只把上限改为 40MP 后输出 7302×5477（39,993,054 像素），两次均 **7/7**。改为 50MP 后不再缩小，原第 146 行才失败。确认测试能查“缩没缩”，不能独立验证 25MP。应保留比例和小图原尺寸断言，直接按规范校验输出像素上限；未实测真机内存或 OOM。
+
+**193：隐藏直发与可见队列并存时，活跃标志错了也能通过。** `AGY/queue.rs:982–1016` 的 `direct_message_is_isolated_from_visible_queue_and_promotes_cleanly` 在 `:1011` 允许“不活跃或首条为 queued”。本例可见首条本来就为 `queued`，不能约束前一项。`AGY/turn_dispatch.rs:2488–2517` 运行中引导可产生隐藏直发，`queue.rs:379–416` 不排斥已有普通待发项。`queue.rs:486` 只应过滤隐藏项，结果被 `conversation.rs:1322`、`sides.rs:1098、1136` 用于投影和优先事项。
+
+- 只让队列中存在任意隐藏直发时返回不活跃。实际 `next_ready` 仍命中可见消息，状态仍为 `queued`，`has_active_queue` 由 `true` 变为 `false`，5 项队列及 2 项相关投影测试仍 **7/7**。应分别要求此时可见队列活跃、暂停可见项后隐藏直发不算活跃。未验证实际 UI 排序结果。
+
+**194：合法预发布版本在与自己比较。** `AGY/local_store/tests.rs:2784、2884–2891` 两边都是 `parse_skill_semver("1.0.0-1")`，同时返回 `None` 也相等。原目录同时有正式版 `1.10.0`，即使预发布版没被发现仍选中正式版。
+
+- 在 `AGY/local_store/extensions.rs:107–108` 暂时拒绝所有纯数字预发布标识，相关技能测试仍 **4/4**。只含 `1.0.0-1/SKILL.md` 的隔离目录经 `resolve_skill_entry_file:134–160` 从找到文件变为 `None`。应要求合法版本被实际选中，保留前导零拒绝、正式版和 stable 优先级检查。
+
+**195：哈希总数不能证明每个依赖都有哈希。** `scripts/dup-tools.test.mjs:30–44` 比较整个锁文件的哈希数量和固定版本数量。`scripts/dup-tools/slopo-requirements.txt` 原有 84 个固定版本、2,123 个哈希。仅移除 `aiohappyeyeballs==2.7.1` 的全部两个哈希，仍有 2,121 个，原用例 **1/1**；再改错 `slopo` 版本，第 41 行才失败。应按依赖条目检查，保留版本检查。`scripts/dup-tools.mjs:424–426` 安装仍要求 `--require-hashes`，没有运行安装，也不据此认定安装安全措施失效。
+
+### 局部漏报，其他测试已拦截
+
+| 编号 | 原用例与反例 | 其他保护及建议 |
+| --- | --- | --- |
+| 196 | `分片/fixtures.mjs:33–38` 复制 `assets/harness/features/api.js:30–36` 的 `operationErrorState`。让真实分类器将 409 且 `outcomeUnknown: true` 错判为失败，`11-compaction-fork-scheduled.case.mjs:43–47、926–939` 仍通过。接入真实分类后，`会话/compaction.js:484` 从 `unknown` 且锁定变为 `idle` 且解锁，原断言失败。 | 1,322 项中 1 项失败：`05-goal-queue-compaction.case.mjs:1243` 的目标操作。沿用该分片 `:24–37` 加载真实分类器的方法，保留 502、409 和明确未提交的 503 对照。未证明会自动重发。 |
+| 197 | `分片/11-compaction-fork-scheduled.case.mjs:38–47、2037–2066` 自行计算 `receiptResultState`。让 `assets/harness/features/api.js:38–40` 将 `unknown` 错判成 `failed`，原分支测试仍通过；改用真实分类器后 `会话/pending.js:287、342、372` 不再保留 `forkThread`，`assert.ok(c.pending)` 失败。 | 1,322 项中 2 项失败：`05-goal-queue-compaction.case.mjs:1224、3805` 的目标和问答。应保留恢复原回执、不重复创建、不误跳转断言。`08-reconnect-side-drafts.case.mjs:852` 有类似副本，104 项运行中该副本仅收到 6 次 completed 和 1 次 failed，未证明相同漏报，不另计。 |
+| 198 | `分片/06-sidebar-prompt-queue-receipts.case.mjs:1150、1220、1254、1287` 通过过滤异常状态后比较空数组，或按实际长度裁剪期望。在 `assets/harness/features/sidebar/list.js:1602` 让选中空闲行返回空节点，三项均观测到某一步命中 0 行，却 **3/3**。只增加非空前提后正常 **3/3**，同一故障 **0/3**。 | 隐去执行中行时原第三项已能发现。隐去空闲行，扩大至 1,322 项后其他 7 项失败，含节点复用、菜单和优先事项。应在要求行存在的各个阶段先核实非空，再核对每行状态，不固定重复行数。 |
+
+### 驳回的候选
+
+| 编号 | 看似不合理的代码 | 反证 |
+| --- | --- | --- |
+| 199 | `分片/08-reconnect-side-drafts.case.mjs:1384–1406、3905` 模拟读取失败并设置 `threadReadFailed` | 让真实 `会话/session-reader.js:2004` 不置失败标记，重连轮询场景仍过，但 `scripts/session-model.test.mjs:768、813` 直接失败。保留分别检查读取器和轮询恢复的职责，不认定这项模拟造成未受保护的缺口。 |
+| 200 | `分片/12-instances-ui-components.case.mjs:1959–1983` 两次调用同名格式化函数 | 实际是 `apps/elves-management/src/lib/format.ts:35` 和 `assets/harness/format.js:211` 两个实现。只把管理器的 999.5 进位点改成 1000，三项由 **3/3 → 2/3**，跨端检查精确报 `1000` 与 `1k` 不同。 |
+| 201 | `scripts/harness-test-infra.test.mjs:1589` 的 `strictEqual(NaN, NaN)` | 这是测试断言工具的输入，外层对照原生函数和干净子进程。令 `scripts/harness-test-safety.mjs:1120` 包装器把两端 NaN 误判为不等，原测试 **1/1 → 0/1**，`:1539` 报包装器 false、原生 true。保留语义对照。 |
+
+### 复现口径
+
+- Node `v22.23.4`。190 在副本离线安装锁定依赖，使用 `.github/workflows/main-tests.yml:86` 的 `node --test --test-concurrency=8` 文件清单并加 `--test-reporter=tap`。两轮 4 个套件，零跳过、零取消；含套件的 1,858 个 TAP 名称排序后以换行连接，SHA-256 前 16 位均为 `6900f14539a3e6da`。107 个 MJS 与归档逐字节相同，Harness 资源只差上述一行。
+- 196–198 使用 `node --test --test-concurrency=8 --test-reporter=tap "scripts/harness-ui-state/*.case.mjs" scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/harness-core-primitives.test.mjs scripts/cross-device-recovery-audit.test.mjs`，`NODE_PATH` 指向同一管理器依赖目录。基线及三个独立故障分别通过 **1,322、1,321、1,320、1,315** 项，均无跳过或取消，同一清单摘要 `023ac3b42dd53f56`。196、197 另以同一对用例做交叉对照：真实分类器正常 **2/2**，分别注入故障各只失败对应一项。
+- Rust 用 `cargo test --offline --locked -j 8 --config profile.test.debug=0 -p elves-harness --lib --no-run`，指定独立临时 `--target-dir`。原版定向 10 项通过，加入目录选择和 WSL 输出探针后无故障 **12/12**。Python 用 `wsl.exe -d wsl-elves-us -u elves-test --exec python3 -I -B scripts/agy-discovery.test.py`，仅测试夹具。Android 用 JDK `17.0.20.1`、SDK 35 的 `android.jar` 编译并运行 `HeifImagePolicyTest`，没有构建 APK。
+- 以上为故障注入时的测试表现。按现行功能和其他测试保护范围复核后的实施取舍见 202。
+
+## 202：六项测试维护实施
+
+2026-12-15，Windows x64，基线 `59909c95b`。只改已有测试与共享夹具。下表的故障均在 `git archive` 副本叠加本次测试改动后注入，不是现行产品故障。
+
+| 对应编号 | 修改与保留边界 | 验证结果 |
+| --- | --- | --- |
+| 186 | `13-context-menu-live-store.case.mjs` 保留轮询原位复用检查，核对确认框中的最新设备名、撤销路径、`deviceId` 和调用次数。 | 正常通过；分别改错字段、设备 ID、路径、重复调用、使用旧名称，5 种错误均被识别。 |
+| 187 | `fixtures.mjs` 的 `cleanupStack` 按逆序完成全部清理，单错保留原异常，多错汇总。03 在挂载前提供支持事件的视口；20 的定时任务页面交给登记的清理栈释放。 | 同步、异步两种模式分别注入单错及多错，共 4 次 `hookFailed`；均继续执行其余回调，后续用例正常。原先两处卸载错误不再出现。 |
+| 188 | `harness-test-infra.test.mjs` 和 `harness-undeclared-names.test.mjs` 共用临时自引用包，入口缺失，不能向宿主借用 TypeScript。保留抛错、非零退出和禁止输出成功的校验。 | 默认环境 **2/2**；将 `NODE_PATH` 指向管理器 `node_modules` 后由 **0/2 → 2/2**。独立检查解析报 `MODULE_NOT_FOUND`，测试后删除临时包。 |
+| 190 | `20-theme-session-isolation-mobile.case.mjs` 移除手写的回执归属判断，直接加载真实 `receipt-context.js`。保留切回原项目、首轮失败已创建、停留其他项目不抢焦点三条断言。 | 重放 190 的选择令牌故障，原来整套全绿，现在仅慢回执用例失败，实际未进入新会话。另行忽略项目归属，也能识别错误跳转。 |
+| 191 | `scripts/agy-discovery.test.py` 在原 ID、错误数检查外，按无序多重集合核对各副本的 ID、标题、原始时间，不复制 Rust 取新规则。 | 原 5 个子场景通过；时间字段改名时 3 个有数据的场景失败；只漏较新副本时 ID 集合不变，仅跨库场景指出缺少 `app-b` 11:00 的记录。 |
+| 192 | `HeifImagePolicyTest.java` 按产品规范独立校验 25,000,000 像素上限，保留尺寸、比例及小图原分辨率检查。 | HEIF **7/7**；只把生产常量放宽到 40MP 后，原先漏报的 8160×6120 输入在上限断言处失败。 |
+
+验收：Node `v22.23.4` 按 `.github/workflows/main-tests.yml:86` 执行 `node --test --test-concurrency=8 --test-reporter=tap`，正常 **1,854/1,854**，190 故障版 **1,853/1,854**，两版零跳过、零取消，含套件的名称摘要均为 `6900f14539a3e6da`。`wsl.exe -d wsl-elves-us -u elves-test --exec python3 -I -B scripts/agy-discovery.test.py` 通过；JDK 17、SDK 35 下 `gradlew.bat --offline --no-daemon :app:runJvmTests --continue --no-build-cache --rerun-tasks` **40/40**。管理器 `format:changed`、`format:check`、`check` 通过，`node scripts/check-arch-ratchets.mjs` **22/22**。
+
+185、189、193–195 不在本次实施范围；196–198 有其他测试拦截，不单独改；199–201 保留。无新增依赖，不保留故障注入代码，未构建安装包或 APK。

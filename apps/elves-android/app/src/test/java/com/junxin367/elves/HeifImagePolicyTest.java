@@ -144,7 +144,8 @@ public final class HeifImagePolicyTest {
         int[] phone50Mp = HeifImagePolicy.computeTargetSize(8160, 6120);
         check(phone50Mp != null, "50MP 合法照片应返回安全下采样目标尺寸");
         check(phone50Mp[0] < 8160 && phone50Mp[1] < 6120, "超 25MP 照片应等比缩小");
-        check((long) phone50Mp[0] * (long) phone50Mp[1] <= HeifImagePolicy.MAX_DECODE_PIXELS, "缩小后总像素不得超 25MP 上限");
+        // 产品规定解码目标不超过 25MP，不能用生产常量本身作为期望值。
+        check((long) phone50Mp[0] * phone50Mp[1] <= 25_000_000L, "缩小后总像素不得超 25MP 上限");
         double origRatio = 8160.0 / 6120.0;
         double scaledRatio = (double) phone50Mp[0] / (double) phone50Mp[1];
         check(Math.abs(origRatio - scaledRatio) < 0.01, "缩小后宽高比应保持一致");

@@ -5211,7 +5211,7 @@ test("正文不同文件的打开回执分别保留，结果未知不自动重�
   assert.ok(notices.every(value => value.includes("未能确认应用启动结果")));
 });
 
-async function workspaceOpenInPositionHarness() {
+async function workspaceOpenInPositionHarness(viewport = null) {
   let anchorBox = { left: 577, top: 20, width: 46, height: 28 };
   const rectangle = box => ({ ...box, right: box.left + box.width, bottom: box.top + box.height });
   const item = { id: "main", cwd: "E:\\repo", instanceId: "codex:local" };
@@ -5231,6 +5231,8 @@ async function workspaceOpenInPositionHarness() {
   const anchor = h.dom.element("span");
   host.append(anchor);
   h.dom.body.append(host);
+  // 挂载和卸载必须在同一个视口对象上注册、移除 resize 监听。
+  if (viewport) h.dom.window.visualViewport = { ...interactiveEvents(), ...viewport };
   const mounted = h.openInMod.mountWorkspaceOpenIn({ anchor });
   registerCleanup(() => mounted.dispose());
 
@@ -5250,7 +5252,6 @@ async function workspaceOpenInPositionHarness() {
     popup,
     group,
     arrow,
-    window: h.dom.window,
     popupMod: h.popupMod,
     makeOrdinaryTrigger() {
       const btn = h.dom.element("button", "ordinary");
@@ -5295,9 +5296,8 @@ test("Open in 固定向左，首次打开、列表刷新与全局重定位沿用
 });
 
 test("Open in 保留偏移视口的 8px 边缘留白、上下避让和失效入口清理", async () => {
-  const h = await workspaceOpenInPositionHarness();
+  const h = await workspaceOpenInPositionHarness({ offsetLeft: 100, offsetTop: 40, width: 700, height: 400 });
   const { popup } = h;
-  h.window.visualViewport = { offsetLeft: 100, offsetTop: 40, width: 700, height: 400 };
   for (const [left, top, expectedLeft, expectedTop] of [
     [531, 50, 399, 84],
     [532, 50, 400, 84],

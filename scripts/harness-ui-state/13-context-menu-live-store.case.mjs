@@ -1330,6 +1330,7 @@ async function verifyRemoteAccessDevicesInPlaceReuse() {
   env.window.clearInterval = clearIntervalStub;
   env.window.setTimeout = () => 1;
   env.window.clearTimeout = noop;
+  const confirmations = [];
   const revoked = [];
   let currentDevices = [
     { id: "d1", name: "手机 A", expiresAtMs: 1000, lastSeenAtMs: 100 },
@@ -1337,8 +1338,14 @@ async function verifyRemoteAccessDevicesInPlaceReuse() {
   ];
 
   const loader = openModules(
-    ["dialog", "notice"],
+    ["notice"],
     {
+      dialog: {
+        confirmAction: async (_title, message) => {
+          confirmations.push(message);
+          return true;
+        },
+      },
       dom: { element: env.element, button: env.button },
       button: {
         createButton: ({ label, accessibleLabel, className, disabled, onClick } = {}) => {
@@ -1384,11 +1391,11 @@ async function verifyRemoteAccessDevicesInPlaceReuse() {
               devices: structuredClone(currentDevices),
             };
           }
-          if (path.endsWith("/revoke")) {
+          if (path === "/api/desktop/remote-access/revoke") {
             revoked.push(payload);
             return { status: "ok", devices: [] };
           }
-          return { status: "ok" };
+          throw new Error(`未预期的远程设备请求：${path}`);
         },
       },
     },
@@ -1432,8 +1439,9 @@ async function verifyRemoteAccessDevicesInPlaceReuse() {
   assert.equal(revokeD1.getAttribute("aria-label"), "撤销 手机 A（新） 授权");
   revokeD1.click();
   await settle();
-  assert.equal(revoked[0]?.deviceId ?? revoked[0]?.id, "d1");
-  disposeRemote();
+  assert.equal(confirmations.length, 1);
+  assert.ok(confirmations[0].includes(currentDevices[0].name), "确认框必须使用轮询后的设备名称");
+  assert.deepEqual(revoked, [{ deviceId: "d1" }], "只撤销一次，按后端协议传递 deviceId");
 }
 
 test("文件树：相同目录内容原位复用", verifySessionFilesInPlaceReuse);

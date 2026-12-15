@@ -1453,8 +1453,6 @@ test("定时任务项目菜单：独立工作区入口固定顶部且不计入�
     false,
   );
   assert.notEqual(capturedProjectSelect.selectSearchPlaceholder, "搜索项目");
-  disposeSch();
-  schLoader.dispose();
 });
 
 test("项目菜单：按项目名过滤，回车选中首个命中项", async () => {
@@ -3407,12 +3405,7 @@ async function verifySlowCreateReceiptAutoSelect(sessionObj) {
   let mainState = { selectedId: null, creating: true, selectionToken: "tok-1", selectionVersion: 1, goalVersion: 1 };
   let activePendingRec = null;
 
-  const receiptOwnerKey = payload => {
-    if (payload?.threadId) return JSON.stringify(["thread", payload.threadId]);
-    if (!payload || !("projectId" in payload || "backend" in payload)) return null;
-    return JSON.stringify(["new", payload.backend || "codex", payload.instanceId || "codex:local", payload.projectId || ""]);
-  };
-
+  // 切回原项目后由真实 receipt-context 按设备、授权与新建目标判断回执归属。
   const pendingLoader = openModules(
     ["coreActions", "draftRestore", "scheduledMessage", "goalState", "queue", "queuedEditRecovery", "queuedEdit", "sentDisplay"],
     {
@@ -3441,33 +3434,6 @@ async function verifySlowCreateReceiptAutoSelect(sessionObj) {
       pendingStore: {
         savePending: rec => {
           activePendingRec = rec || null;
-        },
-      },
-      receiptContext: {
-        receiptSurface: "main",
-        receiptOwnerKey,
-        receiptInView: rec => {
-          const target = mainState.selectedId
-            ? { threadId: mainState.selectedId }
-            : mainState.creating
-              ? {
-                  backend: pendingCreationState.creationBackend,
-                  instanceId: pendingCreationState.creationInstanceId,
-                  projectId: pendingCreationState.creationProject,
-                }
-              : null;
-          return receiptOwnerKey(rec?.payload) === receiptOwnerKey(target);
-        },
-        captureReceiptOwner: payload => ({
-          payload,
-          deviceId: sessionObj.device.id,
-          operationScope: "scope-r1",
-          receiptSurface: "main",
-        }),
-        beginReceiptActivity: () => {
-          const f = () => {};
-          f.rebind = () => {};
-          return f;
         },
       },
       receiptRegistry: {
@@ -3547,7 +3513,6 @@ async function verifySlowCreateReceiptAutoSelect(sessionObj) {
   });
   await assert.rejects(mutatePromise2, /首轮失败2/);
   assert.deepEqual(selectedCreated, ["created-thread-1", "created-on-fail-1"], "切去其他项目的新建页时不得误强切入原项目新建的会话");
-  pendingLoader.dispose();
 }
 
 async function verifyQueueReorderAndCompactionFailureIsolation(sessionObj) {
