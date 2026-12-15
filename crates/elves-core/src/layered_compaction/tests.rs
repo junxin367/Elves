@@ -595,7 +595,10 @@ fn detects_compaction_request_by_trailing_instruction() {
 
 #[test]
 fn ignores_normal_request() {
-    let request = json!({ "input": [user_message("just a normal question")] });
+    let request = json!({
+        "client_metadata": {"x-codex-turn-metadata": r#"{"request_kind":"turn"}"#},
+        "input": [compaction_prompt_item()]
+    });
     assert!(!is_compaction_request(Some(&request)));
 }
 
@@ -979,7 +982,8 @@ fn remote_compaction_v2_tail_keeps_latest_item_after_non_trailing_trigger() {
 #[test]
 fn custom_prompt_replaces_last_input_item_text() {
     let request = json!({
-        "input": [user_message("hi"), compaction_prompt_item()]
+        "client_metadata": {"x-codex-turn-metadata": r#"{"request_kind":"compaction"}"#},
+        "input": [user_message("hi"), user_message("You are writing a continuation checkpoint.")]
     });
     let rewritten = apply_custom_compaction_prompt(&request, "自定义压缩提示词");
     let input = rewritten.get("input").and_then(Value::as_array).unwrap();

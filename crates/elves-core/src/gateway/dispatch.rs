@@ -367,9 +367,8 @@ impl Gateway {
                 if !ctx.is_internal_compaction
                     && ctx.req.inbound_protocol == RelayProtocol::Responses
                     && initial_outbound_proto != RelayProtocol::Responses
-                    && crate::layered_compaction::is_remote_compaction_v2_request(Some(
-                        &ctx.req_json,
-                    ))
+                    && ctx.metadata.compaction_kind
+                        == Some(crate::layered_compaction::CompactionKind::RemoteV2)
                 {
                     return self
                         .handoff_remote_v2_compaction_fallback(
@@ -440,8 +439,9 @@ impl Gateway {
             }
         };
 
-        let request_context =
-            RequestContext::from_headers(req.headers.clone()).with_responses_path(&req.path);
+        let request_context = RequestContext::from_headers(req.headers.clone())
+            .with_responses_path(&req.path)
+            .with_websocket(req.transport == ProxyRequestTransport::Ws);
         // 用户要求：本地协议代理保持纯协议网关定位，不对提示词优化或会话命名做任何魔术前缀识别或请求清洗；
         // 隔离（无工具、无 AGENTS.md / Skills / MCP、短生命周期 HTTP）由 elves-harness 的 CLI 启动层独立保证。
         let metadata = extract_request_metadata_with_context(Some(&req_json), &request_context);
@@ -537,7 +537,7 @@ impl Gateway {
             ctx.settings,
             candidates,
             ctx.req.inbound_protocol,
-            &ctx.req_json,
+            ctx.metadata.compaction_kind,
             &ctx.model,
         ) {
             let req_body_text = std::mem::take(&mut ctx.request_body_text);

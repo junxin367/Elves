@@ -94,13 +94,13 @@ pub(crate) fn resolve_local_compaction_kind(
     settings: &BackendSettings,
     candidates: &[RelayProfile],
     inbound_protocol: RelayProtocol,
-    req_json: &Value,
+    kind: Option<CompactionKind>,
     model: &str,
 ) -> Option<CompactionKind> {
     if inbound_protocol != RelayProtocol::Responses {
         return None;
     }
-    if layered_compaction::is_remote_compaction_v2_request(Some(req_json)) {
+    if kind == Some(CompactionKind::RemoteV2) {
         // 原生 Remote Compaction V2（GPT 模型且首候选上游首选出站为 Responses）保持官方直通，不劫持。
         let primary_proto = candidates
             .first()
@@ -118,12 +118,7 @@ pub(crate) fn resolve_local_compaction_kind(
         }
         return Some(CompactionKind::RemoteV2);
     }
-    if settings.layered_compaction_enabled
-        && layered_compaction::is_compaction_request(Some(req_json))
-    {
-        return Some(CompactionKind::Legacy);
-    }
-    None
+    kind.filter(|_| settings.layered_compaction_enabled)
 }
 
 /// 按当前设置与会话缓存租约决定是否使用独立压缩模型。
@@ -839,7 +834,6 @@ impl Gateway {
     ) {
         if let Some(upstream) = state.last_upstream.as_ref() {
             let mut logged_metadata = ctx.metadata.clone();
-            logged_metadata.compaction_requested = true;
             logged_metadata.upstream_request_model = Some(state.active_model);
             self.log_buffered_outcome_with_compaction(
                 ctx.req_id,

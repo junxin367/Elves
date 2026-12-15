@@ -12,6 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::gateway::{choices_has_finish_reason, gemini::payload_has_finish_reason};
+use crate::layered_compaction::CompactionKind;
+use crate::request_headers::RequestContext;
 use crate::settings::{LayeredCompactionModelUsage, RelayProtocol};
 
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -196,8 +198,9 @@ pub struct ProxyRequestRecord {
     pub reasoning_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
     pub reasoning_source: Option<String>,
+    // 旧日志未记录判定结果。新日志的 false 也必须保留，不能用不含 HTTP 请求头的正文重新推断。
     #[serde(default)]
-    pub compaction_requested: bool,
+    pub compaction_requested: Option<bool>,
     #[serde(default)]
     pub layered_compaction_triggered: bool,
     #[serde(default)]
@@ -340,6 +343,7 @@ fn default_proxy_request_transport() -> ProxyRequestTransport {
 pub struct RequestMetadata {
     pub audit: ProxyRequestAudit,
     pub compaction_requested: bool,
+    pub(crate) compaction_kind: Option<CompactionKind>,
     pub model: Option<String>,
     pub upstream_request_model: Option<String>,
     pub upstream_response_model: Option<String>,
@@ -373,11 +377,7 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
                 .flatten(),
             reasoning_effort: record.reasoning_effort.clone(),
             reasoning_source: record.reasoning_source.clone(),
-            compaction_requested: Some(
-                record.compaction_requested
-                    || record.layered_compaction_triggered
-                    || request_body_uses_compaction(&record.request_body),
-            ),
+            compaction_requested: Some(record.is_compaction()),
             layered_compaction_triggered: record.layered_compaction_triggered,
             layered_compaction_retain_tokens: record.layered_compaction_retain_tokens,
             layered_compaction_retained_items: record.layered_compaction_retained_items,
@@ -410,10 +410,17 @@ impl From<&ProxyRequestRecord> for ProxyRequestSummary {
     }
 }
 
-fn request_uses_compaction(request: &Value) -> bool {
-    if crate::layered_compaction::is_any_compaction_request(request) {
-        return true;
+impl ProxyRequestRecord {
+    fn is_compaction(&self) -> bool {
+        self.layered_compaction_triggered
+            || self
+                .compaction_requested
+                .unwrap_or_else(|| request_body_uses_compaction(&self.request_body))
     }
+}
+
+// 日志还需识别 messages 及已改写的交接指令，但这些文本不能触发模型切换。
+fn has_logged_compaction_prompt(request: &Value, context: &RequestContext) -> bool {
     let Some(last) = request
         .get("input")
         .or_else(|| request.get("messages"))
@@ -433,13 +440,16 @@ fn request_uses_compaction(request: &Value) -> bool {
             .unwrap_or_default()
     });
     let text = text.trim_start();
-    text.starts_with(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
-        || (text.starts_with(crate::layered_compaction::COMPACTION_INSTRUCTION_PREFIX)
-            && text.contains(crate::layered_compaction::COMPACTION_INSTRUCTION_SUFFIX))
+    let legacy_message = request.get("input").is_none()
+        && text.starts_with(crate::layered_compaction::COMPACTION_PROMPT_PREFIX);
+    let rewritten = text.starts_with(crate::layered_compaction::COMPACTION_INSTRUCTION_PREFIX)
+        && text.contains(crate::layered_compaction::COMPACTION_INSTRUCTION_SUFFIX);
+    (legacy_message || rewritten) && context.compaction_marker(request) != Some(false)
 }
 
 fn request_body_uses_compaction(body: &str) -> bool {
     if !body.contains("compaction_trigger")
+        && !body.contains("request_kind")
         && !body.contains(crate::layered_compaction::COMPACTION_PROMPT_PREFIX)
         && !body.contains("[Handoff checkpoint]")
     {
@@ -448,7 +458,7 @@ fn request_body_uses_compaction(body: &str) -> bool {
     serde_json::from_str::<Value>(body)
         .ok()
         .as_ref()
-        .is_some_and(request_uses_compaction)
+        .is_some_and(|request| extract_request_metadata(Some(request)).compaction_requested)
 }
 
 fn infer_reasoning_tokens_for_summary(record: &ProxyRequestRecord) -> Option<u64> {
@@ -470,6 +480,13 @@ fn response_body_may_contain_reasoning(response_body: &str) -> bool {
 }
 
 pub fn extract_request_metadata(request_json: Option<&Value>) -> RequestMetadata {
+    extract_request_metadata_with_context(request_json, &RequestContext::default())
+}
+
+pub(crate) fn extract_request_metadata_with_context(
+    request_json: Option<&Value>,
+    context: &RequestContext,
+) -> RequestMetadata {
     let model = request_json
         .and_then(|value| value.get("model"))
         .and_then(Value::as_str)
@@ -518,27 +535,34 @@ pub fn extract_request_metadata(request_json: Option<&Value>) -> RequestMetadata
         None
     };
 
+    let compaction_kind =
+        request_json.and_then(|request| CompactionKind::from_request(request, context));
     RequestMetadata {
         audit: ProxyRequestAudit {
-            thread_id: request_json
-                .and_then(|request| {
-                    request
-                        .pointer("/metadata/thread_id")
-                        .or_else(|| request.pointer("/metadata/session_id"))
-                })
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+            thread_id: context.log_thread_id().map(ToOwned::to_owned).or_else(|| {
+                request_json
+                    .and_then(|request| {
+                        request
+                            .pointer("/metadata/thread_id")
+                            .or_else(|| request.pointer("/metadata/session_id"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+            }),
             turn_id: request_json
                 .and_then(|request| request.pointer("/metadata/turn_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
+                .map(ToString::to_string)
+                .or_else(|| context.turn_id()),
             ..Default::default()
         },
-        compaction_requested: request_json.is_some_and(request_uses_compaction),
+        compaction_requested: compaction_kind.is_some()
+            || request_json.is_some_and(|request| has_logged_compaction_prompt(request, context)),
+        compaction_kind,
         model,
         upstream_request_model: None,
         upstream_response_model: None,
@@ -546,18 +570,6 @@ pub fn extract_request_metadata(request_json: Option<&Value>) -> RequestMetadata
         reasoning_source,
         service_tier,
     }
-}
-
-pub(crate) fn extract_request_metadata_with_context(
-    request_json: Option<&Value>,
-    context: &crate::request_headers::RequestContext,
-) -> RequestMetadata {
-    let mut metadata = extract_request_metadata(request_json);
-    if let Some(thread_id) = context.log_thread_id() {
-        metadata.audit.thread_id = Some(thread_id.to_string());
-    }
-    metadata.audit.turn_id = metadata.audit.turn_id.or_else(|| context.turn_id());
-    metadata
 }
 
 fn request_result(record: &ProxyRequestRecord) -> (ProxyRequestAudit, Option<String>) {
@@ -1610,7 +1622,7 @@ fn find_record_at_path(path: &Path, id: &str) -> std::io::Result<Option<ProxyReq
     unlock_result?;
 
     if let Some(record) = record.as_mut() {
-        record.compaction_requested |= request_body_uses_compaction(&record.request_body);
+        record.compaction_requested = Some(record.is_compaction());
         let (audit, error) = request_result(record);
         record.audit = audit;
         record.error = error;

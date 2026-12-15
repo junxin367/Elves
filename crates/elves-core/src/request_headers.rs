@@ -33,6 +33,7 @@ pub enum ResponsesRequestOperation {
 pub struct RequestContext {
     headers: HeaderMap,
     responses_operation: ResponsesRequestOperation,
+    websocket: bool,
 }
 
 impl RequestContext {
@@ -101,6 +102,35 @@ impl RequestContext {
 
     pub fn responses_operation(&self) -> ResponsesRequestOperation {
         self.responses_operation
+    }
+
+    pub(crate) fn with_websocket(mut self, websocket: bool) -> Self {
+        self.websocket = websocket;
+        self
+    }
+
+    pub(crate) fn compaction_marker(&self, request: &serde_json::Value) -> Option<bool> {
+        // 用户要求按本次请求判断压缩。WS 握手头会跨轮复用，只有 HTTP 可从请求头补充元数据。
+        let marker = |metadata: &serde_json::Value| {
+            metadata
+                .get("request_kind")
+                .map(|kind| kind == "compaction")
+        };
+        let parse = |raw: &str| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .ok()
+                .as_ref()
+                .and_then(marker)
+        };
+        let body = request.pointer("/client_metadata/x-codex-turn-metadata");
+        let kind = body.and_then(|value| match value.as_str() {
+            Some(raw) => parse(raw),
+            None => marker(value),
+        });
+        if self.websocket || kind.is_some() {
+            return kind;
+        }
+        parse(self.headers.get("x-codex-turn-metadata")?.to_str().ok()?)
     }
 
     pub fn user_agent(&self) -> Option<&str> {

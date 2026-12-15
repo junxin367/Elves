@@ -3,7 +3,7 @@
 //! 分开保存，避免纯摘要压缩导致角色、工具配对和短回复指代信息丢失。
 //!
 //! 机制（基于 Codex `core/src/compact.rs` 与 `compact_remote_v2.rs` 源码验证）：
-//! - Codex 压缩走普通 `/responses` 请求，`input` 最后一项是固定的压缩指令 user 消息。
+//! - Codex 压缩走普通 `/responses` 请求，优先按逐请求的 `request_kind` 识别末项 user 压缩指令。
 //! - 上游返回一条 assistant message 作为摘要。
 //! - 本地压缩在请求前摘除“上一条可见 assistant 指代锚点 → 最后一条真实 user →
 //!   当前尾部”，只把更早历史发给摘要模型。
@@ -22,7 +22,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Codex 压缩指令的固定前缀（取自 codex 二进制 `core/src/tasks/compact.rs`）。
+/// 仅用于未提供 `request_kind` 的旧版 Codex。
 pub const COMPACTION_PROMPT_PREFIX: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION";
 
 /// Elves 默认的 LLM 摘要压缩提示词。
@@ -151,7 +151,7 @@ struct LocalCompactionSplit {
 /// 代理接管的压缩请求类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionKind {
-    /// Codex 本地压缩：`input` 末项是 CONTEXT CHECKPOINT COMPACTION 指令。
+    /// Codex 本地压缩：`input` 末项是用于生成摘要的 user 指令。
     Legacy,
     /// Codex Remote Compaction V2：`input` 含 `compaction_trigger`。
     RemoteV2,
@@ -159,13 +159,33 @@ pub enum CompactionKind {
 
 impl CompactionKind {
     pub fn of_request(request_json: &Value) -> Option<Self> {
-        if is_compaction_request(Some(request_json)) {
-            Some(Self::Legacy)
-        } else if is_remote_compaction_v2_request(Some(request_json)) {
-            Some(Self::RemoteV2)
-        } else {
-            None
+        Self::from_request(
+            request_json,
+            &crate::request_headers::RequestContext::default(),
+        )
+    }
+
+    pub(crate) fn from_request(
+        request: &Value,
+        context: &crate::request_headers::RequestContext,
+    ) -> Option<Self> {
+        // V2 的触发项决定响应封装形式，不能因为同样标了 compaction 就走普通摘要。
+        if is_remote_compaction_v2_request(Some(request)) {
+            return Some(Self::RemoteV2);
         }
+        let last = request.get("input")?.as_array()?.last()?;
+        if last.get("role")?.as_str()? != "user"
+            || last.get("type").is_some_and(|kind| kind != "message")
+        {
+            return None;
+        }
+        // 用户要求以请求类型为准：只有旧客户端缺少类型时才看提示词，普通 turn 引用旧指令也不接管。
+        let compact = context.compaction_marker(request).unwrap_or_else(|| {
+            item_text(last)
+                .trim_start()
+                .starts_with(COMPACTION_PROMPT_PREFIX)
+        });
+        compact.then_some(Self::Legacy)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -741,11 +761,8 @@ fn is_local_compaction_control_item(
 ) -> bool {
     match control_kind {
         LocalCompactionControlKind::LegacyPrompt => {
-            index + 1 == input.len()
-                && item.get("role").and_then(Value::as_str) == Some("user")
-                && item_text(item)
-                    .trim_start()
-                    .starts_with(COMPACTION_PROMPT_PREFIX)
+            // 进入此分支前已确认压缩类型，替换和尾部保留都只移除末项，不能再次按旧文案筛选。
+            index + 1 == input.len() && item.get("role").and_then(Value::as_str) == Some("user")
         }
         LocalCompactionControlKind::RemoteV2Trigger => is_remote_compaction_v2_trigger(item),
     }
@@ -2762,24 +2779,9 @@ impl LayeredCompactionResult {
     }
 }
 
-/// 判断请求是否是 Codex 的上下文压缩请求：`input` 最后一项是 user 消息，
-/// 且其文本以固定压缩指令前缀开头。
+/// 仅判断末项 user 指令式压缩；Remote V2 走独立的触发项协议。
 pub fn is_compaction_request(request_json: Option<&Value>) -> bool {
-    let Some(request) = request_json else {
-        return false;
-    };
-    let Some(input) = request.get("input").and_then(Value::as_array) else {
-        return false;
-    };
-    let Some(last) = input.last() else {
-        return false;
-    };
-    if last.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    item_text(last)
-        .trim_start()
-        .starts_with(COMPACTION_PROMPT_PREFIX)
+    request_json.and_then(CompactionKind::of_request) == Some(CompactionKind::Legacy)
 }
 
 /// 若请求是 Codex 压缩请求且配置了自定义压缩提示词，将 `input` 最后一项（压缩指令）的文本
@@ -2808,7 +2810,7 @@ pub fn apply_custom_compaction_prompt(request_json: &Value, custom_prompt: &str)
 
 /// 判断请求是否属于任一种上下文压缩（传统压缩或 Remote Compaction V2）。
 pub fn is_any_compaction_request(request_json: &Value) -> bool {
-    is_compaction_request(Some(request_json)) || is_remote_compaction_v2_request(Some(request_json))
+    CompactionKind::of_request(request_json).is_some()
 }
 
 pub const DEFAULT_COMPACTION_OUTPUT_RESERVE_TOKENS: u64 = 8_192;

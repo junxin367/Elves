@@ -1397,7 +1397,7 @@ fn sample_proxy_record(id: &str) -> ProxyRequestRecord {
         reasoning_tokens: None,
         reasoning_effort: None,
         reasoning_source: None,
-        compaction_requested: false,
+        compaction_requested: Some(false),
         layered_compaction_triggered: false,
         layered_compaction_retain_tokens: None,
         layered_compaction_retained_items: None,

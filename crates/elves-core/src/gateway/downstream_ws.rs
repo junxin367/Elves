@@ -1164,10 +1164,11 @@ mod tests {
             json!({
                 "type": "response.create",
                 "model": "gpt-5.6",
+                "client_metadata": {"x-codex-turn-metadata": r#"{"request_kind":"compaction","compaction":{"trigger":"auto","reason":"context_limit","phase":"mid_turn","strategy":"memento"}}"#},
                 "input": [
                     {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "旧任务"}]},
                     {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "旧回复"}]},
-                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("{}. Summarize.", crate::layered_compaction::COMPACTION_PROMPT_PREFIX)}]}
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "You are writing a continuation checkpoint for an agent task that is still in progress."}]}
                 ]
             }),
         )

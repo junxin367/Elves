@@ -261,7 +261,10 @@ fn responses_post_request(body: Value, transport: ProxyRequestTransport) -> Inbo
         is_count_tokens: false,
         method: "POST".to_string(),
         path: "/v1/responses".to_string(),
-        headers: HeaderMap::new(),
+        headers: HeaderMap::from_iter([(
+            "x-codex-turn-metadata".parse().unwrap(),
+            r#"{"request_kind":"compaction"}"#.parse().unwrap(),
+        )]),
         body: Bytes::from(serde_json::to_vec(&body).unwrap()),
         remote_addr: None,
         transport,
@@ -353,7 +356,7 @@ fn legacy_compaction_body(model: &str) -> Value {
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已确认旧背景"}]},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "最新一轮问题"}]},
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "最新一轮答复"}]},
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("{}. Please summarize.", layered_compaction::COMPACTION_PROMPT_PREFIX)}]}
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "You are writing a continuation checkpoint."}]}
         ]
     })
 }
@@ -374,12 +377,14 @@ fn remote_compaction_v2_body(model: &str, stream: bool) -> Value {
 async fn custom_prompt_and_independent_model_override_restore_original_model() {
     let (base_url, rx) = spawn_mock_responses_upstream(vec![(
         200,
-        responses_completed_message(
-            "resp_cmp_1",
-            "msg_cmp_1",
-            "gpt-5.4-mini",
-            "<analysis>check</analysis><summary>精简交接摘要</summary>",
-        ),
+        json!({
+            "id": "msg_cmp_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "deepseek-v4.1-flash",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "<analysis>check</analysis><summary>精简交接摘要</summary>"}]
+        }),
     )])
     .await;
 
@@ -388,7 +393,7 @@ async fn custom_prompt_and_independent_model_override_restore_original_model() {
     settings.layered_compaction_retain_recent_round_enabled = true;
     settings.layered_compaction_retain_tokens = 24_000;
     settings.layered_compaction_prompt_override = "CUSTOM_HANDOFF_RULES".to_string();
-    enable_gpt_model_override(&mut settings, "gpt-5.4-mini");
+    enable_gpt_model_override(&mut settings, "deepseek-v4.1-flash");
 
     let (status, _, out) =
         send_buffered_compaction(&gateway, &settings, legacy_compaction_body("gpt-5.6")).await;
@@ -400,7 +405,7 @@ async fn custom_prompt_and_independent_model_override_restore_original_model() {
 
     let sent = rx.await.unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0]["model"], "gpt-5.4-mini");
+    assert_eq!(sent[0]["model"], "deepseek-v4.1-flash");
     assert!(sent[0].to_string().contains("CUSTOM_HANDOFF_RULES"));
 }
 
