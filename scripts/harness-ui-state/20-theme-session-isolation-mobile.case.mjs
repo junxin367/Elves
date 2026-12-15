@@ -2,7 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft } from "./composer-fixture.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
-import { createFakeClock, createFakeTimers, diagnosticsFixture, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
+import {
+  noop,
+  asyncNoop,
+  createFakeClock,
+  createFakeTimers,
+  diagnosticsFixture,
+  cleanupStack,
+  deferred,
+  nextTick as settle,
+  createMemoryStorage,
+} from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -11,9 +21,6 @@ import "../harness-esm-loader.mjs";
 import { boundaryLoader } from "./module-fixture.mjs";
 
 const ELVES_WEB_ROOT = resolve(import.meta.dirname, "../../apps/elves/web");
-const noop = () => {};
-const asyncNoop = async () => {};
-
 const registerCleanup = cleanupStack({ async: true });
 
 const loadWithClasses = boundaryLoader({ noop, mode: "classes" });

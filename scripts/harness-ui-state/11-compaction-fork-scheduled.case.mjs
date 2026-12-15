@@ -1,11 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers } from "./receipt-fixture.mjs";
+import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers, ReceiptElement } from "./receipt-fixture.mjs";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
-import { operationErrorState, linkSessionState, nextTick, linkState, fixtureLoader, cleanupStack, deferred } from "./fixtures.mjs";
+import {
+  noop,
+  asyncNoop,
+  createMemoryStorage,
+  operationErrorState,
+  linkSessionState,
+  nextTick,
+  linkState,
+  fixtureLoader,
+  cleanupStack,
+  deferred,
+} from "./fixtures.mjs";
 import { usageBarPercent, createMetricsFixture } from "./metrics-fixture.mjs";
-import { createTestDocument, eventHandlers, TestElement } from "./element.mjs";
+import { createTestDocument, eventHandlers } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { messageActionState, renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
@@ -13,8 +24,6 @@ import { messageActionState, renderMessageActions } from "../../assets/harness/f
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
 const RealDate = Date;
-const noop = () => {};
-const asyncNoop = async () => {};
 
 const registerCleanup = cleanupStack();
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
@@ -24,27 +33,6 @@ async function settle(rounds = 8) {
   for (let i = 0; i < rounds; i++) {
     await nextTick();
   }
-}
-
-function createMemoryStorage(initial = {}) {
-  const records = new Map(Object.entries(initial));
-  return {
-    records,
-    get length() {
-      return records.size;
-    },
-    key: index => [...records.keys()][index] ?? null,
-    getItem: key => (records.has(key) ? records.get(key) : null),
-    setItem: (key, value) => {
-      records.set(String(key), String(value));
-    },
-    removeItem: key => {
-      records.delete(String(key));
-    },
-    clear: () => {
-      records.clear();
-    },
-  };
 }
 
 function createReceiptResultState(receipt) {
@@ -63,25 +51,16 @@ function createApiMock(apiImpl = async () => ({})) {
   });
 }
 
-class FakeDomNode extends TestElement {
+class FakeDomNode extends ReceiptElement {
   constructor(tag = "div", className = "", text = "", ownerDoc = null) {
-    super(tag, className, text);
+    super(tag, className, text, ownerDoc);
     Object.assign(this, {
-      ownerDocument: ownerDoc,
-      dataset: {},
-      id: "",
-      title: "",
-      value: "",
-      type: "",
       name: "",
       placeholder: "",
       checked: false,
       indeterminate: false,
-      disabled: false,
-      hidden: false,
       open: false,
       returnValue: "",
-      scrollTop: 0,
       scrollHeight: 0,
       clientHeight: 400,
       clientWidth: 260,
@@ -92,35 +71,15 @@ class FakeDomNode extends TestElement {
   setAttribute(k, v) {
     const key = String(k);
     const val = String(v);
-    this.attributes.set(key, val);
-    if (key === "id") this.id = val;
-    if (key === "title") this.title = val;
+    super.setAttribute(key, val);
     if (key === "aria-label") this.ariaLabel = val;
-    if (key.startsWith("data-")) {
-      const camel = key.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-      this.dataset[camel] = val;
-    }
-  }
-  getAttribute(k) {
-    return this.attributes.has(k) ? this.attributes.get(k) : null;
   }
   removeAttribute(k) {
     this.attributes.delete(k);
   }
-  hasAttribute(k) {
-    return this.attributes.has(k);
-  }
   dispatchEvent(event) {
     const evt = event && typeof event === "object" ? event : { type: String(event) };
-    evt.target ??= this;
-    evt.currentTarget = this;
-    evt.preventDefault ??= () => {
-      evt.defaultPrevented = true;
-    };
-    evt.stopPropagation ??= noop;
-    evt.stopImmediatePropagation ??= noop;
-    for (const fn of [...(this.listeners.get(evt.type) || [])]) fn.call(this, evt);
-    if (evt.type === "click" && typeof this.onclick === "function") this.onclick(evt);
+    super.dispatchEvent(evt);
     if (evt.type === "change" && typeof this.onchange === "function") this.onchange(evt);
     if (evt.type === "close" && typeof this.onclose === "function") this.onclose(evt);
     return !evt.defaultPrevented;
@@ -129,16 +88,11 @@ class FakeDomNode extends TestElement {
     return this.dispatchEvent({ type, ...payload });
   }
   click() {
-    if (!this.disabled) this.dispatchEvent({ type: "click", button: 0 });
+    if (!this.disabled) super.click();
   }
   focus() {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+    super.focus();
     this.onfocus?.();
-  }
-  blur() {
-    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
-      this.ownerDocument.activeElement = this.ownerDocument.body;
-    }
   }
   showModal() {
     this.open = true;
@@ -150,7 +104,6 @@ class FakeDomNode extends TestElement {
   }
   showPopover() {}
   hidePopover() {}
-  scrollIntoView() {}
   getBoundingClientRect() {
     return { left: 200, top: 120, right: 440, bottom: 156, width: 240, height: 36 };
   }
@@ -3268,7 +3221,6 @@ async function scheduledMessageHarness(overrides = {}) {
   const popupMock = stub("popup", {
     togglePopup: trigger => menus.push(trigger),
     openPopup: trigger => menus.push(trigger),
-    renderPopup: noop,
   });
 
   let stateModRef = null;

@@ -2,7 +2,19 @@
 
 ## 预计删除行数
 
-**P1 测试与门禁清理（126–131，2026-12-15）**：原审计估算净减 15,800–21,600 行。以 P0 提交 `70de147e5` 为基线，工作树非文档部分实际删除 **3,173** 行、新增 **836** 行，**净减 2,337 行**。明细见文末。原估算包含仍有效的场景，不作为删行配额。
+**P2（132–134，2026-12-15）**：原审计估算净减 23,000–30,000 行。相对 P1 工作树，非文档部分实际删除 **13,577** 行、新增 **2,115** 行，**净减 11,462 行**。8 个实机用例保留并迁出，不能将旧位置删掉的行数算成净收益。P1 与 P2 相对 P0 合计净减 **13,799 行**，不含文档及图纸。
+
+| P2 用途 | 文件数 | 删除 | 新增 | 净减 |
+| --- | ---: | ---: | ---: | ---: |
+| 132 旧数据访问库及库内测试、清单 | 10 | 9,783 | 0 | 9,783 |
+| 132 工作区、依赖、锁文件与存储边界注释 | 5 | 30 | 5 | 25 |
+| 132 专属门禁、测试与旧排除项 | 4 | 114 | 1 | 113 |
+| 133 前端 20 组用例 | 20 | 1,823 | 323 | 1,500 |
+| 133 共享模拟与 DOM 夹具 | 8 | 361 | 317 | 44 |
+| 134 手工验收迁出及原入口（含 6 个新文件） | 12 | 1,466 | 1,469 | -3 |
+| **P2 合计，不含文档及图纸** | **59** | **13,577** | **2,115** | **11,462** |
+
+**P1 测试与门禁清理（126–131，2026-12-15）**：原审计估算净减 15,800–21,600 行。以 P0 提交 `70de147e5` 为基线，工作树非文档部分实际删除 **3,173** 行、新增 **836** 行，**净减 2,337 行**。明细见第 126–131 项。原估算包含仍有效的场景，不作为删行配额。
 
 | P1 用途 | 文件数 | 删除 | 新增 | 净减 |
 | --- | ---: | ---: | ---: | ---: |
@@ -11,7 +23,7 @@
 | 门禁脚本、配置与两份 CI 工作流 | 4 | 138 | 150 | -12 |
 | **P1 合计，不含说明文档** | **33** | **3,173** | **836** | **2,337** |
 
-**前九轮只读审计（001–125）**：当时裁决预计删除 **3,253 个物理行**，探测阶段未执行删除。其中源码、测试和工具脚本合计 **3,134 行**，另外 **119 行**为配置、锁文件、静态资源和文档。第九轮新增 **89 行**，均为 Android 原生源码。以下三表按当时基线保留，不是当前待删余额，也不与 iframe、P0 或 P1 实施数字相加。
+**前九轮只读审计（001–125）**：当时裁决预计删除 **3,253 个物理行**，探测阶段未执行删除。其中源码、测试和工具脚本合计 **3,134 行**，另外 **119 行**为配置、锁文件、静态资源和文档。第九轮新增 **89 行**，均为 Android 原生源码。以下三表按当时基线保留，不是当前待删余额，也不与 iframe、P0、P1 或 P2 实施数字相加。
 
 ### 按用途
 
@@ -386,3 +398,55 @@ local_and_wsl_instance_ids_and_edit_replay_prompt claude_wsl_command_uses_shared
 try_save_compaction_preference_validates_and_persists_all_keys save_preferences_patch_respects_expected_and_profile_sync
 validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_evict_for_insert_respects_count_and_inline_byte_limits
 ```
+
+## P2：旧数据访问库、共享夹具与手工验收
+
+来源：同一 Antigravity 会话的 `full-test-and-ratchet-audit.md` 第五节。基于 Windows `main`、P0 提交 `70de147e5` 上的 P1 工作树。用独立 Git 索引记录 P1 树 `70d865e262c3c4cb54b34ce983197dca280a446e` 和 P2 代码树 `1b5a757ad334efa260697c0fb67a9a9699b44b89`，两者均非提交，未修改正式暂存区。按 `git diff --numstat <P1树> <P2树> -- . ':!docs' ':!*.md'` 计入新增文件，两个本地树对象可能被 Git 回收。以下“原”指 P1 树。
+
+| 编号 | 涉及代码 | 删除原因及原报告依据 | 独立反证与复核 | 最终裁决 | 删 / 增 | 实际净减 | 验收方式 |
+| --- | --- | --- | --- | --- | ---: | ---: | --- |
+| 132 | 原 `crates/elves-data/`、`crates/elves-harness/Cargo.toml:15,25`、`scripts/check-arch-ratchets.mjs:733` | 原生数据访问库已没有仓内产品调用，专属 SQLite 检查随之失去作用 | 081 的间接时钟依赖成立，089 的公开 API 也真实存在。补明已有时钟特性后分别核对 Harness、客户端和工作区依赖图 | 确认下线仓内库及专属检查；不涉及用户存档 | 9,927 / 6 | 9,921 | 库下线前 80 项；下线后独立编译、全目标编译、Rust 两组和门禁 |
+| 133 | `scripts/harness-ui-state/` 中 20 个 `.case.mjs`、8 个共享文件 | 原报告把 48,463 行顶层私有代码作为候选，估净减 18,000–25,000 行 | 顶层函数还包含直接断言、真实模块加载及交互编排；统一节点也曾改变事件接线、滚动高度和媒体释放，已按场景保留差异 | 部分删除，仅合并等价夹具与默认值 | 2,184 / 640 | 1,544 | 同名 1,003 项、直接断言逐文件比对、5 个双向故障对照 |
+| 134 | 原 `crates/elves-harness/src/` 下 6 个文件的 8 个 `#[ignore]` 用例 | 原报告建议删除或外迁 1,466 行重型联调 | 默认不跑不等于无效；仍验证真实进程、断开恢复、文件权限、资源释放与外网凭据校验 | 驳回直接删除，迁到 `src/tests/acceptance/`，保留原筛选名 | 1,466 / 1,469 | -3 | 6 份源码比对、编译、全部及忽略名单核对；未运行实机联调 |
+
+### 132 下线边界
+
+- 原 `src/lib.rs:1–17` 导出 `markdown.rs:7` 的 `export_markdown_from_paths`、`provider_sync.rs:300,365` 的同步及保护入口、`storage.rs:35,174,241` 的原生删除、`SQLiteStorageAdapter` 与会话目录聚合。仓内移除调用的历史见 `9d4ada9de`、`2863b141a`。现行 Codex 列表和读取经 `crates/elves-harness/src/codex/catalog.rs:119` 的 `thread/list`、`codex/reads.rs:673` 的 `thread/read`；`apps/elves-manager/src-tauri/Cargo.toml:18` 依赖 `elves-core`。未发现仓内独立发布该库的工作流。仓外自行引用这些公开 API 的代码不在验收范围，不能声称 `elves-session-store` 已替代导出或供应商同步。
+- 原库 9,783 行 = 非测试 Rust 6,044 + `tests/` 3,365 + `storage.rs:2450–2799` 内联测试 350 + 清单 24。按整文件和完整内联块计测试相关 3,715 行，含 `tests/common/mod.rs`，区别于原报告 3,623 行的估算。下线前 `cargo test --locked --offline -p elves-data -- --test-threads=1 --quiet`：内联 9、Markdown 4、供应商同步 29、目录 10、适配器 28，均通过。这些是随库退役的测试，不是原本失效的测试。
+- `session_metrics.rs:102` 仍调用 `Utc::now()`。原 Harness 只声明 `std`，`cargo tree -p elves-harness -e normal,build,features -i chrono` 显示 `clock` 来自旧库。现由 `crates/elves-harness/Cargo.toml:24–25` 直接声明 `clock`。在归档副本分别对 `-p elves-harness`、`-p elves`、`--workspace` 比较 `cargo tree --locked --offline --all-features -e normal,build --prefix none --format "{p}:{f}"`，去本地路径和重复标记后为 304→303、461→460、464→463，均只少 `elves-data v0.1.3`。锁文件只删 18 行，未升级依赖。
+- 移除工作区成员、两个发布 profile 专项、路径依赖、`countElvesDataDirectSqliteOpens` 的采集和裁决、`scripts/arch-ratchets.json` 对应基线、专属测试及 `scripts/dup-tools/slopo.ignore.txt` 的一个过期条目。未放宽其他阈值，未删除 `ELVES_DATA_DIR`、原生 CLI、现行 SQLite、安装迁移和恢复逻辑。同步模块说明与总体架构图，历史发布和验收记录保留。
+
+### 133 夹具裁决
+
+按物理行统计，20 组用例 104,655→103,155，整个目录 110,655→109,111。P1 已有 20 组引用 `modules.mjs`、18 组直接引用 `element.mjs`。按 TypeScript AST 只取文件顶层 `FunctionDeclaration` 的源码范围，P1 共 43,657 行，其中 147 个含 `assert` 或 `assert.*` 调用的函数覆盖 21,086 行；`verify*` 函数覆盖 14,454 行，两者有重叠。这些是函数范围，不是断言本身行数，也不是可删行数。原估算不作为删除配额。
+
+| 编号 | 共享入口（相对 `scripts/harness-ui-state/`） | 被替代的重复代码与保留范围 |
+| --- | --- | --- |
+| 133.1 | `element.mjs:54,287,319,345,376,414` | 01、03、04 的 `createDomEnv` 复用树、控件、选择器和事件；10 的 `WorkspaceElement` 保留工作区尺寸、文本和点击；13 的 `DomNode` 保留跨节点捕获、冒泡顺序与对话框。01 的文字逐层采集、03 的未写高度、04 的节点归属检查不可抹平。 |
+| 133.2 | `receipt-fixture.mjs:4`、`fixtures.mjs:93`、`composer-fixture.mjs:206` | 06/11 共用回执事件与焦点，保留 11 禁用点击及变更、关闭处理；10/17/19 共用斜杠菜单初始化，保留项目选择器、文件提及、菜单定位和加载销毁边界。02/09 的媒体属性与单监听器、05/07/08/20 的输入和发送隔离差异仍保留。 |
+| 133.3 | `12-instances-ui-components.case.mjs:81,111`、`r30-media-stream-fixture.mjs:40,47`、`15-streaming-scheduler-worker.case.mjs:64` | 12 的两个输入框保留缺少 `addEventListener` 时的接线，见 `assets/harness/ui/input.js:175,198`；图标改用共享节点。14–16 及文件提及复用树与监听器；保留滚动重算、媒体离屏和全屏卸载流程。18 去掉重复的属性存储。 |
+| 133.4 | `modules.mjs:2542,2547,2567`、`fixtures.mjs` | 比对 `stub` 的实际默认描述符、调用处 AST 和绑定，删除 57 处与工厂相同的整行覆盖，另移除 10 重复弹层配置。保留不同返回值、动态覆盖、读取时机、每场景新建的可变状态和真实 ESM 挂载。 |
+
+### 134 手工验收位置
+
+下列路径以 `crates/elves-harness/src/` 为根。原模块用 `include!` 引入 `tests/acceptance/` 中的文件，保留私有访问、`#[cfg(windows)]`、`#[ignore]` 和原模块路径。迁入文件 1,463 行，原模块入口 6 行，净增 3 行；仍参与测试编译，不宣称减少编译时间。
+
+| 编号 | 原位置 | 新文件及入口（相对 `tests/acceptance/`） | 保留原因 |
+| --- | --- | --- | --- |
+| 134.1 | `isolated_inference/mod.rs:384–797` | `isolated_inference.rs:3` `live_cli_wire_capture_proves_zero_tools_and_zero_leak_without_proxy` | 真实 CLI 对接本地模拟上游，检查工具及敏感上下文隔离 |
+| 134.2 | `tests/service_side_queue.rs:606–975` | `service_side_queue.rs:3,18` `harness_service_side_real_app_server_lifecycle` 及助手 | `ELVES_SERVICE_CHECK_EXE` 验收真实临时及持久侧会话、恢复和删除 |
+| 134.3 | `tests/diagnostics_and_instances.rs:647–994,2301–2373` | `diagnostics_and_instances.rs:4,353` `claude_wsl_api_end_to_end`、`claude_recap_native_wsl_file_preserves_linux_permissions` | WSL 审批、停止、恢复和隔离文件权限；前者第 117 行仍指定原模型，与现行 WSL 约定不同，本次不改也不执行 |
+| 134.4 | `tests/deletion.rs:686–838` | `deletion.rs:4,27` `permanent_deletion_native_wsl_transport`、`permanent_deletion_native_agy_end_to_end` | Claude 缺失会话清理计划和隔离 `agy` 删除、重连 |
+| 134.5 | `tests/auth_and_transport.rs:451–534` | `auth_and_transport.rs:3` `channel_ngrok_live_token_validation` | 必须显式授权的 `ELVES_NGROK_LIVE_TEST` 外网校验 |
+| 134.6 | `workspace/tests.rs:621–643` | `workspace.rs:4` `workspace_preview_owned_wsl_project_reads_real_file` | WSL 实际 5 MiB 文件和 256 KiB 预览截断 |
+
+### P2 验收记录
+
+环境：Windows，Node `v22.23.4`、Cargo `1.100.1`。以下统计不叠加重复执行、故障注入或子集。未生成安装包、切换服务、触发真实账号或公网联调。
+
+- **编译**：`cargo check --locked --offline -p elves-harness --lib` 与 `cargo check --locked --offline --workspace --all-targets --all-features` 均通过。原有警告未作为清理目标。P2 相对 P1 的 `apps/`、`assets/`、`.github/` 无变更。
+- **Rust**：`cargo test --locked --offline -p elves-harness --lib -- --test-threads=6 --quiet` 1,724 通过、21 忽略；`cargo test --locked --offline --workspace --exclude elves-harness --no-fail-fast -- --test-threads=5 --quiet` 461 通过、1 忽略。合计 2,185 通过、0 失败、22 忽略。未改 4 个供多进程测试调用的子入口。
+- **验收迁移**：用 `rustfmt --edition 2024 --emit stdout` 统一原片段格式，再用 `tokenizeRust` 逐词比较属性、函数和字符串；去掉搬迁片段及对应的 `include!` 后也比较原文件剩余部分，6 组均一致。另用 `rustfmt --edition 2024 --check crates/elves-harness/src/tests/acceptance/*.rs` 验证。对 `cargo test --locked --offline -q -p elves-harness --lib -- --list` 及追加 `--ignored` 的输出，取 `: test` 结尾行排序、以 LF 连接并计算 SHA-256。前后全部 1,745 项均为 `01233723274c2ca663fdb6b6e22833d5753cfcee0e9131b63742c96d70aeeee7`，忽略 21 项均为 `7f050c239eb6638ee2011bf5490439e50424ef3260eefa94b028b6f6a03bc2c6`。
+- **前端**：P1、P2 归档分别执行 `node --test --test-concurrency=5 --test-reporter=tap "scripts/harness-ui-state/*.case.mjs"`，均为 1,003/1,003，零跳过。取 `# Subtest:` 行排序后以 LF 连接，SHA-256 均为 `78547548acd5da44b6c9c50f91d9fffaf3cdf1f75f02572cf6f09723f5c324a9`。逐文件 AST 比较 974 处 `test` 调用的首个参数和 11,660 处直接断言，内容及次序不变。两份工作流的 `node --test --test-concurrency=8` 清单一致，本机按清单 1,571/1,571；较 P1 仅少旧库专属门禁用例。
+- **反向验证**：P1、P2 隔离副本分别先跑原用例，再单独注入同一故障。将 `features/settings/conversation-naming.js:176` 的无效状态固定为假、`session-files.js:407` 的紧凑高度写成空字符串、`features/composer/composer-dom.js:214` 移除优化按钮类名、`features/messages/tool-output.js:203` 禁用既有正文复用、`file-preview.js:848` 跳过全屏时卸载视频源（均相对 `assets/harness/`）。两版原用例各 5/5 通过，注入后各 5/5 在预期断言处失败；不推及未测分支。
+- **工程检查**：`npm --prefix apps/elves-management run format:changed`、`check`（256 个资源、238 个 JS 及 TypeScript）、`dup:lock`（64/64）及 `git diff --check` 通过。`node scripts/check-arch-ratchets.mjs` 全检 22/22，`--quick` 快检 14/14。jscpd 前端生产 603→603、前端测试 2,115→1,951、Rust 生产 6,018→5,880、Rust 测试 745→729。复用原 `TestElement` 与 `mockModules`，没有新增产品实现或锁规则；`.mjs` 不在 slopo 扫描范围，未将其计为已验证。

@@ -172,7 +172,7 @@ cargo check --workspace --locked
 | `apps/elves-android/` | Android 远程接入原生容器（`com.junxin367.elves`，版本与正式签名独立维护） |
 | `crates/elves-harness/` | Harness 核心后台、Codex/Claude/Antigravity 执行引擎、SQLite WAL 存储、定时任务与远程会话 |
 | `crates/elves-core/` | 核心配置、多协议聚合代理网关、统一 IR 转换、上游 WS 连接池与本地上下文压缩 |
-| `crates/elves-data/` | 原生会话索引、数据库读取与数据同步 |
+| `crates/elves-session-store/` | Harness 会话、轮次与大输出的 SQLite 存储 |
 | `crates/elves-assets/` | 客户端与 Harness 共用的内嵌公开网页资源包 |
 | `assets/harness/` | 桌面、网页、PWA 与 Android 共用的工作区前端源码与品牌资源 |
 

@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "crates/elves-assets",
   "crates/elves-core",
-  "crates/elves-data",
   "crates/elves-harness",
   "crates/elves-protocol-types",
   "crates/elves-session-store",
@@ -80,7 +79,7 @@ opt-level = 3
 opt-level = 3
 
 # 用户要求提升正式安装包编译速度：第三方核心依赖保持默认 opt-level=3，
-# 6 个工作区业务 crate 调整为 opt-level=2（减少激进内联与代码膨胀，缩短 LLVM 编速与 NSIS 压缩耗时），
+# 下列工作区业务 crate 调整为 opt-level=2（减少激进内联与代码膨胀，缩短 LLVM 编速与 NSIS 压缩耗时），
 # 并开启增量编译、64 个代码生成单元及符号裁剪（strip="symbols"）。
 # 不使用 package."*"，否则会覆盖 build-override 并让第三方构建脚本与过程宏也按高优化重新编译。
 [profile.release]
@@ -92,9 +91,6 @@ strip = "symbols"
 opt-level = 2
 
 [profile.release.package.elves-core]
-opt-level = 2
-
-[profile.release.package.elves-data]
 opt-level = 2
 
 [profile.release.package.elves-harness]
@@ -123,9 +119,6 @@ codegen-units = 256
 opt-level = 1
 
 [profile.release-fast.package.elves-core]
-opt-level = 1
-
-[profile.release-fast.package.elves-data]
 opt-level = 1
 
 [profile.release-fast.package.elves-harness]

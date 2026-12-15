@@ -269,7 +269,7 @@
         <mxCell id="txt-85" parent="1" value="代理管理器后端" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=top;spacing=0;spacingTop=0;spacingLeft=0;spacingRight=0;spacingBottom=0;fontFamily=Microsoft YaHei;fontSize=28;fontColor=#172B4D;fontStyle=1;strokeColor=none;fillColor=none;" vertex="1">
           <mxGeometry x="1.68e+03" y="524" width="260" height="43.4" as="geometry" />
         </mxCell>
-        <mxCell id="txt-86" parent="1" value="本机 Tauri 命令白名单 · elves-core + elves-data" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=top;spacing=0;spacingTop=0;spacingLeft=0;spacingRight=0;spacingBottom=0;fontFamily=Microsoft YaHei;fontSize=21;fontColor=#596B85;fontStyle=0;strokeColor=none;fillColor=none;" vertex="1">
+        <mxCell id="txt-86" parent="1" value="本机 Tauri 命令白名单 · elves-core" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=top;spacing=0;spacingTop=0;spacingLeft=0;spacingRight=0;spacingBottom=0;fontFamily=Microsoft YaHei;fontSize=21;fontColor=#596B85;fontStyle=0;strokeColor=none;fillColor=none;" vertex="1">
           <mxGeometry x="1.68e+03" y="566" width="632" height="32.6" as="geometry" />
         </mxCell>
         <mxCell id="rect-87" parent="1" value="" style="rounded=1;absoluteArcSize=1;arcSize=28.0;fillColor=#E9EDF4;strokeColor=#E9EDF4;strokeWidth=1.0;html=0;dashed=0;dashPattern=5 3;" vertex="1">

@@ -1,6 +1,35 @@
-import { deferred } from "./fixtures.mjs";
+import { deferred, noop } from "./fixtures.mjs";
+import { TestElement } from "./element.mjs";
 
-const noop = () => {};
+export class ReceiptElement extends TestElement {
+  constructor(tag, className, text, ownerDoc = null) {
+    super(tag, className, text);
+    Object.assign(this, { ownerDocument: ownerDoc, id: "", title: "", type: "", value: "", hidden: false, disabled: false, scrollTop: 0 });
+  }
+  dispatchEvent(event) {
+    const evt = event && typeof event === "object" ? event : { type: String(event) };
+    evt.target ??= this;
+    evt.currentTarget = this;
+    evt.preventDefault ??= () => {
+      evt.defaultPrevented = true;
+    };
+    evt.stopPropagation ??= noop;
+    evt.stopImmediatePropagation ??= noop;
+    for (const fn of [...(this.listeners.get(evt.type) || [])]) fn.call(this, evt);
+    if (evt.type === "click" && typeof this.onclick === "function") this.onclick(evt);
+    return !evt.defaultPrevented;
+  }
+  click() {
+    this.dispatchEvent({ type: "click", button: 0 });
+  }
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur() {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+  }
+  scrollIntoView() {}
+}
 
 function receiptControls(doc) {
   const pendingArea = doc.createElement("div");

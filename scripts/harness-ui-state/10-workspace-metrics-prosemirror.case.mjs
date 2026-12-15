@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compactionBannerElement } from "./element.mjs";
-import { lightweightComposerMocks } from "./composer-fixture.mjs";
+import { compactionBannerElement, FormElement } from "./element.mjs";
+import { createSlashMenuElements, lightweightComposerMocks } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules } from "./modules.mjs";
-import { linkState, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
+import { noop, asyncNoop, linkState, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
@@ -14,32 +14,10 @@ import * as pmVendor from "../../assets/harness/vendor/prosemirror.esm.js";
 
 const openModules = moduleLoader(createHarnessModuleLoader);
 
-const noop = () => {};
-const asyncNoop = async () => {};
 const RealDate = Date;
 const realSetImmediate = setImmediate;
 
 const registerCleanup = cleanupStack();
-
-const popupStub = {
-  activePopup: null,
-  cancelPendingPopup: noop,
-  closeAppMenus: noop,
-  closePopup: noop,
-  contextMenuPointerPosition: () => ({ x: 0, y: 0 }),
-  fitPopup: noop,
-  hasPendingPopup: () => false,
-  isKeyboardContextMenuEvent: () => false,
-  openDeferredPopup: noop,
-  openPopup: noop,
-  pendingPopup: null,
-  registerAppMenuCloser: noop,
-  registerSelectCommitter: noop,
-  renderPopup: noop,
-  resolveContextMenuPopupOptions: () => ({}),
-  setActivePopup: noop,
-  togglePopup: noop,
-};
 
 function createPaneRegistryMock(pane = null, readMainSessionState = () => ({}), overrides = {}) {
   return stub("paneRegistry", {
@@ -90,40 +68,26 @@ function flushTimers(ms = 15) {
 }
 
 // 通用轻量伪 DOM 元素：供 session-tools / appearance dialog / session-menu-controller / session-composer 真实挂载复用。
-function createFakeElement(tag = "div", className = "", text = "") {
-  let ownText = String(text ?? "");
-  const attrs = new Map();
-  const listeners = new Map();
-  const styleProps = new Map();
-  const el = {
-    tagName: String(tag || "div").toUpperCase(),
-    id: "",
-    type: "",
-    name: "",
-    value: "",
-    title: "",
-    placeholder: "",
-    innerHTML: "",
-    tabIndex: -1,
-    hidden: false,
-    disabled: false,
-    inert: false,
-    checked: false,
-    open: false,
-    isConnected: true,
-    scrollTop: 0,
-    scrollLeft: 0,
-    scrollHeight: 0,
-    scrollWidth: 0,
-    clientWidth: 0,
-    clientHeight: 0,
-    offsetWidth: 0,
-    selectionStart: 0,
-    selectionEnd: 0,
-    dataset: {},
-    children: [],
-    parentNode: null,
-    style: {
+class WorkspaceElement extends FormElement {
+  constructor(tag, className, text) {
+    super(tag, className, text);
+    Object.assign(this, {
+      name: "",
+      placeholder: "",
+      innerHTML: "",
+      tabIndex: -1,
+      open: false,
+      scrollLeft: 0,
+      scrollHeight: 0,
+      scrollWidth: 0,
+      clientWidth: 0,
+      clientHeight: 0,
+      offsetWidth: 0,
+      selectionStart: 0,
+      selectionEnd: 0,
+    });
+    const styleProps = new Map();
+    this.style = {
       setProperty(k, v) {
         styleProps.set(k, String(v));
         this[k] = String(v);
@@ -135,222 +99,50 @@ function createFakeElement(tag = "div", className = "", text = "") {
         styleProps.delete(k);
         delete this[k];
       },
-    },
-    className: String(className || ""),
-    classList: {
-      add(...names) {
-        const set = new Set(
-          String(el.className || "")
-            .split(/\s+/)
-            .filter(Boolean),
-        );
-        for (const n of names) if (n) set.add(n);
-        el.className = [...set].join(" ");
-      },
-      remove(...names) {
-        const set = new Set(
-          String(el.className || "")
-            .split(/\s+/)
-            .filter(Boolean),
-        );
-        for (const n of names) set.delete(n);
-        el.className = [...set].join(" ");
-      },
-      toggle(name, force) {
-        const set = new Set(
-          String(el.className || "")
-            .split(/\s+/)
-            .filter(Boolean),
-        );
-        const next = force === undefined ? !set.has(name) : Boolean(force);
-        if (next) set.add(name);
-        else set.delete(name);
-        el.className = [...set].join(" ");
-        return next;
-      },
-      contains(name) {
-        return String(el.className || "")
-          .split(/\s+/)
-          .includes(name);
-      },
-    },
-    get childNodes() {
-      return this.children;
-    },
-    get firstChild() {
-      return this.children[0] || null;
-    },
-    get firstElementChild() {
-      return this.children[0] || null;
-    },
-    get lastElementChild() {
-      return this.children.at(-1) || null;
-    },
-    get textContent() {
-      return this.children.length ? this.children.map(c => c.textContent ?? "").join("") : ownText;
-    },
-    set textContent(v) {
-      ownText = String(v ?? "");
-      this.children = [];
-    },
-    setAttribute(k, v) {
-      attrs.set(k, String(v));
-      if (k === "id") this.id = String(v);
-      if (k === "title") this.title = String(v);
-      if (k === "tabindex") this.tabIndex = Number(v);
-    },
-    getAttribute(k) {
-      return attrs.has(k) ? attrs.get(k) : null;
-    },
-    hasAttribute(k) {
-      return attrs.has(k);
-    },
-    removeAttribute(k) {
-      attrs.delete(k);
-    },
-    append(...items) {
-      for (const item of items) {
-        if (item == null || item === false) continue;
-        const child =
-          typeof item === "string" || typeof item === "number" ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this } : item;
-        if (child.parentNode && child.parentNode !== this && typeof child.remove === "function") child.remove();
-        child.parentNode = this;
-        this.children.push(child);
-      }
-    },
-    prepend(...items) {
-      for (const item of [...items].reverse()) {
-        if (item == null || item === false) continue;
-        const child =
-          typeof item === "string" || typeof item === "number" ? { tagName: "#TEXT", textContent: String(item), children: [], parentNode: this } : item;
-        child.parentNode = this;
-        this.children.unshift(child);
-      }
-    },
-    replaceChildren(...items) {
-      for (const child of this.children) child.parentNode = null;
-      this.children = [];
-      ownText = "";
-      this.append(...items);
-    },
-    insertBefore(node, ref) {
-      if (!node) return node;
-      node.parentNode = this;
-      const idx = ref ? this.children.indexOf(ref) : -1;
-      if (idx >= 0) this.children.splice(idx, 0, node);
-      else this.children.push(node);
-      return node;
-    },
-    before(...items) {
-      this._insertAdjacent(0, items);
-    },
-    after(...items) {
-      this._insertAdjacent(1, items);
-    },
-    _insertAdjacent(offset, items) {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx < 0) return;
-      for (let i = 0; i < items.length; i++) {
-        items[i].parentNode = this.parentNode;
-        this.parentNode.children.splice(idx + offset + i, 0, items[i]);
-      }
-    },
-    remove() {
-      if (!this.parentNode) return;
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx >= 0) this.parentNode.children.splice(idx, 1);
-      this.parentNode = null;
-    },
-    contains(target) {
-      if (!target) return false;
-      if (target === this) return true;
-      return this.children.some(child => typeof child.contains === "function" && child.contains(target));
-    },
-    matches(selector) {
-      const parts = String(selector || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean);
-      return parts.some(part => {
-        if (part.startsWith("#")) return this.id === part.slice(1);
-        if (part.startsWith(".")) {
-          const tokens = part.split(".").filter(Boolean);
-          return tokens.every(tok => this.classList.contains(tok));
-        }
-        if (part.startsWith("[") && part.endsWith("]")) {
-          const inner = part.slice(1, -1);
-          const eq = inner.indexOf("=");
-          if (eq >= 0) {
-            const k = inner.slice(0, eq).trim();
-            const v = inner
-              .slice(eq + 1)
-              .trim()
-              .replace(/^["']|["']$/g, "");
-            return this.getAttribute(k) === v;
-          }
-          return this.hasAttribute(inner) || Boolean(this[inner]);
-        }
-        return this.tagName === part.toUpperCase();
-      });
-    },
-    closest(selector) {
-      let cur = this;
-      while (cur) {
-        if (typeof cur.matches === "function" && cur.matches(selector)) return cur;
-        cur = cur.parentNode;
-      }
-      return null;
-    },
-    querySelector(selector) {
-      for (const child of this.children) {
-        if (typeof child.matches === "function" && child.matches(selector)) return child;
-        if (typeof child.querySelector === "function") {
-          const hit = child.querySelector(selector);
-          if (hit) return hit;
-        }
-      }
-      return null;
-    },
-    querySelectorAll(selector) {
-      const out = [];
-      const walk = node => {
-        for (const child of node.children || []) {
-          if (typeof child.matches === "function" && child.matches(selector)) out.push(child);
-          walk(child);
-        }
-      };
-      walk(this);
-      return out;
-    },
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(event) {
-      const type = event?.type || event;
-      for (const fn of [...(listeners.get(type) || [])]) fn(event);
-    },
-    click() {
-      this.onclick?.({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
-      this.dispatchEvent({ type: "click", target: this, preventDefault: noop, stopPropagation: noop });
-    },
-    focus() {},
-    blur() {},
-    scrollIntoView() {},
-    getBoundingClientRect: () => ({ left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 }),
-    animate: () => ({ finished: Promise.resolve(), cancel: noop }),
-    setSelectionRange(start, end) {
-      this.selectionStart = start;
-      this.selectionEnd = end;
-    },
-    _attrs: attrs,
-    _listeners: listeners,
-  };
-  return el;
+    };
+  }
+  get textContent() {
+    return this.children.length ? this.children.map(c => c.textContent ?? "").join("") : this._text;
+  }
+  set textContent(value) {
+    super.textContent = value;
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "id" || name === "title") this[name] = String(value);
+    if (name === "tabindex") this.tabIndex = Number(value);
+  }
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+  selectorAttribute(name) {
+    return this.getAttribute(name) ?? (this[name] ? "" : null);
+  }
+  dispatchEvent(event) {
+    const type = event?.type || event;
+    for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+  }
+  click() {
+    this.onclick?.({ target: this, currentTarget: this, preventDefault: noop, stopPropagation: noop });
+    this.dispatchEvent({ type: "click", target: this, preventDefault: noop, stopPropagation: noop });
+  }
+  focus() {}
+  blur() {}
+  scrollIntoView() {}
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 120, bottom: 28, width: 120, height: 28 };
+  }
+  animate() {
+    return { finished: Promise.resolve(), cancel: noop };
+  }
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+}
+
+function createFakeElement(tag = "div", className = "", text = "") {
+  return new WorkspaceElement(tag, className, text);
 }
 
 function createMeasurableElement(tag) {
@@ -3413,6 +3205,7 @@ function createSelectionSwitchFixture() {
     [
       "markdown",
       "receiptRegistry",
+      "popup",
       "select",
       "modelCatalog",
       "newChat",
@@ -3448,7 +3241,6 @@ function createSelectionSwitchFixture() {
         },
       },
       notice: { clearNotice: noop, clearPendingNotice: noop, dismissNotice: noop },
-      popup: popupStub,
       paneRegistry: createPaneRegistryMock(pane, () => mainState),
       stores: { readCache: null, transcriptCache: null, recoveryStore: null },
       draftRestore: {
@@ -3606,16 +3398,14 @@ async function runStartNewChatFocusCase({ focus, allowFocus, expectedCalls }) {
   };
   const [realSelect, realPaneRegistry] = await Promise.all([import("../../assets/harness/ui/select.js"), import("../../assets/harness/core/pane-registry.js")]);
   await withHarnessMocks(
-    mockModules([], {
+    mockModules(["popup"], {
       dom: {
         $: sel => (sel === "#thread-title" ? titleEl : sel === "#thread-path" ? pathEl : null),
-        element: () => ({}),
         button: () => ({}),
         mergeClassList,
         normalizeSize,
         setAttr,
       },
-      popup: { ...popupStub, closePopup: noop },
       select: {
         ...realSelect,
         setSelectValue: (el, v) => {
@@ -4355,21 +4145,19 @@ async function claudeSlashMenuHarness() {
       prompt.selectionEnd = first + text.length;
     }
   };
-  const menu = createFakeElement("div", "skill-menu");
-  menu.id = "skill-menu";
-  menu.hidden = true;
-  const modelMenu = createFakeElement("div", "model-menu");
-  modelMenu.hidden = true;
-  const fileMentionMenu = createFakeElement("div", "file-mention-menu");
-  fileMentionMenu.hidden = true;
-  const optimize = createFakeElement("button", "prompt-optimize-button");
-  optimize.id = "prompt-optimize";
-  optimize.disabled = false;
-  const addBtn = createFakeElement("button", "composer-add-button");
-  const modelBtn = createFakeElement("button", "model-btn");
-  const contextInfoBtn = createFakeElement("button");
   const project = createFakeElement("select");
   project.value = "project-a";
+  const { menu, modelMenu, optimize, addBtn, modelBtn, form } = createSlashMenuElements(createFakeElement);
+  const fileMentionMenu = createFakeElement("div", "file-mention-menu");
+  fileMentionMenu.hidden = true;
+  const contextInfoBtn = createFakeElement("button");
+  menu.className = "skill-menu";
+  menu.id = "skill-menu";
+  modelMenu.className = "model-menu";
+  optimize.className = "prompt-optimize-button";
+  optimize.id = "prompt-optimize";
+  addBtn.className = "composer-add-button";
+  modelBtn.className = "model-btn";
 
   const state = {
     selectedId: null,
@@ -4433,7 +4221,7 @@ async function claudeSlashMenuHarness() {
   };
 
   const loader = openModules(
-    ["displayLabels", "overlayCoordinator", "datetime", "fileIcons", "notice", "selectedSkills", "compaction", "messageEdit"],
+    ["displayLabels", "overlayCoordinator", "datetime", "fileIcons", "notice", "selectedSkills", "compaction", "messageEdit", "popup"],
     {
       attachments: {
         LONG_PASTE_TEXT_THRESHOLD: 16 * 1024,
@@ -4516,7 +4304,6 @@ async function claudeSlashMenuHarness() {
           return item;
         },
       },
-      popup: popupStub,
       api: {
         api: (path, payload) => {
           const req = { ...deferred(), path, payload };
@@ -4662,7 +4449,7 @@ async function claudeSlashMenuHarness() {
     isCreating: () => state.creating,
     getDraftKey: () => "new",
     dom: {
-      form: createFakeElement("form"),
+      form,
       prompt,
       skillMenu: menu,
       modelMenu,

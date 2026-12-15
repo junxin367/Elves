@@ -172,7 +172,7 @@ cargo check --workspace --locked
 | `apps/elves-android/` | Android remote client (`com.junxin367.elves`, independent versioning & signing) |
 | `crates/elves-harness/` | Harness backend, Codex/Claude/Antigravity engines, SQLite WAL storage, scheduled tasks, remote sessions |
 | `crates/elves-core/` | Settings, multi-protocol proxy gateway, unified IR translation, upstream WS pool, local context compaction |
-| `crates/elves-data/` | Native session indexing, database access, and data sync |
+| `crates/elves-session-store/` | SQLite storage for Harness sessions, turns, and large outputs |
 | `crates/elves-assets/` | Embedded public workspace web bundle shared by Elves and Harness |
 | `assets/harness/` | Shared workspace UI source and brand assets for desktop, Web, PWA, and Android |
 

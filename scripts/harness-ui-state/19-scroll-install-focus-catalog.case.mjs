@@ -1,14 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
+import { createSlashMenuElements, createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules, createPopupMock } from "./modules.mjs";
-import { createBrowserStorage, localPage, fixtureLoader, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
+import { noop, createBrowserStorage, localPage, fixtureLoader, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { compactionBannerElement, TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss, parseCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
-
-const noop = () => {};
 
 const registerCleanup = cleanupStack({ async: true });
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
@@ -4291,16 +4289,9 @@ async function createClaudeSlashMenuHarness() {
   const calls = [];
   const writes = [];
   const prompt = createSlashPrompt(dom.element("div"));
-  const menu = dom.element("div");
-  menu.id = "skill-menu";
-  menu.hidden = true;
-  const modelMenu = dom.element("div");
-  modelMenu.hidden = true;
-  const modelBtn = dom.element("button");
-  const addBtn = dom.element("button");
-  const optimize = Object.assign(dom.element("button"), { disabled: false });
-  const form = dom.element("form");
+  const { menu, modelMenu, modelBtn, addBtn, optimize, form } = createSlashMenuElements(dom.element);
   const project = { value: "project-a" };
+  menu.id = "skill-menu";
   dom.document.activeElement = prompt;
   dom.document.hidden = false;
 
@@ -5561,7 +5552,6 @@ test("manuallyUnlockCompaction 表驱动：前置锁定守卫、确认结果、�
         },
         coreState: {
           session: { device: { id: "dev-1" }, capabilities: {} },
-          getConnected: () => true,
         },
       },
       { sessionStorage: createBrowserStorage() },

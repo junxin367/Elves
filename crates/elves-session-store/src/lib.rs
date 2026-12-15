@@ -2,7 +2,7 @@
 //!
 //! 架构边界约束：
 //! - 严格零反向依赖：仅依赖基础数据/压缩/SQLite 库与 `elves-protocol-types`，
-//!   严禁引入 `elves-harness`、`elves-core` 或 `elves-data`，在编译期锁死底层存储边界；
+//!   严禁引入 `elves-harness` 或 `elves-core`，在编译期锁死底层存储边界；
 //! - 同时提供两种挂载方式：
 //!   1. 通过 [`SessionStore::open`] / [`SessionStore::open_in_memory`] 管理独立 SQLite WAL 数据库；
 //!   2. 直接在外部已有 `&rusqlite::Connection`（如 `elves-harness/src/storage.rs` 单写 N 读池）上调用

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createSendState, inputAttachmentsController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
 import { inactivePaneRegistry, moduleLoader, mockModules, loadModules } from "./modules.mjs";
 import {
+  noop,
+  asyncNoop,
   remoteBrowserGlobals,
   remoteLocation,
   localInputFixtures,
@@ -21,8 +23,6 @@ import { ComposerInputElement } from "./element.mjs";
 import "../harness-esm-loader.mjs";
 import { bindHarnessMocks, boundaryLoader } from "./module-fixture.mjs";
 
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 
 class FakeNode extends ComposerInputElement {

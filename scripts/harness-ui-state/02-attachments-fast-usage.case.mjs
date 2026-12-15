@@ -4,7 +4,7 @@ import { idleSendController, emptyDraft } from "./composer-fixture.mjs";
 import { usageBarPercent } from "./metrics-fixture.mjs";
 import { createHistoryState, mountHistoryPane } from "./history-fixture.mjs";
 import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
-import { localInputFixtures, cleanupStack, deferred, nextTick as flush, createMemoryStorage } from "./fixtures.mjs";
+import { noop, asyncNoop, localInputFixtures, cleanupStack, deferred, nextTick as flush, createMemoryStorage } from "./fixtures.mjs";
 import { TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
@@ -23,8 +23,6 @@ import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const DEV_HARNESS_PATH = resolve(import.meta.dirname, "../dev-harness.mjs");
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 
 const createHarnessModuleLoader = boundaryLoader({ noop, registerCleanup });
@@ -5863,7 +5861,6 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
       },
       tooltip: { HOVER_POPUP_DELAY_MS: 300, composerTooltips: null, sideTooltipPoint: () => null },
       paneRegistry: {
-        getMainConversationPane: () => null,
         getMainPaneRef: ref => (ref === "contextInfoBtn" ? trigger : null),
         readMainSessionState: () => ({ selectedId: state.selectedId, creating: state.creating, thread: state.thread, turns: new Map() }),
       },
@@ -5881,7 +5878,6 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
       capabilities: {
         activeBackend: () => "codex",
         conversationBackend: v => v?.backend || "codex",
-        isActiveThread: () => false,
         normalizeRelatedView: () => null,
         privateInputScope: value => JSON.stringify([value?.device?.id, value?.device?.createdAtMs]),
         validRelatedThreadId: value => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value),

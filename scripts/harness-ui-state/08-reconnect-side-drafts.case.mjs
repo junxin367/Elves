@@ -4,6 +4,8 @@ import { mockAuxController, mockComposerController, plainPromptParts } from "./c
 import { forwardPaneEvent } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import {
+  noop,
+  asyncNoop,
   operationErrorState,
   jsonResponse,
   linkState,
@@ -43,8 +45,6 @@ async function readCurrentModelCatalogCacheVersion() {
   return cachedModelCatalogCacheVersion;
 }
 
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
@@ -53,7 +53,6 @@ class FakeNode extends TestElement {
   constructor(tag = "div", className = "", text = "") {
     super(tag, className, text);
     Object.assign(this, {
-      dataset: {},
       hidden: false,
       disabled: false,
       inert: false,
@@ -69,12 +68,6 @@ class FakeNode extends TestElement {
   setAttribute(k, v) {
     this.attributes.set(k, String(v));
     if (k === "id") this.id = String(v);
-  }
-  getAttribute(k) {
-    return this.attributes.has(k) ? this.attributes.get(k) : null;
-  }
-  hasAttribute(k) {
-    return this.attributes.has(k);
   }
   removeAttribute(k) {
     this.attributes.delete(k);

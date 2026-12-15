@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { orderedListeners } from "./element.mjs";
+import { ControlElement, controlDocument, eventHandlers, orderedListeners } from "./element.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
 import { delay, cleanupStack, createMemoryStorage as storage, permissionRecord, nextTick as flushMicrotasks } from "./fixtures.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -21,315 +21,71 @@ function createDomEnv({ recordNodes = null } = {}) {
   const docListeners = new Map();
   const winListeners = new Map();
 
-  function addMapListener(map, type, fn) {
-    if (!map.has(type)) map.set(type, new Set());
-    map.get(type).add(fn);
-  }
-  function removeMapListener(map, type, fn) {
-    map.get(type)?.delete(fn);
-  }
-
-  const document = {
-    activeElement: null,
-    hidden: false,
-    visibilityState: "visible",
-    documentElement: { dataset: {} },
-    body: null,
-    createTextNode(text) {
-      const textNode = {
-        nodeType: 3,
-        textContent: String(text ?? ""),
-        parentNode: null,
-        parentElement: null,
-        remove() {
-          if (this.parentNode) {
-            this.parentNode.children = this.parentNode.children.filter(child => child !== this);
-          }
-          this.parentNode = null;
-          this.parentElement = null;
-        },
-      };
-      return textNode;
-    },
-    createElement(tag) {
-      return createNode(tag);
-    },
-    querySelector(selector) {
-      return document.body?.querySelector(selector) ?? null;
-    },
-    querySelectorAll(selector) {
-      return document.body?.querySelectorAll(selector) ?? [];
-    },
-    addEventListener(type, fn) {
-      addMapListener(docListeners, type, fn);
-    },
-    removeEventListener(type, fn) {
-      removeMapListener(docListeners, type, fn);
-    },
-    _listeners: docListeners,
-  };
-
-  function matchesSimpleSelector(node, rawSelector) {
-    if (!node || node.nodeType !== 1) return false;
-    return rawSelector.split(",").some(rawPart => {
-      const part = rawPart.trim();
-      if (!part) return false;
-      const idMatch = part.match(/#([a-zA-Z0-9_-]+)/);
-      if (idMatch && node.id !== idMatch[1]) return false;
-      const tagMatch = part.match(/^([a-z][a-z0-9-]*)/i);
-      if (tagMatch && node.tag !== tagMatch[1].toLowerCase()) return false;
-      const classMatches = part.match(/\.[a-zA-Z0-9_-]+/g) || [];
-      for (const cls of classMatches) {
-        if (!node.classList.contains(cls.slice(1))) return false;
+  class SettingsNode extends ControlElement {
+    constructor(tag, className, text) {
+      super(tag, className, text);
+      Object.assign(this, orderedListeners(this.listeners), {
+        min: "",
+        max: "",
+        step: "",
+        indeterminate: false,
+      });
+    }
+    get ownerDocument() {
+      return document;
+    }
+    // 这一组用 collectText 逐层取文字，父节点不能重复计入子节点文本。
+    get textContent() {
+      return this.ownText;
+    }
+    set textContent(value) {
+      super.textContent = value;
+    }
+    insertChild(raw, ref) {
+      // 图标夹具也会返回仅用于记录宽高的普通对象，不为记录对象挂载父链。
+      if (raw && typeof raw === "object" && !raw.nodeType) {
+        const index = this.children.indexOf(ref);
+        this.children.splice(index < 0 ? this.children.length : index, 0, raw);
+        return raw;
       }
-      if (part.includes(":not(:disabled)") && node.disabled) return false;
-      if (part.includes(":not([hidden])") && node.hidden) return false;
-      if (part.includes(":not([inert])") && node.inert) return false;
-      const attrMatches = [...part.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)];
-      for (const [, name, expected] of attrMatches) {
-        if (expected === undefined) {
-          if (!node.hasAttribute(name)) return false;
-        } else if (node.getAttribute(name) !== expected) {
-          return false;
-        }
-      }
+      return super.insertChild(raw, ref);
+    }
+    dispatchEvent(event) {
+      const evt = typeof event === "string" ? { type: event, target: this } : event;
+      for (const fn of [...(this.listeners.get(evt.type) || [])]) fn.call(this, evt);
+      this[`on${evt.type}`]?.(evt);
       return true;
-    });
+    }
+    click() {
+      if (!this.disabled) this.dispatchEvent(new Event("click"));
+    }
+    blur() {
+      this.blurred = true;
+      if (document.activeElement === this) document.activeElement = null;
+      this.onblur?.();
+    }
+    getBoundingClientRect() {
+      return this.rect || { left: 0, top: 0, right: 100, bottom: 36, width: 100, height: 36 };
+    }
+    before(value) {
+      this.insertedBefore = value;
+    }
   }
 
   function createNode(tag, className = "", text = "") {
-    const classes = new Set(
-      String(className || "")
-        .split(/\s+/)
-        .filter(Boolean),
-    );
-    const attrs = Object.create(null);
-    const listeners = new Map();
-    const styleProps = Object.create(null);
-    const style = new Proxy(styleProps, {
-      get(target, prop) {
-        if (prop === "setProperty")
-          return (k, v) => {
-            target[k] = String(v);
-          };
-        if (prop === "removeProperty")
-          return k => {
-            delete target[k];
-          };
-        return target[prop] ?? "";
-      },
-      set(target, prop, value) {
-        target[prop] = value;
-        return true;
-      },
-    });
-
-    const node = {
-      nodeType: 1,
-      tag: String(tag).toLowerCase(),
-      tagName: String(tag).toUpperCase(),
-      id: "",
-      textContent: String(text ?? ""),
-      value: "",
-      title: "",
-      type: "",
-      placeholder: "",
-      min: "",
-      max: "",
-      step: "",
-      tabIndex: 0,
-      checked: false,
-      indeterminate: false,
-      disabled: false,
-      readOnly: false,
-      hidden: false,
-      inert: false,
-      isConnected: true,
-      scrollTop: 0,
-      parentNode: null,
-      parentElement: null,
-      children: [],
-      dataset: {},
-      style,
-      attributes: attrs,
-      attrs,
-      get childNodes() {
-        return this.children;
-      },
-      get firstChild() {
-        return this.children[0] || null;
-      },
-      get className() {
-        return [...classes].join(" ");
-      },
-      set className(value) {
-        classes.clear();
-        for (const item of String(value || "")
-          .split(/\s+/)
-          .filter(Boolean))
-          classes.add(item);
-      },
-      classList: {
-        values: classes,
-        add(...names) {
-          for (const name of names) {
-            for (const part of String(name || "")
-              .split(/\s+/)
-              .filter(Boolean))
-              classes.add(part);
-          }
-        },
-        remove(...names) {
-          for (const name of names) classes.delete(name);
-        },
-        toggle(name, force) {
-          const next = force === undefined ? !classes.has(name) : Boolean(force);
-          if (next) classes.add(name);
-          else classes.delete(name);
-          return next;
-        },
-        contains(name) {
-          return classes.has(name);
-        },
-      },
-      setAttribute(key, value) {
-        attrs[key] = String(value);
-      },
-      getAttribute(key) {
-        return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
-      },
-      removeAttribute(key) {
-        delete attrs[key];
-      },
-      hasAttribute(key) {
-        return Object.prototype.hasOwnProperty.call(attrs, key);
-      },
-      ...orderedListeners(listeners),
-      dispatchEvent(event) {
-        const evt = typeof event === "string" ? { type: event, target: this } : event;
-        for (const fn of [...(listeners.get(evt.type) || [])]) fn.call(this, evt);
-        this[`on${evt.type}`]?.(evt);
-        return true;
-      },
-      click() {
-        if (!this.disabled) this.dispatchEvent(new Event("click"));
-      },
-      focus() {
-        document.activeElement = this;
-        this.onfocus?.();
-      },
-      blur() {
-        this.blurred = true;
-        if (document.activeElement === this) document.activeElement = null;
-        this.onblur?.();
-      },
-      scrollIntoView() {},
-      getBoundingClientRect() {
-        return this.rect || { left: 0, top: 0, right: 100, bottom: 36, width: 100, height: 36 };
-      },
-      append(...items) {
-        for (const raw of items) {
-          if (raw == null) continue;
-          const child = typeof raw === "string" || typeof raw === "number" ? document.createTextNode(raw) : raw;
-          child.remove?.();
-          if (child.nodeType === 1 || child.nodeType === 3) {
-            child.parentNode = this;
-            child.parentElement = this;
-          }
-          this.children.push(child);
-        }
-      },
-      prepend(...items) {
-        for (let i = items.length - 1; i >= 0; i--) {
-          const raw = items[i];
-          if (raw == null) continue;
-          const child = typeof raw === "string" || typeof raw === "number" ? document.createTextNode(raw) : raw;
-          child.remove?.();
-          if (child.nodeType === 1 || child.nodeType === 3) {
-            child.parentNode = this;
-            child.parentElement = this;
-          }
-          this.children.unshift(child);
-        }
-      },
-      insertBefore(raw, ref) {
-        if (raw == null) return raw;
-        const child = typeof raw === "string" || typeof raw === "number" ? document.createTextNode(raw) : raw;
-        child.remove?.();
-        const idx = ref ? this.children.indexOf(ref) : -1;
-        if (idx >= 0) this.children.splice(idx, 0, child);
-        else this.children.push(child);
-        if (child.nodeType === 1 || child.nodeType === 3) {
-          child.parentNode = this;
-          child.parentElement = this;
-        }
-        return child;
-      },
-      removeChild(child) {
-        const idx = this.children.indexOf(child);
-        if (idx >= 0) {
-          this.children.splice(idx, 1);
-          child.parentNode = null;
-          child.parentElement = null;
-        }
-        return child;
-      },
-      replaceChildren(...items) {
-        for (const child of [...this.children]) child.remove?.();
-        this.children = [];
-        this.append(...items);
-      },
-      remove() {
-        if (this.parentNode) {
-          this.parentNode.children = this.parentNode.children.filter(child => child !== this);
-        }
-        this.parentNode = null;
-        this.parentElement = null;
-      },
-      before(value) {
-        this.insertedBefore = value;
-      },
-      contains(target) {
-        return target === this || this.children.some(child => child === target || child.contains?.(target));
-      },
-      closest(selector) {
-        let cur = this;
-        while (cur) {
-          if (matchesSimpleSelector(cur, selector)) return cur;
-          cur = cur.parentElement || cur.parentNode;
-        }
-        return null;
-      },
-      querySelectorAll(selector) {
-        const out = [];
-        const visit = current => {
-          for (const child of current.children || []) {
-            if (matchesSimpleSelector(child, selector)) out.push(child);
-            if (child.children?.length) visit(child);
-          }
-        };
-        visit(this);
-        return out;
-      },
-      querySelector(selector) {
-        return this.querySelectorAll(selector)[0] || null;
-      },
-    };
-    if (recordNodes) recordNodes.push(node);
+    const node = new SettingsNode(tag, className, text);
+    recordNodes?.push(node);
     return node;
   }
-
+  const document = controlDocument(createNode, eventHandlers(docListeners));
+  document._listeners = docListeners;
+  document.documentElement = { dataset: {} };
   document.body = createNode("body");
 
   const windowObj = {
     innerWidth: 1200,
     innerHeight: 800,
-    addEventListener(type, fn) {
-      addMapListener(winListeners, type, fn);
-    },
-    removeEventListener(type, fn) {
-      removeMapListener(winListeners, type, fn);
-    },
+    ...eventHandlers(winListeners),
     requestAnimationFrame(cb) {
       return setTimeout(cb, 0);
     },
@@ -339,12 +95,8 @@ function createDomEnv({ recordNodes = null } = {}) {
     _listeners: winListeners,
   };
 
-  const element = (tag, className = "", text = null) => {
-    const node = createNode(tag, className, text == null ? "" : text);
-    return node;
-  };
   const button = (text, label, action, className = "") => {
-    const node = element("button", className, text);
+    const node = createNode("button", className, text);
     node.type = "button";
     node.title = label;
     node.setAttribute("aria-label", label);
@@ -352,7 +104,7 @@ function createDomEnv({ recordNodes = null } = {}) {
     return node;
   };
 
-  return { document, window: windowObj, element, button, createNode };
+  return { document, window: windowObj, element: createNode, button, createNode };
 }
 
 function collectText(node) {
@@ -2096,7 +1848,7 @@ async function verifySettingsDialogFooter() {
       el.querySelector = s => getStub(`${sel} ${s}`);
       el.querySelectorAll = () => [];
       el.closest = s => getStub(`closest:${s}`);
-      el.firstElementChild = dialogDom.element("span");
+      el.append(dialogDom.element("span"));
       el.parentElement = dialogDom.element("div");
       el.selectOptions = [];
       stubNodes.set(sel, el);

@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyDraft, queuedTextDraft, draftHasNoExtras } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules, createPopupMock } from "./modules.mjs";
-import { permissionRecord, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
-import { TestElement } from "./element.mjs";
+import { noop, asyncNoop, permissionRecord, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
+import { createTestDocument, eventHandlers, TestElement } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import {
@@ -22,9 +22,6 @@ import {
   realModuleWith,
   registerDefaultActions,
 } from "./r30-media-stream-fixture.mjs";
-
-const noop = () => {};
-const asyncNoop = async () => {};
 
 function createPaneRegistryMock(overrides = {}) {
   return stub("paneRegistry", {
@@ -68,8 +65,9 @@ const registerCleanup = cleanupStack();
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
 class FakeDomNode extends TestElement {
-  constructor(tag, className = "", text = "") {
+  constructor(tag, className = "", text = "", doc = null) {
     super(tag, className, text);
+    this._doc = doc;
     Object.assign(this, {
       id: "",
       name: "",
@@ -159,9 +157,7 @@ class FakeDomNode extends TestElement {
 }
 
 function createFakeElement(tag, className = "", text = "", doc = null) {
-  const node = new FakeDomNode(tag, className, text);
-  node._doc = doc;
-  return node;
+  return new FakeDomNode(tag, className, text, doc);
 }
 
 function createFakeButton(text, label, action, className = "", doc = null) {
@@ -173,23 +169,8 @@ function createFakeButton(text, label, action, className = "", doc = null) {
 }
 
 function createMockDocument() {
-  const doc = {
-    activeElement: null,
-    hidden: false,
-    body: null,
-    head: null,
-    documentElement: null,
-    createElement: tag => createFakeElement(tag, "", "", doc),
-    createTextNode: text => ({ nodeType: 3, textContent: String(text), setConnected() {}, contains: () => false }),
-    addEventListener: noop,
-    removeEventListener: noop,
-    getElementById: id => doc.body.querySelector(`#${id}`) || doc.head.querySelector(`#${id}`) || null,
-    querySelector: sel => doc.body.querySelector(sel),
-    querySelectorAll: sel => doc.body.querySelectorAll(sel),
-  };
-  doc.body = createFakeElement("body", "", "", doc);
-  doc.head = createFakeElement("head", "", "", doc);
-  doc.documentElement = createFakeElement("html", "", "", doc);
+  const doc = createTestDocument(FakeDomNode, {}, eventHandlers());
+  doc.activeElement = null;
   return doc;
 }
 
@@ -3112,11 +3093,8 @@ async function verifyPendingRemoveQueuedReturnDraft14() {
         },
         restoreUnfinishedQueuedMessageEdit: () => false,
         beginQueuedMessageEdit: asyncNoop,
-        finishQueuedMessageEdit: noop,
-        completeQueuedEditAction: noop,
         submitQueuedMessageEdit: async () => false,
         undoQueuedMessageEdit: async () => false,
-        maybeEditLastQueuedMessageFromKeydown: () => false,
       }),
     }),
     async loader => {
@@ -3206,7 +3184,6 @@ async function verifyQueuedEditRecoveryCapabilities14() {
       button: {
         applyButton: b => b,
         createButton: opts => qEl("button", "ui-button", opts?.label || ""),
-        setButtonLoading: noop,
       },
       clipboard: await realModuleWith("ui/clipboard.js", { copyText: async () => true }),
       dom: createDomOverrides(qEl, qDoc, { querySelector: () => null, button: createFakeButton }),

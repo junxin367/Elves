@@ -21,7 +21,7 @@ cargo check --workspace
 - `apps/elves/`：Windows 窗口、本机工作区启动及原生文件能力。
 - `crates/elves-harness/`：原生执行、会话、管理与可选远程入口。
 - `crates/elves-core/`：配置、模型与协议代理。
-- `crates/elves-data/`：SQLite、历史和供应商数据同步。
+- `crates/elves-session-store/`：Harness 会话、轮次与大输出的 SQLite 存储。
 - `apps/elves-management/`：共享管理前端，构建到 `assets/harness/management/`。
 - `apps/elves-android/`：Android 容器，版本及签名独立维护。
 

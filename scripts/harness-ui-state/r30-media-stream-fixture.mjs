@@ -1,13 +1,10 @@
 // ARCH-R30 第 1 波跨文件共享测试夹具：收口 14/15/16 与 file-mentions 共用的内存 DOM、全局环境、
 // 设置页/Shell/文件列表/编辑绑定边界组装，全部经 modules.mjs 显式声明依赖，禁止出现 .js 键内联模拟。
 // 注意：不在顶层静态导入未普遍用到的 assets/harness 业务模块，避免向单文件 V8 覆盖率统计注入无关分母。
-import { createMemoryStorage } from "./fixtures.mjs";
-import { testNode } from "./element.mjs";
+import { noop, asyncNoop, createMemoryStorage } from "./fixtures.mjs";
+import { eventHandlers, FormElement, testNode } from "./element.mjs";
 import { createPopupMock, mockModules, stub } from "./modules.mjs";
 import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/dom.js";
-
-const noop = () => {};
-const asyncNoop = async () => {};
 
 // 仅在调用方确实需要继承真实模块全部具名导出时按需动态加载，避免跨用例污染 V8 覆盖率分母。
 export async function realModuleWith(relPath, overrides = {}) {
@@ -47,341 +44,120 @@ export function createMiniDom({
   rect = { left: 0, top: 0, right: 200, bottom: 120, width: 200, height: 120 },
   defaultClientHeight = 200,
 } = {}) {
-  const docListeners = new Map();
-  const winListeners = new Map();
-  const addMap = (m, t, fn) => {
-    if (!m.has(t)) m.set(t, new Set());
-    m.get(t).add(fn);
-  };
-  const remMap = (m, t, fn) => {
-    m.get(t)?.delete(fn);
-  };
-  const fireMap = (m, t, ev) => {
-    for (const fn of [...(m.get(t) || [])]) fn(ev);
-  };
-  const toCamel = k => k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-
-  const matchesPart = (el, sel) => {
-    if (!sel || !el) return false;
-    if (sel.includes(":not(:disabled)") && el.disabled) return false;
-    const notAttrMatches = [...sel.matchAll(/:not\(\[([^\]=]+)=([^\]]+)\]\)/g)];
-    for (const [, k, rawV] of notAttrMatches) {
-      const v = rawV.replace(/^"|"$/g, "");
-      const actual = k.startsWith("data-") ? (el.dataset?.[toCamel(k)] ?? el.getAttribute(k)) : el.getAttribute(k);
-      if (String(actual) === v) return false;
+  class MediaElement extends FormElement {
+    constructor(tag, className, text) {
+      super(tag, className, text);
+      Object.assign(this, {
+        open: false,
+        src: "",
+        alt: "",
+        readyState: 0,
+        currentTime: 0,
+        duration: 0,
+        paused: true,
+        ended: false,
+        scrollHeight: defaultClientHeight,
+        clientHeight: defaultClientHeight,
+        offsetWidth: rect.width,
+        offsetHeight: rect.height,
+        focusCalls: 0,
+        load: noop,
+        decode: asyncNoop,
+        scrollIntoView: noop,
+        _innerHTML: "",
+      });
+      if (this.tag === "canvas") {
+        this.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
+      }
     }
-    const stripped = sel.replace(/:not\([^)]+\)/g, "");
-    if (stripped.startsWith("#") && !stripped.includes("[") && !stripped.includes(".")) return el.id === stripped.slice(1);
-    const idMatch = stripped.match(/#([a-zA-Z0-9_-]+)/);
-    if (idMatch && el.id !== idMatch[1]) return false;
-    const tagMatch = stripped.match(/^([a-zA-Z0-9_-]+)/);
-    if (tagMatch && el.tag !== tagMatch[1].toLowerCase()) return false;
-    const classTokens = [...stripped.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
-    if (classTokens.length && !classTokens.every(c => el.classList.contains(c))) return false;
-    const attrMatches = [...stripped.matchAll(/\[([^\]=]+)(?:="?([^"\]]*)"?)?\]/g)];
-    for (const [, k, v] of attrMatches) {
-      let actual;
-      if (k === "open") actual = el.open ? "" : el.getAttribute("open");
-      else if (k === "hidden") actual = el.hidden ? "" : el.getAttribute("hidden");
-      else if (k === "inert") actual = el.inert ? "" : el.getAttribute("inert");
-      else if (k.startsWith("data-")) actual = el.dataset?.[toCamel(k)] ?? el.getAttribute(k);
-      else actual = el.getAttribute(k);
-      if (v === undefined) {
-        if (actual == null) return false;
-      } else if (String(actual) !== v) return false;
+    // 媒体场景独立模拟离屏与断开；移动、清空节点不改变用例设置的连接状态。
+    setConnected() {}
+    get nextSibling() {
+      const siblings = this.parentElement?.children;
+      const index = siblings?.indexOf(this) ?? -1;
+      return index < 0 ? null : (siblings[index + 1] ?? null);
     }
-    return Boolean(idMatch || tagMatch || classTokens.length || attrMatches.length || notAttrMatches.length);
-  };
-  const matchesSel = (el, sel) =>
-    String(sel || "")
-      .split(",")
-      .some(p => matchesPart(el, p.trim()));
-
-  const makeEl = (tag, className = "", text = null) => {
-    const attrs = new Map();
-    const listeners = new Map();
-    const styleMap = new Map();
-    const children = [];
-    const el = {
-      tag: String(tag || "div").toLowerCase(),
-      tagName: String(tag || "div").toUpperCase(),
-      nodeType: 1,
-      id: "",
-      className: className || "",
-      _ownText: text == null ? "" : String(text),
-      _innerHTML: "",
-      children,
-      dataset: {},
-      style: {
-        setProperty(k, v) {
-          styleMap.set(k, String(v));
-          this[k] = String(v);
-        },
-        getPropertyValue(k) {
-          return styleMap.get(k) || this[k] || "";
-        },
-        removeProperty(k) {
-          styleMap.delete(k);
-          delete this[k];
-        },
-      },
-      disabled: false,
-      hidden: false,
-      inert: false,
-      open: false,
-      checked: false,
-      type: "",
-      isConnected: true,
-      tabIndex: 0,
-      value: "",
-      src: "",
-      alt: "",
-      readyState: 0,
-      currentTime: 0,
-      duration: 0,
-      paused: true,
-      ended: false,
-      scrollTop: 0,
-      scrollHeight: defaultClientHeight,
-      clientHeight: defaultClientHeight,
-      offsetWidth: rect.width,
-      offsetHeight: rect.height,
-      parentElement: null,
-      parentNode: null,
-      focusCalls: 0,
-      classList: {
-        contains: n => el.className.split(/\s+/).includes(n),
-        add: (...names) => {
-          el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names.filter(Boolean)])].join(" ");
-        },
-        remove: (...names) => {
-          const d = new Set(names);
-          el.className = el.className
-            .split(/\s+/)
-            .filter(n => n && !d.has(n))
-            .join(" ");
-        },
-        toggle: (n, f) => {
-          const on = f === undefined ? !el.classList.contains(n) : !!f;
-          on ? el.classList.add(n) : el.classList.remove(n);
-          return on;
-        },
-      },
-      get childNodes() {
-        return el.children;
-      },
-      get textContent() {
-        return el._ownText + el.children.map(c => c.textContent ?? "").join("");
-      },
-      set textContent(v) {
-        el._ownText = String(v ?? "");
-        el.children.length = 0;
-      },
-      get innerHTML() {
-        return el._innerHTML;
-      },
-      set innerHTML(v) {
-        el._innerHTML = String(v ?? "");
-      },
-      set title(v) {
-        if (v) attrs.set("title", String(v));
-        else attrs.delete("title");
-      },
-      get title() {
-        return attrs.get("title") || "";
-      },
-      get firstChild() {
-        return el.children[0] || null;
-      },
-      get firstElementChild() {
-        return el.children[0] || null;
-      },
-      get lastElementChild() {
-        return el.children.at(-1) || null;
-      },
-      get nextSibling() {
-        const siblings = el.parentElement?.children;
-        if (!siblings) return null;
-        const idx = siblings.indexOf(el);
-        return idx >= 0 ? siblings[idx + 1] || null : null;
-      },
-      setAttribute(k, v) {
-        const s = String(v);
-        attrs.set(k, s);
-        if (k === "id") el.id = s;
-        if (k === "class") el.className = s;
-        if (k === "open") el.open = true;
-        if (k === "src") el.src = s;
-        if (k.startsWith("data-")) el.dataset[toCamel(k)] = s;
-      },
-      getAttribute(k) {
-        if (k === "src" && !attrs.has("src") && el.src) return el.src;
-        if (k === "id" && !attrs.has("id") && el.id) return el.id;
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      hasAttribute(k) {
-        return k === "open" ? el.open || attrs.has("open") : attrs.has(k);
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-        if (k === "open") el.open = false;
-        if (k === "src") el.src = "";
-      },
-      append(...nodes) {
-        for (const c of nodes) {
-          if (c == null || typeof c === "boolean") continue;
-          if (typeof c === "string" || typeof c === "number") {
-            el._ownText += String(c);
-            continue;
-          }
-          if (c.parentElement) c.parentElement.removeChild?.(c);
-          c.parentElement = el;
-          c.parentNode = el;
-          children.push(c);
-        }
-      },
-      prepend(...nodes) {
-        const items = nodes.filter(c => c != null && typeof c === "object");
-        for (const c of items) {
-          if (c.parentElement) c.parentElement.removeChild?.(c);
-          c.parentElement = el;
-          c.parentNode = el;
-        }
-        children.unshift(...items);
-      },
-      appendChild(c) {
-        el.append(c);
-        return c;
-      },
-      insertBefore(c, ref) {
-        if (!c) return c;
-        if (c.parentElement) c.parentElement.removeChild?.(c);
-        c.parentElement = el;
-        c.parentNode = el;
-        const idx = ref ? children.indexOf(ref) : -1;
-        if (idx >= 0) children.splice(idx, 0, c);
-        else children.push(c);
-        return c;
-      },
-      removeChild(c) {
-        const idx = children.indexOf(c);
-        if (idx >= 0) {
-          children.splice(idx, 1);
-          c.parentElement = null;
-          c.parentNode = null;
-        }
-        return c;
-      },
-      before(...nodes) {
-        if (el.parentElement) for (const c of nodes) if (c != null && typeof c === "object") el.parentElement.insertBefore(c, el);
-      },
-      after(...nodes) {
-        if (!el.parentElement) return;
-        const idx = el.parentElement.children.indexOf(el);
-        const ref = idx >= 0 ? el.parentElement.children[idx + 1] || null : null;
-        for (const c of nodes) if (c != null && typeof c === "object") el.parentElement.insertBefore(c, ref);
-      },
-      replaceChildren(...nodes) {
-        for (const c of children) {
-          c.parentElement = null;
-          c.parentNode = null;
-        }
-        children.length = 0;
-        el._ownText = "";
-        el.append(...nodes);
-      },
-      replaceWith(...nodes) {
-        el.before(...nodes);
-        el.remove();
-      },
-      remove() {
-        el.parentElement?.removeChild?.(el);
-      },
-      contains(target) {
-        let cur = target;
-        while (cur) {
-          if (cur === el) return true;
-          cur = cur.parentElement;
-        }
-        return false;
-      },
-      closest(sel) {
-        let cur = el;
-        while (cur) {
-          if (matchesSel(cur, sel)) return cur;
-          cur = cur.parentElement;
-        }
-        return null;
-      },
-      querySelectorAll(sel) {
-        const out = [];
-        const walk = n => {
-          for (const c of n.children || []) {
-            if (matchesSel(c, sel)) out.push(c);
-            walk(c);
-          }
-        };
-        walk(el);
-        return out;
-      },
-      querySelector(sel) {
-        return el.querySelectorAll(sel)[0] || null;
-      },
-      addEventListener(type, fn) {
-        addMap(listeners, type, fn);
-      },
-      removeEventListener(type, fn) {
-        remMap(listeners, type, fn);
-      },
-      dispatchEvent(ev) {
-        const event = typeof ev === "string" ? { type: ev } : { ...ev };
-        event.target ??= el;
-        event.currentTarget = el;
-        event.preventDefault ??= noop;
-        event.stopPropagation ??= noop;
-        fireMap(listeners, event.type, event);
-        if (event.type === "click" && typeof el.onclick === "function") el.onclick(event);
-        return !event.defaultPrevented;
-      },
-      focus() {
-        el.focusCalls += 1;
-        document.activeElement = el;
-      },
-      blur() {
-        if (document.activeElement === el) document.activeElement = null;
-      },
-      click() {
-        el.dispatchEvent({ type: "click" });
-      },
-      showModal() {
-        el.open = true;
-        attrs.set("open", "");
-      },
-      close() {
-        if (!el.open) return;
-        el.open = false;
-        attrs.delete("open");
-        if (typeof el.onclose === "function") el.onclose();
-        el.dispatchEvent({ type: "close" });
-      },
-      play() {
-        el.paused = false;
-        return Promise.resolve();
-      },
-      pause() {
-        el.paused = true;
-      },
-      load: noop,
-      decode: asyncNoop,
-      scrollIntoView: noop,
-      getBoundingClientRect: () => ({ ...rect }),
-    };
-    if (el.tag === "canvas") {
-      el.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
+    get innerHTML() {
+      return this._innerHTML;
     }
-    return el;
-  };
-
+    set innerHTML(value) {
+      this._innerHTML = String(value ?? "");
+    }
+    set title(value) {
+      if (value) this.attributes.set("title", String(value));
+      else this.attributes.delete("title");
+    }
+    get title() {
+      return this.getAttribute("title") || "";
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (name === "open") this.open = true;
+      if (name === "src") this.src = String(value);
+    }
+    getAttribute(name) {
+      if ((name === "src" || name === "id") && !this.attributes.has(name) && this[name]) return this[name];
+      return super.getAttribute(name);
+    }
+    hasAttribute(name) {
+      return (name === "open" && this.open) || super.hasAttribute(name);
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "open") this.open = false;
+      if (name === "src") this.src = "";
+    }
+    append(...items) {
+      for (const item of items) {
+        if (typeof item === "string" || typeof item === "number") this._text += String(item);
+        else if (item && typeof item === "object") this.insertBefore(item, null);
+      }
+    }
+    appendChild(item) {
+      this.append(item);
+      return item;
+    }
+    dispatchEvent(event) {
+      const evt = typeof event === "string" ? { type: event } : { ...event };
+      evt.target ??= this;
+      evt.currentTarget = this;
+      evt.preventDefault ??= noop;
+      evt.stopPropagation ??= noop;
+      for (const fn of [...(this.listeners.get(evt.type) || [])]) fn(evt);
+      if (evt.type === "click" && typeof this.onclick === "function") this.onclick(evt);
+      return !evt.defaultPrevented;
+    }
+    focus() {
+      this.focusCalls++;
+      document.activeElement = this;
+    }
+    blur() {
+      if (document.activeElement === this) document.activeElement = null;
+    }
+    click() {
+      this.dispatchEvent("click");
+    }
+    showModal() {
+      this.setAttribute("open", "");
+    }
+    close() {
+      if (!this.open) return;
+      this.removeAttribute("open");
+      if (typeof this.onclose === "function") this.onclose();
+      this.dispatchEvent("close");
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+    }
+    getBoundingClientRect() {
+      return { ...rect };
+    }
+  }
+  const makeEl = (tag, className, text) => new MediaElement(tag, className, text);
   const body = makeEl("body");
   const documentElement = makeEl("html");
   documentElement.append(body);
@@ -398,12 +174,7 @@ export function createMiniDom({
     getElementById: id => body.querySelector(`#${id}`),
     querySelector: sel => body.querySelector(sel),
     querySelectorAll: sel => body.querySelectorAll(sel),
-    addEventListener: (t, fn) => addMap(docListeners, t, fn),
-    removeEventListener: (t, fn) => remMap(docListeners, t, fn),
-    dispatchEvent: ev => {
-      fireMap(docListeners, ev.type, ev);
-      return true;
-    },
+    ...eventHandlers(),
   };
   const window = {
     document,
@@ -429,12 +200,7 @@ export function createMiniDom({
       return 1;
     },
     cancelAnimationFrame: noop,
-    addEventListener: (t, fn) => addMap(winListeners, t, fn),
-    removeEventListener: (t, fn) => remMap(winListeners, t, fn),
-    dispatchEvent: ev => {
-      fireMap(winListeners, ev.type, ev);
-      return true;
-    },
+    ...eventHandlers(),
   };
   return { makeEl, document, window };
 }

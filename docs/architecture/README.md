@@ -9,6 +9,8 @@
 
 展示客户端与入口、服务与传输、业务模块、存储与并发访问、数据与资源五层职责边界，以及右侧独立运行且与 CLI 配置解耦的协议代理域。
 
+2026-12-15 校正代理管理器后端的依赖标注：Tauri 命令通过 `elves-core` 提供代理能力。其余图示仍对应上方基线。
+
 - 源文件：[elves-system-architecture.drawio](elves-system-architecture.drawio) · 矢量图：[elves-system-architecture.drawio.svg](elves-system-architecture.drawio.svg) · 高清图：[elves-system-architecture.drawio.png](elves-system-architecture.drawio.png)
 
 ![Elves 总体分层架构](elves-system-architecture.drawio.png)

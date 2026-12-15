@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { queuedTextDraft, createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
+import { queuedTextDraft, createSlashMenuElements, createSlashPrompt, slashPromptReaders } from "./composer-fixture.mjs";
 import { transcriptEventMerger, historyActions, forwardPaneEvent, mainReaderOptions, historyCallbacks } from "./history-fixture.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
 import { linkState, cleanupStack } from "./fixtures.mjs";
+import { testNode } from "./element.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import * as realComposerRules from "../../assets/harness/features/composer/composer-rules.js";
 import * as realLocalInputs from "../../assets/harness/local-inputs.js";
@@ -1255,71 +1256,20 @@ async function withProseMirrorPrompt(fn) {
 }
 
 async function createClaudeSlashMenuHarness({ loadSkillChoices: customLoadSkillChoices = null } = {}) {
-  function element(tag, className = "", text = "") {
-    const el = {
-      tagName: String(tag || "").toUpperCase(),
-      className,
-      textContent: text,
-      children: [],
-      dataset: {},
-      attributes: {},
+  const element = (tag, className = "", text = "") =>
+    testNode(tag, className, text, {
       hidden: false,
       inert: false,
       disabled: false,
       style: { setProperty() {} },
       scrollTop: 0,
-      append(...children) {
-        this.children.push(...children);
-      },
-      replaceChildren(...children) {
-        this.children = children;
-      },
-      setAttribute(key, value) {
-        this.attributes[key] = value;
-      },
-      getAttribute(key) {
-        return this.attributes[key] ?? null;
-      },
-      removeAttribute(key) {
-        delete this.attributes[key];
-      },
-      addEventListener() {},
-      removeEventListener() {},
       getBoundingClientRect: () => ({ top: 300, left: 0, right: 400, bottom: 340, width: 400, height: 40 }),
-      contains(target) {
-        if (target === el) return true;
-        return this.children.some(child => child && typeof child.contains === "function" && child.contains(target));
-      },
-      querySelector(selector) {
-        for (const child of this.children) {
-          if (
-            selector.startsWith(".")
-              ? String(child.className || "")
-                  .split(" ")
-                  .includes(selector.slice(1))
-              : child.id === selector.slice(1)
-          )
-            return child;
-          const nested = child.querySelector?.(selector);
-          if (nested) return nested;
-        }
-        return null;
-      },
       scrollIntoView() {},
       focus() {},
       blur() {},
-      classList: { add() {}, remove() {}, toggle() {} },
-    };
-    return el;
-  }
-
+    });
   const prompt = createSlashPrompt(element("div"));
-  const form = element("form");
-  const menu = Object.assign(element("div"), { hidden: true });
-  const modelMenu = Object.assign(element("div"), { hidden: true });
-  const modelBtn = element("button");
-  const addBtn = element("button");
-  const optimizeBtn = Object.assign(element("button"), { disabled: false });
+  const { form, menu, modelMenu, modelBtn, addBtn, optimize: optimizeBtn } = createSlashMenuElements(element);
   const projectSelect = { value: "project-a" };
   const doc = {
     activeElement: prompt,

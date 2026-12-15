@@ -1,3 +1,4 @@
+import { noop, asyncNoop } from "./fixtures.mjs";
 // 用户要求精简重复测试夹具：只替换用例列出的模块。每次生成新的容器和闭包，不能跨会话复用状态。
 import { canonicalImageMime } from "../../assets/harness/attachments.js";
 import { normalizeBackgroundTaskKind } from "../../assets/harness/background-tasks.js";
@@ -34,9 +35,6 @@ import {
   markPointerModality,
   syncKeyboardModality,
 } from "../../assets/harness/ui/text-context-menu.js";
-
-const noop = () => {};
-const asyncNoop = async () => {};
 
 const modules = {
   attachments: [

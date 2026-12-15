@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createMemoryStorage, flushMicrotasks } from "./fixtures.mjs";
+import { noop, asyncNoop, createMemoryStorage, flushMicrotasks } from "./fixtures.mjs";
 import { createPopupMock, loadModules, mockModules } from "./modules.mjs";
 import {
   createAttrTestNode,
@@ -25,22 +25,16 @@ import { renderMessageActions } from "../../assets/harness/features/messages/mes
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
 import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../../assets/harness/ui/text-context-menu.js";
 
-const noop = () => {};
-const asyncNoop = async () => {};
-
 function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, safeInlineImageSource, onOpenImagePreview }) {
   return mockModules(["imageZoom", "mediaMenu"], {
     attachments: {
       bindMediaPreviewDismiss: () => noop,
       closeActiveMediaPreviews,
       fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-      mediaPreviewContainsPoint: () => false,
       openVideoPreview: () => ({ close: noop }),
       safeInlineImageSource,
     },
     channels: {
-      activateRemoteChannels: noop,
-      clearRemoteChannels: noop,
       requestRemote: async () => ({
         transport: "desktop",
         device: { id: "dev-1", createdAtMs: 1 },
@@ -51,7 +45,6 @@ function createWorkspacePreviewMocks16(dom, { closeActiveMediaPreviews = noop, s
     icons: createIconOverrides(dom.makeEl),
     popup: createPopupMock({ activePopup: null }),
     textContextMenu: {
-      installTextContextMenu: noop,
       blockF5Shortcut,
       installInputModalityAndF5Guards,
       isKeyboardNavigationKey,
@@ -75,9 +68,7 @@ function createMediaStateMocks16(
       bindMediaPreviewDismiss: () => noop,
       closeActiveMediaPreviews,
       fitMediaPreview: () => ({ resize: noop, update: noop, dispose: noop }),
-      mediaPreviewContainsPoint: () => false,
       safeInlineImageSource,
-      setVideoPreviewObserver: noop,
     },
     channels: { remoteMediaUrl: s => s },
     localInputs: { desktopImagePattern: /^\/api\/(?:desktop\/)?input-files\// },
@@ -88,7 +79,6 @@ function createMediaStateMocks16(
     coreState: { getPageLeaving: () => false, session: { device: { id: "dev-1" } } },
     paneRegistry: {
       conversationPaneFromNode: () => sidePane,
-      getMainConversationPane: () => null,
       getSideConversationPanes: () => (sidePane ? [sidePane] : []),
       readMainSessionState: () => ({ selectionVersion: 1, followMessages: false }),
     },
@@ -133,7 +123,7 @@ async function withFakeWsChannelEnv(channelsMod, { origin = "http://127.0.0.1:45
     addEventListener() {}
   }
   globalThis.WebSocket = FakeWs;
-  globalThis.document = { hidden: false, addEventListener: noop, removeEventListener: noop };
+  globalThis.document = createMiniDom().document;
   globalThis.location = { origin, pathname: "/" };
   Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, configurable: true });
   if (fetchImpl) globalThis.fetch = fetchImpl;
@@ -178,7 +168,7 @@ async function verifyFilePreviewVideoRelease() {
       el.loadCalls = 0;
       el.pauseCalls = 0;
       el.removeSrcCalls = 0;
-      const origRemoveAttr = el.removeAttribute;
+      const origRemoveAttr = el.removeAttribute.bind(el);
       el.removeAttribute = k => {
         if (k === "src") el.removeSrcCalls++;
         origRemoveAttr(k);

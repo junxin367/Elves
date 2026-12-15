@@ -52,8 +52,6 @@ export { parseAstGrepScanOutput, resolveAstGrepEntry, runDuplicateLockCheck } fr
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
 export const MODULEPRELOAD_END_MARKER = "<!-- @harness-modulepreload:end -->";
-export const ELVES_DATA_STORAGE_REL_PATH = "crates/elves-data/src/storage.rs";
-export const ELVES_DATA_EXEMPT_OPEN_FNS = new Set(["open_readonly_sqlite", "open_readwrite_sqlite"]);
 
 const ERROR_TEXT_IDENT_RE = /^(?:(?:[A-Za-z0-9_]*_)?(?:err|error|message|msg|text|detail)|e)$/;
 const ERROR_TEXT_CHAIN_METHODS = new Set(["to_string", "to_lowercase", "to_ascii_lowercase", "as_str"]);
@@ -722,44 +720,6 @@ export function collectErrorTextSubstringChecks(tokens) {
         ident: tokens[i].text,
         needle: tokens[j + 3].value,
       });
-    }
-  }
-  return hits;
-}
-
-/**
- * 统计 `crates/elves-data/src` 生产代码中的 `Connection::open*`，仅豁免 `storage.rs` 的统一封装函数。
- */
-export function countElvesDataDirectSqliteOpens(tokens, fileRel) {
-  const rel = normalizeRelPath(fileRel);
-  if (!rel.startsWith("crates/elves-data/src/")) return [];
-
-  const exemptRanges = [];
-  if (rel === ELVES_DATA_STORAGE_REL_PATH) {
-    for (const fn of measureRustFunctions(tokens)) {
-      if (ELVES_DATA_EXEMPT_OPEN_FNS.has(fn.name)) {
-        exemptRanges.push([fn.startLine, fn.endLine]);
-      }
-    }
-  }
-
-  const hits = [];
-  for (let i = 0; i + 3 < tokens.length; i++) {
-    if (
-      tokens[i].kind === "ident" &&
-      tokens[i].text === "Connection" &&
-      tokens[i + 1].kind === "punct" &&
-      tokens[i + 1].text === "::" &&
-      tokens[i + 2].kind === "ident" &&
-      tokens[i + 2].text.startsWith("open") &&
-      tokens[i + 3].kind === "punct" &&
-      tokens[i + 3].text === "("
-    ) {
-      const ln = tokens[i].line;
-      const isExempt = exemptRanges.some(([start, end]) => ln >= start && ln <= end);
-      if (!isExempt) {
-        hits.push({ line: ln, call: `Connection::${tokens[i + 2].text}` });
-      }
     }
   }
   return hits;
@@ -2029,7 +1989,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   // ARCH-R30：前端测试内联模拟数（TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs）。
   const frontendTestInlineMocks = options.collectInlineMocks === false ? null : measureFrontendTestInlineMocks(root, options);
 
-  // 2~7) Rust 生产代码指标
+  // Rust 生产代码指标
   const rustFiles = collectRustProductionFiles(root);
   const internalKeyDefs = options.internalKeyDefs || loadInternalKeyDefinitions(root);
   const functionsGte500 = [];
@@ -2038,7 +1998,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const rustTestCfgForkHits = [];
   const mutUnwrapHits = [];
   const errorSubstringHits = [];
-  const elvesDataOpenHits = [];
   const missingScripts = new Set(options.requiredStdinScripts);
   const pythonViolations = [];
 
@@ -2080,10 +2039,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
       for (const h of collectErrorTextSubstringChecks(tokens)) {
         errorSubstringHits.push({ file: file.relPath, ...h });
       }
-    }
-
-    for (const h of countElvesDataDirectSqliteOpens(tokens, file.relPath)) {
-      elvesDataOpenHits.push({ file: file.relPath, ...h });
     }
   }
 
@@ -2194,10 +2149,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     errorTextSubstringChecks: {
       count: errorSubstringHits.length,
       hits: errorSubstringHits,
-    },
-    elvesDataDirectSqliteOpen: {
-      count: elvesDataOpenHits.length,
-      hits: elvesDataOpenHits,
     },
     testHarnessJsSourceReads: {
       total: testReadsTotal,
@@ -2410,22 +2361,6 @@ export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {
       `≤ ${bm.maxCount}（目标 0，白名单 ${(bm.adapterAllowlist || []).length} 个模块）`,
       ok,
       ok ? "通过" : "违规（数量上升）",
-      details,
-    );
-  }
-
-  // 7) elves-data 直接打开 SQLite
-  {
-    const bm = b.elvesDataDirectSqliteOpen;
-    const ok = metrics.elvesDataDirectSqliteOpen.count <= bm.maxCount;
-    const details = ok ? [] : metrics.elvesDataDirectSqliteOpen.hits.map(h => `${h.file}:${h.line} ${h.call}`);
-    pushItem(
-      "elvesDataDirectSqliteOpen",
-      "elves-data 直接打开 SQLite",
-      `${metrics.elvesDataDirectSqliteOpen.count}`,
-      `≤ ${bm.maxCount}（目标 0）`,
-      ok,
-      ok ? "通过" : "违规（直接调用 Connection::open* 上升）",
       details,
     );
   }
@@ -2765,12 +2700,6 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
   // 6) 错误文本子串判断（绝不自动扩大 adapterAllowlist）
   if (metrics.errorTextSubstringChecks.count < prev.errorTextSubstringChecks.maxCount) {
     nextMetrics.errorTextSubstringChecks.maxCount = metrics.errorTextSubstringChecks.count;
-    changed = true;
-  }
-
-  // 7) elves-data 直接打开 SQLite
-  if (metrics.elvesDataDirectSqliteOpen.count < prev.elvesDataDirectSqliteOpen.maxCount) {
-    nextMetrics.elvesDataDirectSqliteOpen.maxCount = metrics.elvesDataDirectSqliteOpen.count;
     changed = true;
   }
 

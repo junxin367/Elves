@@ -76,7 +76,7 @@
 - 产品名统一为 `Elves`，仓库为 `https://github.com/junxin367/Elves`。
 - Windows 安装 `elves.exe` 和 `elves-manager.exe`；桌面与完成页提供 Elves，开始菜单额外提供 Elves 代理管理器；后台由 `elves.exe --harness-service` 模式承载。
 - `Harness` 是独立执行产品，代码位于 `crates/elves-harness/`；远程会话只是它的网页和 Android 访问能力，不得用它称呼 Elves 或整体架构。
-- `crates/elves-core/` 提供配置与协议代理基础能力，`crates/elves-data/` 提供会话数据访问；`apps/elves/` 为原生客户端，`apps/elves-management/` 为独立代理管理器前端，`apps/elves-manager/` 为其 Tauri 壳，`assets/harness/` 为工作区资源。
+- `crates/elves-core/` 提供配置与协议代理，`crates/elves-session-store/` 存储会话与轮次；`apps/elves/` 为原生客户端，`apps/elves-management/` 为独立代理管理器前端，`apps/elves-manager/` 为其 Tauri 壳，`assets/harness/` 为工作区资源。
 - Elves 启动必须直接打开本机 Harness，不显示远程地址或配对页，不读取上次远程地址，不自动修改远程会话开关。只有本机初始化失败时显示原因和重试。
 - Harness 本机入口默认回环端口 `45223`，本地代理默认 `45221`，网页默认 `45222`。禁止远程监听占用本机或代理端口。远程关闭、只读、换密钥、撤销设备及公网变化不能影响 Elves 本机授权、执行或代理。
 - 本地代理由当前已启用供应商的开关控制；开关已开启时可随 Elves / Harness 启动，也可由独立代理管理器启动 `--proxy-service`，不能依赖远程会话或管理器窗口已开启。

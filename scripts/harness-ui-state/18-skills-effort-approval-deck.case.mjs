@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
-import { localPage, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
+import { noop, localPage, nextTick, cleanupStack, deferred, flushMicrotasks } from "./fixtures.mjs";
 import { TestElement, testNode } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -11,7 +11,6 @@ import { localFileReference } from "../../assets/harness/file-reference.js";
 import { decodeLocalSkillUri, resolveMessageSkillPath, skillVisibleName } from "../../assets/harness/skill-path.js";
 import { Marked, marked, Renderer } from "../../assets/harness/vendor/marked.esm.js";
 
-const noop = () => {};
 const registerCleanup = cleanupStack({ async: true });
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
@@ -23,8 +22,6 @@ class MiniDomNode extends TestElement {
   constructor(tag, className = "", text = "") {
     super(tag, className, text);
     Object.assign(this, {
-      attrs: {},
-      dataset: {},
       hidden: false,
       disabled: false,
       value: "",
@@ -37,19 +34,6 @@ class MiniDomNode extends TestElement {
       offsetWidth: 120,
       offsetHeight: 32,
     });
-  }
-  setAttribute(k, v) {
-    this.attrs[k] = String(v);
-    if (k === "id") this.id = String(v);
-  }
-  getAttribute(k) {
-    return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null;
-  }
-  hasAttribute(k) {
-    return Object.hasOwn(this.attrs, k);
-  }
-  removeAttribute(k) {
-    delete this.attrs[k];
   }
   dispatchEvent(ev) {
     if (ev?.type === "change" && typeof this.onchange === "function") this.onchange(ev);

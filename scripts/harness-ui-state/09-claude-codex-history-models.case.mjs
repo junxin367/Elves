@@ -5,6 +5,8 @@ import { mergeClassList, normalizeSize, setAttr } from "../../assets/harness/ui/
 import { createHistoryState, mountHistoryPane } from "./history-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import {
+  noop,
+  asyncNoop,
   readOnlyState,
   linkSessionState,
   withTestDocument,
@@ -32,8 +34,6 @@ import {
 } from "../../assets/harness/features/conversation/turn-error.js";
 
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
@@ -1468,7 +1468,6 @@ async function createSessionComposerSendHarness({
         normalizeFileMentionPath: v => v || "",
         renderFileMentionChips: noop,
         syncFileMentionState: noop,
-        validFileMentionSelection: () => true,
       },
       metrics: createMetricsMock(),
       modelCatalog: createModelCatalogMock(),

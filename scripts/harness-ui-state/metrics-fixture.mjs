@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { moduleLoader } from "./modules.mjs";
-import { deferred } from "./fixtures.mjs";
+import { noop, deferred } from "./fixtures.mjs";
 import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
 
 const openModules = moduleLoader(createHarnessModuleLoader);
 
 const RealDate = Date;
-const noop = () => {};
 
 // 底栏按窗口名称核对数值，避免布局调整后把 7d 的比例误当成 5h。
 export function usageBarPercent(trigger, windowName) {

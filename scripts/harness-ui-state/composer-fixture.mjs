@@ -1,5 +1,4 @@
-const noop = () => {};
-const asyncNoop = async () => {};
+import { noop, asyncNoop } from "./fixtures.mjs";
 
 // 每次创建独立的数组，避免编辑、取回队列和切换会话时相互影响。
 export function emptyDraft() {
@@ -201,6 +200,17 @@ export function lightweightComposerMocks(element, pane, { aux, send } = {}) {
           dispose: noop,
         }),
     },
+  };
+}
+
+export function createSlashMenuElements(element) {
+  return {
+    form: element("form"),
+    menu: Object.assign(element("div"), { hidden: true }),
+    modelMenu: Object.assign(element("div"), { hidden: true }),
+    modelBtn: element("button"),
+    addBtn: element("button"),
+    optimize: Object.assign(element("button"), { disabled: false }),
   };
 }
 

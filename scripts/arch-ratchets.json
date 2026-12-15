@@ -42,10 +42,6 @@
       ],
       "target": 0
     },
-    "elvesDataDirectSqliteOpen": {
-      "maxCount": 0,
-      "target": 0
-    },
     "testHarnessJsSourceReads": {
       "maxTotal": 0,
       "maxByFile": {}

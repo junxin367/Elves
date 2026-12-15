@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { createSendState } from "./composer-fixture.mjs";
 import { transcriptEventMerger } from "./history-fixture.mjs";
 import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
-import { delay, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
-import { TestElement } from "./element.mjs";
+import { noop, asyncNoop, delay, cleanupStack, deferred, nextTick as settle, createMemoryStorage } from "./fixtures.mjs";
+import { captureListeners, TestElement } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
@@ -16,8 +16,6 @@ import { normalizeBackgroundTasks } from "../../assets/harness/background-tasks.
 import { sessionStatusPresentation } from "../../assets/harness/session-status.js";
 
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 
 const createHarnessModuleLoader = boundaryLoader({ noop, mode: "typed", registerCleanup });
@@ -28,7 +26,6 @@ class DomNode extends TestElement {
     super(tag, className, text);
     Object.assign(this, {
       _ownerDoc: ownerDoc,
-      dataset: {},
       id: "",
       type: "",
       value: "",
@@ -56,26 +53,13 @@ class DomNode extends TestElement {
       selectionEnd: 0,
       replaceCount: 0,
       detachCount: 0,
-      _listeners: [],
+      _events: captureListeners(),
       _onclick: null,
       _onkeydown: null,
       _onclose: null,
       _oncancel: null,
       _rect: null,
     });
-    this._styleProps = new Map();
-    const styleObj = {
-      setProperty: (k, v) => {
-        this._styleProps.set(k, String(v));
-        styleObj[k] = String(v);
-      },
-      getPropertyValue: k => this._styleProps.get(k) ?? (styleObj[k] != null ? String(styleObj[k]) : ""),
-      removeProperty: k => {
-        this._styleProps.delete(k);
-        delete styleObj[k];
-      },
-    };
-    this.style = styleObj;
   }
   get innerHTML() {
     return this._innerHTML ?? this.textContent;
@@ -129,9 +113,12 @@ class DomNode extends TestElement {
   }
   get listeners() {
     const map = new Map();
-    for (const entry of this._listeners) {
-      if (!map.has(entry.type)) map.set(entry.type, []);
-      map.get(entry.type).push(entry.fn);
+    for (const [type, entries] of this._events.listeners) {
+      if (entries.size)
+        map.set(
+          type,
+          Array.from(entries, entry => entry.fn),
+        );
     }
     return map;
   }
@@ -166,93 +153,17 @@ class DomNode extends TestElement {
     else if (name === "disabled") this.disabled = false;
     else if (name === "src") delete this.src;
   }
-  _matchesSimple(selector) {
-    let s = selector.trim();
-    if (!s) return false;
-    if (s === "*") return true;
-    if (s.includes(":not(:disabled)")) {
-      if (this.disabled) return false;
-      s = s.replace(":not(:disabled)", "");
-    }
-    const attrMatches = [];
-    s = s.replace(/\[([^\]=]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g, (_m, k, v1, v2, v3) => {
-      attrMatches.push({ key: k.trim(), value: v1 ?? v2 ?? v3 ?? null });
-      return "";
-    });
-    for (const { key, value } of attrMatches) {
-      const actual = this.getAttribute(key);
-      if (actual === null) return false;
-      if (value !== null && actual !== value) return false;
-    }
-    const idMatch = s.match(/#([A-Za-z0-9_-]+)/);
-    if (idMatch) {
-      if (this.id !== idMatch[1]) return false;
-      s = s.replace(idMatch[0], "");
-    }
-    const classes = [];
-    s = s.replace(/\.([A-Za-z0-9_-]+)/g, (_m, cls) => {
-      classes.push(cls);
-      return "";
-    });
-    for (const cls of classes) {
-      if (!this.classList.contains(cls)) return false;
-    }
-    if (s && s !== "*") {
-      if (this.tag !== s.toLowerCase()) return false;
-    }
-    return true;
+  selectorAttribute(name) {
+    return this.getAttribute(name);
   }
   matches(selector) {
-    if (this.nodeType !== 1) return false;
-    return String(selector || "")
-      .split(",")
-      .some(part => {
-        const trimmed = part.trim();
-        if (!trimmed) return false;
-        if (trimmed.includes(">")) {
-          const segs = trimmed
-            .split(">")
-            .map(x => x.trim())
-            .filter(Boolean);
-          let cur = this;
-          for (let i = segs.length - 1; i >= 0; i--) {
-            if (!cur || !cur._matchesSimple(segs[i])) return false;
-            cur = cur.parentElement;
-          }
-          return true;
-        }
-        const segs = trimmed.split(/\s+/).filter(Boolean);
-        if (segs.length === 1) return this._matchesSimple(segs[0]);
-        if (!this._matchesSimple(segs.at(-1))) return false;
-        let cur = this.parentElement;
-        let idx = segs.length - 2;
-        while (cur && idx >= 0) {
-          if (cur._matchesSimple(segs[idx])) idx -= 1;
-          cur = cur.parentElement;
-        }
-        return idx < 0;
-      });
+    return this.nodeType === 1 && super.matches(selector);
   }
-  addEventListener(type, fn, opts) {
-    if (typeof fn !== "function") return;
-    const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
-    const once = typeof opts === "object" && !!opts?.once;
-    const signal = typeof opts === "object" ? opts?.signal : null;
-    if (signal?.aborted) return;
-    const entry = { type, fn, capture, once };
-    this._listeners.push(entry);
-    signal?.addEventListener?.(
-      "abort",
-      () => {
-        const idx = this._listeners.indexOf(entry);
-        if (idx >= 0) this._listeners.splice(idx, 1);
-      },
-      { once: true },
-    );
+  addEventListener(type, fn, options) {
+    this._events.addEventListener(type, fn, options);
   }
-  removeEventListener(type, fn, opts) {
-    const capture = typeof opts === "boolean" ? opts : !!opts?.capture;
-    this._listeners = this._listeners.filter(e => !(e.type === type && e.fn === fn && e.capture === capture));
+  removeEventListener(type, fn, options) {
+    this._events.removeEventListener(type, fn, options);
   }
   dispatch(type, init = {}) {
     let stopped = false;
@@ -275,14 +186,7 @@ class DomNode extends TestElement {
     const path = [];
     for (let cur = this; cur; cur = cur.parentElement) path.push(cur);
     const runListeners = (cur, capture) => {
-      for (const entry of [...(cur._listeners || [])]) {
-        if (entry.type === type && entry.capture === capture) {
-          if (entry.once) cur._listeners = cur._listeners.filter(x => x !== entry);
-          event.currentTarget = cur;
-          entry.fn.call(cur, event);
-          if (stopped) break;
-        }
-      }
+      cur._events?.fire(type, event, { captureOnly: capture, bubbleOnly: !capture, receiver: cur }, () => stopped);
     };
     for (let i = path.length - 1; i >= 0 && !stopped; i--) {
       runListeners(path[i], true);

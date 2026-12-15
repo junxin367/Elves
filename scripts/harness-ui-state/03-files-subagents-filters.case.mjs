@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
-import { cleanupStack, deferred, nextTick as flushMicrotasks, createMemoryStorage as storage } from "./fixtures.mjs";
-import { TestElement } from "./element.mjs";
+import { noop, asyncNoop, cleanupStack, deferred, nextTick as flushMicrotasks, createMemoryStorage as storage } from "./fixtures.mjs";
+import { ControlElement, interactiveEvents } from "./element.mjs";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -18,8 +18,6 @@ import { menuHorizontalLeft } from "../../assets/harness/ui/position.js";
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 
 const createHarnessModuleLoader = boundaryLoader({ noop, mode: "typed", registerCleanup });
@@ -43,195 +41,21 @@ function createBuiltinThemeFetch() {
   };
 }
 
-function createEventTarget() {
-  const map = new Map();
-  return {
-    listeners: map,
-    addEventListener(type, fn, opts) {
-      if (typeof fn !== "function") return;
-      const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
-      const once = typeof opts === "object" && Boolean(opts?.once);
-      const signal = typeof opts === "object" ? opts?.signal : null;
-      if (signal?.aborted) return;
-      if (!map.has(type)) map.set(type, []);
-      const entry = { fn, capture, once };
-      map.get(type).push(entry);
-      if (signal) {
-        signal.addEventListener?.(
-          "abort",
-          () => {
-            const list = map.get(type);
-            if (list)
-              map.set(
-                type,
-                list.filter(item => item !== entry),
-              );
-          },
-          { once: true },
-        );
-      }
-    },
-    removeEventListener(type, fn, opts) {
-      const list = map.get(type);
-      if (!list) return;
-      const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
-      map.set(
-        type,
-        list.filter(item => !(item.fn === fn && item.capture === capture)),
-      );
-    },
-    dispatch(type, event = {}, { captureOnly = false, bubbleOnly = false } = {}) {
-      const list = [...(map.get(type) || [])];
-      const evt = event && typeof event === "object" ? event : {};
-      evt.type ??= type;
-      if (evt.defaultPrevented === undefined) evt.defaultPrevented = false;
-      if (typeof evt.preventDefault !== "function")
-        evt.preventDefault = function () {
-          this.defaultPrevented = true;
-        };
-      if (typeof evt.stopPropagation !== "function") evt.stopPropagation = noop;
-      if (typeof evt.stopImmediatePropagation !== "function")
-        evt.stopImmediatePropagation = function () {
-          this._immediateStopped = true;
-        };
-      for (const entry of list) {
-        if (captureOnly && !entry.capture) continue;
-        if (bubbleOnly && entry.capture) continue;
-        if (entry.once) {
-          const cur = map.get(type);
-          if (cur)
-            map.set(
-              type,
-              cur.filter(item => item !== entry),
-            );
-        }
-        entry.fn(evt);
-        if (evt._immediateStopped) break;
-      }
-      return evt;
-    },
-  };
-}
-
-function matchesSimpleSelector(node, rawSelector) {
-  const part = String(rawSelector || "").trim();
-  if (!part || !node || node.nodeType === 3) return false;
-  if (part === "*") return true;
-  let rest = part;
-
-  // 处理 :not(...)
-  const notRegex = /:not\(([^)]+)\)/g;
-  let notMatch;
-  while ((notMatch = notRegex.exec(part))) {
-    if (matchesSimpleSelector(node, notMatch[1])) return false;
-  }
-  rest = rest.replace(/:not\([^)]+\)/g, "");
-
-  if (rest.includes(":popover-open")) {
-    if (!node._popoverOpen) return false;
-    rest = rest.replace(/:popover-open/g, "");
-  }
-  if (rest.includes(":disabled")) {
-    if (!node.disabled) return false;
-    rest = rest.replace(/:disabled/g, "");
-  }
-
-  // 属性选择器 [k="v"] 或 [k]
-  const attrRegex = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
-  let attrMatch;
-  while ((attrMatch = attrRegex.exec(rest))) {
-    const [, attrName, dq, sq, bare] = attrMatch;
-    const expected = dq ?? sq ?? bare;
-    let hasAttr = node.hasAttribute?.(attrName) ?? false;
-    let actual = node.getAttribute?.(attrName) ?? null;
-    if (attrName === "hidden" && node.hidden) {
-      hasAttr = true;
-      actual = "";
-    }
-    if (attrName === "inert" && node.inert) {
-      hasAttr = true;
-      actual = "";
-    }
-    if (attrName === "open" && node.open) {
-      hasAttr = true;
-      actual = "";
-    }
-    if (attrName === "disabled" && node.disabled) {
-      hasAttr = true;
-      actual = "";
-    }
-    if (expected === undefined) {
-      if (!hasAttr) return false;
-    } else if (actual !== expected) {
-      return false;
-    }
-  }
-  rest = rest.replace(attrRegex, "");
-
-  // ID 选择器 #foo
-  const idMatches = rest.match(/#[a-zA-Z0-9_-]+/g) || [];
-  for (const idToken of idMatches) {
-    if (node.id !== idToken.slice(1)) return false;
-  }
-  rest = rest.replace(/#[a-zA-Z0-9_-]+/g, "");
-
-  // 类选择器 .foo
-  const clsMatches = rest.match(/\.[a-zA-Z0-9_-]+/g) || [];
-  const nodeClasses = new Set(
-    String(node.className || "")
-      .split(/\s+/)
-      .filter(Boolean),
-  );
-  for (const clsToken of clsMatches) {
-    if (!nodeClasses.has(clsToken.slice(1))) return false;
-  }
-  rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, "");
-
-  // 标签选择器
-  const tagToken = rest.trim();
-  if (tagToken && node.tag !== tagToken.toLowerCase()) return false;
-  return true;
-}
-
-function matchesSelector(node, selector) {
-  return String(selector || "")
-    .split(",")
-    .some(item => {
-      const tokens = item.trim().split(/\s+/).filter(Boolean);
-      if (!tokens.length) return false;
-      if (!matchesSimpleSelector(node, tokens.at(-1))) return false;
-      let cur = node.parentElement;
-      for (let i = tokens.length - 2; i >= 0; i--) {
-        while (cur && !matchesSimpleSelector(cur, tokens[i])) cur = cur.parentElement;
-        if (!cur) return false;
-        cur = cur.parentElement;
-      }
-      return true;
-    });
-}
-
 function createDomEnv({
   defaultRect = () => ({ left: 100, top: 100, right: 324, bottom: 420, width: 224, height: 320 }),
   onStyleWrite = null,
   canvasContext = null,
 } = {}) {
-  const docEvents = createEventTarget();
-  const winEvents = createEventTarget();
+  const docEvents = interactiveEvents();
+  const winEvents = interactiveEvents();
 
-  class DomNode extends TestElement {
+  class DomNode extends ControlElement {
     constructor(tag = "div", className = "", text = "") {
-      super(tag, className, text);
+      super(tag, className, text, onStyleWrite);
       Object.assign(this, {
-        dataset: {},
-        _listeners: createEventTarget(),
         _captures: new Set(),
         _popoverOpen: false,
         replaceCount: 0,
-        id: "",
-        type: "",
-        value: "",
-        title: "",
-        placeholder: "",
         name: "",
         src: "",
         alt: "",
@@ -239,76 +63,16 @@ function createDomEnv({
         colSpan: 1,
         rowSpan: 1,
         innerHTML: "",
-        checked: false,
-        disabled: false,
-        readOnly: false,
-        hidden: false,
-        inert: false,
         open: false,
-        tabIndex: 0,
-        scrollTop: 0,
         offsetWidth: 0,
         clientWidth: 0,
-        rect: null,
       });
-      this._classSet = new Set(
-        String(className || "")
-          .split(/\s+/)
-          .filter(Boolean),
-      );
-      this._attrs = new Map();
-      this._styleProps = new Map();
-      const rawStyle = {
-        setProperty: (k, v) => {
-          this._styleProps.set(k, String(v));
-          rawStyle[k] = String(v);
-          onStyleWrite?.(this, k, String(v));
-        },
-        getPropertyValue: k => this._styleProps.get(k) ?? (rawStyle[k] != null ? String(rawStyle[k]) : ""),
-        removeProperty: k => {
-          this._styleProps.delete(k);
-          delete rawStyle[k];
-        },
-      };
-      this.style = onStyleWrite
-        ? new Proxy(rawStyle, {
-            set: (target, prop, value) => {
-              if (typeof prop === "string" && !["setProperty", "getPropertyValue", "removeProperty"].includes(prop)) {
-                onStyleWrite(this, prop, value);
-              }
-              target[prop] = value;
-              return true;
-            },
-          })
-        : rawStyle;
     }
-    get className() {
-      return [...this._classSet].join(" ");
-    }
-    set className(value) {
-      this._classSet = new Set(
-        String(value || "")
-          .split(/\s+/)
-          .filter(Boolean),
-      );
-    }
-    get attributes() {
-      return this._attrs;
-    }
-    matches(selector) {
-      return matchesSelector(this, selector);
-    }
-    setAttribute(name, value) {
-      const str = String(value);
-      this._attrs.set(name, str);
-      if (name === "id") this.id = str;
-      else if (name.startsWith("data-")) {
-        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-        this.dataset[camel] = str;
-      }
+    get ownerDocument() {
+      return document;
     }
     getAttribute(name) {
-      if (this._attrs.has(name)) return this._attrs.get(name);
+      if (this.attributes.has(name)) return this.attributes.get(name);
       if (name === "id" && this.id) return this.id;
       if (name.startsWith("data-")) {
         const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
@@ -319,39 +83,16 @@ function createDomEnv({
     hasAttribute(name) {
       return this.getAttribute(name) !== null;
     }
-    removeAttribute(name) {
-      this._attrs.delete(name);
-      if (name.startsWith("data-")) {
-        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-        delete this.dataset[camel];
-      }
-    }
-    addEventListener(type, fn, opts) {
-      this._listeners.addEventListener(type, fn, opts);
-    }
-    removeEventListener(type, fn, opts) {
-      this._listeners.removeEventListener(type, fn, opts);
-    }
     dispatchEvent(event) {
       const evt = typeof event === "string" ? { type: event, target: this } : { target: this, ...event };
-      return this._listeners.dispatch(evt.type, evt);
+      return this.dispatch(evt.type, evt);
     }
     click(event) {
       if (this.disabled) return;
       const evt = event || { target: this, preventDefault() {}, stopPropagation() {} };
       this.onclick?.(evt);
-      this._listeners.dispatch("click", evt);
+      this.dispatch("click", evt);
     }
-    focus() {
-      document.activeElement = this;
-      this.onfocus?.();
-    }
-    blur() {
-      if (document.activeElement === this) document.activeElement = document.body;
-      this.onblur?.();
-    }
-    scrollIntoView() {}
-    setSelectionRange() {}
     showPopover() {
       this._popoverOpen = true;
     }
@@ -397,56 +138,29 @@ function createDomEnv({
   documentElement.append(body);
 
   const document = {
+    ...docEvents,
     documentElement,
     body,
     activeElement: body,
     hidden: false,
     createElement: tag => new DomNode(tag),
-    getElementById(id) {
-      const walk = node => {
-        if (node.id === id) return node;
-        for (const child of node.children || []) {
-          const hit = walk(child);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      return walk(body);
-    },
+    getElementById: id => collectNodes(body).find(node => node.id === id) ?? null,
     querySelector: sel => documentElement.querySelector(sel),
     querySelectorAll: sel => documentElement.querySelectorAll(sel),
-    addEventListener: (type, fn, opts) => docEvents.addEventListener(type, fn, opts),
-    removeEventListener: (type, fn, opts) => docEvents.removeEventListener(type, fn, opts),
-    dispatch: (type, event, opts) => docEvents.dispatch(type, event, opts),
-    dispatchEvent: evt => {
-      const type = typeof evt === "string" ? evt : evt?.type;
-      if (type) docEvents.dispatch(type, typeof evt === "object" ? evt : {});
-      return true;
-    },
   };
 
   const windowObj = {
+    ...winEvents,
     innerWidth: 1200,
     innerHeight: 800,
     visualViewport: null,
     document,
-    addEventListener: (type, fn, opts) => winEvents.addEventListener(type, fn, opts),
-    removeEventListener: (type, fn, opts) => winEvents.removeEventListener(type, fn, opts),
-    dispatch: (type, event, opts) => winEvents.dispatch(type, event, opts),
-    dispatchEvent: evt => {
-      const type = typeof evt === "string" ? evt : evt?.type;
-      if (type) winEvents.dispatch(type, typeof evt === "object" ? evt : {});
-      return true;
-    },
     requestAnimationFrame: () => 1,
     cancelAnimationFrame: noop,
     matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
   };
 
-  const element = (tag, className = "", text = "") => {
-    const n = new DomNode(tag, className, text);
-    return n;
-  };
+  const element = (tag, className = "", text = "") => new DomNode(tag, className, text);
   const button = (text = "", label = "", onclick = null, className = "") => {
     const n = new DomNode("button", className, text);
     n.type = "button";

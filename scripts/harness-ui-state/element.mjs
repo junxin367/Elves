@@ -216,12 +216,15 @@ export class TestElement {
     if (name.startsWith("data-")) delete this.dataset[dataKey(name)];
   }
 
+  selectorAttribute(name) {
+    return name.startsWith("data-") ? this.dataset[dataKey(name)] : this.getAttribute(name);
+  }
   matchesSimple(selector) {
     if (selector.includes(":not(:disabled)") && this.disabled) return false;
     const raw = selector.replace(":not(:disabled)", "");
     const attr = /\[([^\]=]+)(?:=["']?([^\]"']*)["']?)?\]/g;
     for (const [, name, expected] of raw.matchAll(attr)) {
-      const value = name.startsWith("data-") ? this.dataset[dataKey(name)] : this.getAttribute(name);
+      const value = this.selectorAttribute(name);
       if (value == null || (expected != null && String(value) !== expected)) return false;
     }
     const base = raw.replace(attr, "");
@@ -278,6 +281,156 @@ export class TestElement {
   removeEventListener(type, fn) {
     this.listeners.get(type)?.delete(fn);
   }
+}
+
+// 同一节点的监听器按注册次序分发；跨节点的捕获和冒泡路径由场景决定。
+export function captureListeners() {
+  const listeners = new Map();
+  const capture = options => (typeof options === "boolean" ? options : Boolean(options?.capture));
+  return {
+    listeners,
+    addEventListener(type, fn, options) {
+      if (typeof fn !== "function" || options?.signal?.aborted) return;
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      const entries = listeners.get(type);
+      const entry = { fn, capture: capture(options), once: options?.once };
+      entries.add(entry);
+      options?.signal?.addEventListener?.("abort", () => entries.delete(entry), { once: true });
+    },
+    removeEventListener(type, fn, options) {
+      const entries = listeners.get(type);
+      for (const entry of entries || []) {
+        if (entry.fn === fn && entry.capture === capture(options)) entries.delete(entry);
+      }
+    },
+    fire(type, event, { captureOnly, bubbleOnly, receiver } = {}, stopped = () => event._immediateStopped) {
+      const entries = listeners.get(type);
+      for (const entry of [...(entries || [])]) {
+        if ((captureOnly && !entry.capture) || (bubbleOnly && entry.capture)) continue;
+        if (entry.once) entries.delete(entry);
+        if (receiver) event.currentTarget = receiver;
+        entry.fn.call(receiver, event);
+        if (stopped()) break;
+      }
+    },
+  };
+}
+
+export function interactiveEvents() {
+  const events = captureListeners();
+  function dispatch(type, event = {}, options) {
+    event.type ??= type;
+    event.preventDefault ??= function () {
+      this.defaultPrevented = true;
+    };
+    event.stopPropagation ??= () => {};
+    event.stopImmediatePropagation ??= function () {
+      this._immediateStopped = true;
+    };
+    if (event.defaultPrevented === undefined) event.defaultPrevented = false;
+    events.fire(type, event, options);
+    return event;
+  }
+  return {
+    ...events,
+    dispatch,
+    dispatchEvent(event) {
+      if (typeof event === "string") dispatch(event);
+      else if (event?.type) dispatch(event.type, event);
+      return true;
+    },
+  };
+}
+
+export class FormElement extends TestElement {
+  constructor(tag, className, text) {
+    super(tag, className, text);
+    Object.assign(this, {
+      id: "",
+      value: "",
+      type: "",
+      title: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      inert: false,
+      tabIndex: 0,
+      scrollTop: 0,
+    });
+  }
+  matchesSimple(selector) {
+    if (this.nodeType !== 1) return false;
+    for (const [, negated] of selector.matchAll(/:not\(([^)]+)\)/g)) {
+      if (this.matchesSimple(negated)) return false;
+    }
+    const rest = selector.replace(/:not\([^)]+\)/g, "");
+    if (rest.includes(":popover-open") && !this._popoverOpen) return false;
+    if (rest.includes(":disabled") && !this.disabled) return false;
+    for (const [, key] of rest.matchAll(/\[(hidden|inert|open|disabled)\]/g)) {
+      if (!this[key] && !this.hasAttribute(key)) return false;
+    }
+    return super.matchesSimple(rest.replace(/:popover-open|:disabled|\[(?:hidden|inert|open|disabled)\]/g, ""));
+  }
+}
+
+export class ControlElement extends FormElement {
+  constructor(tag, className, text, onStyleWrite) {
+    super(tag, className, text);
+    this.placeholder = "";
+    this.readOnly = false;
+    this.rect = null;
+    const events = interactiveEvents();
+    this._listeners = events.listeners;
+    this.addEventListener = events.addEventListener;
+    this.removeEventListener = events.removeEventListener;
+    this.dispatch = events.dispatch;
+    if (!onStyleWrite) return;
+    this.style = new Proxy(this.style, {
+      set: (target, key, value) => {
+        target[key] = value;
+        onStyleWrite(this, key, value);
+        return true;
+      },
+    });
+  }
+  get className() {
+    return this._className;
+  }
+  set className(value) {
+    this._className = [...new Set(tokens(value))].join(" ");
+  }
+  focus() {
+    this.ownerDocument.activeElement = this;
+    this.onfocus?.();
+  }
+  blur() {
+    if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+    this.onblur?.();
+  }
+  scrollIntoView() {}
+  setSelectionRange() {}
+}
+
+export function controlDocument(createElement, events) {
+  return {
+    activeElement: null,
+    hidden: false,
+    visibilityState: "visible",
+    documentElement: null,
+    body: null,
+    createElement,
+    createTextNode: text => new TestElement("#text", "", text),
+    getElementById(id) {
+      return this.body?.querySelector(`#${id}`) ?? null;
+    },
+    querySelector(selector) {
+      return this.body?.querySelector(selector) ?? null;
+    },
+    querySelectorAll(selector) {
+      return this.body?.querySelectorAll(selector) ?? [];
+    },
+    ...events,
+  };
 }
 
 // 队列和发送恢复用普通对象保存输入属性。焦点、点击和替换文字的行为由各自场景决定。

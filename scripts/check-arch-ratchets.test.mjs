@@ -18,7 +18,6 @@ import {
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
   countCssImportant,
-  countElvesDataDirectSqliteOpens,
   countFrontendExportLet,
   countMutUnwrapOrExpect,
   countTestHarnessJsSourceReads,
@@ -70,7 +69,6 @@ function createMinimalRatchetBaseline(metricOverrides = {}, measuredAt = "2026-1
       directInternalKeyAccess: { maxCount: 0, target: 0 },
       mutUnwrapOrExpect: { maxCount: 0, target: 0 },
       errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
-      elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
       testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
       frontendExportLet: { maxCount: 0 },
       importFallbackChecks: { maxCount: 0, target: 0 },
@@ -261,39 +259,6 @@ test("Rust 指标：跨行 as_object_mut/as_array_mut unwrap/expect、跨行错�
   );
 });
 
-test("elves-data 直接打开 SQLite：仅豁免 storage.rs 封装函数并捕获跨行调用", () => {
-  const storageSrc = [
-    "fn open_readonly_sqlite(path: &Path) -> Result<Connection> {",
-    "    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)",
-    "}",
-    "fn open_readwrite_sqlite(path: &Path) -> Result<Connection> {",
-    "    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)",
-    "}",
-    "fn naughty_direct(path: &Path) -> Result<Connection> {",
-    "    Connection",
-    "        ::open(path)",
-    "}",
-    "#[cfg(test)]",
-    "mod tests {",
-    "    fn seed(p: &Path) { let _ = Connection::open(p); }",
-    "}",
-  ].join("\n");
-
-  const storageHits = countElvesDataDirectSqliteOpens(stripRustProductionTokens(storageSrc), "crates/elves-data/src/storage.rs");
-  assert.equal(storageHits.length, 1);
-  assert.equal(storageHits[0].call, "Connection::open");
-
-  const syncSrc = [
-    "// Connection::open(commented)",
-    "pub fn sync(p: &Path) {",
-    "    let _ = Connection::open(p);",
-    "    let _ = Connection::open_with_flags(p, flags);",
-    "}",
-  ].join("\n");
-  const syncHits = countElvesDataDirectSqliteOpens(stripRustProductionTokens(syncSrc), "crates/elves-data/src/provider_sync.rs");
-  assert.equal(syncHits.length, 2);
-});
-
 test("前端指标：export let 跨行/去注释、CSS !important 跨空格/去注释、modulepreload 标记区计数与字节总和", async () => {
   const jsSrc = [
     "// export let ignoredInLineComment = 1;",
@@ -393,7 +358,6 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
       "crates/elves-harness/src/lib.rs",
       ["pub fn normal_fn(v: &mut Value) {", "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") + "\n",
     );
-    await writeText(tempRoot, "crates/elves-data/src/storage.rs", "fn open_readonly_sqlite(p: &Path) { Connection::open(p); }\n");
     await writeText(tempRoot, "assets/harness/core/a.js", "export let stateA = 1;\nexport let stateB = 2;\n");
     await writeText(tempRoot, "assets/harness/vendor/lib.js", "export let vendorIgnored = 1;\n");
     await writeText(tempRoot, "assets/harness/management/assets/bundle.js", "export let ignoredBuildJs = 1;\n");
@@ -434,7 +398,6 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
         },
         mutUnwrapOrExpect: { maxCount: initMetrics.mutUnwrapOrExpect.count, target: 0 },
         errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
-        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
         testHarnessJsSourceReads: {
           maxTotal: initMetrics.testHarnessJsSourceReads.total,
           maxByFile: initMetrics.testHarnessJsSourceReads.byFile,

@@ -20,6 +20,8 @@ function createEnvDomMock(env, select) {
 import { mockComposerController } from "./composer-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules, createPopupMock } from "./modules.mjs";
 import {
+  noop,
+  asyncNoop,
   permissionRecord,
   createMemoryStorage as storage,
   utf8JsonResponse as jsonResponse,
@@ -31,7 +33,7 @@ import {
   deferred,
   nextTick as flushMicrotasks,
 } from "./fixtures.mjs";
-import { orderedListeners, TestElement } from "./element.mjs";
+import { ControlElement, controlDocument, interactiveEvents, orderedListeners } from "./element.mjs";
 import { readFile } from "node:fs/promises";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader } from "../harness-esm-loader.mjs";
@@ -41,9 +43,6 @@ import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH, configureModelMenuWidth } f
 import { workspaceFileIconKind } from "../../assets/harness/ui/file-icons.js";
 
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
-
-const noop = () => {};
-const asyncNoop = async () => {};
 
 function createStateMock(overrides = {}) {
   const base = {
@@ -362,125 +361,17 @@ function camelToKebab(name) {
   return String(name).replace(/[A-Z]/g, ch => `-${ch.toLowerCase()}`);
 }
 
-function kebabToCamel(name) {
-  return String(name).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-}
-
 function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWrite = null } = {}) {
-  const docListeners = new Map();
-  const winListeners = new Map();
+  const docEvents = interactiveEvents();
+  const winEvents = interactiveEvents();
   const frames = new Map();
   let frameSeq = 0;
 
-  function addMapListener(map, type, fn, options) {
-    const signal = options && typeof options === "object" ? options.signal : null;
-    if (signal?.aborted) return;
-    if (!map.has(type)) map.set(type, new Set());
-    const entry = { fn, once: Boolean(options && typeof options === "object" && options.once) };
-    map.get(type).add(entry);
-    if (signal) {
-      signal.addEventListener(
-        "abort",
-        () => {
-          map.get(type)?.delete(entry);
-        },
-        { once: true },
-      );
-    }
-  }
-
-  function removeMapListener(map, type, fn) {
-    const set = map.get(type);
-    if (!set) return;
-    for (const entry of [...set]) {
-      if (entry.fn === fn) set.delete(entry);
-    }
-  }
-
-  function dispatchMap(map, type, event = {}) {
-    const set = map.get(type);
-    if (!set) return;
-    const evt = typeof event === "string" ? { type: event } : { type, ...event };
-    for (const entry of [...set]) {
-      if (entry.once) set.delete(entry);
-      entry.fn(evt);
-    }
-  }
-
-  function matchesCompound(node, compound) {
-    if (!node || node.nodeType !== 1) return false;
-    let rest = compound.trim();
-    if (!rest) return false;
-    const notMatches = [...rest.matchAll(/:not\(([^)]+)\)/g)];
-    for (const [, inner] of notMatches) {
-      if (inner === ":disabled" && node.disabled) return false;
-      if (inner === "[hidden]" && node.hidden) return false;
-      if (inner === "[inert]" && node.inert) return false;
-      if (inner.startsWith(".") && node.classList.contains(inner.slice(1))) return false;
-    }
-    rest = rest.replace(/:not\([^)]+\)/g, "");
-    const attrMatches = [...rest.matchAll(/\[([a-zA-Z0-9_-]+)(?:=["']([^"']*)["'])?\]/g)];
-    for (const [, name, expected] of attrMatches) {
-      if (name === "hidden") {
-        if (!node.hidden) return false;
-        continue;
-      }
-      if (name === "inert") {
-        if (!node.inert) return false;
-        continue;
-      }
-      if (name === "open") {
-        if (!node.open) return false;
-        continue;
-      }
-      if (expected === undefined) {
-        if (!node.hasAttribute(name)) return false;
-      } else if (node.getAttribute(name) !== expected) {
-        return false;
-      }
-    }
-    rest = rest.replace(/\[[^\]]+\]/g, "");
-    const idMatch = rest.match(/#([a-zA-Z0-9_-]+)/);
-    if (idMatch && node.id !== idMatch[1]) return false;
-    rest = rest.replace(/#[a-zA-Z0-9_-]+/g, "");
-    const classMatches = rest.match(/\.[a-zA-Z0-9_-]+/g) || [];
-    for (const cls of classMatches) {
-      if (!node.classList.contains(cls.slice(1))) return false;
-    }
-    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, "").trim();
-    if (rest && rest !== "*" && node.tag !== rest.toLowerCase()) return false;
-    return true;
-  }
-
-  function matchesSelector(node, rawSelector) {
-    if (!node || node.nodeType !== 1 || !rawSelector) return false;
-    return String(rawSelector)
-      .split(",")
-      .some(part => {
-        const tokens = part.trim().split(/\s+/).filter(Boolean);
-        if (!tokens.length) return false;
-        if (!matchesCompound(node, tokens.at(-1))) return false;
-        let cursor = node.parentElement;
-        for (let idx = tokens.length - 2; idx >= 0; idx--) {
-          const needed = tokens[idx];
-          while (cursor && !matchesCompound(cursor, needed)) cursor = cursor.parentElement;
-          if (!cursor) return false;
-          cursor = cursor.parentElement;
-        }
-        return true;
-      });
-  }
-
-  class MockElement extends TestElement {
+  class MockElement extends ControlElement {
     constructor(tag, className = "", text = "") {
-      super(tag, className, text);
+      super(tag, className, text, onStyleWrite);
       Object.assign(this, {
-        id: "",
         _innerHTML: "",
-        value: "",
-        title: "",
-        type: "",
-        placeholder: "",
         href: "",
         target: "",
         rel: "",
@@ -489,37 +380,20 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
         min: "",
         max: "",
         step: "",
-        tabIndex: 0,
-        checked: false,
         indeterminate: false,
-        disabled: false,
-        readOnly: false,
-        hidden: false,
-        inert: false,
         open: false,
-        scrollTop: 0,
         scrollLeft: 0,
         scrollHeight: 40,
         clientHeight: 40,
         _connectedOverride: undefined,
-        _listeners: new Map(),
         _events: [],
-        rect: null,
       });
-      this._classes = new Set(
-        String(className || "")
-          .split(/\s+/)
-          .filter(Boolean),
-      );
-      this._attrs = new Map();
-      this._styleProps = Object.create(null);
-      const self = this;
+      const { attributes } = this;
       this.dataset = new Proxy(Object.create(null), {
         get(target, prop) {
           if (typeof prop === "symbol") return target[prop];
           if (prop in target) return target[prop];
-          const attrVal = self._attrs.get(`data-${camelToKebab(prop)}`);
-          return attrVal === undefined ? undefined : attrVal;
+          return attributes.get(`data-${camelToKebab(prop)}`);
         },
         set(target, prop, value) {
           if (typeof prop === "symbol") {
@@ -528,42 +402,23 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
           }
           const str = String(value);
           target[prop] = str;
-          self._attrs.set(`data-${camelToKebab(prop)}`, str);
+          attributes.set(`data-${camelToKebab(prop)}`, str);
           return true;
         },
         deleteProperty(target, prop) {
           if (typeof prop === "string") {
             delete target[prop];
-            self._attrs.delete(`data-${camelToKebab(prop)}`);
+            attributes.delete(`data-${camelToKebab(prop)}`);
           }
           return true;
         },
         has(target, prop) {
-          return prop in target || (typeof prop === "string" && self._attrs.has(`data-${camelToKebab(prop)}`));
+          return prop in target || (typeof prop === "string" && attributes.has(`data-${camelToKebab(prop)}`));
         },
       });
-      this.style = new Proxy(this._styleProps, {
-        get(target, prop) {
-          if (prop === "setProperty") {
-            return (k, v) => {
-              target[k] = String(v);
-              onStyleWrite?.(self, k, String(v));
-            };
-          }
-          if (prop === "removeProperty")
-            return k => {
-              delete target[k];
-            };
-          if (prop === "getPropertyValue") return k => target[k] ?? "";
-          if (prop === "values") return target;
-          return target[prop] ?? "";
-        },
-        set(target, prop, value) {
-          target[prop] = value;
-          onStyleWrite?.(self, prop, value);
-          return true;
-        },
-      });
+    }
+    get ownerDocument() {
+      return document;
     }
     insertBefore(raw, before) {
       if (before) {
@@ -571,16 +426,6 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
         assert.ok(index >= 0, "insertBefore 参考节点必须属于当前父节点");
       }
       return super.insertBefore(raw, before);
-    }
-    get className() {
-      return [...this._classes].join(" ");
-    }
-    set className(value) {
-      this._classes = new Set(
-        String(value || "")
-          .split(/\s+/)
-          .filter(Boolean),
-      );
     }
     get isConnected() {
       if (this._connectedOverride !== undefined) return this._connectedOverride;
@@ -602,77 +447,28 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
     set innerHTML(value) {
       this._innerHTML = String(value ?? "");
     }
-    setAttribute(name, value) {
-      const str = String(value);
-      this._attrs.set(name, str);
-      if (name === "id") this.id = str;
-      else if (name === "title") this.title = str;
-      else if (name === "class") this.className = str;
-      else if (name.startsWith("data-")) this.dataset[kebabToCamel(name.slice(5))] = str;
-    }
     getAttribute(name) {
       if (name === "id" && this.id) return this.id;
       if (name === "title" && this.title) return this.title;
       if (name === "src" && this.src) return this.src;
-      return this._attrs.has(name) ? this._attrs.get(name) : null;
+      return super.getAttribute(name);
     }
     removeAttribute(name) {
-      this._attrs.delete(name);
+      super.removeAttribute(name);
       if (name === "title") this.title = "";
       else if (name === "src") this.src = "";
-      else if (name.startsWith("data-")) delete this.dataset[kebabToCamel(name.slice(5))];
     }
     hasAttribute(name) {
       if (name === "hidden") return Boolean(this.hidden);
       if (name === "inert") return Boolean(this.inert);
-      return this._attrs.has(name);
-    }
-    matches(selector) {
-      return matchesSelector(this, selector);
-    }
-    addEventListener(type, fn, options) {
-      addMapListener(this._listeners, type, fn, options);
-    }
-    removeEventListener(type, fn) {
-      removeMapListener(this._listeners, type, fn);
+      return super.hasAttribute(name);
     }
     dispatchEvent(event) {
-      const evt =
-        typeof event === "string"
-          ? {
-              type: event,
-              target: this,
-              currentTarget: this,
-              preventDefault() {},
-              stopPropagation() {},
-              stopImmediatePropagation() {},
-            }
-          : {
-              target: this,
-              currentTarget: this,
-              preventDefault() {},
-              stopPropagation() {},
-              stopImmediatePropagation() {},
-              ...event,
-            };
+      const evt = { target: this, currentTarget: this, ...(typeof event === "string" ? { type: event } : event) };
       this._events.push(evt);
-      const set = this._listeners.get(evt.type);
-      if (set) {
-        for (const entry of [...set]) {
-          if (entry.once) set.delete(entry);
-          entry.fn.call(this, evt);
-        }
-      }
+      this.dispatch(evt.type, evt, { receiver: this });
       this[`on${evt.type}`]?.call(this, evt);
       return true;
-    }
-    focus() {
-      document.activeElement = this;
-      this.onfocus?.();
-    }
-    blur() {
-      if (document.activeElement === this) document.activeElement = document.body;
-      this.onblur?.();
     }
     click(event = null) {
       if (this.disabled) return;
@@ -682,8 +478,6 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
           : { type: "click", detail: 0, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
       this.dispatchEvent(evt);
     }
-    scrollIntoView() {}
-    setSelectionRange() {}
     getBoundingClientRect() {
       if (typeof this.rect === "function") return this.rect();
       if (this.rect) return this.rect;
@@ -692,28 +486,8 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
   }
 
   const document = {
-    activeElement: null,
-    hidden: false,
-    visibilityState: "visible",
+    ...controlDocument(tag => new MockElement(tag), docEvents),
     cookie: "",
-    documentElement: null,
-    body: null,
-    createTextNode(text) {
-      return {
-        nodeType: 3,
-        textContent: String(text ?? ""),
-        parentNode: null,
-        parentElement: null,
-        remove() {
-          if (this.parentNode) {
-            const idx = this.parentNode.children.indexOf(this);
-            if (idx >= 0) this.parentNode.children.splice(idx, 1);
-          }
-          this.parentNode = null;
-          this.parentElement = null;
-        },
-      };
-    },
     createDocumentFragment() {
       return {
         nodeType: 11,
@@ -723,30 +497,8 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
         },
       };
     },
-    createElement(tag) {
-      return new MockElement(tag);
-    },
     createElementNS(_ns, tag) {
       return new MockElement(tag);
-    },
-    getElementById(id) {
-      return document.body?.querySelector(`#${id}`) || null;
-    },
-    querySelector(selector) {
-      return document.body?.querySelector(selector) || null;
-    },
-    querySelectorAll(selector) {
-      return document.body?.querySelectorAll(selector) || [];
-    },
-    addEventListener(type, fn, opts) {
-      addMapListener(docListeners, type, fn, opts);
-    },
-    removeEventListener(type, fn) {
-      removeMapListener(docListeners, type, fn);
-    },
-    dispatchEvent(event) {
-      const type = typeof event === "string" ? event : event.type;
-      dispatchMap(docListeners, type, event);
     },
   };
 
@@ -766,6 +518,7 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
     });
 
   const windowObj = {
+    ...winEvents,
     innerWidth: width,
     innerHeight: height,
     visualViewport: null,
@@ -791,16 +544,6 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
     cancelAnimationFrame(id) {
       frames.delete(id);
     },
-    addEventListener(type, fn, opts) {
-      addMapListener(winListeners, type, fn, opts);
-    },
-    removeEventListener(type, fn) {
-      removeMapListener(winListeners, type, fn);
-    },
-    dispatchEvent(event) {
-      const type = typeof event === "string" ? event : event.type;
-      dispatchMap(winListeners, type, event);
-    },
   };
 
   const element = (tag, className = "", text = "") => new MockElement(tag, className, text);
@@ -811,8 +554,8 @@ function createDomEnv({ width = 1200, height = 800, matchMedia = null, onStyleWr
     window: windowObj,
     element,
     frames,
-    docListeners,
-    winListeners,
+    docListeners: docEvents.listeners,
+    winListeners: winEvents.listeners,
     runFrames() {
       const pending = [...frames.values()];
       frames.clear();
@@ -1432,28 +1175,21 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
       receiptContext: {
         captureReceiptOwner: info => info,
         receiptNotice: (_owner, message, isError) => notices.push([message, isError]),
-        receiptActivityForPayload: () => null,
-        receiptActivityForThread: () => null,
       },
       messageEdit: {
         get editingMessage() {
           return editingMsgState;
         },
-        queuedEditSubmittingAction: () => "",
       },
       queueState: {
         get editingQueuedMessage() {
           return editingQueuedState;
         },
         getPaneEditingQueuedMessage: () => editingQueuedState,
-        setPaneEditingQueuedMessage: noop,
       },
       capabilities: {
         activeBackend: () => currentBackend,
-        antigravityThreadId: () => false,
-        backendCapability: () => true,
         backendConnected: () => connectedVal,
-        claudeNativeQueue: () => false,
         claudeThreadId: () => currentBackend === "claude",
         conversationBackend: () => currentBackend,
         isActiveThread: () => activeFlag,
@@ -1462,14 +1198,11 @@ async function composerPermissionHarness({ creating = false, backend = "codex", 
         privateInputScope: value => value?.device?.id ?? null,
         queueCapability: () => false,
         threadReadOnly: () => readOnlyFlag,
-        threadReadOnlyMessage: () => "",
       },
       instances: {
         activeInstanceId: () => currentInstanceId,
         conversationInstanceId: () => currentInstanceId,
-        listSessionInstanceOptions: () => [],
         sessionInstanceEnabled: () => instanceEnabledFlag,
-        threadInstanceConfirmed: () => true,
       },
       threadCache: { currentThreadDisplay: () => currentThread },
       deletionState: { threadDeletionLocked: () => deletionLockedFlag },
@@ -6910,7 +6643,6 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
           instanceSettingPages: [{ id: "types", section: "general", pageId: "appearance-types-page" }],
           mountInstanceSettingsPage: () => ({ show: asyncNoop, refresh: asyncNoop, dispose() {}, showApiSettings: () => false }),
           mountShortcuts: () => ({ refresh() {}, dispose() {} }),
-          readRememberedSettingsInstance: () => "",
           settingsNavigation: [{ id: "personal", label: "个人", items: [{ id: "customization", label: "外观" }] }],
         },
         listState: { projectVisibleThreadCounts: () => new Map() },

@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers } from "./receipt-fixture.mjs";
+import { createReceiptFixture, initializeReceiptSession, mountReceiptControllers, ReceiptElement } from "./receipt-fixture.mjs";
 import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
 import { createMemoryStorage, recordingFetch, linkSessionState, nextTick, linkState, cleanupStack, deferred } from "./fixtures.mjs";
-import { createTestDocument, eventHandlers, TestElement } from "./element.mjs";
+import { createTestDocument, eventHandlers } from "./element.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "../harness-esm-loader.mjs";
 import { createSidebarPreferenceStore } from "../../assets/harness/recovery-store.js";
@@ -68,24 +68,15 @@ function createBrowserGlobals(doc, win, extra = {}) {
   };
 }
 
-class FakeDomNode extends TestElement {
+class FakeDomNode extends ReceiptElement {
   constructor(tag = "div", className = "", text = "", ownerDoc = null) {
-    super(tag, className, text);
+    super(tag, className, text, ownerDoc);
     Object.assign(this, {
       _innerHTML: "",
-      dataset: {},
-      disabled: false,
-      hidden: false,
       inert: false,
-      scrollTop: 0,
       scrollLeft: 0,
       scrollHeight: 100,
       clientHeight: 100,
-      ownerDocument: ownerDoc,
-      id: "",
-      title: "",
-      type: "",
-      value: "",
       tabIndex: 0,
     });
     this.localName = this.tag;
@@ -119,16 +110,7 @@ class FakeDomNode extends TestElement {
     }
   }
   setAttribute(name, value) {
-    const key = String(name);
-    const str = String(value);
-    this.attributes.set(key, str);
-    if (key === "id") this.id = str;
-    if (key === "class") this.className = str;
-    if (key === "title") this.title = str;
-    if (key.startsWith("data-")) {
-      const camel = key.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
-      this.dataset[camel] = str;
-    }
+    super.setAttribute(String(name), value);
   }
   getAttribute(name) {
     const key = String(name);
@@ -145,35 +127,6 @@ class FakeDomNode extends TestElement {
   removeAttribute(name) {
     this.attributes.delete(String(name));
   }
-  hasAttribute(name) {
-    return this.attributes.has(String(name));
-  }
-  dispatchEvent(event) {
-    const evt = event && typeof event === "object" ? event : { type: String(event) };
-    evt.target ??= this;
-    evt.currentTarget = this;
-    evt.preventDefault ??= () => {
-      evt.defaultPrevented = true;
-    };
-    evt.stopPropagation ??= () => {};
-    evt.stopImmediatePropagation ??= () => {};
-    const handlers = [...(this.listeners.get(evt.type) || [])];
-    for (const fn of handlers) fn.call(this, evt);
-    if (evt.type === "click" && typeof this.onclick === "function") this.onclick(evt);
-    return !evt.defaultPrevented;
-  }
-  click() {
-    this.dispatchEvent({ type: "click", button: 0 });
-  }
-  focus() {
-    if (this.ownerDocument) this.ownerDocument.activeElement = this;
-  }
-  blur() {
-    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
-      this.ownerDocument.activeElement = this.ownerDocument.body;
-    }
-  }
-  scrollIntoView() {}
   getBoundingClientRect() {
     return { left: 240, top: 80, right: 268, bottom: 108, width: 28, height: 28 };
   }

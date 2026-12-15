@@ -144,7 +144,8 @@ export function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-const noop = () => {};
+export const noop = () => {};
+export const asyncNoop = async () => {};
 
 // 队列与会话占用场景模拟远程网页，不能复用 localWindow 的本机地址。
 export function remoteLocation() {

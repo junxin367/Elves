@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { lightweightComposerMocks } from "./composer-fixture.mjs";
-import { orderedListeners, testNode } from "./element.mjs";
+import { eventHandlers, orderedListeners, testNode } from "./element.mjs";
 import { moduleLoader, mockModules } from "./modules.mjs";
-import { withTestDocument, createBrowserStorage, localWindow, fixtureLoader, cleanupStack, flushMicrotasks } from "./fixtures.mjs";
+import { noop, asyncNoop, withTestDocument, createBrowserStorage, localWindow, fixtureLoader, cleanupStack, flushMicrotasks } from "./fixtures.mjs";
 import { createMetricsFixture } from "./metrics-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { collectIconExtensionClasses, validateIconSpacingRules } from "../check-harness-assets.mjs";
@@ -30,23 +30,13 @@ const openModules = moduleLoader(createHarnessModuleLoader);
 
 // ---- 公共基础设施（零 VM，纯 Node 22 原生 ESM Loader 夹具底座） ----
 
-const noop = () => {};
-const asyncNoop = async () => {};
-
 const registerCleanup = cleanupStack();
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
 function setEventListeners(listeners) {
-  return {
-    addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn);
-    },
-  };
+  const { addEventListener, removeEventListener } = eventHandlers(listeners);
+  return { addEventListener, removeEventListener };
 }
 
 function createDomButton(makeNode) {
@@ -87,6 +77,23 @@ function objAttrBindings(attrs) {
   };
 }
 
+// 这两组输入框只走属性回调，不提供 addEventListener。
+function inputNode(tag, attrs = {}) {
+  return {
+    tagName: tag.toUpperCase(),
+    className: "",
+    children: [],
+    disabled: false,
+    style: {
+      vars: {},
+      setProperty(k, v) {
+        this.vars[k] = v;
+      },
+    },
+    ...objAttrBindings(attrs),
+  };
+}
+
 function assertInputActionButtonBaseCss(css) {
   for (const [prop, val] of [
     ["display", "inline-flex"],
@@ -102,42 +109,7 @@ function assertInputActionButtonBaseCss(css) {
 }
 
 function withMockDom(run) {
-  const makeEl = tag => {
-    const node = {
-      tagName: String(tag).toUpperCase(),
-      className: "",
-      textContent: "",
-      innerHTML: "",
-      children: [],
-      attributes: {},
-      dataset: {},
-      classList: {
-        add(...names) {
-          node.className = [node.className, ...names].filter(Boolean).join(" ");
-        },
-        contains(name) {
-          return node.className.split(/\s+/u).includes(name);
-        },
-      },
-      append(...items) {
-        for (const item of items) {
-          if (item == null) continue;
-          node.children.push(typeof item === "string" ? { nodeType: 3, textContent: item } : item);
-        }
-      },
-      replaceChildren(...items) {
-        node.children = [];
-        node.append(...items);
-      },
-      setAttribute(name, value) {
-        node.attributes[name] = String(value);
-      },
-      getAttribute(name) {
-        return node.attributes[name] ?? null;
-      },
-    };
-    return node;
-  };
+  const makeEl = tag => testNode(tag, "", "", { innerHTML: "" });
   return withTestDocument({ createElement: tag => makeEl(tag), createElementNS: (_ns, tag) => makeEl(tag) }, run);
 }
 
@@ -3519,6 +3491,7 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
   function makeNode(tag, className = "", text = undefined) {
     const attrs = new Map();
     const listeners = new Map();
+    const { addEventListener } = orderedListeners(listeners);
     const node = testNode(tag, className, text, {
       style: {},
       disabled: false,
@@ -3539,10 +3512,7 @@ test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、�
       getBoundingClientRect() {
         return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 };
       },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
+      addEventListener,
       dispatchEvent(ev) {
         for (const fn of listeners.get(ev.type) || []) fn(ev);
         if (ev.type === "change" && typeof node.onchange === "function") node.onchange(ev);
@@ -4163,27 +4133,13 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   // 1. 组件创建、后缀渲染与点击后缀转发聚焦
   let focused = 0;
   const makeFakeEl = tag => {
-    const el = {
-      tagName: tag.toUpperCase(),
-      className: "",
+    const attrs = {};
+    return {
+      ...inputNode(tag, attrs),
       textContent: "",
-      attributes: {},
+      attributes: attrs,
       dataset: {},
-      style: {
-        vars: {},
-        setProperty(k, v) {
-          this.vars[k] = v;
-        },
-      },
-      children: [],
       isConnected: true,
-      disabled: false,
-      setAttribute(k, v) {
-        this.attributes[k] = String(v);
-      },
-      getAttribute(k) {
-        return this.attributes[k] ?? null;
-      },
       append(...nodes) {
         this.children.push(...nodes);
       },
@@ -4197,7 +4153,6 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
         return null;
       },
     };
-    return el;
   };
   const prevDoc = globalThis.document;
   globalThis.document = { createElement: makeFakeEl };
@@ -4276,30 +4231,16 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   ]);
 
   // 1. ui/input.js 新增普通单行输入与后置图标动作输入封装
-  const makeFakeInputEl = tag => {
-    const attrs = {};
-    const node = {
-      tagName: tag.toUpperCase(),
-      className: "",
-      type: "",
-      value: "",
-      placeholder: "",
-      disabled: false,
-      readOnly: false,
-      children: [],
-      style: {
-        vars: {},
-        setProperty(k, v) {
-          this.vars[k] = v;
-        },
-      },
-      ...objAttrBindings(attrs),
-      append(...items) {
-        this.children.push(...items.filter(Boolean));
-      },
-    };
-    return node;
-  };
+  const makeFakeInputEl = tag => ({
+    ...inputNode(tag),
+    type: "",
+    value: "",
+    placeholder: "",
+    readOnly: false,
+    append(...items) {
+      this.children.push(...items.filter(Boolean));
+    },
+  });
   const prevDoc = globalThis.document;
   globalThis.document = { createElement: makeFakeInputEl };
   try {
@@ -4447,6 +4388,7 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
     const attrs = new Map();
     const listeners = new Map();
     const vars = {};
+    const { addEventListener } = orderedListeners(listeners);
     const node = testNode(tag, cls, text, {
       type: "",
       value: "",
@@ -4471,11 +4413,7 @@ test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchIn
       getAttribute(k) {
         return attrs.has(k) ? attrs.get(k) : null;
       },
-      addEventListener(type, fn) {
-        const list = listeners.get(type) || [];
-        list.push(fn);
-        listeners.set(type, list);
-      },
+      addEventListener,
       removeEventListener(type, fn) {
         const list = listeners.get(type);
         if (!list) return;

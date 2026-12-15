@@ -12,7 +12,6 @@ debug-edition = ["elves-core/debug-edition"]
 [dependencies]
 elves-assets = { path = "../elves-assets" }
 elves-core = { path = "../elves-core" }
-elves-data = { path = "../elves-data" }
 elves-protocol-types = { path = "../elves-protocol-types" }
 elves-session-store = { path = "../elves-session-store" }
 aes-gcm.workspace = true
@@ -22,7 +21,8 @@ axum = { version = "0.8", features = ["json", "tokio", "http1", "http2", "ws", "
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"], default-features = false }
 base64.workspace = true
 calamine = { version = "0.38", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+# session_metrics 使用 Utc::now()，独立构建也需要时钟支持。
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 csv = "1"
 directories.workspace = true

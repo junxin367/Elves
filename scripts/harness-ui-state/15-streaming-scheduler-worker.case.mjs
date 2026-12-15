@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { orderedListeners } from "./element.mjs";
-import { flushMicrotasks } from "./fixtures.mjs";
+import { orderedListeners, TestElement } from "./element.mjs";
+import { noop, asyncNoop, flushMicrotasks } from "./fixtures.mjs";
 import { transcriptEventMerger, transcriptActions, forwardPaneEvent, mainReaderOptions } from "./history-fixture.mjs";
 import { mockModules, loadModules } from "./modules.mjs";
 import {
@@ -25,9 +25,6 @@ import {
   measurementsExcludingOrigin as REAL_measurementsExcludingOrigin,
 } from "../../assets/harness/channels.js";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
-
-const noop = () => {};
-const asyncNoop = async () => {};
 
 // 复用型原生 ESM 夹具：真实加载 features/api.js，仅 Mock 边界通道与状态依赖，彻底替代 node:vm。
 function withMockedApi(
@@ -64,110 +61,26 @@ function withMockedApi(
 }
 
 test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原位增量更新，不销毁 .tool-body 且保护滚动条与分页", async () => {
-  const makeNode = (tag, className = "", text = "") => {
-    const node = {
-      tagName: tag.toUpperCase(),
-      className,
-      _text: text,
-      children: [],
-      parentNode: null,
-      open: false,
-      hidden: false,
-      isConnected: true,
-      scrollTop: 0,
-      _scrollHeight: null,
-      get scrollHeight() {
-        return this._scrollHeight ?? 100 + this.textContent.length;
-      },
-      set scrollHeight(val) {
-        this._scrollHeight = val;
-      },
-      clientHeight: 100,
-      attrs: new Map(),
-      classList: {
-        add(...names) {
-          const set = new Set(
-            String(node.className || "")
-              .split(/\s+/)
-              .filter(Boolean),
-          );
-          for (const name of names) set.add(name);
-          node.className = [...set].join(" ");
-        },
-        contains(name) {
-          return String(node.className || "")
-            .split(/\s+/)
-            .includes(name);
-        },
-      },
-      get firstChild() {
-        return this.children[0] || null;
-      },
-      get textContent() {
-        return this._text || this.children.map(c => c.textContent).join("");
-      },
-      set textContent(val) {
-        this._text = String(val ?? "");
-        this.children = [];
-        this._scrollHeight = null;
-      },
-      append(...items) {
-        for (const item of items) {
-          if (!item) continue;
-          item.parentNode = this;
-          this.children.push(item);
-        }
-      },
-      insertBefore(newNode, refNode) {
-        newNode.parentNode = this;
-        const idx = refNode ? this.children.indexOf(refNode) : -1;
-        if (idx >= 0) this.children.splice(idx, 0, newNode);
-        else this.children.push(newNode);
-      },
-      replaceWith(next) {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx >= 0) {
-          next.parentNode = this.parentNode;
-          this.parentNode.children[idx] = next;
-        }
-        this.parentNode = null;
-      },
-      remove() {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx >= 0) this.parentNode.children.splice(idx, 1);
-        this.parentNode = null;
-      },
-      replaceChildren(...items) {
-        this.children = [];
-        this.append(...items);
-      },
-      querySelector(sel) {
-        const direct = sel.startsWith(":scope > ");
-        const token = (direct ? sel.slice(9) : sel).trim();
-        const match = el => (token.startsWith(".") ? el.classList.contains(token.slice(1)) : el.tagName === token.toUpperCase());
-        for (const child of this.children) {
-          if (match(child)) return child;
-          if (!direct && typeof child.querySelector === "function") {
-            const nested = child.querySelector(sel);
-            if (nested) return nested;
-          }
-        }
-        return null;
-      },
-      setAttribute(k, v) {
-        this.attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return this.attrs.get(k) ?? null;
-      },
-      removeAttribute(k) {
-        this.attrs.delete(k);
-      },
-    };
-    return node;
-  };
+  class OutputNode extends TestElement {
+    open = false;
+    hidden = false;
+    scrollTop = 0;
+    clientHeight = 100;
+    get scrollHeight() {
+      return this._scrollHeight ?? 100 + this.textContent.length;
+    }
+    set scrollHeight(value) {
+      this._scrollHeight = value;
+    }
+    get textContent() {
+      return super.textContent;
+    }
+    set textContent(value) {
+      super.textContent = value;
+      this._scrollHeight = null;
+    }
+  }
+  const makeNode = (tag, className, text) => new OutputNode(tag, className, text);
 
   const markdownCalls = [];
   const syncCalls = [];
@@ -2581,16 +2494,11 @@ async function verifyPassiveHistoryView15() {
       paneRegistry: await realModuleWith("core/pane-registry.js", { getMainConversationPane: () => null, readMainSessionState: () => ({}) }),
       activityState: {
         renderedActivities: new Map(),
-        registerActivityMap: noop,
-        unregisterActivityMap: noop,
-        claudeTurnAwaitingStart: () => false,
         activityPresentation: (_turn, running) => ({ text: running ? "已处理 2秒" : "用时 5秒", ticking: running, live: running }),
         updateActivitySummary: noop,
         WORK_SUMMARY_MIN_DWELL_MS: 420,
         WORK_SUMMARY_IDLE_GAP_MS: 320,
         flushCommandGroupTransitions: noop,
-        stopActivityTimer: noop,
-        syncActivityTimer: noop,
         workGroupSummary: () => ({ text: "工作", icon: "toolModules" }),
         finalMessageIndex: (turn, opts) => {
           finalIndexCalls.push({ turnId: turn.id, running: opts?.running === true });
@@ -2685,7 +2593,7 @@ async function verifyPassiveEventsAndLiveIngest15() {
       requests: [],
     };
     await withHarnessMocks(
-      mockModules(["notice", "connection"], {
+      mockModules(["notice", "connection", "eventSync"], {
         channels: await realModuleWith("channels.js", { handleRemoteChannelEvent: () => false }),
         paneRegistry: await realModuleWith("core/pane-registry.js", {
           dispatchToSubscribedPanes: () => ({ deliveredPanes: [], mainDelivered: false, errors: [] }),
@@ -2693,19 +2601,8 @@ async function verifyPassiveEventsAndLiveIngest15() {
           getMainConversationPane: () => null,
           readMainSessionState: () => ({ selectedId: "other-thread", creating: false, followMessages: true, thread: null }),
         }),
-        eventSync: {
-          pendingPassiveReadThreadId: null,
-          pendingOpenReadVersion: null,
-          setPendingPassiveReadThreadId: noop,
-          setPendingOpenReadVersion: noop,
-          resetNotifiedPassiveState: noop,
-          scheduleReload: noop,
-          scheduleSidebarRefresh: noop,
-        },
         liveIngest: {
-          applyAnchoredCompactionsToLiveStore: noop,
           ingestBackgroundThreadEvent: () => ({ ingested: false }),
-          pruneLiveStoreBranch: noop,
         },
         shellState: await realModuleWith("features/shell-state.js", { sessionMenu: null, sessionTools: null }),
       }),
@@ -2760,15 +2657,10 @@ async function verifyPassiveEventsAndLiveIngest15() {
         },
         liveStore: {
           getLiveThreadStore: () => bgStore,
-          isLiveStoreActive: () => false,
-          pruneLiveThreadStores: noop,
-          putLiveThreadStore: noop,
-          touchLiveThreadStore: noop,
         },
         transcriptEvents: {
           enrichTurnTranscriptEvents: turn => turn,
           mergeItemProjection: (prev, next) => ({ ...prev, ...next }),
-          mergeTranscriptEventEntry: noop,
         },
       }),
       async loader => {
@@ -3010,16 +2902,12 @@ async function verifyPassiveHistoryCallbacks15() {
         capabilities: { claudeThreadId: () => false, isActiveThread: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope" },
         connectionState: {
           foregroundReadGeneration: 1,
-          recoveryErrorSilenceDepth: 0,
-          refreshTimer: null,
           setRefreshTimer: t => {
             if (t) {
               scheduleReloadCalls.push(t);
               clearTimeout(t);
             }
           },
-          sidebarTimer: null,
-          setSidebarTimer: noop,
         },
       },
     ),
@@ -3265,13 +3153,7 @@ async function verifyPassiveModelEventSyncAndSelect15() {
         }),
         api: createApiOverrides(),
         eventSync: {
-          pendingPassiveReadThreadId: null,
-          pendingOpenReadVersion: null,
-          setPendingPassiveReadThreadId: noop,
           setPendingOpenReadVersion: v => openReadVersions.push(v),
-          resetNotifiedPassiveState: noop,
-          scheduleReload: noop,
-          scheduleSidebarRefresh: noop,
         },
         shellState: await realModuleWith("features/shell-state.js", { sessionMenu: null, sessionTools: null }),
       }),

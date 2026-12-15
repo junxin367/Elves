@@ -78,7 +78,7 @@ flowchart TB
 | `crates/elves-assets/` | 客户端与 Harness 共用的内嵌网页资源，不包含执行或授权逻辑 |
 | `crates/elves-harness/` | Harness 服务、原生执行引擎、业务 SQLite、共享查询缓存、安装迁移及远程授权 |
 | `crates/elves-core/` | 设置、模型能力、协议代理及原生供应商配置 |
-| `crates/elves-data/` | 会话目录、SQLite、Markdown 和供应商数据同步 |
+| `crates/elves-session-store/` | Harness 规范化会话、轮次与大输出的 SQLite 存储，支持独立数据库或复用 Harness 连接 |
 | `apps/elves-management/` | 代理管理器的 React/Vite 前端，构建为独立 Tauri 管理器资源 |
 | `apps/elves-manager/` | 独立代理管理器的 Tauri 壳、管理命令桥和代理服务启动入口 |
 | `assets/harness/` | Elves 与 Harness 网页共用的工作区资源 |

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { inputAttachmentsController, mockComposerController, emptyDraft, draftHasNoExtras } from "./composer-fixture.mjs";
 import { inactivePaneRegistry, moduleLoader, mockModules, loadModules } from "./modules.mjs";
 import {
+  noop,
+  asyncNoop,
   recordingFetch,
   remoteBrowserGlobals,
   utf8JsonResponse as jsonResponse,
@@ -38,8 +40,6 @@ async function getApiPureHelpers() {
   );
   return cachedApiPureHelpers;
 }
-const noop = () => {};
-const asyncNoop = async () => {};
 const registerCleanup = cleanupStack({ async: true });
 
 function getBoundaryMockDefaults(spec) {

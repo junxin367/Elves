@@ -1,4 +1,4 @@
-const noop = () => {};
+import { noop } from "./fixtures.mjs";
 
 export function transcriptEventMerger(...types) {
   return (targetMap, entry) => {

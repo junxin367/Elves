@@ -277,7 +277,6 @@ d73484adaac3 # I3 antigravity/mod.rs::naming_context 与 claude/discovery.rs::na
 536ef4c11188 # I1 antigravity/turn_sync.rs:952-957 forward_ok（120s 前向窗口只查后继）与 :958-965 backward_ok（10s 后向窗口查前序与后继）为两套不同时间边界校验闭包（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 d7af33a1cdeb # I3 claude.rs::change 与 change_if_changed 已统一调用 begin_saved_transaction 与 commit_transaction_write_result，外层按返回类型 T vs (T, bool) 与 !changed 早退回滚分治（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 1166a06e610e # I3 storage.rs:645-647 submit_record 与 :746-748 call 已统一调用 write_direct_map_tx，仅外层异步/同步提交的 3 行薄回调样板（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
-79fa822eef9e # I1 elves-data/src/storage.rs::read_rollout_usage_tail_report（尾部跳读 read_rollout_usage_tail_scan）与 read_rollout_usage_history（全量流式消费 consume_rollout_usage_lines 与含 include_history 缓存键），两者已共用 insert_rollout_lru_cache（2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 daed18eedbfd # I3 跨 JS/Rust 语言边界：assets/harness/features/quotes/model.js::formatInlineQuoteToken 与 crates/elves-harness/src/quote_refs.rs::format_inline_quote_token（空文本边界亦不同，无法跨语言单源合并；2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 6311ee21f1dc # I3 两个独立桌面二进制入口 apps/elves/src-tauri/src/main.rs::main 与 apps/elves-manager/src-tauri/src/main.rs::main（独立进程入口且 scripts/verify-windows-build-inputs.mjs:14 校验构建输入；2026-12-15 00:59 用户授权「后面有问题都按推荐处理」）
 cf4015c1d3e5 # I4 全部 4 个单元位于 crates/elves-harness/src/quote_refs.rs:3693-3939 的 #[cfg(test)] mod tests 内（协调者逐行核对确认）
