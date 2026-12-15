@@ -61,13 +61,6 @@ export const LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS = Object.freeze({});
 // 永久锁死为空对象，严禁任何测试脚本重新直接读取 assets/harness/style.css 或 styles/*.css 做文本/正则断言。
 export const LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS = Object.freeze({});
 
-// 真实无头浏览器代理管理器夹具伺服精准白名单（0 条文本/正则断言）：
-// 仅放行真实 Chromium 夹具直接读取 styles/shared-ui.css 作为 HTTP `/manager-shared.css` 响应体
-// （与 apps/elves-management/vite.config.ts 的直连伺服等价）；禁止借此放行 style.css 或其他 styles/*.css，也不得超额新增。
-export const BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS = Object.freeze({
-  "scripts/conversation-pane-dom.test.mjs": 2,
-});
-
 const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
 const REGEX_PREV_KEYWORDS = new Set([
   "return",
@@ -329,7 +322,6 @@ const VM_CONTEXT_CALL_RE = /\b(?:[A-Za-z_$][\w$]*\.)?(?:runInContext|createConte
 const VM_DEBT_HINT_RE = /harness-source\.mjs|runInContext|createContext/;
 // 直接读取或构造 assets/harness/style.css 与 styles/*.css 磁盘路径的目标路径正则（含多参数 join/resolve 拼接结果）
 const DIRECT_STYLE_CSS_TARGET_RE = /(?:^|\/)(?:style\.css|styles\/(?:[^"'`\s/]+\/)*[^"'`\s/]+\.css)$/;
-const SHARED_UI_CSS_TARGET_RE = /(?:^|\/)styles\/shared-ui\.css$/;
 
 const FILE_READ_CALL_NAMES = new Set(["readFile", "readFileSync"]);
 const PATH_JOIN_CALL_NAMES = new Set(["join", "resolve"]);
@@ -748,11 +740,9 @@ function matchDirectStyleCssTarget(literals) {
 //   但仍继续递归遍历全部子节点，确保绝不吞掉 Promise.resolve([readFile(...), readFile(...)]) 等外层调用内部嵌套的 readFile 调用。
 function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   let directStyleCssReads = 0;
-  let directSharedUiFixtureReads = 0;
   if (!raw) {
     return {
       directStyleCssReads,
-      directSharedUiFixtureReads,
       importsNodeAssert: false,
       importsSafeAssertGuard: false,
     };
@@ -761,11 +751,8 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   const sourceFile = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const suppressedPathNodes = new Set();
 
-  function recordHit(target, consumedNodes) {
+  function recordHit(consumedNodes) {
     directStyleCssReads++;
-    if (SHARED_UI_CSS_TARGET_RE.test(target)) {
-      directSharedUiFixtureReads++;
-    }
     for (const inner of consumedNodes) {
       suppressedPathNodes.add(inner);
     }
@@ -817,7 +804,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
               const segments = extractPathSegmentsFromExpr(ts, arg, consumed);
               const target = matchDirectStyleCssTarget(segments);
               if (target) {
-                recordHit(target, consumed);
+                recordHit(consumed);
                 break;
               }
             }
@@ -827,7 +814,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
               const segments = extractPathSegmentsFromArgs(ts, node.arguments, consumed);
               const target = matchDirectStyleCssTarget(segments);
               if (target) {
-                recordHit(target, consumed);
+                recordHit(consumed);
               }
             }
           }
@@ -846,7 +833,7 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
       const segments = extractPathSegmentsFromExpr(ts, node.arguments[0], consumed);
       const target = matchDirectStyleCssTarget(segments);
       if (target) {
-        recordHit(target, consumed);
+        recordHit(consumed);
       }
     }
 
@@ -856,7 +843,6 @@ function scanDirectStyleCssReadsAst(ts, raw, filePath = "inline.mjs") {
   visit(sourceFile);
   return {
     directStyleCssReads,
-    directSharedUiFixtureReads,
     importsNodeAssert,
     importsSafeAssertGuard,
     directBrowserLaunchCount,
@@ -877,18 +863,12 @@ export function countTestHygieneDebt(source, options = {}) {
     vmContextCalls = (stripped.match(VM_CONTEXT_CALL_RE) || []).length;
   }
 
-  const { directStyleCssReads, directSharedUiFixtureReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = scanDirectStyleCssReadsAst(
-    ts,
-    raw,
-    filePath,
-  );
+  const { directStyleCssReads, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = scanDirectStyleCssReadsAst(ts, raw, filePath);
   return {
     harnessSourceImports,
     vmContextCalls,
     vmAndHarnessSourceCount: harnessSourceImports + vmContextCalls,
     directStyleCssReadCount: directStyleCssReads,
-    directSharedUiFixtureReadCount: directSharedUiFixtureReads,
-    directNonSharedStyleCssReadCount: directStyleCssReads - directSharedUiFixtureReads,
     importsNodeAssert,
     importsSafeAssertGuard,
     directBrowserLaunchCount,
@@ -924,7 +904,6 @@ export function checkTestHygieneEntries(
     whitelist = HYGIENE_INFRA_WHITELIST,
     vmCeilings = LEGACY_VM_AND_HARNESS_SOURCE_CEILINGS,
     cssReadCeilings = LEGACY_DIRECT_STYLE_CSS_READ_CEILINGS,
-    sharedUiFixtureCeilings = BROWSER_FIXTURE_SHARED_UI_SERVE_CEILINGS,
     tsPackageJson = "",
   } = {},
 ) {
@@ -938,15 +917,10 @@ export function checkTestHygieneEntries(
     const isBrowserLauncherExempt = BROWSER_LAUNCHER_GUARD_EXEMPT_PATHS.has(relPath);
     if (isInfraWhitelisted && isSafetySelf && isBrowserLauncherExempt) continue;
 
-    const {
-      vmAndHarnessSourceCount,
-      directStyleCssReadCount,
-      directSharedUiFixtureReadCount,
-      directNonSharedStyleCssReadCount,
-      importsNodeAssert,
-      importsSafeAssertGuard,
-      directBrowserLaunchCount,
-    } = countTestHygieneDebt(source, { filePath: relPath, tsPackageJson });
+    const { vmAndHarnessSourceCount, directStyleCssReadCount, importsNodeAssert, importsSafeAssertGuard, directBrowserLaunchCount } = countTestHygieneDebt(
+      source,
+      { filePath: relPath, tsPackageJson },
+    );
 
     // node:assert 安全守卫检查覆盖全仓 scripts/**/*.{mjs,js}，从 HYGIENE_INFRA_WHITELIST 解耦，仅豁免 harness-test-safety.mjs 自身。
     if (!isSafetySelf && importsNodeAssert && !importsSafeAssertGuard) {
@@ -979,20 +953,15 @@ export function checkTestHygieneEntries(
     }
 
     if (directStyleCssReadCount > 0) {
-      const sharedUiAllowed = Object.prototype.hasOwnProperty.call(sharedUiFixtureCeilings, relPath) ? sharedUiFixtureCeilings[relPath] : 0;
-      const effectiveDirectCount =
-        sharedUiAllowed > 0 ? directNonSharedStyleCssReadCount + Math.max(0, directSharedUiFixtureReadCount - sharedUiAllowed) : directStyleCssReadCount;
-      if (effectiveDirectCount > 0) {
-        const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
-        if (ceiling === 0) {
-          errors.push(
-            `${relPath}: 禁止新增直接读取 style.css 或 styles/*.css 源码做文本/正则断言（检测到 ${effectiveDirectCount} 处），请改用 scripts/harness-css-helper.mjs`,
-          );
-        } else if (effectiveDirectCount > ceiling) {
-          errors.push(
-            `${relPath}: 直接读取 style.css 或 styles/*.css 源码计数超过棘轮上限（当前 ${effectiveDirectCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`,
-          );
-        }
+      const ceiling = Object.prototype.hasOwnProperty.call(cssReadCeilings, relPath) ? cssReadCeilings[relPath] : 0;
+      if (ceiling === 0) {
+        errors.push(
+          `${relPath}: 禁止新增直接读取 style.css 或 styles/*.css 源码做文本/正则断言（检测到 ${directStyleCssReadCount} 处），请改用 scripts/harness-css-helper.mjs`,
+        );
+      } else if (directStyleCssReadCount > ceiling) {
+        errors.push(
+          `${relPath}: 直接读取 style.css 或 styles/*.css 源码计数超过棘轮上限（当前 ${directStyleCssReadCount} > 上限 ${ceiling}），禁止扩张历史债务，请改用 scripts/harness-css-helper.mjs`,
+        );
       }
     }
   }

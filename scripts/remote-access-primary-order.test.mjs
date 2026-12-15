@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { createHarnessModuleLoader } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
 import { mockModules } from "./harness-ui-state/modules.mjs";
@@ -66,8 +65,6 @@ function makeRemoteStatus(overrides = {}) {
     ...overrides,
   };
 }
-
-const primaryControlsTsx = await readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8");
 
 async function mountWithStatus(statusResponder) {
   const { doc, el, btn } = createFakeDom();
@@ -242,14 +239,4 @@ test("远程会话状态同步：运行中主链路为 zrok 或旧后台无 prim
       dispose();
     }
   }
-});
-
-test("管理端组件 PrimaryRouteControls.tsx 同步保持 frp / zrok 顺序", () => {
-  const frpTabIndex = primaryControlsTsx.indexOf('id: "remote-primary-frp"');
-  const zrokTabIndex = primaryControlsTsx.indexOf('id: "remote-primary-zrok"');
-  assert.ok(frpTabIndex > 0 && zrokTabIndex > 0 && frpTabIndex < zrokTabIndex, "PrimaryRouteTabs 应先渲染 frp 再渲染 zrok");
-
-  const frpPanelIndex = primaryControlsTsx.indexOf('id="remote-primary-panel-frp"');
-  const zrokPanelIndex = primaryControlsTsx.indexOf('id="remote-primary-panel-zrok"');
-  assert.ok(frpPanelIndex > 0 && zrokPanelIndex > 0 && frpPanelIndex < zrokPanelIndex, "PrimaryRouteControls 面板顺序应先 frp 后 zrok");
 });

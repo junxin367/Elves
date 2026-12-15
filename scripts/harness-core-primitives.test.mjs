@@ -3066,19 +3066,10 @@ test("[R1-P1] ARCH-007：#notice 安全区回退与代理管理器 Tailwind v4 @
   assert.equal(mobileTop, "max(16px,calc(10px + var(--safe-area-top, 0px)))");
 
   const repoRoot = resolve(import.meta.dirname, "..");
-  const viteConfigSrc = await readFile(resolve(repoRoot, "apps/elves-management/vite.config.ts"), "utf8");
-  assert.match(viteConfigSrc, /@layer theme, base, components, utilities;\\n@layer components \{/);
-
   const mgmtStylesSrc = await readFile(resolve(repoRoot, "apps/elves-management/src/styles.css"), "utf8");
   const mgmtStylesParsed = parseCss(mgmtStylesSrc, { source: "apps/elves-management/src/styles.css" });
   const firstLayer = mgmtStylesParsed.getAtRules("layer")[0];
   assert.equal(firstLayer?.prelude, "theme, base, components, utilities");
-
-  const bridgeSrc = await readFile(resolve(repoRoot, "apps/elves-management/src/components/harness/harness-bridge.css"), "utf8");
-  assert.doesNotMatch(bridgeSrc, /assets\/harness\/style\.css/, "harness-bridge.css 须清理指向旧 style.css 的过期注释");
-  assert.match(bridgeSrc, /assets\/harness\/styles\/shared-ui\.css/);
-  assert.match(bridgeSrc, /@layer components\s*\{/);
-  assert.match(bridgeSrc, /--safe-area-top:\s*0px/);
 });
 
 test("[R1-P1] ARCH-003：action-guards 残缺快照收紧、editingQueued/pendingRequests 补齐与 resolveComposerBlockedState 单源一致", () => {

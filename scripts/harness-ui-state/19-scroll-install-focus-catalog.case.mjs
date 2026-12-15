@@ -2026,8 +2026,7 @@ async function verifyUi003PopupAndSidebarFocusRestoration() {
 }
 
 async function verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridgeSheet, bridgePointerSuppress) {
-  // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、统一上下文菜单参数归一化与通用焦点兜底
-  const r2TooltipLayerTsx = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
+  // 4) 统一上下文菜单参数归一化与通用焦点兜底
   assert.deepEqual(
     JSON.parse(JSON.stringify(popupMod.resolveContextMenuPopupOptions({ clientX: 120, clientY: 80 }, { host: "H" }))),
     { host: "H", position: { x: 120, y: 80 }, focus: false, restoreFocus: false },
@@ -2062,12 +2061,6 @@ async function verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridg
     { position: null, focus: true, restoreFocus: true },
     "非有限坐标不得穿透产生 NaNpx 定位",
   );
-  assert.match(
-    r2TooltipLayerTsx,
-    /if \(!\(target instanceof Node\) \|\| !active\.anchor\.contains\(target\)\) return;/,
-    "TooltipLayer handleMouseOut 必须校验 event.target 归属当前锚点，防无关元素 mouseout 误杀键盘 Tooltip",
-  );
-  assert.match(r2TooltipLayerTsx, /new MutationObserver\(syncAnchor\)/, "TooltipLayer 可见期间须经 MutationObserver 监测锚点卸载/禁用/隐藏并自动收起");
   const permLastChildRules = styleSheet.findRules(".instance-permission-fields > .appearance-field:last-child");
   assert.ok(
     permLastChildRules.some(
@@ -2079,27 +2072,6 @@ async function verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridg
     (_raw, _rule, sel) => sel.startsWith(".appearance-screen input:not(") && sel.includes(".ui-input-action-field") && sel.includes(".ui-datetime-input"),
   );
   assert.ok(settingsInputRules.length > 0, "设置页通用输入框规则须同步豁免 .ui-datetime-input");
-  assert.match(
-    r2TooltipLayerTsx,
-    /document\.documentElement\.dataset\.inputModality !== "keyboard"/,
-    "代理管理器 TooltipLayer 的 focusin 必须守卫 keyboard 模态，杜绝指针回焦滞留提示",
-  );
-  assert.match(
-    r2TooltipLayerTsx,
-    /addEventListener\("pointerdown", handlePointerDown, true\)/,
-    "代理管理器 TooltipLayer 须在 pointerdown 捕获期立即收起提示并取消悬停计时",
-  );
-  assert.match(r2TooltipLayerTsx, /window\.addEventListener\("blur", hide\)/, "代理管理器 TooltipLayer 须监听窗口失焦清理滞留提示");
-  assert.match(
-    r2TooltipLayerTsx,
-    /if \(event\.key === "Escape" && tooltipStateRef\.current\) \{\s*(?:\/\/[^\n]*\n\s*)?event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*hide\(\);/,
-    "代理管理器 TooltipLayer 在 Escape 关闭提示时须消费事件防止穿透关闭外层模态弹窗",
-  );
-  assert.match(
-    r2TooltipLayerTsx,
-    /\}, \[clearHoverTimer, hide, scheduleShow, show, updatePosition\]\);/,
-    "代理管理器 TooltipLayer 全局监听 effect 不得依赖 tooltip 状态避免切换相邻控件误杀悬停计时器",
-  );
   const bridgeTabindexFocusRules = bridgeSheet.findRules(
     (_raw, _rule, sel) =>
       sel.startsWith(":where(") &&
@@ -3031,7 +3003,6 @@ test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow
 });
 
 test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式类名切换不依赖 :has()", async () => {
-  const managementAppTsx = await readFile(new URL("../../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const sharedSheet = styleSheet.getSharedUiBlock("button-input-datetime");
@@ -3070,11 +3041,9 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
     },
     { globals: localPage() },
   );
-  assert.match(managementAppTsx, /className=\{initialized \? "screen" : "screen ui-state-stage"\}/);
 });
 
 test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
-  const modalDialogTsx = await readFile(new URL("../../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8");
   const styleSheet = loadHarnessCss();
 
   const popupBlock = styleSheet.getSharedUiBlock("popup-menu");
@@ -3157,9 +3126,6 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
       },
     },
   );
-  assert.match(modalDialogTsx, /closePopup\(false, \{ immediate: true \}\)/);
-  assert.match(modalDialogTsx, /closeDateTimePicker\(\{ restoreFocus: false, revert: false, immediate: true \}\)/);
-  assert.match(modalDialogTsx, /flushClosingMenus\(\)/);
 });
 
 test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体，同名映射稳定且新增色在浅深背景满足非文本 3:1", async () => {

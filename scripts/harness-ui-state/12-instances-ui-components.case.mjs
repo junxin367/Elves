@@ -2520,7 +2520,7 @@ test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态�
   );
 });
 
-test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理器均至少延迟 300ms 后再显示", async () => {
+test("上下文进度环悬停 300ms 后显示气泡，点击固定时立即显示", async () => {
   const timers = new Map();
   let timerId = 0;
   const nodes = [];
@@ -2673,12 +2673,6 @@ test("hover 触发气泡弹窗统一规范：上下文进度环与代理管理�
   assert.equal(timers.size, 0);
   assert.equal(nodes.length, 1);
   metricsMod.closeContextUsageTip();
-
-  // 7. 核对独立代理管理器全局 TooltipLayer 的悬停延迟同样满足 >= 300ms 下限
-  const managerTooltip = await readFile(new URL("../../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8");
-  const delayMatch = managerTooltip.match(/const\s+HOVER_SHOW_DELAY_MS\s*=\s*(\d+)/);
-  assert.ok(delayMatch, "代理管理器应显式定义 HOVER_SHOW_DELAY_MS");
-  assert.ok(Number(delayMatch[1]) >= 300, "代理管理器 hover 气泡延迟必须至少 300ms");
 });
 
 test("统一公共按钮组件 ui/button.js：变体、高度档位、紧凑内边距、图标排列、禁用/Loading 锁宽与防重入点击拦截", async () => {
@@ -4225,10 +4219,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
 
 test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
   const styleCss = loadHarnessCss();
-  const [inputModule, viteConfig] = await Promise.all([
-    import("../../assets/harness/ui/input.js"),
-    readFile(new URL("../../apps/elves-management/vite.config.ts", import.meta.url), "utf8"),
-  ]);
+  const inputModule = await import("../../assets/harness/ui/input.js");
 
   // 1. ui/input.js 新增普通单行输入与后置图标动作输入封装
   const makeFakeInputEl = tag => ({
@@ -4378,8 +4369,6 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   const { blocks, errors } = styleCss.listSharedUiBlocks();
   assert.deepEqual(errors, [], `@harness-shared-ui 起止标记名称和顺序必须一一配对: ${errors.join("; ")}`);
   assert.ok(blocks.length >= 6, "style.css 应标记全部公共组件共享样式块");
-  assert.match(viteConfig, /virtual:harness-ui-components\.css/, "vite.config.ts 应直接提取共享公共组件样式");
-  assert.match(viteConfig, /"@harness-ui"/, "vite.config.ts 应声明 @harness-ui 别名指向 assets/harness/ui");
 });
 
 test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchInput）与 Harness 全仓单行输入迁入回归", async () => {

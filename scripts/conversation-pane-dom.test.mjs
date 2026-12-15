@@ -1,10 +1,10 @@
-// 真实无头 Chromium 浏览器交互回归测试（直接加载原生 ES Module 与真实 style.css，零打包器、零额外依赖）。
+// 真实无头 Chromium 浏览器交互回归：Harness 使用原生 ESM，独立管理器使用自身的 Vite 配置。
 // 覆盖指针事件序列（pointerdown → mouseup → click）、Top Layer popover、Esc 焦点隔离、持久/临时侧边回收与连接去重。
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import {
   buildCompletedActionReply,
@@ -21,7 +21,7 @@ import {
   waitForPageCondition,
 } from "./conversation-pane-parity-helpers.mjs";
 import { launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
-import { serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
+import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
@@ -53,6 +53,27 @@ async function startInlineFixtureServer(routes, { notFoundBody } = {}) {
 
 async function waitTwoFrames(cdp) {
   await cdp.eval(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+}
+
+// 用同一份内存构建服务各个隔离页面，不读取可能过期的 dist，也不覆盖管理器的正式产物。
+async function buildManagerRoutes() {
+  const root = path.join(repoRoot, "apps/elves-management");
+  const { build, normalizePath } = createRequire(path.join(root, "package.json"))("vite");
+  const { output } = await build({
+    root,
+    mode: "manager",
+    logLevel: "error",
+    // 真实 index.html 和全部静态资源由 Vite 输出。只有挂载入口需要接入 React Testing Library 的 act。
+    resolve: { alias: { "/src/main.tsx": normalizePath(path.join(root, "scripts/manager-fixture.jsx")) } },
+    define: { "process.env.NODE_ENV": JSON.stringify("development") },
+    build: { write: false, minify: false },
+  });
+  const routes = Object.create(null);
+  for (const file of output) {
+    const contentType = DEFAULT_HARNESS_MIME_TYPES[path.extname(file.fileName)] ?? "application/octet-stream";
+    routes[`/${file.fileName}`] = { contentType, body: file.type === "chunk" ? file.code : file.source };
+  }
+  return routes;
 }
 
 function buildTestHarnessHtml() {
@@ -5236,17 +5257,253 @@ describe("conversation-pane-dom", () => {
     }
   });
 
+  describe("管理器行为", () => {
+    let server;
+    before(async () => {
+      assert.ok(sharedBrowser, "管理器行为回归需要 Chromium");
+      server = await startInlineFixtureServer(await buildManagerRoutes());
+    });
+    after(async () => server?.close());
+
+    async function openManager(t, page = "compaction") {
+      const browser = await openIsolatedBrowserPage({ width: 1200, height: 800 });
+      const { cdp } = browser;
+      t.after(async () => {
+        try {
+          assert.deepEqual(await cdp.eval("window.manager?.unexpected"), []);
+          await cdp.eval("manager.cleanup()");
+          assert.deepEqual(cdp.exceptions, []);
+        } finally {
+          await browser.close();
+        }
+      });
+      await cdp.navigateAndWaitLoad(`${server.baseUrl}/index.html?page=${page}`);
+      assert.equal(await cdp.eval("window.manager?.loads.length"), 1, cdp.exceptions.join("\n"));
+      return cdp;
+    }
+
+    test("管理器行为：首次加载、读取失败与重试后按实际内容切换缺省态", async t => {
+      const cdp = await openManager(t);
+      const sharedStyles = await cdp.eval(`(() => {
+        const rules = Array.from(document.styleSheets).flatMap(sheet => Array.from(sheet.cssRules));
+        const layers = new Set();
+        for (const rule of rules) {
+          if (rule instanceof CSSLayerBlockRule) layers.add(rule.name);
+          if (rule instanceof CSSLayerStatementRule) for (const name of rule.nameList) layers.add(name);
+        }
+        const hasStage = rules.some(rule => rule instanceof CSSLayerBlockRule && rule.name === "components"
+          && Array.from(rule.cssRules).some(child => child.selectorText === ".ui-state-stage"));
+        const order = [...layers].filter(name => ["theme", "base", "components", "utilities"].includes(name));
+        return [order, hasStage, getComputedStyle(document.documentElement).getPropertyValue("--safe-area-top").trim()];
+      })()`);
+      assert.deepEqual(sharedStyles, [["theme", "base", "components", "utilities"], true, "0px"]);
+      const stage = () =>
+        cdp.eval(`(() => {
+        const section = document.querySelector("main section.screen");
+        const block = section.querySelector(".ui-state-block");
+        const outer = section.getBoundingClientRect(), inner = block.getBoundingClientRect();
+        const top = inner.top - outer.top, bottom = outer.bottom - inner.bottom;
+        return { active: section.classList.contains("ui-state-stage"), display: getComputedStyle(section).display,
+          totalSpace: top + bottom, ratio: top / (top + bottom) };
+      })()`);
+      async function verifyStage() {
+        for (const [width, height] of [
+          [1200, 800],
+          [800, 600],
+        ]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+          for (const theme of ["dark", "light"]) {
+            if (!(await cdp.eval(`document.documentElement.classList.contains("${theme}")`))) {
+              await cdp.eval(`manager.fireEvent.click(manager.button(/^切换到.*主题$/))`);
+            }
+            assert.equal(await cdp.eval(`document.documentElement.classList.contains("${theme}")`), true);
+            const metrics = await stage();
+            assert.equal(metrics.active, true);
+            assert.equal(metrics.display, "flex");
+            assert.ok(
+              metrics.totalSpace > 100 && metrics.ratio >= 0.36 && metrics.ratio <= 0.44,
+              `管理器 ${width} ${theme} 应为 4:6：${JSON.stringify(metrics)}`,
+            );
+          }
+        }
+      }
+      await verifyStage();
+      await cdp.eval(`manager.reject(manager.loads[0], "读取失败")`);
+      await verifyStage();
+      await cdp.eval(`manager.fireEvent.click(manager.button("重试读取"))`);
+      await waitForCondition(cdp, "manager.loads.length === 2");
+      await cdp.eval(`manager.load("r1")`);
+      assert.equal(await cdp.eval(`!!manager.prompt() && !document.querySelector("main .ui-state-stage")`), true);
+      assert.equal(await cdp.eval(`getComputedStyle(document.querySelector("main section.screen")).display`), "grid");
+    });
+
+    test("管理器行为：连续保存串行提交，第二次使用上次回执版本，不丢失期间的编辑", async t => {
+      const cdp = await openManager(t);
+      await cdp.eval(`manager.load("r1", {layeredCompactionEnabled: true})`);
+      await cdp.eval(`manager.fireEvent.click(manager.toggle("保留最近一轮原始记录"))`);
+      await waitForCondition(cdp, "manager.writes.length === 1");
+      await cdp.eval(`manager.fireEvent.click(manager.toggle("使用独立压缩模型"))`);
+      await cdp.eval(`manager.fireEvent.change(manager.prompt(), {target: {value: "新输入"}})`);
+      assert.deepEqual(await cdp.eval("manager.writes.map(w => w.revision)"), ["r1"]);
+      await cdp.eval(`manager.reply(0, "r2")`);
+      await waitForCondition(cdp, "manager.writes.length === 2");
+      assert.deepEqual(
+        await cdp.eval(`manager.writes.map(({revision, args: {settings: s}}) =>
+        [revision, s.layeredCompactionRetainRecentRoundEnabled, s.layeredCompactionModelOverrideEnabled])`),
+        [
+          ["r1", true, false],
+          ["r2", true, true],
+        ],
+      );
+      await cdp.eval(`manager.reply(1, "r3")`);
+      assert.equal(await cdp.eval(`manager.toggle("使用独立压缩模型").checked`), true);
+      assert.equal(await cdp.eval("manager.prompt().value"), "新输入");
+    });
+
+    test("管理器行为：配置版本冲突时保留草稿，刷新确认前不重发", async t => {
+      const cdp = await openManager(t);
+      await cdp.eval(`manager.load("r1")`);
+      await cdp.eval(`manager.fireEvent.change(manager.prompt(), {target: {value: "草稿 A"}})`);
+      await cdp.eval(`manager.fireEvent.click(manager.button("保存提示词"))`);
+      await waitForCondition(cdp, "manager.writes.length === 1");
+      assert.equal(await cdp.eval(`manager.writes[0].args.settings.layeredCompactionPromptOverride`), "草稿 A");
+      await cdp.eval(`manager.reject(manager.writes[0], "配置版本冲突")`);
+      assert.equal(await cdp.eval(`manager.prompt().value`), "草稿 A");
+      assert.match(await cdp.eval(`document.getElementById("notice").textContent`), /配置版本冲突/);
+      await cdp.eval(`manager.fireEvent.click(manager.button("保存提示词"))`);
+      await waitForCondition(cdp, `document.getElementById("notice").textContent.includes("尚未确认")`);
+      assert.equal(await cdp.eval("manager.writes.length"), 1);
+    });
+
+    test("管理器行为：写入结果未知时停止提交，刷新后按新版本恢复", async t => {
+      const cdp = await openManager(t, "localProxy");
+      const toggle = `manager.fireEvent.click(manager.toggle("随 Elves 启动"))`;
+      await cdp.eval(`manager.load("r1")`);
+      await cdp.eval(toggle);
+      await waitForCondition(cdp, "manager.writes.length === 1");
+      await cdp.eval(`manager.reject(manager.writes[0], "连接中断")`);
+      await cdp.eval(toggle);
+      await waitForCondition(cdp, `document.getElementById("notice").textContent.includes("尚未确认")`);
+      assert.equal(await cdp.eval("manager.writes.length"), 1);
+      await cdp.eval(`manager.fireEvent.click(manager.button("刷新当前页面"))`);
+      await waitForCondition(cdp, "manager.loads.length === 2");
+      await cdp.eval(`manager.load("r3")`);
+      await cdp.eval(toggle);
+      await waitForCondition(cdp, "manager.writes.length === 2");
+      assert.equal(await cdp.eval("manager.writes[1].revision"), "r3");
+      await cdp.eval(`manager.reply(1, "r4")`);
+    });
+
+    test("管理器行为：配置已落盘但代理同步失败，保留已保存的开关并推进版本", async t => {
+      const cdp = await openManager(t, "localProxy");
+      await cdp.eval(`manager.load("r1", {localProxyStartupEnabled: true})`);
+      await cdp.eval(`manager.fireEvent.click(manager.toggle("随 Elves 启动"))`);
+      await waitForCondition(cdp, "manager.writes.length === 1");
+      await cdp.eval(`manager.reply(0, "r2", "failed")`);
+      assert.match(await cdp.eval(`document.getElementById("notice").textContent`), /代理同步失败/);
+      assert.equal(await cdp.eval(`manager.toggle("随 Elves 启动").checked`), false);
+      await cdp.eval(`manager.fireEvent.click(manager.toggle("启用本地代理"))`);
+      await waitForCondition(cdp, "manager.writes.length === 2");
+      assert.deepEqual(await cdp.eval(`[manager.writes[1].revision, manager.writes[1].args.settings.localProxyStartupEnabled]`), ["r2", false]);
+      await cdp.eval(`manager.reply(1, "r3")`);
+    });
+
+    test("管理器行为：键盘提示不被无关移出事件关闭，Esc 先关提示再关弹窗", async t => {
+      const cdp = await openManager(t);
+      await cdp.eval(`manager.openModal()`);
+      await cdp.eval(`manager.fireEvent.focusIn(manager.button("名称"))`);
+      assert.equal(await cdp.eval("manager.tooltip()"), null);
+      await cdp.eval(`manager.fireEvent.keyDown(document.body, {key: "Tab"})`);
+      await cdp.eval(`manager.fireEvent.focusIn(manager.button("名称"))`);
+      await cdp.eval(`manager.fireEvent.mouseOut(manager.button("地址"))`);
+      assert.equal(await cdp.eval("manager.tooltip()"), "名称说明");
+      await cdp.eval(`manager.fireEvent.keyDown(manager.button("名称"), {key:"Escape"})`);
+      assert.equal(await cdp.eval("manager.tooltip()"), null);
+      assert.equal(await cdp.eval(`!!manager.screen.queryByRole("dialog")`), true);
+      await cdp.eval(`manager.fireEvent.keyDown(manager.button("名称"), {key:"Escape"})`);
+      assert.equal(await cdp.eval(`!!manager.screen.queryByRole("dialog")`), false);
+    });
+
+    test("管理器行为：相邻提示延迟出现，按下、失焦、禁用或移除锚点后清理", async t => {
+      const cdp = await openManager(t);
+      await cdp.eval("manager.openModal()");
+      const hover = async name => {
+        const start = await cdp.eval(`(() => {
+          const start = performance.now();
+          manager.fireEvent.mouseOver(manager.button("${name}"));
+          return start;
+        })()`);
+        await waitForCondition(cdp, `manager.tooltip() === "${name}说明"`);
+        assert.ok((await cdp.eval("performance.now()")) - start >= 300, "管理器 hover 气泡延迟必须至少 300ms");
+      };
+      await hover("名称");
+      await cdp.eval(`manager.moveToNextAnchor()`);
+      await waitForCondition(cdp, `manager.tooltip() === "地址说明"`);
+      await cdp.eval(`manager.button("地址").addEventListener("pointerdown", e => e.stopPropagation(), {once:true})`);
+      await cdp.eval(`manager.fireEvent.pointerDown(manager.button("地址"))`);
+      assert.equal(await cdp.eval("manager.tooltip()"), null);
+      await cdp.eval(`manager.fireEvent.keyDown(document.body, {key:"Tab"})`);
+      for (const [name, event] of [
+        ["名称", "manager.fireEvent.blur(window)"],
+        ["名称", `manager.button("名称").disabled = true`],
+        ["地址", `manager.button("地址").remove()`],
+      ]) {
+        await cdp.eval(`manager.fireEvent.focusIn(manager.button("${name}"))`);
+        assert.equal(await cdp.eval("manager.tooltip()"), `${name}说明`);
+        await cdp.eval(event);
+        await waitForCondition(cdp, "manager.tooltip() === null");
+      }
+    });
+
+    test("管理器行为：打开模态窗时立即移除活动菜单、日期浮层和正在退场的菜单", async t => {
+      const cdp = await openManager(t);
+      for (const [prepare, selector] of [
+        ["manager.openMenu()", ".ui-popup:not(.ui-menu-closing)"],
+        ["manager.openCalendar()", ".ui-datetime-popover:not(.ui-menu-closing)"],
+        ["manager.openMenu(); manager.closeMenu()", ".ui-popup.ui-menu-closing"],
+      ]) {
+        const result = await cdp.eval(`(() => {
+          ${prepare};
+          const overlay = document.querySelector("${selector}");
+          if (!overlay) return null;
+          manager.openModal();
+          return [overlay.isConnected, manager.screen.getByRole("dialog").contains(document.activeElement)];
+        })()`);
+        assert.deepEqual(result, [false, true], selector);
+        await cdp.eval(`manager.fireEvent.keyDown(document.activeElement, {key:"Escape"})`);
+      }
+    });
+
+    test("管理器行为：共享菜单立即打开、120ms 淡出后卸载", async t => {
+      const cdp = await openManager(t);
+      const metrics = await cdp.eval(`(() => {
+        manager.openMenu();
+        const menu = document.querySelector(".ui-popup:not(.ui-menu-closing)");
+        const style = getComputedStyle(menu);
+        const opened = [Number(style.opacity), style.animationName, menu.getAnimations().length];
+        manager.closeMenu();
+        const animations = menu.getAnimations();
+        for (const animation of animations) {
+          animation.pause();
+          animation.currentTime = 45;
+        }
+        const middle = Number(style.opacity);
+        const duration = style.animationDuration;
+        for (const animation of animations) animation.play();
+        return {opened, duration, middle};
+      })()`);
+      assert.deepEqual(metrics.opened, [1, "none", 0]);
+      assert.equal(metrics.duration, "0.12s");
+      assert.ok(metrics.middle > 0 && metrics.middle < 1, `淡出中段应半透明：${metrics.middle}`);
+      await waitForCondition(cdp, `!document.querySelector(".ui-popup")`);
+    });
+  });
+
   test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心定位、矮视口不裁切且非空态仍贴顶", async t => {
     if (!sharedBrowser) {
       t.skip("本机未检测到 Chromium/Chrome/Edge，跳过缺省定位真实浏览器验证");
       return;
     }
-
-    // ARCH-007：直接读取独立公共组件共享样式文件，不再从 style.css 做注释正则切片。
-    const [managerStylesCss, extractedSharedCss] = await Promise.all([
-      readFile(path.join(repoRoot, "apps/elves-management/src/styles.css"), "utf8"),
-      readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8"),
-    ]);
 
     const harnessHtml = `<!doctype html>
 <html lang="zh-CN" data-theme="dark">
@@ -5322,32 +5579,9 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const managerHtml = `<!doctype html>
-<html lang="zh-CN" data-theme="dark">
-<head>
-  <meta charset="utf-8">
-  <title>Manager Empty State 4:6 Test</title>
-  <link rel="stylesheet" href="/manager-styles.css">
-  <link rel="stylesheet" href="/manager-shared.css">
-  <style>
-    html, body { margin: 0; height: 100%; display: flex; flex-direction: column; }
-  </style>
-</head>
-<body>
-  <section id="manager-screen" class="screen ui-state-stage" style="height:800px">
-    <div id="manager-state" class="ui-state-block ui-state-block--loading">
-      <div class="ui-state-main"><span class="ui-state-spinner-slot"><span class="ui-spinner"></span></span><div class="ui-state-copy"><strong class="ui-state-title">正在读取本地配置…</strong></div></div>
-    </div>
-  </section>
-</body>
-</html>`;
-
     const fixture = await startInlineFixtureServer({
       "/": { contentType: "text/html; charset=utf-8", body: harnessHtml },
       "/test.html": { contentType: "text/html; charset=utf-8", body: harnessHtml },
-      "/manager.html": { contentType: "text/html; charset=utf-8", body: managerHtml },
-      "/manager-styles.css": { contentType: "text/css; charset=utf-8", body: managerStylesCss },
-      "/manager-shared.css": { contentType: "text/css; charset=utf-8", body: extractedSharedCss },
     });
     const { baseUrl } = fixture;
     const browser = await openIsolatedBrowserPage();
@@ -5528,35 +5762,6 @@ describe("conversation-pane-dom", () => {
       assert.equal(mobileWelcome.marginTop, "0px", `手机端 .welcome 不应叠加 16vh 顶距，实际=${mobileWelcome.marginTop}`);
       assertRatio46("手机端会话欢迎页", mobileWelcome);
 
-      // 4. 代理管理器整页初始态 .screen.ui-state-stage
-      await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: 1200,
-        height: 800,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-      await cdp.navigateAndWaitLoad(`${baseUrl}/manager.html`);
-      assert.equal(
-        await cdp.eval(`document.readyState === "complete" && Boolean(document.getElementById("manager-state"))`),
-        true,
-        `代理管理器缺省测试页应加载成功：${cdp.exceptions.join(" | ")}`,
-      );
-      const managerMetrics = await cdp.eval(`(() => {
-      const screen = document.getElementById("manager-screen");
-      const block = document.getElementById("manager-state");
-      const pr = screen.getBoundingClientRect();
-      const cr = block.getBoundingClientRect();
-      const topSpace = cr.top - pr.top;
-      const bottomSpace = pr.bottom - cr.bottom;
-      return {
-        display: getComputedStyle(screen).display,
-        topSpace, bottomSpace, totalSpace: topSpace + bottomSpace,
-        ratio: (topSpace + bottomSpace) > 0 ? topSpace / (topSpace + bottomSpace) : 0,
-      };
-    })()`);
-      assert.equal(managerMetrics.display, "flex", "代理管理器 .screen.ui-state-stage 应由 @harness-shared-ui 切换为 flex");
-      assertRatio46("代理管理器整页初始态", managerMetrics);
-
       assert.equal(cdp.exceptions.length, 0, `4:6 缺省定位验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
       await browser.close();
@@ -5569,9 +5774,6 @@ describe("conversation-pane-dom", () => {
       t.skip("本机未检测到 Chromium/Chrome/Edge，跳过菜单 120ms 淡出真实浏览器验证");
       return;
     }
-
-    // ARCH-007：直接读取独立公共组件共享样式文件，不再从 style.css 做注释正则切片。
-    const extractedSharedCss = await readFile(path.join(repoRoot, "assets/harness/styles/shared-ui.css"), "utf8");
 
     const html = `<!doctype html>
 <html lang="zh-CN" data-theme="dark">
@@ -5658,30 +5860,9 @@ describe("conversation-pane-dom", () => {
 </body>
 </html>`;
 
-    const managerHtml = `<!doctype html>
-<html lang="zh-CN" data-theme="dark">
-<head>
-  <meta charset="utf-8">
-  <title>OPT-002 Manager Shared Fade-Out Test</title>
-  <link rel="stylesheet" href="/manager-shared.css">
-</head>
-<body>
-  <button id="mgr-trigger" type="button">触发</button>
-  <script type="module">
-    import { openPopup, closePopup } from "/ui/popup.js";
-    const t = document.getElementById("mgr-trigger");
-    t.menuOptions = [{ value: "a", label: "渠道 A", action: () => {} }];
-    window.__mgr = { open: () => openPopup(t), close: () => closePopup(false) };
-    window.__mgrReady = true;
-  </script>
-</body>
-</html>`;
-
     const fixture = await startInlineFixtureServer({
       "/": { contentType: "text/html; charset=utf-8", body: html },
       "/opt002.html": { contentType: "text/html; charset=utf-8", body: html },
-      "/manager.html": { contentType: "text/html; charset=utf-8", body: managerHtml },
-      "/manager-shared.css": { contentType: "text/css; charset=utf-8", body: extractedSharedCss },
     });
     const { baseUrl } = fixture;
     const browser = await openIsolatedBrowserPage({ width: 1200, height: 800 });
@@ -6043,41 +6224,6 @@ describe("conversation-pane-dom", () => {
       assert.equal(reducedCheck.popupCount, 0, "prefers-reduced-motion:reduce 下关闭动态菜单必须立即卸载");
       assert.equal(reducedCheck.skillDisp, "none", "prefers-reduced-motion:reduce 下关闭斜杠菜单必须立即 display:none");
       assert.equal(reducedCheck.sessionDisp, "none", "prefers-reduced-motion:reduce 下关闭会话菜单必须立即 display:none");
-
-      // 6. 独立代理管理器共享样式区块（@harness-shared-ui）同样打开立即显示且关闭具备 0.12s 淡出
-      await cdp.send("Emulation.setEmulatedMedia", {
-        features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
-      });
-      await cdp.navigateAndWaitLoad(`${baseUrl}/manager.html`);
-      assert.equal(await cdp.eval(`window.__mgrReady === true`), true);
-      const mgrCheck = await cdp.eval(`(async () => {
-      window.__mgr.open();
-      const openEl = document.querySelector(".ui-popup");
-      const openState = {
-        op: openEl ? Number(getComputedStyle(openEl).opacity) : -1,
-        animName: openEl ? getComputedStyle(openEl).animationName : "",
-        animCount: openEl ? openEl.getAnimations().length : -1,
-      };
-      window.__mgr.close();
-      const closing = document.querySelector(".ui-popup.ui-menu-closing");
-      const dur = closing ? getComputedStyle(closing).animationDuration : "";
-      const mgrAnims = closing ? closing.getAnimations() : [];
-      for (const anim of mgrAnims) {
-        anim.pause();
-        anim.currentTime = 45;
-      }
-      const midOp = closing ? Number(getComputedStyle(closing).opacity) : -1;
-      for (const anim of mgrAnims) anim.play();
-      return { openState, dur, midOp };
-    })()`);
-      await waitForCondition(cdp, `document.querySelectorAll(".ui-popup").length === 0`, { timeoutMs: 600 });
-      mgrCheck.after = await cdp.eval(`document.querySelectorAll(".ui-popup").length`);
-      assert.equal(mgrCheck.openState.op, 1, "代理管理器菜单打开瞬间必须立即 opacity=1");
-      assert.equal(mgrCheck.openState.animName, "none", "代理管理器菜单打开不得附带入场动画");
-      assert.equal(mgrCheck.openState.animCount, 0);
-      assert.equal(mgrCheck.dur, "0.12s", "代理管理器共享样式区块中的菜单淡出时长应为 0.12s");
-      assert.ok(mgrCheck.midOp > 0 && mgrCheck.midOp < 1, `代理管理器菜单淡出中段应半透明，实际=${mgrCheck.midOp}`);
-      assert.equal(mgrCheck.after, 0);
 
       assert.equal(cdp.exceptions.length, 0, `OPT-002 真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     } finally {
