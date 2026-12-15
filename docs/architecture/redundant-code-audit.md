@@ -2,6 +2,32 @@
 
 ## 预计删除行数
 
+**测试维护 P0 实施（178–180，2026-12-15）**：相对 `aab2f9e40` 加上已接入的 170、172 前端改动，19 个文件 **删 310、增 589、净增 279 行**（不含台账）。本轮解决测试漏报和误报，不以缩减总量为目标。下表按文件归属去重，同一文件中的 179、180 不拆算。181–184 仅评估。
+
+| 编号 | 实际改动 | 文件 | 删除 | 新增 | 净变化 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 178 | Harness 模块替身及状态场景 | 8 | 27 | 46 | +19 |
+| 179–180 | 管理器真实浏览器用例、运行夹具，撤掉手拼页面 | 2 | 120 | 369 | +249 |
+| 180 | 撤掉源码断言、过期测试和共享样式直读豁免 | 6 | 160 | 26 | -134 |
+| 180 | 管理器整页缺省态样式 | 1 | 3 | 7 | +4 |
+| 179–180 | 开发依赖清单和锁文件 | 2 | 0 | 141 | +141 |
+| **合计** | **测试及配套工具净增 134，产品样式净增 4，依赖记录净增 141** | **19** | **310** | **589** | **+279** |
+
+其中 13 行是 135 已估算的 `PrimaryRouteControls` 旧测试，已在 180 移除。135 原估 1,301 行中只剩 1,288 行产品侧候选，未在本轮执行；保留下方各轮的历史基线，不重复相加。
+
+**测试底层逻辑实际接入（170–172，2026-12-15）**：以 `aab2f9e40` 为基线，5 个测试辅助源码文件 **删 493、增 219、净减 274 行**，清单及锁文件净增 26 行，**合计净减 248 行**（不含台账）。自维护判断点 **478 → 422，减少 56 个（11.7%）**；函数及回调 **277 → 264**，直接断言调用 **104 → 104**。只替换 CSS 语法解析、两处 HTTP 模拟上游和 WebSocket 测试服务端，不改产品实现。详见下文「170–172 实际接入」。
+
+**测试底层逻辑替换评估（167–177，2026-12-15）**：以下为同一基线的早期隔离试验，不是实际改动量。此类逻辑仍有职责，必须由库和适配代码接替，不按死代码计入 001–166，试验值也不再与实际接入相加。
+
+| 隔离试验范围（各行是独立口径，不相加） | 源码删除 | 适配新增 | 源码净减 | 清单及锁文件净增 | 入库净减 | 自维护判断点减少 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 优先：171–172，HTTP 和 WebSocket 协议模拟 | 251 | 109 | 142 | 24 | **118** | 34 |
+| 加上 170 的 CSS 语法解析 | 452 | 198 | **254** | 26 | **228** | **53** |
+| 再计 168 的两个 DOM 试点（不建议为此单独引库） | 827 | 257 | 570 | 394 | 176 | 111 |
+| 另含 167、169 的静态门禁及预加载工具（仅技术试算） | 1,434 | 310 | 1,124 | 394 | 730 | 214 |
+
+试验和实际接入的判断点、函数及断言均只统计各方案涉及的源码文件，不代表整个项目的复杂度或维护工时按比例下降。
+
 **业务职责与残余依赖复核（141–166，2026-12-15）**：基线 `103fa975f`。按仓内交付范围，在 Windows 归档副本验证了 22 个可整删或收窄的范围。**本轮独立净减 1,911 行**；若同时实施旧项 138，另可撤 2 行依赖声明，**本轮增量净减 1,913 行**。旧项 138 的 26 行本体不重复计数。主工作区实际删除产品和测试代码 **0 行**。
 
 | 裁决 | 项数 | 产品代码及样式净减 | 测试、夹具净减 | 清单、锁文件净减 | 预计净减 |
@@ -645,3 +671,120 @@ validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_ev
 **裁决汇总**：确认删除 141、143–145、150、152、153、155，共 **1,395 行**。部分删除 142、146–149、151、154、156–160、165、166，共 **518 行**（不联动 138 则 **516 行**）。驳回 161–163；证据不足 164，均不计。原 022、068、086 从“直接删除会破坏测试”收窄为“可以解除特定依赖”，不表示这些测试或它们保护的能力已过时。
 
 **验证边界**：只在归档副本试验，未删除主工作区业务代码、测试或用户资料。未实跑其他操作系统、真实 CLI 账号与上游服务、安装升级、Android 包或真机、多端视觉验收。旧公开 Rust 符号被外部代码显式引用时，删除会导致外部源码编译失败；自定义前端导入和只传旧菜单参数也有可观察差异。若存在另行支持的外部调用合同，应把对应符号排除出可删范围。结论不能外推成所有历史版本和未登记消费者均无损，也不能用扫描结果证明全仓不存在其他遗留。
+
+## 167–177：测试中手写底层逻辑与库替换
+
+2026-12-15，Windows，基线 `aab2f9e40334380031f34f5fa94d38707203ee53`。下列行号均指原版。问题是哪些底层机制值得交给库，不是哪些业务行为可以取消。先用 `git archive` 副本试换，再按用户确认的范围接入 170–172。167、169 是测试相关的共用工具，不算测试用例本身。
+
+### 170–172 实际接入
+
+同一工作区另有压缩行为及其测试变更，以下仅统计干净归档副本上本次替换的差异。两份 Rust 文件只改测试辅助逻辑，现有用例正文不计入本次改动。`git diff --numstat` 对应 7 个文件，合计 **-495/+247**，不含本台账。
+
+| 编号 | 实际接入范围 | 源码删除 | 适配新增 | 源码净减 | 清单及锁净增 | 合计净减 | 判断点前 → 后 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 170 | `scripts/harness-css-helper.mjs`，PostCSS 8.5.15 | 240 | 109 | 131 | 2 | **129** | 180 → 158 |
+| 171 | `crates/elves-core/src/gateway/` 下 `compaction/tests.rs`、`downstream_ws.rs`，复用 Axum 0.8.9 | 155 | 86 | 69 | 0 | **69** | 142 → 124 |
+| 172 | `scripts/harness-browser-cdp.mjs`、`scripts/conversation-pane-parity-helpers.mjs`，`ws` 8.23.2 | 98 | 24 | 74 | 24 | **50** | 156 → 140 |
+| 合计 | 5 份源码 4,838 → 4,564 行 | **493** | **219** | **274** | **26** | **248** | **478 → 422** |
+
+- 相比试验再净减 20 行：170 清掉旧扫描器仅余的回调及无效参数，多减 19 行；171 用具名批次状态在同一把锁下领取响应和记录请求，少减 7 行；172 移除失效说明并简化回执写入，多减 8 行。`apps/elves-management` 的 `devDependencies` 固定两项版本，锁文件只新增 `node_modules/ws` 一个包记录，原 PostCSS 已间接锁定；未变更已有包版本、Cargo 依赖或产品资源。
+- **170**：逐字段比较 6 份实际样式，3,980 条规则、52 组关键帧、70 个属性注册、356 条 `@` 规则、10 个共享 UI 块、文件顺序及剥离注释后的内容均相同。另有 6 组正常语法样本一致，2 例未闭合语法现在抛出 `CssSyntaxError`，1 例花括号自定义属性现在能保留。预热后交替清缓存加载 11 轮，中位 **33.7 → 43.7 ms**，增加约 10 ms；这是测试助手的局部成本。
+- **171**：两处上游都用真实回环 TCP 发送带查询串的分块 JSON，原版均记作 `null`，接入后均收到 `{"x":1}`。模型探测不占回复，`/v1/models?q=1` 仍按完整目标处理；额外响应头、空队列、超过 2 MiB 的请求体及响应顺序也通过。临时探针 **2/4 → 4/4**，不计入正式用例。
+- **172**：同一连接发送分片 RPC 和完整对照，原版只收到 `control`，接入后依次收到 `split`、`control`。两版均通过 6 档中文回显、双客户端广播、非法 JSON 和二进制忽略、主动断开、SSE 后备、迟到回执隔离及重连。保留真实 CDP 客户端及原始报文测试。
+
+**正式验收**（Windows x64、Node 22.23.4、npm 10.9.9、Cargo 1.100.1）：
+
+- 只改 5 份测试辅助源码。正式测试用例：修改 **0**、删除 **0**、新增 **0**；断言调用 104 个不变。临时对照脚本和协议探针不入库。
+- 在 `git archive` 导出的原版及接入版分别 `npm ci`，按 `.github/workflows/main-tests.yml:86` 运行 `node --test --test-concurrency=8 --test-reporter=tap`，均 **1,571/1,571**，0 跳过，排序后的 `# Subtest:` 行 SHA-256 前 16 位均为 `8ce9ddecaa9458bc`。
+- 两版 Core 单测均 **318/318**。接入版另用独立空输出目录运行 `cargo test --offline --locked -p elves-core -- --test-threads=4`，单测及集成合计 **361 通过、0 失败、1 忽略**。忽略项为 `gateway_websocket.rs:371` 原已要求指定 `ELVES_TEST_CODEX_CLI` 的实机测试。主工作区另跑压缩、下游 WebSocket、HTTP 客户端 **21/21** 及 CSS 助手、会话面板浏览器测试通过。
+- `npm --prefix apps/elves-management run format:changed`、`run check`（256 个资源、238 个 JS 及 TypeScript）、`run dup:lock`（64/64）、`node scripts/check-arch-ratchets.mjs`（全量 22/22）及 `git diff --check` 通过，未调整门禁基线。
+
+### 隔离试验原始结果
+
+以下为接入前试算。仅 170–172 的试验版涉及 5 个源码文件、1 份清单和 1 份锁文件，判断点 **478 → 425**，函数及回调 **277 → 266**，直接断言调用 **104 → 104**。
+
+| 编号 | 试验对象及方案 | 源码删除 | 适配新增 | 源码净减 | 判断点前 → 后 | 增加锁包条目 | 含清单和锁文件净减 | 取舍 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 167 | 架构门禁 `tokenizeJs` → 已有 TypeScript | 357 | 31 | 326 | 600 → 545 | 0 | 326 | 暂留；词元不等价，且慢 |
+| 168 | 设置弹窗及目标事件的两套 DOM → jsdom | 375 | 59 | 316 | 110 → 52 | 29 | -52 | 不为这两处单独引入 |
+| 169 | 测试卫生和预加载共用的 `stripJsComments` → 已有 TypeScript | 250 | 22 | 228 | 205 → 157 | 0 | 228 | 暂留；批量读取时间增加 |
+| 170 | `harness-css-helper.mjs` 规则语法 → PostCSS | 201 | 89 | 112 | 180 → 161 | 0 | 110 | 有条件采用；只换语法层 |
+| 171 | Core 两处测试 HTTP 上游 → 已有 Axum | 155 | 79 | 76 | 142 → 124 | 0 | 76 | 推荐；保留响应序列及请求断言 |
+| 172 | 测试服务端 WebSocket 握手与帧处理 → `ws` | 96 | 30 | 66 | 156 → 140 | 1 | 42 | 推荐；保留 RPC、广播、断连和 SSE |
+
+### 推荐边界
+
+**171，HTTP 上游**。`crates/elves-core/src/gateway/compaction/tests.rs:12–13,50–162,183–199` 的 `write_http_response`、`accept_non_models_http_request`、`spawn_mock_http_upstream`、`spawn_mock_counting_upstream`，以及 `gateway/downstream_ws.rs:1020,1061–1120` 的 `spawn_single_json_http_upstream`，都自己处理读缓冲、首行、头尾分隔、长度或 HTTP 响应拼装。前者净减 44 行、后者 32 行。`crates/elves-core/Cargo.toml:18` 已引入 Axum，`tests/common/mod.rs:21` 也已有路由式测试服务。试验用 Axum 0.8.9 的本地临时端口、路由、请求体和响应处理；不需要新 crate 或改生产代码。
+
+- **保留**：`GET .../models` 后台探测不消费预置响应；按序捕获路径、查询串、JSON，支持计数、额外响应头、原始 SSE 和错误码。末次响应发完才关服务，空响应队列要立即完成。库不负责这些业务条件。不能把有请求上限或不可信输入的正式服务照搬成测试配置。
+- **反例**：先发模型探测，再用 HTTP 分块传输发送带查询串的 `{"x":1}`。原夹具只看 `Content-Length`，路径和状态正确，但记录的正文为 `null`。替换后收到原对象，模型探测不占回复；空响应队列两版都能结束。现行 429 透传、重试、独立压缩模型、SSE 汇集等断言仍在。
+
+**172，WebSocket**。`scripts/harness-browser-cdp.mjs:264–316` 的 `encodeWsTextFrame`、`createWsFrameDecoder` 和 `scripts/conversation-pane-parity-helpers.mjs:255–386` 的 `startHarnessMockServer` 手写长度编码、掩码、收包缓冲、握手和连接清理。副本用 `ws` 8.23.2 的 `WebSocketServer({server})` 接既有本机 HTTP 服务，保留 `remote/connected`、RPC 路径映射与回执、非文本忽略、事件广播、主动断连、重连及 SSE 后备。`CdpClient`、真实浏览器启动与 `scripts/dev-harness.mjs` 的上游透明转发不在替换范围。
+
+- **反例**：同一连接先发一个拆成首帧和续帧的 JSON RPC，再发完整对照消息。原版只收到 `control`；替换版依次收到 `split`、`control`。旧实现能缓冲 TCP 拆包，但未重组 WebSocket 续帧。两版均通过广播、6 档含中文的回显、主动断连和重连验证。这是测试夹具的能力差异，并非线上客户端丢消息的证据。
+
+**170，CSS**。`scripts/harness-css-helper.mjs:245–330,400–412,455–623,910,1016` 负责配对花括号、判定语句结束、拆声明、递归解析 `@` 规则和普通规则。试验用 PostCSS 8.5.15 语法树取代这部分。**不替换** `stripCssComments` 对特殊 URL 的处理、选择器与条件归一化、`@import` 文件顺序及防循环、父子选择器展开、共享 UI 注释边界、`CssSheet` 查询及既有断言。`scripts/check-harness-assets.mjs:6` 同样使用这个助手，直接删掉整个 1,031 行文件不可行。
+
+- 原版和替换版对 6 份实际样式按字段深比较：3,980 条规则、52 组关键帧、70 个属性注册、356 条 `@` 规则、10 个共享 UI 块及文件顺序全部相同。另做 7 个小样本，4 个相同；缺闭括号、未闭引号两例由原先容忍改为 `CssSyntaxError`，一个带花括号的自定义属性由丢失改为保留。不能承诺对任意 CSS 文本完全等价。
+- 清缓存后交替加载同一路径 11 次，中位 **34 → 50 ms**。仅当接受非法样式更早失败、允许助手依赖管理器安装的开发包时采用。原锁已有 PostCSS，试装显式声明只增清单 1 行、锁文件 1 行；不把间接依赖自动提升当作稳定接口。
+
+### 不建议直接替换
+
+**168，DOM**。试验只替换 `scripts/extension-settings-test-helper.mjs:87–356` 的 `MiniElement`、监听器和 `createModalTestDom`（含三个调用文件合计净减 226 行），及 `scripts/goal-completed-event.test.mjs:9–109,411–412,535–542,580,684–690` 的 `FakeElement`（净减 90 行）。不是把所有 UI 用例统一改为 jsdom。单独试装 jsdom 31.3.0 增加 29 个锁包条目、清单 1 行、锁文件 367 行。锁文件不是人写的逻辑，不能用它抵消判断点收益，但应列出入库成本和依赖范围。
+
+- 直接更换出现 11 个失败结果，其中一个测试文件加载失败，不能当成 11 条独立业务缺陷。原因有 `showModal` 缺失、节点集合不是数组、不同环境的 `Event`、未挂载节点的 `isConnected`、CSS 字符串空格、进入真实退场动画分支。适配保留对话框、滚动、视口、几何和事件错误上报；用 `Array.from`、实际挂载/移除节点、读取 `style.width`、派发动画结束事件，未删行为断言。
+- 对照 `desktop-update`、`extension-settings-shared`、`mcp-settings`、`skills-settings`、`goal-completed-event` 五份测试，均为 **34/34**。保持其他脚本相同，预热后交替运行 5 轮，进程墙钟中位 **922 → 2,071 ms**。另将 `assets/harness/features/settings/extension-settings-shell.js:757` 的一个 52 改为 50、去掉 `features/goal/state.js:132` 的断连判定，两版都能分别检出。全部故障已撤销。
+- **更直接的对照**：单独将 `goal-completed-event.test.mjs` 的 `FakeElement` 改接已有 `scripts/harness-ui-state/element.mjs:54` 的 `TestElement`，10/10 通过、104 个断言调用保留，净减 **89 行**、少 **18 个判断点**。引入 jsdom 在这个文件只额外少 1 行，不能把 89 和 90 相加。若希望验证更真实的节点连接语义，两者仍有区别。未将 `element.mjs` 的 569 行、`r30-media-stream-fixture.mjs:40` 的 `createMiniDom` 或其他局部节点全部算作库收益。
+
+**169，JS 注释处理**。`scripts/harness-test-hygiene.mjs:71–323,875` 自己区分字符串、正则与除法、模板插值、行尾和块注释，`scripts/sync-harness-preloads.mjs:179–180` 也会使用。副本改为仓库已有 TypeScript 5.9.3 的语法树、前后注释范围，并保留换行和块注释分隔。341 个非 vendor 的工作区 JS 和脚本 MJS 剥离结果相同，测试卫生统计一致，`sync-harness-preloads.mjs --check` 通过。但 `extractLocalImports` 对 234 个工作区脚本交替取样 7 轮，中位 **164 → 1,014 ms**。这条路径单独运行也开始要求 TypeScript；不为少 228 行直接接受这笔开销。
+
+**167，门禁分词**。`scripts/check-arch-ratchets.mjs:60–108,918–1231` 的 `tokenizeJs` 同时服务测试源码读取计数、可变导出和导入后备检查，并非纯测试文件。试用 TypeScript 语法树提取再转为现有词元形态。341 个文件中，4 类消费结果未发现差异，门禁自测 19/19；但 **54 个文件的词元序列不同**，例如 `assets/harness/background-tasks.js:13` 的 JSDoc `@param` 被当成标识符，原版下一条是 `:17` 的 `export`。同一批文件预热后交替 5 轮，分词中位 **368 → 2,298 ms**。不把“本次没有新增违规”当成以后也能准确拦截，326 行仅为未通过等价性要求的试验数。
+
+### 保留的手写职责
+
+| 编号 | 对象 | 保留原因及不计入的部分 |
+| --- | --- | --- |
+| 173 | `scripts/harness-test-safety.mjs:1–19,836–957,1344` | 1,665 行中包含断言失败时的有界摘要、循环 DOM 或超长文本的内存保护和断言重载兼容；判等已经委托原生方法。未找到能直接接替失败路径保护的证据，不以通用断言库估算整文件收益。未触发高内存实验。 |
+| 174 | `scripts/harness-esm-loader.mjs:129–146`、`harness-test-infra.test.mjs:1133` | 已基于 Node 模块钩子。独立模块图、查询参数、并发全局栈、非逆序释放和释放后隔离是项目契约。普通函数替身不等价，478 行不计。 |
+| 175 | `scripts/harness-ui-state/fixtures.mjs:67–100,209–255`、`16-ws-binary-media-collapsed.case.mjs:2271`、`13-context-menu-live-store.case.mjs:4615–4694,4754–4775` | 8 个文件的 11 个 `FakeDate` 类共 81 行，不等于可删 81 行。记录待执行回调、时区覆写、手动推进、在事务提交前暂停、撤销授权前检查是否打开数据库，均有独立测试目的。通用时钟或内存数据库不能直接消除这些控制点；未做替换试验。 |
+| 176 | `crates/elves-core/src/http_client.rs:150–183,285–315`、`apps/elves/src-tauri/src/devtools_debug.rs:1736`、`crates/elves-harness/src/browser.rs:560–617` | 代理断言要看实际请求行是否含绝对 URL，另有分块响应与干净关连接前排空数据的验证。不能用高层对象重建请求行再验证自己。`resource_cache.rs:1167–1203` 与 `updates.rs:920–934` 的小型 HTTP 服务另有 gzip、顺序、长度和校验和场景，未验证净收益，不并入 171。 |
+| 177 | `scripts/claude-shared-history.test.py:19,231–237`、`apps/elves-android/app/src/test/java/com/junxin367/elves/BrowserStateMachineTest.java:10,771–780` 等 | Python 已有 `unittest.mock`，局部时钟驱动的是事件成本；Android 跟踪的三份 Java 测试有直接 `main` 入口和少量 `check` 助手。未证明引入整套框架后能保留原独立运行方式并显著减少自写逻辑。未重跑 Python 或 Android。 |
+
+### 测量口径
+
+- 按固定提交清点 `scripts/` 下 107 个 MJS、`apps/` 和 `crates/` 下 395 个 Rust 文件（含独立、内联及条件测试），另看 4 个 Python 测试和 3 个 Android Java 测试。以语法树和测试条件分词定位候选，再核对实际调用、特殊故障和可替换边界；不是逐行证明其余代码都没有替换空间。
+- 源码按正常 `rustfmt` / Biome 格式化后 `git diff --no-index --ignore-cr-at-eol --numstat` 统计；用同一原始 `apps/elves-management/package.json` 和 `package-lock.json` 分别试装，空白安装对照无差异，未改既有包版本。判断点是**涉及文件整体**的 JS `if`、三元、`case`、循环、`catch`，以及 Rust `if`、循环、`match` 分支计数，排除字符串和注释。不统计短路运算、第三方内部复杂度或推算人日。断言调用数按 JS `assert` 调用、Rust 直接断言宏计数，不能等同覆盖率。
+- 各行按独立试验去重汇总。直接测试与配套 CSS 工具四项（168、170–172）源码净减 570 行，判断点 **588 → 477**；若把静态门禁也计入，技术试算净减 1,124 行，判断点 **1,393 → 1,179**。后者包含不建议落地的实现，**不是建议执行的删除量**。只比较业务模拟代码时，不把 167、169 的 554 行混入。
+- Windows、Node `v22.23.4`、npm `10.9.9`。按 `.github/workflows/main-tests.yml:86` 的清单运行 `node --test --test-concurrency=8 --test-reporter=tap`，原版、全部前端试验版、撤回 DOM 和两项门禁试验后的优先加 CSS 版均 **1,571/1,571**；排序后的 `# Subtest:` 行 SHA-256 前 16 位均为 `8ce9ddecaa9458bc`。`cargo test --offline --locked -p elves-core --lib -- --test-threads=4` 在原版与最终 Axum 副本均为 **318/318**，临时协议探针另算。优先加 CSS 版还通过 `npm --prefix apps/elves-management run check` 与 `node scripts/check-arch-ratchets.mjs --quick`（14/14，未跑全量重复率门禁）。计时只代表所列局部操作，不将并发 CI 一次墙钟差当成性能收益。
+- 库接口核验依据：PostCSS 的 `parse` 和节点 API、`websockets/ws` 的外部 HTTP 服务示例、Axum 0.8.9 的 `serve` 与 `with_graceful_shutdown`、jsdom 的布局限制、TypeScript 的编译器 API 及本地 5.9.3 声明。评估阶段仅在隔离副本试装；实际接入范围和最终验证单列于「170–172 实际接入」。
+
+## 178–184：测试维护方式复核
+
+2026-12-15，Windows x64、Node `v22.23.4`、npm `10.9.9`。从 `git archive aab2f9e40334380031f34f5fa94d38707203ee53` 导出副本，叠加 170、172 的三份前端助手和两份 npm 清单作为对照。以下只统计其后的 P0 增量，不含并行工作区的 Rust 改动和临时故障注入。行号未标注原版的指本轮实施后。
+
+### 178–180 实施和反例
+
+| 编号 | 位置与问题 | 实施范围 | 同场景对照 |
+| --- | --- | --- | --- |
+| 178 | `scripts/harness-ui-state/module-fixture.mjs:151,176` 的 `boundaryLoader` 过去为缺失函数补空调用。`assets/harness/features/conversation/selection-state.js:40` 用返回值做加法，测试可在写入 `NaN` 时通过。 | 保留只导入不用的导出；实际调用未声明函数或构造器时报模块路径和名称。侧栏搜索、切会话按需使用真实模块；技能菜单、主题及新建会话声明所需依赖。`13-context-menu-live-store.case.mjs:4491` 检查连续位置 1、2，`20-theme-session-isolation-mobile.case.mjs:3066` 检查项目切换、跨实例模型版本与默认项重置。 | 6 个分片（02、03、05、07、13、20）两版均 **367/367**，用例名摘要 `29242bd3eb1eb941`。仅在隔离副本的 `pushState` / `replaceState` 前记录：18 次写入从 **16 次 NaN、2 次整数** 变为 **18 次非负安全整数**。另将真实 `conversationHistoryPosition` 的返回值改成 `undefined`，新版报 `NaN !== 1`。这是测试环境错误，不代表用户历史数据曾损坏。 |
+| 179 | `apps/elves-management/src/ManagementApp.tsx:264,282,321,453` 串行保存和版本推进缺少页面级验证。删除回执的 `revision.current` 更新，原有检查、构建和 1,571 项前端测试仍通过。 | `scripts/conversation-pane-dom.test.mjs:5340,5363,5378,5397` 从真实压缩页和代理页操作，检查串行提交、迟到回执不覆盖编辑、冲突保留草稿、结果未知时拦截重发、刷新恢复、已落盘但代理同步失败。`apps/elves-management/scripts/manager-fixture.jsx` 只控制 Tauri 命令返回与顺序，拒绝未声明命令。 | 同样移除版本更新，9 项管理器测试中恰有 **2 项失败**：连续保存、已落盘但同步失败后的第二个请求均为 `r1` 而非 `r2`。恢复更新后 **9/9**。不改保存逻辑，不读写用户真实配置。 |
+| 180 | 原 `19-scroll-install-focus-catalog.case.mjs:3073` 绑定 TSX 三元表达式；原 `conversation-pane-dom.test.mjs:5325,5661` 手拼两个管理器页面，缺失实际 CSS 层序。 | `scripts/conversation-pane-dom.test.mjs:59,5260` 使用管理器 Vite 配置在内存生成入口和资源，仅替换测试挂载入口。用真实 DOM、CSSOM、焦点、键盘、相邻提示及菜单淡出行为替换源码匹配，移除 `harness-test-hygiene.mjs` 两处样式直读豁免。保留 Harness 侧行为和样式检查。 | 颠倒 `initialized` 条件并互换两臂，旧测试误报，新版对应 Harness 用例和管理器 **9/9** 均通过。实际构建发现未分层 `.screen` 的 `grid` 压过 `components` 层的 `flex`，旧夹具未检出。`apps/elves-management/src/styles.css:672` 只让普通页应用网格。 |
+
+### 验收与成本
+
+- **修改**：按 TypeScript 语法树逐文件对照 `test()` 调用文本，直接改动 **14 条**，包括拆出管理器检查后保留的原 Harness 用例。共享助手及独立验证函数的修改不按调用方重复计数。
+- **删除**：`scripts/remote-access-primary-order.test.mjs` 原 `:247` 的 **1 条**未挂载组件源码顺序测试。实际远程入口顺序、键盘 Home/End 和状态同步两条仍执行。
+- **新增**：在已有 `scripts/conversation-pane-dom.test.mjs` 中加入 **9 条**管理器用例，其中保存与恢复 4 条，加载布局、提示、模态窗和菜单 5 条。复用现有隔离 Chromium，不增加独立测试文件或 CI 入口。临时计数和故障脚本不入库。
+- **浏览器**：首次加载及读取失败分别验证 1,200×800、800×600 与浅/深两主题下的纵向留白，顶部占比 0.36–0.44；重试进入正文后恢复网格。提示验证悬停延迟、键盘与指针、禁用/卸载、失焦和 Esc 分层关闭；菜单验证打开无动画、120 ms 退出中间帧及卸载。实测对象为管理器网页及模拟命令边界，不是原生 Tauri 进程。
+- **构建与依赖**：仅加开发依赖 `@testing-library/react` 16.3.3、`@testing-library/dom` 10.4.2。`npm ci --offline --ignore-scripts --no-audit --no-fund` 对照 217 包、接入后 228 包，锁文件新增 11 个包记录，已有包记录未变。两版 `npm --prefix apps/elves-management run build:manager` 都转换 1,628 个模块，正式 JS 均为 435,407 字节，SHA-256 都是 `ff9a34d985888b7b2ae5cfc8b80e887dd9aa6268d5ae6edaa831206f0a77a3b7`；CSS 194,512 → 194,549 字节，逐段核对仅 `.screen` 三条网格声明的适用条件变化。
+- **全量**：按 `.github/workflows/main-tests.yml:86` 的文件清单执行 `node --test --test-concurrency=8 --test-reporter=tap`，对照 **1,571/1,571**，最终版连续两次 **1,579/1,579**，均无跳过；排序 `# Subtest:` 行摘要 `8ce9ddecaa9458bc` → `c83c13188801e9dd`。主工作区另跑管理器 **9/9**。隔离副本的 `format:changed`、`check`（256 个资源、238 个 JS、TypeScript）、`dup:lock` **64/64**、`node scripts/check-arch-ratchets.mjs` **22/22**、`git diff --check` 通过，未调整门禁上限。
+- **波动记录**：中间版一次 1,575/1,579，保留的失败明细包括回执页就绪超时和子智能体页面加载超时，同版不改代码复跑 1,579/1,579。对照副本另一次 1,569/1,571，流式增量等待超时。场景并不相同，未证明同根因；不以重新运行通过认定超时已修复，未延长超时或跳过用例。
+
+### 181–184 仅评估
+
+| 编号 | 证据与范围 | 本轮边界 |
+| --- | --- | --- |
+| 181 | `scripts/claude-config-file.test.py` 4 条、`claude-shared-history.test.py` 112 个测试方法；Android 三份 Java `main` 调用 28、7、5 条。常规 Main/PR 工作流未找到这些入口，不能把 Android 构建和 lint 算作运行它们。 | Windows Python 3.12.1 的 4 条配置测试均在 `os.getuid()` 失败，未进入业务断言。后续分别核验 Linux 依赖和 JVM 独立入口，不在本轮改 CI。 |
+| 182 | `scripts/harness-ui-state/element.mjs:68,214` 新节点未挂载就标记连接，移除 `id` 属性后仍可按旧 ID 匹配。 | 连接、焦点、冒泡、布局等场景优先实际 DOM；不因这些差异整批替换状态测试的 `TestElement`。 |
+| 183 | 原 20 个分片 103,155 行，960 个顶层直接 `test()` 中 42 个至少 200 行，25 个在 100 行后才出现首个直接断言。`conversation-pane-parity-composer.test.mjs:14` 同一子测试跨多项输入行为。 | 按可独立失败的业务行为评估拆分，不以行数直接推断冗余；未批量重排。 |
+| 184 | 现有 ESM 隔离、断言内存保护、安全启动及 Rust 子进程时序测试均有专门职责。 | 本轮只在管理器用 React Testing Library 和已有浏览器；不整体引入 jsdom、Vitest、Playwright，不替换 Rust 测试框架或新增协议回放。 |
