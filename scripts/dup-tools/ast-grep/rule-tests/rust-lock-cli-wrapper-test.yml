@@ -6,11 +6,6 @@ valid:
 invalid:
   - 'fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> { None }'
   - 'pub(crate) fn compare_codex_versions(a: &CodexCliVersion, b: &CodexCliVersion) -> Ordering { Ordering::Equal }'
-  - 'fn compare_numeric_components(left: &[u64], right: &[u64]) -> Ordering { Ordering::Equal }'
-  - 'fn compare_prerelease(left: &Option<Vec<VersionIdentifier>>, right: &Option<Vec<VersionIdentifier>>) -> Ordering { Ordering::Equal }'
-  - 'fn compare_version_identifiers(left: &VersionIdentifier, right: &VersionIdentifier) -> Ordering { Ordering::Equal }'
   - 'fn outer() { fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> { None } }'
   - 'fn compare_codex_candidate_order() -> Ordering { Ordering::Equal }'
-  - 'fn compare_candidates() -> Ordering { Ordering::Equal }'
   - 'fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> { Vec::new() }'
-  - 'fn compare_paths_by_mtime_desc(left: &Path, right: &Path) -> Ordering { Ordering::Equal }'

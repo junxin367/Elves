@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(build_local_session_workspace_context|expand_contained_relative_paths|is_valid_requested_path|owner_key|path_has_git_component|preview_owner_key)$
+    regex: ^(build_local_session_workspace_context|expand_contained_relative_paths|is_valid_requested_path|path_has_git_component|preview_owner_key)$

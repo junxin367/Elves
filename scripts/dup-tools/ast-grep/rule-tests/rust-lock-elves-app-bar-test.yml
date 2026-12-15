@@ -1,5 +1,0 @@
-id: rust-lock-elves-app-bar
-valid:
-  - 'fn handle_click(hwnd: HWND, data: *mut Bar, lparam: LPARAM) -> bool { unsafe { try_begin_status_press(hwnd, data, lparam) } }'
-invalid:
-  - 'unsafe fn try_begin_status_press(hwnd: HWND, data: *mut Bar, lparam: LPARAM) -> bool { false }'

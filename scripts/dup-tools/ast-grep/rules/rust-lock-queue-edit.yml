@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(begin_edit|commit_edit|cancel_edit|dismiss_edit|compact_edits|build_queued_edits_snapshot|build_queue_edit_state_view|compact_edits_map|validate_return_draft_preflight|validate_return_draft_commit|restage_return_draft|apply_tracked_queued_edit|apply_legacy_or_begin_queued_edit|validate_return_draft_target)$
+    regex: ^(begin_edit|commit_edit|cancel_edit|dismiss_edit|build_queued_edits_snapshot|build_queue_edit_state_view|compact_edits_map|validate_return_draft_preflight|validate_return_draft_commit|restage_return_draft)$

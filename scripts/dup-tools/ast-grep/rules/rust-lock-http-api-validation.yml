@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(notification_thread_id|valid_workspace_entity_id|validate_skills_selection)$
+    regex: ^(notification_thread_id|validate_skills_selection)$

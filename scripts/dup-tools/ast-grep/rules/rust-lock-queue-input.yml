@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(apply_reorder_queued|build_queued_message_view|delivery_pending|empty_queue_snapshot|freeze_pending_message|freeze_pending_messages_and_edits|has_unconfirmed_message_state|image_attachments|image_source|inline_image_source|insert_index_for_anchors|operation_fingerprint|publish_queue_changed|queue_changed_event|recover_queue_after_restart|remote_queue_changed|reorder_visible_items|reposition_for_anchors|validate_draft)$
+    regex: ^(build_queued_message_view|empty_queue_snapshot|freeze_pending_message|freeze_pending_messages_and_edits|has_unconfirmed_message_state|image_source|inline_image_source|insert_index_for_anchors|operation_fingerprint|publish_queue_changed|queue_changed_event|recover_queue_after_restart|reorder_visible_items|reposition_for_anchors|validate_draft)$

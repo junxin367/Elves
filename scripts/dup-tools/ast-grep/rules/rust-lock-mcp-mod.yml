@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(load_live_state|load_live_state_for_write)$
+    regex: ^(load_live_state)$

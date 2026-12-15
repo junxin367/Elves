@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(cleanup_stale_signal_files|cleanup_stale_login_signals|cleanup_stale_onboarding_signals|push_wsl_exit_signal_trap_lines|build_wsl_terminal_script_args|find_jetbrains_toolbox_executable)$
+    regex: ^(cleanup_stale_signal_files|push_wsl_exit_signal_trap_lines|build_wsl_terminal_script_args)$

@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple|validInlineQuoteSelection|validOptionalInlineQuotes)$
+        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple|validOptionalInlineQuotes)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple|validInlineQuoteSelection|validOptionalInlineQuotes)$
+        regex: ^(matchesWorkspaceRelativeMentionPath|quoteRenderSignatureTuple|validOptionalInlineQuotes)$

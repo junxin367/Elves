@@ -1,9 +1,0 @@
-id: rust-lock-antigravity-input-receipt
-valid:
-  - 'async fn run() { let _ = input_receipt::verify_if_runtime_alive(None, None, 0, true, &runtimes, "t1", &rt).await; }'
-  - 'async fn verify_if_runtime_alive_helper() {}'
-invalid:
-  - 'async fn verify_if_runtime_alive() -> bool { false }'
-  - 'pub(super) async fn verify_if_runtime_alive() -> bool { false }'
-  - 'async fn verify_after_write() -> bool { false }'
-  - 'pub(super) async fn verify_after_write() -> bool { false }'

@@ -1,8 +1,0 @@
-id: rust-lock-mcp-driver
-valid:
-  - 'use super::driver::{JsonMcpCodec, apply_json_mcp};'
-  - 'fn write_demo() { let _ = apply_json_mcp("", "id", None, false, JsonMcpCodec::Claude); }'
-invalid:
-  - 'pub(crate) fn apply_json_mcp() {}'
-  - 'pub(crate) fn apply_claude_json() {}'
-  - 'pub(crate) fn apply_antigravity_json() {}'

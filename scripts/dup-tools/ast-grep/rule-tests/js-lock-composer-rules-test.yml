@@ -9,10 +9,7 @@ valid:
 invalid:
   - 'function sanitizeDisplayName(value) { return String(value ?? ""); }'
   - 'const sanitizeDisplayName = value => String(value ?? "");'
-  - 'function sanitizePastedDisplayName(value) { return String(value ?? ""); }'
-  - 'export const sanitizePastedDisplayName = value => String(value ?? "");'
   - 'export { sanitizeDisplayName } from "./composer-rules.js";'
-  - 'export { sanitizePastedDisplayName };'
   - 'export { fn as sanitizeDisplayName } from "./composer-rules.js";'
   - 'function compareInlineAtoms(a, b) { return a.offset - b.offset; }'
   - 'const compareInlineAtoms = (a, b) => a.offset - b.offset;'

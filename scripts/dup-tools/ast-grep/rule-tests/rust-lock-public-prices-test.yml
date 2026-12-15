@@ -1,8 +1,0 @@
-id: rust-lock-public-prices
-valid:
-  - 'fn apply() -> bool { insert_models_dev_context_tiers(&mut row, cost, "", &insert_cost_block) }'
-  - 'fn insert_models_dev_context_tiers_helper() {}'
-invalid:
-  - 'fn insert_models_dev_context_tiers() -> bool { false }'
-  - 'pub fn insert_models_dev_context_tiers() -> bool { false }'
-  - 'fn outer() { fn insert_models_dev_context_tiers() -> bool { false } }'

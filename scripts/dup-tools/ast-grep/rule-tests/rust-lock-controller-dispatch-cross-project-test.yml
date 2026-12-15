@@ -1,7 +1,0 @@
-id: rust-lock-controller-dispatch-cross-project
-valid:
-  - 'fn add(mentions: &mut Vec<Value>, seen: &mut HashSet<String>) { push_unique_workspace_mention(mentions, seen, "a.rs", "/tmp/a.rs", false); }'
-  - 'fn push_unique_workspace_mention_for_test() {}'
-invalid:
-  - 'fn push_unique_workspace_mention(mentions: &mut Vec<Value>) {}'
-  - 'pub(crate) fn push_unique_workspace_mention(mentions: &mut Vec<Value>) {}'

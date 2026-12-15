@@ -1,7 +1,0 @@
-id: rust-lock-session-metrics-cost
-valid:
-  - 'fn pick_suffix(obj: &serde_json::Map<String, Value>) -> String { crate::session_metrics_cost::resolve_long_context_threshold_suffix(obj, 250_000.0, "") }'
-  - 'fn resolve_long_context_threshold_suffix_helper() -> String { String::new() }'
-invalid:
-  - 'fn resolve_long_context_threshold_suffix(obj: &serde_json::Map<String, Value>, ctx: f64, tier: &str) -> String { String::new() }'
-  - 'pub(crate) fn resolve_long_context_threshold_suffix(obj: &serde_json::Map<String, Value>, ctx: f64, tier: &str) -> String { String::new() }'

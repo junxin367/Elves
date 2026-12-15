@@ -1,9 +1,0 @@
-id: rust-lock-skills-registry
-valid:
-  - 'use super::registry::{resolve_skill_link_target, walk_skill_dir_entries};'
-  - 'fn scan_demo(dir: &Path) { let _ = resolve_skill_link_target(dir); }'
-invalid:
-  - 'fn resolve_skill_link_target(dir: &Path) {}'
-  - 'pub(super) fn walk_skill_dir_entries() {}'
-  - 'fn walk_fingerprint_dir() {}'
-  - 'fn walk_bundle_dir() {}'

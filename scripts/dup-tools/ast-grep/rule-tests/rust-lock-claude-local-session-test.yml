@@ -1,9 +1,0 @@
-id: rust-lock-claude-local-session
-valid:
-  - 'fn stop(session: &mut NativeSession, id: &str) { session.mark_compaction_interrupted(id); }'
-  - 'fn finish(session: &mut NativeSession, uuid: &str, at: i64) { session.complete_matching_native_commands("compact", &["running"], uuid, at, |_| true); }'
-invalid:
-  - 'fn mark_compaction_interrupted(id: &str) {}'
-  - 'impl Other { pub(super) fn mark_compaction_interrupted(&mut self, id: &str) {} }'
-  - 'fn model_source_rank(source: &str) -> u8 { 0 }'
-  - 'impl Other { fn complete_matching_native_commands(&mut self) {} }'

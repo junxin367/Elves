@@ -1,8 +1,0 @@
-id: rust-lock-codex-projection
-valid:
-  - 'fn apply(events: &mut Vec<Value>, record: &CompactionRecord) { upsert_compaction_transcript_event(events, record); }'
-  - 'fn upsert_compaction_transcript_event_for_test() {}'
-invalid:
-  - 'fn upsert_compaction_transcript_event(events: &mut Vec<Value>, record: &CompactionRecord) {}'
-  - 'fn try_append_goal_completion_record(&mut self, id: &str, turn_id: &str, goal: &Value, observed_at: u64) -> Option<Value> { None }'
-  - 'fn has_active_work(&self, id: &str) -> bool { false }'

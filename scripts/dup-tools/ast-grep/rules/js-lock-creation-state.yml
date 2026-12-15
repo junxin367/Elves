@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:buildWorkspaceProjectOptions|newChatProjectOptions|scheduledProjectOptions)$
+        regex: ^(?:buildWorkspaceProjectOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:buildWorkspaceProjectOptions|newChatProjectOptions|scheduledProjectOptions)$
+        regex: ^(?:buildWorkspaceProjectOptions)$

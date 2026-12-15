@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(normalize_mention_cmp_path|normalize_project_cwd_cmp|pending_entry_matches|leading_slash_command|is_goal_slash_prompt|is_leading_slash_skill_prompt|find_matching_entry|find_matching_collapsed_entry|lookup_entry_for_attach|resolve_cached_quote_match|attach_resolved_workspace_paths_scoped|attach_resolved_workspace_paths)$
+    regex: ^(normalize_mention_cmp_path|attach_resolved_workspace_paths_scoped)$

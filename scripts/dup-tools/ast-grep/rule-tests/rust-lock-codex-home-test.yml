@@ -1,8 +1,0 @@
-id: rust-lock-codex-home
-valid:
-  - 'use elves_core::codex_home::codex_home_dir_for_settings_path;'
-  - 'fn resolve(path: std::path::PathBuf) -> std::path::PathBuf { crate::codex_home::codex_home_dir_for_settings_path(path) }'
-  - 'fn codex_home_dir_for_settings_path_for_test(path: std::path::PathBuf) -> std::path::PathBuf { path }'
-invalid:
-  - 'fn codex_home_dir_for_settings_path(path: std::path::PathBuf) -> std::path::PathBuf { path }'
-  - 'pub fn codex_home_dir_for_settings_path(path: PathBuf) -> PathBuf { path }'

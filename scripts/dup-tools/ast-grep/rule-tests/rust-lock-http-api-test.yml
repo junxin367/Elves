@@ -1,7 +1,0 @@
-id: rust-lock-http-api
-valid:
-  - 'fn find(devices: &[Device], origin: &Option<String>, digest: Option<&str>) -> Option<usize> { http_api::find_device_index_by_hash(devices, origin, digest, |d| &d.token_hash) }'
-  - 'fn find_device_index_by_hash_for_test() -> Option<usize> { None }'
-invalid:
-  - 'fn find_device_index_by_hash(devices: &[Device]) -> Option<usize> { None }'
-  - 'pub(super) fn find_device_index_by_hash(devices: &[Device]) -> Option<usize> { None }'

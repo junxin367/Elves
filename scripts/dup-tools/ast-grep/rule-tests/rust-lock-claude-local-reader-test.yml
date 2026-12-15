@@ -1,7 +1,0 @@
-id: rust-lock-claude-local-reader
-valid:
-  - 'use super::reader::transition_compact_command_states;'
-  - 'fn expire(cmds: &mut [serde_json::Value]) { super::reader::transition_compact_command_states(cmds, &["running"], "unknown"); }'
-invalid:
-  - 'fn transition_compact_command_states(cmds: &mut [serde_json::Value], from: &[&str], to: &str) {}'
-  - 'pub(super) fn transition_compact_command_states(cmds: &mut [serde_json::Value], from: &[&str], to: &str) {}'

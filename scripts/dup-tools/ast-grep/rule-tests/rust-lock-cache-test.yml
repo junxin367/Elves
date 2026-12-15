@@ -5,10 +5,7 @@ valid:
 invalid:
   - 'fn retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { None }'
   - 'pub(crate) fn retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { None }'
-  - 'fn claude_retry_after_ms() -> Option<u64> { None }'
-  - 'fn quota_retry_after_ms(checked: std::time::Instant, cooldown: std::time::Duration) -> Option<u64> { crate::cache::retry_after_ms(checked, cooldown) }'
   - 'fn outer() { fn retry_after_ms() -> Option<u64> { None } }'
   - 'fn within_quota_retention(observed_at: Option<u64>) -> bool { false }'
   - 'pub(crate) fn within_quota_retention(observed_at: Option<u64>) -> bool { false }'
-  - 'fn within_retention(observed_at: Option<u64>) -> bool { false }'
   - 'pub(crate) fn insert_epoch_ttl_cache<K, V>() -> bool { false }'

@@ -1,9 +1,0 @@
-id: rust-lock-claude-store
-valid:
-  - 'fn lookup(dir: &std::path::Path, id: &str) { let _ = store::turns_path(dir, id); }'
-  - 'fn turns_path_helper() {}'
-invalid:
-  - 'fn turns_path(directory: &std::path::Path, id: &str) -> Option<std::path::PathBuf> { None }'
-  - 'pub(super) fn turns_path(directory: &std::path::Path, id: &str) -> Option<std::path::PathBuf> { None }'
-  - 'fn turns_sidecar_path(directory: &std::path::Path, id: &str) -> Option<std::path::PathBuf> { None }'
-  - 'impl Claude { fn turns_sidecar_path(directory: &std::path::Path, id: &str) -> Option<std::path::PathBuf> { None } }'

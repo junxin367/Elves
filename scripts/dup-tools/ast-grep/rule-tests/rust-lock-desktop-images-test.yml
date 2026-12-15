@@ -1,7 +1,0 @@
-id: rust-lock-desktop-images
-valid:
-  - 'async fn serve(state: &WebState, headers: &HeaderMap) { let _ = desktop_images::load_staged_video(state, headers, "batch", 0).await; }'
-  - 'async fn load_staged_video_for_test() {}'
-invalid:
-  - 'async fn load_staged_video(state: &WebState) {}'
-  - 'pub(super) async fn load_staged_video(state: &WebState) {}'

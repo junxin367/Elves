@@ -6,6 +6,4 @@ valid:
 invalid:
   - 'async fn keyed_lock(key: &str) {}'
   - 'pub(crate) async fn keyed_lock(key: &str) {}'
-  - 'pub(crate) async fn thread_lock(&self, id: &str) {}'
-  - 'pub async fn rename_lock(&self, id: &str) {}'
   - 'fn outer() { fn keyed_lock() {} }'

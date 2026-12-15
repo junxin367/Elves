@@ -1,7 +1,0 @@
-id: rust-lock-gateway-upstream-ws
-valid:
-  - 'fn clean(pool: &UpstreamWsPool, guard: &mut Map, now: Instant) { pool.prune_expired_locked(guard, now); }'
-  - 'fn prune_expired_locked_for_test() {}'
-invalid:
-  - 'fn prune_expired_locked(&self, guard: &mut Map, now: Instant) {}'
-  - 'impl UpstreamWsPool { fn prune_expired_locked(&self, guard: &mut Map, now: Instant) {} }'

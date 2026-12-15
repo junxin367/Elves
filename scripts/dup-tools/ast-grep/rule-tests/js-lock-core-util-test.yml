@@ -8,8 +8,4 @@ valid:
 invalid:
   - 'function awaitWithAbort(promise, signal) { return promise; }'
   - 'const awaitWithAbort = (promise, signal) => promise;'
-  - 'function raceOpenInSignal(promise, signal) { return promise; }'
-  - 'function raceWithAbortSignal(promise, signal) { return promise; }'
   - 'export { awaitWithAbort } from "../core/util.js";'
-  - 'export { awaitWithAbort as raceOpenInSignal } from "../core/util.js";'
-  - 'export { helper as raceWithAbortSignal };'

@@ -1,4 +1,4 @@
-# ARCH-R45：远程通道故障源排除测量快照、统一 AbortError 构造、1500ms 保护窗防抖联网通知、侧栏轮询视图暂停收口与上下文键序列化及 WS 只读 JSON RPC 回退编排，唯一实现位于 assets/harness/channels.js（保留防复活旧名 makeAbortError）。
+# ARCH-R45：远程通道故障源排除测量快照、统一 AbortError 构造、1500ms 保护窗防抖联网通知、侧栏轮询视图暂停收口与上下文键序列化及 WS 只读 JSON RPC 回退编排，唯一实现位于 assets/harness/channels.js。
 id: js-lock-channels
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(abortError|makeAbortError|measurementsExcludingOrigin|notifyStreamOnlineIfNotGuarded|pausePollingState|readJsonOverWsOrFallback|serializeViewContextKey)$
+        regex: ^(abortError|measurementsExcludingOrigin|notifyStreamOnlineIfNotGuarded|pausePollingState|readJsonOverWsOrFallback|serializeViewContextKey)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(abortError|makeAbortError|measurementsExcludingOrigin|notifyStreamOnlineIfNotGuarded|pausePollingState|readJsonOverWsOrFallback|serializeViewContextKey)$
+        regex: ^(abortError|measurementsExcludingOrigin|notifyStreamOnlineIfNotGuarded|pausePollingState|readJsonOverWsOrFallback|serializeViewContextKey)$

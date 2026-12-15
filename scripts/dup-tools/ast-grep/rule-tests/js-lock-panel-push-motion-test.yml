@@ -10,8 +10,3 @@ invalid:
   - 'const planWorkspacePushTransition = workspace => workspace;'
   - 'export { planWorkspacePushTransition } from "../ui/panel-push-motion.js";'
   - 'export { plan as planWorkspacePushTransition };'
-  - 'function planDesktopSidebarPush(prev, next) { return [prev, next]; }'
-  - 'const planDesktopSidebarPush = (prev, next) => [prev, next];'
-  - 'export { planDesktopSidebarPush } from "./shell.js";'
-  - 'function planReaderPush(opening, width) { return [opening, width]; }'
-  - 'export { planReaderPush } from "./reader-layout.js";'

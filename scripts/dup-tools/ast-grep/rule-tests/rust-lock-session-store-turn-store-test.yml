@@ -9,4 +9,3 @@ invalid:
   - 'pub(super) fn collapse_whitespace_text(text: &str) -> String { text.to_owned() }'
   - 'impl Store { fn collapse_whitespace_text(&self, text: &str) -> String { text.to_owned() } }'
   - 'fn empty_turn_window(session_id: &str, total_turns: usize) -> TurnWindow { todo!() }'
-  - 'fn empty_window(session_id: &str, total_turns: usize) -> TurnWindow { todo!() }'

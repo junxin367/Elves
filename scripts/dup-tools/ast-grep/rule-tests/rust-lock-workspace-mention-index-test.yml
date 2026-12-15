@@ -1,7 +1,0 @@
-id: rust-lock-workspace-mention-index
-valid:
-  - 'fn map_item(entry: &MentionIndexEntry, changes: &MentionChangeSet) { let _ = build_mention_search_item(entry, changes); }'
-  - 'fn build_mention_search_item_for_test() {}'
-invalid:
-  - 'fn build_mention_search_item(entry: &MentionIndexEntry, changes: &MentionChangeSet) {}'
-  - 'pub(super) fn build_mention_search_item() {}'

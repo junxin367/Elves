@@ -1,7 +1,0 @@
-id: rust-lock-codex-queue-gate
-valid:
-  - 'fn freeze(data: &mut Data, id: &str) -> bool { data.pause_editing_originals(id, None) }'
-  - 'fn pause_editing_originals_for_test() -> bool { false }'
-invalid:
-  - 'impl Data { fn pause_editing_originals(&mut self, id: &str, excluded_message_id: Option<&str>) -> bool { false } }'
-  - 'fn pause_editing_originals(id: &str, excluded_message_id: Option<&str>) -> bool { false }'

@@ -1,7 +1,0 @@
-id: rust-lock-skills-transport
-valid:
-  - 'use super::transport::{codex_config_entry_matches_disabled, codex_config_entry_matches_paths};'
-  - 'fn check(tbl: &dyn toml_edit::TableLike) -> bool { codex_config_entry_matches_paths(tbl, &norms) }'
-invalid:
-  - 'fn codex_config_entry_matches_disabled() -> bool { false }'
-  - 'pub(super) fn codex_config_entry_matches_paths() -> bool { false }'

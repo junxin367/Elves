@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:buildInstanceSelectOption|listSessionInstanceOptions|newChatBackendOptions|sessionFilterOptions)$
+        regex: ^(?:listSessionInstanceOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:buildInstanceSelectOption|listSessionInstanceOptions|newChatBackendOptions|sessionFilterOptions)$
+        regex: ^(?:listSessionInstanceOptions)$

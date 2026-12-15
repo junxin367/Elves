@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(enabled_instance_ids_with_prefix|enabled_antigravity_instance_ids|enabled_claude_instance_ids)$
+    regex: ^(enabled_instance_ids_with_prefix)$

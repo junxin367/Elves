@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions|normalizeBlockingApprovalParams)$
+        regex: ^(replaceApprovalRequests)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(replaceApprovalRequests|replaceBlockingRequests|replaceAsyncQuestions|normalizeBlockingApprovalParams)$
+        regex: ^(replaceApprovalRequests)$

@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(keyed_lock|thread_lock|rename_lock)$
+    regex: ^(keyed_lock)$

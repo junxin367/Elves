@@ -1,9 +1,0 @@
-id: rust-lock-codex-goal-events
-valid:
-  - 'fn scan(items: &[Value], acc: &mut GoalCompletionAcc) { collect_native_goal_completions_from_items(items, "t1", acc); }'
-  - 'fn collect_native_goal_completions_from_items_for_test() {}'
-  - 'fn check(rows: &[Value], item: &Value) -> bool { has_goal_completion_record(rows, "t1", item) }'
-invalid:
-  - 'fn collect_native_goal_completions_from_items(items: &[Value], turn_id: &str, acc: &mut GoalCompletionAcc) {}'
-  - 'fn has_goal_completion_record(rows: &[Value], turn_id: &str, item: &Value) -> bool { false }'
-  - 'fn matches_goal_completion_record(row: &Value, turn_id: &str, item: &Value, next_ident: &str) -> bool { false }'

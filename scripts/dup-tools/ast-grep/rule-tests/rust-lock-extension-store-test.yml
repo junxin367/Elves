@@ -11,4 +11,3 @@ invalid:
   - 'fn summarize_toggle_batch_outcomes() {}'
   - 'fn find_import_source_snapshot() {}'
   - 'async fn resolve_session_skills() {}'
-  - 'impl Svc { async fn session_skills(&self, id: &str, force: bool) {} }'

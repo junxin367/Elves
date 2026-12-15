@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey|queueMessageIdentity)$
+        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|bumpStateTouchedVersions|visibleQueueMessageKey)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|queueSnapshotIsVersioned|bumpStateTouchedVersions|visibleQueueMessageKey|queueMessageIdentity)$
+        regex: ^(applyPaneQueueSnapshotOrReload|isVersionedQueueSnapshot|bumpStateTouchedVersions|visibleQueueMessageKey)$

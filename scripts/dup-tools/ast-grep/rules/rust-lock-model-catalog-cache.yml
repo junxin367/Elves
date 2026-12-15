@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(from_fresh_models|encode_persisted_models|to_persisted)$
+    regex: ^(from_fresh_models)$

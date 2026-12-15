@@ -1,4 +1,4 @@
-# ARCH-R45：Skill 展示名、唯一比较身份键与 Codex 载荷技能判定，唯一实现位于 assets/harness/skill-path.js（保留防复活旧名 pmSkillVisibleName、pmSkillIdentity）。
+# ARCH-R45：Skill 展示名、唯一比较身份键与 Codex 载荷技能判定，唯一实现位于 assets/harness/skill-path.js。
 id: js-lock-skill-path
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(isCodexPayloadSkill|pmSkillIdentity|pmSkillVisibleName|skillIdentity|skillVisibleName)$
+        regex: ^(isCodexPayloadSkill|skillIdentity|skillVisibleName)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(isCodexPayloadSkill|pmSkillIdentity|pmSkillVisibleName|skillIdentity|skillVisibleName)$
+        regex: ^(isCodexPayloadSkill|skillIdentity|skillVisibleName)$

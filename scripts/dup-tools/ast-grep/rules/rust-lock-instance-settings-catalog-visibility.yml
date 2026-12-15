@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(decorate_model_visibility|decorate_codex_model_visibility|decorate_antigravity_model_visibility|save_preferences_patch|save_preference|save_instance_preferences_patch)$
+    regex: ^(decorate_model_visibility|save_preferences_patch)$

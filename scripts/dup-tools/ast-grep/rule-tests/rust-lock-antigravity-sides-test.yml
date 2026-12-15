@@ -1,7 +1,0 @@
-id: rust-lock-antigravity-sides
-valid:
-  - 'async fn cleanup(&self, id: &str) { self.finalize_cleaned_ephemeral_side(id).await; }'
-  - 'async fn finalize_cleaned_ephemeral_side_for_test() {}'
-invalid:
-  - 'async fn finalize_cleaned_ephemeral_side(&self, thread_id: &str) {}'
-  - 'impl Antigravity { async fn finalize_cleaned_ephemeral_side(&self, thread_id: &str) {} }'

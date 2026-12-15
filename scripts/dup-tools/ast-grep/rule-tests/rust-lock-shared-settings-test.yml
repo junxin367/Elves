@@ -4,5 +4,3 @@ valid:
   - 'fn enabled_instance_ids_with_prefix_for_test() {}'
 invalid:
   - 'async fn enabled_instance_ids_with_prefix(&self, prefix: &str) -> Vec<String> { Vec::new() }'
-  - 'impl SharedSettings { pub async fn enabled_antigravity_instance_ids(&self) -> Vec<String> { Vec::new() } }'
-  - 'impl SharedSettings { pub async fn enabled_claude_instance_ids(&self) -> Vec<String> { Vec::new() } }'

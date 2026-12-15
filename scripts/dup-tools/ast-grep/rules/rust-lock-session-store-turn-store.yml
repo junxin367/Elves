@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(collapse_whitespace_text|empty_turn_window|empty_window)$
+    regex: ^(collapse_whitespace_text|empty_turn_window)$

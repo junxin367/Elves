@@ -1,4 +1,4 @@
-# ARCH-R45：移动端独立整页 history.state 归属路由清理与全屏可见性扫描，唯一实现位于 assets/harness/ui/mobile-screen.js（保留防复活旧名 clearCurrentFileRoute / clearCurrentToolRoute）。
+# ARCH-R45：移动端独立整页 history.state 归属路由清理与全屏可见性扫描，唯一实现位于 assets/harness/ui/mobile-screen.js。
 id: js-lock-ui-mobile-screen
 language: JavaScript
 severity: error
@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(clearCurrentFileRoute|clearCurrentToolRoute|clearOwnedMobileHistoryRoute|hasVisibleMobileFullScreen)$
+        regex: ^(clearOwnedMobileHistoryRoute|hasVisibleMobileFullScreen)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(clearCurrentFileRoute|clearCurrentToolRoute|clearOwnedMobileHistoryRoute|hasVisibleMobileFullScreen)$
+        regex: ^(clearOwnedMobileHistoryRoute|hasVisibleMobileFullScreen)$

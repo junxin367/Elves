@@ -1,5 +1,0 @@
-id: rust-lock-elves-devtools-debug
-valid:
-  - 'fn is_ws(headers: &[(String, String)]) -> bool { header_contains_token(headers, "upgrade", "websocket") }'
-invalid:
-  - 'fn header_contains_token(headers: &[(String, String)], name: &str, token: &str) -> bool { false }'

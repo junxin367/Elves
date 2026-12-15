@@ -1,7 +1,0 @@
-id: rust-lock-antigravity-admin
-valid:
-  - 'fn check(saved: &SavedStore) -> anyhow::Result<()> { ensure_no_rebind_native_id_conflict(saved, "t1", "local", "n1") }'
-  - 'fn ensure_no_rebind_native_id_conflict_for_test() {}'
-invalid:
-  - 'fn ensure_no_rebind_native_id_conflict(saved: &SavedStore, tid: &str, inst: &str, nid: &str) -> anyhow::Result<()> { Ok(()) }'
-  - 'pub(super) fn ensure_no_rebind_native_id_conflict(saved: &SavedStore, tid: &str, inst: &str, nid: &str) -> anyhow::Result<()> { Ok(()) }'

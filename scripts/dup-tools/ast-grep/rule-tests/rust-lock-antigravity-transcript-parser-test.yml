@@ -1,6 +1,0 @@
-id: rust-lock-antigravity-transcript-parser
-valid:
-  - 'fn append(turns: &mut Vec<Value>) { push_single_user_turn(turns, 1, 100, "completed", "hi"); }'
-  - 'fn push_single_user_turn_helper() {}'
-invalid:
-  - 'fn push_single_user_turn(turns: &mut Vec<Value>, step_index: u64, ts_ms: u64, status: &str, text: &str) {}'

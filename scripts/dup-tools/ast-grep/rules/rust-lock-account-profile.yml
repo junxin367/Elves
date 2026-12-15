@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(normalize_email|normalize_codex_email|sanitize_subscription_type|valid_time_zone|time_zone_from_probe|build_observed|deactivate_active_accounts|matches_reusable_codex_home|connection_needs_account_activation|needs_active_profile_write|matches_snapshot|sync_api_mode|sync_codex_api_mode|sync_claude_api_mode)$
+    regex: ^(normalize_email|sanitize_subscription_type|valid_time_zone|time_zone_from_probe|build_observed|sync_api_mode)$

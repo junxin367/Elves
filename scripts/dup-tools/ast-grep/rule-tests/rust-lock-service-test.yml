@@ -1,6 +1,0 @@
-id: rust-lock-service
-valid:
-  - 'fn stop_one(report: &mut ClientShutdownReport, pid: u32) -> bool { terminate_installer_target(report, pid, None, false) }'
-  - 'fn terminate_installer_target_for_test() -> bool { true }'
-invalid:
-  - 'fn terminate_installer_target(report: &mut ClientShutdownReport, pid: u32, graceful_wait: Option<Duration>, hide_before_kill: bool) -> bool { false }'

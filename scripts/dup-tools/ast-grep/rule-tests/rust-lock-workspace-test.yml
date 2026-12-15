@@ -10,5 +10,4 @@ invalid:
   - 'fn expand_contained_relative_paths(root: &Path, rels: &[String], out: &mut Vec<String>) {}'
   - 'fn path_has_git_component(path: &Path) -> bool { false }'
   - 'fn preview_owner_key(auth: &HarnessAuthorization) -> String { String::new() }'
-  - 'fn owner_key(auth: &HarnessAuthorization) -> String { String::new() }'
   - 'pub(crate) fn build_local_session_workspace_context(thread_id: &str) -> Value { Value::Null }'

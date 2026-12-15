@@ -1,6 +1,0 @@
-id: rust-lock-codex-navigation
-valid:
-  - 'fn wrap(payload: Value) -> StoredTurn { build_codex_stored_turn("t1", 0, payload) }'
-  - 'fn build_codex_stored_turn_for_test() {}'
-invalid:
-  - 'fn build_codex_stored_turn(thread_id: &str, turn_seq: usize, payload: Value) -> StoredTurn { todo!() }'

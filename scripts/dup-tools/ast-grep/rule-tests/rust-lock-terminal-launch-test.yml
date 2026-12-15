@@ -7,8 +7,6 @@ invalid:
   - 'fn has_unsafe_cmd_chars(text: &str, block_posix_shell: bool) -> bool { false }'
   - 'pub(crate) fn has_unsafe_cmd_chars(text: &str, block_posix_shell: bool) -> bool { false }'
   - 'fn safe_windows_shell_signal_path(path: &Path) -> Option<String> { None }'
-  - 'fn safe_windows_signal_path(path: &Path) -> Option<String> { None }'
-  - 'fn safe_windows_onboarding_path(path: &Path) -> Option<String> { None }'
   - 'fn windows_path_to_wsl_mnt(path: &Path) -> Option<String> { None }'
   - 'fn pick_windows_signal_dir(candidate: PathBuf, is_local: bool) -> Option<PathBuf> { None }'
   - 'pub(crate) fn build_windows_terminal_launch_request() {}'

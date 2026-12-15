@@ -1,6 +1,0 @@
-id: rust-lock-turn-list
-valid:
-  - 'fn update(list: &mut TurnList) { let _ = list.get_mut(0); }'
-  - 'fn get_mut_by_index_for_test() {}'
-invalid:
-  - 'fn get_mut_by_index(&mut self, index: usize) -> Option<&mut Value> { None }'

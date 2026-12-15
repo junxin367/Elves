@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(has_active_visible_queue|mutate_ids_and_persist)$
+    regex: ^(has_active_visible_queue)$

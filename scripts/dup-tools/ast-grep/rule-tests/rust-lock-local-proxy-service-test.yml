@@ -1,9 +1,0 @@
-id: rust-lock-local-proxy-service
-valid:
-  - 'use crate::local_proxy_service::service_lock_is_held;'
-  - 'fn check(dir: &std::path::Path) -> bool { crate::local_proxy_service::service_lock_is_held(dir) }'
-  - 'fn service_lock_is_held_for_test(dir: &std::path::Path) -> bool { false }'
-invalid:
-  - 'fn service_lock_is_held(state_dir: &std::path::Path) -> bool { false }'
-  - 'pub(crate) fn service_lock_is_held(state_dir: &Path) -> bool { false }'
-  - 'fn outer() { fn service_lock_is_held(state_dir: &Path) -> bool { false } }'

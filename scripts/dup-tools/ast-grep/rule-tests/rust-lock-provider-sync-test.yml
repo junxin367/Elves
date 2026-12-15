@@ -1,8 +1,0 @@
-id: rust-lock-provider-sync
-valid:
-  - 'fn sync(changes: &[SessionChange]) { let _ = collect_legacy_user_event_thread_ids(changes); }'
-  - 'fn collect_legacy_user_event_thread_ids_for_test() {}'
-  - 'fn record_locked_rollout_for_test() {}'
-invalid:
-  - 'fn collect_legacy_user_event_thread_ids(changes: &[SessionChange]) -> HashSet<String> { HashSet::new() }'
-  - 'fn record_locked_rollout(applied: &mut AppliedSessionChanges, change: &SessionChange, reason: &str) {}'

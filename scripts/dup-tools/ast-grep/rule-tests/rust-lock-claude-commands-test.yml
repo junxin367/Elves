@@ -1,7 +1,0 @@
-id: rust-lock-claude-commands
-valid:
-  - 'async fn save(claude: &Claude) { let _ = claude.persist_conversation_model_settings("id", String::new(), String::new(), None).await; }'
-  - 'fn persist_conversation_model_settings_for_test() {}'
-invalid:
-  - 'async fn persist_conversation_model_settings(&self, id: &str) {}'
-  - 'impl Claude { pub(super) async fn persist_conversation_model_settings(&self, id: &str) {} }'

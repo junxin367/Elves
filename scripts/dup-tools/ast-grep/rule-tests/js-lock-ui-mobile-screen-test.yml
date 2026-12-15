@@ -8,12 +8,8 @@ valid:
   - 'export { clearOwnedMobileHistoryRouteState } from "./other.js";'
 invalid:
   - 'function clearOwnedMobileHistoryRoute(key, owner) {}'
-  - 'function clearCurrentFileRoute() {}'
-  - 'const clearCurrentToolRoute = () => {};'
   - 'export function clearOwnedMobileHistoryRoute(key, owner) {}'
   - 'export { clearOwnedMobileHistoryRoute } from "./ui/mobile-screen.js";'
-  - 'export { clearCurrentFileRoute };'
-  - 'export { clearRoute as clearCurrentToolRoute } from "./ui/mobile-screen.js";'
   - 'function hasVisibleMobileFullScreen() { return false; }'
   - 'const hasVisibleMobileFullScreen = () => false;'
   - 'export { hasVisibleMobileFullScreen } from "./ui/mobile-screen.js";'

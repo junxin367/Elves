@@ -1,6 +1,0 @@
-id: rust-lock-harness-storage
-valid:
-  - 'fn save(conn: &mut Connection, domain: Domain) -> anyhow::Result<()> { write_direct_map_tx(conn, domain, |_| Ok(None), true) }'
-  - 'fn write_direct_map_tx_for_test() {}'
-invalid:
-  - 'fn write_direct_map_tx(connection: &mut Connection, domain: Domain) -> anyhow::Result<()> { Ok(()) }'

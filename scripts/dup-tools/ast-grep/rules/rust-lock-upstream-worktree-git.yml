@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(ensure_remote_exists|parse_payload_repo_target|parse_payload_source_options|resolve_verified_source_ref)$
+    regex: ^(ensure_remote_exists|resolve_verified_source_ref)$

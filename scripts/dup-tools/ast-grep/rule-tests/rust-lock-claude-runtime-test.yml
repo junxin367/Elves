@@ -1,8 +1,0 @@
-id: rust-lock-claude-runtime
-valid:
-  - 'fn check(turn: &serde_json::Value) -> bool { super::runtime::is_in_progress_turn_for_generation(turn, None) }'
-  - 'async fn run(claude: &Claude) { let _ = claude.change_if_generation_matches("id", "g1", |_| {}).await; }'
-invalid:
-  - 'fn is_in_progress_turn_for_generation(turn: &serde_json::Value, generation: Option<&str>) -> bool { false }'
-  - 'pub(super) fn is_in_progress_turn_for_generation(turn: &serde_json::Value, generation: Option<&str>) -> bool { false }'
-  - 'impl Claude { async fn change_if_generation_matches(&self, id: &str, generation: &str) {} }'

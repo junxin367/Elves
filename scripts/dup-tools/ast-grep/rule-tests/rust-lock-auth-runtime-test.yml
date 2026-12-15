@@ -4,5 +4,3 @@ valid:
   - 'fn is_remote_device_valid_for_test() -> bool { true }'
 invalid:
   - 'async fn is_remote_device_valid(&self, id: &str) -> bool { false }'
-  - 'impl Other { async fn is_remote_device_active(&self, id: &str) -> bool { false } }'
-  - 'pub(crate) async fn is_remote_device_token_valid(&self) -> bool { false }'

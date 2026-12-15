@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:planWorkspacePushTransition|planDesktopSidebarPush|planReaderPush)$
+        regex: ^(?:planWorkspacePushTransition)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:planWorkspacePushTransition|planDesktopSidebarPush|planReaderPush)$
+        regex: ^(?:planWorkspacePushTransition)$

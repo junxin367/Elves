@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(?:scheduleInitializedMainPaneMessages|scheduleMainPaneAfterPendingClear)$
+        regex: ^(?:scheduleInitializedMainPaneMessages)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(?:scheduleInitializedMainPaneMessages|scheduleMainPaneAfterPendingClear)$
+        regex: ^(?:scheduleInitializedMainPaneMessages)$

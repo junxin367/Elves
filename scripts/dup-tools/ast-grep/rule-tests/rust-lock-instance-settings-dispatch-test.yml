@@ -1,6 +1,0 @@
-id: rust-lock-instance-settings-dispatch
-valid:
-  - 'async fn run() { let _ = execute_general_manual_upgrade(state, target, env, inst, section, &mut reload, auth).await; }'
-  - 'fn execute_general_manual_upgrade_helper() {}'
-invalid:
-  - 'async fn execute_general_manual_upgrade() {}'

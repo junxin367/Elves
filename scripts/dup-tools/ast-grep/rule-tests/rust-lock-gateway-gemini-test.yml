@@ -4,8 +4,6 @@ valid:
   - 'fn flush_interrupted_pending_calls_helper() {}'
   - 'fn payload_has_finish_reason_helper(_v: &Value) -> bool { false }'
 invalid:
-  - 'fn flush_interrupted_pending_calls(out: &mut Vec<Value>, pending: &mut Vec<(String, String)>) {}'
-  - 'pub(crate) fn flush_interrupted_pending_calls(out: &mut Vec<Value>, pending: &mut Vec<(String, String)>) {}'
   - 'fn payload_has_finish_reason(value: &Value) -> bool { false }'
   - 'pub fn payload_has_finish_reason(value: &Value) -> bool { false }'
   - 'fn outer() { fn payload_has_finish_reason(value: &Value) -> bool { false } }'

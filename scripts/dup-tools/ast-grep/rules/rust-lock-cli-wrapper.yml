@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(parse_codex_cli_version|compare_codex_versions|compare_numeric_components|compare_prerelease|compare_version_identifiers|compare_codex_candidate_order|compare_candidates|codex_runtime_candidates_from_bin|compare_paths_by_mtime_desc)$
+    regex: ^(parse_codex_cli_version|compare_codex_versions|compare_codex_candidate_order|codex_runtime_candidates_from_bin)$

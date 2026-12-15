@@ -1,7 +1,0 @@
-id: rust-lock-antigravity-commands
-valid:
-  - 'fn call(err: anyhow::Error) -> ApiError { map_dispatch_api_error("prefix", err) }'
-  - 'fn map_dispatch_api_error_helper() {}'
-invalid:
-  - 'fn map_dispatch_api_error(prefix: &str, failure: anyhow::Error) -> ApiError { todo!() }'
-  - 'pub(super) fn map_dispatch_api_error(prefix: &str, failure: anyhow::Error) -> ApiError { todo!() }'

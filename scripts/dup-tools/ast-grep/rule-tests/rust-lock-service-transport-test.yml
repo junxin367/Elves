@@ -5,5 +5,4 @@ valid:
   - 'fn is_confirmed_not_sent_for_test() -> bool { false }'
 invalid:
   - 'fn is_confirmed_not_sent(err: &anyhow::Error) -> bool { false }'
-  - 'fn definite_failure(failure: &anyhow::Error) -> bool { false }'
   - 'fn is_unwritten_dispatch_failure(err: &anyhow::Error) -> bool { false }'

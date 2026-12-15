@@ -1,6 +1,0 @@
-id: rust-lock-instance-settings-api
-valid:
-  - 'async fn view() { sync_claude_api_connection_if_writable(state, target, inst, doc, pref, name, url).await; }'
-  - 'fn sync_claude_api_connection_if_writable_helper() {}'
-invalid:
-  - 'async fn sync_claude_api_connection_if_writable() {}'

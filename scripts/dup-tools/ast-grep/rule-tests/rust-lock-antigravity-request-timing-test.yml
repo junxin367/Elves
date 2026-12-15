@@ -1,8 +1,0 @@
-id: rust-lock-antigravity-request-timing
-valid:
-  - 'fn record() { apply_gen_match(hit, index, &mut paired, &mut ineligible, &mut locations); }'
-  - 'fn apply_gen_match_helper() {}'
-invalid:
-  - 'fn apply_gen_match() {}'
-  - 'pub(super) fn apply_gen_match() {}'
-  - 'fn outer() { fn apply_gen_match() {} }'

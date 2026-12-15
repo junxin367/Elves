@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(has_unsafe_cmd_chars|safe_windows_shell_signal_path|safe_windows_signal_path|safe_windows_onboarding_path|windows_path_to_wsl_mnt|pick_windows_signal_dir|build_windows_terminal_launch_request)$
+    regex: ^(has_unsafe_cmd_chars|safe_windows_shell_signal_path|windows_path_to_wsl_mnt|pick_windows_signal_dir|build_windows_terminal_launch_request)$

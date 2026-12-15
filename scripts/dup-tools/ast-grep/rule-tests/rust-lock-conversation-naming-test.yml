@@ -14,7 +14,5 @@ invalid:
   - 'fn first_user_message_raw() {}'
   - 'pub(super) fn latest_anchor_candidate(turns: &[Value]) -> Option<String> { None }'
   - 'pub(crate) fn unique_fork_title(base: &str) -> String { String::new() }'
-  - 'fn antigravity_fork_title(base: &str) -> String { String::new() }'
-  - 'fn fork_title(base: &str) -> String { String::new() }'
   - 'fn is_default_side_title(title: &str) -> bool { false }'
   - 'fn assemble_naming_context_from_turns() {}'

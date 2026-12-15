@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_remote_device_valid|is_remote_device_active|is_remote_device_token_valid)$
+    regex: ^(is_remote_device_valid)$

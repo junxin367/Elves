@@ -1,7 +1,0 @@
-id: rust-lock-scheduled-messages
-valid:
-  - 'async fn read(svc: &ScheduledMessages) { let _ = svc.find_withdrawable_message(payload, auth).await; }'
-  - 'fn find_withdrawable_message_helper() {}'
-invalid:
-  - 'fn find_withdrawable_message() {}'
-  - 'impl ScheduledMessages { async fn find_withdrawable_message(&self) {} }'

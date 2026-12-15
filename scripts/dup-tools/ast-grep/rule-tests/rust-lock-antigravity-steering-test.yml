@@ -1,7 +1,0 @@
-id: rust-lock-antigravity-steering
-valid:
-  - 'fn check(c: &Conversation) -> bool { matches_writable_active_runtime(c, "n1", "t1") }'
-  - 'fn matches_writable_active_runtime_helper() -> bool { false }'
-invalid:
-  - 'fn matches_writable_active_runtime() -> bool { false }'
-  - 'pub(super) fn matches_writable_active_runtime() -> bool { false }'

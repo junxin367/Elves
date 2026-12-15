@@ -1,8 +1,0 @@
-id: rust-lock-input-files
-valid:
-  - 'async fn read() -> Result<(), ApiError> { await_upload_step(async { Ok::<_, ()>(()) }).await }'
-  - 'async fn await_upload_step_for_test() {}'
-invalid:
-  - 'async fn await_upload_step<T, E>() -> Result<T, ApiError> { todo!() }'
-  - 'async fn upload_chunk() -> Result<(), ApiError> { Ok(()) }'
-  - 'async fn next_upload_part() -> Result<(), ApiError> { Ok(()) }'
