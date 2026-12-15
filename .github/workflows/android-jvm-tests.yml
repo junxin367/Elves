@@ -1,0 +1,28 @@
+name: Android JVM tests
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  jvm:
+    name: Android JVM 回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+      # 每个 main 独立执行；一套失败仍运行其余套件，最终由 Gradle 返回失败。
+      - name: 运行 JVM 测试
+        working-directory: apps/elves-android
+        run: bash gradlew :app:runJvmTests --continue

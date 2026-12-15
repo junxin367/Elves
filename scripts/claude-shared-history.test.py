@@ -644,7 +644,10 @@ class SharedQueueHistoryTests(unittest.TestCase):
         self.assertTrue(rows["q"]["nativeEditable"])
         self.assertEqual(rows["s1"]["nativeLocalCommand"]["name"], "/skills")
         self.assertEqual(rows["s2"]["nativeLocalOutput"]["text"], "No changes")
-        self.assertNotIn("s3", rows, "模型命令另有专门展示")
+        # system/local_command 不是用户行的设置记录，保留命令事件但不允许作为用户消息编辑。
+        self.assertEqual(rows["s3"]["nativeLocalCommand"], {"name": "/model", "args": "opus"})
+        self.assertNotIn("nativeSettingCommand", rows["s3"])
+        self.assertFalse(rows["s3"]["nativeEditable"])
         self.assertEqual(rows["s4"]["nativeSystemNotice"], {"kind": "awaySummary", "text": "正在修复渲染。"})
         self.assertNotIn("s5", rows, "无输出、未阻止的 Stop Hook 汇总不展示")
         self.assertEqual(rows["s6"]["nativeSystemNotice"],
@@ -2044,6 +2047,7 @@ class SessionHoldersTests(unittest.TestCase):
                 "print(child.pid, flush=True)\n"
                 "time.sleep(30)\n", encoding="utf-8")
             process = subprocess.Popen([sys.executable, str(host), "--serve"], stdout=subprocess.PIPE, text=True)
+            child = None
             try:
                 child = int(process.stdout.readline())
                 self.register(root, child, entrypoint="sdk-cli")
@@ -2055,8 +2059,10 @@ class SessionHoldersTests(unittest.TestCase):
             finally:
                 process.kill()
                 process.wait()
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(child, 9)
+                process.stdout.close()
+                if child is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(child, 9)
 
     def test_discovery_reports_holders_without_starting_anything(self):
         with tempfile.TemporaryDirectory() as root:
@@ -2385,19 +2391,29 @@ class SdkHostConnectionTests(unittest.TestCase):
                 host.observe({"type": "stream_event", "event": ev, **fields})
         self.assertFalse(host.generation_timings)
 
+    def attach_cli(self, host, command, *, ready=False):
+        cli = host.cli = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # addCleanup 按逆序执行；断言中途失败也要先终止并回收子进程，再关管道。
+        self.addCleanup(cli.stdout.close)
+        self.addCleanup(cli.stdin.close)
+        self.addCleanup(cli.wait)
+        self.addCleanup(cli.kill)
+        if ready:
+            self.assertEqual(cli.stdout.readline().strip(), b"ready")
+        server, client = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(client.close)
+        host.attach(server)
+        reader = client.makefile("rb")
+        self.addCleanup(reader.close)
+        self.assertEqual(json.loads(reader.readline())["type"], "host_hello")
+        return server, client, reader
+
     def test_a_silent_harness_is_not_dropped_by_a_read_timeout(self):
         scope = self.load_host()
         scope["CLIENT_SEND_TIMEOUT"] = 0.3
         host = scope["Host"]("00000000-0000-4000-8000-000000000000", {})
         # cat 充当 CLI：写入的内容原样回显，足以证明连接在沉默之后仍然双向可用。
-        host.cli = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        server, client = socket.socketpair(socket.AF_UNIX)
-        self.addCleanup(client.close)
-        self.addCleanup(host.cli.wait)
-        self.addCleanup(host.cli.kill)
-        host.attach(server)
-        reader = client.makefile("rb")
-        self.assertEqual(json.loads(reader.readline())["type"], "host_hello")
+        server, client, _ = self.attach_cli(host, ["cat"])
         # 读取方向不能有超时；旧实现 settimeout(60) 会在 Harness 沉默 60 秒后丢掉连接。
         self.assertIsNone(server.gettimeout())
         sending = server.getsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, 16)
@@ -2422,15 +2438,7 @@ class SdkHostConnectionTests(unittest.TestCase):
                     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                     "print('ready', flush=True)\n"
                     "time.sleep(60)\n")
-        host.cli = subprocess.Popen([sys.executable, "-c", stubborn], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.addCleanup(host.cli.wait)
-        self.addCleanup(host.cli.kill)
-        self.assertEqual(host.cli.stdout.readline().strip(), b"ready")
-        server, client = socket.socketpair(socket.AF_UNIX)
-        self.addCleanup(client.close)
-        host.attach(server)
-        reader = client.makefile("rb")
-        self.assertEqual(json.loads(reader.readline())["type"], "host_hello")
+        _, client, reader = self.attach_cli(host, [sys.executable, "-c", stubborn], ready=True)
         supervisor = threading.Thread(target=host.supervise, daemon=True)
         supervisor.start()
 
@@ -2452,15 +2460,7 @@ class SdkHostConnectionTests(unittest.TestCase):
         host = scope["Host"]("00000000-0000-4000-8000-000000000001", {})
         # 标准输入关闭后再收尾 0.8 秒才退出的 CLI。
         slow = "import sys, time\nprint('ready', flush=True)\nsys.stdin.read()\ntime.sleep(0.8)\n"
-        host.cli = subprocess.Popen([sys.executable, "-c", slow], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.addCleanup(host.cli.wait)
-        self.addCleanup(host.cli.kill)
-        self.assertEqual(host.cli.stdout.readline().strip(), b"ready")
-        server, client = socket.socketpair(socket.AF_UNIX)
-        self.addCleanup(client.close)
-        host.attach(server)
-        reader = client.makefile("rb")
-        self.assertEqual(json.loads(reader.readline())["type"], "host_hello")
+        _, client, reader = self.attach_cli(host, [sys.executable, "-c", slow], ready=True)
         supervisor = threading.Thread(target=host.supervise, daemon=True)
         supervisor.start()
 

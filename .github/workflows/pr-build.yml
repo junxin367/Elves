@@ -199,4 +199,16 @@ jobs:
         run: python3 -I -B scripts/session-deletion.test.py
 
       - name: WSL 会话发现脚本测试
+        if: ${{ !cancelled() }}
         run: python3 -I -B scripts/agy-discovery.test.py
+
+      - name: Claude 配置文件测试
+        if: ${{ !cancelled() }}
+        run: python3 -I -B scripts/claude-config-file.test.py
+
+      - name: Claude 会话历史与进程测试
+        if: ${{ !cancelled() }}
+        run: python3 -I -B scripts/claude-shared-history.test.py
+
+  android-jvm-tests:
+    uses: ./.github/workflows/android-jvm-tests.yml

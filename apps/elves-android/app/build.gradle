@@ -265,3 +265,16 @@ dependencies {
     implementation "androidx.webkit:webkit:1.17.1"
     implementation "com.squareup.okhttp3:okhttp:4.12.0"
 }
+
+// 三套 JVM 回归通过 main 运行，不会被 JUnit 自动发现。复用调试单测的真实类路径，不打包 APK。
+def jvmSuites = ["BrowserStateMachineTest", "HeifImagePolicyTest", "WebViewVersionPolicyTest"].collect { suite ->
+    tasks.register("run${suite}", JavaExec) {
+        group = "verification"
+        mainClass = "com.junxin367.elves.${suite}"
+        classpath = tasks.named("testDebugUnitTest", Test).get().classpath
+    }
+}
+tasks.register("runJvmTests") {
+    group = "verification"
+    dependsOn jvmSuites
+}
