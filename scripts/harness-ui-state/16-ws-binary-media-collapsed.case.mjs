@@ -681,7 +681,7 @@ async function verifyStage1DualChannelAndReadOverWs(channelsMod, gzipSync) {
   );
 }
 
-test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 严格保序、次通道边界、api.js 扩展路由与视频全屏源释放", async () => {
+test("WebSocket：二进制 gzip 解码和解压限制、FIFO 顺序与次通道边界", async () => {
   const { gzipSync } = await import("node:zlib");
   const channelsMod = await import(`../../assets/harness/channels.js?stage1=${Date.now()}`);
 
@@ -868,11 +868,13 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
     },
     { globals: { location: { pathname: "/" } } },
   );
+});
 
-  // 6) file-preview.js 真实 mountMedia 状态机验证
-  await verifyFilePreviewVideoRelease();
+test("文件预览：视频全屏退出时释放源", verifyFilePreviewVideoRelease);
 
-  // 7) 双通道策略对齐回归 + shell.js / session-files.js / changes-store.js Read-Over-WS 接线
+test("WebSocket：双通道策略和工作区各读取入口接线", async () => {
+  const { gzipSync } = await import("node:zlib");
+  const channelsMod = await import(`../../assets/harness/channels.js?stage1=${Date.now()}`);
   await verifyStage1DualChannelAndReadOverWs(channelsMod, gzipSync);
 });
 
@@ -936,6 +938,7 @@ function verifyMermaidTriggerBehavior(createMarkdownRenderer, validUtf8Url) {
     });
 
     const root = dom.makeEl("div", "messages");
+    dom.document.body.append(root);
     const block = dom.makeEl("div", "code-block mermaid-block");
     const header = dom.makeEl("div", "code-header");
     header.append(dom.makeEl("span", "", "mermaid"), dom.makeEl("button", "copy-code"));
@@ -1228,14 +1231,13 @@ async function verifyMermaidSharedPreviewIntegration(validUtf8Url, safeInlineIma
   }
 }
 
-test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发器交互、主题换图与共享预览容器互斥", async () => {
-  const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../../assets/harness/attachments.js");
-  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
+const validFlowchartSvg =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
+const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
 
+test("Mermaid：只允许安全的内联 SVG 图像", async () => {
+  const { safeInlineImageSource } = await import("../../assets/harness/attachments.js");
   // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
-  const validFlowchartSvg =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
-  const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
   assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
   assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
 
@@ -1291,8 +1293,10 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   } finally {
     globalThis.DOMParser = origDOMParser;
   }
+});
 
-  // 1.5) closeActiveMediaPreviews 按 [open] 关闭所有在途预览，不被滞留的已关闭旧节点遮蔽
+test("媒体预览：关闭所有打开的预览，不重复关闭旧节点", async () => {
+  const { closeActiveMediaPreviews } = await import("../../assets/harness/attachments.js");
   const origDocForClose = globalThis.document;
   try {
     const mkDlg = (id, open) => ({
@@ -1322,13 +1326,19 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
   } finally {
     globalThis.document = origDocForClose;
   }
+});
 
-  // 2) renderMermaidBlocks 触发器交互与源码/图表切换
+test("Mermaid：触发器交互、主题换图和源码切换", async () => {
+  const { createMarkdownRenderer } = await import("../../assets/harness/markdown-renderer.js");
   verifyMermaidTriggerBehavior(createMarkdownRenderer, validUtf8Url);
+});
 
-  // 3) attachments.js、media-state.js、session-files.js、workspace-preview.js 共享预览集成
+test("Mermaid：共享媒体预览容器互斥", async () => {
+  const { safeInlineImageSource } = await import("../../assets/harness/attachments.js");
   await verifyMermaidSharedPreviewIntegration(validUtf8Url, safeInlineImageSource);
+});
 
+test("Mermaid：触发器与共享预览容器的样式", () => {
   const sheet = loadHarnessCss();
   assert.equal(
     sheet.hasDeclaration(".mermaid-diagram-trigger", "cursor", "zoom-in", { media: null }),
@@ -1908,7 +1918,7 @@ async function verifyPreviewViewportAndClaudeInterruption() {
   }
 }
 
-test("会话正文清理非必要浏览器默认 hover（title），保留 aria-label 与有信息增量的路径/图标提示", async () => {
+function createMessageHoverFixture() {
   const makeNode = (tag, className = "", text = "") => createAttrTestNode(tag, className, text);
   const button = (text, label, action, className = "") => {
     const n = makeNode("button", className, text);
@@ -1921,7 +1931,10 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   const fakeDoc = { createElement: tag => makeNode(tag), createTextNode: text => ({ textContent: String(text) }), hidden: false };
   const icon = name => makeNode("span", `ui-icon icon-${name}`);
   const auditMocks = createHoverAuditMocks(makeNode, button, icon);
-
+  return { makeNode, fakeDoc, icon, auditMocks };
+}
+test("正文悬停：过程行、消息操作和历史记录保留无障碍说明并避免重复提示", async () => {
+  const { makeNode, fakeDoc, auditMocks } = createMessageHoverFixture();
   // 1-4) 真实加载 activity-state / activity / items / history-state / question-reply
   await withHarnessMocks(
     auditMocks.core,
@@ -1973,7 +1986,10 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     },
     { globals: { document: fakeDoc, HTMLDetailsElement: function HTMLDetailsElement() {} } },
   );
+});
 
+test("正文悬停：展开输出、编辑、重试与文件卡片保留无障碍说明并避免重复提示", async () => {
+  const { makeNode, fakeDoc, auditMocks } = createMessageHoverFixture();
   // 5-6) 折叠区“显示更多输出”、行内消息编辑器“取消/发送”、历史错误“重试”及已编辑文件卡片
   await withHarnessMocks(
     auditMocks.editor,
@@ -2036,7 +2052,10 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     },
     { globals: { document: fakeDoc, requestAnimationFrame: fn => (fn(), 1) } },
   );
+});
 
+test("正文悬停：视频和文件附件保留无障碍说明并避免重复提示", async () => {
+  const { makeNode, fakeDoc } = createMessageHoverFixture();
   // 7) 视频卡片与正文文件附件胶囊
   const attachments = await import("../../assets/harness/attachments.js");
   const videoId = "a".repeat(64);
@@ -2091,7 +2110,10 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   } finally {
     globalThis.document = origDocument;
   }
+});
 
+test("正文悬停：图片链接、技能和图像预览保留无障碍说明并避免重复提示", async () => {
+  const { makeNode, fakeDoc, auditMocks } = createMessageHoverFixture();
   // 8) 正文图片链接、正文 Skill 胶囊、已查看图像卡片与预览视口边界
   await withHarnessMocks(
     auditMocks.media,
@@ -2122,8 +2144,12 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
     },
     { globals: { document: fakeDoc } },
   );
-  await verifyPreviewViewportAndClaudeInterruption();
+});
 
+test("媒体预览视口适配与 Claude 中断状态", verifyPreviewViewportAndClaudeInterruption);
+
+test("正文悬停：文件引用与消息动作保留无障碍说明并避免重复提示", async () => {
+  const { makeNode, fakeDoc, icon } = createMessageHoverFixture();
   // 9) 正文文件引用链接、压缩 ⓘ 按钮与消息底栏纯图标按钮/时间戳仍按规范保留 title
   const mdRenderer = await createTestMarkdown();
   assert.match(
@@ -2169,17 +2195,13 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
   // DOM 行为与边界：验证助手/用户子节点顺序、仅时间态、超大异常时间戳不渲染空壳、以及跨 0 点/7 天重绘刷新
   const dom = createMiniDom();
-  const createStubNode = (tag, className = "") => {
-    const node = dom.makeEl(tag, className);
-    Object.defineProperty(node, "isConnected", { get: () => !!node.parentNode, configurable: true });
-    return node;
-  };
-  const ownerDocument = { createElement: tag => createStubNode(tag) };
+  const { makeEl: createStubNode, document: ownerDocument } = dom;
   const callbacks = { icon: name => createStubNode("span", `ui-icon icon-${name}`), copy() {}, edit() {}, fork() {} };
   const sentAtMs = new Date(2026, 2, 5, 23, 55, 0).getTime();
 
   // 1) 助手消息完整顺序：[copy, more, time]，且跨 0 点与跨 7 天重绘自动更新文本
   const agentRoot = createStubNode("article", "message agent-message");
+  ownerDocument.body.append(agentRoot);
   agentRoot.ownerDocument = ownerDocument;
   const agentItem = { id: "a1", type: "agentMessage", status: "completed", messageMetadata: { sentAtMs } };
   renderMessageActions(
@@ -2229,6 +2251,7 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
   // 2) 用户消息完整顺序：[time, copy, edit] 与不可编辑态 [time, copy]
   const userRoot = createStubNode("article", "message user-message");
+  ownerDocument.body.append(userRoot);
   userRoot.ownerDocument = ownerDocument;
   userRoot.append(createStubNode("div", "user-bubble"));
   const userItem = { id: "u1", type: "userMessage", messageMetadata: { sentAtMs, editable: true } };
@@ -2245,6 +2268,7 @@ test("消息操作栏图标间与图标到日期可见净距视觉对齐、断�
 
   // 3) 仅时间无按钮时只渲染 [time]；超大异常时间戳（> MAX_TIMESTAMP_MS）且无按钮时不渲染空壳占位
   const timeOnlyRoot = createStubNode("article", "message agent-message");
+  ownerDocument.body.append(timeOnlyRoot);
   timeOnlyRoot.ownerDocument = ownerDocument;
   renderMessageActions(
     timeOnlyRoot,
@@ -2364,6 +2388,7 @@ function createActivityView(scroll = {}) {
 function activityRenderer(activityMod, renderDetail) {
   return (turnId, list, running) => {
     const act = activityMod.renderActivity({ id: turnId, items: list }, list, running, false, renderDetail, false, null);
+    act.setConnected(true);
     return act.querySelector(".activity-body").firstChild;
   };
 }
@@ -2557,7 +2582,7 @@ test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、
   );
 });
 
-test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回退、未展开锁收敛、迁移保护与 reduced-motion 特指度", async () => {
+test("折叠过程行：减少动态时取消入场动画，退场代码保持等宽字体", async () => {
   const sheet = loadHarnessCss();
 
   // 1) CSS 特指度门禁：reduced-motion 必须覆盖 .command-group-title.working-label.is-entering (0,3,0)
@@ -2568,11 +2593,20 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
     true,
     "reduced-motion 须包含 .command-group-title.working-label.is-entering 以避免 (0,3,0) 特指度失效",
   );
-
-  // 2) 运行时回归环境（原生 ESM 真实加载 activity-state.js + activity.js + history-view.js）
-  let reducedMotion = false;
-  let locked = false;
-  const { advanceBy, globals } = createActivityClock(() => reducedMotion);
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.markdown-inline code", "font-family", /^var\(--code-font-family\b/),
+    true,
+    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+  );
+  assert.equal(
+    sheet.hasDeclaration(".command-group-title.is-exiting code", "font-family", /^var\(--code-font-family\b/),
+    true,
+    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+  );
+});
+async function withActivityHistory(verify) {
+  const state = { locked: false, reducedMotion: false };
+  const { advanceBy, globals } = createActivityClock(() => state.reducedMotion);
   const { makeNode, mocks, renderDetail } = createActivityView({ clientHeight: 200, scrollHeight: 200, scrollTop: 0 });
   const threadObj = { id: "t-reg", cwd: "/repo", requests: [], status: { activeFlags: [] } };
   await withHarnessMocks(
@@ -2615,7 +2649,7 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
         paneRegistry: { readMainSessionState: () => ({ selectedId: "t-reg", thread: threadObj }) },
         coreState: { session: { id: "s-reg", device: { id: "d-reg" } } },
         stores: { readCache: { get: async () => null }, transcriptCache: { get: () => null } },
-        compaction: { compactionLocked: () => locked },
+        compaction: { compactionLocked: () => state.locked },
         historyState: { historyLoadButton: () => makeNode("button"), renderTurnPlan: () => makeNode("div") },
         selectionState: { welcomeNode: () => makeNode("div") },
         streamPacer: {
@@ -2643,203 +2677,216 @@ test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回�
     async loader => {
       const [activityMod, historyViewMod] = await loadModules(loader, ["activity", "historyView"]);
       const renderGroup = activityRenderer(activityMod, renderDetail);
-
-      // 2a) idle-gap-thinking 挂起期间高频重复渲染不得推迟 320ms 定时器（防饿死）
-      const gapItems = [tool("g1", "读取文件 · gap.js", "running", "eye")];
-      const gapGroup = renderGroup("turn-gap", gapItems, true);
-      advanceBy(500);
-      gapItems[0].status = "completed";
-      renderGroup("turn-gap", gapItems, true);
-      assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js");
-      for (const stepMs of [100, 100, 80]) {
-        advanceBy(stepMs);
-        renderGroup("turn-gap", gapItems, true);
-        assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
-      }
-      advanceBy(40);
-      assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
-
-      // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
-      advanceBy(500);
-      const cmdItems = [{ id: "c1", type: "commandExecution", command: "ls", status: "running" }];
-      const sameGroup = renderGroup("turn-same", cmdItems, true);
-      advanceBy(500);
-      cmdItems[0].status = "completed";
-      renderGroup("turn-same", cmdItems, true);
-      assert.ok(sameGroup.commandGroupState.pendingTimer != null);
-      advanceBy(100);
-      cmdItems.push({ id: "c2", type: "commandExecution", command: "pwd", status: "running" });
-      renderGroup("turn-same", cmdItems, true);
-      assert.equal(sameGroup.commandGroupState.pendingTimer, null, "同视觉步骤恢复后须清除挂起的空窗思考定时器");
-      assert.equal(sameGroup.commandGroupState.title.textContent, "正在运行命令");
-
-      // 2c) 压缩锁/审批锁时即使外层 node.open 为 false 也须收敛 .running 分组并清理 pendingTimer
-      const tLock = {
-        id: "turn-lock",
-        items: [tool("l1", "读取文件 · a.js", "running"), tool("l2", "读取文件 · b.js", "running")],
-      };
-      tLock.items[1].status = "running";
-      const actLock = activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-      const lockGroup = actLock.querySelector(".activity-body").firstChild;
-      assert.equal(lockGroup.classList.contains("running"), true);
-      advanceBy(50);
-      tLock.items[0].status = "completed";
-      tLock.items[1].desc = "读取文件 · b2.js";
-      activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-      assert.ok(lockGroup.commandGroupState.pendingTimer != null);
-      actLock.open = false;
-      locked = true;
-      activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
-      assert.equal(lockGroup.classList.contains("running"), false, "压缩锁生效时即使外层折叠也须收敛运行态");
-      assert.equal(lockGroup.commandGroupState.pendingTimer, null, "收敛后须清理挂起定时器");
-      locked = false;
-
-      // 2d) activity key 迁移复用 commandGroups 后，真实 history-view.js renderMessages 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
-      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
-      const paneActivities = new Map();
-      const migTurn = { id: "turn-mig", status: "inProgress", items: [tool("m-old", "读取文件 · old.js", "running")] };
-      const migTurns = new Map([["turn-mig", migTurn]]);
-      const paneCtx = {
-        mode: "main",
-        root: makeNode("div", "messages"),
-        windowController: createWindowedTranscriptController(),
-        threadId: "t-reg",
-        backend: "antigravity",
-        thread: threadObj,
-        turns: migTurns,
-        getSortedTurns: () => [migTurn],
-        renderedItems: new Map(),
-        renderedTurns: new Map(),
-        renderedActivities: paneActivities,
-        olderCursor: null,
-        historyError: "",
-        historyInitialized: true,
-        followMessages: false,
-        sessionPlan: null,
-        creating: false,
-        capabilities: { allowEdit: false, allowFork: false, allowCreating: false },
-        isActiveThread: () => true,
-        isReadOnly: () => false,
-        compactionLocked: () => false,
-        renderPlaceholder: () => makeNode("div"),
-        scheduleMessages: noop,
-        scheduleHistoryLoad: noop,
-        loadHistory: asyncNoop,
-      };
-      historyViewMod.renderMessages(false, paneCtx);
-      const migGroup = paneActivities.get("turn-mig:m-old").commandGroups.get("m-old");
-      assert.ok(migGroup, "首帧应通过真实 renderMessages 登记 turn-mig:m-old 活动分组");
-      advanceBy(50);
-      // 首项变化导致 activity key 从 turn-mig:m-old 迁移为 turn-mig:m-head，且分组仍处于 420ms 停留期
-      const newHead = tool("m-head", "读取文件 · head.js", "completed");
-      const nextTool = tool("m-next", "读取文件 · next.js", "running");
-      migTurn.items = [newHead, migTurn.items[0], nextTool];
-      migTurn.items[1].status = "completed";
-      historyViewMod.renderMessages(false, paneCtx);
-      assert.equal(paneActivities.has("turn-mig:m-old"), false, "旧 activity key 应已被 history-view.js 淘汰清理");
-      const migratedAct = paneActivities.get("turn-mig:m-head");
-      const migratedGroup = migratedAct?.node.querySelector(".activity-body").firstChild;
-      assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
-      assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
-
-      // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
-      const rtGroup = renderGroup("turn-rt", [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], true);
-      assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
-      reducedMotion = true;
-      renderGroup(
-        "turn-rt",
-        [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")],
-        true,
-      );
-      assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
-      assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
-
-      reducedMotion = false;
-      const detachedGroup = renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "running")], true);
-      advanceBy(500);
-      detachedGroup.isConnected = false;
-      renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], true);
-      assert.equal(
-        detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
-        false,
-        "未挂载节点的切换不得生成退场层",
-      );
-
-      const iconGroup = renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "running", "eye")], true);
-      advanceBy(500);
-      renderGroup(
-        "turn-icon",
-        [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }],
-        true,
-      );
-      assert.equal(
-        iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")),
-        true,
-      );
-      reducedMotion = true;
-      renderGroup(
-        "turn-icon",
-        [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }],
-        false,
-      );
-      assert.equal(
-        iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")),
-        false,
-        "降级直出时同图标也须清理未完成的图标退场层",
-      );
-
-      // 2f) 第 2 轮回归：退场字体继承一致性、groupWidth - 40 精确宽度锁定、无 id 思考项直通流式、以及外层收起且 working=true 时冲刷挂起定时器
-      assert.equal(
-        sheet.hasDeclaration(".command-group-title.markdown-inline code", "font-family", /^var\(--code-font-family\b/),
-        true,
-        "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
-      );
-      assert.equal(
-        sheet.hasDeclaration(".command-group-title.is-exiting code", "font-family", /^var\(--code-font-family\b/),
-        true,
-        "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
-      );
-      reducedMotion = false;
-      const widthGroup = renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], true);
-      widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
-      advanceBy(500);
-      renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")], true);
-      const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
-      assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
-
-      advanceBy(300);
-      const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
-      const idlessGroup = renderGroup("turn-idless", idlessItems, true);
-      const idlessTitleNode = idlessGroup.commandGroupState.title;
-      advanceBy(100);
-      idlessItems[0].summary = ["无 ID 思考首段继续追加"];
-      renderGroup("turn-idless", idlessItems, true);
-      assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
-      assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
-      assert.equal(
-        idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
-        false,
-      );
-
-      const foldTurn = {
-        id: "turn-fold",
-        items: [tool("f1", "读取文件 · f1.js", "running"), tool("f2", "读取文件 · f2.js", "running")],
-      };
-      const foldAct = activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
-      const foldGroup = foldAct.querySelector(".activity-body").firstChild;
-      advanceBy(50);
-      foldTurn.items[0].status = "completed";
-      foldTurn.items[1].desc = "读取文件 · f2-next.js";
-      activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
-      assert.ok(foldGroup.commandGroupState.pendingTimer != null);
-      // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
-      foldAct.open = false;
-      activityMod.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
-      assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
-      assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
+      await verify({ loader, activityMod, historyViewMod, renderGroup, renderDetail, makeNode, threadObj, advanceBy, state });
     },
     { globals },
   );
+}
+
+test("折叠过程行：高频刷新不能推迟空窗提示", async () => {
+  await withActivityHistory(({ renderGroup, advanceBy }) => {
+    // 2a) idle-gap-thinking 挂起期间高频重复渲染不得推迟 320ms 定时器（防饿死）
+    const gapItems = [tool("g1", "读取文件 · gap.js", "running", "eye")];
+    const gapGroup = renderGroup("turn-gap", gapItems, true);
+    advanceBy(500);
+    gapItems[0].status = "completed";
+    renderGroup("turn-gap", gapItems, true);
+    assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js");
+    for (const stepMs of [100, 100, 80]) {
+      advanceBy(stepMs);
+      renderGroup("turn-gap", gapItems, true);
+      assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
+    }
+    advanceBy(40);
+    assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
+  });
+});
+
+test("折叠过程行：同一步骤恢复时取消空窗计时", async () => {
+  await withActivityHistory(({ renderGroup, advanceBy }) => {
+    // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
+    advanceBy(500);
+    const cmdItems = [{ id: "c1", type: "commandExecution", command: "ls", status: "running" }];
+    const sameGroup = renderGroup("turn-same", cmdItems, true);
+    advanceBy(500);
+    cmdItems[0].status = "completed";
+    renderGroup("turn-same", cmdItems, true);
+    assert.ok(sameGroup.commandGroupState.pendingTimer != null);
+    advanceBy(100);
+    cmdItems.push({ id: "c2", type: "commandExecution", command: "pwd", status: "running" });
+    renderGroup("turn-same", cmdItems, true);
+    assert.equal(sameGroup.commandGroupState.pendingTimer, null, "同视觉步骤恢复后须清除挂起的空窗思考定时器");
+    assert.equal(sameGroup.commandGroupState.title.textContent, "正在运行命令");
+  });
+});
+
+test("折叠过程行：压缩和审批锁定时立即收敛运行分组", async () => {
+  await withActivityHistory(({ activityMod, renderDetail, advanceBy, state }) => {
+    // 2c) 压缩锁/审批锁时即使外层 node.open 为 false 也须收敛 .running 分组并清理 pendingTimer
+    const tLock = {
+      id: "turn-lock",
+      items: [tool("l1", "读取文件 · a.js", "running"), tool("l2", "读取文件 · b.js", "running")],
+    };
+    tLock.items[1].status = "running";
+    const actLock = activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+    const lockGroup = actLock.querySelector(".activity-body").firstChild;
+    assert.equal(lockGroup.classList.contains("running"), true);
+    advanceBy(50);
+    tLock.items[0].status = "completed";
+    tLock.items[1].desc = "读取文件 · b2.js";
+    activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+    assert.ok(lockGroup.commandGroupState.pendingTimer != null);
+    actLock.open = false;
+    state.locked = true;
+    activityMod.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+    assert.equal(lockGroup.classList.contains("running"), false, "压缩锁生效时即使外层折叠也须收敛运行态");
+    assert.equal(lockGroup.commandGroupState.pendingTimer, null, "收敛后须清理挂起定时器");
+    state.locked = false;
+  });
+});
+
+test("折叠过程行：历史重绘迁移分组后释放旧键不影响新组", async () => {
+  await withActivityHistory(async ({ loader, historyViewMod, makeNode, threadObj, advanceBy }) => {
+    // 2d) activity key 迁移复用 commandGroups 后，真实 history-view.js renderMessages 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
+    const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
+    const paneActivities = new Map();
+    const migTurn = { id: "turn-mig", status: "inProgress", items: [tool("m-old", "读取文件 · old.js", "running")] };
+    const migTurns = new Map([["turn-mig", migTurn]]);
+    const paneCtx = {
+      mode: "main",
+      root: makeNode("div", "messages"),
+      windowController: createWindowedTranscriptController(),
+      threadId: "t-reg",
+      backend: "antigravity",
+      thread: threadObj,
+      turns: migTurns,
+      getSortedTurns: () => [migTurn],
+      renderedItems: new Map(),
+      renderedTurns: new Map(),
+      renderedActivities: paneActivities,
+      olderCursor: null,
+      historyError: "",
+      historyInitialized: true,
+      followMessages: false,
+      sessionPlan: null,
+      creating: false,
+      capabilities: { allowEdit: false, allowFork: false, allowCreating: false },
+      isActiveThread: () => true,
+      isReadOnly: () => false,
+      compactionLocked: () => false,
+      renderPlaceholder: () => makeNode("div"),
+      scheduleMessages: noop,
+      scheduleHistoryLoad: noop,
+      loadHistory: asyncNoop,
+    };
+    historyViewMod.renderMessages(false, paneCtx);
+    const migGroup = paneActivities.get("turn-mig:m-old").commandGroups.get("m-old");
+    assert.ok(migGroup, "首帧应通过真实 renderMessages 登记 turn-mig:m-old 活动分组");
+    advanceBy(50);
+    // 首项变化导致 activity key 从 turn-mig:m-old 迁移为 turn-mig:m-head，且分组仍处于 420ms 停留期
+    const newHead = tool("m-head", "读取文件 · head.js", "completed");
+    const nextTool = tool("m-next", "读取文件 · next.js", "running");
+    migTurn.items = [newHead, migTurn.items[0], nextTool];
+    migTurn.items[1].status = "completed";
+    historyViewMod.renderMessages(false, paneCtx);
+    assert.equal(paneActivities.has("turn-mig:m-old"), false, "旧 activity key 应已被 history-view.js 淘汰清理");
+    const migratedAct = paneActivities.get("turn-mig:m-head");
+    const migratedGroup = migratedAct?.node.querySelector(".activity-body").firstChild;
+    assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
+    assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
+  });
+});
+
+test("折叠过程行：减少动态与节点移除时清理旧过渡", async () => {
+  await withActivityHistory(({ renderGroup, advanceBy, state }) => {
+    // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
+    const rtGroup = renderGroup("turn-rt", [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], true);
+    assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
+    state.reducedMotion = true;
+    renderGroup("turn-rt", [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")], true);
+    assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
+    assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
+
+    state.reducedMotion = false;
+    const detachedGroup = renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "running")], true);
+    advanceBy(500);
+    detachedGroup.setConnected(false);
+    renderGroup("turn-det", [tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], true);
+    assert.equal(
+      detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
+      false,
+      "未挂载节点的切换不得生成退场层",
+    );
+
+    const iconGroup = renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "running", "eye")], true);
+    advanceBy(500);
+    renderGroup("turn-icon", [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }], true);
+    assert.equal(
+      iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")),
+      true,
+    );
+    state.reducedMotion = true;
+    renderGroup(
+      "turn-icon",
+      [tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }],
+      false,
+    );
+    assert.equal(
+      iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")),
+      false,
+      "降级直出时同图标也须清理未完成的图标退场层",
+    );
+  });
+});
+
+test("折叠过程行：退场标题宽度扣除图标和箭头", async () => {
+  await withActivityHistory(({ renderGroup, advanceBy }) => {
+    const widthGroup = renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], true);
+    widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
+    advanceBy(500);
+    renderGroup("turn-width", [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")], true);
+    const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
+    assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
+  });
+});
+
+test("折叠过程行：无 ID 的流式思考就地追加", async () => {
+  await withActivityHistory(({ renderGroup, advanceBy }) => {
+    const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
+    const idlessGroup = renderGroup("turn-idless", idlessItems, true);
+    const idlessTitleNode = idlessGroup.commandGroupState.title;
+    advanceBy(100);
+    idlessItems[0].summary = ["无 ID 思考首段继续追加"];
+    renderGroup("turn-idless", idlessItems, true);
+    assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
+    assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
+    assert.equal(
+      idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")),
+      false,
+    );
+  });
+});
+
+test("折叠过程行：收起外层时冲刷等待中的更新", async () => {
+  await withActivityHistory(({ activityMod, renderDetail, advanceBy }) => {
+    const foldTurn = {
+      id: "turn-fold",
+      items: [tool("f1", "读取文件 · f1.js", "running"), tool("f2", "读取文件 · f2.js", "running")],
+    };
+    const foldAct = activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+    foldAct.setConnected(true);
+    const foldGroup = foldAct.querySelector(".activity-body").firstChild;
+    advanceBy(50);
+    foldTurn.items[0].status = "completed";
+    foldTurn.items[1].desc = "读取文件 · f2-next.js";
+    activityMod.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+    assert.ok(foldGroup.commandGroupState.pendingTimer != null);
+    // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
+    foldAct.open = false;
+    activityMod.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
+    assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
+    assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
+  });
 });
 
 function createQuestionCardMocks16(makeNode, button, icon) {

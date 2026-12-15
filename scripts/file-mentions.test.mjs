@@ -666,6 +666,7 @@ test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/m
 
       // 2) 预热 + 在途去重：prefetchContextMenu 后紧跟 openContextMenu 复用同一在途请求，返回后再次右键 0ms 同步命中缓存
       const link = Object.assign(dom.makeEl("a"), { dataset: { localFilePath: "/home/dev/repo/src/main.rs" } });
+      dom.document.body.append(link);
       const recordOpen = trigger => {
         opened.push({
           trigger,
@@ -850,6 +851,8 @@ test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共�
     const dom = createMiniDom();
     const rowContainer = dom.makeEl("div", "sidebar-row");
     const menuBtn = dom.makeEl("button", "row-menu-button");
+    rowContainer.append(menuBtn);
+    dom.document.body.append(rowContainer);
     menuBtn.id = "row-menu-1";
     let rowPrefetchCalls = 0;
     setLazyRowMenuOptions(menuBtn, () => [

@@ -2540,15 +2540,13 @@ async function verifyR1ClaudeFollowAndPendingReceipt() {
   assert.equal(hFollow.context.currentClaudeHistoryOrder().includes("f-t2"), false, "缺 params.turnIds 时同样须从 claudeHistoryOrder 剔除旧轮 f-t2");
 }
 
-test("历史消息编辑第 1 轮审查回归：晚到回退回声、readHistoryPage 命中新轮、Claude 退役保护、回退失败与分页顺序", async () => {
-  await verifyR1ClaudeHotEchoConsumption();
-  await verifyR1ReadHistoryPageAuthoritativeSnapshot();
-  await verifyR1ClaudeRetireProtectionAndFailure();
-  await verifyR1CutIndexMissAndTailOrdering();
-  await verifyR1ClaudeFollowAndPendingReceipt();
-});
+test("历史编辑：Claude 只消费对应的晚到回声", verifyR1ClaudeHotEchoConsumption);
+test("历史编辑：分页读取命中新轮的权威快照", verifyR1ReadHistoryPageAuthoritativeSnapshot);
+test("历史编辑：Claude 退役保护与回退失败恢复", verifyR1ClaudeRetireProtectionAndFailure);
+test("历史编辑：未找到截断点时保留尾部顺序", verifyR1CutIndexMissAndTailOrdering);
+test("历史编辑：Claude 追随态与在途回执", verifyR1ClaudeFollowAndPendingReceipt);
 
-test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、窗口外 cutIndex 清理、needsFullSelect 闭环与重连回声清理", async () => {
+test("编辑历史：Codex 编辑期间忽略尚未确认的中间分页", async () => {
   // R2-P1-1：Codex 编辑分页首轮 t4 期间收到未确认中间帧 [t3, t2, t1] 时直接早退，绝不倒插到编辑框下方
   const idEarly = "codex-inflight-early-return";
   let resolveEarlyEdit;
@@ -2613,7 +2611,9 @@ test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、�
   resolveEarlyEdit();
   await earlySubmit;
   assert.deepEqual([...hEarly.context.turns.keys()], ["t2", "t3", "t4-new"], "确认后静默重读顺序应为 [t2, t3, t4-new]");
+});
 
+test("编辑历史：截断点在窗口外时清空旧轮次并同步活跃态", async () => {
   // R2-P1-2 + R2-P2-1：prepareHistoryPageEditHandoff 遇到 cutIndex < 0 时彻底清空旧窗口轮次并同步 inProgress 活跃态
   const idWin = "antigravity-window-out";
   const hWin = await createEditHandoffHarness({
@@ -2684,7 +2684,9 @@ test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、�
   );
   assert.equal(hWin.context.thread.status.type, "active", "命中 inProgress 新轮时应同步活跃态");
   assert.equal(hWin.context.thread.lastTurnOutcome, null, "命中 inProgress 新轮时应清除旧失败角标");
+});
 
+test("编辑历史：事件触发全量重读，重复确认不再清屏", async () => {
   // R2-P1-3：events.js 遇到 cutIndex < 0 时消费 needsFullSelect 触发一次 selectThread 且不渲染脏中间帧；二次确认不重复清屏
   const idLoop = "codex-needs-full-select";
   const hLoop = await createEditHandoffHarness({
@@ -2740,7 +2742,9 @@ test("历史消息编辑第 2 轮审查回归：在途分页中间帧早退、�
     },
   });
   assert.equal(secondHandoff.needsFullSelect, false, "二次确认路径不得重复返回 needsFullSelect 导致二次清屏");
+});
 
+test("编辑历史：刷新恢复只吸收一次本地回声，重连后放行外部回退", async () => {
   // R2-P1-4：刷新恢复后的 resolvePending 同样受一次性回声保护，且 remote/reconnected 后立刻清掉未消费凭证不误吞外部真回退
   const idReload = "claude-reload-echo";
   const hReload = await createEditHandoffHarness({
@@ -2978,10 +2982,8 @@ async function verifyR3ReuseEventBgFailAndReloadThrow() {
   );
 }
 
-test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Claude 首轮投影置尾、复用同 turnId 事件路径清旧项、无编辑框回退失败刷新与 reload 异常护回声", async () => {
-  await verifyR3CodexPageKeepAndClaudeTailOrder();
-  await verifyR3ReuseEventBgFailAndReloadThrow();
-});
+test("历史编辑：Codex 窗口外前序和 Claude 首轮置尾", verifyR3CodexPageKeepAndClaudeTailOrder);
+test("历史编辑：复用轮次 ID、回退失败与重载异常保护", verifyR3ReuseEventBgFailAndReloadThrow);
 
 test("消息队列同时展示图片与文件芯片及多附件计数，编辑取回通过权威回执补全缺失图片并保留视频暂存预览", async () => {
   const { attachmentsFromQueuedMessage, renderQueuedMessageAttachments } = await import("../../assets/harness/attachments.js");
@@ -3394,7 +3396,7 @@ test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入
   }
 });
 
-test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/抑制状态机与控制器全链路", async () => {
+test("UI-006：斜杠查询规范空白字符并限制光标和长前缀范围", async () => {
   const rules = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
   const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
 
@@ -3426,7 +3428,10 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
     "超长正文尾部 O(1) 扫描窗口仍精确命中",
   );
   assert.equal(rules.readSlashQuery(promptOf(`${"x".repeat(5000)} /${"a".repeat(81)}`)), null, "超长正文尾部超过 80 字符的查询必须返回 null");
+});
 
+test("UI-006：多词和缩写选择最优匹配，词首高于词中命中", async () => {
+  const rules = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
   // 2) DP 最优性与时间复杂度（scoreOrderedTokenPrefixMatch & scoreAcronymTokenMatch）
   assert.equal(rules.scoreSlashField("a-bx-x-b-c", "a b c"), 31790, "有序多词前缀 DP 必须选出全精确解 a,b,c 而非被错误剪枝截断为 a,bx,c");
   const t0 = performance.now();
@@ -3451,7 +3456,11 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   const farGapTarget = `open-${"mid-".repeat(85)}item`;
   assert.ok(rules.scoreSlashField(farGapTarget, "open item") >= 2000, "超多跳词名称命中必须保底 >= 2000 严高于描述兜底");
   assert.ok(rules.scoreSlashField(farGapTarget, "oi") >= 2000, "超多跳词缩写命中必须保底 >= 2000 严高于描述兜底");
+});
 
+test("UI-006：编辑命令与移动光标时保留或解除对应的联想抑制", async () => {
+  const rules = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
   // 4) evaluateSlashSuppression & recordSlashSuppression 复合抑制状态机边界
   let sup = rules.recordSlashSuppression(null, { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" });
   // 4a) 前文补字 / 定时发送插入前导空格 -> 自动重定位 start，继续抑制不复弹
@@ -3525,7 +3534,9 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   });
   assert.equal(r.blocked, false, "真正把原文删短为 /ope 后解除抑制");
   assert.equal(r.nextSuppressed, null);
+});
 
+test("UI-006：多段落和行内标签沿用编辑器的文档坐标", async () => {
   // 5) ProseMirror 多段落文档下 docTokenPlacements / readPmSlashSnapshot（\uFFFC 投影）的坐标系对齐与末尾标签截断
   await withProseMirrorPrompt((pmPrompt, pmVendor) => {
     const multiDoc = pmPrompt.buildDocFromParts("a\nb\n/op", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 6 }]);
@@ -3544,7 +3555,9 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
     const tailSnapshot = pmPrompt.readPmSlashSnapshot(tailState);
     assert.equal(tailSnapshot.minStart, 5, "文末内联标签仍须被 \\uFFFC 投影截断，不得跨芯片匹配前面的 /old");
   });
+});
 
+test("UI-006：菜单联动输入法、查询重置、组合键和命令插入", async () => {
   // 6) 控制器级回归：IME 组合态、查询变更重置 skillIndex、Shift+Enter、Antigravity 原位插入防复弹、失焦刷新不误清、/fork 已统一移除
   const h = await createClaudeSlashMenuHarness();
   const c = h.context;
@@ -3747,7 +3760,7 @@ async function verifyUi006SlashSuppressionAndScoring(rules) {
   assert.ok(performance.now() - hugeT0 < 100, "2000 词目标迭代 DP 必须快速完成");
 }
 
-async function verifyUi006ColdStartNotifyAndOptimizationReset() {
+test("UI-006：冷启动读到新鲜 Skill 缓存时通知已打开的菜单", async () => {
   // P1-4: loadSkillChoices 冷启动命中新鲜缓存后必须广播 notifyAllPanesSkillsUpdated(scope)
   const notifiedScopes = [];
   await withHarnessMocks(
@@ -3805,7 +3818,9 @@ async function verifyUi006ColdStartNotifyAndOptimizationReset() {
     { globals: { document: { hidden: false }, navigator: { onLine: true } } },
   );
   assert.deepEqual(notifiedScopes, ["thread:t1"], "loadSkillChoices 命中新鲜缓存后必须通知所有已挂载面板刷新斜杠菜单");
+});
 
+test("UI-006：应用优化或恢复原文时重置斜杠菜单", async () => {
   // 1) 真实执行 session-send-controller.js：提示词优化应用结果与恢复原文均须经 writeOptimizationContent 写回各宿主并触发 onInputReset()
   let inputResetCalls = 0;
   const hostWriteCalls = [];
@@ -3962,7 +3977,7 @@ async function verifyUi006ColdStartNotifyAndOptimizationReset() {
       },
     },
   );
-}
+});
 
 async function verifyUi006SlashMenuAndCrossRealmGuards() {
   // P2-4: 同一编辑器两处相同 `/open` 间跳转必须重置 skillIndex
@@ -4053,14 +4068,14 @@ async function verifyUi006SlashMenuAndCrossRealmGuards() {
   }
 }
 
-test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令保序配对、Esc 锚定防漂移、冷启动通知、符号字面收紧与 Unicode/迭代 DP", async () => {
+test("UI-006：斜杠芯片边界抑制、候选匹配和排序", async () => {
   const rules = await import("../../assets/harness/features/composer/composer-rules.js");
   await verifyUi006SlashSuppressionAndScoring(rules);
-  await verifyUi006ColdStartNotifyAndOptimizationReset();
-  await verifyUi006SlashMenuAndCrossRealmGuards();
 });
 
-test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终端与备选复制，远程端屏蔽终端按钮并展示命令块与复制", async () => {
+test("UI-006：斜杠菜单与跨上下文输入保护", verifyUi006SlashMenuAndCrossRealmGuards);
+
+function createOnboardingConversation() {
   const id = "antigravity-9916ee52-53fc-4d77-b009-2cc9dc198ef4";
   const onboardingCmd = "wsl.exe -d wsl-elves-us -u elves-test --cd ~ --exec /bin/bash -lc /home/elves-test/.local/bin/agy";
   const makeTurns = () => [
@@ -4078,7 +4093,10 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
       ],
     },
   ];
-
+  return { id, onboardingCmd, makeTurns };
+}
+test("Antigravity 首次引导：桌面端终端与复制、断线恢复及重试", async () => {
+  const { id, onboardingCmd, makeTurns } = createOnboardingConversation();
   // 1) Windows 本机桌面端：覆盖直接 HTTP 409 notSubmitted 路径、无冗余失败恢复横幅、在途发送禁用、剪贴板失败展开命令、状态并存、断线回执恢复与重试清理
   const launchCalls = [];
   let failLaunch = false;
@@ -4269,7 +4287,10 @@ test("Antigravity 首次 CLI 引导失败提示：桌面端提供一键打开终
   editMode = "ok";
   await desktop.context.submitMessageEdit();
   assert.equal(edit.onboardingBox.parentNode, null, "重试提交后须卸载引导提示区 DOM");
+});
 
+test("Antigravity 首次引导：远程端仅显示命令与复制", async () => {
+  const { id, onboardingCmd, makeTurns } = createOnboardingConversation();
   // 2) 远程网页 / 手机端：屏蔽打开终端按钮，直接展示命令块与复制按钮，且同样不产生冗余失败恢复横幅
   const remote = await createEditHandoffHarness({
     threadId: id,

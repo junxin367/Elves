@@ -770,14 +770,33 @@ async function verifyCodexSkillStylesAndThemeContrast() {
   });
 }
 
-test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴往返解析、DOMPurify 放行、样式契约与 4.5:1 对比度", async () => {
+test("Skill 标签：路径校验和粘贴内容解析", async () => {
   const rules = await import("../../assets/harness/features/composer/composer-rules.js");
   verifyCodexSkillPathsAndPastedContent(rules);
-  await verifyCodexSkillMarkdownAndIntegration(rules);
-  await verifyCodexSkillStylesAndThemeContrast();
 });
 
-test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含定时任务新建/编辑/卡片、会话输入区、子智能体与模型切换行）", async () => {
+test("Skill 标签：Markdown 往返与渲染集成", async () => {
+  const rules = await import("../../assets/harness/features/composer/composer-rules.js");
+  await verifyCodexSkillMarkdownAndIntegration(rules);
+});
+
+test("Skill 标签：样式与主题对比度", verifyCodexSkillStylesAndThemeContrast);
+
+// 同一组完整能力目录（故意打乱顺序并带一个未知扩展档位 turbo）
+function effortCatalog() {
+  return [
+    { reasoningEffort: "max", label: "Max" },
+    { reasoningEffort: "high", label: "High" },
+    { reasoningEffort: "minimal", label: "Minimal" },
+    { reasoningEffort: "xhigh", label: "Xhigh" },
+    { reasoningEffort: "low", label: "Low" },
+    { reasoningEffort: "none", label: "None" },
+    { reasoningEffort: "medium", label: "Medium" },
+    { reasoningEffort: "ultra", label: "Ultra" },
+    { reasoningEffort: "turbo", label: "Turbo" },
+  ];
+}
+test("UI-004：思考深度顺序、文案及任务与输入区的候选差异", async () => {
   const labelsMod = await import("../../assets/harness/display-labels.js");
   const { REASONING_EFFORT_FIELD_LABEL, REASONING_EFFORT_ORDER, effortLabels, formatReasoningEffortLabel, buildReasoningEffortOptions } = labelsMod;
 
@@ -804,19 +823,7 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
   assert.equal(formatReasoningEffortLabel(""), "");
   assert.equal(formatReasoningEffortLabel("", { emptyLabel: "默认" }), "默认");
 
-  // 同一组完整能力目录（故意打乱顺序并带一个未知扩展档位 turbo）
-  const catalogEfforts = [
-    { reasoningEffort: "max", label: "Max" },
-    { reasoningEffort: "high", label: "High" },
-    { reasoningEffort: "minimal", label: "Minimal" },
-    { reasoningEffort: "xhigh", label: "Xhigh" },
-    { reasoningEffort: "low", label: "Low" },
-    { reasoningEffort: "none", label: "None" },
-    { reasoningEffort: "medium", label: "Medium" },
-    { reasoningEffort: "ultra", label: "Ultra" },
-    { reasoningEffort: "turbo", label: "Turbo" },
-  ];
-
+  const catalogEfforts = effortCatalog();
   // 定时任务口径：保留目录全部受支持项（含 minimal 与未知 turbo），按标准顺序输出中文 + Max/Ultra，且遵守 ultra 开关
   const taskOptionsAll = buildReasoningEffortOptions(catalogEfforts, {
     allowUltra: true,
@@ -845,7 +852,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
     const matched = taskOptionsAll.find(item => item.value === opt.value);
     assert.equal(opt.label, matched?.label, `协议值 ${opt.value} 在会话输入区与定时任务必须显示相同文案`);
   }
-
+});
+test("UI-004：定时任务的思考深度摘要、编辑与 Ultra 开关", async () => {
+  const catalogEfforts = effortCatalog();
   // 真实定时任务页 mountScheduledTasksPage 验证：新建下拉、卡片摘要、Ultra 开关防御及提交载荷仍传原始英文协议值
   const now = Date.now();
   let ultraFlag = false;
@@ -908,7 +917,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
     "实例开启 Ultra 后新建任务应显示英文 Ultra",
   );
   dispose();
+});
 
+test("UI-004：子智能体顶栏展示中文思考深度", async () => {
   // 子智能体顶栏元信息文案统一称“思考深度”
   const badgeNode = makeMiniEl("span");
   await withHarnessMocks(
@@ -938,7 +949,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
   );
   assert.match(badgeNode.title, /思考深度：极高/, "子智能体悬停提示必须统一称“思考深度”并显示中文等级");
   assert.doesNotMatch(badgeNode.title, /推理等级/, "子智能体提示不得残留旧称“推理等级”");
+});
 
+test("UI-004：模型切换记录使用统一思考深度文案", async () => {
   // 正文模型切换事件行统一复用真源
   await withHarnessMocks(
     mockModules(["tooltip", "scrollFollow", "backgroundTasks", "optionsState", "compaction"], {
@@ -967,7 +980,9 @@ test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含
       assert.match(maxSwitchRow.textContent, /思考深度已从 最低 更改为 Max/);
     },
   );
+});
 
+test("UI-004：关联模型信息按共享字典呈现", async () => {
   // 行为与静态门禁防回归核查：thread-display 输出中文化且不含旧称“推理等级：”，静态门禁脚本含思考深度字典防分叉规则
   const relatedModelNode = makeMiniEl("span");
   await withHarnessMocks(
@@ -1114,7 +1129,7 @@ async function verifyUi004ScheduledTasksEffortGuards() {
   dispose();
 }
 
-async function verifyUi004PromptOptAndApprovalEffortGuards() {
+test("UI-004：提示词优化限制 Ultra，保留手工模型已保存档位", async () => {
   const tick = async () => {
     await nextTick();
     await nextTick();
@@ -1252,7 +1267,9 @@ async function verifyUi004PromptOptAndApprovalEffortGuards() {
     "手填目录外模型应保留原保存的 max 思考深度而不静默重置为 medium",
   );
   assert.equal(customModelRes.value, "max", "手填目录外模型的已保存思考深度应规范化保留为 max");
+});
 
+test("UI-004：审批卡显示中文思考深度", async () => {
   // 4) approvals.js P1-2：真实渲染原生思考深度确认卡，必须格式化中文与统一称“保留原思考深度”且不含“等级”
   const approvalCardHost = makeMiniEl("div");
   await withHarnessMocks(
@@ -1289,7 +1306,9 @@ async function verifyUi004PromptOptAndApprovalEffortGuards() {
       },
     },
   );
+});
 
+test("UI-004：思考深度字典和标签规范检查", async () => {
   // 5) check-harness-assets.mjs P1-4：直接调用静态架构门禁校验双向键序、任意变量名重复字典与四类旧称拦截有效性
   const dupMapFindings = validateStaticArchitectureContracts({
     "features/custom.js": 'const customScale = { low: "低", xhigh: "超高" };',
@@ -1314,9 +1333,9 @@ async function verifyUi004PromptOptAndApprovalEffortGuards() {
       `静态门禁必须覆盖旧称防回流：${legacyTerm}`,
     );
   }
-}
+});
 
-test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真无跨任务污染与不可用历史档位拦截、提示词优化 Ultra 防御与审批卡中文化", async () => {
+test("UI-004：思考深度标签和候选处理异常输入", async () => {
   const { canonicalizeReasoningEffortValue, formatReasoningEffortLabel, buildReasoningEffortOptions } = await import("../../assets/harness/display-labels.js");
 
   // 1) display-labels.js 边界入参健壮性（P2-2）
@@ -1340,10 +1359,9 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
     { value: "low", label: "轻度" },
     { value: "high", label: "高" },
   ]);
-
-  await verifyUi004ScheduledTasksEffortGuards();
-  await verifyUi004PromptOptAndApprovalEffortGuards();
 });
+
+test("UI-004：定时任务编辑时隔离模型档位并拦截不可用选项", verifyUi004ScheduledTasksEffortGuards);
 
 async function verifyR3SkillSelectionAndUncMarkdown(rules, serializeRichSkillSelection) {
   const mkText = data => ({ nodeType: 3, data, textContent: data });
@@ -1762,10 +1780,14 @@ async function verifyR3ProseMirrorPromptInvariants(serializeRichSkillSelection) 
   );
 }
 
-test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区、0 字符擦边空壳、WSL 正斜杠 UNC 渲染、混斜杠路径与非 BMP 大小写 Esc 抑制", async () => {
+test("Skill 标签：纯文字选区、空壳和 UNC 路径", async () => {
   const rules = await import("../../assets/harness/features/composer/composer-rules.js");
   const { serializeRichSkillSelection } = await import("../../assets/harness/ui/clipboard.js");
   await verifyR3SkillSelectionAndUncMarkdown(rules, serializeRichSkillSelection);
+});
+
+test("Skill 标签：富文本编辑器路径与非 BMP 字符下的 Esc 抑制", async () => {
+  const { serializeRichSkillSelection } = await import("../../assets/harness/ui/clipboard.js");
   await verifyR3ProseMirrorPromptInvariants(serializeRichSkillSelection);
 });
 
@@ -1939,6 +1961,7 @@ const popupListener = map => (name, fn, opts) => {
 
 function popupDocument({ listeners, getPopup, onOpen, rendered, querySelector = () => null }) {
   const body = makeMiniEl("body");
+  body.setConnected(true);
   const append = body.append.bind(body);
   body.append = (...items) => {
     append(...items);
@@ -1997,6 +2020,7 @@ test("UI-005: 异步能力探测支持 180ms 单帧直出、3s 缓存、慢网�
 
       const makeTrigger = () => {
         const trigger = makeMiniEl("button");
+        doc.body.append(trigger);
         trigger.menuOptions = [];
         return trigger;
       };
@@ -2269,12 +2293,14 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
   );
 });
 
+const readDevHarnessSource = () => readFile(new URL("../../scripts/dev-harness.mjs", import.meta.url), "utf8");
+
 async function verifyUi005WorkspaceReadEndpointsSync() {
   // 1. 单一工作区只读端点真源表（WORKSPACE_READ_ENDPOINTS）在 JS / Rust / dev-harness.mjs 之间 1:1 同步
   const { WORKSPACE_READ_ENDPOINTS, WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../../assets/harness/channels.js");
   const rustHttpApiSource = await readFile(new URL("../../crates/elves-harness/src/http_api.rs", import.meta.url), "utf8");
   const rustChannelsSource = await readFile(new URL("../../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
-  const devHarnessSource = await readFile(new URL("../../scripts/dev-harness.mjs", import.meta.url), "utf8");
+  const devHarnessSource = await readDevHarnessSource();
   const androidOriginSource = await readFile(
     new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java", import.meta.url),
     "utf8",
@@ -2297,10 +2323,9 @@ async function verifyUi005WorkspaceReadEndpointsSync() {
     assert.ok(devHarnessSource.includes(`"${entry.path}"`), `dev-harness.mjs 缺少 ${entry.path}`);
     assert.ok(androidOriginSource.includes(`"${entry.path}"`), `Android ServiceOrigin.java 缺少 ${entry.path}`);
   }
-  return devHarnessSource;
 }
 
-async function verifyUi005DeferredPopupAndFallbackCaps() {
+async function withDeferredFileMenu(verify) {
   // 2. ui/popup.js::openDeferredPopup + core/overlay-coordinator.js 统一等待期取消、Esc 仲裁、scroll 取消与兜底点击保活
   const apiCalls = [];
   const opened = [];
@@ -2343,6 +2368,7 @@ async function verifyUi005DeferredPopupAndFallbackCaps() {
 
       const makeTrigger = () => {
         const trigger = makeMiniEl("button");
+        doc.body.append(trigger);
         trigger.menuOptions = [];
         return trigger;
       };
@@ -2358,150 +2384,23 @@ async function verifyUi005DeferredPopupAndFallbackCaps() {
           relativePath: "assets/test.svg",
         });
 
-      // 2a. 等待窗内通过 overlay-coordinator 单一 Esc 仲裁取消并消费事件；外部 dialog[open] 遮挡时取消但不吞掉 dialog Esc
-      const t1 = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t1,
-        owns: () => true,
+      await verify({
+        popupMod,
+        overlayMod,
+        localFilesMod,
+        makeTrigger,
         buildOptions,
-        probe: { cacheKey: "r1-esc", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      assert.equal(popupMod.hasPendingPopup(), true);
-      const escEvent = createEscapeEvent();
-      assert.equal(overlayMod.handleOverlayEscape(escEvent, { kinds: ["popup"], capture: true }), true);
-      assert.equal(apiCalls[0].signal.aborted, true, "overlay-coordinator Esc 仲裁须立即取消待展开探测");
-      assert.equal(escEvent.prevented, true, "等待窗内 Esc 须 preventDefault 避免穿透收起右侧面板");
-      assert.equal(escEvent.stoppedImmediate, true, "等待窗内 Esc 须 stopImmediatePropagation");
-
-      // 外部模态框遮挡时取消探测但不吞掉 Esc
-      const t1b = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t1b,
-        owns: () => true,
-        buildOptions,
-        probe: { cacheKey: "r1-esc-dlg", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      openDialogNode = { id: "external-modal" };
-      const dlgEsc = createEscapeEvent();
-      assert.equal(overlayMod.handleOverlayEscape(dlgEsc, { kinds: ["popup"], capture: true }), false);
-      assert.equal(apiCalls[1].signal.aborted, true, "被模态框遮挡时仍须取消待展开探测");
-      assert.equal(dlgEsc.prevented, false, "不得吞掉外部模态框自身的 Esc");
-      openDialogNode = null;
-
-      // 2b. 等待期仅在包含触发器的滚动容器或文档根滚动时取消，流式输出自动滚屏（无关容器）不得误吞右键菜单；
-      // 且 focusin 落回 pendingPopup.trigger 自身时，overlay-coordinator.dismissOverlaysOutside 不得误取消。
-      const t2 = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t2,
-        owns: () => true,
-        buildOptions,
-        probe: { cacheKey: "r1-scroll", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      fireListeners(docListeners, "scroll", { target: { contains: () => false } });
-      assert.equal(apiCalls[2].signal.aborted, false, "无关容器（如流式聊天滚屏）不得误吞文件面板右键菜单");
-      overlayMod.dismissOverlaysOutside({ target: t2, composedPath: () => [t2] }, { kinds: ["popup"] });
-      assert.equal(apiCalls[2].signal.aborted, false, "焦点落回 pendingPopup.trigger 自身时不得误取消等待窗");
-      fireListeners(docListeners, "scroll", { target: { contains: node => node === t2 } });
-      assert.equal(apiCalls[2].signal.aborted, true, "包含触发器的列表滚动须立即取消探测");
-
-      // 2b-chat. 正文文件引用（cancelOnScroll: false）：所在 .messages 滚动不得吞掉等待窗，且启动前关闭旧 activePopup 消除双态共存
-      popupMod.setActivePopup({ trigger: makeTrigger(), submenuPreloads: new Map(), node: makeMiniEl("div") });
-      const t2Chat = makeTrigger();
-      let onOpenCalls = 0;
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t2Chat,
-        cancelOnScroll: false,
-        owns: () => true,
-        buildOptions,
-        onOpen: () => {
-          onOpenCalls += 1;
+        apiCalls,
+        fireListeners,
+        docListeners,
+        timers,
+        opened,
+        rendered,
+        doc,
+        setDialog: node => {
+          openDialogNode = node;
         },
-        probe: { cacheKey: "r2-chat-scroll", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
       });
-      assert.equal(popupMod.activePopup, null, "启动异步弹层等待窗前必须关闭旧 activePopup，避免双态共存");
-      fireListeners(docListeners, "scroll", { target: { contains: node => node === t2Chat } });
-      assert.equal(apiCalls[3].signal.aborted, false, "正文引用 cancelOnScroll=false 时流式滚屏不得误杀右键菜单");
-      // 若等待期间触发器变为 disabled，180ms 兜底必须中止探测且不得误触 onOpen
-      t2Chat.disabled = true;
-      [...timers.values()].at(-1).fn();
-      assert.equal(apiCalls[3].signal.aborted, true, "触发器变为 disabled 后兜底须立即取消探测");
-      assert.equal(onOpenCalls, 0, "未实际打开弹层时不得提前调用 onOpen");
-
-      // 2c. 慢网兜底弹出后点击菜单内部（pointerdown）：不得中断在途探测，探测到达后仍能原位刷新
-      const t3 = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t3,
-        owns: () => true,
-        buildOptions,
-        probe: { cacheKey: "r1-fallback", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      [...timers.values()].at(-1).fn(); // 触发 180ms 兜底弹出
-      assert.equal(opened.length, 1);
-      fireListeners(docListeners, "pointerdown", {}); // 模拟点击已展开菜单内部
-      assert.equal(apiCalls[4].signal.aborted, false, "兜底弹出后点击菜单内部不得误杀在途探测");
-      apiCalls[4].def.resolve(makeFileCapabilitiesResponse({ size: 64 }));
-      await nextTick();
-      assert.equal(rendered.length, 1);
-      assert.deepEqual(rendered[0].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"]);
-
-      // 2d. 外部 closePopup 触发 cancelPendingPopup(null)：取消在途探测
-      const t4 = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t4,
-        owns: () => true,
-        buildOptions,
-        probe: { cacheKey: "r1-close", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      popupMod.closePopup();
-      assert.equal(apiCalls[5].signal.aborted, true, "closePopup 应取消待展开探测");
-
-      // 3. inferFallbackFileMenuCapabilities 尺寸阈值与 status="deleted" 对齐后端
-      const emptySvg = localFilesMod.inferFallbackFileMenuCapabilities({ path: "a.svg", kind: "file", size: 0 });
-      assert.equal(emptySvg.canPreview, false);
-      assert.equal(emptySvg.canOpenBrowserDesktop, false);
-      const bigSvg = localFilesMod.inferFallbackFileMenuCapabilities({
-        path: "a.svg",
-        kind: "file",
-        size: 5 * 1024 * 1024,
-      });
-      assert.equal(bigSvg.canPreview, false);
-      assert.equal(bigSvg.canOpenBrowserDesktop, false);
-      const hugePdf = localFilesMod.inferFallbackFileMenuCapabilities({
-        path: "a.pdf",
-        kind: "file",
-        size: 40 * 1024 * 1024,
-      });
-      assert.equal(hugePdf.canPreview, false);
-      assert.equal(hugePdf.canOpenBrowserDesktop, true);
-      const hugeImg = localFilesMod.inferFallbackFileMenuCapabilities({
-        path: "photo.jpg",
-        kind: "file",
-        size: 70 * 1024 * 1024,
-      });
-      assert.equal(hugeImg.canPreview, false);
-      assert.equal(hugeImg.canOpenBrowserDesktop, true);
-      assert.equal(hugeImg.canOpenBrowserAndroid, false);
-      const deletedWord = localFilesMod.inferFallbackFileMenuCapabilities({
-        path: "a.ts",
-        kind: "change",
-        status: "deleted",
-      });
-      assert.equal(deletedWord.exists, false);
-      assert.equal(deletedWord.canPreview, true);
-      assert.equal(deletedWord.canReveal, false);
-
-      // cancelPendingFileContextMenu 仅在确实处于等待窗时返回 true，不误吞无关 Esc
-      assert.equal(localFilesMod.cancelPendingFileContextMenu(), false, "无待展开探测时返回 false");
-      const t5 = makeTrigger();
-      localFilesMod.openPopupWithFileCapabilities({
-        trigger: t5,
-        owns: () => true,
-        buildOptions,
-        probe: { cacheKey: "r2-esc-ret", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
-      });
-      assert.equal(localFilesMod.cancelPendingFileContextMenu(), true, "等待窗内取消应返回 true 供 Esc 消费");
-      assert.equal(localFilesMod.cancelPendingFileContextMenu(), false, "重复取消返回 false");
-      popupMod.closePopup();
     },
     {
       globals: {
@@ -2614,10 +2513,179 @@ async function verifyUi005TouchLongPressAndWelcomeClose(devHarnessSource) {
   );
 }
 
-test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步、统一异步弹层与Esc仲裁、触屏长按去重与子菜单保护", async () => {
-  const devHarnessSource = await verifyUi005WorkspaceReadEndpointsSync();
-  await verifyUi005DeferredPopupAndFallbackCaps();
-  await verifyUi005TouchLongPressAndWelcomeClose(devHarnessSource);
+test("UI-005：各端工作区只读端点与统一清单同步", verifyUi005WorkspaceReadEndpointsSync);
+
+test("UI-005：等待文件菜单时 Esc、滚动与外部弹窗仲裁，慢网回包原位更新", async () => {
+  await withDeferredFileMenu(
+    async ({
+      popupMod,
+      overlayMod,
+      localFilesMod,
+      makeTrigger,
+      buildOptions,
+      apiCalls,
+      fireListeners,
+      docListeners,
+      timers,
+      opened,
+      rendered,
+      doc,
+      setDialog,
+    }) => {
+      // 2a. 等待窗内通过 overlay-coordinator 单一 Esc 仲裁取消并消费事件；外部 dialog[open] 遮挡时取消但不吞掉 dialog Esc
+      const t1 = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t1,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r1-esc", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      assert.equal(popupMod.hasPendingPopup(), true);
+      const escEvent = createEscapeEvent();
+      assert.equal(overlayMod.handleOverlayEscape(escEvent, { kinds: ["popup"], capture: true }), true);
+      assert.equal(apiCalls[0].signal.aborted, true, "overlay-coordinator Esc 仲裁须立即取消待展开探测");
+      assert.equal(escEvent.prevented, true, "等待窗内 Esc 须 preventDefault 避免穿透收起右侧面板");
+      assert.equal(escEvent.stoppedImmediate, true, "等待窗内 Esc 须 stopImmediatePropagation");
+
+      // 外部模态框遮挡时取消探测但不吞掉 Esc
+      const t1b = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t1b,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r1-esc-dlg", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      setDialog({ id: "external-modal" });
+      const dlgEsc = createEscapeEvent();
+      assert.equal(overlayMod.handleOverlayEscape(dlgEsc, { kinds: ["popup"], capture: true }), false);
+      assert.equal(apiCalls[1].signal.aborted, true, "被模态框遮挡时仍须取消待展开探测");
+      assert.equal(dlgEsc.prevented, false, "不得吞掉外部模态框自身的 Esc");
+      setDialog(null);
+
+      // 2b. 等待期仅在包含触发器的滚动容器或文档根滚动时取消，流式输出自动滚屏（无关容器）不得误吞右键菜单；
+      // 且 focusin 落回 pendingPopup.trigger 自身时，overlay-coordinator.dismissOverlaysOutside 不得误取消。
+      const t2 = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t2,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r1-scroll", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      fireListeners(docListeners, "scroll", { target: { contains: () => false } });
+      assert.equal(apiCalls[2].signal.aborted, false, "无关容器（如流式聊天滚屏）不得误吞文件面板右键菜单");
+      overlayMod.dismissOverlaysOutside({ target: t2, composedPath: () => [t2] }, { kinds: ["popup"] });
+      assert.equal(apiCalls[2].signal.aborted, false, "焦点落回 pendingPopup.trigger 自身时不得误取消等待窗");
+      fireListeners(docListeners, "scroll", { target: { contains: node => node === t2 } });
+      assert.equal(apiCalls[2].signal.aborted, true, "包含触发器的列表滚动须立即取消探测");
+
+      // 2b-chat. 正文文件引用（cancelOnScroll: false）：所在 .messages 滚动不得吞掉等待窗，且启动前关闭旧 activePopup 消除双态共存
+      popupMod.setActivePopup({ trigger: makeTrigger(), submenuPreloads: new Map(), node: makeMiniEl("div") });
+      const t2Chat = makeTrigger();
+      let onOpenCalls = 0;
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t2Chat,
+        cancelOnScroll: false,
+        owns: () => true,
+        buildOptions,
+        onOpen: () => {
+          onOpenCalls += 1;
+        },
+        probe: { cacheKey: "r2-chat-scroll", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      assert.equal(popupMod.activePopup, null, "启动异步弹层等待窗前必须关闭旧 activePopup，避免双态共存");
+      fireListeners(docListeners, "scroll", { target: { contains: node => node === t2Chat } });
+      assert.equal(apiCalls[3].signal.aborted, false, "正文引用 cancelOnScroll=false 时流式滚屏不得误杀右键菜单");
+      // 若等待期间触发器变为 disabled，180ms 兜底必须中止探测且不得误触 onOpen
+      t2Chat.disabled = true;
+      [...timers.values()].at(-1).fn();
+      assert.equal(apiCalls[3].signal.aborted, true, "触发器变为 disabled 后兜底须立即取消探测");
+      assert.equal(onOpenCalls, 0, "未实际打开弹层时不得提前调用 onOpen");
+
+      // 2c. 慢网兜底弹出后点击菜单内部（pointerdown）：不得中断在途探测，探测到达后仍能原位刷新
+      const t3 = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t3,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r1-fallback", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      [...timers.values()].at(-1).fn(); // 触发 180ms 兜底弹出
+      assert.equal(opened.length, 1);
+      fireListeners(docListeners, "pointerdown", {}); // 模拟点击已展开菜单内部
+      assert.equal(apiCalls[4].signal.aborted, false, "兜底弹出后点击菜单内部不得误杀在途探测");
+      apiCalls[4].def.resolve(makeFileCapabilitiesResponse({ size: 64 }));
+      await nextTick();
+      assert.equal(rendered.length, 1);
+      assert.deepEqual(rendered[0].values, ["revealFile", "openIn", "copyPath", "copyRelativePath"]);
+
+      // 2d. 外部 closePopup 触发 cancelPendingPopup(null)：取消在途探测
+      const t4 = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t4,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r1-close", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      popupMod.closePopup();
+      assert.equal(apiCalls[5].signal.aborted, true, "closePopup 应取消待展开探测");
+
+      // cancelPendingFileContextMenu 仅在确实处于等待窗时返回 true，不误吞无关 Esc
+      assert.equal(localFilesMod.cancelPendingFileContextMenu(), false, "无待展开探测时返回 false");
+      const t5 = makeTrigger();
+      localFilesMod.openPopupWithFileCapabilities({
+        trigger: t5,
+        owns: () => true,
+        buildOptions,
+        probe: { cacheKey: "r2-esc-ret", payload: { threadId: "t1", kind: "file", path: "assets/test.svg" } },
+      });
+      assert.equal(localFilesMod.cancelPendingFileContextMenu(), true, "等待窗内取消应返回 true 供 Esc 消费");
+      assert.equal(localFilesMod.cancelPendingFileContextMenu(), false, "重复取消返回 false");
+      popupMod.closePopup();
+    },
+  );
+});
+
+test("UI-005：文件菜单离线能力遵守尺寸阈值与删除状态", async () => {
+  await withDeferredFileMenu(({ localFilesMod }) => {
+    // 3. inferFallbackFileMenuCapabilities 尺寸阈值与 status="deleted" 对齐后端
+    const emptySvg = localFilesMod.inferFallbackFileMenuCapabilities({ path: "a.svg", kind: "file", size: 0 });
+    assert.equal(emptySvg.canPreview, false);
+    assert.equal(emptySvg.canOpenBrowserDesktop, false);
+    const bigSvg = localFilesMod.inferFallbackFileMenuCapabilities({
+      path: "a.svg",
+      kind: "file",
+      size: 5 * 1024 * 1024,
+    });
+    assert.equal(bigSvg.canPreview, false);
+    assert.equal(bigSvg.canOpenBrowserDesktop, false);
+    const hugePdf = localFilesMod.inferFallbackFileMenuCapabilities({
+      path: "a.pdf",
+      kind: "file",
+      size: 40 * 1024 * 1024,
+    });
+    assert.equal(hugePdf.canPreview, false);
+    assert.equal(hugePdf.canOpenBrowserDesktop, true);
+    const hugeImg = localFilesMod.inferFallbackFileMenuCapabilities({
+      path: "photo.jpg",
+      kind: "file",
+      size: 70 * 1024 * 1024,
+    });
+    assert.equal(hugeImg.canPreview, false);
+    assert.equal(hugeImg.canOpenBrowserDesktop, true);
+    assert.equal(hugeImg.canOpenBrowserAndroid, false);
+    const deletedWord = localFilesMod.inferFallbackFileMenuCapabilities({
+      path: "a.ts",
+      kind: "change",
+      status: "deleted",
+    });
+    assert.equal(deletedWord.exists, false);
+    assert.equal(deletedWord.canPreview, true);
+    assert.equal(deletedWord.canReveal, false);
+  });
+});
+
+test("UI-005：触屏长按去重与子菜单保护", async () => {
+  await verifyUi005TouchLongPressAndWelcomeClose(await readDevHarnessSource());
 });
 
 function approvalNode(tag, className, text, listeners, behavior) {
@@ -2785,122 +2853,122 @@ function verifyApprovalDeckCssContracts(sheet) {
   }
 }
 
-async function verifyApprovalDeckComposerFocusAndPromptEditor() {
+test("审批卡：展开、聚焦输入和收起时同步浮层与焦点", async () => {
   // 2) composer-approval-focus.js 真实三态联动行为契约：
   //    问答展开叠压（is-qa-overlap）、折叠态（is-approval-collapsed）、输入区紧凑态（is-compact-for-approval）、
   //    overlay-coordinator 登记 "approval-composer-focus"（拒 outside 与 dialog[open]）、onHidden 与 onSubmittedCleared 复位 card
-  {
-    const overlayRegs = [];
-    let panelMode = "card";
-    let hasRequests = true;
-    let approvalKind = "question";
-    let blurCalls = 0;
-    let overlayClosed = 0;
-    let openDialog = null;
-    const composerArea = makeMiniEl("div");
-    const composerDockStage = makeMiniEl("div");
-    const approvalArea = makeMiniEl("div");
-    approvalArea.classList.add("has-active-question");
-    const form = makeMiniEl("form");
-    const prompt = makeMiniEl("div");
-    const quotesBar = makeMiniEl("div");
-    composerArea.closest = () => null;
-    const fakeDocAf = {
-      activeElement: null,
-      querySelector: sel => (sel === "dialog[open]" ? openDialog : null),
-      addEventListener: noop,
-      removeEventListener: noop,
-    };
-    await withHarnessMocks(
-      mockModules([], {
-        overlayCoordinator: {
-          registerOverlay: spec => {
-            overlayRegs.push(spec);
-            return () => {};
-          },
-        },
-        approvalDeck: {
-          closeApprovalDeckOverlays: () => {
-            overlayClosed += 1;
-          },
-          getApprovalPanelMode: () => panelMode,
-          getApprovalRequestsKind: () => approvalKind,
-          hasActiveApprovalRequests: () => hasRequests,
-          resetApprovalPanelState: () => {
-            panelMode = "card";
-          },
-          setApprovalPanelMode: (_area, next) => {
-            panelMode = next;
-          },
-          subscribeApprovalPanelMode: () => () => {},
-        },
-        promptEditor: {
-          blurPromptForApproval: () => {
-            blurCalls += 1;
-          },
-          resizePrompt: noop,
-        },
-        dom: { element: makeMiniEl, button: makeMiniBtn },
-      }),
-      async loader => {
-        const afMod = await loader.importModule("features/composer/composer-approval-focus.js");
-        const ctrl = afMod.createComposerApprovalFocusController({
-          pane: { id: "pane-af-1", root: composerArea },
-          refs: { composerArea, composerDockStage, approvalArea, form, prompt, quotesBar },
-          draftLineBadge: makeMiniEl("span"),
-          lifecycleAbort: new AbortController(),
-          composerScroll: { expand: noop },
-          isDisposed: () => false,
-          isPromptReadOnly: () => false,
-          isComposerReady: () => true,
-          canTakeFocus: () => true,
-          isInComposerPass: () => false,
-          updateSessionComposer: noop,
-          syncQuotesBar: noop,
-          closeSkillMenu: noop,
-          closeFileMentionMenu: noop,
-          fitApprovalArea: noop,
-        });
-        try {
-          // 问答展开态：is-qa-overlap=true、is-compact-for-approval=true、is-approval-collapsed=false
-          ctrl.syncApprovalDockState();
-          assert.equal(composerDockStage.classList.contains("is-qa-overlap"), true);
-          assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), false);
-          assert.equal(form.classList.contains("is-compact-for-approval"), true);
-
-          // 切入 composer-focus 折叠态：注册 "approval-composer-focus" 浮层且拒绝 outside / dialog[open]
-          panelMode = "composer-focus";
-          ctrl.syncApprovalDockState();
-          assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), true);
-          const reg = overlayRegs.find(r => r.kind === "approval-composer-focus");
-          assert.ok(reg, "composer-focus 态必须向 overlay-coordinator 注册 approval-composer-focus 浮层");
-          assert.equal(reg.close("outside"), false, "approval-composer-focus 必须拒绝 outside 点击关闭");
-          openDialog = { id: "dlg-open" };
-          assert.equal(reg.close("escape"), false, "存在 dialog[open] 时 approval-composer-focus 不得拦截 Esc");
-          openDialog = null;
-
-          // onSubmittedCleared 与 onHidden 必须失焦并复位为 card
-          ctrl.onSubmittedCleared();
-          assert.equal(blurCalls >= 1, true, "onSubmittedCleared 必须经 blurPromptForApproval 失焦");
-          assert.equal(panelMode, "card", "onSubmittedCleared 必须恢复 card 态");
-
-          panelMode = "composer-focus";
-          ctrl.onHidden();
-          assert.equal(panelMode, "card", "onHidden 必须复位 composer-focus 至 card 态");
-          assert.equal(overlayClosed >= 1, true, "onHidden 必须关闭审批卡子浮层");
-        } finally {
-          ctrl.dispose();
-        }
-      },
-      {
-        globals: {
-          document: fakeDocAf,
-          getComputedStyle: () => ({ transitionDuration: "0s", getPropertyValue: () => "" }),
+  const overlayRegs = [];
+  let panelMode = "card";
+  let hasRequests = true;
+  let approvalKind = "question";
+  let blurCalls = 0;
+  let overlayClosed = 0;
+  let openDialog = null;
+  const composerArea = makeMiniEl("div");
+  const composerDockStage = makeMiniEl("div");
+  const approvalArea = makeMiniEl("div");
+  approvalArea.classList.add("has-active-question");
+  const form = makeMiniEl("form");
+  const prompt = makeMiniEl("div");
+  const quotesBar = makeMiniEl("div");
+  composerArea.closest = () => null;
+  const fakeDocAf = {
+    activeElement: null,
+    querySelector: sel => (sel === "dialog[open]" ? openDialog : null),
+    addEventListener: noop,
+    removeEventListener: noop,
+  };
+  await withHarnessMocks(
+    mockModules([], {
+      overlayCoordinator: {
+        registerOverlay: spec => {
+          overlayRegs.push(spec);
+          return () => {};
         },
       },
-    );
-  }
+      approvalDeck: {
+        closeApprovalDeckOverlays: () => {
+          overlayClosed += 1;
+        },
+        getApprovalPanelMode: () => panelMode,
+        getApprovalRequestsKind: () => approvalKind,
+        hasActiveApprovalRequests: () => hasRequests,
+        resetApprovalPanelState: () => {
+          panelMode = "card";
+        },
+        setApprovalPanelMode: (_area, next) => {
+          panelMode = next;
+        },
+        subscribeApprovalPanelMode: () => () => {},
+      },
+      promptEditor: {
+        blurPromptForApproval: () => {
+          blurCalls += 1;
+        },
+        resizePrompt: noop,
+      },
+      dom: { element: makeMiniEl, button: makeMiniBtn },
+    }),
+    async loader => {
+      const afMod = await loader.importModule("features/composer/composer-approval-focus.js");
+      const ctrl = afMod.createComposerApprovalFocusController({
+        pane: { id: "pane-af-1", root: composerArea },
+        refs: { composerArea, composerDockStage, approvalArea, form, prompt, quotesBar },
+        draftLineBadge: makeMiniEl("span"),
+        lifecycleAbort: new AbortController(),
+        composerScroll: { expand: noop },
+        isDisposed: () => false,
+        isPromptReadOnly: () => false,
+        isComposerReady: () => true,
+        canTakeFocus: () => true,
+        isInComposerPass: () => false,
+        updateSessionComposer: noop,
+        syncQuotesBar: noop,
+        closeSkillMenu: noop,
+        closeFileMentionMenu: noop,
+        fitApprovalArea: noop,
+      });
+      try {
+        // 问答展开态：is-qa-overlap=true、is-compact-for-approval=true、is-approval-collapsed=false
+        ctrl.syncApprovalDockState();
+        assert.equal(composerDockStage.classList.contains("is-qa-overlap"), true);
+        assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), false);
+        assert.equal(form.classList.contains("is-compact-for-approval"), true);
 
+        // 切入 composer-focus 折叠态：注册 "approval-composer-focus" 浮层且拒绝 outside / dialog[open]
+        panelMode = "composer-focus";
+        ctrl.syncApprovalDockState();
+        assert.equal(composerDockStage.classList.contains("is-approval-collapsed"), true);
+        const reg = overlayRegs.find(r => r.kind === "approval-composer-focus");
+        assert.ok(reg, "composer-focus 态必须向 overlay-coordinator 注册 approval-composer-focus 浮层");
+        assert.equal(reg.close("outside"), false, "approval-composer-focus 必须拒绝 outside 点击关闭");
+        openDialog = { id: "dlg-open" };
+        assert.equal(reg.close("escape"), false, "存在 dialog[open] 时 approval-composer-focus 不得拦截 Esc");
+        openDialog = null;
+
+        // onSubmittedCleared 与 onHidden 必须失焦并复位为 card
+        ctrl.onSubmittedCleared();
+        assert.equal(blurCalls >= 1, true, "onSubmittedCleared 必须经 blurPromptForApproval 失焦");
+        assert.equal(panelMode, "card", "onSubmittedCleared 必须恢复 card 态");
+
+        panelMode = "composer-focus";
+        ctrl.onHidden();
+        assert.equal(panelMode, "card", "onHidden 必须复位 composer-focus 至 card 态");
+        assert.equal(overlayClosed >= 1, true, "onHidden 必须关闭审批卡子浮层");
+      } finally {
+        ctrl.dispose();
+      }
+    },
+    {
+      globals: {
+        document: fakeDocAf,
+        getComputedStyle: () => ({ transitionDuration: "0s", getPropertyValue: () => "" }),
+      },
+    },
+  );
+});
+
+test("审批卡：紧凑编辑器只响应主动聚焦，保护展开过渡", async () => {
   // 3) prompt-editor.js 单一焦点门面（focusPromptEditor / blurPromptForApproval）与紧凑态/过渡锁行为
   const selections = [];
   let expandedApprovalAreas = 0;
@@ -3041,7 +3109,9 @@ async function verifyApprovalDeckComposerFocusAndPromptEditor() {
       },
     },
   );
+});
 
+test("审批卡：目标标签后同步光标，输入法组合时不抢焦", async () => {
   // 4) setPromptSelection：编辑器已获焦且非输入法组合期间须显式调用 view.focus() 强制同步 DOM 选区，
   //    避免失焦期间插入 goalBadge 后 state.selection 相等导致 updateStateInner 跳过 domSel.sync()、光标滞留目标标签左侧。
   let pmDispatches = 0;
@@ -3107,7 +3177,7 @@ async function verifyApprovalDeckComposerFocusAndPromptEditor() {
     },
     { globals: { document: mockDoc, window: { getSelection: () => ({ isCollapsed: true, rangeCount: 0 }) } } },
   );
-}
+});
 
 async function verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule) {
   // 4) fitFloatingApprovalArea 在文档流 .composer-dock-stage 下动态保留正文阅读高度，且 --approval-lift 固定 0px
@@ -3166,6 +3236,7 @@ async function verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule
   const prevDoc = globalThis.document;
   const prevWinDeck = globalThis.window;
   const mockBody = makeMockNode("body");
+  mockBody.setConnected(true);
   let mockOpenDialog = null;
   const winListeners = new Map();
   globalThis.window = {
@@ -3194,6 +3265,7 @@ async function verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule
   const overlayModule = await import(new URL("../../assets/harness/core/overlay-coordinator.js", import.meta.url));
   try {
     const root = makeMockNode("div", "approval-area");
+    mockBody.append(root);
     const panelEvents = [];
     root._onApprovalPanelChange = e => panelEvents.push(e);
 
@@ -3451,13 +3523,12 @@ async function verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule
   }
 }
 
-test("问答与审核重构：文档流停靠、问答展开/收起均叠在排队上、两行紧凑输入区与三态联动、多题步进与双端拆分按钮", async () => {
-  const sheet = loadHarnessCss();
+test("审批卡：文档流停靠与展开收起时的层叠顺序", () => verifyApprovalDeckCssContracts(loadHarnessCss()));
+
+test("审批卡：多题步进和双端拆分按钮", async () => {
   const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
   await deckModule.preloadApprovalDeckRenderer();
   const rulesModule = await import(new URL("../../assets/harness/features/composer/composer-rules.js", import.meta.url));
-  verifyApprovalDeckCssContracts(sheet);
-  await verifyApprovalDeckComposerFocusAndPromptEditor();
   await verifyApprovalDeckRuntimeStepAndSplitMenu(deckModule, rulesModule);
 });
 
@@ -3535,6 +3606,7 @@ async function withAutoAdvanceDeckEnv(run) {
 
 function verifyAutoAdvanceCoreFlows({ deckModule, makeMockNode, timers, advanceClock }) {
   const root = makeMockNode("div", "approval-area");
+  root.setConnected(true);
   const qaCard = makeMockNode("section", "approval-card question-card");
   qaCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q-auto"]';
   qaCard.remoteRequestSignature = "qa-auto-1";
@@ -4264,71 +4336,62 @@ async function verifySettlePendingFileReferenceAndExports() {
   );
 }
 
-test("方案 2：无协议头公网域名不误判为本地路径，且支持正文隐式文件引用批量存在性校验与原位定态", async () => {
-  await verifyImplicitFileRefDomainAndMarkdown();
-  await verifyWorkspacePathsExistBatchProbing();
-  await verifySettlePendingFileReferenceAndExports();
-});
+test("隐式文件引用：域名与 Markdown 中的路径识别", verifyImplicitFileRefDomainAndMarkdown);
+test("隐式文件引用：批量校验工作区路径是否存在", verifyWorkspacePathsExistBatchProbing);
+test("隐式文件引用：待确认引用原位更新", verifySettlePendingFileReferenceAndExports);
 
-test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收缩保位、增长消费、上滑无感裁减与短会话零伪滚动条", async () => {
+const makeScroller = ({ clientHeight = 600, contentHeight = 1000, scrollTop = 400 } = {}) => {
+  let content = contentHeight;
+  let buffer = 0;
+  let top = scrollTop;
+  const props = new Map();
+  const classes = new Set();
+  return {
+    isConnected: true,
+    clientHeight,
+    classList: {
+      contains: name => classes.has(name),
+      add: name => classes.add(name),
+      remove: name => classes.delete(name),
+    },
+    style: {
+      setProperty(name, value) {
+        props.set(name, value);
+        if (name === "--messages-shrink-buffer") buffer = Number.parseFloat(value) || 0;
+      },
+      removeProperty(name) {
+        props.delete(name);
+        if (name === "--messages-shrink-buffer") buffer = 0;
+      },
+      getPropertyValue(name) {
+        return props.get(name) || "";
+      },
+    },
+    setContentHeight(next) {
+      content = next;
+      const maxTop = Math.max(0, content + buffer - clientHeight);
+      if (top > maxTop) top = maxTop;
+    },
+    get scrollHeight() {
+      return Math.max(clientHeight, content + buffer);
+    },
+    get scrollTop() {
+      return top;
+    },
+    set scrollTop(value) {
+      const maxTop = Math.max(0, content + buffer - clientHeight);
+      top = Math.max(0, Math.min(maxTop, value));
+    },
+  };
+};
+
+test("滚动收缩缓冲：贴底收缩保位，增长消费后再次收缩并上滑裁减", async () => {
   await withMarkdownScrollGlobals(async () => {
-    const {
-      clearScrollShrinkBuffer,
-      createWidthScrollAnchor,
-      decayScrollShrinkBufferOnUserScroll,
-      getScrollShrinkBufferPx,
-      noteScrollShrinkBaseline,
-      settleScrollAfterContentChange,
-      withStableMessageLayout,
-    } = await import("../../assets/harness/markdown.js");
-
-    const makeScroller = ({ clientHeight = 600, contentHeight = 1000, scrollTop = 400 } = {}) => {
-      let content = contentHeight;
-      let buffer = 0;
-      let top = scrollTop;
-      const props = new Map();
-      const classes = new Set();
-      return {
-        isConnected: true,
-        clientHeight,
-        classList: {
-          contains: name => classes.has(name),
-          add: name => classes.add(name),
-          remove: name => classes.delete(name),
-        },
-        style: {
-          setProperty(name, value) {
-            props.set(name, value);
-            if (name === "--messages-shrink-buffer") buffer = Number.parseFloat(value) || 0;
-          },
-          removeProperty(name) {
-            props.delete(name);
-            if (name === "--messages-shrink-buffer") buffer = 0;
-          },
-          getPropertyValue(name) {
-            return props.get(name) || "";
-          },
-        },
-        setContentHeight(next) {
-          content = next;
-          const maxTop = Math.max(0, content + buffer - clientHeight);
-          if (top > maxTop) top = maxTop;
-        },
-        get scrollHeight() {
-          return Math.max(clientHeight, content + buffer);
-        },
-        get scrollTop() {
-          return top;
-        },
-        set scrollTop(value) {
-          const maxTop = Math.max(0, content + buffer - clientHeight);
-          top = Math.max(0, Math.min(maxTop, value));
-        },
-      };
-    };
-
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, decayScrollShrinkBufferOnUserScroll } = await import(
+      "../../assets/harness/markdown.js"
+    );
     // 1) 贴底流式/异步内容从 2 行缩成 1 行（-28px）：缓冲吸收 28px，scrollTop 保持 400px 零跳动
-    const scroller = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+    const scroller = makeScroller();
     const base1 = noteScrollShrinkBaseline(scroller);
     scroller.setContentHeight(972);
     settleScrollAfterContentChange(scroller, base1, { follow: true, allowAbsorb: true });
@@ -4356,9 +4419,16 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     scroller.scrollTop = 330;
     decayScrollShrinkBufferOnUserScroll(scroller);
     assert.equal(getScrollShrinkBufferPx(scroller), 0);
+  });
+});
 
+test("滚动收缩缓冲：HiDPI 小数位移向下取整，不反向钳位", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, decayScrollShrinkBufferOnUserScroll } = await import(
+      "../../assets/harness/markdown.js"
+    );
     // 3b) HiDPI 小数 scrollTop（359.4）上滑裁减采用向下取整，绝不超裁 1px 引发反向 clamp
-    const hidpi = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+    const hidpi = makeScroller();
     const hidpiBase = noteScrollShrinkBaseline(hidpi);
     hidpi.setContentHeight(940);
     settleScrollAfterContentChange(hidpi, hidpiBase, { follow: true, allowAbsorb: true });
@@ -4367,14 +4437,26 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     decayScrollShrinkBufferOnUserScroll(hidpi);
     assert.equal(getScrollShrinkBufferPx(hidpi), 20, "distanceFromBottom=40.6 时最多裁 40px，剩余 20px 不触发二次 clamp");
     assert.equal(hidpi.scrollTop, 359.4);
+  });
+});
 
+test("滚动收缩缓冲：短会话收缩不产生滚动条", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange } = await import("../../assets/harness/markdown.js");
     // 4) 短会话（未产生滚动条，scrollTop=0）收缩时不增加底部缓冲，不制造伪滚动条
     const shortScroller = makeScroller({ clientHeight: 600, contentHeight: 320, scrollTop: 0 });
     const shortBase = noteScrollShrinkBaseline(shortScroller);
     shortScroller.setContentHeight(292);
     settleScrollAfterContentChange(shortScroller, shortBase, { follow: true, allowAbsorb: true });
     assert.equal(getScrollShrinkBufferPx(shortScroller), 0);
+  });
+});
 
+test("滚动收缩缓冲：大幅收缩按视口限制上限，支持主动清零", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, clearScrollShrinkBuffer } = await import(
+      "../../assets/harness/markdown.js"
+    );
     // 5) 超过上限（min(35% 视口高, 160px)）受帽约束，clearScrollShrinkBuffer 彻底清零
     const capped = makeScroller({ clientHeight: 600, contentHeight: 1400, scrollTop: 800 });
     const capBase = noteScrollShrinkBaseline(capped);
@@ -4383,10 +4465,15 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     assert.equal(getScrollShrinkBufferPx(capped), 160, "600px 视口上限应为 min(210, 160) = 160px");
     clearScrollShrinkBuffer(capped);
     assert.equal(getScrollShrinkBufferPx(capped), 0);
+  });
+});
 
+test("滚动收缩缓冲：恢复原位置仍抑制中间钳位产生的异步滚动", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { createWidthScrollAnchor, withStableMessageLayout } = await import("../../assets/harness/markdown.js");
     // 6) withStableMessageLayout 吸收收缩恢复到原 scrollTop（beforeTop === afterTop）时，
     //    必须经 { force: true } 强制武装 widthAnchor.suppressScroll，防止浏览器中间 clamp 排队的异步 scroll 泄漏
-    const clampScroller = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+    const clampScroller = makeScroller();
     const anchor = createWidthScrollAnchor({ getRoot: () => clampScroller, isFollowing: () => true });
     let onScrollCalls = 0;
     withStableMessageLayout(
@@ -4406,9 +4493,16 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     assert.equal(onScrollCalls, 1, "即使恢复后 scrollTop 回到 400，仍须通知 onScrollChange 武装抑制窗口");
     assert.equal(anchor.consumeProgrammaticScroll(clampScroller), true, "随后到达的异步 scroll 事件必须被 widthAnchor.consumeProgrammaticScroll 吸收");
     anchor.dispose();
+  });
+});
 
+test("滚动收缩缓冲：手动切换布局禁用吸收时清空已有缓冲", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, withStableMessageLayout } = await import(
+      "../../assets/harness/markdown.js"
+    );
     // 7) allowShrinkAbsorb: false（如 Mermaid 手动切换源码/图表）不吸收并立即清零此前已累积的底部缓冲
-    const noAbsorb = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+    const noAbsorb = makeScroller();
     const preMermaidBase = noteScrollShrinkBaseline(noAbsorb);
     noAbsorb.setContentHeight(920);
     settleScrollAfterContentChange(noAbsorb, preMermaidBase, { follow: true, allowAbsorb: true });
@@ -4429,7 +4523,12 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     );
     assert.equal(getScrollShrinkBufferPx(noAbsorb), 0, "allowShrinkAbsorb: false 必须立即清零此前已累积的底部缓冲");
     assert.equal(manualNotified, true, "清零缓冲与回缩定位必须通知 onScrollChange({ force: true })");
+  });
+});
 
+test("滚动收缩缓冲：内容缩至视口以内时不留幽灵滚动条", async () => {
+  await withMarkdownScrollGlobals(async () => {
+    const { getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange } = await import("../../assets/harness/markdown.js");
     // 8) 已有缓冲时内容大幅回缩至整段小于视口（CSSOM 钳位 scrollHeight === clientHeight）：
     //    立即清零旧缓冲且不继续抬升，绝不制造幽灵滚动条
     const collapsedShort = makeScroller({ clientHeight: 500, contentHeight: 520, scrollTop: 20 });
@@ -4462,8 +4561,11 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     assert.equal(getScrollShrinkBufferPx(midShort), 0, "afterContentHeight(450) <= clientHeight(500) 时必须立即清零既有 80px 缓冲");
     assert.equal(midShort.scrollHeight, 500);
     assert.equal(midShort.scrollTop, 0);
+  });
+});
 
-    // 9) 核心模块行为：分容器 refreshMarkdown 分发与 Markdown 渲染器预热/等待导出
+test("Markdown：侧边面板独立接收重绘回调并支持渲染器预热等待", async () => {
+  await withMarkdownScrollGlobals(async () => {
     await withHarnessMocks(mockModules(["diagnostics"]), async loader => {
       const paneRegistry = await loader.importModule("core/pane-registry.js");
       const refreshed = [];
@@ -4789,8 +4891,7 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   });
 });
 
-test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续进度条、内联标签与2px紧致选项、折叠自由输入、滑屏切题与左下角未作答提示", async () => {
-  // 1) CSS 契约校验：确保三段式 Flex、题头内联流式与 max-height、选项 2px 内间距与 PC 进度条限宽完整落地且零 :has() 混写
+test("OPT-023：问答弹窗三段布局、题干和选项间距", async () => {
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".composer-dock-stage .approval-card.question-card", "display", "flex"), true);
   assert.equal(sheet.hasDeclaration(".composer-dock-stage .approval-card.question-card", "flex-direction", "column"), true);
@@ -4834,8 +4935,8 @@ test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续�
     true,
     "离线或提交中时折叠自由回答触发行须呈现禁用态",
   );
-
-  // 2) 运行时行为验证
+});
+async function mountQuestionDeck(t) {
   const makeNode = (tag, className = "", text = "") =>
     makeBubbleApprovalNode(tag, className, text, {
       scrollTop: 0,
@@ -4880,287 +4981,301 @@ test("OPT-023：问答弹窗三段式吸顶吸底、单题留1段与>6题连续�
     body: makeNode("body"),
   };
 
-  try {
-    const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
-    await deckModule.preloadApprovalDeckRenderer();
-    const elicitationModule = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
-    const root = makeNode("div", "approval-area");
-
-    // 2a) 单题也保留 1 段不可点击进度条 + 收起按钮同行
-    const singleCard = makeNode("section", "approval-card question-card");
-    singleCard.remoteRequestKey = '["t-opt023","single","s1"]';
-    singleCard.remoteRequestSignature = "opt023-single";
-    const sf1 = makeNode("div", "question-label question-field");
-    sf1.append(elicitationModule.createQuestionFieldHead({ text: "单题验证" }));
-    const sfOther = elicitationModule.createCollapsibleOtherInput({
-      value: "",
-      triggerLabel: "输入其他回答…",
-      onInput: () => {},
-    });
-    sf1.append(sfOther.container);
-    singleCard.append(sf1);
-    deckModule.applyCompactApprovalDeck(root, [singleCard], [{ id: "s1", method: "item/tool/requestUserInput", params: {} }]);
-    const singleTrack = singleCard.querySelector(".approval-deck-progress.is-single-seg");
-    assert.ok(singleTrack, "单题也必须保留 1 段进度条");
-    const singleSegs = singleTrack.querySelectorAll(".approval-deck-progress-seg");
-    assert.equal(singleSegs.length, 1);
-    assert.equal(singleSegs[0].disabled, true);
-    assert.ok(singleCard.querySelector(".approval-deck-top-bar .approval-deck-collapse-btn"), "收起按钮须与单段进度条同行");
-    assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "带选项且为空时自由回答默认折叠");
-    sfOther.trigger.click();
-    assert.equal(sfOther.container.classList.contains("is-collapsed"), false, "点击触发行展开自由回答输入框");
-    sfOther.input.value = "手写内容";
-    sfOther.input.oninput();
-    sfOther.clearBtn.click();
-    assert.equal(sfOther.input.value, "", "点击 × 按钮应清空内容");
-    assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "点击 × 按钮后应重新收合");
-
-    // 2b) 3 题卡片：点击顶部分段直跳、末题左下角纯文本「第 1 题未作答」（无跳题按钮/无暂停按钮）、滚动取消自动跳题与阴影、左右轻滑切题
-    const multiCard = makeNode("section", "approval-card question-card");
-    multiCard.remoteRequestKey = '["t-opt023","multi","m1"]';
-    multiCard.remoteRequestSignature = "opt023-multi";
-    const makeField = (idx, title) => {
-      const f = makeNode("div", "question-label question-field");
-      f.append(elicitationModule.createQuestionFieldHead({ tag: "交互方案", text: title }));
-      const opts = makeNode("div", "question-options question-options--list");
-      let picked = false;
-      const opt = elicitationModule.createQuestionOptionRow({
-        index: 0,
-        label: `选项 ${idx + 1}`,
-        onClick: () => {
-          picked = !picked;
-          elicitationModule.syncQuestionOptionState(opt, picked);
-        },
-      });
-      opts.append(opt);
-      f.append(opts);
-      return { f, opt };
-    };
-    const m1 = makeField(0, "第一题超长题干");
-    const m2 = makeField(1, "第二题超长题干");
-    const m3 = makeField(2, "第三题末题");
-    const mFooter = makeNode("div", "question-footer");
-    const mStatus = makeNode("p", "question-status muted");
-    const mActions = makeNode("div", "approval-actions question-actions");
-    const mCancel = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "取消问答");
-    const mDecline = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "拒绝回答");
-    const mSubmit = makeNode("button", "ui-button ui-button--primary primary ui-button--sm", "提交回答");
-    mActions.append(mCancel, mDecline, mSubmit);
-    mFooter.append(mStatus, mActions);
-    multiCard.append(m1.f, m2.f, m3.f, mFooter);
-
-    const mReq = { id: "m1", method: "item/tool/requestUserInput", params: {} };
-    deckModule.applyCompactApprovalDeck(root, [multiCard], [mReq]);
-    const segs = multiCard.querySelectorAll(".approval-deck-progress-seg");
-    assert.equal(segs.length, 3, "3 题应渲染 3 段可点击进度条");
-    assert.equal(multiCard.querySelector(".v2-pause-auto"), null, "底部不得渲染暂停按钮");
-
-    // 勾选第 1 题 -> 启动 3s 倒计时进度条 + 第 1 段即时变绿；滚动选项区立即取消自动跳题并点亮头部阴影
-    m1.opt.click();
-    assert.equal(timers.size, 1);
-    assert.ok(multiCard.querySelector(".approval-step-next-btn.is-auto-advancing .approval-step-auto-bar"), "自动跳题期间下一题按钮底边应显示 3 秒倒计时条");
-    assert.equal(segs[0].classList.contains("is-answered"), true, "勾选选项后对应进度条分段应即时标记已作答");
-    const scroll1 = m1.f.querySelector(".question-field-scroll");
-    assert.ok(scroll1, "选项区须被包裹在独立滚动容器 .question-field-scroll 中");
-    scroll1.scrollTop = 24;
-    scroll1.dispatchEvent({ type: "scroll", target: scroll1, bubbles: false });
-    assert.equal(timers.size, 0, "滚动中间选项区须立即取消 3 秒自动跳题计时");
-    assert.equal(m1.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "向下滚动后题干区应浮现顶部边界阴影");
-    assert.equal(mFooter.classList.contains("has-scroll-bottom"), true, "未滚到底部时底栏应浮现底部边界阴影");
-
-    // 手势防护：PC 鼠标拖拽、右键与不同 pointerId 不得触发滑屏切题；仅触屏主指针左滑切至第 2 题，且切题后短时拦截合成 click 防误选
-    scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 260, clientY: 100 });
-    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 140, clientY: 100 });
-    assert.equal(m1.f.hidden, false, "桌面鼠标横向拖拽不得误触发滑屏切题");
-    scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 260, clientY: 100 });
-    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 3, clientX: 140, clientY: 100 });
-    assert.equal(m1.f.hidden, false, "多指触控不同 pointerId 不得误配对触发切题");
-    scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 160, clientY: 108 });
-    assert.equal(m2.f.hidden, false, "选项区触屏向左轻滑 >=56px 应切至第 2 题");
-    let syntheticClickPrevented = false;
-    scroll1.dispatchEvent({
-      type: "click",
-      target: m1.opt,
-      preventDefault() {
-        syntheticClickPrevented = true;
-      },
-      stopImmediatePropagation() {},
-      stopPropagation() {},
-    });
-    assert.equal(syntheticClickPrevented, true, "滑屏切题后紧随的合成 click 须被拦截，防止误选选项");
-
-    // 收起后重新展开为 card 时须刷新当前滚动区阴影
-    const scroll2 = m2.f.querySelector(".question-field-scroll");
-    scroll2.scrollTop = 18;
-    deckModule.setApprovalPanelMode(root, "manual-collapse");
-    m2.f.querySelector(".question-field-head").classList.remove("has-scroll-top");
-    deckModule.setApprovalPanelMode(root, "card");
-    assert.equal(m2.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "从收起态重新展开须立即刷新滚动边界阴影");
-
-    // 直接点击顶部分段第 3 段跳到末题（此时第 2 题未答 -> 底部左侧显示纯文本「第 2 题未作答」，无跳转按钮）
-    multiCard.querySelectorAll(".approval-deck-progress-seg")[2].click();
-    assert.equal(m3.f.hidden, false, "点击顶部分段进度条应直接跳转至第 3 题");
-    assert.equal(mStatus.textContent, "第 2 题未作答", "末题存在未答前置题时底部左侧应展示精简纯文本提示");
-    assert.equal(mStatus.classList.contains("is-warn"), true);
-    assert.equal(mFooter.querySelectorAll("button").length, 3, "AGY 3 按钮底栏不得夹杂「去第 X 题」或「暂停」额外按钮");
-
-    // 外部业务状态写入后，清理漏答提示不得误清空业务状态文案
-    mStatus.textContent = "正在确认回答结果。";
-    multiCard.querySelectorAll(".approval-deck-progress-seg")[0].click();
-    assert.equal(mStatus.textContent, "正在确认回答结果。", "切换题目清理漏答标记时不得误删外部业务状态文案");
-    assert.equal(mStatus.classList.contains("is-warn"), false);
-
-    // 提交锁定（updateBlockingApprovalControls）只锁表单控件与操作按钮，绝不锁死顶部进度条、多请求切换与收起弹窗按钮
-    const stateModule = await import(new URL("../../assets/harness/features/approval-state.js", import.meta.url));
-    const replyKey = "opt023-lock-test";
-    stateModule.approvalReplies.set(replyKey, { state: "submitting", startedAt: Date.now() });
+  let unmount;
+  t.after(() => {
     try {
-      stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
-      assert.equal(m1.opt.disabled, true, "提交锁定期间题目选项须禁用");
-      assert.equal(mSubmit.disabled, true, "提交锁定期间提交按钮须禁用");
-      assert.equal(multiCard.querySelector(".approval-deck-collapse-btn").disabled, false, "提交锁定期间收起弹窗按钮不得被锁死");
-      assert.equal(multiCard.querySelectorAll(".approval-deck-progress-seg")[1].disabled, false, "提交锁定期间顶部进度条切题浏览不得被锁死");
+      unmount?.();
     } finally {
-      stateModule.approvalReplies.delete(replyKey);
-      stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
     }
-    assert.equal(m1.opt.disabled, false, "解除提交锁定后选项应恢复可用");
+  });
+  const deckModule = await import(new URL("../../assets/harness/features/approval-deck.js", import.meta.url));
+  await deckModule.preloadApprovalDeckRenderer();
+  const elicitationModule = await import(new URL("../../assets/harness/features/elicitation-form.js", import.meta.url));
+  const root = makeNode("div", "approval-area");
+  root.setConnected(true);
+  unmount = () => deckModule.resetApprovalPanelState(root, { dispose: true });
+  return { makeNode, timers, deckModule, elicitationModule, root };
+}
+test("OPT-023：单题进度不可点击，自由回答可展开并清空", async t => {
+  const { makeNode, deckModule, elicitationModule, root } = await mountQuestionDeck(t);
+  const singleCard = makeNode("section", "approval-card question-card");
+  singleCard.remoteRequestKey = '["t-opt023","single","s1"]';
+  singleCard.remoteRequestSignature = "opt023-single";
+  const sf1 = makeNode("div", "question-label question-field");
+  sf1.append(elicitationModule.createQuestionFieldHead({ text: "单题验证" }));
+  const sfOther = elicitationModule.createCollapsibleOtherInput({
+    value: "",
+    triggerLabel: "输入其他回答…",
+    onInput: () => {},
+  });
+  sf1.append(sfOther.container);
+  singleCard.append(sf1);
+  deckModule.applyCompactApprovalDeck(root, [singleCard], [{ id: "s1", method: "item/tool/requestUserInput", params: {} }]);
+  const singleTrack = singleCard.querySelector(".approval-deck-progress.is-single-seg");
+  assert.ok(singleTrack, "单题也必须保留 1 段进度条");
+  const singleSegs = singleTrack.querySelectorAll(".approval-deck-progress-seg");
+  assert.equal(singleSegs.length, 1);
+  assert.equal(singleSegs[0].disabled, true);
+  assert.ok(singleCard.querySelector(".approval-deck-top-bar .approval-deck-collapse-btn"), "收起按钮须与单段进度条同行");
+  assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "带选项且为空时自由回答默认折叠");
+  sfOther.trigger.click();
+  assert.equal(sfOther.container.classList.contains("is-collapsed"), false, "点击触发行展开自由回答输入框");
+  sfOther.input.value = "手写内容";
+  sfOther.input.oninput();
+  sfOther.clearBtn.click();
+  assert.equal(sfOther.input.value, "", "点击 × 按钮应清空内容");
+  assert.equal(sfOther.container.classList.contains("is-collapsed"), true, "点击 × 按钮后应重新收合");
+});
 
-    // 2c) 超过 6 题（7 题）：顶部分段条自动降级为单条连续进度轨道
-    const sevenCard = makeNode("section", "approval-card question-card");
-    sevenCard.remoteRequestKey = '["t-opt023","seven","s7"]';
-    sevenCard.remoteRequestSignature = "opt023-seven";
-    for (let i = 0; i < 7; i++) {
-      const f = makeNode("div", "question-label question-field");
-      f.append(elicitationModule.createQuestionFieldHead({ text: `第 ${i + 1} 题` }));
-      sevenCard.append(f);
-    }
-    deckModule.applyCompactApprovalDeck(root, [sevenCard], [{ id: "s7", method: "item/tool/requestUserInput", params: {} }]);
-    assert.ok(sevenCard.querySelector(".approval-deck-progress-continuous .approval-deck-progress-fill"), "超过 6 题时顶部进度条须降级为连续进度轨道");
-    assert.equal(sevenCard.querySelectorAll(".approval-deck-progress-seg").length, 0);
+test("OPT-023：多题滑动和分段跳转、漏答提示与提交锁", async t => {
+  const { makeNode, timers, deckModule, elicitationModule, root } = await mountQuestionDeck(t);
+  const multiCard = makeNode("section", "approval-card question-card");
+  multiCard.remoteRequestKey = '["t-opt023","multi","m1"]';
+  multiCard.remoteRequestSignature = "opt023-multi";
+  const makeField = (idx, title) => {
+    const f = makeNode("div", "question-label question-field");
+    f.append(elicitationModule.createQuestionFieldHead({ tag: "交互方案", text: title }));
+    const opts = makeNode("div", "question-options question-options--list");
+    let picked = false;
+    const opt = elicitationModule.createQuestionOptionRow({
+      index: 0,
+      label: `选项 ${idx + 1}`,
+      onClick: () => {
+        picked = !picked;
+        elicitationModule.syncQuestionOptionState(opt, picked);
+      },
+    });
+    opts.append(opt);
+    f.append(opts);
+    return { f, opt };
+  };
+  const m1 = makeField(0, "第一题超长题干");
+  const m2 = makeField(1, "第二题超长题干");
+  const m3 = makeField(2, "第三题末题");
+  const mFooter = makeNode("div", "question-footer");
+  const mStatus = makeNode("p", "question-status muted");
+  const mActions = makeNode("div", "approval-actions question-actions");
+  const mCancel = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "取消问答");
+  const mDecline = makeNode("button", "ui-button ui-button--secondary ui-button--sm", "拒绝回答");
+  const mSubmit = makeNode("button", "ui-button ui-button--primary primary ui-button--sm", "提交回答");
+  mActions.append(mCancel, mDecline, mSubmit);
+  mFooter.append(mStatus, mActions);
+  multiCard.append(m1.f, m2.f, m3.f, mFooter);
 
-    // 2d) AGY 原生表单（renderElicitationForm）：3 按钮 + 必填/多选标签 + 配对 *_other 折叠 + boolean 横排 + 纯文本直出
-    const agyCard = makeNode("section", "approval-card question-card");
-    agyCard.remoteRequestKey = '["t-opt023","agy","a1"]';
-    agyCard.remoteRequestSignature = "opt023-agy";
-    const agyActions = makeNode("div", "approval-actions question-actions");
-    const agyDraft = new Map();
-    elicitationModule.renderElicitationForm(
-      agyCard,
-      agyActions,
+  const mReq = { id: "m1", method: "item/tool/requestUserInput", params: {} };
+  deckModule.applyCompactApprovalDeck(root, [multiCard], [mReq]);
+  const segs = multiCard.querySelectorAll(".approval-deck-progress-seg");
+  assert.equal(segs.length, 3, "3 题应渲染 3 段可点击进度条");
+  assert.equal(multiCard.querySelector(".v2-pause-auto"), null, "底部不得渲染暂停按钮");
+
+  // 勾选第 1 题 -> 启动 3s 倒计时进度条 + 第 1 段即时变绿；滚动选项区立即取消自动跳题并点亮头部阴影
+  m1.opt.click();
+  assert.equal(timers.size, 1);
+  assert.ok(multiCard.querySelector(".approval-step-next-btn.is-auto-advancing .approval-step-auto-bar"), "自动跳题期间下一题按钮底边应显示 3 秒倒计时条");
+  assert.equal(segs[0].classList.contains("is-answered"), true, "勾选选项后对应进度条分段应即时标记已作答");
+  const scroll1 = m1.f.querySelector(".question-field-scroll");
+  assert.ok(scroll1, "选项区须被包裹在独立滚动容器 .question-field-scroll 中");
+  scroll1.scrollTop = 24;
+  scroll1.dispatchEvent({ type: "scroll", target: scroll1, bubbles: false });
+  assert.equal(timers.size, 0, "滚动中间选项区须立即取消 3 秒自动跳题计时");
+  assert.equal(m1.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "向下滚动后题干区应浮现顶部边界阴影");
+  assert.equal(mFooter.classList.contains("has-scroll-bottom"), true, "未滚到底部时底栏应浮现底部边界阴影");
+
+  // 手势防护：PC 鼠标拖拽、右键与不同 pointerId 不得触发滑屏切题；仅触屏主指针左滑切至第 2 题，且切题后短时拦截合成 click 防误选
+  scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 260, clientY: 100 });
+  scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "mouse", button: 0, pointerId: 1, clientX: 140, clientY: 100 });
+  assert.equal(m1.f.hidden, false, "桌面鼠标横向拖拽不得误触发滑屏切题");
+  scroll1.dispatchEvent({ type: "pointerdown", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 260, clientY: 100 });
+  scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 3, clientX: 140, clientY: 100 });
+  assert.equal(m1.f.hidden, false, "多指触控不同 pointerId 不得误配对触发切题");
+  scroll1.dispatchEvent({ type: "pointerup", target: scroll1, pointerType: "touch", button: 0, pointerId: 2, clientX: 160, clientY: 108 });
+  assert.equal(m2.f.hidden, false, "选项区触屏向左轻滑 >=56px 应切至第 2 题");
+  let syntheticClickPrevented = false;
+  scroll1.dispatchEvent({
+    type: "click",
+    target: m1.opt,
+    preventDefault() {
+      syntheticClickPrevented = true;
+    },
+    stopImmediatePropagation() {},
+    stopPropagation() {},
+  });
+  assert.equal(syntheticClickPrevented, true, "滑屏切题后紧随的合成 click 须被拦截，防止误选选项");
+
+  // 收起后重新展开为 card 时须刷新当前滚动区阴影
+  const scroll2 = m2.f.querySelector(".question-field-scroll");
+  scroll2.scrollTop = 18;
+  deckModule.setApprovalPanelMode(root, "manual-collapse");
+  m2.f.querySelector(".question-field-head").classList.remove("has-scroll-top");
+  deckModule.setApprovalPanelMode(root, "card");
+  assert.equal(m2.f.querySelector(".question-field-head").classList.contains("has-scroll-top"), true, "从收起态重新展开须立即刷新滚动边界阴影");
+
+  // 直接点击顶部分段第 3 段跳到末题（此时第 2 题未答 -> 底部左侧显示纯文本「第 2 题未作答」，无跳转按钮）
+  multiCard.querySelectorAll(".approval-deck-progress-seg")[2].click();
+  assert.equal(m3.f.hidden, false, "点击顶部分段进度条应直接跳转至第 3 题");
+  assert.equal(mStatus.textContent, "第 2 题未作答", "末题存在未答前置题时底部左侧应展示精简纯文本提示");
+  assert.equal(mStatus.classList.contains("is-warn"), true);
+  assert.equal(mFooter.querySelectorAll("button").length, 3, "AGY 3 按钮底栏不得夹杂「去第 X 题」或「暂停」额外按钮");
+
+  // 外部业务状态写入后，清理漏答提示不得误清空业务状态文案
+  mStatus.textContent = "正在确认回答结果。";
+  multiCard.querySelectorAll(".approval-deck-progress-seg")[0].click();
+  assert.equal(mStatus.textContent, "正在确认回答结果。", "切换题目清理漏答标记时不得误删外部业务状态文案");
+  assert.equal(mStatus.classList.contains("is-warn"), false);
+
+  // 提交锁定（updateBlockingApprovalControls）只锁表单控件与操作按钮，绝不锁死顶部进度条、多请求切换与收起弹窗按钮
+  const stateModule = await import(new URL("../../assets/harness/features/approval-state.js", import.meta.url));
+  const replyKey = "opt023-lock-test";
+  stateModule.approvalReplies.set(replyKey, { state: "submitting", startedAt: Date.now() });
+  try {
+    stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
+    assert.equal(m1.opt.disabled, true, "提交锁定期间题目选项须禁用");
+    assert.equal(mSubmit.disabled, true, "提交锁定期间提交按钮须禁用");
+    assert.equal(multiCard.querySelector(".approval-deck-collapse-btn").disabled, false, "提交锁定期间收起弹窗按钮不得被锁死");
+    assert.equal(multiCard.querySelectorAll(".approval-deck-progress-seg")[1].disabled, false, "提交锁定期间顶部进度条切题浏览不得被锁死");
+  } finally {
+    stateModule.approvalReplies.delete(replyKey);
+    stateModule.updateBlockingApprovalControls(multiCard, replyKey, {});
+  }
+  assert.equal(m1.opt.disabled, false, "解除提交锁定后选项应恢复可用");
+});
+
+test("OPT-023：七题使用连续进度条", async t => {
+  const { makeNode, deckModule, elicitationModule, root } = await mountQuestionDeck(t);
+  const sevenCard = makeNode("section", "approval-card question-card");
+  sevenCard.remoteRequestKey = '["t-opt023","seven","s7"]';
+  sevenCard.remoteRequestSignature = "opt023-seven";
+  for (let i = 0; i < 7; i++) {
+    const f = makeNode("div", "question-label question-field");
+    f.append(elicitationModule.createQuestionFieldHead({ text: `第 ${i + 1} 题` }));
+    sevenCard.append(f);
+  }
+  deckModule.applyCompactApprovalDeck(root, [sevenCard], [{ id: "s7", method: "item/tool/requestUserInput", params: {} }]);
+  assert.ok(sevenCard.querySelector(".approval-deck-progress-continuous .approval-deck-progress-fill"), "超过 6 题时顶部进度条须降级为连续进度轨道");
+  assert.equal(sevenCard.querySelectorAll(".approval-deck-progress-seg").length, 0);
+});
+
+test("OPT-023：Antigravity 表单的必填、多选和自由回答", async t => {
+  const { makeNode, deckModule, elicitationModule, root } = await mountQuestionDeck(t);
+  const agyCard = makeNode("section", "approval-card question-card");
+  agyCard.remoteRequestKey = '["t-opt023","agy","a1"]';
+  agyCard.remoteRequestSignature = "opt023-agy";
+  const agyActions = makeNode("div", "approval-actions question-actions");
+  const agyDraft = new Map();
+  elicitationModule.renderElicitationForm(
+    agyCard,
+    agyActions,
+    {
+      id: "a1",
+      method: "item/tool/requestUserInput",
+      params: {
+        nativeForm: true,
+        questions: [
+          {
+            id: "q1",
+            kind: "multiSelect",
+            required: true,
+            question: "需要同步纳入哪些范围？",
+            options: [
+              { value: "pc", label: "(Recommended) PC 桌面端" },
+              { value: "mobile", label: "手机端 390px" },
+            ],
+          },
+          { id: "q1_other", kind: "string", required: false, question: "Other" },
+          {
+            id: "q2",
+            kind: "boolean",
+            required: false,
+            question: "是否保留旧版兼容？",
+            options: [
+              { value: "true", label: "是" },
+              { value: "false", label: "否" },
+            ],
+          },
+          { id: "q3", kind: "string", required: false, question: "补充备注" },
+        ],
+      },
+    },
+    agyDraft,
+    () => {},
+  );
+  const agyFooter = makeNode("div", "question-footer");
+  agyFooter.append(makeNode("p", "question-status muted"), agyActions);
+  agyCard.append(agyFooter);
+  deckModule.applyCompactApprovalDeck(root, [agyCard], [{ id: "a1", method: "item/tool/requestUserInput", params: { nativeForm: true } }]);
+  const agyFields = agyCard.querySelectorAll(".question-field");
+  assert.equal(agyFields.length, 3, "AGY q1 + q1_other 配对后总题数应为 3 题");
+  const visibleAgyBtns = agyActions.querySelectorAll("button").filter(btn => !btn.hidden);
+  assert.deepEqual(
+    visibleAgyBtns.map(btn => btn.textContent.trim()),
+    ["取消问答", "拒绝回答", "下一题"],
+    "AGY 表单非末题底部可见按钮应为取消问答/拒绝回答/下一题 3 按钮",
+  );
+  assert.ok(agyFields[0].querySelector(".question-tag--multi"), "AGY 多选题应展示蓝底多选标签");
+  assert.ok(agyFields[0].querySelector(".question-tag--required"), "AGY 必填题应展示琥珀底必填标签");
+  assert.equal(agyFields[0].querySelector(".question-other-collapsible.is-collapsed") !== null, true, "AGY 配对 *_other 默认折叠为触发行");
+  assert.ok(agyFields[1].querySelector(".question-options--inline-pair"), "AGY boolean 题保持横排容器类名");
+  assert.equal(agyFields[2].querySelector(".question-other-collapsible"), null, "AGY 纯文本题直接展示输入框，不套折叠触发行");
+});
+
+test("OPT-023：预设选项和自由回答互斥", async t => {
+  const { makeNode, elicitationModule } = await mountQuestionDeck(t);
+  const unifiedCard = makeNode("section", "approval-card question-card");
+  unifiedCard.remoteRequestKey = '["t-opt023","unified","u1"]';
+  unifiedCard.remoteRequestSignature = "opt023-unified";
+  let pickedValue = "opt-a";
+  let freeVal = "";
+  let changeCount = 0;
+  const { status: uStatus, renderedFields: uFields } = elicitationModule.renderQuestionCard(unifiedCard, {
+    title: "Codex 需要你回答",
+    count: 1,
+    fields: [
       {
-        id: "a1",
-        method: "item/tool/requestUserInput",
-        params: {
-          nativeForm: true,
-          questions: [
-            {
-              id: "q1",
-              kind: "multiSelect",
-              required: true,
-              question: "需要同步纳入哪些范围？",
-              options: [
-                { value: "pc", label: "(Recommended) PC 桌面端" },
-                { value: "mobile", label: "手机端 390px" },
-              ],
-            },
-            { id: "q1_other", kind: "string", required: false, question: "Other" },
-            {
-              id: "q2",
-              kind: "boolean",
-              required: false,
-              question: "是否保留旧版兼容？",
-              options: [
-                { value: "true", label: "是" },
-                { value: "false", label: "否" },
-              ],
-            },
-            { id: "q3", kind: "string", required: false, question: "补充备注" },
-          ],
+        title: "统一组件单轨验证",
+        options: [
+          { value: "opt-a", label: "选项 A", description: "首项默认选中" },
+          { value: "opt-b", label: "选项 B" },
+        ],
+        isSelected: val => !freeVal && pickedValue === val,
+        onSelectOption: (val, { clearInput }) => {
+          freeVal = "";
+          clearInput();
+          pickedValue = val;
+        },
+        inputMode: "collapsible-other",
+        inputValue: freeVal,
+        onInput: raw => {
+          freeVal = raw;
+          pickedValue = raw;
+        },
+        onChange: () => {
+          changeCount++;
         },
       },
-      agyDraft,
-      () => {},
-    );
-    const agyFooter = makeNode("div", "question-footer");
-    agyFooter.append(makeNode("p", "question-status muted"), agyActions);
-    agyCard.append(agyFooter);
-    deckModule.applyCompactApprovalDeck(root, [agyCard], [{ id: "a1", method: "item/tool/requestUserInput", params: { nativeForm: true } }]);
-    const agyFields = agyCard.querySelectorAll(".question-field");
-    assert.equal(agyFields.length, 3, "AGY q1 + q1_other 配对后总题数应为 3 题");
-    const visibleAgyBtns = agyActions.querySelectorAll("button").filter(btn => !btn.hidden);
-    assert.deepEqual(
-      visibleAgyBtns.map(btn => btn.textContent.trim()),
-      ["取消问答", "拒绝回答", "下一题"],
-      "AGY 表单非末题底部可见按钮应为取消问答/拒绝回答/下一题 3 按钮",
-    );
-    assert.ok(agyFields[0].querySelector(".question-tag--multi"), "AGY 多选题应展示蓝底多选标签");
-    assert.ok(agyFields[0].querySelector(".question-tag--required"), "AGY 必填题应展示琥珀底必填标签");
-    assert.equal(agyFields[0].querySelector(".question-other-collapsible.is-collapsed") !== null, true, "AGY 配对 *_other 默认折叠为触发行");
-    assert.ok(agyFields[1].querySelector(".question-options--inline-pair"), "AGY boolean 题保持横排容器类名");
-    assert.equal(agyFields[2].querySelector(".question-other-collapsible"), null, "AGY 纯文本题直接展示输入框，不套折叠触发行");
-
-    // 2e) 统一问答组件单轨契约（renderQuestionCard）：零 <form>/radio/.async-question-* 双轨，交互与互斥完整一致
-    const unifiedCard = makeNode("section", "approval-card question-card");
-    unifiedCard.remoteRequestKey = '["t-opt023","unified","u1"]';
-    unifiedCard.remoteRequestSignature = "opt023-unified";
-    let pickedValue = "opt-a";
-    let freeVal = "";
-    let changeCount = 0;
-    const { status: uStatus, renderedFields: uFields } = elicitationModule.renderQuestionCard(unifiedCard, {
-      title: "Codex 需要你回答",
-      count: 1,
-      fields: [
-        {
-          title: "统一组件单轨验证",
-          options: [
-            { value: "opt-a", label: "选项 A", description: "首项默认选中" },
-            { value: "opt-b", label: "选项 B" },
-          ],
-          isSelected: val => !freeVal && pickedValue === val,
-          onSelectOption: (val, { clearInput }) => {
-            freeVal = "";
-            clearInput();
-            pickedValue = val;
-          },
-          inputMode: "collapsible-other",
-          inputValue: freeVal,
-          onInput: raw => {
-            freeVal = raw;
-            pickedValue = raw;
-          },
-          onChange: () => {
-            changeCount++;
-          },
-        },
-      ],
-      statusText: "",
-      wrapActions: true,
-    });
-    assert.equal(unifiedCard.querySelector("form"), null, "统一问答组件不得再嵌套旧 <form class=async-question-form>");
-    assert.equal(unifiedCard.querySelectorAll("input[type=radio]").length, 0, "统一问答组件全部使用 button.question-option，不得残留 radio 双轨");
-    assert.ok(uStatus.classList.contains("question-status"));
-    assert.equal(unifiedCard.querySelector(".question-actions").classList.contains("question-actions--wrap"), true);
-    const uOpts = unifiedCard.querySelectorAll("button.question-option");
-    assert.equal(uOpts.length, 2);
-    assert.equal(uOpts[0].classList.contains("is-checked"), true);
-    uFields[0].otherControl.trigger.click();
-    uFields[0].input.value = "自定义说明";
-    uFields[0].input.oninput();
-    assert.equal(uOpts[0].classList.contains("is-checked"), false, "输入自由回答应自动取消单选高亮");
-    uOpts[1].click();
-    assert.equal(uOpts[1].classList.contains("is-checked"), true, "点选预设选项应高亮新项并清空收起自由输入");
-    assert.equal(uFields[0].input.value, "");
-    assert.equal(uFields[0].otherControl.container.classList.contains("is-collapsed"), true);
-    assert.equal(changeCount, 2, "选项与自由输入变更应统一触发 onChange 回调");
-
-    deckModule.resetApprovalPanelState(root, { dispose: true });
-  } finally {
-    globalThis.setTimeout = prevSetTimeout;
-    globalThis.clearTimeout = prevClearTimeout;
-    globalThis.document = prevDoc;
-    globalThis.window = prevWin;
-  }
+    ],
+    statusText: "",
+    wrapActions: true,
+  });
+  assert.equal(unifiedCard.querySelector("form"), null, "统一问答组件不得再嵌套旧 <form class=async-question-form>");
+  assert.equal(unifiedCard.querySelectorAll("input[type=radio]").length, 0, "统一问答组件全部使用 button.question-option，不得残留 radio 双轨");
+  assert.ok(uStatus.classList.contains("question-status"));
+  assert.equal(unifiedCard.querySelector(".question-actions").classList.contains("question-actions--wrap"), true);
+  const uOpts = unifiedCard.querySelectorAll("button.question-option");
+  assert.equal(uOpts.length, 2);
+  assert.equal(uOpts[0].classList.contains("is-checked"), true);
+  uFields[0].otherControl.trigger.click();
+  uFields[0].input.value = "自定义说明";
+  uFields[0].input.oninput();
+  assert.equal(uOpts[0].classList.contains("is-checked"), false, "输入自由回答应自动取消单选高亮");
+  uOpts[1].click();
+  assert.equal(uOpts[1].classList.contains("is-checked"), true, "点选预设选项应高亮新项并清空收起自由输入");
+  assert.equal(uFields[0].input.value, "");
+  assert.equal(uFields[0].otherControl.container.classList.contains("is-collapsed"), true);
+  assert.equal(changeCount, 2, "选项与自由输入变更应统一触发 onChange 回调");
 });
 
 test("ARCH-R38：审批与问答渲染器按需加载、空态零加载、重置取消与失败中文重试", async () => {

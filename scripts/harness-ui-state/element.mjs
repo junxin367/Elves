@@ -65,7 +65,8 @@ export class TestElement {
     this.dataset = {};
     this._attributes = new Map();
     this._eventsByType = new Map();
-    this.isConnected = true;
+    // 创建节点并不代表已有文档。由夹具连接根节点，子节点随插入和移除继承连接状态。
+    this.isConnected = false;
     this.style = {
       setProperty(k, v) {
         this[k] = String(v);
@@ -125,7 +126,7 @@ export class TestElement {
 
   setConnected(value) {
     this.isConnected = value;
-    for (const node of this.children) node.setConnected?.(value);
+    for (const node of this.childNodes ?? this.children) node.setConnected?.(value);
   }
 
   // 移动现有节点时保留对象身份；分别维护 childNodes 的场景中，children 不包含文本节点。
@@ -213,6 +214,8 @@ export class TestElement {
   }
   removeAttribute(name) {
     this.attributes.delete(name);
+    if (name === "id" || name === "title") this[name] = "";
+    if (name === "class") this.className = "";
     if (name.startsWith("data-")) delete this.dataset[dataKey(name)];
   }
 
@@ -473,6 +476,7 @@ export class ComposerInputElement extends TestElement {
   }
   removeAttribute(key) {
     delete this.attributes[key];
+    if (key === "id") this.id = "";
   }
   dispatchEvent(event) {
     for (const fn of this.listeners.get(event?.type) || []) fn(event);
@@ -525,16 +529,15 @@ export function eventHandlers(listeners = new Map(), normalize = event => event)
   };
 }
 
-export function createTestDocument(NodeClass, extraNodes, events) {
+export function createTestDocument(NodeClass, events) {
   const doc = {
     hidden: false,
     visibilityState: "visible",
-    extraById: new Map(),
     createElement: tag => new NodeClass(tag, "", "", doc),
     createTextNode: text => new NodeClass("#text", "", text, doc),
     createDocumentFragment: () => new NodeClass("#fragment", "", "", doc),
     getElementById(id) {
-      if (doc.extraById.has(id)) return doc.extraById.get(id);
+      if (!id) return null;
       for (const root of [doc.body, doc.head]) {
         const match = [root, ...root.querySelectorAll("*")].find(node => node?.id === id);
         if (match) return match;
@@ -556,14 +559,8 @@ export function createTestDocument(NodeClass, extraNodes, events) {
   doc.documentElement = doc.createElement("html");
   doc.head = doc.createElement("head");
   doc.body = doc.createElement("body");
+  doc.documentElement.append(doc.head, doc.body);
+  doc.documentElement.setConnected(true);
   doc.activeElement = doc.body;
-  for (const [id, node] of Object.entries(extraNodes)) {
-    const key = id.startsWith("#") ? id.slice(1) : id;
-    if (node && typeof node === "object") {
-      node.id ||= key;
-      node.ownerDocument ??= doc;
-    }
-    doc.extraById.set(key, node);
-  }
   return doc;
 }

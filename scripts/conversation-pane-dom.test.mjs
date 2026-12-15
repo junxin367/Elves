@@ -5257,6 +5257,201 @@ describe("conversation-pane-dom", () => {
     }
   });
 
+  describe("日期选择器", () => {
+    let server;
+    before(async () => {
+      assert.ok(sharedBrowser, "日期交互需要 Chromium");
+      server = await startInlineFixtureServer({
+        "/dates.html": {
+          contentType: "text/html; charset=utf-8",
+          body: `<!doctype html><html lang="zh-CN"><head><link rel="stylesheet" href="/style.css"></head>
+            <body><main style="width:320px;margin:32px"></main></body></html>`,
+        },
+      });
+    });
+    after(async () => server?.close());
+
+    async function openPicker(t, mode = "datetime") {
+      const page = await openIsolatedBrowserPage();
+      const { cdp } = page;
+      t.after(async () => {
+        await page.close();
+        assert.deepEqual(cdp.exceptions, []);
+      });
+      await cdp.navigateAndWaitLoad(`${server.baseUrl}/dates.html`);
+      await cdp.eval(`(async () => {
+        const dt = window.dt = await import("/ui/datetime.js");
+        const mode = ${JSON.stringify(mode)};
+        const day = (d, h = 0) => new Date(2026, 11, d, h).getTime();
+        const options = {
+          datetime: { value: "2026-12-01T09:30", min: day(1,9), max: day(2,9),
+            presets: [{label:"今天 10:00", resolve:()=>day(1,10)}, {label:"超范围预设", resolve:()=>day(5,10)}] },
+          date: { value: "2026-12-01", triggerMode: "trigger", size: "sm", compact: true },
+          "date-range": { size: "lg", placeholder: "全部时间", presets: [
+            {label:"12月5日至12日", resolve:()=>({start:day(5),end:day(12)})}
+          ] }
+        };
+        const changes = window.changes = [];
+        const container = document.querySelector("main");
+        window.bubbled = [];
+        container.addEventListener("change", e => { if (e.target === picker) bubbled.push(picker.value); });
+        const picker = window.picker = dt.createDateTimePicker({
+          id: "picker", label: "发送时间", mode, ...options[mode],
+          onChange: val => changes.push(val),
+          onRangeChange: (start, end) => changes.push([start, end])
+        });
+        window.current = () => dt.activeDateTimePicker;
+        window.pickerClosedAndFocused = () => !current() && document.activeElement === (picker.iconButton ?? picker);
+        container.append(picker);
+      })()`);
+      return cdp;
+    }
+
+    const icon = "#picker .ui-datetime-icon-btn";
+    const panel = ".ui-datetime-popover:not(.ui-menu-closing)";
+    async function chooseTime(cdp, part, value) {
+      await cdp.clickSelector(`${panel} .select-trigger[id$="-${part}"]`);
+      await cdp.clickSelector(`#active-popup [role="option"][data-value="${value}"]`);
+    }
+
+    test("日期选择器：输入框只编辑，失焦规范化，非法日期保留原文", async t => {
+      const cdp = await openPicker(t);
+      assert.deepEqual(
+        await cdp.eval(`[picker.matches("div.ui-datetime-trigger.ui-datetime-trigger--md.ui-datetime-trigger--mode-icon"),
+          picker.triggerMode, picker.offsetHeight, picker.value, picker.min, picker.max,
+          picker.inputElement.tagName, picker.inputElement.value, picker.iconButton.tagName, !!picker.iconButton.querySelector(".ui-datetime-icon")]`),
+        [true, "icon", 36, "2026-12-01T09:30", "2026-12-01T09:00", "2026-12-02T09:00", "INPUT", "2026-12-01 09:30", "BUTTON", true],
+      );
+      await cdp.eval("picker.click()");
+      await cdp.clickSelector(".ui-datetime-input");
+      assert.equal(await cdp.eval("!current() && document.activeElement === picker.inputElement"), true);
+      const type = async text => {
+        await cdp.eval("picker.inputElement.select()");
+        await cdp.send("Input.insertText", { text });
+      };
+      await type("2026/12/1 9:5");
+      assert.deepEqual(await cdp.eval("[picker.value, changes.at(-1), bubbled.at(-1)]"), Array(3).fill("2026-12-01T09:05"));
+      await cdp.eval("picker.inputElement.blur()");
+      assert.equal(await cdp.eval("picker.inputElement.value"), "2026-12-01 09:05");
+      await type("2026-02-30 10:00");
+      assert.deepEqual(await cdp.eval("[picker.value, picker.inputElement.value]"), ["", "2026-02-30 10:00"]);
+    });
+
+    test("日期选择器：程序同步不发变更，错误和禁用状态传到内部控件", async t => {
+      const cdp = await openPicker(t);
+      await cdp.eval('dt.setDateTimeValue(picker, "2026-12-01T09:45")');
+      assert.deepEqual(await cdp.eval("[picker.value, picker.inputElement.value, changes, bubbled]"), ["2026-12-01T09:45", "2026-12-01 09:45", [], []]);
+      for (const invalid of [true, false]) {
+        await cdp.eval(`dt.setDateTimeInvalid(picker, ${invalid})`);
+        assert.deepEqual(await cdp.eval(`[picker, picker.inputElement].map(n=>n.getAttribute("aria-invalid"))`), invalid ? ["true", "true"] : [null, null]);
+      }
+      await cdp.eval("picker.disabled = true");
+      await cdp.clickSelector(icon);
+      assert.deepEqual(await cdp.eval("[picker.inputElement.disabled, picker.iconButton.disabled, picker.dataset.disabled, current()]"), [
+        true,
+        true,
+        "true",
+        null,
+      ]);
+      await cdp.eval("picker.disabled = false");
+      await cdp.clickSelector(icon);
+      assert.equal(await cdp.eval("!!current()"), true);
+    });
+
+    test("日期选择器：预设遵守上下限，时间与确定按钮位于日历列内", async t => {
+      const cdp = await openPicker(t);
+      await cdp.clickSelector(icon);
+      const layout = await cdp.eval(`(() => {
+        const {node, hourSelect, minSelect, confirmBtn} = current();
+        const body = node.querySelector(".ui-datetime-body");
+        const [rail, content] = body.children;
+        const [calendar, footer] = content.children;
+        return {
+          expanded: [picker, picker.iconButton].map(n => n.getAttribute("aria-expanded")),
+          columns: [rail,content,calendar,footer].map(n => n.className),
+          inside: node.children.length === 1 && rail.getBoundingClientRect().right <= calendar.getBoundingClientRect().left
+            && footer.offsetWidth === calendar.offsetWidth && footer.contains(confirmBtn),
+          extra: !!node.querySelector("select") || /快捷选择|可选范围|UTC\\+/.test(node.textContent),
+          disabled: [...rail.children].map(b => b.disabled),
+          controls: [hourSelect,minSelect].map(n => [n.matches(".select-trigger"),n.popupWidth]),
+          confirm: [confirmBtn.matches(".ui-button--primary.ui-button--sm"),confirmBtn.textContent]
+        };
+      })()`);
+      assert.deepEqual(layout, {
+        expanded: ["true", "true"],
+        columns: ["ui-datetime-presets", "ui-datetime-content", "ui-datetime-calendar", "ui-datetime-footer"],
+        inside: true,
+        extra: false,
+        disabled: [false, true],
+        controls: [
+          [true, 96],
+          [true, 96],
+        ],
+        confirm: [true, "确定"],
+      });
+    });
+
+    test("日期选择器：快捷项和时分下拉实时更新，Esc 撤销并回焦", async t => {
+      const cdp = await openPicker(t);
+      await cdp.eval('dt.setDateTimeValue(picker, "2026-12-01T09:45")');
+      await cdp.clickSelector(icon);
+      await cdp.clickSelector(`${panel} .ui-datetime-preset`);
+      assert.deepEqual(await cdp.eval("[picker.value, picker.inputElement.value, changes.at(-1)]"), [
+        "2026-12-01T10:00",
+        "2026-12-01 10:00",
+        "2026-12-01T10:00",
+      ]);
+      await chooseTime(cdp, "hour", 14);
+      assert.equal(await cdp.eval("picker.value"), "2026-12-01T14:00");
+      await chooseTime(cdp, "minute", 25);
+      assert.deepEqual(await cdp.eval("[picker.value, picker.inputElement.value]"), ["2026-12-01T14:25", "2026-12-01 14:25"]);
+      await cdp.pressEscape();
+      assert.deepEqual(await cdp.eval("[pickerClosedAndFocused(), picker.value, picker.inputElement.value]"), [true, "2026-12-01T09:45", "2026-12-01 09:45"]);
+    });
+
+    test("日期选择器：确认保留已选时间并回焦图标", async t => {
+      const cdp = await openPicker(t);
+      await cdp.eval('dt.setDateTimeValue(picker, "2026-12-01T09:45")');
+      await cdp.clickSelector(icon);
+      await chooseTime(cdp, "hour", 11);
+      await cdp.clickSelector(`${panel} .ui-datetime-confirm`);
+      assert.deepEqual(await cdp.eval("[pickerClosedAndFocused(), picker.value]"), [true, "2026-12-01T11:45"]);
+    });
+
+    test("日期选择器：仅日期时整块打开，无快捷栏和时间底栏，选日即确认", async t => {
+      const cdp = await openPicker(t, "date");
+      assert.deepEqual(
+        await cdp.eval(`[picker.matches("button.ui-datetime-trigger--compact.ui-datetime-trigger--sm.ui-datetime-trigger--mode-trigger"),
+        picker.offsetHeight, picker.triggerMode, picker.inputElement, picker.iconButton]`),
+        [true, 32, "trigger", null, null],
+      );
+      await cdp.clickSelector("#picker");
+      assert.equal(await cdp.eval(`current().node.querySelector(".ui-datetime-presets, .ui-datetime-footer")`), null);
+      await cdp.clickSelector(`${panel} [data-date="2026-12-15"]`);
+      assert.deepEqual(await cdp.eval("[pickerClosedAndFocused(), picker.value]"), [true, "2026-12-15"]);
+    });
+
+    test("日期选择器：日期范围预设高亮，反选自动排序，Esc 恢复空范围", async t => {
+      const cdp = await openPicker(t, "date-range");
+      const [dec5, dec8, dec10, dec12] = await cdp.eval("[5, 8, 10, 12].map(d => new Date(2026, 11, d).getTime())");
+      assert.deepEqual(await cdp.eval("[picker.triggerMode, picker.offsetHeight]"), ["trigger", 40]);
+      await cdp.clickSelector("#picker");
+      await cdp.clickSelector(`${panel} .ui-datetime-preset`);
+      assert.deepEqual(
+        await cdp.eval(
+          `[current().node.matches(".ui-datetime-popover--range"), !!current().node.querySelector(".ui-datetime-day.is-in-range"), changes.at(-1)]`,
+        ),
+        [true, true, [dec5, dec12]],
+      );
+      await cdp.clickSelector(`${panel} [data-date="2026-12-10"]`);
+      assert.deepEqual(await cdp.eval("changes.at(-1)"), [dec10, null]);
+      await cdp.clickSelector(`${panel} [data-date="2026-12-08"]`);
+      assert.deepEqual(await cdp.eval("changes.at(-1)"), [dec8, dec10]);
+      await cdp.pressEscape();
+      assert.deepEqual(await cdp.eval("[pickerClosedAndFocused(), picker.startMs, picker.endMs]"), [true, null, null]);
+    });
+  });
+
   describe("管理器行为", () => {
     let server;
     before(async () => {

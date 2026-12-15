@@ -135,9 +135,9 @@ class FakeDomNode extends ReceiptElement {
   }
 }
 
-function createMockDocument(extraNodes = {}) {
+function createMockDocument() {
   const listeners = new Map();
-  const doc = createTestDocument(FakeDomNode, extraNodes, { listeners, ...eventHandlers(listeners) });
+  const doc = createTestDocument(FakeDomNode, { listeners, ...eventHandlers(listeners) });
   doc.documentElement.dataset.theme = "light";
   return doc;
 }
@@ -985,6 +985,7 @@ async function createRecentSidebarHarness({ disk = createMemoryStorage(), showPi
   const [stateMod, actionsReg, sharedStateMod, capMod, cacheMod, listStateMod, sidebarActions, listMod, popupMod, eventsMod] = await Promise.all(imports);
   registerCleanup(() => {
     listMod.stopClientUnreadBadgePolling();
+    listStateMod.cancelSidebarClearableRetry();
     popupMod.closePopup(false, { immediate: true });
   });
 
@@ -1397,7 +1398,7 @@ async function verifySessionMenuRunningIcon() {
   );
 }
 
-test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色与三处入口样式契约", async () => {
+test("执行中状态：会话菜单和状态映射使用运行中图标", async () => {
   assert.deepEqual(sessionStatusPresentation({ running: true }), {
     state: "active",
     label: "正在运行",
@@ -1405,178 +1406,181 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   });
   // 真实执行 ui/icons.js、session-menu.js 与 composer-view-model.js 校验三处运行态图标渲染
   await verifySessionMenuRunningIcon();
-  // 真实执行 composer-view-model.js 验证 sendLoading 时渲染 sessionActive 并附加 .send-sending-icon
-  {
-    const doc = createMockDocument();
-    const win = createMockWindow(doc);
-    const sendBtn = doc.createElement("button");
-    const sendStatus = doc.createElement("span");
-    const form = doc.createElement("form");
-    const prompt = doc.createElement("div");
-    const modelBtn = doc.createElement("button");
-    const addBtn = doc.createElement("button");
-    const optimizeBtn = doc.createElement("button");
-    const contextInfoBtn = doc.createElement("button");
-    const fastBtn = doc.createElement("button");
-    const expiredBanner = doc.createElement("div");
-    const ownershipBanner = doc.createElement("div");
-    const ownershipRetryBtn = doc.createElement("button");
-    const ownershipReleaseBtn = doc.createElement("button");
-    const composerAnchor = doc.createElement("div");
-    const composerArea = doc.createElement("div");
-    doc.body.append(composerArea);
-    await withHarnessMocks(
-      mockModules([], {
-        dom: createDomModuleMock(doc),
-        popup: createPopupMock(),
-        notice: createNoticeMock(),
-        paneRegistry: createPaneRegistryMock({}).mock,
-        promptEditor: createPromptEditorMock({ promptPlainText: () => "hi" }),
-        capabilities: createCapabilitiesMock(),
-        instances: createInstancesMock(),
-      }),
-      async loader => {
-        const actionsMod = await loader.importModule("core/actions.js");
-        actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
-        const stateMod = await loader.importModule("core/state.js");
-        stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
-        stateMod.setConnected(true);
-        const vmMod = await loader.importModule("features/composer/composer-view-model.js");
-        const state = {
-          sending: true,
-          sendingSubmission: { state: "sending", phase: "submitting" },
-          stopping: false,
-          compactingSubmit: false,
-          selectedSkills: [],
-          selectedFileMentions: [],
-          selectedQuotes: [],
-          quotedReferences: [],
-          selectedGoal: false,
-          selectedScheduledAt: null,
-        };
-        const noopProxy = (base = {}) => new Proxy(base, { get: (t, p) => (p in t ? t[p] : () => {}) });
-        prompt.value = "hi";
-        const updater = vmMod.createComposerViewUpdater({
-          pane: {
-            id: "main",
-            mode: "main",
-            visible: true,
-            primaryMain: true,
-            state: { thread: { id: "t1" }, turns: new Map() },
-            isActiveThread: () => false,
-            syncTabState() {},
-            updateScrollControl() {},
-            callbacks: {},
-          },
-          state,
-          refs: {
-            composerArea,
-            composerAnchor,
-            form,
-            prompt,
-            sendBtn,
-            sendStatus,
-            modelBtn,
-            addBtn,
-            optimizeBtn,
-            contextInfoBtn,
-            fastBtn,
-            permissionsBtn: null,
-            projectSelect: null,
-            clearProjectBtn: null,
-            backendSelect: null,
-            branchBadge: null,
-            expiredBanner,
-            ownershipBanner,
-            ownershipRetryBtn,
-            ownershipReleaseBtn,
-            queuedArea: doc.createElement("div"),
-            scheduledArea: doc.createElement("div"),
-            goalArea: doc.createElement("div"),
-            pendingArea: doc.createElement("div"),
-            approvalArea: doc.createElement("div"),
-            metricsNode: doc.createElement("div"),
-            claudeUsageBtn: null,
-            quotesBar: doc.createElement("div"),
-            attachmentNote: doc.createElement("span"),
-            skillMenu: Object.assign(doc.createElement("div"), { hidden: true }),
-            fileMentionMenu: Object.assign(doc.createElement("div"), { hidden: true }),
-            modelMenu: Object.assign(doc.createElement("div"), { hidden: true }),
-          },
-          elements: {
-            expiredTitle: doc.createElement("strong"),
-            expiredDesc: doc.createElement("span"),
-            draftLineBadge: doc.createElement("span"),
-            attachmentNote: doc.createElement("span"),
-            permissionsLabel: doc.createElement("span"),
-          },
-          capabilities: { writable: true, fixedThread: false },
-          attachments: noopProxy({
-            hasPending: () => false,
-            hasFailed: () => false,
-            hasItems: () => false,
-            hasImages: () => false,
-            hasLocalFiles: () => false,
-            canAutoInline: () => false,
-            inlineStagedImages: async () => {},
-            hasPendingUploads: () => false,
-            localInputsPayload: () => [],
-            imagesPayload: () => [],
-            isConvertingStagedImages: () => false,
-            stagedImageConversionNote: () => "",
-            canInlineStagedImages: () => false,
-            snapshot: () => [],
-            count: () => 0,
-            isLoading: () => false,
-          }),
-          menuController: noopProxy(),
-          auxController: noopProxy(),
-          sendController: noopProxy({
-            activeSubmission: () => ({ state: "sending", phase: "submitting" }),
-            isSendingNow: () => state.sending,
-            isStoppingNow: () => false,
-            isCompactingNow: () => false,
-            isFastWriting: () => false,
-            ownershipOp: () => null,
-            activeQuoteConflict: () => "",
-          }),
-          getThreadId: () => "t1",
-          activeThread: () => ({ id: "t1", status: { type: "idle" } }),
-          isCreating: () => false,
-          isReadOnly: () => false,
-          isPromptReadOnly: () => false,
-          isPaneConnected: () => true,
-          isDisposed: () => false,
-          activePaneBackend: () => "codex",
-          activePaneInstanceId: () => "codex:local",
-          activeEditingQueued: () => null,
-          getOwnerScope: () => "d1",
-          getDraftKey: () => "t1",
-          effectiveModelId: () => "gpt-5",
-          effectiveEffort: () => "",
-          currentSessionSendMode: () => "queue",
-          currentSendShortcutMode: () => "enter",
-          isTouchOnly: () => false,
-          syncQuotesBar() {},
-          syncApprovalDockState() {},
-          tryTransferFocus() {},
-          syncComposerHeight() {},
-        });
-        updater.updateSessionComposer();
-        assert.equal(sendBtn.dataset.loading, "true");
-        const sendingIcon = sendBtn.querySelector(".send-sending-icon");
-        assert.ok(sendingIcon, "sendLoading=true 时按钮图标须附加 .send-sending-icon");
-        assert.match(sendingIcon.innerHTML, /session-active-rotor/, "sendLoading=true 时须使用 sessionActive 星轨图标");
+});
 
-        state.sending = false;
-        state.sendingSubmission = null;
-        updater.updateSessionComposer();
-        assert.equal(sendBtn.dataset.loading, "false");
-        assert.equal(sendBtn.querySelector(".send-sending-icon"), null, "非发送中态不应保留 .send-sending-icon");
-      },
-      { globals: { document: doc, window: win, matchMedia: win.matchMedia } },
-    );
-  }
+test("执行中状态：输入区发送时显示运行图标与发送状态", async () => {
+  const doc = createMockDocument();
+  const win = createMockWindow(doc);
+  const sendBtn = doc.createElement("button");
+  const sendStatus = doc.createElement("span");
+  const form = doc.createElement("form");
+  const prompt = doc.createElement("div");
+  const modelBtn = doc.createElement("button");
+  const addBtn = doc.createElement("button");
+  const optimizeBtn = doc.createElement("button");
+  const contextInfoBtn = doc.createElement("button");
+  const fastBtn = doc.createElement("button");
+  const expiredBanner = doc.createElement("div");
+  const ownershipBanner = doc.createElement("div");
+  const ownershipRetryBtn = doc.createElement("button");
+  const ownershipReleaseBtn = doc.createElement("button");
+  const composerAnchor = doc.createElement("div");
+  const composerArea = doc.createElement("div");
+  doc.body.append(composerArea);
+  await withHarnessMocks(
+    mockModules([], {
+      dom: createDomModuleMock(doc),
+      popup: createPopupMock(),
+      notice: createNoticeMock(),
+      paneRegistry: createPaneRegistryMock({}).mock,
+      promptEditor: createPromptEditorMock({ promptPlainText: () => "hi" }),
+      capabilities: createCapabilitiesMock(),
+      instances: createInstancesMock(),
+    }),
+    async loader => {
+      const actionsMod = await loader.importModule("core/actions.js");
+      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(n => [n, async () => {}])));
+      const stateMod = await loader.importModule("core/state.js");
+      stateMod.setSession({ device: { id: "d1", createdAtMs: 1 }, readOnly: false, capabilities: {} });
+      stateMod.setConnected(true);
+      const vmMod = await loader.importModule("features/composer/composer-view-model.js");
+      const state = {
+        sending: true,
+        sendingSubmission: { state: "sending", phase: "submitting" },
+        stopping: false,
+        compactingSubmit: false,
+        selectedSkills: [],
+        selectedFileMentions: [],
+        selectedQuotes: [],
+        quotedReferences: [],
+        selectedGoal: false,
+        selectedScheduledAt: null,
+      };
+      const noopProxy = (base = {}) => new Proxy(base, { get: (t, p) => (p in t ? t[p] : () => {}) });
+      prompt.value = "hi";
+      const updater = vmMod.createComposerViewUpdater({
+        pane: {
+          id: "main",
+          mode: "main",
+          visible: true,
+          primaryMain: true,
+          state: { thread: { id: "t1" }, turns: new Map() },
+          isActiveThread: () => false,
+          syncTabState() {},
+          updateScrollControl() {},
+          callbacks: {},
+        },
+        state,
+        refs: {
+          composerArea,
+          composerAnchor,
+          form,
+          prompt,
+          sendBtn,
+          sendStatus,
+          modelBtn,
+          addBtn,
+          optimizeBtn,
+          contextInfoBtn,
+          fastBtn,
+          permissionsBtn: null,
+          projectSelect: null,
+          clearProjectBtn: null,
+          backendSelect: null,
+          branchBadge: null,
+          expiredBanner,
+          ownershipBanner,
+          ownershipRetryBtn,
+          ownershipReleaseBtn,
+          queuedArea: doc.createElement("div"),
+          scheduledArea: doc.createElement("div"),
+          goalArea: doc.createElement("div"),
+          pendingArea: doc.createElement("div"),
+          approvalArea: doc.createElement("div"),
+          metricsNode: doc.createElement("div"),
+          claudeUsageBtn: null,
+          quotesBar: doc.createElement("div"),
+          attachmentNote: doc.createElement("span"),
+          skillMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+          fileMentionMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+          modelMenu: Object.assign(doc.createElement("div"), { hidden: true }),
+        },
+        elements: {
+          expiredTitle: doc.createElement("strong"),
+          expiredDesc: doc.createElement("span"),
+          draftLineBadge: doc.createElement("span"),
+          attachmentNote: doc.createElement("span"),
+          permissionsLabel: doc.createElement("span"),
+        },
+        capabilities: { writable: true, fixedThread: false },
+        attachments: noopProxy({
+          hasPending: () => false,
+          hasFailed: () => false,
+          hasItems: () => false,
+          hasImages: () => false,
+          hasLocalFiles: () => false,
+          canAutoInline: () => false,
+          inlineStagedImages: async () => {},
+          hasPendingUploads: () => false,
+          localInputsPayload: () => [],
+          imagesPayload: () => [],
+          isConvertingStagedImages: () => false,
+          stagedImageConversionNote: () => "",
+          canInlineStagedImages: () => false,
+          snapshot: () => [],
+          count: () => 0,
+          isLoading: () => false,
+        }),
+        menuController: noopProxy(),
+        auxController: noopProxy(),
+        sendController: noopProxy({
+          activeSubmission: () => ({ state: "sending", phase: "submitting" }),
+          isSendingNow: () => state.sending,
+          isStoppingNow: () => false,
+          isCompactingNow: () => false,
+          isFastWriting: () => false,
+          ownershipOp: () => null,
+          activeQuoteConflict: () => "",
+        }),
+        getThreadId: () => "t1",
+        activeThread: () => ({ id: "t1", status: { type: "idle" } }),
+        isCreating: () => false,
+        isReadOnly: () => false,
+        isPromptReadOnly: () => false,
+        isPaneConnected: () => true,
+        isDisposed: () => false,
+        activePaneBackend: () => "codex",
+        activePaneInstanceId: () => "codex:local",
+        activeEditingQueued: () => null,
+        getOwnerScope: () => "d1",
+        getDraftKey: () => "t1",
+        effectiveModelId: () => "gpt-5",
+        effectiveEffort: () => "",
+        currentSessionSendMode: () => "queue",
+        currentSendShortcutMode: () => "enter",
+        isTouchOnly: () => false,
+        syncQuotesBar() {},
+        syncApprovalDockState() {},
+        tryTransferFocus() {},
+        syncComposerHeight() {},
+      });
+      updater.updateSessionComposer();
+      assert.equal(sendBtn.dataset.loading, "true");
+      const sendingIcon = sendBtn.querySelector(".send-sending-icon");
+      assert.ok(sendingIcon, "sendLoading=true 时按钮图标须附加 .send-sending-icon");
+      assert.match(sendingIcon.innerHTML, /session-active-rotor/, "sendLoading=true 时须使用 sessionActive 星轨图标");
+
+      state.sending = false;
+      state.sendingSubmission = null;
+      updater.updateSessionComposer();
+      assert.equal(sendBtn.dataset.loading, "false");
+      assert.equal(sendBtn.querySelector(".send-sending-icon"), null, "非发送中态不应保留 .send-sending-icon");
+    },
+    { globals: { document: doc, window: win, matchMedia: win.matchMedia } },
+  );
+});
+
+test("执行中状态：轨迹动画、主题状态色与三处入口的样式契约", async () => {
   const sheet = loadHarnessCss();
   const activeStatusProperty = sheet.getProperties("--session-status-active")[0];
   assert.ok(activeStatusProperty);
@@ -2260,7 +2264,7 @@ test("最近会话优先事项分组右键菜单在删除上方提供带分割�
   );
 });
 
-test("优先事项移出与清除拿到服务端权威名单后直接渲染，跳过阻塞式二次侧栏刷新并去重自身广播回声", async () => {
+async function createPriorityMutationHarness() {
   const h = await createRecentSidebarHarness({ withEvents: true });
   setIdlePriorityThreads(h);
   h.context.sidebarVersion = 10;
@@ -2270,14 +2274,18 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   h.context.loadSidebar = async (_cursor, options) => {
     loads.push(options);
   };
+  h.context.renderSidebar();
+
+  const { rowMenuOptions } = h;
+  return { h, loads, rowMenuOptions };
+}
+
+test("优先事项：提前收到自身广播仍只应用权威名单，其他标签页和设备照常刷新", async () => {
+  const { h, loads, rowMenuOptions } = await createPriorityMutationHarness();
   let refreshCalls = 0;
   h.context.scheduleSidebarRefresh = () => {
     refreshCalls++;
   };
-  h.context.renderSidebar();
-
-  const { rowMenuOptions } = h;
-
   // 1) 单条移出：发起 mutate 前即预登记 originRequestId，即便 WS 广播早于 HTTP 回执到达也能精准抑制，且不触发阻塞式 loadSidebar
   let resolveFirstMutate;
   let seenReceiptId = null;
@@ -2347,7 +2355,10 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
     },
   });
   assert.equal(refreshCalls, callsBeforeOtherDevice + 1, "其他设备触发的 priority 变更不得被抑制");
+});
 
+test("优先事项：旧移出回执不能倒退较新的侧栏名单", async () => {
+  const { h, loads, rowMenuOptions } = await createPriorityMutationHarness();
   // 3) 防倒退：WS 快车道侧栏已推进到 priorityRevision=45 时，较慢 HTTP 回执（priorityRevision=43）不得覆写最新名单
   h.context.sidebar.priorityRevision = 45;
   h.context.sidebar.recentPriorityIds = ["idle-second", "pinned-unread"];
@@ -2365,7 +2376,10 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
     .action();
   assert.deepEqual(h.context.sidebar.recentPriorityIds, ["idle-second", "pinned-unread"], "更低 priorityRevision 的回执不得倒退覆盖已同步的更新侧栏名单");
   assert.equal(loads.length, 0);
+});
 
+test("优先事项：批量部分移出后后台补拉，再次移出应中止旧请求", async () => {
+  const { h, loads, rowMenuOptions } = await createPriorityMutationHarness();
   // 4) 批量清除仅部分移出（如服务端发现另一条刚变未读）：立即移除已清项，并后台非阻塞补拉最新行状态
   const thirdIdle = {
     id: "idle-third",
@@ -2436,7 +2450,10 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   assert.equal(loads.length, 2, "中止旧在途侧栏请求后必须在后台补发 fresh loadSidebar，不丢非优先事项更新");
   await settle(2);
   assert.equal(h.context.sidebarRequest, null);
+});
 
+test("优先事项：快照不存进程内版本，服务重启后接受新代次的低版本名单", async () => {
+  const { h, loads, rowMenuOptions } = await createPriorityMutationHarness();
   // 6) 服务重启导致 priorityEpoch 切换且 priorityRevision 归零（1 <= 500）时不得被 staleByRev 误丢弃；
   // 且 sidebarSnapshot 必须剥离 priorityRevision / priorityEpoch / recentPriorityClearableComplete。
   const stripped = h.context.sidebarSnapshot({
@@ -2468,8 +2485,11 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   assert.deepEqual(h.ids(h.section("优先事项")), ["pinned-unread"], "跨服务重启（priorityEpoch 变化）即使 priorityRevision 归零也必须立即应用新权威名单");
   assert.equal(h.context.sidebar.priorityEpoch, "epoch-restarted");
   assert.equal(h.context.sidebar.priorityRevision, 1);
-  assert.equal(loads.length, 3, "跨服务重启后应在后台补拉一次全量侧栏");
+  assert.equal(loads.length, 1, "跨服务重启后应在后台补拉一次全量侧栏");
+});
 
+test("优先事项：同版本并发回包缺少完整可清除名单时补拉", async () => {
+  const { h, loads, rowMenuOptions } = await createPriorityMutationHarness();
   // 7) 并发在途 loadSidebar 抢先落入同 priorityRevision 但 recentPriorityClearableComplete=false 时，
   // clearRecentPriority 的 staleByRev 分支必须触发后台补拉恢复清除按钮与移出分组入口。
   h.context.sidebar.priorityEpoch = "epoch-restarted";
@@ -2489,7 +2509,8 @@ test("优先事项移出与清除拿到服务端权威名单后直接渲染，�
   await rowMenuOptions("优先事项", "idle-second")
     .find(o => o.value === "removeFromPriority")
     .action();
-  assert.equal(loads.length, 4, "staleByRev 且 recentPriorityClearableComplete=false 时必须触发后台补拉");
+  assert.equal(loads.length, 1, "staleByRev 且 recentPriorityClearableComplete=false 时必须触发后台补拉");
+  await h.context.sidebarRequest?.promise;
 });
 
 // ---- 4. 消息图片重试与版本保护测试（Tests #28–#32） ----
@@ -4042,11 +4063,10 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
     },
     { globals: { document: doc, window: win, location: win.location, localStorage: createMemoryStorage() } },
   );
-
-  // 真实执行 shell.js、session-menu-controller.js、new-chat.js 与 history.js 校验 Antigravity 动态探测接线
-  await verifyAgyShellWiring();
-  await verifyAgyMenuAndHistoryWiring();
 });
+
+test("Antigravity 命令目录：工作区启动时探测", verifyAgyShellWiring);
+test("Antigravity 命令目录：菜单打开与历史切换时探测", verifyAgyMenuAndHistoryWiring);
 
 test("Claude 与 Codex 均显示独立提示词优化，不依赖原生连接并保留恢复、附件和写入限制", async () => {
   for (const backend of ["claude", "codex"]) {
@@ -4574,10 +4594,10 @@ test("提示词优化跨会话替换回归：切走后台完成、切回前完�
     await taskAuth;
     assert.equal(prompt.value, "旧授权草稿");
   }
-
-  await verifyPromptOptR1AndSidePaneCases();
-  await verifyPromptOptimizationRebindAndCleanup();
 });
+
+test("提示词优化：侧边面板与并发结果隔离", verifyPromptOptR1AndSidePaneCases);
+test("提示词优化：会话重绑与销毁后清理", verifyPromptOptimizationRebindAndCleanup);
 
 // ---- 6. Mermaid 渲染根观察与文件预览测试（Tests #40–#43） ----
 
@@ -4681,6 +4701,7 @@ async function createMermaidRootsHarness({ renderImpl = null } = {}) {
   const makeRoot = (name, source = `flowchart TD; ${name} --> B`) => {
     const container = doc.createElement("div");
     container.name = name;
+    doc.body.append(container);
     const block = doc.createElement("div");
     block.className = "mermaid-block";
     block.name = name;

@@ -3134,7 +3134,7 @@ test("删除核对与提交遇到矛盾成功或矛盾失败回执时，禁止�
   }
 });
 
-test("删除锁定时可写设备在输入区与侧栏提示核对入口，全局只读设备保持只读提示优先", async () => {
+test("删除锁定：输入区按设备写权限选择核对或只读提示", async () => {
   // 1) 运行时验证真实 session-composer 的 deleting / readOnly 优先级计算
   const comp = await createRealSessionComposerFixture({
     sessionReadOnly: false,
@@ -3153,7 +3153,9 @@ test("删除锁定时可写设备在输入区与侧栏提示核对入口，全�
   assert.equal(comp.refs.sendBtn.disabled, true);
   assert.equal(comp.refs.prompt.placeholder, "当前设备为只读模式");
   assert.doesNotMatch(comp.refs.sendBtn.title, /侧栏菜单核对/);
+});
 
+test("删除锁定：添加菜单保留核对入口并优先显示只读原因", async () => {
   // 2) 运行时验证真实 session-menu-controller 的 + 添加菜单在删除锁定与全局只读下均禁用且遵循只读口径
   const addBtn = makeEl("button");
   await withHarnessMocks(
@@ -3249,7 +3251,9 @@ test("删除锁定时可写设备在输入区与侧栏提示核对入口，全�
     },
     { globals: createBaseBrowserGlobals() },
   );
+});
 
+test("删除锁定：侧栏区分正在提交与结果未知的操作", async () => {
   // 3) 运行时验证真实 sidebar/list.js 在 submitting 与 unknown 状态下的行标题 tooltip
   const sidebarContent = makeEl("div");
   sidebarContent.id = "sidebar-content";

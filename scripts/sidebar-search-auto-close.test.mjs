@@ -445,6 +445,8 @@ test("shell.js 与 clipboard.js 接线契约完整（真实模块行为验证）
     querySelector: sel => getSel(sel),
     querySelectorAll: () => [],
   });
+  doc.body.append(searchControl, searchToggle);
+  doc.body.setConnected(true);
   const win = createEventTarget({
     innerWidth: 1280,
     innerHeight: 800,

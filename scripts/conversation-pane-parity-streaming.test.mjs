@@ -367,9 +367,13 @@ runParitySuite(
               method: "item/agentMessage/delta",
               params: { threadId: REQUEST_PARITY_ID, turnId: "req-turn-1", itemId: "req-a1", delta: "·热同步" },
             });
-            await h.waitFor(`(document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".messages")?.textContent || "").includes("·热同步")`);
-
-            const approvalText = await cdp.eval(`document.querySelector(${JSON.stringify(rootSel)})?.querySelector(".approval-area")?.textContent || ""`);
+            // 审批卡按需加载，正文增量先到并不代表卡片已挂载。两项就绪后读取同一帧的审批内容。
+            const approvalText = await h.waitFor(`(() => {
+              const root = document.querySelector(${JSON.stringify(rootSel)});
+              const area = root?.querySelector(".approval-area");
+              if (!root?.querySelector(".messages")?.textContent.includes("·热同步") || !area?.querySelector(".approval-card")) return false;
+              return area.textContent;
+            })()`);
             assert.ok(approvalText.includes("echo keep-p0"), `[${target.label}] 未解决审批 echo keep-p0 必须展示，实得：${approvalText}`);
             assert.ok(!approvalText.includes("echo done-p0"), `[${target.label}] 已解决审批 echo done-p0 不得复活，实得：${approvalText}`);
             assert.equal(cdp.exceptions.length, 0, `[${target.label}] requests===null 时不得抛 TypeError：${cdp.exceptions.join(" | ")}`);

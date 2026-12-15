@@ -70,8 +70,6 @@ export function createMiniDom({
         this.getContext = () => ({ font: "", measureText: t => ({ width: String(t || "").length * 8 }) });
       }
     }
-    // 媒体场景独立模拟离屏与断开；移动、清空节点不改变用例设置的连接状态。
-    setConnected() {}
     get nextSibling() {
       const siblings = this.parentElement?.children;
       const index = siblings?.indexOf(this) ?? -1;
@@ -103,7 +101,7 @@ export function createMiniDom({
       return (name === "open" && this.open) || super.hasAttribute(name);
     }
     removeAttribute(name) {
-      this.attributes.delete(name);
+      super.removeAttribute(name);
       if (name === "open") this.open = false;
       if (name === "src") this.src = "";
     }
@@ -161,6 +159,7 @@ export function createMiniDom({
   const body = makeEl("body");
   const documentElement = makeEl("html");
   documentElement.append(body);
+  documentElement.setConnected(true);
   const document = {
     body,
     documentElement,

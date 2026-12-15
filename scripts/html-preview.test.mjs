@@ -30,7 +30,7 @@ class PreviewElement extends TestElement {
 }
 
 function createHtmlPreviewDomEnv() {
-  const doc = createTestDocument(PreviewElement, {}, eventHandlers());
+  const doc = createTestDocument(PreviewElement, eventHandlers());
   const hist = {
     state: null,
     pushState(state) {

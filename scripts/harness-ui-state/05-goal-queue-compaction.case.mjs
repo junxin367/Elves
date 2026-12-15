@@ -1584,8 +1584,8 @@ test("会话恢复执行后，暂停的队列消息显示引导并操作原消�
   }
 });
 
-test("队列更多菜单在删除项上方提供单条暂停，执行中与空闲均立即切重试并经 resumeQueued 恢复正常态", async () => {
-  const normal = {
+function queuedMenuMessage() {
+  return {
     id: "m1",
     text: "第一条排队消息",
     clientUserMessageId: "c1",
@@ -1593,6 +1593,10 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
     submission: { status: "queued" },
     canSendNow: true,
   };
+}
+
+test("队列菜单：执行中和空闲时普通、手动暂停与压缩消息的操作项", async () => {
+  const normal = queuedMenuMessage();
   const paused = {
     id: "m2",
     text: "第二条手动暂停消息",
@@ -1678,7 +1682,10 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
       ],
     );
   }
+});
 
+test("队列菜单：单条暂停后按回执切换重试，再恢复排队", async () => {
+  const normal = queuedMenuMessage();
   // 4) 验证实际 pauseQueuedMessage / resumeQueuedMessage 请求载荷与快照应用。
   const h4 = await createQueueDeliveryHarness([normal]);
   h4.thread.status = { type: "active" };
@@ -1718,7 +1725,10 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
   assert.equal(h4.mutateCalls[1].reliable, true);
   assert.equal(h4.thread.queuedMessages[0].manualPaused, false);
   assert.equal(h4.getScheduleReloadCount(), 1, "空闲态恢复暂停后应安排刷新以同步自动派发");
+});
 
+test("队列菜单：系统暂停及恢复核对时的按钮可用性", async () => {
+  const normal = queuedMenuMessage();
   // 5) 系统暂停项在执行态同样禁用“暂停消息”；而显式 paused:false（如 Codex recovering 过渡态）即使附带 pausedReason 仍允许暂停。
   const sysPaused = {
     id: "m-sys",
@@ -1775,7 +1785,10 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
   btnM1 = h5.renderQueue([sysPaused, normal]).children[1].children.find(n => n.className === "queued-steer-button");
   assert.equal(btnM1.children[1].text, "待确认");
   assert.equal(btnM1.disabled, true);
+});
 
+test("队列菜单：保留弹层时同步行内操作，确认状态变化时及时重绘", async () => {
+  const normal = queuedMenuMessage();
   // 6) renderQueueArea 签名包含 pending.receiptState 与 waitingForForm，且重绘前关闭指向队列内的陈旧弹层。
   const h6 = await createQueueDeliveryHarness([normal]);
   let replaceCount = 0;
@@ -4184,6 +4197,7 @@ test("Claude 压缩输入区只保留一处待确认，目标原文折叠展示�
 
   mainState.thread.goalNotice = "Goal still active · the goal check could not complete";
   const noticeRoot = makeEl("div");
+  noticeRoot.setConnected(true);
   claudeNoticesMod.renderClaudeControlNotices(noticeRoot);
   const details = noticeRoot.children[0];
   assert.match(details.children[0].text, /^目标评估暂未完成/);

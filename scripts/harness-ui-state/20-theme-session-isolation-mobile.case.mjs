@@ -226,6 +226,8 @@ function makeBtn(text = "", label = "", onclick = noop, className = "", ownerDoc
 function createBaseDomGlobals(overrides = {}) {
   const body = makeEl("body");
   const documentElement = makeEl("html");
+  documentElement.append(body);
+  documentElement.setConnected(true);
   const doc = {
     hidden: false,
     visibilityState: "visible",
@@ -927,15 +929,25 @@ async function verifyCatalogR2R3RefreshLoopAndSidePaneSync(agySession, agyReadSc
   }
 }
 
-test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源、权威上下文解析与显式斜杠菜单状态机", async () => {
+function catalogReadContext() {
   const agySession = { device: { id: "dev-agy-disk", createdAtMs: 1700000000000 }, readOnly: false };
   const agyReadScope = JSON.stringify([agySession.device.id, agySession.device.createdAtMs]);
-  await verifyCatalogKernelPrimitivesAndSlashStateMachine();
+  return { agySession, agyReadScope };
+}
+
+test("目录资源：上下文解析与斜杠菜单状态", verifyCatalogKernelPrimitivesAndSlashStateMachine);
+
+test("目录资源：Antigravity 磁盘与用户内容隔离", async () => {
+  const { agySession, agyReadScope } = catalogReadContext();
   await verifyCatalogR1AgyDiskAndUserContentIsolation(agySession, agyReadScope);
+});
+
+test("目录资源：避免循环刷新并同步侧边面板", async () => {
+  const { agySession, agyReadScope } = catalogReadContext();
   await verifyCatalogR2R3RefreshLoopAndSidePaneSync(agySession, agyReadScope);
 });
 
-test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切换", async () => {
+test("新建会话：切换实例后同步本机或 WSL 创建位置", async () => {
   const selector = { value: "codex:local", disabled: false, selectOptions: [] };
   const titleNode = { textContent: "" };
   const pathNode = { textContent: "" };
@@ -1110,7 +1122,9 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
   await selectionMod.startNewChat("", { focus: false });
   assert.equal(pathNode.textContent, "在 WSL（Ubuntu）创建会话");
   loader.dispose();
+});
 
+test("新建会话：目录未加载时按实例标识展示创建位置", async () => {
   // 4) 冷启动尚未加载 /api/settings/environments 时：有 session.claudeWslDistribution 显示发行版，未知发行版回退“在 WSL 创建会话”
   const fallbackLoader = openModules(
     ["dom", "notice", "capabilities", "threadCache"],
@@ -1139,7 +1153,9 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
   assert.equal(fbInstances.creationLocationText("antigravity:local"), "在本机创建会话");
   assert.equal(fbInstances.creationLocationText("claude:wsl:default"), "在 WSL（Ubuntu-24.04）创建会话");
   assert.equal(fbInstances.creationLocationText("antigravity:wsl:unknown"), "在 WSL 创建会话");
+});
 
+test("新建会话：实例目录补齐后更新顶栏路径", async () => {
   // 5) 运行时验证 shell.js onBeforeComposerUpdate 在新建会话态持续同步 #thread-path（覆盖异步加载实例目录补齐发行版名）
   {
     const shellGlobals = createBaseDomGlobals();
@@ -1315,7 +1331,7 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
   assert.equal(darkFallback.colors.accent, "#4da3ff");
 });
 
-test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定“不在项目中工作”、不计入搜索门槛、搜索回车选中首个命中项且单行省略不换行", async () => {
+test("定时任务项目菜单：独立工作区入口固定顶部且不计入搜索门槛", async () => {
   // 1) scheduledProjectOptions 与触发器契约（通过真实 mountScheduledTasksPage 打开任务编辑器触发 renderProjectOptions("p-missing")）
   const projects = [
     { id: "p-dup-1", name: "同名项目", roots: ["E:/repo/one"] },
@@ -1439,11 +1455,14 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   assert.notEqual(capturedProjectSelect.selectSearchPlaceholder, "搜索项目");
   disposeSch();
   schLoader.dispose();
+});
 
+test("项目菜单：按项目名过滤，回车选中首个命中项", async () => {
   // 2) ui/popup.js 运行时：header: true 固定在 .popup-options 之前、不计入 9 项搜索门槛、搜索后回车提交首个命中项目
   const doc = { activeElement: null, body: null, documentElement: { dataset: {} }, querySelector: () => null };
   const el = (tag, className, text) => makeEl(tag, className, text, doc);
   doc.body = el("body");
+  doc.body.setConnected(true);
   const btn = (text, label, action, className) => makeBtn(text, label, action, className, doc);
   const committed = [];
 
@@ -1465,6 +1484,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
 
   // 8 个项目 + 1 个顶部固定项：业务候选为 8，不显示搜索框
   const trigger8 = el("button", "scheduled-select");
+  doc.body.append(trigger8);
   trigger8.searchMode = "auto";
   trigger8.popupClassName = "project-picker-popup";
   trigger8.value = "";
@@ -1489,6 +1509,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
 
   // 9 个项目 + 1 个顶部固定项：显示搜索框，搜索后顶部固定项仍保留，按 Enter 优先选中首个命中项目
   const trigger9 = el("button", "scheduled-select");
+  doc.body.append(trigger9);
   trigger9.searchMode = "auto";
   trigger9.selectFocusSearch = () => true;
   trigger9.popupClassName = "project-picker-popup";
@@ -1528,6 +1549,7 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
   // 2.1) 仅按项目名搜索：不匹配 roots/cwd 及同名项目用于展示区分的路径 description
   popupMod.closePopup(false, { immediate: true });
   const triggerNameOnly = el("button", "scheduled-select");
+  doc.body.append(triggerNameOnly);
   triggerNameOnly.searchMode = "on";
   triggerNameOnly.popupClassName = "project-picker-popup";
   triggerNameOnly.value = "";
@@ -1562,7 +1584,9 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     "搜索 git 时不得命中路径或同名项目 description 中含 github 的其他项目",
   );
   popupMod.closePopup(false, { immediate: true });
+});
 
+test("项目菜单：固定入口分隔线和单行省略", async () => {
   // 3) 样式契约：顶部固定分隔线 + 单行超出隐藏不换行
   const sheet = loadHarnessCss();
   for (const sel of [".ui-popup .popup-list.has-header", ".ui-popup .popup-list.has-footer"]) {
@@ -1734,6 +1758,7 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
   const element = (tag, className = "", textContent = "") => makeEl(tag, className, textContent, doc);
   const button = (text, label, onclick, className = "") => makeBtn(text, label, onclick, className, doc);
   const body = element("body");
+  body.setConnected(true);
   doc.body = body;
 
   const makeInstanceEntry = (id, backend, label, { dist = "", user = "", home = "C:\\u", executable }) => ({
@@ -1891,7 +1916,7 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
   mounted.dispose();
 });
 
-test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题且不污染共享 Profile，与 Android 光感/时间逻辑彻底隔离", async () => {
+test("桌面自动主题：系统变化同步标题栏与网页而不写共享配置", async () => {
   const [desktopRs, bridgeJs] = await Promise.all([
     readFile(new URL("../../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves/web/theme-bridge.js", import.meta.url), "utf8"),
@@ -1907,7 +1932,9 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
   );
   assert.match(bridgeJs, /getSystemTheme:\s*\(\)\s*=>\s*nativeSystemTheme/);
   assert.match(bridgeJs, /elves-system-theme-change/);
+});
 
+test("自动主题：隔离桌面、网页和 Android 的主题来源并响应系统变化", async () => {
   // 2) 验证三端行为隔离：独立桌面端 / 普通网页 / Android App
   const listeners = new Map();
   let isAndroid = false;
@@ -2102,7 +2129,7 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
   }
 });
 
-test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮度采样、旧 APK 降级及安全区 CSS 契约", async () => {
+test("Android 系统栏：旧版容器回退原协议", async () => {
   // 1. platform.js：旧版 APK（无 __ELVES_ANDROID_SYSTEM_BARS_V2__）仍仅发送 2 字段，确保旧版 validSystemBars 不拒收
   const legacyPosted = [];
   const legacyLoader = createHarnessModuleLoader({
@@ -2123,7 +2150,9 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     "旧版 APK 不应附带 statusBarLight/navigationBarLight 避免被旧版长度校验拦截",
   );
   legacyLoader.dispose();
+});
 
+test("Android 系统栏：新版协议同步顶底亮度及透明背景", async () => {
   // 2. platform.js：新版 APK（__ELVES_ANDROID_SYSTEM_BARS_V2__ = true）发送顶/底独立明暗并按完整签名去重
   const v2Posted = [];
   const v2Loader = createHarnessModuleLoader({
@@ -2149,7 +2178,9 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     { type: "system-bars", background: "#171717", statusBarLight: true, navigationBarLight: false },
   ]);
   v2Loader.dispose();
+});
 
+test("Android 系统栏：底色、图片铺法与透明度共同决定图标亮度", async () => {
   // 3. apply.js：computeAndroidSystemBarLights 按底色、背景图、铺法与透明度计算顶/底明暗
   // 构造最小离屏画布模拟：支持 fillRect + alpha 混合 drawImage + getImageData
   const makeMockCanvasDoc = pixelAt => ({
@@ -2255,7 +2286,9 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     { statusBarLight: false, navigationBarLight: false },
     "contain 模式上下留边区显示深色底色时，顶/底必须按真实底色保持浅色图标",
   );
+});
 
+test("Android 系统栏：工作区沉浸布局保留安全区，内置浏览器保持实色", async () => {
   // 4. CSS 与 MainActivity 原生静态契约：主程序全屏透明沉浸，内置浏览器保持原有实色
   const sheet = loadHarnessCss();
   const mainActivity = await readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java", import.meta.url), "utf8");
@@ -3338,8 +3371,8 @@ async function verifyGoalEditPerThreadIsolation(sessionObj) {
   goalCtrl.dispose();
 }
 
-test("A 会话发送中时切换到其他已有会话或新建会话不串显示发送中且可正常使用，切回原会话恢复发送中保护", async () => {
-  const sessionObj = {
+function createSendingSession() {
+  return {
     device: { id: "dev-1", createdAtMs: 1 },
     readOnly: false,
     capabilities: {
@@ -3352,10 +3385,19 @@ test("A 会话发送中时切换到其他已有会话或新建会话不串显示
       quotedReferences: true,
     },
   };
-  const h = await createSendingIsolationHarness(sessionObj);
+}
+
+test("跨会话发送：切走后不串发送状态，切回原会话恢复保护", async () => {
+  const h = await createSendingIsolationHarness(createSendingSession());
   await verifyConcurrentSendingAndSlowReceipts(h);
-  await verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj);
-  await verifyGoalEditPerThreadIsolation(sessionObj);
+});
+
+test("跨会话发送：新建会话绑定、排队忙态与移除回执", async () => {
+  await verifyNewChatBindingQueueBusyAndRemoveReceipt(createSendingSession());
+});
+
+test("跨会话发送：每个会话独立编辑目标", async () => {
+  await verifyGoalEditPerThreadIsolation(createSendingSession());
 });
 
 async function verifySlowCreateReceiptAutoSelect(sessionObj) {
@@ -3642,21 +3684,28 @@ async function verifyQueueReorderAndCompactionFailureIsolation(sessionObj) {
   assert.equal(shownNotices[0].atThread, "thread-a");
 }
 
-test("跨会话慢回执切回自动进入新建会话、队列重排/拖拽面板隔离与压缩失败提示归属隔离", async () => {
+test("跨会话：慢回执返回后切回自动进入新建会话", async () => {
   const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
   await verifySlowCreateReceiptAutoSelect(sessionObj);
+});
+
+test("跨会话：队列重排与压缩失败按面板隔离", async () => {
+  const sessionObj = { device: { id: "dev-r1" }, capabilities: {} };
   await verifyQueueReorderAndCompactionFailureIsolation(sessionObj);
 });
 
-test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverCompaction/reloadQueue 防串显与 approvalsAllowed 跨后端隔离", async () => {
-  const sessionObj = {
+function isolatedCodexSession() {
+  return {
     device: { id: "dev-r2" },
     allowApprovals: false,
     claudeAllowApprovals: true,
     antigravityAllowApprovals: true,
     capabilities: { claudeSessions: true, antigravitySessions: true },
   };
+}
 
+test("跨会话隔离：按目标后端判断审批权限", async () => {
+  const sessionObj = isolatedCodexSession();
   // 1) approvalsAllowed(target) 按目标会话后端独立判定，不随主面板 Codex 状态误禁侧边 AGY/Claude 审批
   const capLoader = openModules(["dom", "relatedState", "related"], {
     paneRegistry: {
@@ -3686,7 +3735,10 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
     "主面板在 Codex 时，侧边 Claude 会话应独立读取 claudeAllowApprovals",
   );
   capLoader.dispose();
+});
 
+test("跨会话隔离：销毁与隐藏面板的队列拖动互不干扰", async () => {
+  const sessionObj = isolatedCodexSession();
   // 2) queueReorderAvailable 与 finishQueueDrag 拒绝已销毁/隐藏面板，且 reloadQueue 失败按归属隔离并忽略 AbortError
   const queueNotices = [];
   const queueMutates = [];
@@ -3804,7 +3856,10 @@ test("第 2 轮跨会话隔离回归：销毁面板禁拖拽提交、recoverComp
   await settle();
   assert.equal(queueNotices.length, 0, "切会话中止 reloadQueue 产生的 AbortError 不得弹出错误提示");
   qLoader.dispose();
+});
 
+test("跨会话隔离：重读期间切会话不回填旧压缩状态", async () => {
+  const sessionObj = isolatedCodexSession();
   // 3) recoverCompaction 在 reloadThread 期间切会话后不得把原会话状态提示串显到新会话
   const compNotices = [];
   let compSelected = "thread-a";
@@ -4029,7 +4084,7 @@ async function verifyTransportAndModelCatalogArchZeroing() {
   modelLoader.dispose();
 }
 
-async function verifySidePresenceSidebarActionsAndMarkRead() {
+test("侧边会话：主面板离线时按自身后端同步存在状态", async () => {
   // 4) 回归 P0 #3：主面板 Codex 离线（connected=false, transportConnected=true）时，在线 AGY 侧边面板租约不得被提前释放
   const presenceCalls = [];
   const presenceSession = {
@@ -4085,16 +4140,21 @@ async function verifySidePresenceSidebarActionsAndMarkRead() {
   assert.equal(presenceCalls.length, 2, "传输层真正断线时，AGY 侧边面板应立即释放租约");
   assert.equal(presenceCalls[1].body.visible, false);
   spLoader.dispose();
+});
 
-  // 5) 回归 P1 #9 & #10：transportConnected=false 时即使 stream.readyState===OPEN，#new-chat 也保持禁用；
-  //    主面板 Codex 离线但 AGY 在线时，侧栏 pin/rename/delete/receipt 核对仍正常放行。
-  const sideActionMutates = [];
-  const actSession = {
+function createSideActionSession() {
+  return {
     device: { id: "dev-act" },
     readOnly: false,
     serviceConnected: false,
     capabilities: { antigravitySessions: true, nativePermanentDeletion: true },
   };
+}
+
+test("侧栏：主面板 Codex 离线时仍可操作在线的 Antigravity 会话", async () => {
+  //    主面板 Codex 离线但 AGY 在线时，侧栏 pin/rename/delete/receipt 核对仍正常放行。
+  const sideActionMutates = [];
+  const actSession = createSideActionSession();
   const actLoader = openModules(
     ["platform", "button", "icons", "notice", "popup", "draftState", "relatedState", "related", "deletionState"],
     {
@@ -4134,7 +4194,9 @@ async function verifySidePresenceSidebarActionsAndMarkRead() {
   await sidebarActionsMod.changeSidebar({ threadId: "antigravity-side-9", pinned: false });
   assert.equal(sideActionMutates.length, 1, "传输层离线时侧栏置顶操作必须被拦截");
   actLoader.dispose();
+});
 
+test("新建会话：传输已断开时不受残留的连接就绪状态影响", async () => {
   // 运行时验证：shell.js #new-chat 严格以 anyBackendConnected() 为事实源，不得被残留 stream.readyState===OPEN 绕过放行
   {
     const shellGlobals = createBaseDomGlobals();
@@ -4187,7 +4249,10 @@ async function verifySidePresenceSidebarActionsAndMarkRead() {
     assert.equal(getShellNode("#new-chat").disabled, false, "anyBackendConnected()===true 且非设备只读时 #new-chat 应恢复可用");
     newChatGateLoader.dispose();
   }
+});
 
+test("侧边会话：主面板离线不妨碍在线面板上报已读", async () => {
+  const actSession = createSideActionSession();
   // 6) 回归新增 P1/P2：主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板已读上报与 Skill 预热不被主面板 connected=false 拦截
   const readMutates = [];
   const ucLoader = openModules(
@@ -4232,12 +4297,9 @@ async function verifySidePresenceSidebarActionsAndMarkRead() {
   assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
   assert.equal(readMutates[0].action, "markRead");
   assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
-}
-
-test("架构清零回归：transportConnected 按后端解耦在线态、按实例隔离模型目录注册表与 Fast 归属", async () => {
-  await verifyTransportAndModelCatalogArchZeroing();
-  await verifySidePresenceSidebarActionsAndMarkRead();
 });
+
+test("实例状态：按后端判断在线，按实例隔离模型和 Fast", verifyTransportAndModelCatalogArchZeroing);
 
 test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四层独立渲染，文件胶囊不被图片撑高", async () => {
   const makeNode = (tag, className = "", text = null) => makeEl(tag, className, text);
@@ -4717,8 +4779,9 @@ async function verifyMobileNavigationSettingsTransition() {
   navMod.disposeMainNavigation();
 }
 
-test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
+test("手机设置：叠层背景与弹窗登录返回", async () => {
   const sheet = loadHarnessCss();
   await verifyMobileSettingsCssAndDialogLoginBack(sheet);
-  await verifyMobileNavigationSettingsTransition();
 });
+
+test("手机设置：进入和返回过渡时保留原页面", verifyMobileNavigationSettingsTransition);

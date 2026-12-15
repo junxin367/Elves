@@ -378,6 +378,7 @@ test("隐藏态 renderSidebar 仅更新过滤与托盘未读角标、跳过 DOM 
   };
   const body = el("body");
   body.append(workspace);
+  body.setConnected(true);
   const fakeDoc = { hidden: true, body, activeElement: body };
 
   let sessionFilterCalls = 0;

@@ -246,6 +246,7 @@ function makeMiniDom() {
       return [this.body, ...this.body.querySelectorAll("*")].find(n => n.id === id) || null;
     },
   };
+  document.body.setConnected(true);
   document.activeElement = document.body;
   return { Node, element, button, icon, document };
 }

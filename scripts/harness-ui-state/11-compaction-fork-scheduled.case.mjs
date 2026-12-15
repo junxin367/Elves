@@ -113,8 +113,8 @@ function createEvents() {
   return eventHandlers(new Map(), event => (event && typeof event === "object" ? event : { type: String(event) }));
 }
 
-function createMockDocument(extraNodes = {}) {
-  const doc = createTestDocument(FakeDomNode, extraNodes, createEvents());
+function createMockDocument() {
+  const doc = createTestDocument(FakeDomNode, createEvents());
   const create = doc.createElement;
   doc.createElement = tag => {
     const el = create(tag);
@@ -2273,164 +2273,162 @@ test("AGY 分批收到 thread/settings/updated（forkHistory 与 fork 乱序到�
   );
 });
 
-test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复生成 ⋯ 分支菜单，较早历史与运行中不生成", async () => {
-  const runScenario = async ({ backend, capabilities, turns, active = false }) => {
-    const doc = createMockDocument();
-    const root = Object.assign(doc.createElement("div"), {
-      className: "messages",
-      scrollHeight: 0,
-      scrollTop: 0,
-      clientHeight: 400,
-    });
-    const actionsByItem = new Map();
-    const forkCalls = [];
-    const threadId = backend === "antigravity" ? "antigravity-render-fork" : "codex-render-fork";
-    const thread = { id: threadId, backend, viewKind: "main", capabilities };
-    const turnMap = new Map(turns.map(t => [t.id, t]));
-    const pane = {
-      mode: "main",
-      root,
-      threadId,
-      turns: turnMap,
-      followMessages: true,
-      sessionPlan: null,
-      creating: false,
-      thread,
-      capabilities: { allowFork: true, allowEdit: true },
-      renderedItems: new Map(),
-      renderedTurns: new Map(),
-      renderedActivities: new Map(),
-      olderCursor: null,
-      historyError: "",
-      historyInitialized: true,
-      backend,
-      getSortedTurns: () => turns,
-      isActiveThread: () => active,
-      compactionLocked: () => false,
-      isReadOnly: () => false,
-    };
-    await withHarnessMocks(
-      mockModules(
-        [
-          "backgroundTasks",
-          "notice",
-          "scrollFollow",
-          "stateBlock",
-          "optionsState",
-          "promptEditor",
-          "skillCatalog",
-          "sendTiming",
-          "liveStore",
-          "pendingState",
-          "selectionState",
-          "turnError",
-          "editedFiles",
-          "mediaState",
-          "media",
-          "messageEdit",
-          "questionReply",
-          "userContent",
-          "queueState",
-          "actionCapabilities",
-          "relatedState",
-          "related",
-          "shellState",
-        ],
-        {
-          markdown: { settleScrollAfterContentChange: () => false },
-          messageActions: {
-            renderMessageActions(_node, item, options, callbacks) {
-              actionsByItem.set(item.id, { options, callbacks });
-            },
-          },
-          clipboard: { copyText: noop },
-          dom: createDomHelperMock(doc),
-          icons: createIconsMock(doc),
-          coreActions: {
-            renderItem: item => {
-              const n = doc.createElement("div");
-              n.className = `item-${item.type}`;
-              return n;
-            },
-          },
-          paneRegistry: createPaneRegistryMock({
-            getMainConversationPane: () => pane,
-            readMainSessionState: () => ({ selectedId: threadId, creating: false, thread, turns: turnMap }),
-          }),
-          stores: { transcriptCache: { put: noop, get: () => null, remove: noop, clear: noop } },
-          approvalState: { blockingRequestState: { active: null, queue: [] } },
-          fork: { forkAvailable: () => !active, forkThread: (turnId, tid) => forkCalls.push({ turnId, tid }) },
-          historyState: { historyLoadButton: () => doc.createElement("button") },
-          streamPacer: { streamPacerRenderState: () => ({ active: false, displayedLength: 0, targetLength: 0 }) },
-          transcriptEvents: { compactionAfterTurn: () => false },
-          activityState: {
-            finalMessageIndex: t => {
-              for (let i = (t.items || []).length - 1; i >= 0; i--) {
-                if (t.items[i].type === "agentMessage") return i;
-              }
-              return -1;
-            },
-          },
-          activity: {
-            renderActivity: () => {
-              const n = doc.createElement("div");
-              n.className = "activity";
-              return n;
-            },
-          },
-          itemPresentation: {
-            reconcileChildren: (parent, next) => {
-              parent.replaceChildren(...next);
-            },
-          },
-          subagents: { subagentTool: () => "" },
-          capabilities: {
-            privateInputScope: () => "scope-fork",
-            threadForkAllowed: () => thread.capabilities?.forkThread === true,
-            threadForkHistoryAllowed: () => thread.capabilities?.forkHistory !== false,
-          },
-          threadCache: { currentThreadDisplay: () => thread, readScope: "scope-fork" },
-        },
-      ),
-      async loader => {
-        const [stateMod, historyViewMod] = await loadModules(loader, ["coreState", "historyView"]);
-        const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
-        pane.windowController = createWindowedTranscriptController();
-        stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 } });
-        stateMod.setConnected(true);
-        stateMod.setBusy(false);
-        stateMod.setStopping(false);
-        historyViewMod.renderMessages(true, pane);
-      },
-      { globals: { document: doc } },
-    );
-    return { actionsByItem, forkCalls };
+const renderForkActions = async ({ backend, capabilities, turns, active = false }) => {
+  const doc = createMockDocument();
+  const root = Object.assign(doc.createElement("div"), {
+    className: "messages",
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 400,
+  });
+  const actionsByItem = new Map();
+  const forkCalls = [];
+  const threadId = backend === "antigravity" ? "antigravity-render-fork" : "codex-render-fork";
+  const thread = { id: threadId, backend, viewKind: "main", capabilities };
+  const turnMap = new Map(turns.map(t => [t.id, t]));
+  const pane = {
+    mode: "main",
+    root,
+    threadId,
+    turns: turnMap,
+    followMessages: true,
+    sessionPlan: null,
+    creating: false,
+    thread,
+    capabilities: { allowFork: true, allowEdit: true },
+    renderedItems: new Map(),
+    renderedTurns: new Map(),
+    renderedActivities: new Map(),
+    olderCursor: null,
+    historyError: "",
+    historyInitialized: true,
+    backend,
+    getSortedTurns: () => turns,
+    isActiveThread: () => active,
+    compactionLocked: () => false,
+    isReadOnly: () => false,
   };
-
-  const twoCompletedTurns = [
-    {
-      id: "turn-1",
-      status: "completed",
-      items: [
-        { id: "u1", type: "userMessage", content: [{ type: "text", text: "q1" }] },
-        { id: "a1", type: "agentMessage", status: "completed", text: "r1" },
+  await withHarnessMocks(
+    mockModules(
+      [
+        "backgroundTasks",
+        "notice",
+        "scrollFollow",
+        "stateBlock",
+        "optionsState",
+        "promptEditor",
+        "skillCatalog",
+        "sendTiming",
+        "liveStore",
+        "pendingState",
+        "selectionState",
+        "turnError",
+        "editedFiles",
+        "mediaState",
+        "media",
+        "messageEdit",
+        "questionReply",
+        "userContent",
+        "queueState",
+        "actionCapabilities",
+        "relatedState",
+        "related",
+        "shellState",
       ],
+      {
+        markdown: { settleScrollAfterContentChange: () => false },
+        messageActions: {
+          renderMessageActions(_node, item, options, callbacks) {
+            actionsByItem.set(item.id, { options, callbacks });
+          },
+        },
+        clipboard: { copyText: noop },
+        dom: createDomHelperMock(doc),
+        icons: createIconsMock(doc),
+        coreActions: {
+          renderItem: item => {
+            const n = doc.createElement("div");
+            n.className = `item-${item.type}`;
+            return n;
+          },
+        },
+        paneRegistry: createPaneRegistryMock({
+          getMainConversationPane: () => pane,
+          readMainSessionState: () => ({ selectedId: threadId, creating: false, thread, turns: turnMap }),
+        }),
+        stores: { transcriptCache: { put: noop, get: () => null, remove: noop, clear: noop } },
+        approvalState: { blockingRequestState: { active: null, queue: [] } },
+        fork: { forkAvailable: () => !active, forkThread: (turnId, tid) => forkCalls.push({ turnId, tid }) },
+        historyState: { historyLoadButton: () => doc.createElement("button") },
+        streamPacer: { streamPacerRenderState: () => ({ active: false, displayedLength: 0, targetLength: 0 }) },
+        transcriptEvents: { compactionAfterTurn: () => false },
+        activityState: {
+          finalMessageIndex: t => {
+            for (let i = (t.items || []).length - 1; i >= 0; i--) {
+              if (t.items[i].type === "agentMessage") return i;
+            }
+            return -1;
+          },
+        },
+        activity: {
+          renderActivity: () => {
+            const n = doc.createElement("div");
+            n.className = "activity";
+            return n;
+          },
+        },
+        itemPresentation: {
+          reconcileChildren: (parent, next) => {
+            parent.replaceChildren(...next);
+          },
+        },
+        subagents: { subagentTool: () => "" },
+        capabilities: {
+          privateInputScope: () => "scope-fork",
+          threadForkAllowed: () => thread.capabilities?.forkThread === true,
+          threadForkHistoryAllowed: () => thread.capabilities?.forkHistory !== false,
+        },
+        threadCache: { currentThreadDisplay: () => thread, readScope: "scope-fork" },
+      },
+    ),
+    async loader => {
+      const [stateMod, historyViewMod] = await loadModules(loader, ["coreState", "historyView"]);
+      const { createWindowedTranscriptController } = await loader.importModule("features/conversation/windowed-transcript.js");
+      pane.windowController = createWindowedTranscriptController();
+      stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 } });
+      stateMod.setConnected(true);
+      stateMod.setBusy(false);
+      stateMod.setStopping(false);
+      historyViewMod.renderMessages(true, pane);
     },
-    {
-      id: "turn-2",
-      status: "completed",
-      items: [
-        { id: "u2", type: "userMessage", content: [{ type: "text", text: "q2" }] },
-        { id: "a2", type: "agentMessage", status: "completed", text: "r2" },
-      ],
-    },
-  ];
+    { globals: { document: doc } },
+  );
+  return { actionsByItem, forkCalls };
+};
 
-  // 1) AGY 空闲两轮：仅最后一轮 turn-2 回复开放 forkSupported，较早 turn-1 不开放
-  const agyIdle = await runScenario({
+const twoCompletedTurns = () => [
+  {
+    id: "turn-1",
+    status: "completed",
+    items: [
+      { id: "u1", type: "userMessage", content: [{ type: "text", text: "q1" }] },
+      { id: "a1", type: "agentMessage", status: "completed", text: "r1" },
+    ],
+  },
+  {
+    id: "turn-2",
+    status: "completed",
+    items: [
+      { id: "u2", type: "userMessage", content: [{ type: "text", text: "q2" }] },
+      { id: "a2", type: "agentMessage", status: "completed", text: "r2" },
+    ],
+  },
+];
+test("Antigravity：仅最后一条已结束回复可分支", async () => {
+  const agyIdle = await renderForkActions({
     backend: "antigravity",
     capabilities: { forkThread: true, forkHistory: false },
-    turns: twoCompletedTurns,
+    turns: twoCompletedTurns(),
     active: false,
   });
   assert.equal(agyIdle.actionsByItem.get("a1").options.forkSupported, false, "AGY 较早历史回复不得开放分支按钮");
@@ -2438,13 +2436,13 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
   assert.equal(agyIdle.actionsByItem.get("a2").options.forkDisabled, false);
   agyIdle.actionsByItem.get("a2").callbacks.fork("turn-2");
   assert.deepEqual(agyIdle.forkCalls, [{ turnId: "turn-2", tid: "antigravity-render-fork" }]);
-
-  // 2) AGY 出现运行中新轮次 turn-3：前一轮 turn-2 不再是最新进度，必须隐藏分支入口
-  const agyRunning = await runScenario({
+});
+test("Antigravity：出现运行中的新轮次后禁止从旧回复分支", async () => {
+  const agyRunning = await renderForkActions({
     backend: "antigravity",
     capabilities: { forkThread: true, forkHistory: false },
     turns: [
-      ...twoCompletedTurns,
+      ...twoCompletedTurns(),
       {
         id: "turn-3",
         status: "inProgress",
@@ -2455,13 +2453,13 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
   });
   assert.equal(agyRunning.actionsByItem.get("a1").options.forkSupported, false);
   assert.equal(agyRunning.actionsByItem.get("a2").options.forkSupported, false, "AGY 新轮运行中时，上一轮已结束回复不得开放分支");
-
-  // 2b) AGY 末轮为纯压缩轮次（无 agentMessage）：较早的 turn-2 不再是最后一轮，不得开放分支入口
-  const agyTrailingCompact = await runScenario({
+});
+test("Antigravity：末轮只有压缩记录时不回退到上一条回复分支", async () => {
+  const agyTrailingCompact = await renderForkActions({
     backend: "antigravity",
     capabilities: { forkThread: true, forkHistory: false },
     turns: [
-      ...twoCompletedTurns,
+      ...twoCompletedTurns(),
       {
         id: "agy-compact-turn-3",
         status: "completed",
@@ -2471,12 +2469,12 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
     active: false,
   });
   assert.equal(agyTrailingCompact.actionsByItem.get("a2").options.forkSupported, false, "AGY 末轮为压缩轮次时，前一轮回复不得开放分支按钮");
-
-  // 3) Codex 保持任意历史已结束回复均可分支
-  const codexIdle = await runScenario({
+});
+test("Codex：允许从任意已结束回复分支", async () => {
+  const codexIdle = await renderForkActions({
     backend: "codex",
     capabilities: { forkThread: true },
-    turns: twoCompletedTurns,
+    turns: twoCompletedTurns(),
     active: false,
   });
   assert.equal(codexIdle.actionsByItem.get("a1").options.forkSupported, true);
@@ -4499,6 +4497,9 @@ async function verifyAntigravityClaudeIsolation() {
   );
 }
 
+const fiveHourReset = "2026-11-26T17:00:00Z";
+const sevenDayReset = "2026-12-03T07:00:00Z";
+
 test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持邮箱脱敏与本地预测", async () => {
   const env = await createAntigravityUsageEnv();
   const { trigger, requests, nodes, usageMod } = env;
@@ -4514,8 +4515,6 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   assert.equal(requests.length, 1, "自动读取进行中不重复发起查询");
   assert.equal(nodes.length, 0);
 
-  const fiveHourReset = "2026-11-26T17:00:00Z";
-  const sevenDayReset = "2026-12-03T07:00:00Z";
   requests[0].resolve({
     ok: true,
     backend: "antigravity",
@@ -4686,8 +4685,9 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
   usageMod.syncClaudeUsage();
   assert.equal(requests.length, 4, "查询失败后遵守 60 秒退避");
   env.dispose();
+});
 
-  // 通过真实弹层渲染验证 AGY 各类订阅等级简化与 Claude 隔离规则（不降级断言，独立生命周期避免全局时钟冲突）
+test("额度弹层：仅简化 Antigravity 订阅等级，不改变 Claude 标签", async () => {
   for (const [type, label] of [
     ["Google AI Ultra", "Ultra"],
     ["google ai plus", "Plus"],
@@ -4697,10 +4697,9 @@ test("Antigravity 无需点击自动刷新，5h/7d 分组一起展示并支持�
     await verifyUsageTierDisplay({ backend: "antigravity", subscriptionType: type, expectedLabel: label, fiveHourReset, sevenDayReset });
   }
   await verifyUsageTierDisplay({ backend: "claude", subscriptionType: "Google AI Pro", expectedLabel: "Google AI Pro", fiveHourReset, sevenDayReset });
-
-  // 额外核对：真实运行 skill-catalog.js、options-state.js 与 activity-state.js 校验 Antigravity/Claude 隔离语义
-  await verifyAntigravityClaudeIsolation();
 });
+
+test("Antigravity 与 Claude 的 Skill、选项和活动状态互相隔离", verifyAntigravityClaudeIsolation);
 
 test("Antigravity 历史会话在详情尚未加载时也能识别已启用实例，并支持完整实例设置", async () => {
   await withHarnessMocks(
@@ -5170,7 +5169,7 @@ test("所有会话实例统一使用多选菜单管理显示模型并支持连�
   }
 });
 
-test("真实实例设置页、缓存与公共菜单联动：首次保存不禁用多选触发器，支持连续勾选串行合并保存并保留只读与跨端冲突拦截", async () => {
+async function createVisibilityPage(t) {
   const instances = [
     {
       id: "codex:local",
@@ -5293,14 +5292,22 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   const getActivePopup = () => h.popupMod.activePopup;
   const { page, findById, sharedListeners } = h;
   const mounted = h.pageMod.mountInstanceSettingsPage({ page, section: "general" });
+  t.after(() => mounted.dispose());
   await mounted.show();
 
   const trigger = findById("settings-general-hiddenModelIds");
   const todoSwitch = findById("settings-general-todo");
-  assert.ok(trigger && todoSwitch);
-  const visibilityRows = page.querySelectorAll(".instance-model-visibility-row");
-  assert.equal(visibilityRows.length, 1, "显示模型行应带专用类名以便手机端纵向排列");
-  assert.ok(visibilityRows[0].children.includes(trigger), "显示模型多选触发器应位于该行内");
+  async function confirmSave(hidden, revision) {
+    serverHidden = hidden;
+    serverPrefRev = revision;
+    serverInstRev = revision;
+    pendingSaves.shift().resolve(makeSnapshot(true));
+    await nextTick();
+  }
+  return { h, page, findById, mounted, trigger, todoSwitch, session, sharedSettingsState, pendingSaves, getActivePopup, sharedListeners, confirmSave };
+}
+
+test("实例设置：手机端模型多选布局覆盖基础宽度", () => {
   // 使用结构化规则级联序号与媒体查询上下文校验先后顺序，兼容样式拆文件与 @layer 包裹。
   const css = loadHarnessCss();
   const baseVisibilityRule = css.findRules(".appearance-screen .select-trigger.instance-model-visibility-trigger", { media: null }).at(-1);
@@ -5319,6 +5326,14 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     })
     .at(-1);
   assert.ok(mobileRowRule && mobileRowRule.order > baseVisibilityRule.order, "手机端显示模型纵向排列规则必须位于后置媒体查询内");
+});
+
+test("实例设置：Codex 设置分组、模型可见性、记忆与连接开关", async t => {
+  const { page, findById, trigger, todoSwitch } = await createVisibilityPage(t);
+  assert.ok(trigger && todoSwitch);
+  const visibilityRows = page.querySelectorAll(".instance-model-visibility-row");
+  assert.equal(visibilityRows.length, 1, "显示模型行应带专用类名以便手机端纵向排列");
+  assert.ok(visibilityRows[0].children.includes(trigger), "显示模型多选触发器应位于该行内");
   assert.equal(findById("settings-general-model"), null, "实例默认值（默认模型）已移除");
   assert.equal(findById("settings-general-reasoningEffort"), null, "实例默认值（默认思考深度）已移除");
   const sectionHeadings = page.querySelectorAll(".instance-settings-section-heading").map(node => node.textContent || "");
@@ -5327,6 +5342,18 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
     ["显示模型", "缓存与压缩", "连接与模型推理", "子智能体", "记忆", "高级选项"],
     "Codex 会话实例主体应严格按「显示模型 → 缓存与压缩 → 连接与模型推理 → 子智能体 → 记忆 → 高级选项」顺序呈现",
   );
+  // 记忆总开关关闭时，工具记忆子开关自动禁用；Remote Compaction V2 渲染为开关。
+  assert.equal(findById("settings-general-memoriesAllowTools")?.disabled, true);
+  assert.equal(findById("settings-general-remoteCompactionV2")?.type, "checkbox");
+  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.disabled, true, "官方接入 WebSocket 开关只读");
+  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.checked, true, "官方接入 WebSocket 默认展示开启");
+  assert.equal(findById("settings-general-websocket-probe"), null, "已简化为纯开关，不再渲染探测按钮");
+  assert.equal(trigger.disabled, false);
+  assert.equal(trigger.children[0].textContent, "已显示 2/3 个模型");
+});
+
+test("实例设置：官方账号默认脱敏，可切换邮箱显示且没有 API 设置入口", async t => {
+  const { page } = await createVisibilityPage(t);
   // 核对接入方式默认脱敏展示与 20px 紫色计划标签，以及账号模式不显示 API 设置按钮。
   const emailSpan = page.querySelectorAll(".instance-identity-email")[0];
   assert.equal(emailSpan?.textContent, "ali***@example.com");
@@ -5339,15 +5366,11 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.equal(page.querySelectorAll(".instance-identity-email")[0]?.textContent, "alice@example.com");
   page.querySelectorAll(".instance-identity-eye")[0].click();
   assert.equal(page.querySelectorAll(".instance-identity-email")[0]?.textContent, "ali***@example.com");
-  // 记忆总开关关闭时，工具记忆子开关自动禁用；Remote Compaction V2 渲染为开关。
-  assert.equal(findById("settings-general-memoriesAllowTools")?.disabled, true);
-  assert.equal(findById("settings-general-remoteCompactionV2")?.type, "checkbox");
-  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.disabled, true, "官方接入 WebSocket 开关只读");
-  assert.equal(findById("settings-general-responsesWebsocketEnabled")?.checked, true, "官方接入 WebSocket 默认展示开启");
-  assert.equal(findById("settings-general-websocket-probe"), null, "已简化为纯开关，不再渲染探测按钮");
-  assert.equal(trigger.disabled, false);
-  assert.equal(trigger.children[0].textContent, "已显示 2/3 个模型");
+});
 
+test("实例设置：连续勾选串行保存，切只读打断后重读并拦截跨端冲突", async t => {
+  const { h, findById, mounted, trigger, todoSwitch, session, sharedSettingsState, pendingSaves, getActivePopup, sharedListeners, confirmSave } =
+    await createVisibilityPage(t);
   // 1) 打开公共多选弹层并点击第一个模型，触发真实 save()
   trigger.click();
   assert.equal(getActivePopup()?.trigger, trigger, "多选菜单应打开");
@@ -5385,11 +5408,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   );
 
   // 3) 放行第一次保存回执（带新 preferenceRevision=pref-2），应自动串行发出第二次合并保存
-  serverHidden = ["m2", "m1"];
-  serverPrefRev = 2;
-  serverInstRev = 2;
-  pendingSaves.shift().resolve(makeSnapshot(true));
-  await nextTick();
+  await confirmSave(["m2", "m1"], 2);
 
   assert.equal(pendingSaves.length, 1, "第一次保存完成后应自动用新版本发出排队中的第二次保存");
   assert.deepEqual(pendingSaves[0].payload.settings, { hiddenModelIds: ["m2", "m1", "m3"] });
@@ -5398,11 +5417,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.equal(getActivePopup()?.trigger, trigger);
 
   // 4) 放行第二次保存回执，全部完成且弹层持续保持打开，其他控件恢复可用
-  serverHidden = ["m2", "m1", "m3"];
-  serverPrefRev = 3;
-  serverInstRev = 3;
-  pendingSaves.shift().resolve(makeSnapshot(true));
-  await nextTick();
+  await confirmSave(["m2", "m1", "m3"], 3);
 
   assert.equal(pendingSaves.length, 0);
   assert.equal(getActivePopup()?.trigger, trigger, "全部保存完成后多选菜单仍保持打开");
@@ -5418,11 +5433,7 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   for (const fn of sharedListeners) fn({ instance: false });
   assert.equal(trigger.disabled, true, "只读切换后必须立即禁用多选触发器");
   assert.equal(getActivePopup(), null, "只读禁用后必须关闭多选菜单");
-  serverHidden = ["m2", "m3"];
-  serverPrefRev = 4;
-  serverInstRev = 4;
-  pendingSaves.shift().resolve(makeSnapshot(true));
-  await nextTick();
+  await confirmSave(["m2", "m3"], 4);
 
   // 6) 第 5 步权限变更导致保存被拒绝后处于待重新读取状态；恢复可写并重新核对后，再测他端更晚变更拦截
   assert.equal(trigger.disabled, true, "只读打断保存后须保持禁用直至重新读取核对");
@@ -5437,15 +5448,10 @@ test("真实实例设置页、缓存与公共菜单联动：首次保存不禁�
   assert.equal(pendingSaves.length, 1);
   // 模拟他端发布了更晚版本 instanceRevision=10
   for (const fn of sharedListeners) fn({ instance: true, instanceId: "codex:local", epoch: sharedSettingsState.epoch, instanceRevision: 10 });
-  serverHidden = ["m3"];
-  serverPrefRev = 5;
-  serverInstRev = 5; // 落后于 10
-  pendingSaves.shift().resolve(makeSnapshot(true));
-  await nextTick();
+  await confirmSave(["m3"], 5); // 落后于另一端的版本 10
   await nextTick();
 
   assert.equal(pendingSaves.length, 0, "发现他端更晚变更时不能继续发出旧的排队保存覆盖他端配置");
-  mounted.dispose();
 });
 
 test("设置页会话实例按上次选择记忆恢复，不再跟随当前选中会话所属实例", async () => {

@@ -1112,7 +1112,7 @@ export function shouldRunParityTag(...tags) {
   return tags.includes(onlyTag);
 }
 
-export function runParitySuite(suiteTitle, fn, { concurrency = 1 } = {}) {
+export function runParitySuite(suiteTitle, fn, { concurrency = 1, isolateEach = false } = {}) {
   const maxConcurrency = Number.isInteger(concurrency) && concurrency > 1 ? concurrency : 1;
   test(suiteTitle, { concurrency: maxConcurrency }, async t => {
     const exePath = await findChromiumExecutable();
@@ -1122,7 +1122,7 @@ export function runParitySuite(suiteTitle, fn, { concurrency = 1 } = {}) {
 
     let mock = null;
     let browser = null;
-    const extraSessions = [];
+    const extraSessions = new Set();
 
     async function openIsolatedSession() {
       const isoMock = await startParityMockServer();
@@ -1130,8 +1130,7 @@ export function runParitySuite(suiteTitle, fn, { concurrency = 1 } = {}) {
       try {
         isoPage = await browser.openIsolatedPage();
       } catch (err) {
-        isoMock.closeAllWs();
-        await new Promise(resolve => isoMock.server.close(resolve));
+        await isoMock.close();
         throw err;
       }
       const isoHelpers = createPageHelpers(isoPage.cdp, isoMock, { bringToFront: false });
@@ -1143,24 +1142,27 @@ export function runParitySuite(suiteTitle, fn, { concurrency = 1 } = {}) {
         async close() {
           if (entry.closed) return;
           entry.closed = true;
-          isoMock.closeAllWs();
-          await isoPage.close();
-          await new Promise(resolve => isoMock.server.close(resolve));
+          try {
+            await isoPage.close();
+          } finally {
+            extraSessions.delete(entry);
+            await isoMock.close();
+          }
         },
       };
-      extraSessions.push(entry);
+      extraSessions.add(entry);
       return entry;
     }
 
     try {
-      mock = await startParityMockServer();
+      if (!isolateEach) mock = await startParityMockServer();
       browser = await launchHeadlessBrowser(exePath);
       const { cdp } = browser;
-      const h = createPageHelpers(cdp, mock, { bringToFront: maxConcurrency === 1 });
+      const h = mock && createPageHelpers(cdp, mock, { bringToFront: maxConcurrency === 1 });
 
       // 同一共享浏览器进程内按独立 BrowserContext + 独立 mock 服务的槽位池，供 concurrency > 1 的子测试安全并行
-      const pool = [{ cdp, mock, h }];
-      for (let i = 1; i < maxConcurrency; i++) {
+      const pool = isolateEach ? [] : [{ cdp, mock, h }];
+      for (let i = 1; !isolateEach && i < maxConcurrency; i++) {
         pool.push(await openIsolatedSession());
       }
       const freeSlots = [...pool];
@@ -1190,21 +1192,25 @@ export function runParitySuite(suiteTitle, fn, { concurrency = 1 } = {}) {
         await Promise.all(
           ordered.map(({ name, runner }) =>
             t.test(name, async subT => {
-              const slot = await acquireSlot();
+              // 草稿会在页面离开时再次落盘，清空 localStorage 并不能隔离下一项的输入和回执。
+              const slot = isolateEach ? await openIsolatedSession() : await acquireSlot();
               try {
                 await runner(slot, subT);
               } finally {
-                releaseSlot(slot);
+                if (isolateEach) await slot.close();
+                else releaseSlot(slot);
               }
             }),
           ),
         );
       }
     } finally {
-      await Promise.allSettled(extraSessions.map(entry => entry.close()));
-      mock?.closeAllWs();
-      if (browser) await browser.close();
-      if (mock) await new Promise(resolve => mock.server.close(resolve));
+      await Promise.allSettled(Array.from(extraSessions, entry => entry.close()));
+      try {
+        await browser?.close();
+      } finally {
+        await mock?.close();
+      }
     }
   });
 }

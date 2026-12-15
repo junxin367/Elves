@@ -4051,6 +4051,7 @@ async function claudeUsageHarness({ animate = false, reducedMotion = false } = {
   };
 
   const trigger = makeUsageElement("button");
+  trigger.setConnected(true);
   let triggerHidden = trigger.hidden;
   Object.defineProperty(trigger, "hidden", {
     get: () => triggerHidden,
@@ -5845,6 +5846,7 @@ async function createContextUsageAndCacheHarness({ customTokenUsage = null } = {
   const trigger = makeEl("button");
   trigger.id = "context-info";
   trigger.append(ring);
+  trigger.setConnected(true);
   const state = { selectedId: "main", creating: false, thread: null };
 
   let threadCacheMod = null;

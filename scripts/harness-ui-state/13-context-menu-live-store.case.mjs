@@ -284,6 +284,8 @@ function createDomEnv({ controls = new Map(), desktop = true, mobile = false, wi
   };
   doc.documentElement = new DomNode("html", "", "", doc);
   doc.body = new DomNode("body", "", "", doc);
+  doc.documentElement.append(doc.body);
+  doc.documentElement.setConnected(true);
   doc.activeElement = doc.body;
 
   const win = {
@@ -979,6 +981,7 @@ test("会话菜单原位 DOM diff：支持完整节点操作时跨断点、子�
   };
   let bgItems = [{ id: "task-a", name: "构建 A", icon: "terminal", elapsedMs: 1000 }];
   const trigger = env.element("button");
+  env.body.append(trigger);
   trigger._rect = { left: 800, top: 10, right: 836, bottom: 46, width: 36, height: 36 };
 
   class FakeDate extends Date {
@@ -1031,7 +1034,7 @@ test("会话菜单原位 DOM diff：支持完整节点操作时跨断点、子�
   registerCleanup(() => api.dispose());
 
   await api.open();
-  const menuNode = env.body.children[0].children[0];
+  const menuNode = env.body.querySelector(".session-related-menu");
   const toolsGroup = menuNode.children[0];
   const changesBtn = toolsGroup.children[0];
   const filesBtn = toolsGroup.children[1];
@@ -1433,11 +1436,9 @@ async function verifyRemoteAccessDevicesInPlaceReuse() {
   disposeRemote();
 }
 
-test("文件树、变更列表与远程设备列表原位复用防闪烁：目录同内容不重绘、后台轮询不禁用刷新按钮且撤销按钮保持原位", async () => {
-  await verifySessionFilesInPlaceReuse();
-  await verifySessionToolsLivePollAndReuse();
-  await verifyRemoteAccessDevicesInPlaceReuse();
-});
+test("文件树：相同目录内容原位复用", verifySessionFilesInPlaceReuse);
+test("会话工具：后台轮询不锁刷新按钮，变更列表原位复用", verifySessionToolsLivePollAndReuse);
+test("远程设备：列表刷新时撤销按钮原位复用", verifyRemoteAccessDevicesInPlaceReuse);
 
 test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步：仅设备只读或离线禁用，单会话局部只读不连坐全侧栏", async () => {
   // 1) 侧栏 .row-menu-button 的禁用态须与 shell.js 一致：单会话局部只读（如子智能体/缺失/外部占用）保留侧栏行菜单可用，
@@ -1542,254 +1543,252 @@ test("只读会话侧栏“…”禁用态对齐与二级子菜单原位同步�
   assert.deepEqual(calls, ["sub-v3"]);
 });
 
-test("流式与后台重读边界防闪烁：定时消息保菜单原位更新、任务清单/子智能体/模型标签无变化不重建、定时任务后台静默原位刷新", async () => {
+test("定时消息重读保留菜单与按钮", async () => {
   // 1) renderScheduledMessages：后台重读返回同内容新数组不关菜单也不重建行/按钮，状态更新时原位复用按钮。
-  {
-    const env = createDomEnv({ desktop: true });
-    const scheduledRoot = env.element("div");
-    env.body.append(scheduledRoot);
-    const editedPayloads = [];
-    let replyMessages = [
-      {
-        id: "m1",
-        threadId: "t1",
-        status: "scheduled",
-        sendAtMs: 1700000000000,
-        updatedAtMs: 1001,
-        prompt: "早安",
-        canCancel: true,
-        canEdit: true,
-      },
-    ];
+  const env = createDomEnv({ desktop: true });
+  const scheduledRoot = env.element("div");
+  env.body.append(scheduledRoot);
+  const editedPayloads = [];
+  let replyMessages = [
+    {
+      id: "m1",
+      threadId: "t1",
+      status: "scheduled",
+      sendAtMs: 1700000000000,
+      updatedAtMs: 1001,
+      prompt: "早安",
+      canCancel: true,
+      canEdit: true,
+    },
+  ];
 
-    const mainState = { selectedId: "t1", creating: false, thread: { id: "t1", scheduledMessageRevision: -1 } };
-    const loader = openModules(
-      ["notice", "composerComposer", "drafts", "pendingState", "messageEdit", "queueState"],
-      {
-        dom: {
-          $: sel => (sel === "#scheduled-area" ? scheduledRoot : env.document.querySelector(sel)),
-          element: env.element,
-          button: env.button,
+  const mainState = { selectedId: "t1", creating: false, thread: { id: "t1", scheduledMessageRevision: -1 } };
+  const loader = openModules(
+    ["notice", "composerComposer", "drafts", "pendingState", "messageEdit", "queueState"],
+    {
+      dom: {
+        $: sel => (sel === "#scheduled-area" ? scheduledRoot : env.document.querySelector(sel)),
+        element: env.element,
+        button: env.button,
+      },
+      button: { createButton: ({ label, onClick } = {}) => env.button(label || "", label || "", onClick) },
+      dialog: { createModalDialog: () => ({ open: noop, close: noop, dialog: env.element("dialog") }) },
+      icons: { icon: env.icon },
+      input: { createSearchInput: () => searchInputMock(env) },
+      paneRegistry: {
+        readMainSessionState: () => mainState,
+        getMainPaneRef: name => (name === "scheduledArea" ? scheduledRoot : null),
+        getMainConversationPane: () => ({ applyScheduledMessagesSummary: noop }),
+      },
+      stores: { recoveryStore: { get: async () => null, put: asyncNoop, remove: asyncNoop } },
+      api: {
+        api: async (path, payload) => {
+          if (path === "/api/read/scheduledMessages")
+            return {
+              ok: true,
+              revision: 1,
+              summary: { count: replyMessages.length, nextSendAtMs: 1700000000000 },
+              messages: structuredClone(replyMessages),
+            };
+          if (path === "/api/read/scheduledMessage") {
+            editedPayloads.push(payload);
+            return { ok: false, message: "stopped-for-inspection" };
+          }
+          return { ok: true };
         },
-        button: { createButton: ({ label, onClick } = {}) => env.button(label || "", label || "", onClick) },
-        dialog: { createModalDialog: () => ({ open: noop, close: noop, dialog: env.element("dialog") }) },
-        icons: { icon: env.icon },
-        input: { createSearchInput: () => searchInputMock(env) },
-        paneRegistry: {
-          readMainSessionState: () => mainState,
-          getMainPaneRef: name => (name === "scheduledArea" ? scheduledRoot : null),
-          getMainConversationPane: () => ({ applyScheduledMessagesSummary: noop }),
-        },
-        stores: { recoveryStore: { get: async () => null, put: asyncNoop, remove: asyncNoop } },
-        api: {
-          api: async (path, payload) => {
-            if (path === "/api/read/scheduledMessages")
-              return {
-                ok: true,
-                revision: 1,
-                summary: { count: replyMessages.length, nextSendAtMs: 1700000000000 },
-                messages: structuredClone(replyMessages),
-              };
-            if (path === "/api/read/scheduledMessage") {
-              editedPayloads.push(payload);
-              return { ok: false, message: "stopped-for-inspection" };
-            }
-            return { ok: true };
-          },
-          receiptResultState: () => "completed",
-        },
-        receiptContext: { captureReceiptOwner: () => ({}) },
-        capabilities: { privateInputScope: () => "dev:t1" },
+        receiptResultState: () => "completed",
       },
-      {
-        document: env.document,
-        window: env.window,
-        history: env.window.history,
-        location: env.window.location,
-        navigator: env.navigator,
-        matchMedia: env.window.matchMedia,
-        getComputedStyle: env.window.getComputedStyle,
-        requestAnimationFrame: env.window.requestAnimationFrame,
-        cancelAnimationFrame: env.window.cancelAnimationFrame,
-        setTimeout: () => 1,
-        clearTimeout: noop,
-        HTMLElement: DomNode,
-      },
-    );
+      receiptContext: { captureReceiptOwner: () => ({}) },
+      capabilities: { privateInputScope: () => "dev:t1" },
+    },
+    {
+      document: env.document,
+      window: env.window,
+      history: env.window.history,
+      location: env.window.location,
+      navigator: env.navigator,
+      matchMedia: env.window.matchMedia,
+      getComputedStyle: env.window.getComputedStyle,
+      requestAnimationFrame: env.window.requestAnimationFrame,
+      cancelAnimationFrame: env.window.cancelAnimationFrame,
+      setTimeout: () => 1,
+      clearTimeout: noop,
+      HTMLElement: DomNode,
+    },
+  );
 
-    const [stateMod, actionsMod, popupMod, schedMod] = await loadModules(loader, ["coreState", "coreActions", "popup", "scheduledMessage"]);
-    registerCleanup(() => {
-      try {
-        popupMod.closePopup(false, { immediate: true });
-      } catch {}
-    });
-    stateMod.setConnected(true);
-    stateMod.setSession({
-      device: { id: "dev-1", createdAtMs: 1 },
-      readOnly: false,
-      capabilities: { scheduledMessages: true, scheduledMessageWithdrawal: true },
-    });
-    actionsMod.registerActions({
-      renderSidebar: noop,
-      updateComposer: noop,
-      closeComposerMenus: noop,
-      mutate: asyncNoop,
-    });
+  const [stateMod, actionsMod, popupMod, schedMod] = await loadModules(loader, ["coreState", "coreActions", "popup", "scheduledMessage"]);
+  registerCleanup(() => {
+    try {
+      popupMod.closePopup(false, { immediate: true });
+    } catch {}
+  });
+  stateMod.setConnected(true);
+  stateMod.setSession({
+    device: { id: "dev-1", createdAtMs: 1 },
+    readOnly: false,
+    capabilities: { scheduledMessages: true, scheduledMessageWithdrawal: true },
+  });
+  actionsMod.registerActions({
+    renderSidebar: noop,
+    updateComposer: noop,
+    closeComposerMenus: noop,
+    mutate: asyncNoop,
+  });
 
-    await schedMod.reloadScheduledMessages("t1");
-    const row1 = scheduledRoot.children[0];
-    const menuBtn1 = row1.children[2];
-    popupMod.openPopup(menuBtn1);
-    const openedPopup = popupMod.activePopup;
-    assert.ok(openedPopup, "定时消息操作菜单应打开");
+  await schedMod.reloadScheduledMessages("t1");
+  const row1 = scheduledRoot.children[0];
+  const menuBtn1 = row1.children[2];
+  popupMod.openPopup(menuBtn1);
+  const openedPopup = popupMod.activePopup;
+  assert.ok(openedPopup, "定时消息操作菜单应打开");
 
-    // 后台重读返回全新数组但内容等价：不得关闭菜单或销毁节点，且点击编辑读到最新对象。
-    replyMessages = [
-      {
-        id: "m1",
-        threadId: "t1",
-        status: "scheduled",
-        sendAtMs: 1700000000000,
-        updatedAtMs: 2002,
-        prompt: "早安",
-        canCancel: true,
-        canEdit: true,
-      },
-    ];
-    await schedMod.reloadScheduledMessages("t1");
-    assert.equal(popupMod.activePopup, openedPopup, "后台重读相同定时消息列表不得关闭已打开的操作菜单");
-    assert.equal(scheduledRoot.children[0], row1);
-    assert.equal(row1.children[2], menuBtn1);
-    assert.equal(row1.detachCount, 0);
+  // 后台重读返回全新数组但内容等价：不得关闭菜单或销毁节点，且点击编辑读到最新对象。
+  replyMessages = [
+    {
+      id: "m1",
+      threadId: "t1",
+      status: "scheduled",
+      sendAtMs: 1700000000000,
+      updatedAtMs: 2002,
+      prompt: "早安",
+      canCancel: true,
+      canEdit: true,
+    },
+  ];
+  await schedMod.reloadScheduledMessages("t1");
+  assert.equal(popupMod.activePopup, openedPopup, "后台重读相同定时消息列表不得关闭已打开的操作菜单");
+  assert.equal(scheduledRoot.children[0], row1);
+  assert.equal(row1.children[2], menuBtn1);
+  assert.equal(row1.detachCount, 0);
 
-    // 文案变化但仍为同一条消息：原位更新行与按钮，不卸载且不关闭菜单并同步菜单禁用态。
-    replyMessages = [
-      {
-        id: "m1",
-        threadId: "t1",
-        status: "running",
-        sendAtMs: 1700000000000,
-        updatedAtMs: 3003,
-        prompt: "早安（已更新）",
-        canCancel: false,
-        canEdit: false,
-      },
-    ];
-    await schedMod.reloadScheduledMessages("t1");
-    assert.equal(popupMod.activePopup, openedPopup, "状态更新为执行中时不得关闭已打开菜单");
-    assert.equal(scheduledRoot.children[0], row1);
-    assert.equal(row1.children[2], menuBtn1);
-    assert.equal(menuBtn1.detachCount, 0);
-    assert.equal(openedPopup.list.querySelectorAll("button")[1].disabled, true, "状态更新后已打开菜单项应同步刷新禁用态");
+  // 文案变化但仍为同一条消息：原位更新行与按钮，不卸载且不关闭菜单并同步菜单禁用态。
+  replyMessages = [
+    {
+      id: "m1",
+      threadId: "t1",
+      status: "running",
+      sendAtMs: 1700000000000,
+      updatedAtMs: 3003,
+      prompt: "早安（已更新）",
+      canCancel: false,
+      canEdit: false,
+    },
+  ];
+  await schedMod.reloadScheduledMessages("t1");
+  assert.equal(popupMod.activePopup, openedPopup, "状态更新为执行中时不得关闭已打开菜单");
+  assert.equal(scheduledRoot.children[0], row1);
+  assert.equal(row1.children[2], menuBtn1);
+  assert.equal(menuBtn1.detachCount, 0);
+  assert.equal(openedPopup.list.querySelectorAll("button")[1].disabled, true, "状态更新后已打开菜单项应同步刷新禁用态");
 
-    // 切回可编辑状态后验证复用的菜单按钮读取最新消息对象（updatedAtMs: 4004）
-    replyMessages = [
-      {
-        id: "m1",
-        threadId: "t1",
-        status: "scheduled",
-        sendAtMs: 1700000000000,
-        updatedAtMs: 4004,
-        prompt: "早安（已更新）",
-        canCancel: true,
-        canEdit: true,
-      },
-    ];
-    await schedMod.reloadScheduledMessages("t1");
-    menuBtn1.menuOptions[0].action();
-    await settle();
-    assert.equal(editedPayloads.at(-1)?.expectedUpdatedAtMs, 4004, "同内容跳过重建后仍须同步最新消息对象");
-  }
+  // 切回可编辑状态后验证复用的菜单按钮读取最新消息对象（updatedAtMs: 4004）
+  replyMessages = [
+    {
+      id: "m1",
+      threadId: "t1",
+      status: "scheduled",
+      sendAtMs: 1700000000000,
+      updatedAtMs: 4004,
+      prompt: "早安（已更新）",
+      canCancel: true,
+      canEdit: true,
+    },
+  ];
+  await schedMod.reloadScheduledMessages("t1");
+  menuBtn1.menuOptions[0].action();
+  await settle();
+  assert.equal(editedPayloads.at(-1)?.expectedUpdatedAtMs, 4004, "同内容跳过重建后仍须同步最新消息对象");
+});
 
+test("计划重绘不重复替换列表", async () => {
   // 2) renderTurnPlan：相同 plan 重复调用（流式输出重渲染）不重复触发 list.replaceChildren()。
-  {
-    const env = createDomEnv({ desktop: true });
-    const loader = openModules(
-      [],
-      {
-        dom: { element: env.element, button: env.button },
-        icons: { icon: env.icon },
-        paneRegistry: { readMainSessionState: () => ({ selectedId: "t1" }) },
-        capabilities: { privateInputScope: () => "dev" },
-      },
-      { document: env.document, window: env.window },
-    );
-    const historyStateMod = await loader.importModule("features/conversation/history-state.js");
-    const samplePlan = [
-      { step: "步骤一", status: "inProgress" },
-      { step: "步骤二", status: "pending" },
-    ];
-    const planBlock = historyStateMod.renderTurnPlan(samplePlan, "turn-1", "turn-1");
-    const planList = planBlock.children[1];
-    assert.equal(planList.replaceCount, 1);
-    historyStateMod.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
-    historyStateMod.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
-    assert.equal(planList.replaceCount, 1, "计划内容未变化时不得重复重建任务列表节点");
-    historyStateMod.renderTurnPlan(
-      [
-        { step: "步骤一", status: "completed" },
-        { step: "步骤二", status: "inProgress" },
-      ],
-      "turn-1",
-      "turn-1",
-    );
-    assert.equal(planList.replaceCount, 2, "计划内容实际更新时应正常刷新");
-  }
+  const env = createDomEnv({ desktop: true });
+  const loader = openModules(
+    [],
+    {
+      dom: { element: env.element, button: env.button },
+      icons: { icon: env.icon },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "t1" }) },
+      capabilities: { privateInputScope: () => "dev" },
+    },
+    { document: env.document, window: env.window },
+  );
+  const historyStateMod = await loader.importModule("features/conversation/history-state.js");
+  const samplePlan = [
+    { step: "步骤一", status: "inProgress" },
+    { step: "步骤二", status: "pending" },
+  ];
+  const planBlock = historyStateMod.renderTurnPlan(samplePlan, "turn-1", "turn-1");
+  const planList = planBlock.children[1];
+  assert.equal(planList.replaceCount, 1);
+  historyStateMod.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
+  historyStateMod.renderTurnPlan(structuredClone(samplePlan), "turn-1", "turn-1");
+  assert.equal(planList.replaceCount, 1, "计划内容未变化时不得重复重建任务列表节点");
+  historyStateMod.renderTurnPlan(
+    [
+      { step: "步骤一", status: "completed" },
+      { step: "步骤二", status: "inProgress" },
+    ],
+    "turn-1",
+    "turn-1",
+  );
+  assert.equal(planList.replaceCount, 2, "计划内容实际更新时应正常刷新");
+});
 
+test("子智能体和模型标签未变化时不重建节点", async () => {
   // 3) renderSubagentItem 与 syncRelatedModelDisplay：无变化重复调用不触发 replaceChildren()。
-  {
-    const env = createDomEnv({ desktop: true });
-    const modelBadge = env.element("div");
-    env.controls.set("#related-session-model", modelBadge);
-    const loader = openModules(
-      ["notice", "related", "itemPresentation"],
-      {
-        dom: { $: sel => env.controls.get(sel) || null, element: env.element, button: env.button },
-        paneRegistry: { readMainSessionState: () => ({ selectedId: "sub-1", thread: { id: "sub-1" } }) },
-        capabilities: { subagentsEnabled: () => true, privateInputScope: () => "dev" },
-        relatedState: { relatedSessionView: { kind: "subagent", threadId: "sub-1" } },
-        threadCache: {
-          currentThreadDisplay: () => ({ viewKind: "subagent", model: "gpt-5.4", reasoningEffort: "high" }),
-        },
-        displayLabels: { formatReasoningEffortLabel: e => ({ high: "高", xhigh: "极高", max: "Max" })[e] || e },
+  const env = createDomEnv({ desktop: true });
+  const modelBadge = env.element("div");
+  env.controls.set("#related-session-model", modelBadge);
+  const loader = openModules(
+    ["notice", "related", "itemPresentation"],
+    {
+      dom: { $: sel => env.controls.get(sel) || null, element: env.element, button: env.button },
+      paneRegistry: { readMainSessionState: () => ({ selectedId: "sub-1", thread: { id: "sub-1" } }) },
+      capabilities: { subagentsEnabled: () => true, privateInputScope: () => "dev" },
+      relatedState: { relatedSessionView: { kind: "subagent", threadId: "sub-1" } },
+      threadCache: {
+        currentThreadDisplay: () => ({ viewKind: "subagent", model: "gpt-5.4", reasoningEffort: "high" }),
       },
-      { document: env.document, window: env.window },
-    );
+      displayLabels: { formatReasoningEffortLabel: e => ({ high: "高", xhigh: "极高", max: "Max" })[e] || e },
+    },
+    { document: env.document, window: env.window },
+  );
 
-    const [subagentsMod, threadDisplayMod] = await loadModules(loader, ["subagents", "threadDisplay"]);
+  const [subagentsMod, threadDisplayMod] = await loadModules(loader, ["subagents", "threadDisplay"]);
 
-    const card = subagentsMod.renderSubagentItem(
-      {
-        id: "sub-1",
-        type: "collabAgentToolCall",
-        tool: "spawn_agent",
-        status: "inProgress",
-        receiverThreadIds: ["sub-1"],
-        prompt: "分析员",
-      },
-      null,
-      true,
-    );
-    assert.equal(card.replaceCount, 1);
-    subagentsMod.renderSubagentItem(
-      {
-        id: "sub-1",
-        type: "collabAgentToolCall",
-        tool: "spawn_agent",
-        status: "inProgress",
-        receiverThreadIds: ["sub-1"],
-        prompt: "分析员",
-      },
-      card,
-      true,
-    );
-    assert.equal(card.replaceCount, 1, "子智能体名称与状态未变时不重建卡片子节点");
+  const card = subagentsMod.renderSubagentItem(
+    {
+      id: "sub-1",
+      type: "collabAgentToolCall",
+      tool: "spawn_agent",
+      status: "inProgress",
+      receiverThreadIds: ["sub-1"],
+      prompt: "分析员",
+    },
+    null,
+    true,
+  );
+  assert.equal(card.replaceCount, 1);
+  subagentsMod.renderSubagentItem(
+    {
+      id: "sub-1",
+      type: "collabAgentToolCall",
+      tool: "spawn_agent",
+      status: "inProgress",
+      receiverThreadIds: ["sub-1"],
+      prompt: "分析员",
+    },
+    card,
+    true,
+  );
+  assert.equal(card.replaceCount, 1, "子智能体名称与状态未变时不重建卡片子节点");
 
-    threadDisplayMod.syncRelatedModelDisplay();
-    assert.equal(modelBadge.replaceCount, 1);
-    threadDisplayMod.syncRelatedModelDisplay();
-    assert.equal(modelBadge.replaceCount, 1, "顶栏关联模型未变化时不重建子节点");
-  }
+  threadDisplayMod.syncRelatedModelDisplay();
+  assert.equal(modelBadge.replaceCount, 1);
+  threadDisplayMod.syncRelatedModelDisplay();
+  assert.equal(modelBadge.replaceCount, 1, "顶栏关联模型未变化时不重建子节点");
 });
 
 test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AGY/Codex/Claude 统一）且不影响侧边会话与手机整页", async () => {
@@ -2681,266 +2680,264 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
   assert.equal(errBlock.iconWrap.children[0].className, "ui-spinner");
 });
 
-test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
+test("Antigravity：原生目标能力按会话和项目隔离", async () => {
   // 1. 动态能力探测（antigravityCommandSupported：严格按当前会话/项目工作区隔离，不读写同实例跨项目共享的 modelDefaults）
-  {
-    const env = createDomEnv({ desktop: true });
-    const catalogs = new Map([
-      ["context:antigravity:antigravity:local:thread:antigravity-1", { backend: "antigravity", nativeCapabilities: { goal: true } }],
-      ["context:antigravity:antigravity:local:project:proj-a", { backend: "antigravity", nativeCapabilities: { goal: true } }],
-      ["context:antigravity:antigravity:local:project:proj-b", { backend: "antigravity", nativeCapabilities: { goal: false } }],
-    ]);
-    const mainState = {
-      creating: false,
-      selectedId: "antigravity-1",
-      thread: {
-        id: "antigravity-1",
-        backend: "antigravity",
-        instanceId: "antigravity:local",
-        capabilities: { goalComposer: false },
-      },
-    };
-
-    const capLoader = openModules(
-      ["related"],
-      {
-        dom: { element: env.element, button: env.button },
-        paneRegistry: { readMainSessionState: () => mainState },
-        modelCatalog: { modelContextKey: () => "antigravity:local" },
-        skillCatalog: { skillCatalogs: catalogs, skillScopeKey: scope => `context:${scope}` },
-        instances: {
-          activeInstanceId: () => "antigravity:local",
-          sessionInstances: [
-            {
-              id: "antigravity:local",
-              backend: "antigravity",
-              label: "Antigravity · 本机",
-              ready: true,
-              legacyDefault: true,
-            },
-          ],
-        },
-        capabilities: {
-          antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
-          backendCapability: () => false,
-          claudeThreadId: id => String(id || "").startsWith("claude-"),
-        },
-      },
-      { document: env.document, window: env.window },
-    );
-
-    const [optionsStateMod, creationStateMod, actionCapMod] = await loadModules(capLoader, ["optionsState", "creationState", "actionCapabilities"]);
-    creationStateMod.assignCreationBackend("antigravity");
-    creationStateMod.setCreationInstanceId("antigravity:local");
-    creationStateMod.setCreationProject("");
-    optionsStateMod.setModelsScope("antigravity:local");
-    optionsStateMod.setModelDefaults({ nativeCapabilities: { goal: true } });
-
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "会话未明确探测时沿用当前会话作用域 skillCatalogs 能力");
-    mainState.thread.nativeCapabilities = { goal: false };
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "当前会话工作区已确认不支持时，不得被目录能力覆盖");
-    mainState.thread.nativeCapabilities = { goal: null };
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "当前会话能力为 null（尚未探测）时允许回退当前会话工作区目录");
-    catalogs.set("context:antigravity:antigravity:local:thread:antigravity-1", {
-      backend: "antigravity",
-      nativeCapabilities: { goal: false },
-    });
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "工作区目录明确不支持时不得借共享 modelDefaults 或旧能力开放");
-    catalogs.delete("context:antigravity:antigravity:local:thread:antigravity-1");
-    mainState.thread.capabilities.goalComposer = true;
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "无工作区目录记录时可回退当前会话 capabilities");
-
-    // 新建会话按项目工作区隔离：项目 A 开启，切到项目 B（或未探测项目 C）绝不从 modelDefaults 泄漏
-    mainState.creating = true;
-    mainState.selectedId = "";
-    creationStateMod.setCreationProject("proj-a");
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "新建会话命中项目 A 的工作区目录时开放");
-    creationStateMod.setCreationProject("proj-b");
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "切到项目 B 不得被项目 A 或共享 modelDefaults 污染");
-    creationStateMod.setCreationProject("proj-unprobed");
-    assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "未探测项目即使 modelDefaults.nativeCapabilities.goal=true 也必须保持关闭");
-    assert.ok(optionsStateMod.modelCatalogCacheVersion >= 8, "AGY 动态能力变更后须递增 modelCatalogCacheVersion 清理旧硬编码缓存");
-  }
-
-  // 2. 非法 /goal 控制子命令防呆与 goalPrefix / goalComposerReason 护栏
-  {
-    const env = createDomEnv({ desktop: true });
-    const mainState = {
-      creating: false,
-      selectedId: "antigravity-1",
-      thread: {
-        id: "antigravity-1",
-        backend: "antigravity",
-        instanceId: "antigravity:local",
-        status: { type: "idle" },
-        goal: null,
-        capabilities: { goalComposer: true },
-      },
-    };
-    let activeThreadFlag = false;
-
-    const composerLoader = openModules(
-      ["notice", "compaction", "receiptContext", "messageEdit", "queueState", "deletionState"],
-      {
-        dom: { element: env.element, button: env.button },
-        paneRegistry: { readMainSessionState: () => mainState },
-        stores: { recoveryStore: { get: async () => null, put: asyncNoop, remove: asyncNoop } },
-        pendingState: { validSkillSelection: () => true },
-        actionCapabilities: { antigravityCommandSupported: () => true },
-        capabilities: { isActiveThread: () => activeThreadFlag, isAntigravity: () => true },
-      },
-      { document: env.document, window: env.window },
-    );
-
-    const [stateMod, rulesMod, goalStateMod, goalComposerMod] = await loadModules(composerLoader, ["coreState", "composerRules", "goalState", "goalComposer"]);
-    stateMod.setConnected(true);
-    stateMod.setSession({
-      device: { id: "dev-1", createdAtMs: 1 },
-      readOnly: false,
-      capabilities: { goalComposer: true },
-    });
-
-    const typedGoalPrefix = (text, skills = []) =>
-      rulesMod.resolveTypedGoalPrefix(text, {
-        backend: "antigravity",
-        backendGoalReady: true,
-        selectedSkills: skills,
-        unsupportedGoalControl: goalStateMod.antigravityUnsupportedGoalControl,
-      });
-    for (const blocked of ["/goal", "/goal clear", "/goal PAUSE", "/goal resume", "/goal edit"]) {
-      assert.ok(goalStateMod.antigravityUnsupportedGoalControl(blocked), `应拦截 ${blocked}`);
-      assert.equal(typedGoalPrefix(blocked), null, `${blocked} 不应被当作有效目标前缀`);
-    }
-    for (const blockedArg of ["clear", "pause", "resume", "edit", "/goal", "/goal clear", "/goal pause"])
-      assert.ok(goalStateMod.antigravityUnsupportedGoalControl(blockedArg, { goalMode: true }), `目标模式下应拦截 ${blockedArg}`);
-    assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goal 修好所有单测"), "");
-    assert.deepEqual({ start: typedGoalPrefix("/goal 修好所有单测").start, end: typedGoalPrefix("/goal 修好所有单测").end }, { start: 0, end: 6 });
-    assert.deepEqual(
-      { start: typedGoalPrefix("  /goal 修好所有单测").start, end: typedGoalPrefix("  /goal 修好所有单测").end },
-      { start: 0, end: 8 },
-      "前导空白 /goal 与后端解析保持一致",
-    );
-    assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goals 列出目标"), "", "不得误伤 /goals 技能");
-    assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/gooal 测试"), "", "仅匹配精确 /goal，不误把 /gooal 当控制命令");
-    assert.equal(typedGoalPrefix("/gooal 测试"), null, "Antigravity 不把 /gooal 识别为目标前缀，与后端保持一致");
-    assert.ok(goalStateMod.antigravityUnsupportedGoalControl("/goal clear", { hasAttachments: true }), "带附件同样拦截 /goal clear，避免文本块穿透到 agy");
-    assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goal 按图修好样式", { hasAttachments: true }), "", "带附件发送合法目标正文应正常放行");
-
-    activeThreadFlag = true;
-    assert.match(goalComposerMod.goalComposerReason(), /等待 Antigravity 结束当前执行/);
-    activeThreadFlag = false;
-    mainState.thread.goal = { objective: "进行中目标", status: "active", source: "antigravity" };
-    assert.match(goalComposerMod.goalComposerReason(), /当前轮次正在执行原生目标/);
-  }
-
-  // 3. AGY 单轮运行态目标条严格只读（隐藏编辑/暂停/删除按钮，不启动编辑或状态更新）
-  {
-    const env = createDomEnv({ desktop: true });
-    const goalRoot = env.element("div");
-    const apiCalls = [];
-    const agyGoal = {
-      objective: "修好所有单测",
-      status: "active",
-      createdAt: 100,
-      updatedAt: 100,
-      source: "antigravity",
-    };
-    const agyThread = {
+  const env = createDomEnv({ desktop: true });
+  const catalogs = new Map([
+    ["context:antigravity:antigravity:local:thread:antigravity-1", { backend: "antigravity", nativeCapabilities: { goal: true } }],
+    ["context:antigravity:antigravity:local:project:proj-a", { backend: "antigravity", nativeCapabilities: { goal: true } }],
+    ["context:antigravity:antigravity:local:project:proj-b", { backend: "antigravity", nativeCapabilities: { goal: false } }],
+  ]);
+  const mainState = {
+    creating: false,
+    selectedId: "antigravity-1",
+    thread: {
       id: "antigravity-1",
       backend: "antigravity",
-      goal: agyGoal,
-      capabilities: { goalComposer: true, goalPause: false, goalResume: false, goalClear: false, goalEdit: false },
-    };
-    const mainState = { selectedId: "antigravity-1", creating: false, thread: agyThread };
+      instanceId: "antigravity:local",
+      capabilities: { goalComposer: false },
+    },
+  };
 
-    const goalLoader = openModules(
-      ["notice", "sendState", "receiptContext"],
-      {
-        dom: { element: env.element, button: env.button },
-        button: { createButton: ({ label, onClick } = {}) => env.button(label || "", label || "", onClick) },
-        dialog: { createModalDialog: () => ({ open: noop, close: noop, dialog: env.element("dialog") }) },
-        icons: { icon: env.icon },
-        input: { createTextarea: () => env.element("textarea") },
-        paneRegistry: {
-          readMainSessionState: () => mainState,
-          getMainConversationPane: () => ({
-            state: mainState,
-            threadId: "antigravity-1",
-            visible: true,
-            disposed: false,
-          }),
-          getMainPaneRef: () => goalRoot,
-        },
-        api: {
-          api: async (path, payload) => {
-            apiCalls.push({ path, payload });
-            return { ok: true };
+  const capLoader = openModules(
+    ["related"],
+    {
+      dom: { element: env.element, button: env.button },
+      paneRegistry: { readMainSessionState: () => mainState },
+      modelCatalog: { modelContextKey: () => "antigravity:local" },
+      skillCatalog: { skillCatalogs: catalogs, skillScopeKey: scope => `context:${scope}` },
+      instances: {
+        activeInstanceId: () => "antigravity:local",
+        sessionInstances: [
+          {
+            id: "antigravity:local",
+            backend: "antigravity",
+            label: "Antigravity · 本机",
+            ready: true,
+            legacyDefault: true,
           },
-          receiptResultState: () => "completed",
-        },
-        capabilities: { isAntigravity: () => true },
-        threadCache: { currentThreadDisplay: () => agyThread },
+        ],
       },
-      {
-        document: env.document,
-        window: env.window,
-        setTimeout: () => 1,
-        clearTimeout: noop,
-        setInterval: () => 1,
-        clearInterval: noop,
+      capabilities: {
+        antigravityThreadId: id => String(id || "").startsWith("antigravity-"),
+        backendCapability: () => false,
+        claudeThreadId: id => String(id || "").startsWith("claude-"),
       },
-    );
-    const [stateMod, goalStatusMod] = await loadModules(goalLoader, ["coreState", "status"]);
-    stateMod.setConnected(true);
-    stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, readOnly: false });
+    },
+    { document: env.document, window: env.window },
+  );
 
-    const ctrl = goalStatusMod.createGoalStatusController({
-      root: goalRoot,
-      capabilities: { fullGoalControls: true },
-      getThreadId: () => "antigravity-1",
-      activeThread: () => agyThread,
-      activeBackend: () => "antigravity",
-      isGoalSupported: () => true,
+  const [optionsStateMod, creationStateMod, actionCapMod] = await loadModules(capLoader, ["optionsState", "creationState", "actionCapabilities"]);
+  creationStateMod.assignCreationBackend("antigravity");
+  creationStateMod.setCreationInstanceId("antigravity:local");
+  creationStateMod.setCreationProject("");
+  optionsStateMod.setModelsScope("antigravity:local");
+  optionsStateMod.setModelDefaults({ nativeCapabilities: { goal: true } });
+
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "会话未明确探测时沿用当前会话作用域 skillCatalogs 能力");
+  mainState.thread.nativeCapabilities = { goal: false };
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "当前会话工作区已确认不支持时，不得被目录能力覆盖");
+  mainState.thread.nativeCapabilities = { goal: null };
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "当前会话能力为 null（尚未探测）时允许回退当前会话工作区目录");
+  catalogs.set("context:antigravity:antigravity:local:thread:antigravity-1", {
+    backend: "antigravity",
+    nativeCapabilities: { goal: false },
+  });
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "工作区目录明确不支持时不得借共享 modelDefaults 或旧能力开放");
+  catalogs.delete("context:antigravity:antigravity:local:thread:antigravity-1");
+  mainState.thread.capabilities.goalComposer = true;
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "无工作区目录记录时可回退当前会话 capabilities");
+
+  // 新建会话按项目工作区隔离：项目 A 开启，切到项目 B（或未探测项目 C）绝不从 modelDefaults 泄漏
+  mainState.creating = true;
+  mainState.selectedId = "";
+  creationStateMod.setCreationProject("proj-a");
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), true, "新建会话命中项目 A 的工作区目录时开放");
+  creationStateMod.setCreationProject("proj-b");
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "切到项目 B 不得被项目 A 或共享 modelDefaults 污染");
+  creationStateMod.setCreationProject("proj-unprobed");
+  assert.equal(actionCapMod.antigravityCommandSupported("goal"), false, "未探测项目即使 modelDefaults.nativeCapabilities.goal=true 也必须保持关闭");
+  assert.ok(optionsStateMod.modelCatalogCacheVersion >= 8, "AGY 动态能力变更后须递增 modelCatalogCacheVersion 清理旧硬编码缓存");
+});
+
+test("Antigravity：拦截非法目标子命令", async () => {
+  // 2. 非法 /goal 控制子命令防呆与 goalPrefix / goalComposerReason 护栏
+  const env = createDomEnv({ desktop: true });
+  const mainState = {
+    creating: false,
+    selectedId: "antigravity-1",
+    thread: {
+      id: "antigravity-1",
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      status: { type: "idle" },
+      goal: null,
+      capabilities: { goalComposer: true },
+    },
+  };
+  let activeThreadFlag = false;
+
+  const composerLoader = openModules(
+    ["notice", "compaction", "receiptContext", "messageEdit", "queueState", "deletionState"],
+    {
+      dom: { element: env.element, button: env.button },
+      paneRegistry: { readMainSessionState: () => mainState },
+      stores: { recoveryStore: { get: async () => null, put: asyncNoop, remove: asyncNoop } },
+      pendingState: { validSkillSelection: () => true },
+      actionCapabilities: { antigravityCommandSupported: () => true },
+      capabilities: { isActiveThread: () => activeThreadFlag, isAntigravity: () => true },
+    },
+    { document: env.document, window: env.window },
+  );
+
+  const [stateMod, rulesMod, goalStateMod, goalComposerMod] = await loadModules(composerLoader, ["coreState", "composerRules", "goalState", "goalComposer"]);
+  stateMod.setConnected(true);
+  stateMod.setSession({
+    device: { id: "dev-1", createdAtMs: 1 },
+    readOnly: false,
+    capabilities: { goalComposer: true },
+  });
+
+  const typedGoalPrefix = (text, skills = []) =>
+    rulesMod.resolveTypedGoalPrefix(text, {
+      backend: "antigravity",
+      backendGoalReady: true,
+      selectedSkills: skills,
+      unsupportedGoalControl: goalStateMod.antigravityUnsupportedGoalControl,
     });
-    registerCleanup(() => ctrl.dispose());
-    ctrl.render();
-
-    const controls = goalRoot.querySelector(".goal-controls");
-    assert.ok(controls, "应渲染目标控制条容器");
-    assert.equal(controls.hidden, true, "AGY 只读目标必须隐藏全部编辑/暂停/删除按钮");
-    // 即使强行触发暂停/删除按钮回调，changeGoalState 也必须立即拦截不派发 updateGoal
-    for (const btn of controls.querySelectorAll(".goal-action-button")) {
-      btn.disabled = false;
-      btn.click();
-    }
-    await settle();
-    assert.equal(apiCalls.length, 0, "AGY 只读目标不得派发 updateGoal");
+  for (const blocked of ["/goal", "/goal clear", "/goal PAUSE", "/goal resume", "/goal edit"]) {
+    assert.ok(goalStateMod.antigravityUnsupportedGoalControl(blocked), `应拦截 ${blocked}`);
+    assert.equal(typedGoalPrefix(blocked), null, `${blocked} 不应被当作有效目标前缀`);
   }
+  for (const blockedArg of ["clear", "pause", "resume", "edit", "/goal", "/goal clear", "/goal pause"])
+    assert.ok(goalStateMod.antigravityUnsupportedGoalControl(blockedArg, { goalMode: true }), `目标模式下应拦截 ${blockedArg}`);
+  assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goal 修好所有单测"), "");
+  assert.deepEqual({ start: typedGoalPrefix("/goal 修好所有单测").start, end: typedGoalPrefix("/goal 修好所有单测").end }, { start: 0, end: 6 });
+  assert.deepEqual(
+    { start: typedGoalPrefix("  /goal 修好所有单测").start, end: typedGoalPrefix("  /goal 修好所有单测").end },
+    { start: 0, end: 8 },
+    "前导空白 /goal 与后端解析保持一致",
+  );
+  assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goals 列出目标"), "", "不得误伤 /goals 技能");
+  assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/gooal 测试"), "", "仅匹配精确 /goal，不误把 /gooal 当控制命令");
+  assert.equal(typedGoalPrefix("/gooal 测试"), null, "Antigravity 不把 /gooal 识别为目标前缀，与后端保持一致");
+  assert.ok(goalStateMod.antigravityUnsupportedGoalControl("/goal clear", { hasAttachments: true }), "带附件同样拦截 /goal clear，避免文本块穿透到 agy");
+  assert.equal(goalStateMod.antigravityUnsupportedGoalControl("/goal 按图修好样式", { hasAttachments: true }), "", "带附件发送合法目标正文应正常放行");
 
+  activeThreadFlag = true;
+  assert.match(goalComposerMod.goalComposerReason(), /等待 Antigravity 结束当前执行/);
+  activeThreadFlag = false;
+  mainState.thread.goal = { objective: "进行中目标", status: "active", source: "antigravity" };
+  assert.match(goalComposerMod.goalComposerReason(), /当前轮次正在执行原生目标/);
+});
+
+test("Antigravity：运行态原生目标只读", async () => {
+  // 3. AGY 单轮运行态目标条严格只读（隐藏编辑/暂停/删除按钮，不启动编辑或状态更新）
+  const env = createDomEnv({ desktop: true });
+  const goalRoot = env.element("div");
+  const apiCalls = [];
+  const agyGoal = {
+    objective: "修好所有单测",
+    status: "active",
+    createdAt: 100,
+    updatedAt: 100,
+    source: "antigravity",
+  };
+  const agyThread = {
+    id: "antigravity-1",
+    backend: "antigravity",
+    goal: agyGoal,
+    capabilities: { goalComposer: true, goalPause: false, goalResume: false, goalClear: false, goalEdit: false },
+  };
+  const mainState = { selectedId: "antigravity-1", creating: false, thread: agyThread };
+
+  const goalLoader = openModules(
+    ["notice", "sendState", "receiptContext"],
+    {
+      dom: { element: env.element, button: env.button },
+      button: { createButton: ({ label, onClick } = {}) => env.button(label || "", label || "", onClick) },
+      dialog: { createModalDialog: () => ({ open: noop, close: noop, dialog: env.element("dialog") }) },
+      icons: { icon: env.icon },
+      input: { createTextarea: () => env.element("textarea") },
+      paneRegistry: {
+        readMainSessionState: () => mainState,
+        getMainConversationPane: () => ({
+          state: mainState,
+          threadId: "antigravity-1",
+          visible: true,
+          disposed: false,
+        }),
+        getMainPaneRef: () => goalRoot,
+      },
+      api: {
+        api: async (path, payload) => {
+          apiCalls.push({ path, payload });
+          return { ok: true };
+        },
+        receiptResultState: () => "completed",
+      },
+      capabilities: { isAntigravity: () => true },
+      threadCache: { currentThreadDisplay: () => agyThread },
+    },
+    {
+      document: env.document,
+      window: env.window,
+      setTimeout: () => 1,
+      clearTimeout: noop,
+      setInterval: () => 1,
+      clearInterval: noop,
+    },
+  );
+  const [stateMod, goalStatusMod] = await loadModules(goalLoader, ["coreState", "status"]);
+  stateMod.setConnected(true);
+  stateMod.setSession({ device: { id: "dev-1", createdAtMs: 1 }, readOnly: false });
+
+  const ctrl = goalStatusMod.createGoalStatusController({
+    root: goalRoot,
+    capabilities: { fullGoalControls: true },
+    getThreadId: () => "antigravity-1",
+    activeThread: () => agyThread,
+    activeBackend: () => "antigravity",
+    isGoalSupported: () => true,
+  });
+  registerCleanup(() => ctrl.dispose());
+  ctrl.render();
+
+  const controls = goalRoot.querySelector(".goal-controls");
+  assert.ok(controls, "应渲染目标控制条容器");
+  assert.equal(controls.hidden, true, "AGY 只读目标必须隐藏全部编辑/暂停/删除按钮");
+  // 即使强行触发暂停/删除按钮回调，changeGoalState 也必须立即拦截不派发 updateGoal
+  for (const btn of controls.querySelectorAll(".goal-action-button")) {
+    btn.disabled = false;
+    btn.click();
+  }
+  await settle();
+  assert.equal(apiCalls.length, 0, "AGY 只读目标不得派发 updateGoal");
+});
+
+test("Antigravity：设置事件同步原生能力", async () => {
   // 4. live-ingest 实时摄入 thread/settings/updated 附带的 nativeCapabilities
-  {
-    const env = createDomEnv({ desktop: true });
-    const liLoader = openModules(
-      ["theme", "paneRegistry"],
-      { approvalState: { blockingRequestState: () => ({}) } },
-      { document: env.document, window: env.window },
+  const env = createDomEnv({ desktop: true });
+  const liLoader = openModules(
+    ["theme", "paneRegistry"],
+    { approvalState: { blockingRequestState: () => ({}) } },
+    { document: env.document, window: env.window },
+  );
+  try {
+    const [lsMod, liMod] = await loadModules(liLoader, ["liveStore", "liveIngest"]);
+    const store = lsMod.putLiveThreadStore("dev-agy", "antigravity:t-cap-1", {
+      thread: { id: "antigravity:t-cap-1", nativeCapabilities: { goal: false } },
+      turns: new Map(),
+    });
+    liMod.ingestBackgroundThreadEvent(
+      "dev-agy",
+      { method: "thread/settings/updated" },
+      { threadId: "antigravity:t-cap-1", nativeCapabilities: { goal: true } },
+      { selectedId: "other", allowSelected: false },
     );
-    try {
-      const [lsMod, liMod] = await loadModules(liLoader, ["liveStore", "liveIngest"]);
-      const store = lsMod.putLiveThreadStore("dev-agy", "antigravity:t-cap-1", {
-        thread: { id: "antigravity:t-cap-1", nativeCapabilities: { goal: false } },
-        turns: new Map(),
-      });
-      liMod.ingestBackgroundThreadEvent(
-        "dev-agy",
-        { method: "thread/settings/updated" },
-        { threadId: "antigravity:t-cap-1", nativeCapabilities: { goal: true } },
-        { selectedId: "other", allowSelected: false },
-      );
-      assert.equal(store.thread.nativeCapabilities?.goal, true, "live-ingest 须同步 thread/settings/updated 中的 nativeCapabilities");
-    } finally {
-      liLoader.dispose();
-    }
+    assert.equal(store.thread.nativeCapabilities?.goal, true, "live-ingest 须同步 thread/settings/updated 中的 nativeCapabilities");
+  } finally {
+    liLoader.dispose();
   }
 });
 
@@ -3974,7 +3971,7 @@ function createLivePoolLoader({ appearanceObj = null, seenEnrichMaps = null, eve
   });
 }
 
-test("多会话实时状态池（live-store + live-ingest）：后台三端事件纯数据同步、执行中永不淘汰、精确空闲 LRU、事件隔离与抗盲区指纹", async () => {
+async function createLivePool() {
   const seenEnrichMaps = [];
   const appearanceObj = { liveThreadCacheLimit: 4 };
   const loader = createLivePoolLoader({ appearanceObj, seenEnrichMaps });
@@ -4001,7 +3998,12 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
     activities: new Map(),
   });
   const ingest = (method, params) => liveIngest.ingestBackgroundThreadEvent(scope, { method }, params, { selectedId: "idle-5" });
+  return { liveStore, scope, seenEnrichMaps, disposed, makeView, ingest, appearanceObj };
+}
 
+async function populateLivePool() {
+  const pool = await createLivePool();
+  const { liveStore, scope, makeView } = pool;
   // 1) 存入 4 个空闲 + 2 个执行中（总计 6 个）：执行中会话永不淘汰，空闲会话刚好达到上限 4
   for (const id of ["idle-1", "idle-2", "idle-3", "idle-4"]) {
     liveStore.putLiveThreadStore(
@@ -4037,22 +4039,30 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
       { protectedThreadId: id },
     );
   }
+  pool.addFifthIdle = () => {
+    liveStore.putLiveThreadStore(
+      scope,
+      "idle-5",
+      {
+        thread: { id: "idle-5", title: "idle-5", status: { type: "idle" } },
+        turns: [{ id: "t-idle-5", status: "completed", items: [] }],
+        view: makeView("idle-5"),
+        active: false,
+        knownTurnCount: 1,
+      },
+      { protectedThreadId: "idle-5" },
+    );
+  };
+  return pool;
+}
+
+test("实时池：调整空闲上限精确淘汰并释放视图，保留运行会话", async () => {
+  const { liveStore, scope, disposed, addFifthIdle, appearanceObj } = await populateLivePool();
   assert.equal(liveStore.liveThreadStoreCount(scope), 6, "4 空闲 + 2 执行中应全部保留");
   assert.deepEqual(disposed, []);
 
   // 2) 再存入第 5 个空闲会话（且 protectedThreadId = idle-5 在池中）：必须精确保留 4 个空闲（而非 5 个），淘汰最旧的 idle-1
-  liveStore.putLiveThreadStore(
-    scope,
-    "idle-5",
-    {
-      thread: { id: "idle-5", title: "idle-5", status: { type: "idle" } },
-      turns: [{ id: "t-idle-5", status: "completed", items: [] }],
-      view: makeView("idle-5"),
-      active: false,
-      knownTurnCount: 1,
-    },
-    { protectedThreadId: "idle-5" },
-  );
+  addFifthIdle();
   assert.equal(liveStore.getLiveThreadStore(scope, "idle-1"), null, "最旧空闲会话应被精确 LRU 淘汰");
   assert.deepEqual(disposed, ["idle-1"], "淘汰时必须释放旧视图的 messageActionBinding");
   assert.ok(liveStore.getLiveThreadStore(scope, "agy-run-1"), "后台执行中的 AGY 会话绝不能被淘汰");
@@ -4066,7 +4076,13 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
   for (const kept of ["idle-4", "idle-5", "agy-run-1", "codex-run-2"]) {
     assert.ok(liveStore.getLiveThreadStore(scope, kept));
   }
+});
 
+test("实时池：后台流式事件独立投影，指纹识别缺口，完成后按最新空闲保留", async () => {
+  const { liveStore, scope, seenEnrichMaps, ingest, appearanceObj, addFifthIdle } = await populateLivePool();
+  addFifthIdle();
+  appearanceObj.liveThreadCacheLimit = 2;
+  liveStore.pruneLiveThreadStores(scope, "idle-5");
   // 4) 后台 AGY 会话接收事件必须使用自身 store.transcriptEvents（绝不读前台全局），先 item/started 后 delta 保持 live
   seenEnrichMaps.length = 0;
   assert.equal(
@@ -4119,8 +4135,10 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
   assert.ok(agyDone, "刚在后台完成任务的会话应置为最新 LRU 位而不被立刻淘汰");
   assert.equal(agyDone.syncState, "live", "正常收到完整事件的后台 turn/completed 保持 live，由切回指纹决定是否需补拉");
   assert.equal(liveStore.getLiveThreadStore(scope, "idle-4"), null, "旧空闲会话应让位给刚完成任务的后台会话");
+});
 
-  // 7) 后台事件缺口验证：asyncQuestions 与 blocking requests 互不抹除，Claude preview 单调防倒退，plan 防乱序
+test("实时池：异步提问与阻塞审批共存", async () => {
+  const { liveStore, scope, ingest } = await populateLivePool();
   ingest("remote/asyncQuestionsChanged", { threadId: "codex-run-2", requests: [{ id: "aq-1", method: "remote/requestUserInputAsync" }] });
   ingest("remote/requestsChanged", {
     threadId: "codex-run-2",
@@ -4133,7 +4151,10 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
     ["bk-1", "aq-1"],
     "remote/requestsChanged 不得抹掉共存的异步提问",
   );
+});
 
+test("实时池：Claude 乱序短预览不覆盖较长的流式预览", async () => {
+  const { liveStore, scope, ingest } = await createLivePool();
   const claudeId = "claude-00000000-0000-4000-8000-000000000009";
   liveStore.putLiveThreadStore(
     scope,
@@ -4164,8 +4185,10 @@ test("多会话实时状态池（live-store + live-ingest）：后台三端事�
     });
   }
   assert.equal(liveStore.getLiveThreadStore(scope, claudeId).turns.get("ct-1").items[0].text, "Claude 流式预览更长内容", "乱序短预览不得覆盖较长实时预览");
+});
 
-  // 8) 定稿条目对象引用复用
+test("实时池：复用未更新的定稿条目，流式条目保留传入对象", async () => {
+  const { liveStore } = await createLivePool();
   const oldDone = { id: "m1", type: "agentMessage", status: "completed", text: "unchanged" };
   const oldLive = { id: "m2", type: "agentMessage", status: "inProgress", text: "streaming" };
   const prevMap = new Map([
@@ -5016,44 +5039,43 @@ async function verifyLivePoolAuditRegressions() {
   assert.equal(codexEditStore.syncState, "stale", "Codex 后台完成且缺 messageMetadata 时须按需标 stale 静默补齐编辑元数据");
 }
 
-async function verifySelectionBackoffAndTranscriptAudit() {
+test("Claude 转录：恢复计划后再写入轮次字段版本", async () => {
   // 3) P0-1：restoreTranscript 先恢复 Claude sessionPlan 再写 turnFieldVersions；mergeHistoryTurn 保护 liveTouched 定稿/流式条目与终态轮次
-  {
-    const h = await createLiveSelectionHarness();
-    const claudeId = "claude-00000000-0000-4000-8000-000000000055";
-    const entry = h.liveStoreMod.putLiveThreadStore(h.scope, claudeId, {
-      thread: { id: claudeId, title: "Claude Plan", status: { type: "idle" } },
-      turns: [{ id: "t-plan", status: "completed", items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "最终答复" }] }],
-      sessionPlan: [{ step: "步骤一", status: "completed" }],
-      partialItems: ["t-plan:m-partial"],
-      active: false,
-      knownTurnCount: 1,
-      syncState: "stale",
-    });
-    entry.touchedFields.add("$session:plan");
-    entry.touchedTurns.add("t-plan");
-    entry.touchedItems.add("t-plan:m-1");
+  const h = await createLiveSelectionHarness();
+  const claudeId = "claude-00000000-0000-4000-8000-000000000055";
+  const entry = h.liveStoreMod.putLiveThreadStore(h.scope, claudeId, {
+    thread: { id: claudeId, title: "Claude Plan", status: { type: "idle" } },
+    turns: [{ id: "t-plan", status: "completed", items: [{ id: "m-1", type: "agentMessage", status: "completed", text: "最终答复" }] }],
+    sessionPlan: [{ step: "步骤一", status: "completed" }],
+    partialItems: ["t-plan:m-partial"],
+    active: false,
+    knownTurnCount: 1,
+    syncState: "stale",
+  });
+  entry.touchedFields.add("$session:plan");
+  entry.touchedTurns.add("t-plan");
+  entry.touchedItems.add("t-plan:m-1");
 
-    h.pane.rebind({ threadId: claudeId, creating: false });
-    h.pane.bumpMessageVersion(5);
-    h.historyViewMod.restoreTranscript(claudeId);
-    assert.deepEqual(
-      Array.from(h.pane.state.sessionPlan || []),
-      [{ step: "步骤一", status: "completed" }],
-      "Claude sessionPlan 必须在 touchedFields 登记前恢复，绝不能被清空",
-    );
-    assert.equal(h.pane.state.partialItems.has("t-plan:m-partial"), true, "liveStore.partialItems 必须同步恢复到前台 partialItems");
-    const merged = h.historyMod.mergeHistoryTurn(
-      { id: "t-plan", status: "inProgress", items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "半截" }] },
-      h.pane.state.messageVersion,
-      { cached: true, state: h.pane.state },
-    );
-    assert.equal(merged.status, "completed", "滞后 inProgress 快照不得降级已终态的 liveTouched 轮次");
-    assert.equal(merged.items[0].status, "completed", "cached 校验下滞后 inProgress 快照不得回滚 liveTouched 已定稿条目");
-    assert.equal(merged.items[0].text, "最终答复");
-  }
+  h.pane.rebind({ threadId: claudeId, creating: false });
+  h.pane.bumpMessageVersion(5);
+  h.historyViewMod.restoreTranscript(claudeId);
+  assert.deepEqual(
+    Array.from(h.pane.state.sessionPlan || []),
+    [{ step: "步骤一", status: "completed" }],
+    "Claude sessionPlan 必须在 touchedFields 登记前恢复，绝不能被清空",
+  );
+  assert.equal(h.pane.state.partialItems.has("t-plan:m-partial"), true, "liveStore.partialItems 必须同步恢复到前台 partialItems");
+  const merged = h.historyMod.mergeHistoryTurn(
+    { id: "t-plan", status: "inProgress", items: [{ id: "m-1", type: "agentMessage", status: "inProgress", text: "半截" }] },
+    h.pane.state.messageVersion,
+    { cached: true, state: h.pane.state },
+  );
+  assert.equal(merged.status, "completed", "滞后 inProgress 快照不得降级已终态的 liveTouched 轮次");
+  assert.equal(merged.items[0].status, "completed", "cached 校验下滞后 inProgress 快照不得回滚 liveTouched 已定稿条目");
+  assert.equal(merged.items[0].text, "最终答复");
+});
 
-  // 4) P1-3 + P1-4 + P1-7 + P2-1 + P2-2 + P2-4
+test("会话选择：重连退避读缓存，向前翻页隔离事件，指纹失配中止旧读取", async () => {
   const replacedEventsCalls = [];
   let olderAborted = false;
   let olderHistoryGate = null;
@@ -5183,7 +5205,10 @@ async function verifySelectionBackoffAndTranscriptAudit() {
   assert.equal(olderAborted, true, "指纹失配时必须先中止在途 historyLoadingOlder 请求");
   assert.ok(h.historyCalls.filter(id => id === "agy-scroll-test").length >= 2);
   olderHistoryGate.resolve({ turns: [], nextCursor: null });
+});
 
+test("转录快照：重置清理计时器，刷新前不覆盖过期标记", async () => {
+  const env = createDomEnv({ desktop: true });
   // P1-4 + P2-2: 运行时实测 transcript.js 的 resetMessages 清理 refreshTimer，且 rememberTranscript 不洗白 stale，仅 markFresh 恢复 live
   let clearedTimerToken = null;
   const readStateObj = { historyInFlight: false, historyLatestPending: false, threadInFlight: false };
@@ -5240,8 +5265,8 @@ async function verifySelectionBackoffAndTranscriptAudit() {
       shellState: { composerScroll: { expand: noop } },
     },
     {
-      document: h.env.document,
-      window: h.env.window,
+      document: env.document,
+      window: env.window,
       clearTimeout: t => {
         clearedTimerToken = t;
       },
@@ -5285,7 +5310,10 @@ async function verifySelectionBackoffAndTranscriptAudit() {
   trStateMod.setConnected(false);
   trApi.rememberTranscript({ retainView: true });
   assert.equal(trLiveStore.getLiveThreadStore("s-tr", "t-stale-check").syncState, "stale", "断线期间离开必须标 stale");
+});
 
+test("发送回执：接受匹配的 conversationId，拒绝其他会话", async () => {
+  const env = createDomEnv({ desktop: true });
   // P2-4: confirmSendDisplay 兼容 conversationId 与 { ok: true, queued: false, queuedMessages: [] }
   const sentLoader = openModules(
     ["model"],
@@ -5298,7 +5326,7 @@ async function verifySelectionBackoffAndTranscriptAudit() {
       },
       capabilities: { privateInputScope: s => s.scope },
     },
-    { document: h.env.document, window: h.env.window },
+    { document: env.document, window: env.window },
   );
   const [sentStateMod, sentApi] = await loadModules(sentLoader, ["coreState", "sentDisplay"]);
   sentStateMod.setSession({ device: { id: "d1" }, scope: "s1" });
@@ -5318,10 +5346,7 @@ async function verifySelectionBackoffAndTranscriptAudit() {
     false,
     "conversationId 不匹配时必须拒绝确认",
   );
-}
-
-test("第二轮全量审计回归：Claude sessionPlan 与版本保护、跨授权 readCache 隔离、状态池裁剪与切会话边界", async () => {
-  await verifyReadCacheCrossScopeAudit();
-  await verifyLivePoolAuditRegressions();
-  await verifySelectionBackoffAndTranscriptAudit();
 });
+
+test("读取缓存：跨授权隔离与版本保护", verifyReadCacheCrossScopeAudit);
+test("实时池：裁剪与 Claude 计划同步", verifyLivePoolAuditRegressions);

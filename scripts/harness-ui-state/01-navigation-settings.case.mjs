@@ -81,6 +81,7 @@ function createDomEnv({ recordNodes = null } = {}) {
   document._listeners = docListeners;
   document.documentElement = { dataset: {} };
   document.body = createNode("body");
+  document.body.setConnected(true);
 
   const windowObj = {
     innerWidth: 1200,
@@ -208,6 +209,7 @@ test("会话命名设置方案 A 仅保留自动更新命名开关与精简说�
   });
 
   const page = dom.element("div");
+  dom.document.body.append(page);
   const mounted = mountConversationNaming(page);
   registerCleanup(() => mounted.dispose());
   await mounted.show();
@@ -1599,6 +1601,9 @@ async function verifyContextWindowAndTtlControls() {
   assert.equal(findAllNodes(agyRoCard, n => n.tag === "input" || n.tag === "button" || n.tag === "select").length, 0);
 }
 
+test("实例设置：压缩模型的候选与控制状态", verifyCompactionModelControls);
+test("实例设置：上下文窗口与缓存有效期控件", verifyContextWindowAndTtlControls);
+
 test("自动压缩阈值三端统一按百分比输入（50～98%），不展示左侧预览并支持清空恢复默认", async () => {
   const fixture = await mountInstanceSettingsFixture({
     backend: "codex",
@@ -1676,9 +1681,6 @@ test("自动压缩阈值三端统一按百分比输入（50～98%），不展示
   assert.equal(roRows[2].children[1].textContent, "不支持");
   assert.equal(roRows[2].children[0].children.length, 1);
   assert.equal(findAllNodes(roCard, n => n.tag === "input" || n.tag === "button" || n.tag === "select").length, 0);
-
-  await verifyCompactionModelControls();
-  await verifyContextWindowAndTtlControls();
 
   // 设置卡片单行基线与只读值样式：与 36px Select/Button 严格等高（含底边 61px / 无底边 60px），切换实例不跳动。
   const sheet = loadHarnessCss();
@@ -1957,9 +1959,13 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
   assert.match(permFooter.children[1].children[0].className, /\bui-button--secondary\b/);
   assert.equal(permFooter.children[1].children[1].textContent, "保存");
   assert.match(permFooter.children[1].children[1].className, /\bui-button--primary\b/);
+});
 
-  // 2) 真实挂载自定义指令/设置页（dialog.js）、会话命名（conversation-naming.js）、会话实例（instance-settings.js）与 API 设置（instance-api-settings.js），校验卡片外 .settings-page-footer、按钮变体与固定预留槽。
-  await verifyConversationNamingFooter();
+test("操作栏：会话命名的底部状态与按钮", verifyConversationNamingFooter);
+test("操作栏：自定义指令和设置页底栏", verifySettingsDialogFooter);
+test("操作栏：API 设置页底栏", verifyApiSettingsFooter);
+
+test("操作栏：实例页的重新读取位于卡片外", async () => {
   const instFixture = await mountInstanceSettingsFixture({});
   const instFooter = findAllNodes(instFixture.page, n => n.classList?.contains("settings-page-footer") && n.classList?.contains("instance-settings-footer"))[0];
   assert.ok(instFooter, "会话实例页须渲染 .settings-page-footer.instance-settings-footer");
@@ -1968,9 +1974,9 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     instReload && instReload.classList?.contains("ui-button--secondary"),
     "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer",
   );
-  await verifySettingsDialogFooter();
-  await verifyApiSettingsFooter();
+});
 
+test("操作栏：指令输入区悬停与底栏样式优先级", () => {
   const sheet = loadHarnessCss();
   // 通过结构化 rule.order 校验级联顺序，免疫多文件拆分与 @layer 包裹。
   const textareaHoverRules = sheet.findRules(".ui-textarea:hover:not(:disabled,:focus)");

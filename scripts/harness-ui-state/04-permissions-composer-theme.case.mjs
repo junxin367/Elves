@@ -3000,7 +3000,10 @@ async function verifyLocalFilesAndroidBrowserUrls() {
   }
 }
 
-test("Android 内置浏览器打开入口支持传递当前会话 threadId 并优先传工作区相对路径", async () => {
+test("Android 内置浏览器：会话菜单传入当前会话 ID", verifyShellAndroidOpenBrowser);
+test("Android 内置浏览器：本地文件优先使用工作区相对路径", verifyLocalFilesAndroidBrowserUrls);
+
+test("Android 内置浏览器：会话 ID 与初始地址按入口传递", async () => {
   const [previewJava, routeJava, sessionJava, activityJava, mainJava] = await Promise.all([
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/WorkspacePreview.java", import.meta.url), "utf8"),
     readFile(new URL("../../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserRoutePolicy.java", import.meta.url), "utf8"),
@@ -3014,11 +3017,6 @@ test("Android 内置浏览器打开入口支持传递当前会话 threadId 并�
   assert.match(sessionJava, /void clearWorkspaceThreadId\(\)/);
   assert.match(activityJava, /session\.setWorkspaceThreadId\(pendingThreadId\)/);
   assert.match(mainJava, /parameters\.putString\("threadId", threadId\)/);
-
-  // 1) 真实挂载 features/shell.js 验证会话菜单「打开内置浏览器」向 openAndroidBrowser 传递当前会话 threadId
-  await verifyShellAndroidOpenBrowser();
-  // 2) 真实执行 features/local-files.js 验证 Android 内置浏览器优先传工作区相对路径，工作区外回退绝对路径
-  await verifyLocalFilesAndroidBrowserUrls();
 
   // 3) 实际运行 openAndroidBrowser 验证桥接载荷结构（无 initialUrl 时带 threadId，有 initialUrl 时不重复带 threadId）
   const sent = [];
@@ -3817,7 +3815,7 @@ async function verifyComposerAndPopupModelMenuWidths() {
   });
 }
 
-async function verifySettingsAndScheduledModelMenuWidths() {
+async function createModelMenuFixture() {
   const assertModelMenuWidth = (trigger, name) => {
     assert.ok(trigger, `应能挂载并找到模型触发器：${name}`);
     assert.equal(trigger.popupWidth, MODEL_MENU_MIN_WIDTH, `${name} 须设置统一最小宽度`);
@@ -4029,7 +4027,18 @@ async function verifySettingsAndScheduledModelMenuWidths() {
     },
     createEnvBrowserGlobals(env),
   );
-  // 3.1 instance-settings.js：显示模型触发器 + 手动压缩模型选择器（2 处）
+  return { menuLoader, env, assertModelMenuWidth };
+}
+
+test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 350px 自适应上限", async () => {
+  assert.equal(MODEL_MENU_MIN_WIDTH, 250);
+  assert.equal(MODEL_MENU_MAX_WIDTH, 350);
+});
+
+test("模型菜单宽度：聊天输入区和公共弹层", verifyComposerAndPopupModelMenuWidths);
+
+test("模型菜单宽度：实例的显示模型和手动压缩模型", async () => {
+  const { menuLoader, env, assertModelMenuWidth } = await createModelMenuFixture();
   const instSettingsMod = await menuLoader.importModule("features/settings/instance-settings.js");
   const instHost = env.element("div");
   env.document.body.append(instHost);
@@ -4044,23 +4053,29 @@ async function verifySettingsAndScheduledModelMenuWidths() {
   assertModelMenuWidth(instHost.querySelector("#settings-general-hiddenModelIds"), "instance-settings 显示模型");
   assertModelMenuWidth(instHost.querySelector(".instance-setting-compaction-model-select"), "instance-settings 手动压缩模型");
   instView.dispose();
+});
 
-  // 3.2 conversation-naming.js：命名模型选择器（1 处）
+test("模型菜单宽度：会话命名", async () => {
+  const { menuLoader, env, assertModelMenuWidth } = await createModelMenuFixture();
   const namingMod = await menuLoader.importModule("features/settings/conversation-naming.js");
   const namingHost = env.element("div");
   env.document.body.append(namingHost);
   const namingView = namingMod.mountConversationNaming(namingHost);
   assertModelMenuWidth(namingHost.querySelector("#conversation-naming-model"), "conversation-naming 命名模型");
   namingView?.dispose?.();
+});
 
-  // 3.3 prompt-optimization.js：优化模型选择器（1 处）
+test("模型菜单宽度：提示词优化", async () => {
+  const { menuLoader, env, assertModelMenuWidth } = await createModelMenuFixture();
   const promptOptMod = await menuLoader.importModule("features/composer/prompt-optimization.js");
   await promptOptMod.openPromptOptimizationSettings();
   await flushMicrotasks();
   assertModelMenuWidth(env.document.body.querySelector("#prompt-optimization-model"), "prompt-optimization 优化模型");
   promptOptMod.promptOptimizationSettingsDialog?.close?.();
+});
 
-  // 3.4 scheduled-tasks.js：定时任务请求模型选择器（1 处）
+test("模型菜单宽度：定时任务", async () => {
+  const { menuLoader, env, assertModelMenuWidth } = await createModelMenuFixture();
   const scheduledMod = await menuLoader.importModule("features/scheduled-tasks.js");
   const scheduledHost = env.element("div");
   env.document.body.append(scheduledHost);
@@ -4068,13 +4083,6 @@ async function verifySettingsAndScheduledModelMenuWidths() {
   assertModelMenuWidth(scheduledHost.querySelector("#scheduled-model"), "scheduled-tasks 请求模型");
   if (typeof scheduledPage === "function") scheduledPage();
   else scheduledPage?.dispose?.();
-}
-
-test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 350px 自适应上限", async () => {
-  assert.equal(MODEL_MENU_MIN_WIDTH, 250);
-  assert.equal(MODEL_MENU_MAX_WIDTH, 350);
-  await verifyComposerAndPopupModelMenuWidths();
-  await verifySettingsAndScheduledModelMenuWidths();
 });
 
 // ============================================================================

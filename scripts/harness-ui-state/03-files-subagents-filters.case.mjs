@@ -136,6 +136,7 @@ function createDomEnv({
   const documentElement = new DomNode("html");
   const body = new DomNode("body");
   documentElement.append(body);
+  documentElement.setConnected(true);
 
   const document = {
     ...docEvents,
@@ -1141,124 +1142,163 @@ test("本机会话列表右键菜单固定六项顺序，复制子菜单使用�
   await verifySidebarThreadMenuOrder();
 });
 
-test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜单回调都不能打开窗口", async () => {
-  const item = { id: "thread-a", cwd: "E:/repo" };
-  const file = {
-    kind: "change",
-    path: "src/main.rs",
-    repository: "nested",
-    section: "staged",
-    root: "E:/repo",
-    repositoryRoot: "E:/repo/nested",
+async function openWorkspaceWindowFixture(fixture, item) {
+  const opened = [];
+  const previews = [];
+  const popups = [];
+  const notices = [];
+  const copied = [];
+  const browsers = [];
+  const openedItems = [];
+  const nativeOpens = [];
+  const owner = { threadId: item.id, deviceId: "device-a", cacheScope: "device-a" };
+  const trigger = {
+    isConnected: true,
+    setAttribute() {},
+    getAttribute() {
+      return null;
+    },
   };
-  for (const fixture of [
-    { label: "本机", local: true, bridge: true },
-    { label: "远程 PC" },
-    { label: "远程手机", width: 390 },
-    { label: "PWA" },
-    { label: "Android 宽屏", android: true },
-    { label: "远程即使有桥也不可打开", bridge: true },
-    { label: "没有原生桥的本机入口", local: true },
-  ]) {
-    const opened = [];
-    const previews = [];
-    const popups = [];
-    const notices = [];
-    const copied = [];
-    const browsers = [];
-    const openedItems = [];
-    const nativeOpens = [];
-    const owner = { threadId: item.id, deviceId: "device-a", cacheScope: "device-a" };
-    const trigger = {
-      isConnected: true,
-      setAttribute() {},
-      getAttribute() {
-        return null;
-      },
-    };
-    const dom = createDomEnv();
-    const sessionObj = { transport: fixture.local ? "desktop" : "remote", device: { id: owner.deviceId } };
+  const dom = createDomEnv();
+  const sessionObj = { transport: fixture.local ? "desktop" : "remote", device: { id: owner.deviceId } };
 
-    const createBridges = () => ({
-      __ELVES_CLIENT__: fixture.bridge ? { open: id => opened.push(id), openPreview: target => previews.push(target) } : null,
-      __TAURI__: fixture.bridge ? { core: { invoke() {} } } : null,
-      ElvesAndroid: fixture.android ? { postMessage() {} } : null,
-    });
-    const createWindowGlobals = () => ({
-      document: dom.document,
-      window: Object.assign(dom.window, { open: (...args) => popups.push(args), ...createBridges() }),
-      location: { search: "?sessionWindow=1", hash: "#thread=thread-a" },
-      ...createBridges(),
-      matchMedia: () => ({ matches: (fixture.width || 1440) >= 761 }),
-      localStorage: storage(),
-      getComputedStyle: () => ({ getPropertyValue: () => "" }),
-      MutationObserver: class {
-        observe() {}
-        disconnect() {}
-      },
-    });
+  const createBridges = () => ({
+    __ELVES_CLIENT__: fixture.bridge ? { open: id => opened.push(id), openPreview: target => previews.push(target) } : null,
+    __TAURI__: fixture.bridge ? { core: { invoke() {} } } : null,
+    ElvesAndroid: fixture.android ? { postMessage() {} } : null,
+  });
+  const createWindowGlobals = () => ({
+    document: dom.document,
+    window: Object.assign(dom.window, { open: (...args) => popups.push(args), ...createBridges() }),
+    location: { search: "?sessionWindow=1", hash: "#thread=thread-a" },
+    ...createBridges(),
+    matchMedia: () => ({ matches: (fixture.width || 1440) >= 761 }),
+    localStorage: storage(),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  });
 
-    const sharedWindowMocks = {
-      clipboard: { copyText: value => copied.push(value) },
-      dom: { button: dom.button, element: dom.element },
-      icons: { icon: name => name },
-      notice: { notice: message => notices.push(message) },
-      paneRegistry: { readMainSessionState: () => ({ thread: item, selectedId: item.id }) },
-      api: { api: asyncNoop },
-      capabilities: { privateInputScope: value => value?.device?.id, validRelatedThreadId: id => id === item.id },
-      openIn: { fileOpenInMenu: createFileOpenInMenuStub(fixture.local && fixture.bridge, nativeOpens) },
-      sharedState: { sharedSettingsState: {} },
-    };
-    const sharedWindowPlain = [
-      "button",
-      "dialog",
-      "input",
-      "popup",
-      "coreActions",
-      "util",
-      "drafts",
-      "promptEditor",
-      "quotesSelection",
-      "relatedState",
-      "deletionState",
-    ];
-    const loader = openModules(
-      [...sharedWindowPlain, "threadCache", "fileBrowser", "channels"],
-      { ...sharedWindowMocks, fileReference: { localFileReference } },
-      createWindowGlobals(),
-    );
+  const sharedWindowMocks = {
+    clipboard: { copyText: value => copied.push(value) },
+    dom: { button: dom.button, element: dom.element },
+    icons: { icon: name => name },
+    notice: { notice: message => notices.push(message) },
+    paneRegistry: { readMainSessionState: () => ({ thread: item, selectedId: item.id }) },
+    api: { api: asyncNoop },
+    capabilities: { privateInputScope: value => value?.device?.id, validRelatedThreadId: id => id === item.id },
+    openIn: { fileOpenInMenu: createFileOpenInMenuStub(fixture.local && fixture.bridge, nativeOpens) },
+    sharedState: { sharedSettingsState: {} },
+  };
+  const sharedWindowPlain = [
+    "button",
+    "dialog",
+    "input",
+    "popup",
+    "coreActions",
+    "util",
+    "drafts",
+    "promptEditor",
+    "quotesSelection",
+    "relatedState",
+    "deletionState",
+  ];
+  const loader = openModules(
+    [...sharedWindowPlain, "threadCache", "fileBrowser", "channels"],
+    { ...sharedWindowMocks, fileReference: { localFileReference } },
+    createWindowGlobals(),
+  );
 
-    // 为 features/sidebar/actions.js 加载真实的 features/local-files.js 中的路径解析、菜单构建与独立窗口准入函数，同时拦截浏览器打开与能力探测
-    const [localStateMod, localFilesMod] = await loadModules(loader, ["coreState", "localFiles"]);
-    localStateMod.setSession(sessionObj);
-    // 注意：openWorkspaceFileContextMenu 直接使用 actions.js 中导入的 local-files.js，为了拦截 openLocalFileInBrowser 与 openPopupWithFileCapabilities，
-    // 我们用第二套 loader 仅保留 local-files.js 的纯菜单构建/路径解析/独立窗口判定逻辑（与 fullLoader 绑定同一份 sessionObj），真实测试 platform.js + workspace-preview.js + side-panel.js + actions.js。
-    loader.dispose();
+  // 为 features/sidebar/actions.js 加载真实的 features/local-files.js 中的路径解析、菜单构建与独立窗口准入函数，同时拦截浏览器打开与能力探测
+  const [localStateMod, localFilesMod] = await loadModules(loader, ["coreState", "localFiles"]);
+  localStateMod.setSession(sessionObj);
+  // 注意：openWorkspaceFileContextMenu 直接使用 actions.js 中导入的 local-files.js，为了拦截 openLocalFileInBrowser 与 openPopupWithFileCapabilities，
+  // 我们用第二套 loader 仅保留 local-files.js 的纯菜单构建/路径解析/独立窗口判定逻辑（与 fullLoader 绑定同一份 sessionObj），真实测试 platform.js + workspace-preview.js + side-panel.js + actions.js。
+  loader.dispose();
 
-    const fullLoader = openModules(
-      sharedWindowPlain,
-      {
-        ...sharedWindowMocks,
-        localFiles: {
-          independentWindowAvailable: localFilesMod.independentWindowAvailable,
-          resolveFileCopyPaths: localFilesMod.resolveFileCopyPaths,
-          buildWorkspaceFileMenuOptions: localFilesMod.buildWorkspaceFileMenuOptions,
-          openLocalFileInBrowser: (...args) => browsers.push(args),
-          openPopupWithFileCapabilities: ({ trigger: t, buildOptions }) => {
-            t.menuOptions = buildOptions(null);
-          },
-          prefetchFileMenuCapabilities: () => null,
+  const fullLoader = openModules(
+    sharedWindowPlain,
+    {
+      ...sharedWindowMocks,
+      localFiles: {
+        independentWindowAvailable: localFilesMod.independentWindowAvailable,
+        resolveFileCopyPaths: localFilesMod.resolveFileCopyPaths,
+        buildWorkspaceFileMenuOptions: localFilesMod.buildWorkspaceFileMenuOptions,
+        openLocalFileInBrowser: (...args) => browsers.push(args),
+        openPopupWithFileCapabilities: ({ trigger: t, buildOptions }) => {
+          t.menuOptions = buildOptions(null);
         },
+        prefetchFileMenuCapabilities: () => null,
       },
-      createWindowGlobals(),
-    );
+    },
+    createWindowGlobals(),
+  );
 
-    const [stateMod, previewMod, sidePanelMod, actionsMod] = await loadModules(fullLoader, ["coreState", "workspacePreview", "sidePanel", "sidebarActions"]);
-    stateMod.setSession(sessionObj);
-    stateMod.setSidebar({ recent: [item], pinnedThreads: [], projects: [] });
+  const [stateMod, previewMod, sidePanelMod, actionsMod] = await loadModules(fullLoader, ["coreState", "workspacePreview", "sidePanel", "sidebarActions"]);
+  stateMod.setSession(sessionObj);
+  stateMod.setSidebar({ recent: [item], pinnedThreads: [], projects: [] });
 
-    sidePanelMod.applyWorkspaceWindowMode();
-    const supported = fixture.local && fixture.bridge;
+  sidePanelMod.applyWorkspaceWindowMode();
+  const supported = fixture.local && fixture.bridge;
+  return {
+    supported,
+    dom,
+    actionsMod,
+    trigger,
+    owner,
+    openedItems,
+    opened,
+    nativeOpens,
+    previews,
+    browsers,
+    copied,
+    previewMod,
+    sessionObj,
+    popups,
+    notices,
+    sidePanelMod,
+  };
+}
+
+for (const fixture of [
+  { label: "本机", local: true, bridge: true },
+  { label: "远程 PC" },
+  { label: "远程手机", width: 390 },
+  { label: "PWA" },
+  { label: "Android 宽屏", android: true },
+  { label: "远程即使有桥也不可打开", bridge: true },
+  { label: "没有原生桥的本机入口", local: true },
+]) {
+  test(`独立窗口权限与文件菜单：${fixture.label}`, async () => {
+    const item = { id: "thread-a", cwd: "E:/repo" };
+    const file = {
+      kind: "change",
+      path: "src/main.rs",
+      repository: "nested",
+      section: "staged",
+      root: "E:/repo",
+      repositoryRoot: "E:/repo/nested",
+    };
+    const {
+      supported,
+      dom,
+      actionsMod,
+      trigger,
+      owner,
+      openedItems,
+      opened,
+      nativeOpens,
+      previews,
+      browsers,
+      copied,
+      previewMod,
+      sessionObj,
+      popups,
+      notices,
+      sidePanelMod,
+    } = await openWorkspaceWindowFixture(fixture, item);
     // 同时确认本机授权和原生桥后才解释布局参数；远程地址中的会话定位不变。
     assert.equal(dom.document.documentElement.dataset.sessionWindow, supported ? "true" : undefined, fixture.label);
     assert.equal(globalThis.location.hash, "#thread=thread-a");
@@ -1341,9 +1381,8 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     dom.document.documentElement.dataset.workspaceSidePanelVisible = "true";
     sidePanelMod.applyWorkspaceWindowMode();
     assert.equal(dom.document.documentElement.dataset.workspaceSidePanelVisible, "true");
-    fullLoader.dispose();
-  }
-});
+  });
+}
 
 // ---- 测试 15–21：Claude/服务子代理补读、服务菜单渲染、Android 模式与轮询防闪烁 ----
 
@@ -3927,109 +3966,112 @@ test("手机和 PC 会话菜单的普通操作保持展开，图标切换及生�
   }
 });
 
-test("PC 保持点击与滚动正文不关会话菜单，手机端点击、滑动或滚动主会话菜单外关闭且不影响子页进入与返回", async () => {
-  async function createOutsideHarness({
-    desktop = false,
-    coarse = false,
-    android = false,
-    elvesClient = false,
-    covered = false,
-    sideThreadView = false,
-    relatedView = false,
-    conversationInert = false,
-    toolScreenOpen = false,
-    dialogOpen = false,
-  } = {}) {
-    let now = 1000;
-    const dom = createDomEnv();
-    const workspace = dom.element("div", relatedView ? "workspace related-session-view" : "workspace");
-    const conversation = dom.element("main", "conversation");
-    conversation.inert = conversationInert;
-    const header = dom.element("header", "conversation-header");
-    const trigger = dom.button("", "会话工具");
-    let triggerFocusCount = 0;
-    trigger.focus = () => {
-      triggerFocusCount += 1;
-      dom.document.activeElement = trigger;
-    };
-    const backBtn = dom.button("", "返回");
-    backBtn.id = "related-session-back";
-    const messages = dom.element("div", "messages");
-    const textNode = dom.element("#text");
-    messages.append(textNode);
-    header.append(trigger, backBtn);
-    conversation.append(header, messages);
-    const toolScreen = dom.element("section", "session-tools-screen");
-    toolScreen.hidden = !toolScreenOpen;
-    const toolBack = dom.button("", "工具返回");
-    toolScreen.append(toolBack);
-    const sidebarOutside = dom.element("aside", "sidebar");
-    workspace.append(sidebarOutside, conversation, toolScreen);
-    if (dialogOpen) {
-      const dlg = dom.element("dialog");
-      dlg.open = true;
-      workspace.append(dlg);
-    }
-    dom.body.append(workspace);
-
-    const RealDate = Date;
-    const loader = openModules(
-      ["position"],
-      {
-        platform: { isAndroidContainer: () => android },
-        icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
-      },
-      {
-        Date: class extends RealDate {
-          static now() {
-            return now;
-          }
-        },
-        document: dom.document,
-        window: dom.window,
-        navigator: { platform: "Win32" },
-        __ELVES_CLIENT__: elvesClient ? { open() {} } : undefined,
-        matchMedia: query => ({ matches: query.includes("pointer: coarse") ? coarse : !desktop }),
-        setInterval: () => 1,
-        clearInterval: noop,
-      },
-    );
-    const api = await mountEmptySessionMenu(loader, trigger, "main-thread", { sideThreadView });
-    await api.open();
-    if (covered) api.setCovered(true);
-    triggerFocusCount = 0;
-    const menuLayer = dom.body.children.find(n => n.className.includes("session-related-menu-layer"));
-    const menuNode = menuLayer.children[0];
-
-    const fire = (type, event) => dom.window.dispatch(type, event);
-    return {
-      nodes: {
-        bodyNode: messages,
-        textNode,
-        backNode: backBtn,
-        menuNode,
-        triggerNode: trigger,
-        toolScreenNode: toolBack,
-        outsideConversationNode: sidebarOutside,
-      },
-      fire,
-      advance(ms) {
-        now += ms;
-      },
-      get closed() {
-        return !api.isOpen();
-      },
-      get restoredFocus() {
-        return triggerFocusCount > 0;
-      },
-      dispose() {
-        api.dispose();
-        loader.dispose();
-      },
-    };
+async function createOutsideHarness({
+  desktop = false,
+  coarse = false,
+  android = false,
+  elvesClient = false,
+  covered = false,
+  sideThreadView = false,
+  relatedView = false,
+  conversationInert = false,
+  toolScreenOpen = false,
+  dialogOpen = false,
+} = {}) {
+  let now = 1000;
+  const dom = createDomEnv();
+  const workspace = dom.element("div", relatedView ? "workspace related-session-view" : "workspace");
+  const conversation = dom.element("main", "conversation");
+  conversation.inert = conversationInert;
+  const header = dom.element("header", "conversation-header");
+  const trigger = dom.button("", "会话工具");
+  let triggerFocusCount = 0;
+  trigger.focus = () => {
+    triggerFocusCount += 1;
+    dom.document.activeElement = trigger;
+  };
+  const backBtn = dom.button("", "返回");
+  backBtn.id = "related-session-back";
+  const messages = dom.element("div", "messages");
+  const textNode = dom.element("#text");
+  messages.append(textNode);
+  header.append(trigger, backBtn);
+  conversation.append(header, messages);
+  const toolScreen = dom.element("section", "session-tools-screen");
+  toolScreen.hidden = !toolScreenOpen;
+  const toolBack = dom.button("", "工具返回");
+  toolScreen.append(toolBack);
+  const sidebarOutside = dom.element("aside", "sidebar");
+  workspace.append(sidebarOutside, conversation, toolScreen);
+  if (dialogOpen) {
+    const dlg = dom.element("dialog");
+    dlg.open = true;
+    workspace.append(dlg);
   }
+  dom.body.append(workspace);
 
-  // 1) PC 宽屏和缩窄后的 Windows 独立客户端点击主会话正文均保持不关闭。
+  const RealDate = Date;
+  const loader = openModules(
+    ["position"],
+    {
+      platform: { isAndroidContainer: () => android },
+      icons: { icon: name => dom.element("span", `ui-icon ${name}`) },
+    },
+    {
+      Date: class extends RealDate {
+        static now() {
+          return now;
+        }
+      },
+      document: dom.document,
+      window: dom.window,
+      navigator: { platform: "Win32" },
+      __ELVES_CLIENT__: elvesClient ? { open() {} } : undefined,
+      matchMedia: query => ({ matches: query.includes("pointer: coarse") ? coarse : !desktop }),
+      setInterval: () => 1,
+      clearInterval: noop,
+    },
+  );
+  const api = await mountEmptySessionMenu(loader, trigger, "main-thread", { sideThreadView });
+  let disposed = false;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    api.dispose();
+    loader.dispose();
+  }
+  registerCleanup(dispose);
+  await api.open();
+  if (covered) api.setCovered(true);
+  triggerFocusCount = 0;
+  const menuLayer = dom.body.children.find(n => n.className.includes("session-related-menu-layer"));
+  const menuNode = menuLayer.children[0];
+
+  const fire = (type, event) => dom.window.dispatch(type, event);
+  return {
+    nodes: {
+      bodyNode: messages,
+      textNode,
+      backNode: backBtn,
+      menuNode,
+      triggerNode: trigger,
+      toolScreenNode: toolBack,
+      outsideConversationNode: sidebarOutside,
+    },
+    fire,
+    advance(ms) {
+      now += ms;
+    },
+    get closed() {
+      return !api.isOpen();
+    },
+    get restoredFocus() {
+      return triggerFocusCount > 0;
+    },
+    dispose,
+  };
+}
+test("会话菜单：PC 和窄窗口客户端点击正文保持展开", async () => {
   for (const scenario of [{ desktop: true }, { desktop: false, elvesClient: true }]) {
     const h = await createOutsideHarness(scenario);
     h.fire("pointerdown", { target: h.nodes.bodyNode, pointerId: 1, button: 0, clientX: 50, clientY: 120 });
@@ -4038,8 +4080,8 @@ test("PC 保持点击与滚动正文不关会话菜单，手机端点击、滑�
     assert.equal(h.closed, false, `PC/独立客户端不得关闭: ${JSON.stringify(scenario)}`);
     h.dispose();
   }
-
-  // 2) 手机端三种形态（<=760px、粗指针横屏、Android 容器）轻点主会话菜单外（含文本节点）应关闭且不抢回焦点。
+});
+test("会话菜单：手机点击正文及文本节点关闭且不抢焦点", async () => {
   for (const scenario of [{ desktop: false }, { desktop: true, coarse: true }, { desktop: true, android: true }]) {
     for (const targetKey of ["bodyNode", "textNode"]) {
       const tap = await createOutsideHarness(scenario);
@@ -4057,8 +4099,8 @@ test("PC 保持点击与滚动正文不关会话菜单，手机端点击、滑�
       clickOnly.dispose();
     }
   }
-
-  // 3) 手机端点击菜单内部、入口图标、关联页返回按钮、工具子页或主会话外区域，以及子页/弹窗覆盖期间，均不得误关。
+});
+test("会话菜单：子页、弹窗和菜单内部操作不误关", async () => {
   for (const [label, opts, targetKey] of [
     ["菜单内部", {}, "menuNode"],
     ["菜单入口图标", {}, "triggerNode"],
@@ -4080,138 +4122,138 @@ test("PC 保持点击与滚动正文不关会话菜单，手机端点击、滑�
     assert.equal(h.closed, false, `场景不应误关会话菜单: ${label}`);
     h.dispose();
   }
+});
+test("会话菜单：拖动、原生滚动和窄屏滚轮关闭菜单", async () => {
+  const drag = await createOutsideHarness({ desktop: false });
+  drag.fire("pointerdown", { target: drag.nodes.bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+  drag.fire("pointermove", { target: drag.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
+  assert.equal(drag.closed, true, "手机端上下滑动主会话区应关闭会话菜单");
+  assert.equal(drag.restoredFocus, false, "滑动关闭不得抢回菜单焦点");
+  drag.dispose();
 
-  // 4) 手机端滑屏拖动、触控滚动（含 pointercancel 后紧随 scroll 与 touchmove）及滚轮滚动主会话均应关闭会话菜单；
-  //    但流式自动滚动、菜单内滚动、PC 端滚动、长按、右键、双指缩放仍不得误关。
-  {
-    const drag = await createOutsideHarness({ desktop: false });
-    drag.fire("pointerdown", { target: drag.nodes.bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
-    drag.fire("pointermove", { target: drag.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
-    assert.equal(drag.closed, true, "手机端上下滑动主会话区应关闭会话菜单");
-    assert.equal(drag.restoredFocus, false, "滑动关闭不得抢回菜单焦点");
-    drag.dispose();
+  const touchSwipe = await createOutsideHarness({ desktop: true, android: true });
+  touchSwipe.fire("touchstart", { target: touchSwipe.nodes.bodyNode, touches: [{ clientX: 40, clientY: 180 }] });
+  touchSwipe.fire("touchmove", { target: touchSwipe.nodes.bodyNode, touches: [{ clientX: 40, clientY: 120 }] });
+  assert.equal(touchSwipe.closed, true, "Android 触控滑屏主会话区应关闭会话菜单");
+  touchSwipe.dispose();
 
-    const touchSwipe = await createOutsideHarness({ desktop: true, android: true });
-    touchSwipe.fire("touchstart", { target: touchSwipe.nodes.bodyNode, touches: [{ clientX: 40, clientY: 180 }] });
-    touchSwipe.fire("touchmove", { target: touchSwipe.nodes.bodyNode, touches: [{ clientX: 40, clientY: 120 }] });
-    assert.equal(touchSwipe.closed, true, "Android 触控滑屏主会话区应关闭会话菜单");
-    touchSwipe.dispose();
+  const nativeScroll = await createOutsideHarness({ desktop: true, android: true });
+  nativeScroll.fire("pointerdown", {
+    target: nativeScroll.nodes.bodyNode,
+    pointerId: 1,
+    button: 0,
+    clientX: 40,
+    clientY: 200,
+  });
+  nativeScroll.fire("pointercancel", {
+    target: nativeScroll.nodes.bodyNode,
+    pointerId: 1,
+    clientX: 40,
+    clientY: 204,
+  });
+  nativeScroll.fire("scroll", { target: nativeScroll.nodes.bodyNode });
+  assert.equal(nativeScroll.closed, true, "原生触控滚动接管（pointercancel + scroll）应关闭会话菜单");
+  nativeScroll.dispose();
 
-    const nativeScroll = await createOutsideHarness({ desktop: true, android: true });
-    nativeScroll.fire("pointerdown", {
-      target: nativeScroll.nodes.bodyNode,
-      pointerId: 1,
-      button: 0,
-      clientX: 40,
-      clientY: 200,
-    });
-    nativeScroll.fire("pointercancel", {
-      target: nativeScroll.nodes.bodyNode,
-      pointerId: 1,
-      clientX: 40,
-      clientY: 204,
-    });
-    nativeScroll.fire("scroll", { target: nativeScroll.nodes.bodyNode });
-    assert.equal(nativeScroll.closed, true, "原生触控滚动接管（pointercancel + scroll）应关闭会话菜单");
-    nativeScroll.dispose();
+  const wheelScroll = await createOutsideHarness({ desktop: false });
+  wheelScroll.fire("wheel", { target: wheelScroll.nodes.bodyNode });
+  assert.equal(wheelScroll.closed, true, "窄屏网页滚轮滚动主会话应关闭会话菜单");
+  wheelScroll.dispose();
+});
+test("会话菜单：自动滚动、菜单内滚动和桌面滚动不误关", async () => {
+  const autoScroll = await createOutsideHarness({ desktop: false });
+  autoScroll.fire("scroll", { target: autoScroll.nodes.bodyNode });
+  assert.equal(autoScroll.closed, false, "流式输出触发的非用户主动 scroll 不得误关会话菜单");
+  autoScroll.dispose();
 
-    const wheelScroll = await createOutsideHarness({ desktop: false });
-    wheelScroll.fire("wheel", { target: wheelScroll.nodes.bodyNode });
-    assert.equal(wheelScroll.closed, true, "窄屏网页滚轮滚动主会话应关闭会话菜单");
-    wheelScroll.dispose();
+  const menuScroll = await createOutsideHarness({ desktop: false });
+  menuScroll.fire("pointerdown", {
+    target: menuScroll.nodes.menuNode,
+    pointerId: 1,
+    button: 0,
+    clientX: 200,
+    clientY: 120,
+  });
+  menuScroll.fire("pointermove", { target: menuScroll.nodes.menuNode, pointerId: 1, clientX: 200, clientY: 170 });
+  menuScroll.fire("scroll", { target: menuScroll.nodes.menuNode });
+  menuScroll.fire("wheel", { target: menuScroll.nodes.menuNode });
+  assert.equal(menuScroll.closed, false, "菜单内部滑动/滚动不得关闭会话菜单");
+  menuScroll.dispose();
 
-    const autoScroll = await createOutsideHarness({ desktop: false });
-    autoScroll.fire("scroll", { target: autoScroll.nodes.bodyNode });
-    assert.equal(autoScroll.closed, false, "流式输出触发的非用户主动 scroll 不得误关会话菜单");
-    autoScroll.dispose();
-
-    const menuScroll = await createOutsideHarness({ desktop: false });
-    menuScroll.fire("pointerdown", {
-      target: menuScroll.nodes.menuNode,
-      pointerId: 1,
-      button: 0,
-      clientX: 200,
-      clientY: 120,
-    });
-    menuScroll.fire("pointermove", { target: menuScroll.nodes.menuNode, pointerId: 1, clientX: 200, clientY: 170 });
-    menuScroll.fire("scroll", { target: menuScroll.nodes.menuNode });
-    menuScroll.fire("wheel", { target: menuScroll.nodes.menuNode });
-    assert.equal(menuScroll.closed, false, "菜单内部滑动/滚动不得关闭会话菜单");
-    menuScroll.dispose();
-
-    for (const scenario of [{ desktop: true }, { desktop: false, elvesClient: true }]) {
-      const pcDrag = await createOutsideHarness(scenario);
-      pcDrag.fire("pointerdown", { target: pcDrag.nodes.bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
-      pcDrag.fire("pointermove", { target: pcDrag.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 160 });
-      pcDrag.fire("wheel", { target: pcDrag.nodes.bodyNode });
-      assert.equal(pcDrag.closed, false, `PC/独立客户端滑动或滚动不得关闭: ${JSON.stringify(scenario)}`);
-      pcDrag.dispose();
-    }
-
-    const longPress = await createOutsideHarness({ desktop: false });
-    longPress.fire("pointerdown", {
-      target: longPress.nodes.bodyNode,
-      pointerId: 1,
-      button: 0,
-      clientX: 40,
-      clientY: 100,
-    });
-    longPress.advance(550);
-    longPress.fire("pointerup", { target: longPress.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 100 });
-    longPress.fire("click", { target: longPress.nodes.bodyNode });
-    assert.equal(longPress.closed, false, "长按主会话内容不得误关会话菜单");
-    longPress.dispose();
-
-    const rightClick = await createOutsideHarness({ desktop: false });
-    rightClick.fire("pointerdown", {
-      target: rightClick.nodes.bodyNode,
-      pointerId: 1,
-      button: 2,
-      clientX: 40,
-      clientY: 100,
-    });
-    rightClick.fire("contextmenu", { target: rightClick.nodes.bodyNode });
-    rightClick.fire("pointerup", {
-      target: rightClick.nodes.bodyNode,
-      pointerId: 1,
-      button: 2,
-      clientX: 40,
-      clientY: 100,
-    });
-    rightClick.fire("click", { target: rightClick.nodes.bodyNode });
-    assert.equal(rightClick.closed, false, "右键/上下文菜单不得误关会话菜单");
-    rightClick.dispose();
-
-    const pinch = await createOutsideHarness({ desktop: false });
-    pinch.fire("pointerdown", {
-      target: pinch.nodes.bodyNode,
-      pointerId: 1,
-      isPrimary: true,
-      button: 0,
-      clientX: 40,
-      clientY: 100,
-    });
-    pinch.fire("pointerdown", {
-      target: pinch.nodes.bodyNode,
-      pointerId: 2,
-      isPrimary: false,
-      button: 0,
-      clientX: 120,
-      clientY: 100,
-    });
-    pinch.fire("pointermove", { target: pinch.nodes.bodyNode, pointerId: 1, clientX: 20, clientY: 100 });
-    pinch.fire("pointerup", {
-      target: pinch.nodes.bodyNode,
-      pointerId: 1,
-      isPrimary: true,
-      button: 0,
-      clientX: 20,
-      clientY: 100,
-    });
-    pinch.fire("click", { target: pinch.nodes.bodyNode });
-    assert.equal(pinch.closed, false, "双指手势不得误关会话菜单");
-    pinch.dispose();
+  for (const scenario of [{ desktop: true }, { desktop: false, elvesClient: true }]) {
+    const pcDrag = await createOutsideHarness(scenario);
+    pcDrag.fire("pointerdown", { target: pcDrag.nodes.bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+    pcDrag.fire("pointermove", { target: pcDrag.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 160 });
+    pcDrag.fire("wheel", { target: pcDrag.nodes.bodyNode });
+    assert.equal(pcDrag.closed, false, `PC/独立客户端滑动或滚动不得关闭: ${JSON.stringify(scenario)}`);
+    pcDrag.dispose();
   }
+});
+test("会话菜单：长按和右键操作不误关", async () => {
+  const longPress = await createOutsideHarness({ desktop: false });
+  longPress.fire("pointerdown", {
+    target: longPress.nodes.bodyNode,
+    pointerId: 1,
+    button: 0,
+    clientX: 40,
+    clientY: 100,
+  });
+  longPress.advance(550);
+  longPress.fire("pointerup", { target: longPress.nodes.bodyNode, pointerId: 1, clientX: 40, clientY: 100 });
+  longPress.fire("click", { target: longPress.nodes.bodyNode });
+  assert.equal(longPress.closed, false, "长按主会话内容不得误关会话菜单");
+  longPress.dispose();
+
+  const rightClick = await createOutsideHarness({ desktop: false });
+  rightClick.fire("pointerdown", {
+    target: rightClick.nodes.bodyNode,
+    pointerId: 1,
+    button: 2,
+    clientX: 40,
+    clientY: 100,
+  });
+  rightClick.fire("contextmenu", { target: rightClick.nodes.bodyNode });
+  rightClick.fire("pointerup", {
+    target: rightClick.nodes.bodyNode,
+    pointerId: 1,
+    button: 2,
+    clientX: 40,
+    clientY: 100,
+  });
+  rightClick.fire("click", { target: rightClick.nodes.bodyNode });
+  assert.equal(rightClick.closed, false, "右键/上下文菜单不得误关会话菜单");
+  rightClick.dispose();
+});
+test("会话菜单：双指手势不误关", async () => {
+  const pinch = await createOutsideHarness({ desktop: false });
+  pinch.fire("pointerdown", {
+    target: pinch.nodes.bodyNode,
+    pointerId: 1,
+    isPrimary: true,
+    button: 0,
+    clientX: 40,
+    clientY: 100,
+  });
+  pinch.fire("pointerdown", {
+    target: pinch.nodes.bodyNode,
+    pointerId: 2,
+    isPrimary: false,
+    button: 0,
+    clientX: 120,
+    clientY: 100,
+  });
+  pinch.fire("pointermove", { target: pinch.nodes.bodyNode, pointerId: 1, clientX: 20, clientY: 100 });
+  pinch.fire("pointerup", {
+    target: pinch.nodes.bodyNode,
+    pointerId: 1,
+    isPrimary: true,
+    button: 0,
+    clientX: 20,
+    clientY: 100,
+  });
+  pinch.fire("click", { target: pinch.nodes.bodyNode });
+  assert.equal(pinch.closed, false, "双指手势不得误关会话菜单");
+  pinch.dispose();
 });
 
 test("手机端完整流程：从会话菜单进入变更或关联子页返回仍保持展开，回到主会话后点菜单外可关闭", async () => {

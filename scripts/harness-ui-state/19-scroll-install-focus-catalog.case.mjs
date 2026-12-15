@@ -318,220 +318,224 @@ const compactCssValue = value =>
     .replace(/(^|[^\d.])\.(\d)/g, "$10.$2")
     .trim();
 
-test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑过滤、RTL 滚动条、弹性越界、嵌套消费与隐藏态守护", async () => {
-  const { createAutoFollowScroller, isElementLayoutHidden, isElementLayoutVisible, isVerticalScrollbarPointerDown, nestedVerticalScrollCanConsume } =
-    await import("../../assets/harness/ui/scroll-follow.js");
-
-  // 1) 布局显隐辅助函数
+test("自动跟底：断开或没有可见高度的容器按隐藏处理", async () => {
+  const { isElementLayoutHidden, isElementLayoutVisible } = await import("../../assets/harness/ui/scroll-follow.js");
   assert.equal(isElementLayoutHidden(null), true);
   assert.equal(isElementLayoutHidden({ isConnected: false, clientHeight: 400, scrollHeight: 800 }), true);
   assert.equal(isElementLayoutHidden({ isConnected: true, clientHeight: 0, scrollHeight: 0 }), true);
   assert.equal(isElementLayoutHidden({ isConnected: true, clientHeight: 400, scrollHeight: 800 }), false);
   assert.equal(isElementLayoutVisible({ isConnected: true, clientHeight: 400 }), true);
   assert.equal(isElementLayoutVisible({ isConnected: true, clientHeight: 0 }), false);
+});
 
-  // 2) RTL / LTR 纵向滚动条命中判定（排除 scrollbar-gutter: stable both-edges 对称留白槽）
-  const prevGetComputedStyle = globalThis.getComputedStyle;
-  let mockDirection = "ltr";
-  let mockOverflowY = "auto";
-  let mockOverscrollY = "auto";
-  globalThis.getComputedStyle = () => ({
-    direction: mockDirection,
-    overflowY: mockOverflowY,
-    overscrollBehaviorY: mockOverscrollY,
+function mockScrollStyle(t) {
+  const previous = globalThis.getComputedStyle;
+  const style = { direction: "ltr", overflowY: "auto", overscrollBehaviorY: "auto" };
+  globalThis.getComputedStyle = () => style;
+  t.after(() => {
+    globalThis.getComputedStyle = previous;
   });
-  try {
-    const scrollerEl = { clientWidth: 400, clientHeight: 500, scrollHeight: 1200 };
-    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), true, "LTR 右侧滚动条应命中");
-    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), false, "LTR 左侧 gutter 留白槽不得误命中");
-    mockDirection = "rtl";
-    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), true, "RTL 左侧滚动条应命中");
-    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), false, "RTL 右侧 gutter 留白槽不得误命中");
-    mockDirection = "ltr";
+  return style;
+}
 
-    // 3) 嵌套纵向可滚容器（含 overscroll-behavior: contain）消费判定
-    const rootBox = { scrollHeight: 1500, clientHeight: 500, scrollTop: 1000 };
-    const innerBox = { scrollHeight: 600, clientHeight: 200, scrollTop: 0, parentElement: rootBox };
-    const leafNode = { parentElement: innerBox };
-    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, 30), true, "内层未到底时向下滚轮由内层消费");
-    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), false, "内层到顶且 overscroll=auto 时向上滚轮交由外层");
-    mockOverscrollY = "contain";
-    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), true, "overscroll-behavior-y: contain 时到顶仍阻断链式传递");
-    mockOverscrollY = "auto";
+test("自动跟底：RTL 与 LTR 只命中真实滚动条，不响应对侧留白", async t => {
+  const { isVerticalScrollbarPointerDown } = await import("../../assets/harness/ui/scroll-follow.js");
+  const style = mockScrollStyle(t);
+  const scrollerEl = { clientWidth: 400, clientHeight: 500, scrollHeight: 1200 };
+  assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), true, "LTR 右侧滚动条应命中");
+  assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), false, "LTR 左侧 gutter 留白槽不得误命中");
+  style.direction = "rtl";
+  assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), true, "RTL 左侧滚动条应命中");
+  assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), false, "RTL 右侧 gutter 留白槽不得误命中");
+});
 
-    // 4) createAutoFollowScroller 全链路：单管线先 onGesture 再 reengage、横滑不退、弹性回弹不退、shouldIgnoreGesture 跳过、workspace 隐藏不改态
-    const listeners = new Map();
-    let top = 600;
-    let height = 1000;
-    let clientH = 400;
-    let active = true;
-    let composerCollapsed = false;
-    const events = [];
-    const ignoredEvent = {
-      deltaY: -40,
-      deltaX: 0,
-      ctrlKey: false,
-      metaKey: false,
-      defaultPrevented: false,
-      _ignored: true,
-    };
-    const mockEl = {
-      isConnected: true,
-      clientWidth: 360,
-      get clientHeight() {
-        return clientH;
-      },
-      get scrollHeight() {
-        return height;
-      },
-      get scrollTop() {
-        return top;
-      },
-      set scrollTop(v) {
-        top = Math.max(0, Math.min(Math.max(0, height - clientH), v));
-      },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      emit(type, evt = {}) {
-        for (const fn of listeners.get(type) || []) fn(evt);
-      },
-    };
-    const scroller = createAutoFollowScroller(mockEl, {
-      reengageThresholdPx: 24,
-      upwardHoldMs: 0,
-      initialFollow: true,
-      checkNested: true,
-      listenKeys: true,
-      isActive: () => active,
-      isBlockedFromReengage: () => composerCollapsed,
-      shouldIgnoreGesture: evt => evt?._ignored === true,
-      onGesture: ({ type, direction, deltaY }) => {
-        events.push(`gesture:${type}:${direction}:${deltaY}`);
-        if (direction === "down" && composerCollapsed) {
-          composerCollapsed = false;
-          // 模拟输入区展开同步增加 6px gap 导致距底变成 28px（在 24 + 6 容差内）
-          clientH = 372;
-          return { extraTolerance: 6 };
-        }
-        return { extraTolerance: 0 };
-      },
-      onDisengage: ({ reason }) => events.push(`disengage:${reason}`),
-      onReengage: ({ reason }) => events.push(`reengage:${reason}`),
-      onBottomScrollWhileBlocked: () => {
-        events.push("expandAtBottom");
+test("自动跟底：内层滚动到边界后按 overscroll 行为决定是否向外传递", async t => {
+  const { nestedVerticalScrollCanConsume } = await import("../../assets/harness/ui/scroll-follow.js");
+  const style = mockScrollStyle(t);
+  const rootBox = { scrollHeight: 1500, clientHeight: 500, scrollTop: 1000 };
+  const innerBox = { scrollHeight: 600, clientHeight: 200, scrollTop: 0, parentElement: rootBox };
+  const leafNode = { parentElement: innerBox };
+  assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, 30), true, "内层未到底时向下滚轮由内层消费");
+  assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), false, "内层到顶且 overscroll=auto 时向上滚轮交由外层");
+  style.overscrollBehaviorY = "contain";
+  assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), true, "overscroll-behavior-y: contain 时到顶仍阻断链式传递");
+});
+
+test("自动跟底：手势顺序、横滑过滤、弹性越界与隐藏后恢复", async t => {
+  const { createAutoFollowScroller } = await import("../../assets/harness/ui/scroll-follow.js");
+  mockScrollStyle(t);
+  const listeners = new Map();
+  let top = 600;
+  let height = 1000;
+  let clientH = 400;
+  let active = true;
+  let composerCollapsed = false;
+  const events = [];
+  const ignoredEvent = {
+    deltaY: -40,
+    deltaX: 0,
+    ctrlKey: false,
+    metaKey: false,
+    defaultPrevented: false,
+    _ignored: true,
+  };
+  const mockEl = {
+    isConnected: true,
+    clientWidth: 360,
+    get clientHeight() {
+      return clientH;
+    },
+    get scrollHeight() {
+      return height;
+    },
+    get scrollTop() {
+      return top;
+    },
+    set scrollTop(v) {
+      top = Math.max(0, Math.min(Math.max(0, height - clientH), v));
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    emit(type, evt = {}) {
+      for (const fn of listeners.get(type) || []) fn(evt);
+    },
+  };
+  const scroller = createAutoFollowScroller(mockEl, {
+    reengageThresholdPx: 24,
+    upwardHoldMs: 0,
+    initialFollow: true,
+    checkNested: true,
+    listenKeys: true,
+    isActive: () => active,
+    isBlockedFromReengage: () => composerCollapsed,
+    shouldIgnoreGesture: evt => evt?._ignored === true,
+    onGesture: ({ type, direction, deltaY }) => {
+      events.push(`gesture:${type}:${direction}:${deltaY}`);
+      if (direction === "down" && composerCollapsed) {
         composerCollapsed = false;
-      },
-    });
-
-    // shouldIgnoreGesture 命中的事件（如 taskPlanScrollHandled）不触发脱附
-    mockEl.emit("wheel", ignoredEvent);
-    assert.equal(scroller.follow, true);
-    assert.deepEqual(events, []);
-
-    // 横向触摸滑动伴随轻微纵向抖动不退出跟随
-    mockEl.emit("touchstart", { touches: [{ clientX: 100, clientY: 100 }] });
-    mockEl.emit("touchmove", { touches: [{ clientX: 140, clientY: 106 }] });
-    assert.equal(scroller.follow, true, "横向主手势不得误退贴底跟随");
-
-    // 底部弹性越界回弹（top 从 630 回弹到 600，maxTop=600）不误判为 scrollingUp
-    top = 630;
-    mockEl.emit("scroll");
-    top = 600;
-    mockEl.emit("scroll");
-    assert.equal(scroller.follow, true, "底部弹性越界回弹不得误判为上滚退出跟随");
-
-    // 滚轮上滚立即脱附，且 onGesture 先于 disengage 执行
-    mockEl.emit("wheel", {
-      deltaY: -50,
-      deltaX: 0,
-      deltaMode: 0,
-      ctrlKey: false,
-      metaKey: false,
-      defaultPrevented: false,
-      target: mockEl,
-    });
-    assert.equal(scroller.follow, false);
-    assert.deepEqual(events.slice(-2), ["gesture:wheel:up:-50", "disengage:wheel"]);
-
-    // 模拟移动端折叠态下滚回到距底 28px：同一周期内先 onGesture 展开输入区并返回 extraTolerance=6，随后立即 reengage
-    composerCollapsed = true;
-    top = 600;
-    clientH = 400; // 展开后 clientH 变 372 => maxTop=628 => dist=28 <= 24+6
-    mockEl.emit("wheel", {
-      deltaY: 60,
-      deltaX: 0,
-      deltaMode: 0,
-      ctrlKey: false,
-      metaKey: false,
-      defaultPrevented: false,
-      target: mockEl,
-    });
-    assert.equal(composerCollapsed, false);
-    assert.equal(scroller.follow, true, "展开输入区后应在同一手势周期内按 24+6px 容差立即重吸附");
-    assert.deepEqual(events.slice(-2), ["gesture:wheel:down:60", "reengage:wheel"]);
-
-    // 工作区隐藏（isActive=false）期间的滚轮与 scroll 均被忽略，不破坏状态
-    active = false;
-    mockEl.emit("wheel", {
-      deltaY: -80,
-      deltaX: 0,
-      deltaMode: 0,
-      ctrlKey: false,
-      metaKey: false,
-      defaultPrevented: false,
-      target: mockEl,
-    });
-    assert.equal(scroller.follow, true, "非活跃/隐藏工作区期间不得响应滚轮改写跟随状态");
-
-    // 5) restorePosition({ force: false }) 无待恢复标记返回 false；非跟随 lastTop=0 漂移后 force 恢复为 0；clientHeight=0 && scrollHeight>0 时 withUpdate 与 handleScroll 不吞状态
-    active = true;
-    scroller.setFollow(false);
-    scroller.syncTop(0);
-    top = 120;
-    assert.equal(scroller.restorePosition({ force: false }), false, "无 pendingRestore/wasHidden 时 force=false 不应误写 scrollTop");
-    assert.equal(top, 120);
-    assert.equal(scroller.restorePosition({ force: true }), true);
-    assert.equal(top, 0, "非跟随态 lastTop=0 漂移后 restorePosition 须准确归零");
-    scroller.setFollow(true);
-    clientH = 0; // clientHeight=0 但 scrollHeight=1000（折叠过渡态）
-    top = 0;
-    mockEl.emit("scroll");
-    assert.equal(scroller.follow, true, "clientHeight=0 && scrollHeight>0 时 handleScroll 不得误退贴底跟随");
-    scroller.withUpdate(
-      () => {
-        height = 1200;
-      },
-      { streaming: true },
-    );
-    clientH = 400;
-    top = 0;
-    assert.equal(scroller.restorePosition({ force: false }), true, "clientHeight=0 且 scrollHeight>0 期间 withUpdate 须保留 pendingRestore");
-    assert.equal(top, 800, "容器恢复可见后应按原贴底态自动滚到底部");
-    scroller.dispose();
-
-    // 6) 已中止 AbortSignal 传入 observeVisibility=true 时不得创建悬空 ResizeObserver
-    const prevRO = globalThis.ResizeObserver;
-    let roCreated = 0;
-    globalThis.ResizeObserver = class {
-      constructor() {
-        roCreated += 1;
+        // 模拟输入区展开同步增加 6px gap 导致距底变成 28px（在 24 + 6 容差内）
+        clientH = 372;
+        return { extraTolerance: 6 };
       }
-      observe() {}
-      disconnect() {}
-    };
-    try {
-      const aborted = new AbortController();
-      aborted.abort();
-      const deadScroller = createAutoFollowScroller(mockEl, { observeVisibility: true, signal: aborted.signal });
-      assert.equal(roCreated, 0, "signal 已中止时不得创建无法释放的 ResizeObserver");
-      deadScroller.dispose();
-    } finally {
-      globalThis.ResizeObserver = prevRO;
+      return { extraTolerance: 0 };
+    },
+    onDisengage: ({ reason }) => events.push(`disengage:${reason}`),
+    onReengage: ({ reason }) => events.push(`reengage:${reason}`),
+    onBottomScrollWhileBlocked: () => {
+      events.push("expandAtBottom");
+      composerCollapsed = false;
+    },
+  });
+
+  // shouldIgnoreGesture 命中的事件（如 taskPlanScrollHandled）不触发脱附
+  mockEl.emit("wheel", ignoredEvent);
+  assert.equal(scroller.follow, true);
+  assert.deepEqual(events, []);
+
+  // 横向触摸滑动伴随轻微纵向抖动不退出跟随
+  mockEl.emit("touchstart", { touches: [{ clientX: 100, clientY: 100 }] });
+  mockEl.emit("touchmove", { touches: [{ clientX: 140, clientY: 106 }] });
+  assert.equal(scroller.follow, true, "横向主手势不得误退贴底跟随");
+
+  // 底部弹性越界回弹（top 从 630 回弹到 600，maxTop=600）不误判为 scrollingUp
+  top = 630;
+  mockEl.emit("scroll");
+  top = 600;
+  mockEl.emit("scroll");
+  assert.equal(scroller.follow, true, "底部弹性越界回弹不得误判为上滚退出跟随");
+
+  // 滚轮上滚立即脱附，且 onGesture 先于 disengage 执行
+  mockEl.emit("wheel", {
+    deltaY: -50,
+    deltaX: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    defaultPrevented: false,
+    target: mockEl,
+  });
+  assert.equal(scroller.follow, false);
+  assert.deepEqual(events.slice(-2), ["gesture:wheel:up:-50", "disengage:wheel"]);
+
+  // 模拟移动端折叠态下滚回到距底 28px：同一周期内先 onGesture 展开输入区并返回 extraTolerance=6，随后立即 reengage
+  composerCollapsed = true;
+  top = 600;
+  clientH = 400; // 展开后 clientH 变 372 => maxTop=628 => dist=28 <= 24+6
+  mockEl.emit("wheel", {
+    deltaY: 60,
+    deltaX: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    defaultPrevented: false,
+    target: mockEl,
+  });
+  assert.equal(composerCollapsed, false);
+  assert.equal(scroller.follow, true, "展开输入区后应在同一手势周期内按 24+6px 容差立即重吸附");
+  assert.deepEqual(events.slice(-2), ["gesture:wheel:down:60", "reengage:wheel"]);
+
+  // 工作区隐藏（isActive=false）期间的滚轮与 scroll 均被忽略，不破坏状态
+  active = false;
+  mockEl.emit("wheel", {
+    deltaY: -80,
+    deltaX: 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    metaKey: false,
+    defaultPrevented: false,
+    target: mockEl,
+  });
+  assert.equal(scroller.follow, true, "非活跃/隐藏工作区期间不得响应滚轮改写跟随状态");
+
+  // 5) restorePosition({ force: false }) 无待恢复标记返回 false；非跟随 lastTop=0 漂移后 force 恢复为 0；clientHeight=0 && scrollHeight>0 时 withUpdate 与 handleScroll 不吞状态
+  active = true;
+  scroller.setFollow(false);
+  scroller.syncTop(0);
+  top = 120;
+  assert.equal(scroller.restorePosition({ force: false }), false, "无 pendingRestore/wasHidden 时 force=false 不应误写 scrollTop");
+  assert.equal(top, 120);
+  assert.equal(scroller.restorePosition({ force: true }), true);
+  assert.equal(top, 0, "非跟随态 lastTop=0 漂移后 restorePosition 须准确归零");
+  scroller.setFollow(true);
+  clientH = 0; // clientHeight=0 但 scrollHeight=1000（折叠过渡态）
+  top = 0;
+  mockEl.emit("scroll");
+  assert.equal(scroller.follow, true, "clientHeight=0 && scrollHeight>0 时 handleScroll 不得误退贴底跟随");
+  scroller.withUpdate(
+    () => {
+      height = 1200;
+    },
+    { streaming: true },
+  );
+  clientH = 400;
+  top = 0;
+  assert.equal(scroller.restorePosition({ force: false }), true, "clientHeight=0 且 scrollHeight>0 期间 withUpdate 须保留 pendingRestore");
+  assert.equal(top, 800, "容器恢复可见后应按原贴底态自动滚到底部");
+  scroller.dispose();
+});
+
+test("自动跟底：信号已中止时不创建悬空的 ResizeObserver", async () => {
+  const { createAutoFollowScroller } = await import("../../assets/harness/ui/scroll-follow.js");
+  const mockEl = new TestElement("div");
+  const prevRO = globalThis.ResizeObserver;
+  let roCreated = 0;
+  globalThis.ResizeObserver = class {
+    constructor() {
+      roCreated += 1;
     }
+    observe() {}
+    disconnect() {}
+  };
+  try {
+    const aborted = new AbortController();
+    aborted.abort();
+    const deadScroller = createAutoFollowScroller(mockEl, { observeVisibility: true, signal: aborted.signal });
+    assert.equal(roCreated, 0, "signal 已中止时不得创建无法释放的 ResizeObserver");
+    deadScroller.dispose();
   } finally {
-    globalThis.getComputedStyle = prevGetComputedStyle;
+    globalThis.ResizeObserver = prevRO;
   }
 });
 
@@ -2183,7 +2187,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   await verifyUi003Round23FocusAndStyleGuards(popupMod, styleSheet, bridgeSheet, bridgePointerSuppress);
 });
 
-test("背景图片作用范围覆盖设置页、功能页与会话栏：主题派生透明层、镜像覆盖层与无底图零变化", async () => {
+test("工作区背景：主题派生半透明色并保留原始底色", async () => {
   // 1) appearanceThemeColors 派生 --side-tint 与 --appearance-card-translucent，且保留原不透明 --side / --appearance-card-bg
   const { appearanceThemeColors } = await import("../../assets/harness/features/appearance/theme.js");
   const elverDark = appearanceThemeColors("dark", {
@@ -2206,7 +2210,9 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
   assert.equal(elverDark["appearance-card-translucent"], "rgba(50, 50, 50, 0.520)");
   assert.equal(elverLight["appearance-card-bg"], "#ffffff");
   assert.equal(elverLight["appearance-card-translucent"], "rgba(255, 255, 255, 0.520)");
+});
 
+test("工作区背景：同步各层底图并在移除时恢复", async () => {
   // 2) syncRemoteBackground 同步 data-has-background、移动端覆盖层镜像底图、排除 PC 右侧标签工具页并支持移除清理
   const makeNode = (tag, className = "", id = "") => {
     const attrs = new Map();
@@ -2348,7 +2354,9 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
     },
     { globals: { document: fakeDocument, MutationObserver: FakeMutationObserver } },
   );
+});
 
+test("工作区背景：仅启用背景图时放开透明画布，保留移动抽屉和滚动实底", async () => {
   // 3) Harness 样式契约：仅 data-has-background=true 放开透明画布、--side-tint、半透明卡片、MCP 横向滚动实底保护与移动端抽屉对齐
   const styleSheet = loadHarnessCss();
   for (const propName of ["--side-tint", "--appearance-card-translucent"]) {
@@ -2954,11 +2962,16 @@ async function verifySemanticTokenSingleSourceAndCss(styleSheet, appearanceTheme
   }
 }
 
-test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
+test("文件与变更页：主题表面分层与非主要文字对比度", async () => {
+  const themeApi = await import("../../assets/harness/features/appearance/theme.js");
+  await verifyPaletteSurfacesAndThemes(themeApi);
+});
+
+test("工作区文字：按语义使用颜色", () => verifyWorkspaceSemanticColorAudit(loadHarnessCss()));
+
+test("工作区颜色：四端令牌与共享样式保持一致", async () => {
   const themeApi = await import("../../assets/harness/features/appearance/theme.js");
   const styleSheet = loadHarnessCss();
-  await verifyPaletteSurfacesAndThemes(themeApi);
-  verifyWorkspaceSemanticColorAudit(styleSheet);
   await verifySemanticTokenSingleSourceAndCss(styleSheet, themeApi.appearanceThemeColors);
 });
 
@@ -4553,7 +4566,8 @@ function createSkillCachePriorityFactory() {
   return { store, apiCalls, sidebarData, makeSkillCtx };
 }
 
-async function verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, sidebarData) {
+test("Skill 缓存：同实例同目录共用缓存，离线重启后命中，过期时静默更新", async () => {
+  const { makeSkillCtx, apiCalls, store, sidebarData } = createSkillCachePriorityFactory();
   // 1) 同实例同项目的项目新建页与两个历史会话归一化到同一缓存键；跨实例、跨后端、跨项目严格隔离
   const { h } = await makeSkillCtx({ online: true });
   const keyProjectA = h.skillCatalogMod.skillScopeKey("claude:claude:wsl:Ubuntu:alice:project:proj-a");
@@ -4625,7 +4639,10 @@ async function verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, side
   assert.equal(apiCalls.length, callsBeforeStale + 1, "超 55 分钟磁盘缓存应在后台静默刷新");
   assert.equal(apiCalls.at(-1).payload.forceReload, true);
   assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+});
 
+test("Skill 缓存：Codex 无项目新建写入别名，重启直接读取", async () => {
+  const { makeSkillCtx, apiCalls, store } = createSkillCachePriorityFactory();
   // 5) Codex 无项目新建会话（projectless）落盘补写 context:projectless 别名，重启后可直中 IndexedDB
   const { h: codexCtx } = await makeSkillCtx({ online: true });
   codexCtx.viewState.creationBackend = "codex";
@@ -4650,11 +4667,10 @@ async function verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, side
     Array.from(codexCold.skillCatalogMod.skillChoices, s => s.name),
     ["global-s", "repo-s"],
   );
-}
+});
 
-async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, apiCalls) {
-  // 6) 升级平滑兼容：仅存在旧版 context:claude:... 键且 cwd 匹配时可回退命中；cwd 不匹配的不同项目记录必须拒绝
-  store.clear();
+test("Skill 缓存：旧 context 键只在目录匹配时可复用", async () => {
+  const { makeSkillCtx, apiCalls, store } = createSkillCachePriorityFactory();
   const legacyScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
   store.set(`skills:context:${legacyScope}`, {
     cwd: "E:/proj-a",
@@ -4698,9 +4714,10 @@ async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, api
   mismatchCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, callsBeforeMismatch + 1, "旧版 context 键若 cwd 与当前项目不符必须拒绝复用并重新读取");
+});
 
-  // 7) 离线读磁盘未命中期间连接刚切回在线，hydrateSkillCatalogOnly 必须自动续热一次后台加载；侧边面板 syncPaneSkills 不污染主面板 skillChoices
-  store.clear();
+test("Skill 缓存：离线读盘未命中时已重新联网，后台自动续热一次", async () => {
+  const { makeSkillCtx, apiCalls } = createSkillCachePriorityFactory();
   let releaseOfflineDisk;
   const { h: transitionCtx } = await makeSkillCtx({ online: false });
   const origTransitionGet = transitionCtx.readCache.get;
@@ -4720,8 +4737,10 @@ async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, api
   releaseOfflineDisk();
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, callsBeforeTransition + 1, "离线读磁盘 miss 期间刚切回在线，结束后应自动续热一次后台加载");
+});
 
-  // 8) 刷新失效（refreshSkillCatalog）期间保留旧缓存不先清成 []，新回包到达后原子替换
+test("Skill 缓存：刷新在途保留旧目录，新结果到达后替换", async () => {
+  const { makeSkillCtx, apiCalls } = createSkillCachePriorityFactory();
   let releaseRefreshApi;
   const { h: refreshCtx } = await makeSkillCtx({ online: true });
   refreshCtx.skillsMod.syncBackendSkills({ syncFromComposer: true });
@@ -4769,8 +4788,10 @@ async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, api
     ["review-fresh"],
   );
   refreshCtx.setApi(origApi);
+});
 
-  // 9) 侧边可写面板 syncPaneSkills 独立写入 skillCatalogs，不覆写主面板当前 skillChoices
+test("Skill 缓存：侧边面板预热不覆盖主面板选项", async () => {
+  const { makeSkillCtx, apiCalls } = createSkillCachePriorityFactory();
   const { h: paneCtx } = await makeSkillCtx({ online: true });
   const mainScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
   paneCtx.skillCatalogMod.setSkillScope(mainScope);
@@ -4790,12 +4811,6 @@ async function verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, api
     "侧边面板预热不得改写主面板 skillChoices",
   );
   assert.equal(paneCtx.skillCatalogMod.skillCatalogUsable("claude:claude:wsl:Ubuntu:alice:thread:claude-b1"), true);
-}
-
-test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓存、projectless 别名落盘与旧 context 兼容回退", async () => {
-  const { store, apiCalls, sidebarData, makeSkillCtx } = createSkillCachePriorityFactory();
-  await verifySkillCacheKeysAndWarmup(makeSkillCtx, store, apiCalls, sidebarData);
-  await verifySkillCacheLegacyRefreshAndSidePane(makeSkillCtx, store, apiCalls);
 });
 
 test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及主面板/侧边面板预热接线契约", async () => {
@@ -4835,10 +4850,8 @@ test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及�
   );
 });
 
-test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先级提升、多实例防错猜、纯隔离后端持久化失效代次、盘符根目录与防卡死", async () => {
-  const store = new Map();
+async function createMultiInstanceCatalog({ store = new Map(), apiCalls = [] } = {}) {
   const promoted = [];
-  const apiCalls = [];
   const settledNotifies = [];
   const session = { device: { id: "dev-r1", createdAtMs: 1700000000000 }, readOnly: false };
   const sidebarData = {
@@ -4846,67 +4859,62 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     pinnedThreads: [],
     projects: [{ id: "proj-c", roots: ["c:/"], threads: [] }],
   };
-  let forkSyncCalls = 0;
-  let mainPaneMissing = false;
+  const state = { forkSyncCalls: 0, mainPaneMissing: false };
   let mainThread = null;
   const enabledInstances = [
     { id: "claude:local", backend: "claude", ready: true, installed: true },
     { id: "claude:wsl:Ubuntu:alice", backend: "claude", ready: true, installed: true },
     { id: "antigravity:local", backend: "antigravity", ready: true, installed: true },
   ];
+  const h = await createSkillCatalogTestHarness({
+    session,
+    sidebar: sidebarData,
+    store,
+    initialSelectedId: null,
+    initialCreating: true,
+    initialThread: mainThread,
+    initialCreationProject: "proj-c",
+    initialCreationBackend: "antigravity",
+    initialCreationInstanceId: "antigravity:local",
+    randomEpoch: "epoch-r1-inv",
+    useRealInstances: true,
+    enabledInstances,
+    appearance: {
+      sessionInstances: { "claude:local": true, "claude:wsl:Ubuntu:alice": true, "antigravity:local": true },
+      sessionTypes: {},
+    },
+    activeBackendFn: vs =>
+      vs.creating ? vs.creationBackend : mainThread?.backend || (String(vs.selectedId || "").startsWith("claude-") ? "claude" : "antigravity"),
+    conversationBackendFn: v => v?.backend || (String(v?.id || "").startsWith("claude-") ? "claude" : "antigravity"),
+    getMainPaneMissing: () => state.mainPaneMissing,
+    notifyAllPanesSkillsUpdated: scope => settledNotifies.push(scope),
+    notifySidePanesSkillsUpdated: scope => settledNotifies.push(`side:${scope}`),
+    syncAntigravityForkCapability: (_inst, fork) => {
+      if (!mainThread) return false;
+      state.forkSyncCalls += 1;
+      mainThread.capabilities = { ...(mainThread.capabilities || {}), forkThread: fork === true };
+      return true;
+    },
+    promoteReadPriority: (req, prio) => {
+      if (prio !== "background" && req.resourcePriority === "background") {
+        req.resourcePriority = "foreground";
+        promoted.push(prio);
+      }
+    },
+    api: pendingCatalogRequests(apiCalls),
+  });
+  bindMainThreadProperty(
+    h.viewState,
+    () => mainThread,
+    v => {
+      mainThread = v;
+    },
+  );
+  return { h, state, promoted, apiCalls, store, settledNotifies };
+}
 
-  async function buildR1Ctx({ connected = true, globalEpoch = "", storeRef = store } = {}) {
-    const h = await createSkillCatalogTestHarness({
-      session,
-      sidebar: sidebarData,
-      store: storeRef,
-      online: connected,
-      initialSelectedId: null,
-      initialCreating: true,
-      initialThread: mainThread,
-      initialCreationProject: "proj-c",
-      initialCreationBackend: "antigravity",
-      initialCreationInstanceId: "antigravity:local",
-      randomEpoch: "epoch-r1-inv",
-      useRealInstances: true,
-      enabledInstances,
-      appearance: {
-        sessionInstances: { "claude:local": true, "claude:wsl:Ubuntu:alice": true, "antigravity:local": true },
-        sessionTypes: {},
-      },
-      activeBackendFn: vs =>
-        vs.creating ? vs.creationBackend : mainThread?.backend || (String(vs.selectedId || "").startsWith("claude-") ? "claude" : "antigravity"),
-      conversationBackendFn: v => v?.backend || (String(v?.id || "").startsWith("claude-") ? "claude" : "antigravity"),
-      getMainPaneMissing: () => mainPaneMissing,
-      notifyAllPanesSkillsUpdated: scope => settledNotifies.push(scope),
-      notifySidePanesSkillsUpdated: scope => settledNotifies.push(`side:${scope}`),
-      syncAntigravityForkCapability: (_inst, fork) => {
-        if (!mainThread) return false;
-        forkSyncCalls += 1;
-        mainThread.capabilities = { ...(mainThread.capabilities || {}), forkThread: fork === true };
-        return true;
-      },
-      promoteReadPriority: (req, prio) => {
-        if (prio !== "background" && req.resourcePriority === "background") {
-          req.resourcePriority = "foreground";
-          promoted.push(prio);
-        }
-      },
-      api: pendingCatalogRequests(apiCalls),
-    });
-    bindMainThreadProperty(
-      h.viewState,
-      () => mainThread,
-      v => {
-        mainThread = v;
-      },
-    );
-    if (globalEpoch) h.skillCatalogMod.setGlobalSkillEpoch(globalEpoch);
-    return h;
-  }
-
-  // 1) Bug 9: Windows 盘符根目录大小写统一
-  const h = await buildR1Ctx();
+test("Skill 缓存：Windows 盘符根目录统一大小写和分隔符", async () => {
+  const { h } = await createMultiInstanceCatalog();
   assert.equal(h.skillCatalogMod.skillCwdKey("C:\\"), "cwd:c:");
   assert.equal(h.skillCatalogMod.skillCwdKey("c:/"), "cwd:c:");
   assert.equal(
@@ -4914,11 +4922,12 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     h.skillCatalogMod.skillScopeKey("antigravity:antigravity:local:project:proj-c"),
     "C:\\ 与 c:/ 应归一化为同一缓存键",
   );
+});
 
-  // 2) Bug 1: Antigravity 首次 applySkillCatalog 时 mainThread 尚未就绪，后续 thread 落位再调不得因去重早退永久跳过 fork 同步
+test("Skill 缓存：Antigravity 主线程延迟就绪后补同步分支能力", async () => {
+  const { h, state } = await createMultiInstanceCatalog();
   h.viewState.creating = false;
   h.viewState.selectedId = "agy-t1";
-  mainThread = null;
   const agyRecord = {
     cwd: "C:/",
     loadedAt: Date.now(),
@@ -4940,46 +4949,76 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   const agyKey = h.skillCatalogMod.skillScopeKey("antigravity:antigravity:local:thread:agy-t1");
   h.skillCatalogMod.skillCatalogs.set(agyKey, agyRecord);
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  assert.equal(forkSyncCalls, 0);
-  mainThread = { id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local", cwd: "C:\\", capabilities: {} };
+  assert.equal(state.forkSyncCalls, 0);
+  h.viewState.thread = { id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local", cwd: "C:\\", capabilities: {} };
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
-  assert.equal(forkSyncCalls, 1, "thread 就绪后二次进入 applySkillCatalog 必须补同步 Antigravity fork 能力");
-  assert.equal(mainThread.capabilities.forkThread, true);
+  assert.equal(state.forkSyncCalls, 1, "thread 就绪后二次进入 applySkillCatalog 必须补同步 Antigravity fork 能力");
+  assert.equal(h.viewState.thread.capabilities.forkThread, true);
+});
 
-  // 3) Bug 10: sideIdleReleased 或 threadMissing 态不得触发后台请求
+test("Skill 缓存：已释放或已找不到的会话不再预热", async () => {
+  const { h, state, apiCalls } = await createMultiInstanceCatalog();
+  h.viewState.creating = false;
+  h.viewState.selectedId = "agy-t1";
+  h.viewState.thread = { id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local", cwd: "C:\\", capabilities: {} };
   const beforeGuard = apiCalls.length;
-  h.skillCatalogMod.skillCatalogs.clear();
-  mainThread.sideIdleReleased = true;
+  h.viewState.thread.sideIdleReleased = true;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, beforeGuard, "sideIdleReleased 会话不得触发后台 Skill 预热");
-  delete mainThread.sideIdleReleased;
-  mainPaneMissing = true;
+  delete h.viewState.thread.sideIdleReleased;
+  state.mainPaneMissing = true;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, beforeGuard, "threadMissing 会话不得触发后台 Skill 预热");
-  mainPaneMissing = false;
+});
 
-  // 4) Bug 7: 多实例 Claude 会话在 thread/summary 均无实例元数据时，不得错猜默认实例发起探测
+test("Skill 缓存：多实例 Claude 未知会话归属时不猜测默认实例", async () => {
+  const { h, apiCalls } = await createMultiInstanceCatalog();
   h.viewState.creating = false;
   h.viewState.selectedId = "claude-unknown-inst";
-  mainThread = null;
   assert.equal(h.instancesMod.threadInstanceConfirmed("claude-unknown-inst", "claude", null), false);
   const beforeUnknownInst = apiCalls.length;
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, beforeUnknownInst, "多实例未确认归属前不得盲目按默认实例发请求");
+});
 
-  // 5) Bug 6: 后台 P3 预热在途时，用户按 /（foreground）必须提升在途请求优先级
+function selectClaudeProject(h) {
   h.viewState.creating = true;
   h.viewState.selectedId = null;
   h.viewState.creationBackend = "claude";
   h.viewState.creationInstanceId = "claude:local";
   h.syncCreationState();
+}
+
+async function startClaudeWarmup() {
+  const catalog = await createMultiInstanceCatalog();
+  const { h, apiCalls } = catalog;
+  selectClaudeProject(h);
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
-  assert.equal(apiCalls.length, beforeUnknownInst + 1);
-  assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+  assert.equal(apiCalls.length, 1);
+  const request = apiCalls[0];
+  return {
+    ...catalog,
+    request,
+    complete() {
+      request.deferred.resolve({
+        ok: true,
+        backend: "claude",
+        instanceId: "claude:local",
+        cwd: "c:/",
+        data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native" }],
+        nativeCapabilities: { compact: true, goal: true },
+      });
+    },
+  };
+}
+
+test("Skill 缓存：前景打开斜杠菜单提升在途后台预热的优先级", async () => {
+  const { h, promoted, request, complete } = await startClaudeWarmup();
+  assert.equal(request.opts?.resourcePriority, "background");
   const fgScope = "claude:claude:local:project:proj-c";
   const fgLoad = h.skillsMod.loadSkillChoices(fgScope, {
     projectId: "proj-c",
@@ -4987,16 +5026,14 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     instanceId: "claude:local",
   });
   assert.deepEqual(promoted, ["foreground"], "前景打开 / 菜单复用在途后台预热时必须提升优先级至 foreground");
-  apiCalls.at(-1).deferred.resolve({
-    ok: true,
-    backend: "claude",
-    instanceId: "claude:local",
-    cwd: "c:/",
-    data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native" }],
-    nativeCapabilities: { compact: true, goal: true },
-  });
+  complete();
   await fgLoad;
+});
 
+test("Skill 缓存：纯 Claude 失效代次落盘，重启展示旧值并后台强刷", async () => {
+  const { h, store, apiCalls, settledNotifies, complete } = await startClaudeWarmup();
+  complete();
+  await flushMicrotasks(32);
   // 6) Bug 8: 纯 Claude 用户（globalSkillsLoadedAt === 0）调用 invalidateSkillCatalogs 必须落盘 epoch 并清 skillScopeAliases，重启后旧缓存判 stale 并在后台静默重刷
   h.skillCatalogMod.skillScopeAliases.set("stale-alias", "old-key");
   settledNotifies.length = 0;
@@ -5006,11 +5043,8 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   await flushMicrotasks(32);
   assert.ok(settledNotifies.includes(""), "reload:false 失效必须广播空作用域通知以解除打开菜单的读取态卡死");
 
-  const coldAfterInv = await buildR1Ctx({ connected: true, globalEpoch: "" });
-  coldAfterInv.viewState.creating = true;
-  coldAfterInv.viewState.creationBackend = "claude";
-  coldAfterInv.viewState.creationInstanceId = "claude:local";
-  coldAfterInv.syncCreationState();
+  const { h: coldAfterInv } = await createMultiInstanceCatalog({ store, apiCalls });
+  selectClaudeProject(coldAfterInv);
   const beforeColdInv = apiCalls.length;
   coldAfterInv.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
@@ -5042,16 +5076,13 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
     Array.from(coldAfterInv.skillCatalogMod.skillChoices, s => s.name),
     ["review-new"],
   );
+});
 
-  // 7) Bug 5: 慢速读盘返回旧记录不得覆写内存中已拉回的更新鲜网络目录
+test("Skill 缓存：慢盘读回旧目录不能覆盖更新的网络结果", async () => {
   const freshLoadedAt = Date.now();
-  const slowStore = new Map();
   let releaseSlowDisk;
-  const freshCtx = await buildR1Ctx({ connected: true, storeRef: slowStore });
-  freshCtx.viewState.creating = true;
-  freshCtx.viewState.creationBackend = "claude";
-  freshCtx.viewState.creationInstanceId = "claude:local";
-  freshCtx.syncCreationState();
+  const { h: freshCtx } = await createMultiInstanceCatalog();
+  selectClaudeProject(freshCtx);
   const keyC = freshCtx.skillCatalogMod.skillScopeKey("claude:claude:local:project:proj-c");
   freshCtx.readCache.get = async (_o, kind, id) => {
     if (kind === "skills" && id === keyC)
@@ -5095,9 +5126,10 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   releaseSlowDisk();
   await paneHydrate;
   assert.equal(freshCtx.skillCatalogMod.skillCatalogs.get(keyC).data[0].name, "fresh-net", "慢盘旧缓存绝不得覆盖内存中更新鲜的网络目录");
+});
 
-  // 8) Bug 4: refreshCachedCatalogs 遵守退避、断连与只读守卫，不再绕过退避重发
-  const backoffCtx = await buildR1Ctx({ connected: true });
+test("Skill 缓存：Codex 静默刷新不绕过目录退避", async () => {
+  const { h: backoffCtx, apiCalls } = await createMultiInstanceCatalog();
   backoffCtx.viewState.creating = true;
   backoffCtx.viewState.creationBackend = "codex";
   backoffCtx.viewState.creationInstanceId = "codex:local";
@@ -5111,7 +5143,7 @@ test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先�
   assert.equal(apiCalls.length, beforeBackoff, "refreshCachedCatalogs 必须遵守 skillCatalogRetryAt 退避，不得绕过重发");
 });
 
-test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、错误态防updateComposer擦除、Codex强刷清僵尸全局项、cwd补齐退避对齐与AGY旧缓存补探", async () => {
+async function createSharedRequestCatalog() {
   const store = new Map();
   const apiCalls = [];
   const session = { device: { id: "dev-r2", createdAtMs: 1700000000000 }, readOnly: false };
@@ -5126,39 +5158,37 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
     projects: [{ id: "proj-agy", roots: ["E:/agy-proj"], threads: [] }],
   };
   let mainThread = null;
-  let agyEnabled = true;
+  const state = { agyEnabled: true };
+  const h = await createSkillCatalogTestHarness({
+    session,
+    sidebar: sidebarData,
+    store,
+    online: true,
+    initialSelectedId: "t-same-1",
+    initialCreating: false,
+    initialThread: mainThread,
+    initialCreationProject: "proj-agy",
+    initialCreationBackend: "codex",
+    initialCreationInstanceId: "codex:local",
+    randomEpoch: "epoch-r2",
+    activeBackendFn: vs => (vs.creating ? vs.creationBackend : mainThread?.backend || "codex"),
+    activeInstanceIdFn: vs => (vs.creating ? vs.creationInstanceId : mainThread?.instanceId || "codex:local"),
+    sessionInstanceEnabled: id => (id === "antigravity:local" ? state.agyEnabled : true),
+    threadInstanceConfirmed: () => true,
+    api: pendingCatalogRequests(apiCalls),
+  });
+  bindMainThreadProperty(
+    h.viewState,
+    () => mainThread,
+    v => {
+      mainThread = v;
+    },
+  );
+  return { h, store, apiCalls, state };
+}
 
-  async function buildR2Ctx() {
-    const h = await createSkillCatalogTestHarness({
-      session,
-      sidebar: sidebarData,
-      store,
-      online: true,
-      initialSelectedId: "t-same-1",
-      initialCreating: false,
-      initialThread: mainThread,
-      initialCreationProject: "proj-agy",
-      initialCreationBackend: "codex",
-      initialCreationInstanceId: "codex:local",
-      randomEpoch: "epoch-r2",
-      activeBackendFn: vs => (vs.creating ? vs.creationBackend : mainThread?.backend || "codex"),
-      activeInstanceIdFn: vs => (vs.creating ? vs.creationInstanceId : mainThread?.instanceId || "codex:local"),
-      sessionInstanceEnabled: id => (id === "antigravity:local" ? agyEnabled : true),
-      threadInstanceConfirmed: () => true,
-      api: pendingCatalogRequests(apiCalls),
-    });
-    bindMainThreadProperty(
-      h.viewState,
-      () => mainThread,
-      v => {
-        mainThread = v;
-      },
-    );
-    return h;
-  }
-
-  // 1) Bug R2-1 路径 A：主面板与侧边面板复用同目录在途请求，主面板切往另一项目不得误杀侧边共享请求
-  const h = await buildR2Ctx();
+test("Skill 缓存：换项目保留侧边共享请求，强刷替换后跟随新目录并移除旧全局项", async () => {
+  const { h, store, apiCalls } = await createSharedRequestCatalog();
   const mainLoad = h.skillsMod.loadSkillChoices("thread:t-same-1", { threadId: "t-same-1" });
   await new Promise(setImmediate);
   assert.equal(apiCalls.length, 1);
@@ -5216,14 +5246,16 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
     ["global-keep"],
     "强刷/失效后已删除的旧全局 Skill 不得僵尸残留",
   );
+});
 
-  // 4) Bug R2-4：请求以 context: 键发起期间 cwd 补齐，失败后退避必须同步落到最新 cwd: 键
+test("Skill 缓存：请求中途补齐目录，失败时退避落在最新目录键", async () => {
+  const { h, apiCalls } = await createSharedRequestCatalog();
   h.viewState.selectedId = "t-late-cwd";
-  mainThread = { id: "t-late-cwd", backend: "codex", cwd: "" };
+  h.viewState.thread = { id: "t-late-cwd", backend: "codex", cwd: "" };
   const lateFail = h.skillsMod.loadSkillChoices("thread:t-late-cwd", { threadId: "t-late-cwd" });
   await new Promise(setImmediate);
   const lateCallIdx = apiCalls.length - 1;
-  mainThread.cwd = "E:/repo-late";
+  h.viewState.thread.cwd = "E:/repo-late";
   apiCalls[lateCallIdx].deferred.reject(new Error("read failed"));
   await assert.rejects(lateFail, /read failed/);
   const lateCwdKey = h.skillCatalogMod.skillScopeKey("thread:t-late-cwd");
@@ -5233,18 +5265,20 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   h.skillsMod.syncBackendSkills({ syncFromComposer: true });
   await flushMicrotasks(32);
   assert.equal(apiCalls.length, callsBeforeLateSync, "最新 cwd 键退避生效，后台 syncBackendSkills 不得立即重发");
+});
 
-  // 5) Bug R2-5：ensureAntigravityCommandCatalog 尊重停用/隐藏门禁，且对缺 fork 的旧缓存先应用再后台强刷补齐
+test("Skill 缓存：停用的 Antigravity 不探测，启用后旧目录后台补齐分支能力", async () => {
+  const { h, apiCalls, state } = await createSharedRequestCatalog();
   h.viewState.creating = true;
   h.viewState.selectedId = null;
   h.viewState.creationBackend = "antigravity";
   h.viewState.creationInstanceId = "antigravity:local";
   h.syncCreationState();
-  agyEnabled = false;
+  state.agyEnabled = false;
   const callsBeforeDisabled = apiCalls.length;
   h.skillsMod.ensureAntigravityCommandCatalog();
   assert.equal(apiCalls.length, callsBeforeDisabled, "停用的 Antigravity 实例不得由 ensureAntigravityCommandCatalog 触发探测");
-  agyEnabled = true;
+  state.agyEnabled = true;
   const agyScope = "antigravity:antigravity:local:project:proj-agy";
   const agyKey = h.skillCatalogMod.skillScopeKey(agyScope);
   h.skillCatalogMod.skillCatalogs.set(agyKey, {
@@ -5287,8 +5321,9 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
     nativeCapabilities: { goal: true, fork: true, compact: true },
   });
   await new Promise(setImmediate);
+});
 
-  // 6) Bug R2-2：错误态菜单在被动 reason:"passive" 重绘时不被擦除/关闭，且 closeSessionSkillMenu 重置状态并清理 dataset.state
+test("Skill 菜单：被动重绘保留读取错误，关闭后清空", async () => {
   const mh = await createClaudeSlashMenuHarness();
   mh.prompt.value = "/rev";
   mh.prompt.selectionStart = mh.prompt.selectionEnd = 4;
@@ -5303,7 +5338,7 @@ test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、
   assert.equal(mh.menu.dataset.state, undefined, "关闭菜单后必须清理 dataset.state");
 });
 
-test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY旧服务端缺fork不反复强刷、错误态方向键保留错误与主面板实例摘要对齐", async () => {
+async function createReplacementCatalog() {
   const store = new Map();
   const apiCalls = [];
   const session = { device: { id: "dev-r3", createdAtMs: 1700000000000 }, readOnly: false };
@@ -5332,8 +5367,11 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
     activeInstanceIdFn: vs => (vs.creating ? vs.creationInstanceId : "codex:local"),
     api: pendingCatalogRequests(apiCalls),
   });
+  return { h, apiCalls };
+}
 
-  // 1) Bug R3-2: 主面板 reqA 被侧边面板复用后，再被主面板 force:true 替换为 reqB，reqB 须继承 paneScope，主面板切往他处不得误杀 reqB
+test("Skill 缓存：主面板强刷继承侧边共享标记，切换时不误中止替代请求", async () => {
+  const { h, apiCalls } = await createReplacementCatalog();
   const mainA = h.skillsMod.loadSkillChoices("thread:r3-same-1", { threadId: "r3-same-1" });
   await new Promise(setImmediate);
   const sideFollow = h.skillsMod.loadPaneSkillChoices("thread:r3-same-2", { threadId: "r3-same-2" });
@@ -5359,8 +5397,10 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
   });
   const [sideResult] = await Promise.all([sideFollow, mainA, mainForceB, mainOther]);
   assert.equal(sideResult?.data?.[0]?.name, "shared-ok");
+});
 
-  // 2) Bug R3-3: Antigravity 旧服务端成功返回但仍不含 fork 字段时，记录 forkProbed:true，后续点击 + 或切会话不再反复强刷
+test("Skill 缓存：Antigravity 旧服务端缺少分支字段时不反复强刷", async () => {
+  const { h, apiCalls } = await createReplacementCatalog();
   h.viewState.creating = true;
   h.viewState.selectedId = null;
   h.viewState.creationBackend = "antigravity";
@@ -5412,8 +5452,9 @@ test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY�
   h.skillsMod.ensureAntigravityCommandCatalog();
   await new Promise(setImmediate);
   assert.equal(apiCalls.length, beforeProbe + 1, "已探测过的旧服务端响应标记 forkProbed:true，不得每次点击 + 反复强刷");
+});
 
-  // 3) Bug R3-4: 错误态菜单按方向键切换底部内置命令高亮时由显式状态机保留顶部错误提示，关闭后重置并清理 dataset.state
+test("Skill 菜单：方向键切换底部高亮时保留顶部错误提示", async () => {
   const mh = await createClaudeSlashMenuHarness();
   const optionNodes = () => mh.menu.querySelectorAll(".skill-option");
   const selectedOptionIndex = () => optionNodes().findIndex(n => n.getAttribute("aria-selected") === "true");

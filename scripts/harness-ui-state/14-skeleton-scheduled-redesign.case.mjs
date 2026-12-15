@@ -169,7 +169,7 @@ function createFakeButton(text, label, action, className = "", doc = null) {
 }
 
 function createMockDocument() {
-  const doc = createTestDocument(FakeDomNode, {}, eventHandlers());
+  const doc = createTestDocument(FakeDomNode, eventHandlers());
   doc.activeElement = null;
   return doc;
 }
@@ -929,7 +929,7 @@ function createChangesViewsMocks14(doc, { withChannels = false } = {}) {
   };
 }
 
-async function verifySettingsPagesSkeletonsAndButtonLoading14() {
+async function withSettingsPage(verify) {
   const doc = createMockDocument();
   const { element: el, button: btn } = createDomHelpers(doc);
   const loadingCalls = [];
@@ -1041,142 +1041,18 @@ async function verifySettingsPagesSkeletonsAndButtonLoading14() {
         },
       });
 
-      // (a) instance-api-settings.js：首读纯骨架、双预留错误位、无冗余“正在读取当前实例 API 设置…”
-      const apiMod = await loader.importModule("features/settings/instance-api-settings.js");
-      const apiHost = el("div");
-      doc.body.append(apiHost);
-      const apiView = apiMod.mountInstanceApiSettings({
-        container: apiHost,
-        instanceId: "codex:local",
-        instanceLabel: "Codex",
-        backend: "codex",
+      // 每次挂载都提供已读取的共享设置，不能依赖另一个页面先完成初始化。
+      const { sharedSettingsState } = await loader.importModule("features/settings/shared-state.js");
+      Object.assign(sharedSettingsState, { ready: true, revision: 1, epoch: "e1", settings: sharedSettings });
+      await verify({
+        loader,
+        doc,
+        el,
+        loadingCalls,
+        instRecord,
+        finishRemoteSave: value => resolveRemoteSave(value),
+        finishPromptRead: value => resolvePromptOptRead(value),
       });
-      await new Promise(resolve => setImmediate(resolve));
-      assert.ok(apiHost.querySelector(".instance-api-skeleton-form"), "API 设置首读须渲染 .instance-api-skeleton-form");
-      const reservedErrors = apiHost.querySelectorAll(".instance-api-field-error").filter(n => n.classList.contains("is-reserved"));
-      assert.ok(reservedErrors.length >= 2, `表单与骨架均须预留 .instance-api-field-error.is-reserved，实际 ${reservedErrors.length}`);
-      assert.equal(apiHost.textContent.includes("正在读取当前实例 API 设置…"), false, "首读骨架期间不得重复显示“正在读取当前实例 API 设置…”");
-      apiView?.dispose?.();
-
-      // (b) conversation-naming.js：保存期间调用 setButtonLoading(save, true)
-      const [sharedStateMod, namingMod] = await Promise.all([
-        loader.importModule("features/settings/shared-state.js"),
-        loader.importModule("features/settings/conversation-naming.js"),
-      ]);
-      Object.assign(sharedStateMod.sharedSettingsState, {
-        ready: true,
-        revision: 1,
-        epoch: "e1",
-        settings: structuredClone(sharedSettings),
-      });
-      const namingHost = el("div");
-      namingHost.isConnected = true;
-      doc.body.append(namingHost);
-      const namingView = namingMod.mountConversationNaming(namingHost);
-      await namingView.show?.();
-      await new Promise(resolve => setImmediate(resolve));
-      const lenInput = namingHost.querySelectorAll("input").find(i => i.type === "number" || i.getAttribute("inputmode") === "numeric");
-      if (lenInput) {
-        lenInput.value = "32";
-        lenInput.oninput?.();
-      }
-      const namingSaveBtn = namingHost.querySelectorAll("button").find(b => b.textContent.trim() === "保存");
-      loadingCalls.length = 0;
-      const namingSaveP = namingSaveBtn?.onclick?.();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(
-        loadingCalls.some(c => c.btn === namingSaveBtn && c.loading === true),
-        true,
-        "conversation-naming.js 保存中须调用 setButtonLoading(save, true)",
-      );
-      await namingSaveP;
-      namingView?.dispose?.();
-
-      // (c) remote-settings.js：保存全局指令期间调用 setButtonLoading(save, true)
-      const remoteMod = await loader.importModule("features/settings/remote-settings.js");
-      const remoteDialog = el("div");
-      remoteDialog.isConnected = true;
-      const instSel = el("select");
-      instSel.id = "instruction-instance";
-      const pathNode = el("span");
-      pathNode.id = "instruction-path";
-      const contentInput = el("textarea");
-      contentInput.id = "instruction-content";
-      const skelNode = el("div");
-      skelNode.id = "instruction-skeleton";
-      const statusNode = el("p", "", "默认说明");
-      statusNode.id = "instruction-status";
-      const remoteSaveBtn = el("button", "", "保存");
-      remoteSaveBtn.id = "instruction-save";
-      const remoteReloadBtn = el("button", "", "重新读取");
-      remoteReloadBtn.id = "instruction-reload";
-      remoteDialog.append(instSel, pathNode, contentInput, skelNode, statusNode, remoteSaveBtn, remoteReloadBtn);
-      doc.body.append(remoteDialog);
-      const remoteView = remoteMod.mountRemoteSettings(remoteDialog, {
-        loadInstances: async () => ({
-          environments: [{ id: "local", user: "u", executables: { codex: "codex" } }],
-          instances: [instRecord],
-        }),
-        preferredInstance: () => "codex:local",
-      });
-      await remoteView.show("instructions");
-      contentInput.value = "updated instruction";
-      contentInput.oninput?.();
-      loadingCalls.length = 0;
-      const remoteSaveP = remoteSaveBtn.onclick?.();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(
-        loadingCalls.some(c => c.btn === remoteSaveBtn && c.loading === true),
-        true,
-        "remote-settings.js 保存中须调用 setButtonLoading(save, true)",
-      );
-      resolveRemoteSave?.({
-        ok: true,
-        instanceId: "codex:local",
-        content: "updated instruction",
-        lineEnding: "\n",
-        revision: "r2",
-      });
-      await remoteSaveP;
-      remoteView?.dispose?.();
-
-      // (d) prompt-optimization.js：首读骨架 .prompt-optimization-settings-skeleton 与保存期 setButtonLoading(save, true)
-      const poMod = await loader.importModule("features/composer/prompt-optimization.js");
-      const poOpenP = poMod.openPromptOptimizationSettings();
-      await new Promise(resolve => setImmediate(resolve));
-      const poDialog = doc.body.querySelector("dialog");
-      assert.ok(poDialog?.querySelector(".prompt-optimization-settings-skeleton"), "提示词优化弹窗首读须渲染 .prompt-optimization-settings-skeleton");
-      resolvePromptOptRead?.({
-        ok: true,
-        styles: [{ id: "concise", label: "精简", defaultPrompt: "精简提示" }],
-        defaults: {
-          instanceId: "codex:local",
-          model: "gpt-5",
-          reasoningEffort: "medium",
-          style: "concise",
-          includeRecentContext: true,
-          prompts: { concise: "精简提示", structured: "结构化", coding: "编程" },
-        },
-      });
-      await poOpenP;
-      await new Promise(resolve => setImmediate(resolve));
-      const poArea = poDialog.querySelector("textarea");
-      if (poArea) {
-        poArea.value = "修改后的模板";
-        poArea.oninput?.();
-        poArea.dispatchEvent?.({ type: "input" });
-      }
-      const poSaveBtn = poDialog.querySelectorAll("button").find(b => b.textContent.includes("保存"));
-      loadingCalls.length = 0;
-      const poSaveP = poSaveBtn?.onclick?.();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(
-        loadingCalls.some(c => c.btn === poSaveBtn && c.loading === true),
-        true,
-        "prompt-optimization.js 保存中须调用 setButtonLoading(save, true)",
-      );
-      await poSaveP;
-      poDialog?.close?.();
     },
     { globals: createWindowGlobals(doc) },
   );
@@ -1253,7 +1129,7 @@ async function verifyChangesViewsDetailSkeleton14() {
   );
 }
 
-test("权限页、定时任务、文件/变更、指令、远程会话与提示词优化弹窗加载防挤压与纯骨架契约", async () => {
+test("加载态：各页面骨架样式与空间预留", async () => {
   // 1) 权限页运行时：冷启动纯骨架且底栏不重复显示“正在读取实例权限…”；保存期按钮保持“保存”宽度 + aria-busy
   let resolveRead;
   let resolveSave;
@@ -1300,24 +1176,158 @@ test("权限页、定时任务、文件/变更、指令、远程会话与提示�
   assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "display", "flex"), true);
   assert.equal(sheet.hasDeclaration(".session-files-meta-bar", "align-items", "center"), true);
   assert.equal(sheet.hasDeclaration(".instruction-skeleton-overlay", "position", "absolute"), true);
-
-  // 2.1 recovery-store.js: readCacheKinds 须登记 "instance-settings" 持久缓存类型
-  {
-    const { createReadCache } = await import("../../assets/harness/recovery-store.js");
-    const rc = createReadCache({ indexedDB: null });
-    await assert.rejects(() => rc.list("scope-a", "unknown-kind"), /缓存类型无效/);
-    await assert.rejects(() => rc.list("scope-a", "instance-settings"), /所属授权已变化/, "instance-settings 须通过 readCacheKinds 校验");
-  }
-
-  // 2.2 instance-api-settings.js + conversation-naming.js + remote-settings.js + prompt-optimization.js 运行时骨架与按钮锁宽 Loading
-  await verifySettingsPagesSkeletonsAndButtonLoading14();
-
-  // 2.3 appearance/dialog.js: .instruction-editor-wrap 须包含 #instruction-skeleton 与 #instruction-content
-  await verifySettingsDialogInstructionSkeleton14();
-
-  // 2.4 changes-views.js 运行时纯骨架校验
-  await verifyChangesViewsDetailSkeleton14();
 });
+
+test("读取缓存：实例设置种类可识别，仍校验授权", async () => {
+  const { createReadCache } = await import("../../assets/harness/recovery-store.js");
+  const rc = createReadCache({ indexedDB: null });
+  await assert.rejects(() => rc.list("scope-a", "unknown-kind"), /缓存类型无效/);
+  await assert.rejects(() => rc.list("scope-a", "instance-settings"), /所属授权已变化/, "instance-settings 须通过 readCacheKinds 校验");
+});
+
+test("加载态：实例 API 设置首读骨架和预留错误位", async () => {
+  await withSettingsPage(async ({ loader, doc, el }) => {
+    const apiMod = await loader.importModule("features/settings/instance-api-settings.js");
+    const apiHost = el("div");
+    doc.body.append(apiHost);
+    const apiView = apiMod.mountInstanceApiSettings({
+      container: apiHost,
+      instanceId: "codex:local",
+      instanceLabel: "Codex",
+      backend: "codex",
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(apiHost.querySelector(".instance-api-skeleton-form"), "API 设置首读须渲染 .instance-api-skeleton-form");
+    const reservedErrors = apiHost.querySelectorAll(".instance-api-field-error").filter(n => n.classList.contains("is-reserved"));
+    assert.ok(reservedErrors.length >= 2, `表单与骨架均须预留 .instance-api-field-error.is-reserved，实际 ${reservedErrors.length}`);
+    assert.equal(apiHost.textContent.includes("正在读取当前实例 API 设置…"), false, "首读骨架期间不得重复显示“正在读取当前实例 API 设置…”");
+    apiView?.dispose?.();
+  });
+});
+
+test("加载态：会话命名保存时锁定按钮宽度", async () => {
+  await withSettingsPage(async ({ loader, doc, el, loadingCalls }) => {
+    const namingMod = await loader.importModule("features/settings/conversation-naming.js");
+    const namingHost = el("div");
+    namingHost.isConnected = true;
+    doc.body.append(namingHost);
+    const namingView = namingMod.mountConversationNaming(namingHost);
+    await namingView.show?.();
+    await new Promise(resolve => setImmediate(resolve));
+    const lenInput = namingHost.querySelectorAll("input").find(i => i.type === "number" || i.getAttribute("inputmode") === "numeric");
+    if (lenInput) {
+      lenInput.value = "32";
+      lenInput.oninput?.();
+    }
+    const namingSaveBtn = namingHost.querySelectorAll("button").find(b => b.textContent.trim() === "保存");
+    loadingCalls.length = 0;
+    const namingSaveP = namingSaveBtn?.onclick?.();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(
+      loadingCalls.some(c => c.btn === namingSaveBtn && c.loading === true),
+      true,
+      "conversation-naming.js 保存中须调用 setButtonLoading(save, true)",
+    );
+    await namingSaveP;
+    namingView?.dispose?.();
+  });
+});
+
+test("加载态：全局指令保存时锁定按钮宽度", async () => {
+  await withSettingsPage(async ({ loader, doc, el, instRecord, loadingCalls, finishRemoteSave }) => {
+    const remoteMod = await loader.importModule("features/settings/remote-settings.js");
+    const remoteDialog = el("div");
+    remoteDialog.isConnected = true;
+    const instSel = el("select");
+    instSel.id = "instruction-instance";
+    const pathNode = el("span");
+    pathNode.id = "instruction-path";
+    const contentInput = el("textarea");
+    contentInput.id = "instruction-content";
+    const skelNode = el("div");
+    skelNode.id = "instruction-skeleton";
+    const statusNode = el("p", "", "默认说明");
+    statusNode.id = "instruction-status";
+    const remoteSaveBtn = el("button", "", "保存");
+    remoteSaveBtn.id = "instruction-save";
+    const remoteReloadBtn = el("button", "", "重新读取");
+    remoteReloadBtn.id = "instruction-reload";
+    remoteDialog.append(instSel, pathNode, contentInput, skelNode, statusNode, remoteSaveBtn, remoteReloadBtn);
+    doc.body.append(remoteDialog);
+    const remoteView = remoteMod.mountRemoteSettings(remoteDialog, {
+      loadInstances: async () => ({
+        environments: [{ id: "local", user: "u", executables: { codex: "codex" } }],
+        instances: [instRecord],
+      }),
+      preferredInstance: () => "codex:local",
+    });
+    await remoteView.show("instructions");
+    contentInput.value = "updated instruction";
+    contentInput.oninput?.();
+    loadingCalls.length = 0;
+    const remoteSaveP = remoteSaveBtn.onclick?.();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(
+      loadingCalls.some(c => c.btn === remoteSaveBtn && c.loading === true),
+      true,
+      "remote-settings.js 保存中须调用 setButtonLoading(save, true)",
+    );
+    finishRemoteSave({
+      ok: true,
+      instanceId: "codex:local",
+      content: "updated instruction",
+      lineEnding: "\n",
+      revision: "r2",
+    });
+    await remoteSaveP;
+    remoteView?.dispose?.();
+  });
+});
+
+test("加载态：提示词优化首读骨架和保存按钮", async () => {
+  await withSettingsPage(async ({ loader, doc, loadingCalls, finishPromptRead }) => {
+    const poMod = await loader.importModule("features/composer/prompt-optimization.js");
+    const poOpenP = poMod.openPromptOptimizationSettings();
+    await new Promise(resolve => setImmediate(resolve));
+    const poDialog = doc.body.querySelector("dialog");
+    assert.ok(poDialog?.querySelector(".prompt-optimization-settings-skeleton"), "提示词优化弹窗首读须渲染 .prompt-optimization-settings-skeleton");
+    finishPromptRead({
+      ok: true,
+      styles: [{ id: "concise", label: "精简", defaultPrompt: "精简提示" }],
+      defaults: {
+        instanceId: "codex:local",
+        model: "gpt-5",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: true,
+        prompts: { concise: "精简提示", structured: "结构化", coding: "编程" },
+      },
+    });
+    await poOpenP;
+    await new Promise(resolve => setImmediate(resolve));
+    const poArea = poDialog.querySelector("textarea");
+    if (poArea) {
+      poArea.value = "修改后的模板";
+      poArea.oninput?.();
+      poArea.dispatchEvent?.({ type: "input" });
+    }
+    const poSaveBtn = poDialog.querySelectorAll("button").find(b => b.textContent.includes("保存"));
+    assert.ok(poSaveBtn && !poSaveBtn.disabled, "读到共享设置并编辑模板后应可保存");
+    loadingCalls.length = 0;
+    const poSaveP = poSaveBtn.onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(
+      loadingCalls.some(c => c.btn === poSaveBtn && c.loading === true),
+      true,
+      "prompt-optimization.js 保存中须调用 setButtonLoading(save, true)",
+    );
+    await poSaveP;
+    poDialog?.close?.();
+  });
+});
+
+test("加载态：指令编辑区骨架和正文", verifySettingsDialogInstructionSkeleton14);
+test("加载态：变更详情显示纯骨架", verifyChangesViewsDetailSkeleton14);
 
 function createQueueAreaMocks14({ doc, mainState, root = null, extraPlain = [], overrides = {} }) {
   const { element, button } = createDomHelpers(doc);
@@ -2210,10 +2220,9 @@ function createPromptOptimizationMocks14({ optDoc, el, btn, optPromptNode, optBt
   );
 }
 
-async function verifyPromptOptimizationDialogLifecycle14() {
-  let optSettingsCall = 0;
-  let resolveOpt1;
-  let rejectOpt2;
+async function withOptimizationDialog(verify, { deferRead = true } = {}) {
+  const firstRead = deferred();
+  let pendingRead = deferRead;
   const optModelCalls = [];
   const optSharedSaves = [];
   const optSharedListeners = new Set();
@@ -2252,15 +2261,10 @@ async function verifyPromptOptimizationDialogLifecycle14() {
   const api = (path, body) => {
     if (path === "/api/settings/prompt-optimization") {
       assert.equal(body, undefined, "提示词优化默认模板端点必须走 GET 只读请求");
-      optSettingsCall += 1;
-      if (optSettingsCall === 1)
-        return new Promise(resolve => {
-          resolveOpt1 = resolve;
-        });
-      if (optSettingsCall === 2)
-        return new Promise((_res, reject) => {
-          rejectOpt2 = reject;
-        });
+      if (pendingRead) {
+        pendingRead = false;
+        return firstRead.promise;
+      }
       return Promise.resolve({
         ok: true,
         defaults: {
@@ -2402,141 +2406,19 @@ async function verifyPromptOptimizationDialogLifecycle14() {
         renderPendingArea: noop,
         loadScheduledMessages: asyncNoop,
       });
-
-      const open1 = promptOptMod.openPromptOptimizationSettings();
-      const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
-      assert.ok(dialog1, "弹窗应挂载到 body");
-      assert.equal(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), null, "弹窗头部不再展示旧版供应商副标题");
-      const skel1 = dialog1.querySelector(".prompt-optimization-settings-skeleton");
-      assert.ok(skel1, "首读期间应渲染完整骨架");
-      const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
-      assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
-      for (const ctrl of skelCtrls) assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
-      resolveOpt1({
-        ok: true,
-        defaults: {
-          instanceId: "codex:local",
-          model: "",
-          reasoningEffort: "medium",
-          style: "concise",
-          includeRecentContext: false,
-          prompts: { ...optDefaultPrompts },
-        },
+      await verify({
+        sendCtrl,
+        promptOptMod,
+        optDoc,
+        optPromptNode,
+        optSession,
+        firstRead,
+        optDefaultPrompts,
+        optModelCalls,
+        optSharedSaves,
+        optSharedState,
+        optSharedListeners,
       });
-      await open1;
-      assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
-      const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
-      const modelSel = dialog1.querySelector("#prompt-optimization-model");
-      const effortSel = dialog1.querySelector("#prompt-optimization-effort");
-      assert.ok(instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"), "真实表单 4 个 Select 与提示词输入框必须成功渲染");
-      assert.equal(instanceSel.value, "codex:local", "默认选中本机 Codex 实例");
-      assert.deepEqual(
-        instanceSel.selectOptions.map(o => o.value),
-        ["codex:local", "claude:wsl:test"],
-        "实例下拉仅开放 Codex 与 Claude，彻底排除 Antigravity",
-      );
-      assert.equal(modelSel.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
-      assert.ok(dialog1.querySelector(".prompt-optimization-context-row"), "最近一轮上下文应使用非交互 div 跨行容器");
-      assert.equal(dialog1.querySelector("label.prompt-optimization-context"), null, "不应再使用整行 label 包裹开关避免误触");
-      // 切换至 Claude 实例：自动联动拉取 Claude 模型目录并更新支持 Max 思考深度
-      instanceSel.value = "claude:wsl:test";
-      instanceSel.onchange();
-      await nextTick();
-      assert.equal(optModelCalls.at(-1)?.instanceId, "claude:wsl:test");
-      assert.equal(modelSel.value, "claude-sonnet-4-6");
-      assert.ok(
-        effortSel.selectOptions.some(o => o.value === "max"),
-        "切到 Claude 模型后思考深度应支持 Max",
-      );
-      // 点击保存：应经 saveSharedSettings 提交 promptOptimization 差异 patch 并携带打开时的 revision
-      const saveOptBtn = [...dialog1.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
-      assert.ok(saveOptBtn && !saveOptBtn.disabled, "选好实例与模型后保存按钮应可用");
-      saveOptBtn.click();
-      await nextTick();
-      assert.equal(optSharedSaves.length, 1, "保存应经统一 saveSharedSettings 写入");
-      assert.equal(optSharedSaves[0].options.expectedRevision, 3);
-      assert.equal(optSharedSaves[0].patch.promptOptimization.instanceId, "claude:wsl:test");
-      assert.equal(optSharedSaves[0].patch.promptOptimization.model, "claude-sonnet-4-6");
-      assert.equal(optSharedListeners.size, 0, "关闭弹窗后必须取消共享设置订阅");
-
-      // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
-      const open2 = promptOptMod.openPromptOptimizationSettings();
-      const dialog2 = optDoc.body.querySelector("#prompt-optimization-settings");
-      rejectOpt2(new Error("后端超时"));
-      await open2;
-      const errBlock = dialog2.querySelector(".ui-state-block");
-      assert.ok(errBlock, "首读失败时 body 不得清空塌陷，应展示紧凑错误状态块");
-      const retryOptBtn = errBlock.querySelector("button");
-      assert.ok(retryOptBtn, "错误状态块应提供重试按钮");
-      retryOptBtn.click();
-      await nextTick();
-      assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
-      // 多端同步回归（第 1 轮审查修复）：本端未编辑时收到远端更新，必须真正重绘 Select 标签与提示词标题
-      optSharedState.settings.promptOptimization = {
-        ...optSharedState.settings.promptOptimization,
-        model: "custom-remote-model",
-        style: "coding",
-        prompts: { concise: "c", structured: "s", coding: "远端编程模板" },
-      };
-      optSharedState.revision += 1;
-      for (const fn of optSharedListeners) fn({ preferences: true });
-      await nextTick();
-      const styleBtn2 = dialog2.querySelector("#prompt-optimization-style");
-      const modelBtn2 = dialog2.querySelector("#prompt-optimization-model");
-      const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
-      assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
-      assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
-      assert.equal(modelBtn2.querySelector(".select-label")?.textContent, "custom-remote-model", "远端自定义模型必须补入选项并重绘 Select 按钮");
-      assert.equal(dialog2.querySelector("textarea")?.value, "远端编程模板");
-
-      // 409 多端冲突与「重新读取」真流程回归（第 2 轮审查修复）：
-      const ta2 = dialog2.querySelector("textarea");
-      ta2.value = "本地未保存草稿";
-      ta2.oninput();
-      optSharedState.settings.promptOptimization = {
-        ...optSharedState.settings.promptOptimization,
-        prompts: { concise: "c", structured: "s", coding: "另一端最新模板" },
-      };
-      optSharedState.revision += 1;
-      for (const fn of optSharedListeners) fn({ preferences: true });
-      const reloadBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
-      assert.ok(reloadBtn2 && reloadBtn2.hidden === false, "有未保存草稿时远端更新必须展示「重新读取」按钮");
-      assert.equal(ta2.value, "本地未保存草稿", "有未保存草稿时不得自动覆盖本地编辑内容");
-
-      // 触发真实「重新读取」：自动确认 confirmAction 对话框后，校验 coding 模板完整载入而非被置空
-      reloadBtn2.click();
-      await nextTick();
-      const confirmDlg = [...optDoc.body.children].find(node => node.id !== "prompt-optimization-settings");
-      const confirmOk = confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
-      assert.ok(confirmOk, "存在未保存改动点击重新读取时必须弹出确认对话框");
-      confirmOk.click();
-      await nextTick();
-      await nextTick();
-      assert.equal(dialog2.querySelector("textarea")?.value, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
-
-      // 运行期切换只读模式：禁用「保存」与「恢复默认」，切回可写后自动清除只读提示
-      optSession.readOnly = true;
-      for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
-      const saveBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
-      const resetBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("恢复默认"));
-      assert.equal(saveBtn2.disabled, true, "运行期切为只读后保存按钮必须禁用");
-      assert.equal(resetBtn2.disabled, true, "运行期切为只读后恢复默认按钮必须禁用");
-      assert.match(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", /只读/);
-      optSession.readOnly = false;
-      for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
-      assert.equal(resetBtn2.disabled, false, "切回可写后恢复默认按钮应恢复可用");
-      assert.equal(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", "", "切回可写后必须清除只读错误文案");
-      dialog2.close();
-
-      // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
-      await sendCtrl.activateOptimization();
-      await nextTick();
-      await nextTick();
-      const autoDialog = optDoc.body.querySelector("#prompt-optimization-settings");
-      assert.ok(autoDialog, "首次未选模型点击优化时应直接自动打开提示词优化设置弹窗");
-      assert.match(autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "", /请先选择提示词优化的会话实例和模型/);
-      assert.equal(optPromptNode.value, "帮我优化一下草稿", "自动弹出设置框期间不得修改原输入草稿");
-      autoDialog.close();
     },
     {
       globals: {
@@ -2548,7 +2430,7 @@ async function verifyPromptOptimizationDialogLifecycle14() {
   );
 }
 
-test("审查回归（运行时）：ui/button 静态图文防丢字、权限 aria-label、指令早退清 reading 与提示词优化弹窗完整生命周期", async () => {
+test("加载态：按钮保留图文与权限页无障碍说明", async () => {
   // 1) ui/button.js：静态图文混排按钮进出 Loading 保留纯文本且不丢图标；setButtonLabel 保留 spinnerNode；常规同步不覆写 aria-label
   {
     const btnDoc = createMockDocument();
@@ -2591,12 +2473,158 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
     const permReload = findInPerm(n => n.textContent === "重新读取");
     assert.equal(permReload.disabled, true, "无可用实例时权限页「重新读取」必须禁用");
   }
+});
 
-  // 3) remote-settings.js：读取冷实例 B 中途切回新鲜缓存实例 A 清空 reading 不死转圈；切至不可用实例 C 隐藏骨架
-  await verifyInstructionEarlyReturnAndSkeleton14();
+test("指令页：切回新鲜缓存或不可用实例时清除读取态", verifyInstructionEarlyReturnAndSkeleton14);
 
-  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：仅开放 Codex/Claude 实例、4 个 240px Select 骨架、实例联动模型、经 shared_settings 保存与未选模型自动弹窗
-  await verifyPromptOptimizationDialogLifecycle14();
+test("提示词优化弹窗：加载骨架、切换实例和按打开时的版本保存", async () => {
+  await withOptimizationDialog(async ({ promptOptMod, optDoc, firstRead, optDefaultPrompts, optModelCalls, optSharedSaves, optSharedListeners }) => {
+    const open1 = promptOptMod.openPromptOptimizationSettings();
+    const dialog1 = optDoc.body.querySelector("#prompt-optimization-settings");
+    assert.ok(dialog1, "弹窗应挂载到 body");
+    assert.equal(dialog1.querySelector(".prompt-optimization-settings-header")?.querySelector("small"), null, "弹窗头部不再展示旧版供应商副标题");
+    const skel1 = dialog1.querySelector(".prompt-optimization-settings-skeleton");
+    assert.ok(skel1, "首读期间应渲染完整骨架");
+    const skelCtrls = skel1.querySelectorAll(".ui-skel--ctrl");
+    assert.equal(skelCtrls.length, 4, "首读骨架应渲染 4 个 Select 控件占位（会话实例/模型/思考深度/优化风格）");
+    for (const ctrl of skelCtrls) assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
+    firstRead.resolve({
+      ok: true,
+      defaults: {
+        instanceId: "codex:local",
+        model: "",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { ...optDefaultPrompts },
+      },
+    });
+    await open1;
+    assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
+    const instanceSel = dialog1.querySelector("#prompt-optimization-instance");
+    const modelSel = dialog1.querySelector("#prompt-optimization-model");
+    const effortSel = dialog1.querySelector("#prompt-optimization-effort");
+    assert.ok(instanceSel && modelSel && effortSel && dialog1.querySelector("textarea"), "真实表单 4 个 Select 与提示词输入框必须成功渲染");
+    assert.equal(instanceSel.value, "codex:local", "默认选中本机 Codex 实例");
+    assert.deepEqual(
+      instanceSel.selectOptions.map(o => o.value),
+      ["codex:local", "claude:wsl:test"],
+      "实例下拉仅开放 Codex 与 Claude，彻底排除 Antigravity",
+    );
+    assert.equal(modelSel.value, "gpt-6-luna", "加载 Codex 目录后应默认预选该实例默认模型");
+    assert.ok(dialog1.querySelector(".prompt-optimization-context-row"), "最近一轮上下文应使用非交互 div 跨行容器");
+    assert.equal(dialog1.querySelector("label.prompt-optimization-context"), null, "不应再使用整行 label 包裹开关避免误触");
+    // 切换至 Claude 实例：自动联动拉取 Claude 模型目录并更新支持 Max 思考深度
+    instanceSel.value = "claude:wsl:test";
+    instanceSel.onchange();
+    await nextTick();
+    assert.equal(optModelCalls.at(-1)?.instanceId, "claude:wsl:test");
+    assert.equal(modelSel.value, "claude-sonnet-4-6");
+    assert.ok(
+      effortSel.selectOptions.some(o => o.value === "max"),
+      "切到 Claude 模型后思考深度应支持 Max",
+    );
+    // 点击保存：应经 saveSharedSettings 提交 promptOptimization 差异 patch 并携带打开时的 revision
+    const saveOptBtn = [...dialog1.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+    assert.ok(saveOptBtn && !saveOptBtn.disabled, "选好实例与模型后保存按钮应可用");
+    saveOptBtn.click();
+    await nextTick();
+    assert.equal(optSharedSaves.length, 1, "保存应经统一 saveSharedSettings 写入");
+    assert.equal(optSharedSaves[0].options.expectedRevision, 3);
+    assert.equal(optSharedSaves[0].patch.promptOptimization.instanceId, "claude:wsl:test");
+    assert.equal(optSharedSaves[0].patch.promptOptimization.model, "claude-sonnet-4-6");
+    assert.equal(optSharedListeners.size, 0, "关闭弹窗后必须取消共享设置订阅");
+  });
+});
+
+test("提示词优化弹窗：首读失败重试、跨端冲突重读与只读切换", async () => {
+  await withOptimizationDialog(async ({ promptOptMod, optDoc, firstRead, optSharedState, optSharedListeners, optSession }) => {
+    // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
+    const open2 = promptOptMod.openPromptOptimizationSettings();
+    const dialog2 = optDoc.body.querySelector("#prompt-optimization-settings");
+    firstRead.reject(new Error("后端超时"));
+    await open2;
+    const errBlock = dialog2.querySelector(".ui-state-block");
+    assert.ok(errBlock, "首读失败时 body 不得清空塌陷，应展示紧凑错误状态块");
+    const retryOptBtn = errBlock.querySelector("button");
+    assert.ok(retryOptBtn, "错误状态块应提供重试按钮");
+    retryOptBtn.click();
+    await nextTick();
+    assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
+    // 多端同步回归（第 1 轮审查修复）：本端未编辑时收到远端更新，必须真正重绘 Select 标签与提示词标题
+    optSharedState.settings.promptOptimization = {
+      ...optSharedState.settings.promptOptimization,
+      model: "custom-remote-model",
+      style: "coding",
+      prompts: { concise: "c", structured: "s", coding: "远端编程模板" },
+    };
+    optSharedState.revision += 1;
+    for (const fn of optSharedListeners) fn({ preferences: true });
+    await nextTick();
+    const styleBtn2 = dialog2.querySelector("#prompt-optimization-style");
+    const modelBtn2 = dialog2.querySelector("#prompt-optimization-model");
+    const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
+    assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
+    assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
+    assert.equal(modelBtn2.querySelector(".select-label")?.textContent, "custom-remote-model", "远端自定义模型必须补入选项并重绘 Select 按钮");
+    assert.equal(dialog2.querySelector("textarea")?.value, "远端编程模板");
+
+    // 409 多端冲突与「重新读取」真流程回归（第 2 轮审查修复）：
+    const ta2 = dialog2.querySelector("textarea");
+    ta2.value = "本地未保存草稿";
+    ta2.oninput();
+    optSharedState.settings.promptOptimization = {
+      ...optSharedState.settings.promptOptimization,
+      prompts: { concise: "c", structured: "s", coding: "另一端最新模板" },
+    };
+    optSharedState.revision += 1;
+    for (const fn of optSharedListeners) fn({ preferences: true });
+    const reloadBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+    assert.ok(reloadBtn2 && reloadBtn2.hidden === false, "有未保存草稿时远端更新必须展示「重新读取」按钮");
+    assert.equal(ta2.value, "本地未保存草稿", "有未保存草稿时不得自动覆盖本地编辑内容");
+
+    // 触发真实「重新读取」：自动确认 confirmAction 对话框后，校验 coding 模板完整载入而非被置空
+    reloadBtn2.click();
+    await nextTick();
+    const confirmDlg = [...optDoc.body.children].find(node => node.id !== "prompt-optimization-settings");
+    const confirmOk = confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+    assert.ok(confirmOk, "存在未保存改动点击重新读取时必须弹出确认对话框");
+    confirmOk.click();
+    await nextTick();
+    await nextTick();
+    assert.equal(dialog2.querySelector("textarea")?.value, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
+
+    // 运行期切换只读模式：禁用「保存」与「恢复默认」，切回可写后自动清除只读提示
+    optSession.readOnly = true;
+    for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+    const saveBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+    const resetBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("恢复默认"));
+    assert.equal(saveBtn2.disabled, true, "运行期切为只读后保存按钮必须禁用");
+    assert.equal(resetBtn2.disabled, true, "运行期切为只读后恢复默认按钮必须禁用");
+    assert.match(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", /只读/);
+    optSession.readOnly = false;
+    for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+    assert.equal(resetBtn2.disabled, false, "切回可写后恢复默认按钮应恢复可用");
+    assert.equal(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", "", "切回可写后必须清除只读错误文案");
+    dialog2.close();
+  });
+});
+
+test("提示词优化弹窗：缺少模型时自动弹出设置，保留草稿", async () => {
+  await withOptimizationDialog(
+    async ({ sendCtrl, optDoc, optPromptNode }) => {
+      // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
+      await sendCtrl.activateOptimization();
+      await nextTick();
+      await nextTick();
+      const autoDialog = optDoc.body.querySelector("#prompt-optimization-settings");
+      assert.ok(autoDialog, "首次未选模型点击优化时应直接自动打开提示词优化设置弹窗");
+      assert.match(autoDialog.querySelector(".prompt-optimization-settings-status")?.textContent || "", /请先选择提示词优化的会话实例和模型/);
+      assert.equal(optPromptNode.value, "帮我优化一下草稿", "自动弹出设置框期间不得修改原输入草稿");
+      autoDialog.close();
+    },
+    { deferRead: false },
+  );
 });
 
 async function verifyScheduledTasksColdSkeletonAndRace14() {
@@ -2966,16 +2994,11 @@ async function verifyChangesStoreInvalidateDetailControls14() {
   );
 }
 
-test("审查回归（运行时）：定时任务、远程会话、文件浏览与变更差异加载态防卡死与样式契约", async () => {
-  // 1) scheduled-tasks.js 真实运行时：首读 4 按钮骨架、空列表后台刷新不闪回骨架、模型切实例忽略旧报错
-  await verifyScheduledTasksColdSkeletonAndRace14();
+test("定时任务：首次加载骨架与切换实例忽略旧错误", verifyScheduledTasksColdSkeletonAndRace14);
+test("远程会话：保存时锁宽并隔离错误和操作", verifyRemoteAccessErrorAndSaveIsolation14);
+test("文件浏览：清空搜索、预览失败和切换文件时清理", verifySessionFilesSearchAnd500Recovery14);
 
-  // 2) remote-access.js 真实运行时：saveButton 锁宽、错误态 zrok 不死转圈、操作隔离不串台
-  await verifyRemoteAccessErrorAndSaveIsolation14();
-
-  // 3) session-files.js 真实运行时：spinner 在清除按钮前、空目录搜索清空恢复“此目录为空。”、openFile 500 清骨架与切文件先释旧预览
-  await verifySessionFilesSearchAnd500Recovery14();
-
+test("加载态：文件与变更控件的骨架和状态样式", async () => {
   // 4) 核对本次修复的全部关键样式与 changes-views / changes-store 清理详情控件真实行为
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasDeclaration(".appearance-background-status.is-reserved[hidden]", "display", "block", { important: true }), true);
@@ -3005,9 +3028,9 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   assert.equal(sheet.hasDeclaration(".prompt-optimization-settings-footer", "justify-content", "space-between"), true);
   assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::before", "display", "none", { important: true }), true);
   assert.equal(sheet.hasDeclaration(".session-tools-file-skeleton::after", "display", "none", { important: true }), true);
-
-  await verifyChangesStoreInvalidateDetailControls14();
 });
+
+test("变更详情：失效时清理操作控件", verifyChangesStoreInvalidateDetailControls14);
 
 function draftWith(overrides = {}) {
   return { ...emptyDraft(), goalMode: null, scheduledAtMs: null, ...overrides };
@@ -3311,13 +3334,12 @@ test("排队取回即普通草稿（审查回归）：多 Skill 平移合并不�
     },
     { globals: { document: doc, window: { addEventListener: noop, removeEventListener: noop, dispatchEvent: noop } } },
   );
-
-  // 3) 真实行为校验 thread-deletion.js、pending.js、composer-editor-bindings.js、prosemirror-prompt.js、queued-edit-recovery.js 的防回归契约
-  await verifyThreadDeletionPreviousEditChain14();
-  await verifyPendingRemoveQueuedReturnDraft14();
-  await verifyComposerPopupBlocksArrowUp14();
-  await verifyQueuedEditRecoveryCapabilities14();
 });
+
+test("排队编辑：删除会话清理上一轮编辑链", verifyThreadDeletionPreviousEditChain14);
+test("排队编辑：取回时保留延迟回执和草稿", verifyPendingRemoveQueuedReturnDraft14);
+test("排队编辑：输入区有弹层时不响应上键取回", verifyComposerPopupBlocksArrowUp14);
+test("排队编辑：恢复时校验可用能力", verifyQueuedEditRecoveryCapabilities14);
 
 test("排队取回即普通草稿（深度审查回归）：定时首空格保留、纯芯片换行、混合 _order 编排、行内引用不误占上限与旧后端 MIME 兜底拦截", async () => {
   const prompt = { value: "", focus() {} };
@@ -3577,7 +3599,7 @@ async function verifyMainNavigationConfirmLeaveReentry14() {
   );
 }
 
-test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引导、方案 B 二级表单页、6 模式计划与 5 次运行记录", async () => {
+async function withScheduledTaskPage(verify) {
   const now = Date.now();
   const initialTasks = createScheduledTasksFixtureData14(now);
 
@@ -3666,131 +3688,31 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       const root = el("div");
       doc.body.append(root);
       const dispose = mountScheduledTasksPage(root);
-      await nextTick();
-      await nextTick();
-
-      // 1) 列表渲染 3 张卡片 + 状态分段过滤 + 无匹配清除筛选
-      assert.equal(root.querySelectorAll(".scheduled-row").length, 3);
-      const statusTabs = root.querySelectorAll(".ui-segmented-item");
-      statusTabs.find(item => item.dataset.segmentedValue === "error").click();
-      assert.equal(root.querySelectorAll(".scheduled-row").length, 1, "异常筛选应只保留 1 条异常任务");
-      const searchEl = root.querySelector("#scheduled-search");
-      searchEl.value = "不存在关键词";
-      searchEl.dispatchEvent(new Event("input"));
-      assert.ok(root.querySelector(".scheduled-no-results"), "筛选无结果时应展示无匹配状态块而非空列表");
-      root.querySelector(".scheduled-no-results").querySelector("button").click();
-      assert.equal(root.querySelectorAll(".scheduled-row").length, 3, "点击清除筛选应恢复全部任务");
-
-      // 1.5) running -> active 状态转换时 is-pulse 必须被正确清理（不被 setBadgeVariant 永久残留）
-      currentTasks = initialTasks.map((t, idx) => (idx === 0 ? { ...t, status: "running" } : t));
-      for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
-      await nextTick();
-      const firstBadge = root.querySelectorAll(".scheduled-row")[0].querySelector(".scheduled-status-badge");
-      assert.equal(firstBadge.classList.contains("is-pulse"), true, "执行中状态徽章应带脉动类");
-      currentTasks = initialTasks;
-      for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
-      await nextTick();
-      assert.equal(firstBadge.classList.contains("is-pulse"), false, "离开执行中状态后必须移除脉动类");
-
-      // 2) 长提示词展开/收起 + 上次会话直达 + 按钮均使用合规 variant=text 而非不存在的 ghost
-      const firstRow = root.querySelectorAll(".scheduled-row")[0];
-      const promptToggle = firstRow.querySelector(".scheduled-prompt-toggle");
-      assert.equal(promptToggle.hidden, false, "长多行提示词应提供展开按钮");
-      promptToggle.click();
-      assert.equal(firstRow.querySelector(".scheduled-row-prompt").classList.contains("is-expanded"), true);
-      const sessionBtn = firstRow.querySelector(".scheduled-session-btn");
-      assert.equal(sessionBtn.classList.contains("ui-button--text"), true, "上次会话按钮须使用合规 text 变体");
-      sessionBtn.click();
-      await nextTick();
-      assert.equal(showedConversation, 1);
-      assert.deepEqual(selectedThreads, ["thread-ci-1"]);
-
-      // 3) 对已过期一次性任务点击 Switch 启用 -> 复位 Switch 并进入二级编辑页提示重设未来时间；
-      //    且切到 interval 模式时绝不泄露原 once 的过去时间戳，面包屑 h2 不嵌套在 button 内
-      root.scrollTop = 240;
-      const expiredRow = root.querySelectorAll(".scheduled-row")[2];
-      const expiredSwitch = expiredRow.querySelector(".scheduled-row-switch");
-      expiredSwitch.checked = true;
-      expiredSwitch.dispatchEvent(new Event("change"));
-      await nextTick();
-      assert.equal(expiredSwitch.checked, false, "过期一次性任务不得直接打开开关");
-      assert.equal(root.querySelector(".scheduled-list-view").hidden, true, "方案 B 应隐藏列表页并进入二级表单页");
-      assert.equal(root.querySelector(".scheduled-editor").hidden, false);
-      assert.equal(root.scrollTop, 0, "进入二级表单页应滚回顶部");
-      assert.equal(
-        apiCalls.some(c => c.path === "/api/action/toggleScheduledTask"),
-        false,
-      );
-      assert.equal(
-        root.querySelector(".scheduled-breadcrumb-back").contains(root.querySelector(".scheduled-breadcrumb-current")),
-        false,
-        "面包屑当前页 h2 不得嵌套在返回 button 内部",
-      );
-      const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
-      modeTabs.find(t => t.dataset.segmentedValue === "interval").click();
-      await nextTick();
-      const expiredToIntervalPreview = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
-      assert.ok(expiredToIntervalPreview.payload.schedule.startAtMs > now, "过期 once 切 interval 不得偷换回旧 once 的过去时间戳");
-
-      // 切回 once 保持未改动返回
-      modeTabs.find(t => t.dataset.segmentedValue === "once").click();
-      await nextTick();
-      root.querySelector(".scheduled-breadcrumb-back").click();
-      await nextTick();
-      assert.equal(root.querySelector(".scheduled-list-view").hidden, false);
-      assert.equal(root.scrollTop, 240, "返回列表应恢复原滚动位置");
-
-      // 4) 编辑 Cron 任务回显工作日模式、切到 Cron 自动同步表达式 + 展示 2 条 recentRuns + 脏表单退出确认守卫
-      firstRow
-        .querySelectorAll("button")
-        .find(b => b.getAttribute("aria-label") === "编辑任务")
-        .click();
-      await nextTick();
-      await nextTick();
-      assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"), "true", "30 9 * * 1-5 应回显为工作日模式");
-      assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
-      assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
-      modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
-      assert.equal(root.querySelector("#scheduled-cron").value, "30 9 * * 1-5", "从工作日切到自定义 Cron 应自动同步等效表达式");
-      modeTabs.find(t => t.dataset.segmentedValue === "weekday").click();
-
-      // 触发脏状态：取消确认时留在编辑页，确认后允许离开
-      const nameInput = root.querySelector("#scheduled-name");
-      nameInput.value = "修改后的任务名";
-      nameInput.dispatchEvent(new Event("input"));
-      assert.equal(await dispose.confirmLeave(), false, "用户取消放弃更改时导航守卫应阻止离开");
-      assert.equal(confirmCalls, 1);
-      assert.equal(await dispose.confirmLeave(), true, "用户确认放弃更改时导航守卫应放行");
-      root.querySelector(".scheduled-breadcrumb-back").click();
-      await nextTick();
-
-      // 5) 编辑自定义间隔任务不降级为 once，预览携带 taskId，保留原 startAtMs 锚点且显式清空 projectId 时传空串
-      const intervalRow = root.querySelectorAll(".scheduled-row")[1];
-      intervalRow
-        .querySelectorAll("button")
-        .find(b => b.getAttribute("aria-label") === "编辑任务")
-        .click();
-      await nextTick();
-      await nextTick();
-      assert.equal(
-        modeTabs.find(t => t.dataset.segmentedValue === "interval").getAttribute("aria-selected"),
-        "true",
-        "自定义 120 分钟间隔编辑时不得降级为 once",
-      );
-      assert.equal(root.querySelector("#scheduled-interval-value").value, "2");
-      assert.equal(root.querySelector("#scheduled-interval-unit").value, "hours");
-      const intervalPreviewCall = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
-      assert.equal(intervalPreviewCall.payload.taskId, "task-interval", "编辑态计划预览须携带 taskId 以复用既有任务锚点校验");
-      root.querySelector("#scheduled-project").value = "";
-      root.querySelector(".scheduled-editor-actions").querySelector(".primary-button").click();
-      await nextTick();
-      const updateCall = apiCalls.find(c => c.path === "/api/action/updateScheduledTask");
-      assert.ok(updateCall, "编辑间隔任务应成功提交 updateScheduledTask");
-      assert.equal(updateCall.payload.task.projectId, "", "切换回独立工作区应显式传空串清空 projectId");
-      assert.equal(updateCall.payload.task.schedule.kind, "interval");
-      assert.equal(updateCall.payload.task.schedule.intervalMinutes, 120);
-      assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
-      dispose();
+      try {
+        await nextTick();
+        await nextTick();
+        await verify({
+          root,
+          now,
+          initialTasks,
+          apiCalls,
+          selectedThreads,
+          dispose,
+          get showedConversation() {
+            return showedConversation;
+          },
+          get confirmCalls() {
+            return confirmCalls;
+          },
+          async refresh(tasks) {
+            currentTasks = tasks;
+            for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
+            await nextTick();
+          },
+        });
+      } finally {
+        dispose();
+      }
     },
     {
       globals: {
@@ -3807,8 +3729,145 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       },
     },
   );
+}
 
-  // 6) CSS 契约：不再使用 order:-1 或 #scheduled-model 240px，且使用复合选择器避免被后置 .ui-* 覆盖
+test("定时任务：筛选、搜索和清空无匹配结果", async () => {
+  await withScheduledTaskPage(async ({ root }) => {
+    assert.equal(root.querySelectorAll(".scheduled-row").length, 3);
+    const statusTabs = root.querySelectorAll(".ui-segmented-item");
+    statusTabs.find(item => item.dataset.segmentedValue === "error").click();
+    assert.equal(root.querySelectorAll(".scheduled-row").length, 1, "异常筛选应只保留 1 条异常任务");
+    const searchEl = root.querySelector("#scheduled-search");
+    searchEl.value = "不存在关键词";
+    searchEl.dispatchEvent(new Event("input"));
+    assert.ok(root.querySelector(".scheduled-no-results"), "筛选无结果时应展示无匹配状态块而非空列表");
+    root.querySelector(".scheduled-no-results").querySelector("button").click();
+    assert.equal(root.querySelectorAll(".scheduled-row").length, 3, "点击清除筛选应恢复全部任务");
+  });
+});
+
+test("定时任务：离开执行中状态清除徽章动画", async () => {
+  await withScheduledTaskPage(async ({ root, refresh, initialTasks }) => {
+    await refresh(initialTasks.map((t, idx) => (idx === 0 ? { ...t, status: "running" } : t)));
+    const firstBadge = root.querySelectorAll(".scheduled-row")[0].querySelector(".scheduled-status-badge");
+    assert.equal(firstBadge.classList.contains("is-pulse"), true, "执行中状态徽章应带脉动类");
+    await refresh(initialTasks);
+    assert.equal(firstBadge.classList.contains("is-pulse"), false, "离开执行中状态后必须移除脉动类");
+  });
+});
+
+test("定时任务：展开提示并直达上次会话", async () => {
+  await withScheduledTaskPage(async page => {
+    const { root, selectedThreads } = page;
+    const firstRow = root.querySelectorAll(".scheduled-row")[0];
+    const promptToggle = firstRow.querySelector(".scheduled-prompt-toggle");
+    assert.equal(promptToggle.hidden, false, "长多行提示词应提供展开按钮");
+    promptToggle.click();
+    assert.equal(firstRow.querySelector(".scheduled-row-prompt").classList.contains("is-expanded"), true);
+    const sessionBtn = firstRow.querySelector(".scheduled-session-btn");
+    assert.equal(sessionBtn.classList.contains("ui-button--text"), true, "上次会话按钮须使用合规 text 变体");
+    sessionBtn.click();
+    await nextTick();
+    assert.equal(page.showedConversation, 1);
+    assert.deepEqual(selectedThreads, ["thread-ci-1"]);
+  });
+});
+
+test("定时任务：过期任务先重设时间，切换模式再返回保留滚动位置", async () => {
+  await withScheduledTaskPage(async ({ root, apiCalls, now }) => {
+    root.scrollTop = 240;
+    const expiredRow = root.querySelectorAll(".scheduled-row")[2];
+    const expiredSwitch = expiredRow.querySelector(".scheduled-row-switch");
+    expiredSwitch.checked = true;
+    expiredSwitch.dispatchEvent(new Event("change"));
+    await nextTick();
+    assert.equal(expiredSwitch.checked, false, "过期一次性任务不得直接打开开关");
+    assert.equal(root.querySelector(".scheduled-list-view").hidden, true, "方案 B 应隐藏列表页并进入二级表单页");
+    assert.equal(root.querySelector(".scheduled-editor").hidden, false);
+    assert.equal(root.scrollTop, 0, "进入二级表单页应滚回顶部");
+    assert.equal(
+      apiCalls.some(c => c.path === "/api/action/toggleScheduledTask"),
+      false,
+    );
+    assert.equal(
+      root.querySelector(".scheduled-breadcrumb-back").contains(root.querySelector(".scheduled-breadcrumb-current")),
+      false,
+      "面包屑当前页 h2 不得嵌套在返回 button 内部",
+    );
+    const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
+    modeTabs.find(t => t.dataset.segmentedValue === "interval").click();
+    await nextTick();
+    const expiredToIntervalPreview = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+    assert.ok(expiredToIntervalPreview.payload.schedule.startAtMs > now, "过期 once 切 interval 不得偷换回旧 once 的过去时间戳");
+
+    // 切回 once 保持未改动返回
+    modeTabs.find(t => t.dataset.segmentedValue === "once").click();
+    await nextTick();
+    root.querySelector(".scheduled-breadcrumb-back").click();
+    await nextTick();
+    assert.equal(root.querySelector(".scheduled-list-view").hidden, false);
+    assert.equal(root.scrollTop, 240, "返回列表应恢复原滚动位置");
+  });
+});
+
+test("定时任务：工作日计划回显、运行记录与未保存确认", async () => {
+  await withScheduledTaskPage(async page => {
+    const { root, dispose } = page;
+    const firstRow = root.querySelectorAll(".scheduled-row")[0];
+    firstRow
+      .querySelectorAll("button")
+      .find(b => b.getAttribute("aria-label") === "编辑任务")
+      .click();
+    await nextTick();
+    await nextTick();
+    const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
+    assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "weekday").getAttribute("aria-selected"), "true", "30 9 * * 1-5 应回显为工作日模式");
+    assert.equal(root.querySelectorAll(".scheduled-history-row").length, 2, "编辑页左栏应展示历史运行记录");
+    assert.equal(root.querySelectorAll(".scheduled-preview-run").length, 3, "计划预览盒应展示 3 次未来触发时刻");
+    modeTabs.find(t => t.dataset.segmentedValue === "cron").click();
+    assert.equal(root.querySelector("#scheduled-cron").value, "30 9 * * 1-5", "从工作日切到自定义 Cron 应自动同步等效表达式");
+    modeTabs.find(t => t.dataset.segmentedValue === "weekday").click();
+
+    // 触发脏状态：取消确认时留在编辑页，确认后允许离开
+    const nameInput = root.querySelector("#scheduled-name");
+    nameInput.value = "修改后的任务名";
+    nameInput.dispatchEvent(new Event("input"));
+    assert.equal(await dispose.confirmLeave(), false, "用户取消放弃更改时导航守卫应阻止离开");
+    assert.equal(page.confirmCalls, 1);
+    assert.equal(await dispose.confirmLeave(), true, "用户确认放弃更改时导航守卫应放行");
+    root.querySelector(".scheduled-breadcrumb-back").click();
+    await nextTick();
+  });
+});
+
+test("定时任务：自定义间隔保留历史锚点，切回独立工作区清空项目", async () => {
+  await withScheduledTaskPage(async ({ root, apiCalls, initialTasks }) => {
+    const intervalRow = root.querySelectorAll(".scheduled-row")[1];
+    intervalRow
+      .querySelectorAll("button")
+      .find(b => b.getAttribute("aria-label") === "编辑任务")
+      .click();
+    await nextTick();
+    await nextTick();
+    const modeTabs = root.querySelector(".scheduled-mode-segmented").querySelectorAll(".ui-segmented-item");
+    assert.equal(modeTabs.find(t => t.dataset.segmentedValue === "interval").getAttribute("aria-selected"), "true", "自定义 120 分钟间隔编辑时不得降级为 once");
+    assert.equal(root.querySelector("#scheduled-interval-value").value, "2");
+    assert.equal(root.querySelector("#scheduled-interval-unit").value, "hours");
+    const intervalPreviewCall = [...apiCalls].reverse().find(c => c.path === "/api/read/scheduledTaskPreview");
+    assert.equal(intervalPreviewCall.payload.taskId, "task-interval", "编辑态计划预览须携带 taskId 以复用既有任务锚点校验");
+    root.querySelector("#scheduled-project").value = "";
+    root.querySelector(".scheduled-editor-actions").querySelector(".primary-button").click();
+    await nextTick();
+    const updateCall = apiCalls.find(c => c.path === "/api/action/updateScheduledTask");
+    assert.ok(updateCall, "编辑间隔任务应成功提交 updateScheduledTask");
+    assert.equal(updateCall.payload.task.projectId, "", "切换回独立工作区应显式传空串清空 projectId");
+    assert.equal(updateCall.payload.task.schedule.kind, "interval");
+    assert.equal(updateCall.payload.task.schedule.intervalMinutes, 120);
+    assert.equal(updateCall.payload.task.schedule.startAtMs, initialTasks[1].schedule.startAtMs, "未改首次执行时间时应保留原历史锚点");
+  });
+});
+
+test("定时任务：表单与操作按钮遵守公共组件尺寸和配色", async () => {
   const sheet = loadHarnessCss();
   assert.equal(sheet.hasAnyDeclaration(".scheduled-editor", "order", "-1"), false, "二级表单页不再使用 order:-1 列表上方挤压布局");
   assert.equal(
@@ -3820,12 +3879,11 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
   assert.equal(sheet.hasDeclaration(".ui-input.scheduled-cron-input", "font-family", /^ui-monospace\b/), true, "Cron 输入框须提升特指度保留等宽字体");
   assert.equal(sheet.hasDeclaration(".text-button.scheduled-prompt-toggle", "padding", "0"), true, "展开提示按钮须提升特指度对齐左侧正文");
   assert.equal(sheet.hasDeclaration(".ui-button.scheduled-retry-btn", "color", "var(--danger)"), true, "错误重试按钮须保留危险语义色");
-
-  // 7) main-navigation.js 确认弹窗重入：挂起确认期间再次切页仅更新目标且不破坏原弹窗确认
-  await verifyMainNavigationConfirmLeaveReentry14();
 });
 
-test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最小间隔），且通用工具项原地复用节点不打断动画", async () => {
+test("定时任务：重复切页只更新目标，不打断未保存确认", verifyMainNavigationConfirmLeaveReentry14);
+
+test("会话流光：长短文本单波束、主题和减少动态样式", async () => {
   // 1) CSS 单波束流光语义契约
   const sheet = loadHarnessCss();
   const shimmerProp = sheet.getProperties("--working-shimmer-progress")[0];
@@ -3903,7 +3961,9 @@ test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最�
   const reducedTitleDecls = sheet.getDeclarations(".command-group-title.working-label", reducedMotion);
   assert.equal(reducedTitleDecls.get("color"), "inherit", "减少动态效果下命令组标题应恢复 color:inherit 保留 hover 反馈");
   assert.equal(reducedTitleDecls.get("-webkit-text-fill-color"), "currentColor");
+});
 
+test("会话流光：工具项原位复用，不因流式更新重启动画", async () => {
   // 2) 运行时验证 items.js 通用工具项原地复用、图标切换兜底、展开态 .tool-body 顺序及跨类型清理
   const makeEl = (tag, className = "", text = "") => {
     const node = createFakeElement(tag, className, text);

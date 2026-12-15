@@ -116,6 +116,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
 
       // 1) 思考过程展开态原位复用：首次展开 seedIfNew=true 不重播已累计思考，贴底跟随，上滑保持 scrollTop，收起时释放游标
       const reasonDetails = makeNode("details", "tool-item reasoning-item running");
+      reasonDetails.setConnected(true);
       reasonDetails.open = true;
       renderToolOutput(reasonDetails, { id: "r1", type: "reasoning", content: ["第一段思考"] }, { streaming: true, streamKey: "t1:r1" });
       const firstBody = reasonDetails.querySelector(":scope > .tool-body");
@@ -141,6 +142,7 @@ test("流式输出优化（阶段 2 · 3A）：展开态思考与命令输出原
 
       // 2) 命令输出展开态原位复用：保留用户点击「显示更多」后的 shown 阈值，并在完成态尾部追加输出时保持贴底
       const cmdDetails = makeNode("details", "tool-item command-item running");
+      cmdDetails.setConnected(true);
       cmdDetails.open = true;
       const longOut = "a".repeat(25_000);
       renderToolOutput(cmdDetails, { id: "c1", type: "commandExecution", command: "cargo test", aggregatedOutput: longOut }, { streaming: true });
@@ -237,210 +239,205 @@ function createSettingsPagesApi15(instanceRecord, claudeRecord) {
   };
 }
 
-test("设置页全部行容器统一使用非交互 div，点击标题与说明不通过 <label> 误触右侧开关或控件", async () => {
-  const ROW_SELECTOR = ".appearance-field, .appearance-notification-row, .conversation-naming-threshold-item";
-  const assertAllRowsDiv = (root, label, minCount = 1) => {
-    const rows = root.querySelectorAll(ROW_SELECTOR);
-    assert.ok(rows.length >= minCount, `${label} 应至少渲染 ${minCount} 个设置行，实际 ${rows.length}`);
-    for (const row of rows) {
-      assert.equal(row.tagName, "DIV", `${label} 中设置行 (${row.className}) 必须使用非交互 DIV 而非 ${row.tagName}`);
-    }
+const ROW_SELECTOR = ".appearance-field, .appearance-notification-row, .conversation-naming-threshold-item";
+const assertAllRowsDiv = (root, label, minCount = 1) => {
+  const rows = root.querySelectorAll(ROW_SELECTOR);
+  assert.ok(rows.length >= minCount, `${label} 应至少渲染 ${minCount} 个设置行，实际 ${rows.length}`);
+  for (const row of rows) {
+    assert.equal(row.tagName, "DIV", `${label} 中设置行 (${row.className}) 必须使用非交互 DIV 而非 ${row.tagName}`);
+  }
+};
+const miniDomOpts = {
+  matchMediaMatches: false,
+  origin: "http://127.0.0.1:45222/",
+  computedStyleValue: "",
+  rect: { left: 0, top: 0, right: 320, bottom: 40, width: 320, height: 40 },
+};
+test("设置行：权限、回顾、外观与实例目录避免标题误触开关", async () => {
+  const dom = createMiniDom(miniDomOpts);
+  const { document: doc, makeEl: element } = dom;
+  const selectControl = (id, ariaLabel = "") => {
+    const el = element("button", "ui-select");
+    el.id = id;
+    el.setAttribute("aria-label", ariaLabel);
+    return el;
   };
-  const miniDomOpts = {
-    matchMediaMatches: false,
-    origin: "http://127.0.0.1:45222/",
-    computedStyleValue: "",
-    rect: { left: 0, top: 0, right: 320, bottom: 40, width: 320, height: 40 },
+  const instanceRecord = {
+    id: "codex:local",
+    backend: "codex",
+    label: "Codex",
+    ready: true,
+    installed: true,
+    legacyDefault: true,
+    environmentId: "local",
+    user: "u",
+    executable: "codex",
   };
+  const claudeRecord = {
+    id: "claude:local",
+    backend: "claude",
+    label: "Claude",
+    ready: true,
+    installed: true,
+    legacyDefault: true,
+    environmentId: "local",
+    user: "u",
+    executable: "claude",
+  };
+  const instancesHost = element("div");
+  instancesHost.id = "appearance-session-instances";
+  doc.body.append(instancesHost);
 
-  // 1) permissions.js + remote-settings.js (mountClaudeRecapSettings) + appearance/apply.js + instance-catalog.js + conversation-naming.js + instance-settings.js
-  {
-    const dom = createMiniDom(miniDomOpts);
-    const { document: doc, makeEl: element } = dom;
-    const selectControl = (id, ariaLabel = "") => {
-      const el = element("button", "ui-select");
-      el.id = id;
-      el.setAttribute("aria-label", ariaLabel);
-      return el;
-    };
-    const instanceRecord = {
-      id: "codex:local",
-      backend: "codex",
-      label: "Codex",
-      ready: true,
-      installed: true,
-      legacyDefault: true,
-      environmentId: "local",
-      user: "u",
-      executable: "codex",
-    };
-    const claudeRecord = {
-      id: "claude:local",
-      backend: "claude",
-      label: "Claude",
-      ready: true,
-      installed: true,
-      legacyDefault: true,
-      environmentId: "local",
-      user: "u",
-      executable: "claude",
-    };
-    const instancesHost = element("div");
-    instancesHost.id = "appearance-session-instances";
-    doc.body.append(instancesHost);
+  await withHarnessMocks(
+    await createSettingsPagesMocks({
+      doc,
+      element,
+      isAndroid: true,
+      mockIcons: false,
+      api: createSettingsPagesApi15(instanceRecord, claudeRecord),
+    }),
+    async loader => {
+      await registerDefaultActions(loader);
+      const [instancesMod, catalogMod, applyMod, permsMod, remoteMod, namingMod, instSettingsMod] = await Promise.all([
+        loader.importModule("features/session/instances.js"),
+        loader.importModule("features/session/instance-catalog.js"),
+        loader.importModule("features/appearance/apply.js"),
+        loader.importModule("permissions.js"),
+        loader.importModule("features/settings/remote-settings.js"),
+        loader.importModule("features/settings/conversation-naming.js"),
+        loader.importModule("features/settings/instance-settings.js"),
+      ]);
+      await initConnectedSession(loader, { claudeInstanceId: "claude:local" });
+      instancesMod.setSessionInstances([instanceRecord, claudeRecord]);
 
-    await withHarnessMocks(
-      await createSettingsPagesMocks({
-        doc,
+      const autoHost = element("div");
+      doc.body.append(autoHost);
+      applyMod.mountAutomaticThemeLightSetting(autoHost);
+      assertAllRowsDiv(autoHost, "appearance/apply.js", 1);
+
+      catalogMod.renderSessionInstances();
+      assertAllRowsDiv(instancesHost, "session/instance-catalog.js", 2);
+
+      const permHost = element("div");
+      doc.body.append(permHost);
+      const permView = permsMod.mountInstancePermissions({
+        page: permHost,
         element,
-        isAndroid: true,
-        mockIcons: false,
-        api: createSettingsPagesApi15(instanceRecord, claudeRecord),
-      }),
-      async loader => {
-        await registerDefaultActions(loader);
-        const [instancesMod, catalogMod, applyMod, permsMod, remoteMod, namingMod, instSettingsMod] = await Promise.all([
-          loader.importModule("features/session/instances.js"),
-          loader.importModule("features/session/instance-catalog.js"),
-          loader.importModule("features/appearance/apply.js"),
-          loader.importModule("permissions.js"),
-          loader.importModule("features/settings/remote-settings.js"),
-          loader.importModule("features/settings/conversation-naming.js"),
-          loader.importModule("features/settings/instance-settings.js"),
-        ]);
-        await initConnectedSession(loader, { claudeInstanceId: "claude:local" });
-        instancesMod.setSessionInstances([instanceRecord, claudeRecord]);
-
-        const autoHost = element("div");
-        doc.body.append(autoHost);
-        applyMod.mountAutomaticThemeLightSetting(autoHost);
-        assertAllRowsDiv(autoHost, "appearance/apply.js", 1);
-
-        catalogMod.renderSessionInstances();
-        assertAllRowsDiv(instancesHost, "session/instance-catalog.js", 2);
-
-        const permHost = element("div");
-        doc.body.append(permHost);
-        const permView = permsMod.mountInstancePermissions({
-          page: permHost,
-          element,
-          selectControl,
-          setSelectOptions: (el, opts, val) => {
-            if (el) el.value = val != null ? String(val) : String(opts?.[0]?.value ?? "");
-          },
-          setSelectValue: (el, val) => {
-            if (el) el.value = String(val ?? "");
-          },
-          api: async () => ({
-            ok: true,
-            instanceId: "codex:local",
-            backend: "codex",
-            readOnly: false,
-            revision: "r1",
-            settings: { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
-          }),
-          getInstances: () => [instanceRecord],
-          loadInstances: async () => [instanceRecord],
-          readOnly: () => false,
-          authorizationScope: () => "d1:1",
-          onLoaded: noop,
-        });
-        try {
-          await permView.show("codex:local");
-          assertAllRowsDiv(permHost, "permissions.js", 3);
-        } finally {
-          permView?.dispose?.();
-        }
-
-        const recapHost = element("div");
-        doc.body.append(recapHost);
-        const recapView = remoteMod.mountClaudeRecapSettings({
-          page: recapHost,
-          element,
-          selectControl,
-          setSelectOptions: noop,
-          api: async () => ({ ok: true, instanceId: "claude:local", backend: "claude", enabled: true, revision: "r1" }),
-          getInstances: () => [claudeRecord],
-          loadInstances: async () => [claudeRecord],
-          readOnly: () => false,
-          authorizationScope: () => "d1:1",
-        });
-        try {
-          assertAllRowsDiv(recapHost, "settings/remote-settings.js", 2);
-        } finally {
-          recapView?.dispose?.();
-        }
-
-        const namingHost = element("div");
-        doc.body.append(namingHost);
-        const namingView = namingMod.mountConversationNaming(namingHost);
-        try {
-          assertAllRowsDiv(namingHost, "settings/conversation-naming.js", 3);
-        } finally {
-          namingView?.dispose?.();
-        }
-
-        const instHost = element("div");
-        doc.body.append(instHost);
-        const instView = instSettingsMod.mountInstanceSettingsPage({
-          page: instHost,
-          section: "general",
-          getSelectedInstance: () => "codex:local",
-          setSelectedInstance: noop,
-        });
-        try {
-          await instView.show(true);
-          assertAllRowsDiv(instHost, "settings/instance-settings.js", 2);
-        } finally {
-          instView?.dispose?.();
-        }
-      },
-      { globals: createMiniDomGlobals(dom) },
-    );
-  }
-
-  // 2) appearance/dialog.js: 挂载设置页检查模板渲染出的全部设置行容器均为 <div>（绝不使用 <label>）
-  {
-    const dom = createMiniDom(miniDomOpts);
-    const createdRows = [];
-    const trackedElement = (tag, cls = "", txt = "") => {
-      const node = dom.makeEl(tag, cls, txt);
-      if (
-        String(cls || "")
-          .split(/\s+/)
-          .some(c => c === "appearance-field" || c === "appearance-notification-row")
-      ) {
-        createdRows.push(node);
+        selectControl,
+        setSelectOptions: (el, opts, val) => {
+          if (el) el.value = val != null ? String(val) : String(opts?.[0]?.value ?? "");
+        },
+        setSelectValue: (el, val) => {
+          if (el) el.value = String(val ?? "");
+        },
+        api: async () => ({
+          ok: true,
+          instanceId: "codex:local",
+          backend: "codex",
+          readOnly: false,
+          revision: "r1",
+          settings: { approvalPolicy: "on-request", sandboxMode: "workspace-write" },
+        }),
+        getInstances: () => [instanceRecord],
+        loadInstances: async () => [instanceRecord],
+        readOnly: () => false,
+        authorizationScope: () => "d1:1",
+        onLoaded: noop,
+      });
+      try {
+        await permView.show("codex:local");
+        assertAllRowsDiv(permHost, "permissions.js", 3);
+      } finally {
+        permView?.dispose?.();
       }
-      return node;
-    };
-    const screenFixture = createSettingsScreenFixture(dom.makeEl, { trackElement: trackedElement });
-    await withHarnessMocks(
-      await createSettingsDialogMocks(screenFixture),
-      async loader => {
-        await registerDefaultActions(loader);
-        await initConnectedSession(loader);
-        const dialogMod = await loader.importModule("features/appearance/dialog.js");
-        const dispose = dialogMod.mountSettingsPage(screenFixture.screen, { onBack: noop, onBeforeBack: () => true });
-        try {
-          const rowTags = [...screenFixture.getCapturedHtml().matchAll(/<([a-z0-9-]+)\b[^>]*\bclass="([^"]*)"/gi)].filter(([, , cls]) =>
-            cls.split(/\s+/).some(c => c === "appearance-field" || c === "appearance-notification-row"),
-          );
-          assert.ok(rowTags.length >= 10, `appearance/dialog.js 应渲染多行设置容器，实际命中 ${rowTags.length}`);
-          for (const [, tag] of rowTags) {
-            assert.equal(tag.toLowerCase(), "div", `appearance/dialog.js 模板中设置行不得使用 <${tag}>`);
-          }
-          for (const node of createdRows) {
-            assert.equal(node.tagName, "DIV", `appearance/dialog.js 动态创建的设置行不得使用 ${node.tagName}`);
-          }
-        } finally {
-          if (typeof dispose === "function") dispose();
-          else dispose?.dispose?.();
+
+      const recapHost = element("div");
+      doc.body.append(recapHost);
+      const recapView = remoteMod.mountClaudeRecapSettings({
+        page: recapHost,
+        element,
+        selectControl,
+        setSelectOptions: noop,
+        api: async () => ({ ok: true, instanceId: "claude:local", backend: "claude", enabled: true, revision: "r1" }),
+        getInstances: () => [claudeRecord],
+        loadInstances: async () => [claudeRecord],
+        readOnly: () => false,
+        authorizationScope: () => "d1:1",
+      });
+      try {
+        assertAllRowsDiv(recapHost, "settings/remote-settings.js", 2);
+      } finally {
+        recapView?.dispose?.();
+      }
+
+      const namingHost = element("div");
+      doc.body.append(namingHost);
+      const namingView = namingMod.mountConversationNaming(namingHost);
+      try {
+        assertAllRowsDiv(namingHost, "settings/conversation-naming.js", 3);
+      } finally {
+        namingView?.dispose?.();
+      }
+
+      const instHost = element("div");
+      doc.body.append(instHost);
+      const instView = instSettingsMod.mountInstanceSettingsPage({
+        page: instHost,
+        section: "general",
+        getSelectedInstance: () => "codex:local",
+        setSelectedInstance: noop,
+      });
+      try {
+        await instView.show(true);
+        assertAllRowsDiv(instHost, "settings/instance-settings.js", 2);
+      } finally {
+        instView?.dispose?.();
+      }
+    },
+    { globals: createMiniDomGlobals(dom) },
+  );
+});
+
+test("设置行：实际设置页不使用可转发点击的标签容器", async () => {
+  const dom = createMiniDom(miniDomOpts);
+  const createdRows = [];
+  const trackedElement = (tag, cls = "", txt = "") => {
+    const node = dom.makeEl(tag, cls, txt);
+    if (
+      String(cls || "")
+        .split(/\s+/)
+        .some(c => c === "appearance-field" || c === "appearance-notification-row")
+    ) {
+      createdRows.push(node);
+    }
+    return node;
+  };
+  const screenFixture = createSettingsScreenFixture(dom.makeEl, { trackElement: trackedElement });
+  await withHarnessMocks(
+    await createSettingsDialogMocks(screenFixture),
+    async loader => {
+      await registerDefaultActions(loader);
+      await initConnectedSession(loader);
+      const dialogMod = await loader.importModule("features/appearance/dialog.js");
+      const dispose = dialogMod.mountSettingsPage(screenFixture.screen, { onBack: noop, onBeforeBack: () => true });
+      try {
+        const rowTags = [...screenFixture.getCapturedHtml().matchAll(/<([a-z0-9-]+)\b[^>]*\bclass="([^"]*)"/gi)].filter(([, , cls]) =>
+          cls.split(/\s+/).some(c => c === "appearance-field" || c === "appearance-notification-row"),
+        );
+        assert.ok(rowTags.length >= 10, `appearance/dialog.js 应渲染多行设置容器，实际命中 ${rowTags.length}`);
+        for (const [, tag] of rowTags) {
+          assert.equal(tag.toLowerCase(), "div", `appearance/dialog.js 模板中设置行不得使用 <${tag}>`);
         }
-      },
-      { globals: createMiniDomGlobals(dom) },
-    );
-  }
+        for (const node of createdRows) {
+          assert.equal(node.tagName, "DIV", `appearance/dialog.js 动态创建的设置行不得使用 ${node.tagName}`);
+        }
+      } finally {
+        if (typeof dispose === "function") dispose();
+        else dispose?.dispose?.();
+      }
+    },
+    { globals: createMiniDomGlobals(dom) },
+  );
 });
 
 function createAgyPaginationMocks15(fgTranscriptEvents, getPaneState) {
@@ -644,7 +641,7 @@ function createAgyMainPaneFixture15({ agyId, fgTurns, fgTranscriptEvents, sessio
   return { paneState, fgPane };
 }
 
-test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新不尾插空壳，旧缓存自动自愈，已翻页轮次照常原位更新", async () => {
+function createAgyPageTurns() {
   const agyId = "antigravity-5ca964f6-d965-4c83-ac71-e85ca7beac89";
   const allIds = Array.from({ length: 10 }, (_, i) => `agy-turn-${i}`);
   const makeTurn = (idx, extraItems = []) => ({
@@ -668,7 +665,10 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
     displayStatus,
     ...(childId ? { agentThreadId: childId } : {}),
   });
-
+  return { agyId, allIds, makeTurn, subCard };
+}
+test("AGY 分页：前台窗口拒绝未加载旧轮次，已翻页内容可原位更新", async () => {
+  const { agyId, allIds, makeTurn, subCard } = createAgyPageTurns();
   // 1) 前台 events.js + history-state.js + 单源主面板：首屏仅加载最后 4 轮 [6..9]，收到旧轮 [2]/[4] 各类事件均不得尾插建壳
   const fgTurns = new Map([6, 7, 8, 9].map(i => [`agy-turn-${i}`, makeTurn(i, i === 8 ? [subCard("card-8", "Recent Reviewer", null)] : [])]));
   const fgTranscriptEvents = new Map();
@@ -801,7 +801,10 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
     },
     { globals: { document: { hidden: false } } },
   );
+});
 
+test("AGY 分页：后台状态池按连续后缀修复缓存并限制旧轮次准入", async () => {
+  const { agyId, allIds, makeTurn, subCard } = createAgyPageTurns();
   // 3) 后台实时状态池（live-store + live-ingest）同构防线
   await withHarnessMocks(
     mockModules(["theme", "paneRegistry", "approvalState", "sentDisplay"], {
@@ -1109,7 +1112,7 @@ function createHiddenLifecycleMocks15({ onSidebarApi, onSessionPoll }) {
   };
 }
 
-test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即高亮且核心读抢先发、隐藏侧边停轮询与旧菜单取消", async () => {
+test("切会话：流式增量就地更新，未接管时保留原渲染缓存", async () => {
   // 1) StreamTextPacer feedStreamText + scheduleStreamItemUpdateFor
   const pacer = await import("../../assets/harness/features/conversation/stream-pacer.js");
   pacer.clearStreamPacer();
@@ -1160,7 +1163,9 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     assert.strictEqual(renderedItems.get("turn-1:msg-2").item, unseededMsg, "feedStreamText 未接管回退全量渲染时不得提前覆写 cached.item");
   });
   pacer.clearStreamPacer();
+});
 
+test("切会话：未命中缓存时立即高亮并优先发起会话读取", async () => {
   // 2) selectThread：未缓存会话同步高亮且核心读抢先于 updateComposer
   const timeline = [];
   let releaseDiskRead;
@@ -1235,7 +1240,9 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     },
     { globals: { document: { hidden: false }, EventSource: { OPEN: 1, CONNECTING: 0 } } },
   );
+});
 
+test("切会话：页面隐藏或离开时停止侧栏与会话轮询", async () => {
   // 3) 页面离页/隐藏态保护
   let sidebarApiCalls = 0;
   let sessionPollCalls = 0;
@@ -1273,7 +1280,9 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
       },
     },
   );
+});
 
+test("切会话：取消旧主会话尚未返回的关联菜单请求", async () => {
   // 4) session-menu.js：切换主会话时立即 abort 旧主会话挂起的 loadRelatedThreads 请求
   let activeThread = "main-a";
   const receivedSignals = [];
@@ -1509,7 +1518,7 @@ function occupyAuxSlots(scheduler) {
   return { blockers, held: [holdAux(), holdAux()] };
 }
 
-test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、SharedWorker WS 桥接与 api 413/次通道降级", async () => {
+test("请求调度：前台提升同一后台请求的优先级，多订阅者各自持有响应副本", async () => {
   const scheduler = await import("../../assets/harness/core/request-scheduler.js");
   scheduler.resetRequestSchedulerForTests();
 
@@ -1556,7 +1565,9 @@ test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、Sh
   while (blockers.length) blockers.shift()();
   await Promise.all(held);
   scheduler.resetRequestSchedulerForTests();
+});
 
+test("SharedWorker：注册和撤销只读请求桥接", async () => {
   // 3) SharedWorker Read-Over-WS 桥接注册与撤销。
   const channels = await import("../../assets/harness/channels.js");
   const bridgedCalls = [];
@@ -1575,7 +1586,11 @@ test("首轮加固：调度器优先级提升、多订阅方深拷贝隔离、Sh
   assert.equal(bridgedCalls.length, 1);
   unregister();
   assert.equal(await channels.requestReadOverWs("models", {}), null, "撤销桥接后应回落 HTTP");
+});
 
+test("请求传输：超限与次通道失效回退 HTTP，写入前后的读取不共用结果", async () => {
+  const scheduler = await import("../../assets/harness/core/request-scheduler.js");
+  scheduler.resetRequestSchedulerForTests();
   // 4) api.js 集成：413 wsPayloadTooLarge、次通道 401 降级、harnessDiagnostics 走 HTTP 与写操作 mutationEpoch 隔离。
   const httpCalls = [];
   const wsCalls = [];
@@ -1991,7 +2006,7 @@ test("四轮深审回归：trackRelease 幂等防双重扣减、共享 signal �
   scheduler.resetRequestSchedulerForTests();
 });
 
-test("五轮深审回归：requestRemote 尊重不可用标记，同文档调度取消旧请求并按页面状态恢复", async () => {
+test("多通道请求：跳过已标记不可用的地址", async () => {
   const channels = await import("../../assets/harness/channels.js");
   const origLoc = globalThis.location;
   const origFetch = globalThis.fetch;
@@ -2035,7 +2050,9 @@ test("五轮深审回归：requestRemote 尊重不可用标记，同文档调度
     globalThis.fetch = origFetch;
     globalThis.location = origLoc;
   }
+});
 
+test("请求调度：隐藏时取消并归还槽位，回前台后隔离迟到的释放", async () => {
   // 2) 同一文档隐藏时取消排队并归还槽位；回前台后旧请求的迟到释放不能唤醒新队列。
   const page = new EventTarget();
   const pageDocument = Object.assign(new EventTarget(), { hidden: false });
@@ -2084,7 +2101,9 @@ test("五轮深审回归：requestRemote 尊重不可用标记，同文档调度
     globalThis.window = origWin;
     globalThis.document = origDoc;
   }
+});
 
+test("事件通道：次通道断连时先交付 RPC 结果，健康切线不标记故障地址", async () => {
   // 3) 真实串联 events-worker.js + channels.js：次通道 WS 断连时，rpcResult（携带 origin & secondaryChannel）必须早于 error 抵达客户端。
   const workerMsgs = [];
   let workerSocket = null;
@@ -2825,7 +2844,7 @@ async function verifyPassiveSidebarAndShellUi001_15() {
   }
 }
 
-async function verifyPassiveHistoryCallbacks15() {
+async function withPassiveHistory(verify) {
   const currentCooldownTurn = {
     id: "t1",
     status: "completed",
@@ -2834,10 +2853,9 @@ async function verifyPassiveHistoryCallbacks15() {
       { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余" },
     ],
   };
-  let mockDocumentHidden = false;
+  const state = { hidden: false, syncEditableCalls: 0 };
   const markReadCalls = [];
   const scheduleReloadCalls = [];
-  let syncEditableCalls = 0;
   const mockMainPane = {
     threadId: "agy-r3",
     state: {
@@ -2898,7 +2916,7 @@ async function verifyPassiveHistoryCallbacks15() {
           readMainSessionState: () => ({ selectedId: "agy-r3", thread: mockMainPane.state.thread }),
         }),
         userContent: { markVisibleThreadRead: async (...args) => markReadCalls.push(args) },
-        queueState: { pendingSteer: null, setPendingSteer: noop, syncEditableMessageMetadata: () => (syncEditableCalls += 1) },
+        queueState: { pendingSteer: null, setPendingSteer: noop, syncEditableMessageMetadata: () => (state.syncEditableCalls += 1) },
         capabilities: { claudeThreadId: () => false, isActiveThread: () => false, normalizeRelatedView: v => v, privateInputScope: () => "scope" },
         connectionState: {
           foregroundReadGeneration: 1,
@@ -2917,148 +2935,22 @@ async function verifyPassiveHistoryCallbacks15() {
         loader.importModule("features/conversation/event-sync.js"),
       ]);
 
-      // 5.1 mergeHistoryTurn 冷却期补全与 passiveStreaming
-      const mergeState = {
-        thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
-        turns: new Map([["t1", currentCooldownTurn]]),
-        itemVersions: new Map([
-          ["t1:agy-msg-1", 5],
-          ["t1:agy-thought-1", 5],
-        ]),
-        turnVersions: new Map(),
-        turnFieldVersions: new Map(),
-        partialItems: new Set(),
-        transcriptEvents: new Map(),
-      };
-      const serverCooldownSnapshot = {
-        id: "t1",
-        status: "completed",
-        items: [
-          { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考+完整补全"] },
-          { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" },
-        ],
-      };
-      const mergedGrew = mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false, state: mergeState });
-      assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
-      assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
-      assert.equal(
-        mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false, state: mergeState }).items[1].text,
-        "残余",
-        "本地在本次读取后有更新（newer）时不得被旧快照覆盖",
-      );
-      const staleShorter = {
-        id: "t1",
-        status: "completed",
-        items: [
-          { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前"] },
-          { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残" },
-        ],
-      };
-      assert.equal(mergeHistoryTurn(staleShorter, 6, { cached: false, state: mergeState }).items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
-
-      const liveExtraTurn = {
-        id: "t-pass",
-        status: "completed",
-        items: [
-          { id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" },
-          { id: "m-live-extra", type: "agentMessage", status: "inProgress", text: "被动续跑实时项" },
-        ],
-      };
-      const snapWithoutExtra = { id: "t-pass", status: "completed", items: [{ id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" }] };
-      const passiveStateMain = {
-        thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: "t-pass" },
-        turns: new Map([["t-pass", liveExtraTurn]]),
-        itemVersions: new Map([["t-pass:m-live-extra", 10]]),
-        turnVersions: new Map(),
-        turnFieldVersions: new Map(),
-        partialItems: new Set(),
-        transcriptEvents: new Map(),
-      };
-      assert.equal(
-        mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateMain }).items.some(i => i.id === "m-live-extra"),
-        true,
-        "非子代理被动唤醒末轮必须启用流式防回退保护",
-      );
-      const passiveStateSub = { ...passiveStateMain, thread: { id: "agy-sub", backend: "antigravity", viewKind: "subagent", passiveActiveTurnId: "t-pass" } };
-      assert.equal(
-        mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateSub }).items.some(i => i.id === "m-live-extra"),
-        false,
-        "子代理视图不得启用 passiveStreaming 保留旧项",
-      );
-
-      // 5.2 createMainSessionPanelCallbacks 行为核验
-      const cbs = createMainSessionPanelCallbacks();
-      syncEditableCalls = 0;
-      scheduleReloadCalls.length = 0;
-      mockMainPane.state.historyInitialized = false;
-      cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "active" }, passiveActiveTurnId: "t-missing" }, {}, mockMainPane);
-      assert.equal(syncEditableCalls, 1, "主面板进入被动唤醒必须同步撤下旧编辑态");
-      assert.equal(scheduleReloadCalls.length, 1, "冷切在途进入被动唤醒必须调度补拉");
-
-      scheduleReloadCalls.length = 0;
-      mockMainPane.state.historyInitialized = false;
-      mockMainPane.state.historyAutoFailed = false;
-      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
-      assert.equal(scheduleReloadCalls.length, 1, "冷切未初始化阶段跳过实时 item/updated 须触发补拉");
-      mockMainPane.state.historyAutoFailed = true;
-      cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
-      assert.equal(scheduleReloadCalls.length, 1, "historyAutoFailed=true 时必须熔断不循环补拉");
-      mockMainPane.state.historyAutoFailed = false;
-
-      markReadCalls.length = 0;
-      mockMainPane.state.historyInitialized = false;
-      mockMainPane.state.passiveReadPending = false;
-      cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "idle" }, passiveSettled: true }, {}, mockMainPane);
-      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "未初始化时收到 passiveSettled 必须登记 pendingPassiveReadThreadId");
-      assert.equal(mockMainPane.state.passiveReadPending, true, "未初始化时必须置 passiveReadPending = true");
-      assert.equal(markReadCalls.length, 1, "passiveSettled=true 回 idle 须立即尝试 markVisibleThreadRead");
-
-      cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: true, fastChanged: true });
-      assert.equal(mockMainPane.state.passiveReadPending, true, "旧快照 runtimeChanged 不得过早清掉 passiveReadPending");
-      cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: false, fastChanged: true });
-      assert.equal(mockMainPane.state.passiveReadPending, false, "权威已读新快照应清除 passiveReadPending");
-
-      mockMainPane.state.passiveReadPending = true;
-      eventSyncMod.setPendingPassiveReadThreadId("agy-r3");
-      mockMainPane.state.historyInitialized = true;
-      mockMainPane.state.historyError = null;
-      mockMainPane.state.transcriptChecking = false;
-      mockMainPane.state.latestHistoryReadFailed = true;
-      markReadCalls.length = 0;
-      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
-      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "历史读取失败时不得提前销毁 pendingPassiveReadThreadId");
-      assert.equal(mockMainPane.state.passiveReadPending, true);
-      assert.equal(markReadCalls.length, 0);
-
-      mockMainPane.state.latestHistoryReadFailed = false;
-      mockDocumentHidden = true;
-      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
-      assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "页面隐藏时不得提前销毁 pendingPassiveReadThreadId");
-      assert.equal(markReadCalls.length, 0);
-
-      mockDocumentHidden = false;
-      cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
-      assert.equal(eventSyncMod.pendingPassiveReadThreadId, null, "满足全部条件时须消费 pendingPassiveReadThreadId");
-      assert.equal(mockMainPane.state.passiveReadPending, false);
-      assert.deepEqual(markReadCalls, [["agy-r3"]], "满足全部条件时须补发 markVisibleThreadRead");
-
-      markReadCalls.length = 0;
-      eventSyncMod.setPendingOpenReadVersion(9);
-      cbs.onThreadReadCommitted({ id: "agy-r3", title: "AGY" }, { threadId: "agy-r3", epoch: 9, initialSelection: false });
-      assert.equal(eventSyncMod.pendingOpenReadVersion, null);
-      assert.deepEqual(markReadCalls, [["agy-r3", { opened: true }]], "主面板接管冷切后必须按原契约补交 opened: true 已读");
-
-      markReadCalls.length = 0;
-      mockMainPane.state.passiveReadPending = true;
-      cbs.onAfterHistoryPage({ threadId: "agy-r3", latestPage: true });
-      assert.equal(mockMainPane.state.passiveReadPending, false);
-      assert.deepEqual(markReadCalls, [["agy-r3"]]);
+      await verify({
+        state,
+        markReadCalls,
+        scheduleReloadCalls,
+        currentCooldownTurn,
+        mockMainPane,
+        mergeHistoryTurn,
+        createMainSessionPanelCallbacks,
+        eventSyncMod,
+      });
     },
     {
       globals: {
         document: {
           get hidden() {
-            return mockDocumentHidden;
+            return state.hidden;
           },
         },
       },
@@ -3173,10 +3065,9 @@ async function verifyPassiveModelEventSyncAndSelect15() {
   }
 }
 
-test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态流光、finalMessageIndex 与流式打底", async () => {
-  // 0) history-view.js：passiveAgyRunning 精准命中非子代理末轮并向 finalMessageIndex 透传 running
-  await verifyPassiveHistoryView15();
+test("Antigravity 被动唤醒：历史视图传递末轮运行态", verifyPassiveHistoryView15);
 
+test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态流光、finalMessageIndex 与流式打底", async () => {
   // 1) finalMessageIndex 与 activityPresentation 行为验证（原生 ESM 加载真实 activity-state.js）
   await withHarnessMocks(
     mockModules(["coreState", "markdown", "itemPresentation", "toolInfo", "threadCache"], {
@@ -3246,10 +3137,153 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
-
-  // 3-6) events / live-ingest / sidebar / shell UI-001 / history callbacks / session-model / event-sync / selection
-  await verifyPassiveEventsAndLiveIngest15();
-  await verifyPassiveSidebarAndShellUi001_15();
-  await verifyPassiveHistoryCallbacks15();
-  await verifyPassiveModelEventSyncAndSelect15();
 });
+
+test("Antigravity 被动唤醒：事件与后台实时池同步", verifyPassiveEventsAndLiveIngest15);
+test("Antigravity 被动唤醒：侧栏与工作区运行状态", verifyPassiveSidebarAndShellUi001_15);
+
+test("Antigravity 被动唤醒：冷却期合并历史保留流式内容", async () => {
+  await withPassiveHistory(({ currentCooldownTurn, mergeHistoryTurn }) => {
+    // 5.1 mergeHistoryTurn 冷却期补全与 passiveStreaming
+    const mergeState = {
+      thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: null },
+      turns: new Map([["t1", currentCooldownTurn]]),
+      itemVersions: new Map([
+        ["t1:agy-msg-1", 5],
+        ["t1:agy-thought-1", 5],
+      ]),
+      turnVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      transcriptEvents: new Map(),
+    };
+    const serverCooldownSnapshot = {
+      id: "t1",
+      status: "completed",
+      items: [
+        { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前段思考+完整补全"] },
+        { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残余分片合并" },
+      ],
+    };
+    const mergedGrew = mergeHistoryTurn(serverCooldownSnapshot, 6, { cached: false, state: mergeState });
+    assert.equal(mergedGrew.items[0].content[0], "前段思考+完整补全", "重连快照更长时必须补全冷却期追加的 reasoning");
+    assert.equal(mergedGrew.items[1].text, "残余分片合并", "重连快照更长时必须补全冷却期追加的 agentMessage");
+    assert.equal(
+      mergeHistoryTurn(serverCooldownSnapshot, 4, { cached: false, state: mergeState }).items[1].text,
+      "残余",
+      "本地在本次读取后有更新（newer）时不得被旧快照覆盖",
+    );
+    const staleShorter = {
+      id: "t1",
+      status: "completed",
+      items: [
+        { id: "agy-thought-1", type: "reasoning", status: "completed", content: ["前"] },
+        { id: "agy-msg-1", type: "agentMessage", status: "completed", text: "残" },
+      ],
+    };
+    assert.equal(mergeHistoryTurn(staleShorter, 6, { cached: false, state: mergeState }).items[1].text, "残余", "服务端快照更短时不得截断本地已完成正文");
+
+    const liveExtraTurn = {
+      id: "t-pass",
+      status: "completed",
+      items: [
+        { id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" },
+        { id: "m-live-extra", type: "agentMessage", status: "inProgress", text: "被动续跑实时项" },
+      ],
+    };
+    const snapWithoutExtra = { id: "t-pass", status: "completed", items: [{ id: "m-old", type: "agentMessage", status: "completed", text: "旧内容" }] };
+    const passiveStateMain = {
+      thread: { id: "agy-r3", backend: "antigravity", viewKind: "thread", passiveActiveTurnId: "t-pass" },
+      turns: new Map([["t-pass", liveExtraTurn]]),
+      itemVersions: new Map([["t-pass:m-live-extra", 10]]),
+      turnVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      transcriptEvents: new Map(),
+    };
+    assert.equal(
+      mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateMain }).items.some(i => i.id === "m-live-extra"),
+      true,
+      "非子代理被动唤醒末轮必须启用流式防回退保护",
+    );
+    const passiveStateSub = { ...passiveStateMain, thread: { id: "agy-sub", backend: "antigravity", viewKind: "subagent", passiveActiveTurnId: "t-pass" } };
+    assert.equal(
+      mergeHistoryTurn(snapWithoutExtra, 12, { cached: false, state: passiveStateSub }).items.some(i => i.id === "m-live-extra"),
+      false,
+      "子代理视图不得启用 passiveStreaming 保留旧项",
+    );
+  });
+});
+
+test("Antigravity 被动唤醒：主面板事件更新编辑态，满足条件后再标已读", async () => {
+  await withPassiveHistory(({ state, markReadCalls, scheduleReloadCalls, mockMainPane, createMainSessionPanelCallbacks, eventSyncMod }) => {
+    const cbs = createMainSessionPanelCallbacks();
+    state.syncEditableCalls = 0;
+    scheduleReloadCalls.length = 0;
+    mockMainPane.state.historyInitialized = false;
+    cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "active" }, passiveActiveTurnId: "t-missing" }, {}, mockMainPane);
+    assert.equal(state.syncEditableCalls, 1, "主面板进入被动唤醒必须同步撤下旧编辑态");
+    assert.equal(scheduleReloadCalls.length, 1, "冷切在途进入被动唤醒必须调度补拉");
+
+    scheduleReloadCalls.length = 0;
+    mockMainPane.state.historyInitialized = false;
+    mockMainPane.state.historyAutoFailed = false;
+    cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
+    assert.equal(scheduleReloadCalls.length, 1, "冷切未初始化阶段跳过实时 item/updated 须触发补拉");
+    mockMainPane.state.historyAutoFailed = true;
+    cbs.onEventApplied({ method: "item/updated" }, { turnId: "t-unseen" }, { ingestResult: { ingested: false } }, mockMainPane);
+    assert.equal(scheduleReloadCalls.length, 1, "historyAutoFailed=true 时必须熔断不循环补拉");
+    mockMainPane.state.historyAutoFailed = false;
+
+    markReadCalls.length = 0;
+    mockMainPane.state.historyInitialized = false;
+    mockMainPane.state.passiveReadPending = false;
+    cbs.onEventApplied({ method: "thread/status/changed" }, { status: { type: "idle" }, passiveSettled: true }, {}, mockMainPane);
+    assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "未初始化时收到 passiveSettled 必须登记 pendingPassiveReadThreadId");
+    assert.equal(mockMainPane.state.passiveReadPending, true, "未初始化时必须置 passiveReadPending = true");
+    assert.equal(markReadCalls.length, 1, "passiveSettled=true 回 idle 须立即尝试 markVisibleThreadRead");
+
+    cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: true, fastChanged: true });
+    assert.equal(mockMainPane.state.passiveReadPending, true, "旧快照 runtimeChanged 不得过早清掉 passiveReadPending");
+    cbs.onReconcileThread({ id: "agy-r3", hasUnreadTurn: false }, null, { runtimeChanged: false, fastChanged: true });
+    assert.equal(mockMainPane.state.passiveReadPending, false, "权威已读新快照应清除 passiveReadPending");
+
+    mockMainPane.state.passiveReadPending = true;
+    eventSyncMod.setPendingPassiveReadThreadId("agy-r3");
+    mockMainPane.state.historyInitialized = true;
+    mockMainPane.state.historyError = null;
+    mockMainPane.state.transcriptChecking = false;
+    mockMainPane.state.latestHistoryReadFailed = true;
+    markReadCalls.length = 0;
+    cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+    assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "历史读取失败时不得提前销毁 pendingPassiveReadThreadId");
+    assert.equal(mockMainPane.state.passiveReadPending, true);
+    assert.equal(markReadCalls.length, 0);
+
+    mockMainPane.state.latestHistoryReadFailed = false;
+    state.hidden = true;
+    cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+    assert.equal(eventSyncMod.pendingPassiveReadThreadId, "agy-r3", "页面隐藏时不得提前销毁 pendingPassiveReadThreadId");
+    assert.equal(markReadCalls.length, 0);
+
+    state.hidden = false;
+    cbs.onAfterThreadAndHistory({ id: "agy-r3" }, { threadId: "agy-r3", isCurrent: () => true });
+    assert.equal(eventSyncMod.pendingPassiveReadThreadId, null, "满足全部条件时须消费 pendingPassiveReadThreadId");
+    assert.equal(mockMainPane.state.passiveReadPending, false);
+    assert.deepEqual(markReadCalls, [["agy-r3"]], "满足全部条件时须补发 markVisibleThreadRead");
+
+    markReadCalls.length = 0;
+    eventSyncMod.setPendingOpenReadVersion(9);
+    cbs.onThreadReadCommitted({ id: "agy-r3", title: "AGY" }, { threadId: "agy-r3", epoch: 9, initialSelection: false });
+    assert.equal(eventSyncMod.pendingOpenReadVersion, null);
+    assert.deepEqual(markReadCalls, [["agy-r3", { opened: true }]], "主面板接管冷切后必须按原契约补交 opened: true 已读");
+
+    markReadCalls.length = 0;
+    mockMainPane.state.passiveReadPending = true;
+    cbs.onAfterHistoryPage({ threadId: "agy-r3", latestPage: true });
+    assert.equal(mockMainPane.state.passiveReadPending, false);
+    assert.deepEqual(markReadCalls, [["agy-r3"]]);
+  });
+});
+
+test("Antigravity 被动唤醒：模型、事件与会话选择同步", verifyPassiveModelEventSyncAndSelect15);

@@ -3210,7 +3210,7 @@ test("最终助手回复后的尾部报错独占主会话流一行以红字呈�
   assert.equal(sheet.hasDeclaration(".turn > .activity-error-row.tone-warning", "color", /^var\(--warning-text,\s*var\(--warning\)\)$/), true);
 });
 
-test("会话报错双级语义直染（方案 A）：样式与正文区分，且 --danger-text 与 --warning-text 满足 4.5:1 对比度", async () => {
+test("会话报错：双级语义配色与图标和折叠箭头的对齐", async () => {
   const sheet = loadHarnessCss();
   const dangerVar = /^var\(--danger-text,\s*var\(--danger\)\)$/;
   const warningVar = /^var\(--warning-text,\s*var\(--warning\)\)$/;
@@ -3374,7 +3374,9 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.equal(sheet.hasDeclaration(".fork-source-label", "min-width", "0"), true, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
   for (const sel of [".fork-source > .ui-icon", ".reconnecting-chevron"])
     assert.equal(sheet.hasAnyDeclaration(sel, "margin-top"), false, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
+});
 
+test("会话报错：实际渲染区分错误与警告并保留详情", async () => {
   await withHarnessMocks(mockModules(["diagnostics", "platform"]), async loader => {
     const themeFiles = await loader.importModule("features/appearance/theme-files.js");
     const themeApi = await loader.importModule("features/appearance/theme.js");

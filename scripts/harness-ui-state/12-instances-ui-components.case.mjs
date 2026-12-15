@@ -1768,7 +1768,7 @@ test("Claude 本机独立 API 设置页采用单表合并模型映射（4 档固
   assertInstanceApiStyleContracts();
 });
 
-test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小时制补零日期，工作区与代理管理器口径一致", async () => {
+test("Token 简写覆盖 k、M、B 的进位和异常输入", async () => {
   // 1. Token 简写（含 B 单位与边界进位，不出现 1000k / 1000M）
   for (const [input, expected] of [
     [0, "0"],
@@ -1798,7 +1798,9 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     assert.equal(formatExactTokenCount(invalid), "—");
   }
   assert.equal(formatExactTokenCount(283393), "283,393");
+});
 
+test("用量数字滚动区分同单位更新与跨单位切换", async () => {
   // 2. B 单位支持底栏滚轮动画同单位逐位滚动与 M -> B 跨单位整体过渡
   const h = await composerMetricsHarness({ animate: true });
   const c = h.context;
@@ -1816,7 +1818,9 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     h.animations.slice(beforeRoll).some(a => a.target.className === "composer-metric-track"),
     "B 单位内变化应逐位滚动",
   );
+});
 
+test("耗时格式区分精确与整秒，支持中英文", async () => {
   // 3. 精确耗时与整秒耗时（默认紧凑英文，同时支持显式指定 locale: "en" | "zh"）
   for (const [ms, expectedEn, expectedZh] of [
     [0, "0ms", "0毫秒"],
@@ -1852,7 +1856,9 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(formatDuration(215, { locale: "zh" }), "3分35秒");
   assert.equal(formatDuration(215, { locale: "unknown" }), "3m35s");
   assert.equal(formatDuration(-1), null);
+});
 
+test("日期格式覆盖午夜补零、指定时区、定时发送和消息时间", async () => {
   // 4. 24 小时制补零日期时间（含午夜 00 点防 24:xx 回归、指定时区、响应式三档、定时发送、消息气泡）
   const localMidnight = new Date(2026, 2, 5, 0, 5, 9).getTime();
   assert.equal(formatDateTime(localMidnight), "2026-03-05 00:05:09");
@@ -1905,7 +1911,9 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   assert.equal(formatQuotaResetDetailed(1000 + 138 * 60000, 1000), "2小时18分钟");
   assert.equal(formatQuotaResetDetailed(1000, 1000, { fullWindow: "5小时" }), "5小时");
   assert.equal(formatQuotaResetDetailed(500, 1000), "");
+});
 
+test("活动摘要与目标卡片的精确时长和简写", async () => {
   // 5. 活动摘要与目标卡片均使用统一格式（活动显式采用中文并保持 1秒 下限、目标显示简写并在 title 保留精确值）
   await withHarnessMocks(
     mockModules(["coreState", "threadCache", "toolInfo", "dom", "notice", "capabilities"], {
@@ -1946,7 +1954,10 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
     },
     { globals: { window: { innerWidth: 1200, innerHeight: 800, visualViewport: null } } },
   );
+});
 
+test("代理管理器与工作区的 Token、耗时和时间格式一致", async () => {
+  const localMidnight = new Date(2026, 2, 5, 0, 5, 9).getTime();
   // 6. 校验独立代理管理器 lib/format.ts 与工作区 format.js 的输出完全一致（零 VM：通过 TS 转译为 ESM + data URL 原生 import）
   const managerFormatTs = await readFile(new URL("../../apps/elves-management/src/lib/format.ts", import.meta.url), "utf8");
   const { loadTypeScript } = await import("../harness-undeclared-names.mjs");
@@ -3215,7 +3226,7 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
   assert.equal(selMod.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"), false);
 });
 
-test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁编辑、metrics 源隔离、实例高级选项开关与主会话删除提示", async () => {
+async function createAgySideSession() {
   const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
   const sideId = "antigravity-99999999-1111-4000-8000-000000000002";
   const state = {
@@ -3241,6 +3252,11 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   coreStateMod.setNativeConnectionVersion(1);
   const relatedStateMod = await loader.importModule("features/session/related-state.js");
   const capMod = await loader.importModule("features/session/capabilities.js");
+  return { parentId, sideId, state, loader, sessionObj, relatedStateMod, capMod };
+}
+
+test("Antigravity：主会话能力缓存与侧边会话的编辑、统计和选择边界", async () => {
+  const { parentId, sideId, state, loader, sessionObj, relatedStateMod, capMod } = await createAgySideSession();
   const actionCapMod = await loader.importModule("features/session/action-capabilities.js");
   const selMod = await loader.importModule("features/conversation/selection.js");
   const metricsMod = await loader.importModule("features/composer/metrics.js");
@@ -3276,32 +3292,9 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), true);
   state.thread = { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } };
   assert.equal(selMod.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), false);
-
-  // 4) Antigravity 实例设置页高级选项：渲染“持久侧边会话”开关，并在旧 CLI 不支持侧边时禁用提示升级。
-  const collectNodeText = n => (!n ? "" : (n.textContent || "") + (n.children || []).map(collectNodeText).join(""));
-  for (const [val, capSide, expectDisabled] of [
-    [false, true, false],
-    [true, true, false],
-    [false, false, true],
-  ]) {
-    const scenario = await mountInstanceSettingsScenario({
-      desktopCapability: true,
-      backend: "antigravity",
-      instanceId: "antigravity:local",
-      capabilities: { sideThreads: capSide },
-      extraSettings: [],
-      settingsOverrides: { persistentSideThreads: val },
-    });
-    const sectionTitles = scenario.page.querySelectorAll("h4").map(collectNodeText);
-    assert.ok(sectionTitles.includes("高级选项"), "Antigravity 设置页应渲染高级选项分组");
-    const persistentSwitch = scenario.findById("settings-general-persistentSideThreads");
-    assert.ok(persistentSwitch, "高级选项应渲染持久侧边会话开关");
-    assert.equal(persistentSwitch.checked, val);
-    assert.equal(persistentSwitch.disabled, expectDisabled);
-    scenario.mounted.dispose();
-  }
-
-  // 5 & 6) R1/方案A 回归：闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
+});
+test("Antigravity：闲置退订的临时侧边仍允许标记已读", async () => {
+  const { sideId, state, capMod } = await createAgySideSession();
   state.selectedId = sideId;
   state.thread = {
     id: sideId,
@@ -3315,27 +3308,9 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   };
   assert.equal(capMod.threadReadOnly(sideId), true);
   assert.equal(capMod.threadActionReadOnly("markRead", sideId), false, "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点");
-
-  const dedupScenario = await mountInstanceSettingsScenario({
-    desktopCapability: true,
-    backend: "antigravity",
-    instanceId: "antigravity:local",
-    models: [],
-    capabilities: { sideThreads: true },
-    capabilityError: "探活超时",
-    extraSettings: [],
-    settingsOverrides: { hiddenModelIds: [], persistentSideThreads: false },
-  });
-  const hintTexts = dedupScenario.page.querySelectorAll(".appearance-hint").map(collectNodeText);
-  assert.equal(hintTexts.filter(text => text.includes("探活超时")).length, 1, "探活超时错误应仅由 renderModelVisibility 渲染一次");
-  assert.equal(
-    hintTexts.filter(text => text.includes("部分 Antigravity 实例能力核对失败")).length,
-    0,
-    "当 renderModelVisibility 已渲染过空目录 capabilityError 时，常规与高级选项不得重复渲染",
-  );
-  dedupScenario.mounted.dispose();
-
-  // 7) 方案 A 架构收口回归：
+});
+test("Antigravity：主会话切换不改变侧边与子智能体的轮询资格", async () => {
+  const { parentId, sideId, state, sessionObj, capMod } = await createAgySideSession();
   // 7a) panePollingEnabled 面板级纯判定不耦合左侧主面板单例状态（切 Claude / 新建态 / 不支持侧边的 AGY 主会话均不中断右侧轮询）。
   const agySubagentId = "antigravity-agent-parent__child";
   const claudeMainId = "claude-00000000-0000-4000-8000-000000000001";
@@ -3365,8 +3340,52 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
     false,
     "显式声明 subagents: false 的子智能体面板应停止轮询",
   );
-
-  // 7b) dismissSideCreation 手机全屏退出（无动画与带动画两条路径）均必须调用 updateComposer 解除输入锁。
+});
+const collectNodeText = n => (!n ? "" : (n.textContent || "") + (n.children || []).map(collectNodeText).join(""));
+test("Antigravity：持久侧边开关按 CLI 能力显示和禁用", async () => {
+  for (const [val, capSide, expectDisabled] of [
+    [false, true, false],
+    [true, true, false],
+    [false, false, true],
+  ]) {
+    const scenario = await mountInstanceSettingsScenario({
+      desktopCapability: true,
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      capabilities: { sideThreads: capSide },
+      extraSettings: [],
+      settingsOverrides: { persistentSideThreads: val },
+    });
+    const sectionTitles = scenario.page.querySelectorAll("h4").map(collectNodeText);
+    assert.ok(sectionTitles.includes("高级选项"), "Antigravity 设置页应渲染高级选项分组");
+    const persistentSwitch = scenario.findById("settings-general-persistentSideThreads");
+    assert.ok(persistentSwitch, "高级选项应渲染持久侧边会话开关");
+    assert.equal(persistentSwitch.checked, val);
+    assert.equal(persistentSwitch.disabled, expectDisabled);
+    scenario.mounted.dispose();
+  }
+});
+test("Antigravity：空模型目录中的探活错误只显示一次", async () => {
+  const dedupScenario = await mountInstanceSettingsScenario({
+    desktopCapability: true,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    models: [],
+    capabilities: { sideThreads: true },
+    capabilityError: "探活超时",
+    extraSettings: [],
+    settingsOverrides: { hiddenModelIds: [], persistentSideThreads: false },
+  });
+  const hintTexts = dedupScenario.page.querySelectorAll(".appearance-hint").map(collectNodeText);
+  assert.equal(hintTexts.filter(text => text.includes("探活超时")).length, 1, "探活超时错误应仅由 renderModelVisibility 渲染一次");
+  assert.equal(
+    hintTexts.filter(text => text.includes("部分 Antigravity 实例能力核对失败")).length,
+    0,
+    "当 renderModelVisibility 已渲染过空目录 capabilityError 时，常规与高级选项不得重复渲染",
+  );
+  dedupScenario.mounted.dispose();
+});
+test("手机退出侧边创建时解除输入锁，动画期间维持菜单冻结", async () => {
   for (const animate of [false, true]) {
     let composerUpdated = 0;
     let coveredDuringComposerUpdate = false;
@@ -3477,303 +3496,6 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   }
 });
 
-test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、左侧无标题快捷栏、复用公共 Select、日历列内同行底栏与 Esc 撤销回焦", async () => {
-  const docListeners = new Map();
-  const bodyChildren = [];
-  let activeElement = null;
-
-  function makeNode(tag, className = "", text = undefined) {
-    const attrs = new Map();
-    const listeners = new Map();
-    const { addEventListener } = orderedListeners(listeners);
-    const node = testNode(tag, className, text, {
-      style: {},
-      disabled: false,
-      hidden: false,
-      focusCount: 0,
-      setAttribute(name, value) {
-        attrs.set(name, String(value));
-      },
-      getAttribute(name) {
-        return attrs.has(name) ? attrs.get(name) : null;
-      },
-      hasAttribute(name) {
-        return attrs.has(name);
-      },
-      removeAttribute(name) {
-        attrs.delete(name);
-      },
-      getBoundingClientRect() {
-        return { left: 100, top: 100, right: 320, bottom: 136, width: 220, height: 36 };
-      },
-      addEventListener,
-      dispatchEvent(ev) {
-        for (const fn of listeners.get(ev.type) || []) fn(ev);
-        if (ev.type === "change" && typeof node.onchange === "function") node.onchange(ev);
-        return true;
-      },
-      focus() {
-        node.focusCount += 1;
-        activeElement = node;
-      },
-      click() {
-        if (typeof node.onclick === "function") node.onclick({ target: node });
-        for (const fn of listeners.get("click") || []) fn({ target: node });
-      },
-    });
-    return node;
-  }
-
-  function collectAll(root) {
-    const out = [root];
-    for (const child of root.children || []) out.push(...collectAll(child));
-    return out;
-  }
-
-  const fakeBody = makeNode("body");
-  fakeBody.children = bodyChildren;
-  const fakeDocument = {
-    body: fakeBody,
-    createElement: tag => makeNode(tag),
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, []);
-      docListeners.get(type).push(fn);
-    },
-    removeEventListener(type, fn) {
-      const list = docListeners.get(type);
-      if (!list) return;
-      const idx = list.indexOf(fn);
-      if (idx >= 0) list.splice(idx, 1);
-    },
-  };
-
-  let openedSelectPopup = null;
-  const loader = loadFixture(
-    [],
-    {
-      dom: {
-        element: (tag, className = "", text = undefined) => makeNode(tag, className, text),
-        button: (label, ariaLabel, onClick, className = "") => {
-          const node = makeNode("button", className, label);
-          node.type = "button";
-          if (ariaLabel) node.setAttribute("aria-label", ariaLabel);
-          node.onclick = onClick;
-          return node;
-        },
-      },
-      icons: { icon: name => makeNode("span", `ui-icon ${name}`) },
-      popup: {
-        closePopup() {
-          openedSelectPopup = null;
-        },
-        togglePopup(trigger) {
-          openedSelectPopup = trigger;
-        },
-        openPopup(trigger) {
-          openedSelectPopup = trigger;
-        },
-        registerSelectCommitter() {},
-        renderPopup() {},
-      },
-      position: { menuHorizontalLeft: box => box.left },
-    },
-    {
-      document: fakeDocument,
-      window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
-    },
-  );
-
-  const selectMod = await loader.importModule("ui/select.js");
-  const datetimeMod = await loader.importModule("ui/datetime.js");
-  registerCleanup(() => {
-    try {
-      datetimeMod.closeDateTimePicker({ immediate: true });
-    } catch {}
-  });
-
-  assert.deepEqual({ ...datetimeMod.DATETIME_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
-  assert.deepEqual([...datetimeMod.DATETIME_SIZES], ["sm", "md", "lg"]);
-  assert.deepEqual([...datetimeMod.DATETIME_MODES], ["datetime", "date", "date-range"]);
-  assert.deepEqual([...datetimeMod.DATETIME_TRIGGER_MODES], ["icon", "trigger"]);
-
-  const changes = [];
-  const baseMs = new Date(2026, 11, 1, 9, 30, 0, 0).getTime();
-  const minMs = new Date(2026, 11, 1, 9, 0, 0, 0).getTime();
-  const maxMs = new Date(2026, 11, 2, 9, 0, 0, 0).getTime();
-  // 默认模式为 icon 触发方式：仅点击右侧图标触发，左侧文本支持直接修改
-  const picker = datetimeMod.createDateTimePicker({
-    id: "test-dt",
-    label: "发送时间",
-    mode: "datetime",
-    size: "md",
-    value: baseMs,
-    min: minMs,
-    max: maxMs,
-    presets: [
-      { label: "今天 10:00", resolve: () => new Date(2026, 11, 1, 10, 0, 0, 0).getTime() },
-      { label: "超范围预设", resolve: () => new Date(2026, 11, 5, 10, 0, 0, 0).getTime() },
-    ],
-    onChange: (val, ms) => changes.push({ val, ms }),
-  });
-
-  assert.equal(picker.tagName, "DIV");
-  assert.equal(picker.triggerMode, "icon");
-  assert.ok(picker.className.includes("ui-datetime-trigger"));
-  assert.ok(picker.className.includes("ui-datetime-trigger--md"));
-  assert.ok(picker.className.includes("ui-datetime-trigger--mode-icon"));
-  assert.equal(picker.value, "2026-12-01T09:30");
-  assert.equal(picker.min, "2026-12-01T09:00");
-  assert.equal(picker.max, "2026-12-02T09:00");
-  assert.equal(picker.inputElement.tagName, "INPUT");
-  assert.equal(picker.inputElement.value, "2026-12-01 09:30");
-  assert.equal(picker.iconButton.tagName, "BUTTON");
-  assert.ok(picker.iconButton.children[0].className.includes("ui-datetime-icon"));
-
-  // icon 模式下点击输入区域或容器本身不打开浮层，直接修改文本即可更新值并规范格式化
-  picker.click();
-  picker.inputElement.click();
-  assert.equal(datetimeMod.activeDateTimePicker, null, "icon 模式下点击输入区不得弹出日历浮层");
-
-  picker.inputElement.value = "2026/12/1 9:5";
-  picker.inputElement.dispatchEvent(new Event("input"));
-  assert.equal(picker.value, "2026-12-01T09:05");
-  assert.equal(changes.at(-1).val, "2026-12-01T09:05");
-  picker.inputElement.dispatchEvent(new Event("blur"));
-  assert.equal(picker.inputElement.value, "2026-12-01 09:05", "失焦后自动规范化为 YYYY-MM-DD HH:mm");
-
-  // 非法日期文本清空结构化值但保留用户输入原文，避免无提示清空
-  picker.inputElement.value = "2026-02-30 10:00";
-  picker.inputElement.dispatchEvent(new Event("input"));
-  assert.equal(picker.value, "");
-  assert.equal(picker.inputElement.value, "2026-02-30 10:00");
-
-  // 程序同步不触发 change，错误态同步到外框与内部输入框，禁用同步到输入框与图标按钮
-  const changeCountBeforeSync = changes.length;
-  datetimeMod.setDateTimeValue(picker, new Date(2026, 11, 1, 9, 45, 0, 0).getTime());
-  assert.equal(picker.value, "2026-12-01T09:45");
-  assert.equal(picker.inputElement.value, "2026-12-01 09:45");
-  assert.equal(changes.length, changeCountBeforeSync);
-  datetimeMod.setDateTimeInvalid(picker, true);
-  assert.equal(picker.getAttribute("aria-invalid"), "true");
-  assert.equal(picker.inputElement.getAttribute("aria-invalid"), "true");
-  datetimeMod.setDateTimeInvalid(picker, false);
-  assert.equal(picker.getAttribute("aria-invalid"), null);
-  assert.equal(picker.inputElement.getAttribute("aria-invalid"), null);
-  picker.disabled = true;
-  assert.equal(picker.inputElement.disabled, true);
-  assert.equal(picker.iconButton.disabled, true);
-  assert.equal(picker.dataset.disabled, "true");
-  picker.iconButton.click();
-  assert.equal(datetimeMod.activeDateTimePicker, null, "禁用时点击图标不打开浮层");
-  picker.disabled = false;
-
-  // 仅点击右侧日历图标才打开浮层：验证左侧无标题快捷栏、无原生 <select>、无冗长描述文案、日历列内底栏同行布局
-  picker.iconButton.click();
-  const popover = datetimeMod.activeDateTimePicker?.node;
-  assert.ok(popover);
-  assert.equal(picker.getAttribute("aria-expanded"), "true");
-  assert.equal(picker.iconButton.getAttribute("aria-expanded"), "true");
-  const allNodes = collectAll(popover);
-  assert.equal(
-    allNodes.some(n => n.tagName === "SELECT"),
-    false,
-    "时间选择不得使用原生 <select>",
-  );
-  assert.equal(
-    allNodes.some(n => /快捷选择|可选范围|UTC\+/.test(n.textContent)),
-    false,
-    "不显示快捷选择标题及冗长格式/时区/范围描述",
-  );
-
-  const body = popover.children[0];
-  assert.equal(body.className, "ui-datetime-body");
-  assert.equal(body.children[0].className, "ui-datetime-presets", "快捷栏位于日历左侧");
-  assert.equal(body.children[1].className, "ui-datetime-content", "右侧为日历与底栏列");
-  assert.equal(popover.children.length, 1, "底栏不跨越到快捷栏下方");
-
-  const presetBtns = body.children[0].children;
-  assert.equal(presetBtns.length, 2);
-  assert.equal(presetBtns[0].disabled, false);
-  assert.equal(presetBtns[1].disabled, true, "超出范围的快捷项应禁用");
-
-  const contentChildren = body.children[1].children;
-  assert.equal(contentChildren[0].className, "ui-datetime-calendar");
-  assert.equal(contentChildren[1].className, "ui-datetime-footer", "时间与确定底栏严格位于日历列内");
-
-  const { hourSelect, minSelect, confirmBtn } = datetimeMod.activeDateTimePicker;
-  assert.ok(hourSelect.className.includes("select-trigger"), "小时复用公共 ui/select.js");
-  assert.ok(minSelect.className.includes("select-trigger"), "分钟复用公共 ui/select.js");
-  assert.equal(hourSelect.popupWidth, 96);
-  assert.equal(minSelect.popupWidth, 96);
-  assert.ok(confirmBtn.className.includes("ui-button--primary") && confirmBtn.className.includes("ui-button--sm"));
-  assert.equal(confirmBtn.textContent, "确定");
-
-  // 点击快捷项立即更新值；随后通过公共 Select 提交小时与分钟，输入框同步显示
-  presetBtns[0].click();
-  assert.equal(picker.value, "2026-12-01T10:00");
-  assert.equal(picker.inputElement.value, "2026-12-01 10:00");
-  assert.equal(changes.at(-1).val, "2026-12-01T10:00");
-
-  selectMod.commitSelectValue(hourSelect, "14");
-  assert.equal(picker.value, "2026-12-01T14:00");
-  selectMod.commitSelectValue(minSelect, "25");
-  assert.equal(picker.value, "2026-12-01T14:25");
-  assert.equal(picker.inputElement.value, "2026-12-01 14:25");
-
-  // Esc 撤销本次未确认修改并恢复图标按钮焦点
-  const iconFocusBefore = picker.iconButton.focusCount;
-  const escEvent = {
-    key: "Escape",
-    defaultPrevented: false,
-    isComposing: false,
-    preventDefault() {
-      this.defaultPrevented = true;
-    },
-    stopPropagation() {},
-  };
-  for (const fn of [...(docListeners.get("keydown") || [])]) fn(escEvent);
-  assert.equal(datetimeMod.activeDateTimePicker, null);
-  assert.equal(picker.value, "2026-12-01T09:45", "Esc 应撤销回打开前的值");
-  assert.equal(picker.inputElement.value, "2026-12-01 09:45");
-  assert.equal(picker.iconButton.focusCount, iconFocusBefore + 1, "Esc 关闭后应恢复图标触发器焦点");
-
-  // 再次打开修改并点击确定：保留新值且恢复焦点
-  picker.iconButton.click();
-  selectMod.commitSelectValue(datetimeMod.activeDateTimePicker.hourSelect, "11");
-  datetimeMod.activeDateTimePicker.confirmBtn.click();
-  assert.equal(datetimeMod.activeDateTimePicker, null);
-  assert.equal(picker.value, "2026-12-01T11:45");
-
-  // 显式 triggerMode: "trigger"（点击整块触发器打开浮层）与仅日期模式
-  const datePicker = datetimeMod.createDateTimePicker({
-    label: "日期",
-    mode: "date",
-    triggerMode: "trigger",
-    size: "sm",
-    compact: true,
-    value: "2026-12-01",
-  });
-  assert.equal(datePicker.tagName, "BUTTON");
-  assert.equal(datePicker.triggerMode, "trigger");
-  assert.equal(datePicker.inputElement, null);
-  assert.equal(datePicker.iconButton, null);
-  assert.ok(datePicker.className.includes("ui-datetime-trigger--sm"));
-  assert.ok(datePicker.className.includes("ui-datetime-trigger--compact"));
-  assert.ok(datePicker.className.includes("ui-datetime-trigger--mode-trigger"));
-  datePicker.click();
-  const datePop = datetimeMod.activeDateTimePicker?.node;
-  assert.ok(datePop, "trigger 模式下点击整块触发器即打开浮层");
-  const dateBody = datePop.children[0];
-  assert.equal(dateBody.children.length, 1, "无预设时自动隐藏左侧快捷栏");
-  assert.equal(dateBody.children[0].children.length, 1, "date 模式不渲染底部时间确认栏");
-  const day15 = collectAll(datePop).find(n => n.className.includes("ui-datetime-day") && n.textContent === "15" && !n.className.includes("is-outside"));
-  day15.click();
-  assert.equal(datePicker.value, "2026-12-15");
-  assert.equal(datetimeMod.activeDateTimePicker, null);
-  void openedSelectPopup;
-  void activeElement;
-});
-
 test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定时任务统一接入 ui/datetime.js、无原生 datetime-local、满足第 55 条比例与分层关闭", async () => {
   const css = loadHarnessCss();
   // 行为校验：ui/datetime.js 导出 createDateTimePicker / closeDateTimePicker / isDateTimeOwnedPopup，
@@ -3782,6 +3504,10 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.equal(typeof dtMod.createDateTimePicker, "function");
   assert.equal(typeof dtMod.closeDateTimePicker, "function");
   assert.equal(typeof dtMod.isDateTimeOwnedPopup, "function");
+  assert.deepEqual({ ...dtMod.DATETIME_HEIGHTS }, { sm: 32, md: 36, lg: 40 });
+  assert.deepEqual([...dtMod.DATETIME_SIZES], ["sm", "md", "lg"]);
+  assert.deepEqual([...dtMod.DATETIME_MODES], ["datetime", "date", "date-range"]);
+  assert.deepEqual([...dtMod.DATETIME_TRIGGER_MODES], ["icon", "trigger"]);
   const closeOrder = [];
   let popOpen = true;
   let dtOpen = true;
@@ -3862,9 +3588,8 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
   assert.ok(css.hasDeclaration(".ui-datetime-body", "flex-direction", "column", { media: "(max-width: 760px)" }));
 });
 
-test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
+test("图标职责：检测底框、间距和热区等非图形样式", () => {
   const css = loadHarnessCss();
-
   // 1. 全仓扫描 assets/harness/**/*.js 收集 icon() 扩展类并校验非零 padding/margin 已统一迁入
   //    scripts/check-harness-assets.mjs 的 collectIconExtensionClasses / validateIconSpacingRules；
   //    此处对门禁规则自检（合成源码提取、多行规则、逻辑边距、外层容器不误报）并校验实际 CSS 中的 .ui-icon 与典型扩展图标类。
@@ -3880,7 +3605,10 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
 
   const violations = validateIconSpacingRules(sampledClasses, css);
   assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
+});
 
+test("图标职责：独立外框与过程错误箭头按首行对齐", async () => {
+  const css = loadHarnessCss();
   // 2. 图标底框与首行居中槽位 CSS 规格由独立容器承载
   assert.ok(css.hasDeclaration(".edited-files-icon", "display", "inline-flex"));
   assert.ok(css.hasDeclaration(".edited-files-icon", "align-items", "center"));
@@ -3942,7 +3670,9 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
       "槽位内应保留 .reconnecting-chevron 图标",
     );
   });
+});
 
+test("图标职责：继续自聊天按钮使用独立图标槽", async () => {
   // 2.2 运行时 DOM 校验：继续自聊天按钮以独立 .fork-source-icon 槽位包裹 .ui-icon，标题位于 .fork-source-label 且点击跳转原会话
   const forkSelected = [];
   const makeForkNode = (tag, className = "", textContent = "") => {
@@ -4085,7 +3815,10 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
     },
     { globals: { document: { createElement: tag => makeForkNode(tag) } } },
   );
+});
 
+test("图标职责：动作输入框和菜单保持图标尺寸与高度", async () => {
+  const css = loadHarnessCss();
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-height", "0", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "padding", "0 8px", { media: null }));
@@ -4217,11 +3950,8 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.ok(css.hasDeclaration(".appearance-screen .ui-input-unit", "--ui-input-responsive-width", "var(--settings-input-width)", { media: null }));
 });
 
-test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
-  const styleCss = loadHarnessCss();
+test("普通单行与动作输入框保留字号、紧凑样式和定宽设置", async () => {
   const inputModule = await import("../../assets/harness/ui/input.js");
-
-  // 1. ui/input.js 新增普通单行输入与后置图标动作输入封装
   const makeFakeInputEl = tag => ({
     ...inputNode(tag),
     type: "",
@@ -4259,114 +3989,10 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
   }
+});
 
-  // 2. ui/datetime.js date-range 范围模式：预设应用、点选起止与自动排序、清空、Esc 撤销回焦
-  const bodyChildren = [];
-  const docListeners = new Map();
-  const makeNode = (tag, cls = "", text = undefined) => {
-    const attrs = new Map();
-    const node = testNode(tag, cls, text, {
-      type: "",
-      id: "",
-      title: "",
-      disabled: false,
-      style: {},
-      ...mapAttrBindings(attrs),
-      getBoundingClientRect: () => ({ left: 100, top: 80, right: 340, bottom: 116, width: 240, height: 36 }),
-      focus() {},
-    });
-    return node;
-  };
-
-  const dtLoader = loadFixture(
-    [],
-    {
-      dom: {
-        element: (tag, cls = "", text = undefined) => makeNode(tag, cls, text),
-        button: (text, label, onClick, cls = "") => {
-          const btn = makeNode("button", cls, text);
-          btn.type = "button";
-          btn.setAttribute("aria-label", label);
-          btn.onclick = onClick;
-          return btn;
-        },
-      },
-      icons: { icon: name => makeNode("span", `ui-icon icon-${name}`) },
-      popup: { openPopup() {}, togglePopup() {}, closePopup() {}, registerSelectCommitter() {}, renderPopup() {} },
-      position: { menuHorizontalLeft: box => box.left },
-    },
-    {
-      document: {
-        body: {
-          children: bodyChildren,
-          append(...items) {
-            bodyChildren.push(...items.filter(Boolean));
-          },
-        },
-        createElement: tag => makeNode(tag),
-        addEventListener(name, fn) {
-          docListeners.set(name, fn);
-        },
-        removeEventListener(name) {
-          docListeners.delete(name);
-        },
-      },
-      window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
-    },
-  );
-
-  const dtApi = await dtLoader.importModule("ui/datetime.js");
-  registerCleanup(() => {
-    try {
-      dtApi.closeDateTimePicker({ immediate: true });
-    } catch {}
-  });
-
-  const rangeEvents = [];
-  const d1 = new Date(2026, 11, 5, 0, 0, 0, 0).getTime();
-  const d2 = new Date(2026, 11, 12, 0, 0, 0, 0).getTime();
-  const rangePicker = dtApi.createDateTimePicker({
-    id: "test-range",
-    ariaLabel: "时间范围",
-    mode: "date-range",
-    placeholder: "全部时间",
-    presets: [{ label: "12月5日至12日", resolve: () => ({ start: d1, end: d2 }) }],
-    onRangeChange: (start, end) => rangeEvents.push([start, end]),
-  });
-  assert.equal(rangePicker.triggerMode, "trigger", "date-range 模式固定使用 trigger 整块触发");
-  const pop = dtApi.openDateTimePicker(rangePicker);
-  assert.ok(pop && /\bui-datetime-popover--range\b/.test(pop.className), "应打开 date-range 范围浮层");
-  const presetBtn = pop.querySelector(".ui-datetime-preset");
-  assert.ok(presetBtn, "应渲染左侧快捷范围预设按钮");
-  presetBtn.onclick();
-  assert.deepEqual(rangeEvents.at(-1), [d1, d2]);
-  const dayCells = pop.querySelectorAll(".ui-datetime-day");
-  assert.ok(
-    dayCells.some(cell => /\bis-in-range\b/.test(cell.className)),
-    "区间中间日期应具备 is-in-range 高亮类",
-  );
-  // 点选新日期再反序点击更早日期应自动互换为有序区间
-  const dec10 = dayCells.find(cell => cell.dataset.date === "2026-12-10");
-  const dec08 = dayCells.find(cell => cell.dataset.date === "2026-12-08");
-  assert.ok(dec10 && dec08);
-  dec10.onclick();
-  assert.deepEqual(rangeEvents.at(-1), [new Date(2026, 11, 10).getTime(), null]);
-  dec08.onclick();
-  assert.deepEqual(rangeEvents.at(-1), [new Date(2026, 11, 8).getTime(), new Date(2026, 11, 10).getTime()]);
-  // 按 Esc 应撤销本次未确认修改并恢复打开前的空范围
-  docListeners.get("keydown")?.({
-    key: "Escape",
-    defaultPrevented: false,
-    isComposing: false,
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  assert.equal(dtApi.activeDateTimePicker, null);
-  assert.equal(rangePicker.startMs, null);
-  assert.equal(rangePicker.endMs, null);
-
-  // 3. 共享样式的 @harness-shared-ui 标记完整配对并覆盖核心公共组件
-  const { blocks, errors } = styleCss.listSharedUiBlocks();
+test("公共组件共享样式标记完整配对并覆盖核心控件", () => {
+  const { blocks, errors } = loadHarnessCss().listSharedUiBlocks();
   assert.deepEqual(errors, [], `@harness-shared-ui 起止标记名称和顺序必须一一配对: ${errors.join("; ")}`);
   assert.ok(blocks.length >= 6, "style.css 应标记全部公共组件共享样式块");
 });

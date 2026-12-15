@@ -1450,59 +1450,81 @@ function createComposerTooltipFixture() {
   return { listeners, winListeners, vvListeners, timers, nodes, observers, element, documentMock, visualViewport, globals, flush, press, leave };
 }
 
-test("编辑区主题提示接管并恢复 title，保留无障碍说明，触屏不弹出，隐藏目标后清理", async () => {
-  const { listeners, winListeners, vvListeners, timers, nodes, observers, element, documentMock, visualViewport, globals, flush, press, leave } =
-    createComposerTooltipFixture();
-
+async function withComposerTooltip(verify) {
+  const fixture = createComposerTooltipFixture();
+  const { globals, element } = fixture;
   await withHarnessMocks(
     mockModules([], { dom: { element } }),
     async loader => {
       const { installComposerTooltips } = await loader.importModule("ui/tooltip.js");
       const tooltip = installComposerTooltips();
-      const trigger = element("button");
-      trigger.setAttribute("title", "选择模型");
-      trigger.setAttribute("aria-describedby", "existing-help");
-      listeners.get("pointerover")({ target: trigger, pointerType: "touch" });
-      assert.equal(timers.size, 0);
-      listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
-      assert.equal(nodes.length, 0, "鼠标悬停不得在 300ms 前立即弹出气泡");
-      assert.equal(timers.size, 1);
-      assert.equal([...timers.values()][0].delay, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
-      assert.equal(trigger.hasAttribute("title"), false, "等待期间也不出现浏览器原生提示");
-      leave(trigger);
-      assert.equal(timers.size, 0, "300ms 等待期间移出鼠标必须取消挂起计时");
-      assert.equal(nodes.length, 0);
-      assert.equal(trigger.getAttribute("title"), "选择模型");
-      listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
-      assert.equal([...timers.values()][0].delay, 300);
-      flush();
-      assert.equal(nodes.length, 1);
-      assert.equal(nodes[0].textContent, "选择模型");
-      assert.equal(trigger.getAttribute("aria-describedby"), "existing-help composer-hover-tooltip");
-      leave(trigger);
-      assert.equal(nodes.length, 0);
-      assert.equal(trigger.getAttribute("title"), "选择模型");
-      assert.equal(trigger.getAttribute("aria-describedby"), "existing-help");
-      documentMock.documentElement.dataset.inputModality = "keyboard";
-      listeners.get("focusin")({ target: trigger });
-      assert.equal(timers.size, 0, "键盘聚焦按规范及时显示，不等待鼠标 300ms 悬停延迟");
-      assert.equal(nodes.length, 1);
-      assert.equal(nodes[0].style.left, "100px", "键盘聚焦仍以控件为锚点");
-      trigger.hidden = true;
-      observers.at(-1).callback();
-      assert.equal(nodes.length, 0);
-      assert.equal(trigger.getAttribute("title"), "选择模型");
-      trigger.hidden = false;
-      trigger.setAttribute("title", "正在读取 Fast 能力");
-      listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
-      tooltip.update(trigger, "本会话 Fast 已关闭，点击开启");
-      flush();
-      assert.equal(nodes[0].textContent, "本会话 Fast 已关闭，点击开启", "300ms 等待期间也采用最新状态");
-      tooltip.update(trigger, "本会话 Fast 已开启，点击关闭");
-      assert.equal(nodes[0].textContent, "本会话 Fast 已开启，点击关闭", "保持悬停时及时接替旧提示");
-      leave(trigger);
-      assert.equal(trigger.getAttribute("title"), "本会话 Fast 已开启，点击关闭");
+      const setRectTop = (target, top) => {
+        target.getBoundingClientRect = () => ({ left: 100, top, bottom: top + 28, width: 120, height: 28 });
+      };
+      return verify({ ...fixture, tooltip, setRectTop });
+    },
+    { globals },
+  );
+}
 
+test("编辑区主题提示：悬停延迟与键盘聚焦，切换内容和失焦时恢复说明", async () => {
+  await withComposerTooltip(({ element, listeners, timers, flush, nodes, leave, documentMock, observers, tooltip, winListeners }) => {
+    const trigger = element("button");
+    trigger.setAttribute("title", "选择模型");
+    trigger.setAttribute("aria-describedby", "existing-help");
+    listeners.get("pointerover")({ target: trigger, pointerType: "touch" });
+    assert.equal(timers.size, 0);
+    listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+    assert.equal(nodes.length, 0, "鼠标悬停不得在 300ms 前立即弹出气泡");
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()][0].delay, 300, "输入区 hover 气泡必须至少延迟 300ms 后显示");
+    assert.equal(trigger.hasAttribute("title"), false, "等待期间也不出现浏览器原生提示");
+    leave(trigger);
+    assert.equal(timers.size, 0, "300ms 等待期间移出鼠标必须取消挂起计时");
+    assert.equal(nodes.length, 0);
+    assert.equal(trigger.getAttribute("title"), "选择模型");
+    listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+    assert.equal([...timers.values()][0].delay, 300);
+    flush();
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].textContent, "选择模型");
+    assert.equal(trigger.getAttribute("aria-describedby"), "existing-help composer-hover-tooltip");
+    leave(trigger);
+    assert.equal(nodes.length, 0);
+    assert.equal(trigger.getAttribute("title"), "选择模型");
+    assert.equal(trigger.getAttribute("aria-describedby"), "existing-help");
+    documentMock.documentElement.dataset.inputModality = "keyboard";
+    listeners.get("focusin")({ target: trigger });
+    assert.equal(timers.size, 0, "键盘聚焦按规范及时显示，不等待鼠标 300ms 悬停延迟");
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].style.left, "100px", "键盘聚焦仍以控件为锚点");
+    trigger.hidden = true;
+    observers.at(-1).callback();
+    assert.equal(nodes.length, 0);
+    assert.equal(trigger.getAttribute("title"), "选择模型");
+    trigger.hidden = false;
+    trigger.setAttribute("title", "正在读取 Fast 能力");
+    listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+    tooltip.update(trigger, "本会话 Fast 已关闭，点击开启");
+    flush();
+    assert.equal(nodes[0].textContent, "本会话 Fast 已关闭，点击开启", "300ms 等待期间也采用最新状态");
+    tooltip.update(trigger, "本会话 Fast 已开启，点击关闭");
+    assert.equal(nodes[0].textContent, "本会话 Fast 已开启，点击关闭", "保持悬停时及时接替旧提示");
+    leave(trigger);
+    assert.equal(trigger.getAttribute("title"), "本会话 Fast 已开启，点击关闭");
+    listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
+    listeners.get("pointermove")({ target: trigger, pointerType: "mouse", clientX: 204, clientY: 226 });
+    flush();
+    assert.equal(nodes[0].style.left, "144px", "非统计类侧边 hover 保留按鼠标点居中");
+    assert.equal(nodes[0].style.top, "192px", "非统计类侧边 hover 保留鼠标上方 6px");
+    winListeners.get("blur")();
+    assert.equal(nodes.length, 0, "普通悬停气泡在窗口失焦时仍自动关闭");
+  });
+});
+
+test("编辑区主题提示：Token 统计显式打开，跟随视口并在目标隐藏时关闭", async () => {
+  await withComposerTooltip(
+    ({ element, listeners, timers, flush, nodes, documentMock, observers, tooltip, winListeners, vvListeners, visualViewport, press, leave, setRectTop }) => {
       const metrics = element("span", "composer-metrics");
       metrics.id = "session-metrics";
       metrics.setAttribute("title", "首 Token 时间 1.24 秒 · 缓存命中率 96.8%");
@@ -1548,9 +1570,6 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes.length, 1, "切到其他窗口触发 window blur 时不得自动关闭 Token 统计弹窗");
       const metricsCardBeforeResize = nodes[0];
       const savedMetricsRect = metrics.getBoundingClientRect;
-      const setRectTop = (target, top) => {
-        target.getBoundingClientRect = () => ({ left: 100, top, bottom: top + 28, width: 120, height: 28 });
-      };
       setRectTop(metrics, 260);
       winListeners.get("resize")();
       assert.deepEqual(nodes, [metricsCardBeforeResize], "窗口缩放时保留同一 Token 统计弹窗");
@@ -1623,83 +1642,81 @@ test("编辑区主题提示接管并恢复 title，保留无障碍说明，触�
       assert.equal(nodes.length, 0, "清理后点击不弹出空弹窗");
       metrics.getBoundingClientRect = savedMetricsRect;
       Object.assign(visualViewport, { offsetLeft: 0, offsetTop: 0, width: 800, height: 600 });
-      listeners.get("pointerover")({ target: trigger, pointerType: "mouse", clientX: 114, clientY: 203 });
-      listeners.get("pointermove")({ target: trigger, pointerType: "mouse", clientX: 204, clientY: 226 });
-      flush();
-      assert.equal(nodes[0].style.left, "144px", "非统计类侧边 hover 保留按鼠标点居中");
-      assert.equal(nodes[0].style.top, "192px", "非统计类侧边 hover 保留鼠标上方 6px");
-      winListeners.get("blur")();
-      assert.equal(nodes.length, 0, "普通悬停气泡在窗口失焦时仍自动关闭");
-
-      const compaction = element("button");
-      const details = "压缩模型：actual-model\n压缩前：1,000 Token";
-      compaction.isCompaction = true;
-      compaction.setAttribute("title", details);
-      compaction.setAttribute("aria-expanded", "false");
-      listeners.get("pointerover")({ target: compaction, pointerType: "mouse" });
-      flush();
-      assert.equal(nodes[0].className, "composer-tooltip compaction-tooltip");
-      assert.equal(nodes[0].textContent, details);
-      const hover = nodes[0];
-      press(compaction);
-      tooltip.toggleCompaction(compaction);
-      leave(compaction);
-      assert.deepEqual(nodes, [hover], "点击悬停中的图标固定同一提示，移出后保留");
-      assert.equal(compaction.getAttribute("aria-expanded"), "true");
-      listeners.get("focusout")({ target: compaction, relatedTarget: null });
-      assert.deepEqual(nodes, [hover], "布局调整造成的无目标失焦不能关闭固定压缩详情");
-      tooltip.update(compaction, `${details}\n压缩后：100 Token`);
-      assert.equal(hover.textContent, `${details}\n压缩后：100 Token`);
-      const fixedTop = hover.style.top;
-      const originalCompactionRect = compaction.getBoundingClientRect;
-      setRectTop(compaction, 240);
-      listeners.get("scroll:capture")({ target: documentMock });
-      assert.deepEqual(nodes, [hover], "自动跟随滚动时复用气泡");
-      assert.notEqual(hover.style.top, fixedTop, "固定气泡跟随仍可见的原事件重新定位");
-      observers.at(-1).callback();
-      assert.deepEqual(nodes, [hover], "正文内容刷新不关闭仍可见的固定气泡");
-      compaction.getBoundingClientRect = originalCompactionRect;
-      tooltip.update(compaction, details);
-      listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
-      flush();
-      assert.deepEqual(nodes, [hover], "展开详情后经过其他提示不抢占");
-      press(compaction);
-      tooltip.toggleCompaction(compaction);
-      assert.equal(nodes.length, 0);
-      assert.equal(compaction.getAttribute("aria-expanded"), "false");
-      assert.equal(compaction.getAttribute("title"), details);
-
-      listeners.get("pointerover")({ target: compaction, pointerType: "touch" });
-      assert.equal(timers.size, 0);
-      press(compaction);
-      tooltip.toggleCompaction(compaction);
-      assert.equal(nodes[0].textContent, details, "触屏点击不等待 300ms");
-      press(trigger);
-      assert.equal(nodes.length, 0);
-
-      listeners.get("pointerover")({ target: compaction, pointerType: "mouse" });
-      assert.equal(timers.size, 1);
-      press(compaction);
-      tooltip.toggleCompaction(compaction);
-      assert.equal(timers.size, 0, "点击取消尚未执行的悬停计时");
-      const escape = createTooltipKeyEvent("Escape");
-      listeners.get("keydown:capture")(escape);
-      assert.equal(escape.prevented, true);
-      assert.equal(escape.stopped, true);
-      assert.equal(nodes.length, 0);
-      tooltip.toggleCompaction(compaction);
-      setRectTop(compaction, 700);
-      listeners.get("scroll:capture")({ target: documentMock });
-      assert.equal(nodes.length, 0, "原压缩事件滚出可见区域后关闭，而非把旧详情钳回屏幕");
-      compaction.getBoundingClientRect = originalCompactionRect;
-      tooltip.toggleCompaction(compaction);
-      compaction.isConnected = false;
-      observers.at(-1).callback();
-      assert.equal(nodes.length, 0);
-      assert.equal(compaction.getAttribute("aria-expanded"), "false");
     },
-    { globals },
   );
+});
+
+test("编辑区主题提示：压缩详情固定展开，支持 Esc、滚出可见区和卸载时关闭", async () => {
+  await withComposerTooltip(({ element, listeners, timers, flush, nodes, documentMock, observers, tooltip, press, leave, setRectTop }) => {
+    const trigger = element("button");
+    trigger.setAttribute("title", "选择模型");
+    const compaction = element("button");
+    const details = "压缩模型：actual-model\n压缩前：1,000 Token";
+    compaction.isCompaction = true;
+    compaction.setAttribute("title", details);
+    compaction.setAttribute("aria-expanded", "false");
+    listeners.get("pointerover")({ target: compaction, pointerType: "mouse" });
+    flush();
+    assert.equal(nodes[0].className, "composer-tooltip compaction-tooltip");
+    assert.equal(nodes[0].textContent, details);
+    const hover = nodes[0];
+    press(compaction);
+    tooltip.toggleCompaction(compaction);
+    leave(compaction);
+    assert.deepEqual(nodes, [hover], "点击悬停中的图标固定同一提示，移出后保留");
+    assert.equal(compaction.getAttribute("aria-expanded"), "true");
+    listeners.get("focusout")({ target: compaction, relatedTarget: null });
+    assert.deepEqual(nodes, [hover], "布局调整造成的无目标失焦不能关闭固定压缩详情");
+    tooltip.update(compaction, `${details}\n压缩后：100 Token`);
+    assert.equal(hover.textContent, `${details}\n压缩后：100 Token`);
+    const fixedTop = hover.style.top;
+    const originalCompactionRect = compaction.getBoundingClientRect;
+    setRectTop(compaction, 240);
+    listeners.get("scroll:capture")({ target: documentMock });
+    assert.deepEqual(nodes, [hover], "自动跟随滚动时复用气泡");
+    assert.notEqual(hover.style.top, fixedTop, "固定气泡跟随仍可见的原事件重新定位");
+    observers.at(-1).callback();
+    assert.deepEqual(nodes, [hover], "正文内容刷新不关闭仍可见的固定气泡");
+    compaction.getBoundingClientRect = originalCompactionRect;
+    tooltip.update(compaction, details);
+    listeners.get("pointerover")({ target: trigger, pointerType: "mouse" });
+    flush();
+    assert.deepEqual(nodes, [hover], "展开详情后经过其他提示不抢占");
+    press(compaction);
+    tooltip.toggleCompaction(compaction);
+    assert.equal(nodes.length, 0);
+    assert.equal(compaction.getAttribute("aria-expanded"), "false");
+    assert.equal(compaction.getAttribute("title"), details);
+
+    listeners.get("pointerover")({ target: compaction, pointerType: "touch" });
+    assert.equal(timers.size, 0);
+    press(compaction);
+    tooltip.toggleCompaction(compaction);
+    assert.equal(nodes[0].textContent, details, "触屏点击不等待 300ms");
+    press(trigger);
+    assert.equal(nodes.length, 0);
+
+    listeners.get("pointerover")({ target: compaction, pointerType: "mouse" });
+    assert.equal(timers.size, 1);
+    press(compaction);
+    tooltip.toggleCompaction(compaction);
+    assert.equal(timers.size, 0, "点击取消尚未执行的悬停计时");
+    const escape = createTooltipKeyEvent("Escape");
+    listeners.get("keydown:capture")(escape);
+    assert.equal(escape.prevented, true);
+    assert.equal(escape.stopped, true);
+    assert.equal(nodes.length, 0);
+    tooltip.toggleCompaction(compaction);
+    setRectTop(compaction, 700);
+    listeners.get("scroll:capture")({ target: documentMock });
+    assert.equal(nodes.length, 0, "原压缩事件滚出可见区域后关闭，而非把旧详情钳回屏幕");
+    compaction.getBoundingClientRect = originalCompactionRect;
+    tooltip.toggleCompaction(compaction);
+    compaction.isConnected = false;
+    observers.at(-1).callback();
+    assert.equal(nodes.length, 0);
+    assert.equal(compaction.getAttribute("aria-expanded"), "false");
+  });
 });
 
 // 原生 ESM 夹具：真实加载 features/composer/metrics.js 与 features/composer/composer.js，仅 Mock 边界状态与网络，彻底替代 VM。
