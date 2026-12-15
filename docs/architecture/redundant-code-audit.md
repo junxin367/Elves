@@ -1,0 +1,329 @@
+# Elves 冗余代码审计台账
+
+## 预计删除行数
+
+已裁决范围预计删除 **3,253 个物理行**，实际删除 **0 行**。其中源码、测试和工具脚本合计 **3,134 行**，另外 **119 行**为配置、锁文件、静态资源和文档。第九轮新增 **89 行**，均为 Android 原生源码；Windows 交付和宿主入口没有新增删量。这是已核实的范围，不是全库废弃代码总量，不计尚未对抗验证的候选或此前已提交的 iframe 清理。
+
+### 按用途
+
+| 用途 | 第一轮 | 第二轮 | 主会话专项 | Claude 专项 | SQLite 专项 | Rust 新增 | 构建与资源专项 | 防回流测试专项 | Android 与宿主专项 | 旧项核减 | 去重合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 产品源码（含样式） | 1,279 | 1,046 | 30 | 10 | 5 | 288 | 0 | 0 | 89 | 0 | 2,747 |
+| 测试、Mock 与夹具 | 122 | 161 | 27 | 36 | 6 | 18 | 4 | 16 | 0 | -37 | 353 |
+| 开发与验收工具脚本 | 25 | 0 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 34 |
+| 配置与锁文件 | 20 | 74 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 96 |
+| 静态资源 | 0 | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 13 |
+| 文档 | 8 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 10 |
+| **合计** | **1,454** | **1,296** | **57** | **46** | **11** | **308** | **13** | **16** | **89** | **-37** | **3,253** |
+
+### 按所属模块
+
+| 模块 | 第一轮 | 第二轮 | 主会话专项 | Claude 专项 | SQLite 专项 | Rust 新增 | 构建与资源专项 | 防回流测试专项 | Android 与宿主专项 | 旧项核减 | 去重合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 代理管理器及其关联引用 | 1,259 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1,259 |
+| Core、协议类型与依赖清单 | 116 | 1,152 | 0 | 0 | 0 | 169 | 0 | 0 | 0 | -37 | 1,400 |
+| Harness 服务、网页与 PWA | 43 | 21 | 57 | 46 | 11 | 139 | 4 | 14 | 0 | 0 | 335 |
+| Windows 原生与安装集成 | 4 | 108 | 0 | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 114 |
+| Android 原生及资源 | 0 | 13 | 0 | 0 | 0 | 0 | 0 | 0 | 89 | 0 | 102 |
+| 独立开发与验收工具 | 32 | 2 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 43 |
+| **合计** | **1,454** | **1,296** | **57** | **46** | **11** | **308** | **13** | **16** | **89** | **-37** | **3,253** |
+
+### 按裁决
+
+| 裁决 | 第一轮 | 第二轮 | 主会话专项 | Claude 专项 | SQLite 专项 | Rust 新增 | 构建与资源专项 | 防回流测试专项 | Android 与宿主专项 | 旧项核减 | 去重合计 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 确认删除 | 92 | 782 | 34 | 40 | 1 | 75 | 5 | 2 | 82 | 0 | 1,113 |
+| 部分删除中确认可删 | 1,362 | 514 | 23 | 6 | 10 | 233 | 8 | 14 | 7 | -37 | 2,140 |
+| 驳回删除 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 证据不足 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **合计** | **1,454** | **1,296** | **57** | **46** | **11** | **308** | **13** | **16** | **89** | **-37** | **3,253** |
+
+## 统计与维护口径
+
+- 序号按审计轮次连续分配；同轮条目按预计删除物理行数降序展示，补证或裁决变化不改原序号。
+- 路径及行号相对各轮固定 Git 快照。按文件及行号去重，完整移除的行才计入物理行数；同行删除词元、选择器或导入名称单列，不折算成整行。
+- 按所属模块统计时，相关测试、配置和文档归发起删除的模块。源码、测试、工具脚本、配置、资源、文档在用途维度分开统计。
+- 每项按 A 发现、B 独立反证、主会话复核裁决。命中静态搜索、历史名称、低频或未接 CI，都不是单独的删除依据。历史验收证据、用户数据和安全分支默认不随旁边的死代码删除。
+- 本台账记录预计范围。未执行删除的项目不描述为已交付；未运行的删除后验收不描述为通过。不得为防止旧代码回流而新增长期无效测试。
+
+## 第一轮
+
+固定提交：`efa5582371a701a1317c08db800301504a1ea884`。对应 881 个跟踪源码文件、854,088 个物理行的盘点母集，历史文档工具另查。确认范围 22 个文件、1,454 行，不代表已经穷尽全库。
+
+| 序号 | 目标与范围 | A 的发现 | B 的反证与保留边界 | 裁决 | 预计删除行数 | 实施后验收 |
+| --- | --- | --- | --- | --- | ---: | --- |
+| 001 | 旧代码 N1：`apps/elves-management/src/components/RemoteAccessScreen.tsx` 全文件 749 行、`PrimaryRouteControls.tsx` 全文件 249 行、`src/remote-access.css` 全文件 108 行、`src/styles.css:4`、`src/remote-access-types.ts:23–162`、`scripts/remote-access-primary-order.test.mjs:3,70,247–255`、`docs/remote-public-access.md:55` | 管理器只挂载现行三页，旧 React 页没有挂载点 | JS 构建不含旧组件；旧 CSS 仍入包，但现行管理页没有对应元素。保留类型前 21 行的设置默认值、归一化、Harness 实际远程会话页面与 API。旧组件名注释不另计物理行 | 部分删除 | 1,259 | 管理器 JS 内存对照逐字节相同；删除后保留三条实际公网入口测试 |
+| 002 | 旧代码 C3：`crates/elves-core/src/relay_config/codex_builtin_catalog.rs:215–236,538–611`（首轮范围） | 旧导出链的运行时候选发现和排序测试不走生产入口 | schema 1 缓存仍由 `relay_config.rs:138` 读取并影响生成提示词。第六轮固定快照中，旧辅助函数已移除，发现测试已改调现行函数；仅 `:515–546,548–574` 的旧排序、筛选测试仍可删。与 070 同一条调用链，但物理行不重叠 | 部分删除 | 96（原估；复核保留 59） | 保留缓存读取、现行版本比较、现行运行时发现与缓存兼容测试 |
+| 003 | 旧代码 T1：`docs/validation/remote-ui-20261018/button-sizing/serve-preview.mjs` 全文件及同目录 `README.md:35–41` | 可选 HTTP 服务只返回自包含对照页 | 深色、浅色及辅助边框三态下 32 个样本的内存渲染输入一致；保留 HTML、截图和测量，未做浏览器像素对照 | 确认删除 | 32 | 直接打开现有 HTML，切换主题和辅助边框 |
+| 004 | 旧代码 H3：`crates/elves-harness/src/antigravity/local_store/occupancy.rs:714–731`，`wsl_session_occupancy_detailed` | 无豁免包装只转发空集合 | WSL 删除使用显式豁免检查，Windows 走独立探测；占用、未知时拒绝删除的逻辑不经该包装 | 确认删除 | 18 | Harness 编译，占用与未知状态保护用例通过 |
+| 005 | 旧代码 C1：`crates/elves-core/Cargo.toml:15,17,19,21,23,31,34,41,48`，`Cargo.lock:1291,1293,1295,1297,1299,1307,1310,1317,1326` | Core 的 9 条直接依赖未使用 | Harness 仍声明相同版本和 feature；只删 Core 的 9 条声明和 9 条锁文件依赖边，不删包 | 确认删除 | 18 | 检查锁文件差异，运行全目标、全 feature 编译 |
+| 006 | 旧代码 Q3：`scripts/conversation-pane.test.mjs:929–933`、`scripts/harness-ui-state/19-scroll-install-focus-catalog.case.mjs:2845` | 旧排队样式检查和豁免没有现行选择器 | 菜单有删除操作不能排除独立删除按钮同时出现，保留 `conversation-pane.test.mjs:2318` 的 DOM 断言 | 部分删除 | 6 | 现行排队菜单、单一删除入口和样式审计通过 |
+| 007 | 旧代码 H1：`crates/elves-harness/src/turn_cache.rs:106–110`，`unwrap_turns_vec` | 无调用的轮次快照深拷贝 | 无 crate 内、测试或平台调用；缓存现行写入用 `wrap_turns` | 确认删除 | 5 | Harness 编译和轮次缓存测试 |
+| 008 | 旧代码 H2：`crates/elves-harness/src/permissions.rs:64–68`，`config_lock` | 无调用的全局读写锁包装 | 现行调用走 `config_lock_for`；不能删除独占写锁 `config_write_lock` | 确认删除 | 5 | 同实例串行、不同实例隔离的测试通过 |
+| 009 | 旧代码 N2：`apps/elves/src-tauri/src/updates.rs:425–428`，`check()` | 只为 `check_for` 填充编译版本的无调用包装 | 正式版通过 `desktop_updates::run_check` 调用 `check_for`，Debug 提前返回；未找到仓内消费者或 Rust SDK 发布入口 | 确认删除 | 4 | 编译正式版和 Debug 目标，不触发真实更新 |
+| 010 | 旧代码 Q2：`scripts/conversation-pane-dom.test.mjs:1705–1706,1712–1713` | 探测并断言旧 `handleEscape` 内部属性缺席 | 现有测试实际按 Esc 校验只关菜单；主侧租约断言仍有效 | 确认删除 | 4 | 保留真实 Esc、浮层登记和租约断言 |
+| 011 | 旧代码 C2：根 `Cargo.toml:34,52` | workspace 的 `futures-util`、`winresource` 模板无人继承 | 成员有效的 `futures-util` 独立声明不变；无 `winresource` 锁定包 | 确认删除 | 2 | Cargo 离线锁定解析图不变 |
+| 012 | 旧代码 Q4：`scripts/conversation-pane.test.mjs:516–517` | 旧 `pane-composer.js` 不存在的重复检查 | `scripts/check-harness-assets.mjs:565` 已覆盖；保留现行布局、授权和响应头回归 | 确认删除 | 2 | 架构用例与 Harness 资源检查通过 |
+| 013 | 旧代码 Q5：`scripts/harness-ui-state/13-context-menu-live-store.case.mjs:1937–1938` | 只断言旧 `data-workspace-side-panel` 选择器缺席 | 同文档面板、手机整页和只读权限都有现行断言，不经旧属性 | 确认删除 | 2 | 保留现行布局和跨端侧边会话用例 |
+| 014 | 旧代码 Q1：`scripts/harness-ui-state/01-navigation-settings.case.mjs:2278` | 只断言旧命名失败条 CSS 类不存在 | 第 2110 行可以拦截设置页空状态下凭空渲染失败条；保留 DOM 断言及后台静默、手动失败提示测试 | 部分删除 | 1 | 运行现有设置页和命名失败行为用例 |
+| 015 | 旧工具 T2：`scripts/check-test-source-reads.mjs`、运行时探针、专项测试及 `scripts/arch-ratchets.json:184–188`，共 881 行 | 未找到自动门禁入口 | 探针能发现动态拼路径的测试读盘，存在手工复核记录，未证明该门禁目的已退役 | 证据不足 | 0 | 保留；未接 CI 不是删除依据 |
+| 016 | 旧工具 T3a：`docs/prompts/evals/claude-opus-blocked-2026-10-11/` 的在线运行及重放脚本 | 干净检出不含原始运行数据，不属产品或 CI | 有历史运行合同；重放需要本地留存数据且会重新发起上游请求。本轮未读取本地数据或联网运行 | 证据不足 | 0 | 保留已记录的实验入口，不把缺少跟踪输入当成无人使用 |
+| 017 | 旧工具 T3b：`docs/prompts/evals/gpt-6-astra-2026-10-10/` 的分析和归档 | 看似一次性实验 | 入库 `raw-evidence.zip` 可提供历史输入，现有分析工具还能离线复核 | 驳回删除 | 0 | 保留归档和离线分析链 |
+| 018 | 旧工具 T4：`scripts/harness-e2e-evidence.mjs:2320`，旧 `queue.edit_cancel` 校验 | 现行 runner 不再跑该案例 | 可按显式旧合同校验原位置、原输入和编辑锁；现行 `queue.edit_draft` 还复用观察器 | 驳回删除 | 0 | 保留旧合同校验和现行观察路径 |
+| 019 | 旧代码 F1：`assets/harness/core/request-scheduler.js:477–490`，`resetRequestSchedulerForTests` | 仅测试调用 | 隔离共用模块的计时器、挂起读及计数器，现行调度用例依赖 | 驳回删除 | 0 | 保留现行调度隔离测试 |
+| 020 | 旧代码 F2：`assets/harness/features/conversation/stream-pacer.js:474–480`，测试帧推进 | 仅测试和测试替身调用 | 当前流式收尾帧数用例依赖确定性帧推进 | 驳回删除 | 0 | 保留流式追赶与收尾覆盖 |
+| 021 | 旧代码 F3：`assets/harness/core/state.js:359–362`，`resetCoreStateStore` | 无生产调用 | 现行测试同时验证 session 清空、连接标志和路由复位；仅重置底层 store 不等价 | 驳回删除 | 0 | 保留状态复位覆盖 |
+| 022 | 旧代码 H4：`crates/elves-harness/src/instance_settings/catalog_visibility.rs:128–135`，`decorate_claude_model_visibility` | 生产直接调 `_for_mode`，旧包装只被测试调 | 按实例隐藏、默认可见与恢复显示仍是现行行为；直接删会导致现有测试失效 | 驳回删除 | 0 | 保留模型可见性覆盖，不新增替代测试 |
+
+已执行：管理器内存构建对照、4 项现有公网入口测试、5 项设置和侧边会话相关测试、Harness 资源检查、相关 Rust crate 编译与依赖图检查。没有执行删除后的全平台安装或运行验收。
+
+## 第二轮
+
+固定提交：`eb0c7c1869c0c57bf1eb7acfd74284b1f0b7e4de`。范围为此前未深查的 Windows 与 Android 宿主入口、依赖闭包、状态协议、运行时与样式断链、构建交付入口。已裁决范围预计删除 1,296 行。
+
+| 序号 | 目标与范围 | A 的发现 | B 的反证与保留边界 | 裁决 | 预计删除行数 | 实施后验收 |
+| --- | --- | --- | --- | --- | ---: | --- |
+| 023 | `crates/elves-core/src/app_paths.rs:1–450` 全文件，含 `resolve_codex_app_dir`、`codex_app_version`；`crates/elves-core/src/lib.rs:2` | 旧桌面 Codex App 的 Windows/MSIX、macOS 安装位置、版本与数据目录发现链。拆分 Elves 时旧 launcher 和路由调用随 `786770fb4` 退出 | 反查 Windows/macOS 条件、旧集成测试和公开导出，未发现现行调用或仓库承诺的 Rust SDK 发布入口。`codex_service.rs:676,716` 的原生 CLI 候选与版本探测、`entrypoint.rs:230` 的历史数据迁移不经该模块 | 确认删除 | 451 | 编译受支持产物，验证原生 CLI 启动及现有迁移用例；不动用户目录 |
+| 024 | `crates/elves-core/src/cli_wrapper.rs:7–12,29–117,521–692`，`ensure_cli_wrapper`、C# 生成/编译/修复及专属路径；`crates/elves-core/tests/cli_wrapper.rs:1–2,4,6,8,10–34,79–157`；第 5 行只删无效导入名 | 旧 `ensure_cli_wrapper` 调 `install_cli_wrapper_to` 生成并编译 `.exe`，也能从旧 C# 保留 API 设置。未发现入口启动这条链 | 已存在 Wrapper 时确实有修复分支，但安装器 `--install-harness-upgrade` 在 `entrypoint.rs:145–167` 走的是 `storage_upgrade::install`，不调 Wrapper。保留源文件 `:119–520` 与候选解析测试 `:36–77`、目录/版本探测、设置字段和 `legacy_migration.rs:68,802` 的旧日志处理；不清理用户已有 Wrapper | 部分删除 | 376 | CLI 版本、路径选优、安装升级各走现有测试；不触发真实安装 |
+| 025 | `crates/elves-core/src/proxy.rs:1–238` 全文件，含 `detect_system_proxy`、`has_proxy_environment` 与 `:187–238` 自测；`crates/elves-core/src/lib.rs:29` | 旧 Windows 注册表/macOS `scutil` 代理探测模块只剩导出和内部测试 | 当前 HTTP 经 `http_client.rs:63–85` 的客户端构造，回环显式直连、非回环代理仍有效；WebSocket 在 `gateway/upstream_ws.rs:1172` 有独立环境代理、`NO_PROXY` 和 CONNECT 路径，不经旧模块 | 确认删除 | 239 | 跑现有 HTTP 回环/非回环代理用例与 WebSocket 上游代理用例；分别检查平台编译 |
+| 026 | `crates/elves-core/src/windows_integration.rs:50–53,155–235,1486–1508`，`ShortcutSpec`、`create_shortcut`、`desktop_dir`、`set_current_user_string_value` 及两项专属辅助；`:30–31,40,61` 只删废弃导入名 | Rust 快捷方式与注册表字符串写入入口不再由任何壳、安装/修复脚本或测试调用；下游辅助仅服务这些入口 | NSIS `Elves.nsi:1167–1171` 创建桌面/开始菜单快捷方式。保留 `env_conflicts.rs:164,178` 的注册表读删、`ComApartment`、`windows_integration.rs:1711` 用到的窗口常量及 `service.rs:467–484` 的安装关停令牌 | 部分删除 | 108 | Windows 编译、现有 3 项令牌验证/清理测试，安装快捷方式与环境冲突路径按原合同验收 |
+| 027 | 根 `Cargo.toml:28`、`crates/elves-harness/Cargo.toml:18`、`Cargo.lock:1350` 及下列 7 个锁包段落 | `aes-gcm` 在固定树只有 workspace 模板和两个成员声明，没有源码或 feature 消费 | 单删 Harness 边仍由 Core 留住全部包；要与 005 中 Core 的声明和锁边同时删。对全 feature、MSVC 与未过滤平台的依赖图做删边可达性核算，确认仅下列 7 包成为孤儿，不能移除 `aes`、`cipher` 或 `subtle` | 确认删除 | 74 | 两条成员边同时删除后重新生成锁，核对差异仅是目标及孤儿闭包，再检查 workspace 全目标全 feature |
+| 036 | `assets/harness/styles/features.css:421–428,492,1110,1112–1114,1118,1166–1167` 的旧外观入口、主题、环境与分组规则；`:1643`、`assets/harness/styles/tokens.css:142` 仅删旧按钮排除项 | 现行主题、导航、环境文案及分组已用另一套 DOM；桌面、网页/PWA、Android 从同一份资源生成 | 登录与普通设置的 `dialog.js:576,1192` 生成 `.appearance-nav-item`、`.appearance-mode-option`；`remote-settings.js:36,377` 是复数环境状态 ID，`instance-catalog.js:139–141` 仍有 `.appearance-environment-copy`。保留 `features.css:1115–1117,1123`、整条混合规则和其他例外 | 部分删除 | 16 | 内存省略后 1,701 条其余规则相同；实施后验收 PC 与窄屏的登录/普通设置及主题切换 |
+| 028 | `apps/elves-android/app/src/main/res/drawable/browser_forward.xml:1–13` 全文件 | 旧浏览器前进图标已无资源使用者 | 检查 Android `R`、XML、别名、动态 `getIdentifier` 及 Gradle 变体均无引用。`BrowserActivity.java:2236` 的 `browser_arrow_right` 是地址提交图标，不删实际按钮或导航逻辑 | 确认删除 | 13 | 分别校验 Debug/Release 资源链接；确认地址提交与浏览器返回仍正常；未构建 APK |
+| 029 | `crates/elves-core/src/http_client.rs:7–9,37–39,48–53`，`proxied_client`、`proxied_streaming_client`、`proxied_client_with_timeout` | 三个旧的无 URL 包装仅调用共享工厂，没有仓库消费者 | 保留实际使用的三个 `_for_url` 入口及共享缓存、SSE 禁 gzip、回环识别和代理绕过；公开导出只证明可被外部引用，未找到受支持的下游使用 | 部分删除 | 12 | 现有 8 项 HTTP 客户端用例和网关编译；储存的代理设置不动 |
+| 030 | `assets/harness/features/appearance/dialog.js:121–124`，`installPwaCacheStateListener` 及注释 | `6fc1b698a` 移除 app 启动调用。安装函数只登记全局监听，未见其他入口 | 登录设置 `login.js:508–510` 和普通设置 `shell.js:728–729` 均经 `mountSettingsPage`；`dialog.js:563–564,793,1860` 负责监听、首次渲染、卸载。保留 `pwa.js:130` 的事件及 Android 状态处理 | 确认删除 | 4 | 设置与 PWA 缓存现有两项测试；原版与内存省略旧导出后均 2/2 通过 |
+| 031 | `README.md:109`、`README_EN.md:109` 两行便携产物；两份 `:152` 只去掉便携副本词元 | `a5b16ed14` 移除生成和上传便携版，当前构建、更新与 Release 工作流只提供正常客户端构建或正式安装包 | 旧发布流程曾上传便携版，不能改写历史版本记录。当前快速开始不是历史发行索引；保留 `:153` 的增量客户端命令和 `release-fast` 说明 | 部分删除 | 2 | 中英文与 `build-windows-client.ps1:10–11`、`release-assets.yml:183–195` 一致；保留历史发布 |
+| 037 | `assets/harness/styles/conversation.css:22`，`.native-turn-error-text` | `e1c916556` 把生成该类的旧 AGY 错误 DOM 替换为统一错误渲染 | 历史恢复也走 `history-view.js:883,1046` → `renderTurnErrorNotice` → `turn-error.js:426` 的 `.turn-error-text` / `.is-verbatim`；保留现行语义色、断行和原文，毗邻旧注释未计入 | 确认删除 | 1 | 内存省略后 1,434 条其余规则相同；保留三实例错误与 AGY 历史用例 |
+| 032 | `crates/elves-protocol-types/src/action.rs:42,129,232,317`，`ReadAction::Events` 与映射 | HTTP/WS 只读白名单不接受 `events`；现行订阅走 `/api/events`、`/api/events/ws` | `backend_dispatch.rs:659–665` 将 `Read` 拒绝与 `Other` 转发分开；`codex/mod.rs:1757–1762` 还有内部 `events` 动作，现有 56 项协议回归保留分类。A 复核收窄为 0；三类 HTTP/WS 入口拒绝不等于其余调用合同等价 | 证据不足 | 0 | 保留协议分类与现行事件路由；没有新增业务代码弥补的验证前不计 |
+| 033 | `.zeroone/hook-debug/stop-await-submission.ndjson:1–210` | 历史合入的 Hook 调试记录，无执行入口 | 只有记录本身和忽略规则，未证实可以放弃历史取证；不是可执行代码，不能作为删除行数 | 证据不足 | 0 | 不改历史记录、用户状态或忽略规则 |
+| 034 | `scripts/dev-management.ps1:1–13` | 未找到自动调用，只包装管理前端 `npm run dev` | 有独立手工入口、可指定 `-Port` 并转发退出码；未证实停用 | 证据不足 | 0 | 保留管理前端手动开发入口，不启动服务验证频率 |
+| 035 | `apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserSession.java:2134–2136,2141–2144,2169`，`canGoForward`、`forward` 与 `stepHistory` 的前进分支 | 028 查资源时发现未见 Activity 调用前进入口 | 第二轮未完成导航入口反证。第九轮补证后收窄为两方法及一处同行分支，保留 `:2137–2140` 的返回入口和共同历史处理 | 第二轮证据不足；第九轮改判部分删除 | 0 | 第九轮计 7 行；不与 028 资源重计 |
+| 038 | `assets/harness/styles/layout.css:86,161` 混合行内的 `.sidebar-controls`、`.thread-dot`、`.pin-button` | 目前侧栏用头部筛选、状态标记和行菜单置顶，旧选择器无现行 DOM | `shell.js:156–157`、`sidebar/list.js:152,1610–1614`、`sidebar/actions.js:423` 仍提供筛选/状态/置顶。同一行的会话列表布局、手机抽屉和遮罩有效，只删旧规则片段 | 部分删除 | 0 | 现有置顶、卸载及窄屏抽屉回归；不整行删 |
+| 039 | `assets/harness/styles/conversation.css:16,18` 混合行内的 `.stop-button`、`.composer-note` | 主侧统一 composer 没有这些旧类 | 主侧均由 `composer-dom.js:254` 生成 `.send-button`；`composer-view-model.js:765–766`、`composer-editor-bindings.js:454` 切换实际停止动作。同一行的当前输入区、工具栏及发送样式有效 | 部分删除 | 0 | 复用主侧输入、发送/停止与窄屏用例；不整行删 |
+
+027 的新增 `Cargo.lock` 整行：`20–29 aead`、`41–54 aes-gcm`、`973–981 ctr`、`1956–1965 ghash`、`3330–3335 opaque-debug`、`3576–3587 polyval`、`5709–5718 universal-hash`，共 71 行，外加 1 条 Harness 锁边和 2 条声明。`crates/elves-core/Cargo.toml:15` 与 `Cargo.lock:1291` 已计入 005，不再计。锁文件差异为固定依赖图推算，尚未重生成。
+
+第二轮已运行：`cargo test --locked --offline -p elves-core --lib http_client::tests` 8/8、`--lib cli_wrapper::tests` 5/5、`--lib installer_close_token_` 3/3，以及 PWA 两项内存省略对照和 CSS 17 条规则内存解析对照。未移除 Rust 代码、未做跨端实际渲染、未编译 Android 或构建安装包。公开 Rust 接口的裁决只覆盖仓库及其受支持的产品交付路径，不声称检查了未知树外项目。
+
+## 第三轮：旧主会话单例专项
+
+固定提交：`28e83f6e2019ca5876bc4e96226ad73bbb2d20a1`。审计 `assets/harness/` 的主会话状态访问器、全局镜像、动作类型/转发/注册、DOM ID、事件、全局选择器和主侧统一后的挂载入口，并核对运行时依赖与测试。预计删除 57 行，其中 30 行产品源码、27 行测试及夹具。
+
+| 序号 | 目标与范围 | A 的发现 | B 的反证与保留边界 | 裁决 | 预计删除行数 | 实施后验收 |
+| --- | --- | --- | --- | --- | ---: | --- |
+| 047 | `assets/harness/features/conversation/history-state.js:18–21,26–29` 的模块级 `historyLoadFrame` / `messageFrame` 及 setter；`assets/harness/features/conversation/transcript.js:10,12,13,15,46–49`；`scripts/harness-ui-state/modules.mjs:997–1000` | 旧全局帧槽初值和唯一运行时写入都是 `null`，取消调用从未拿到实调度 ID，旧夹具也只给空值 | B 查验换线程、登出/授权变化、动态写入与测试。实际帧在 `conversation-pane.js:640,643,1225,1606` 实例内持有和调度，重置/销毁经 `:2021–2045,2211–2217,3048–3061` 清理。保留实例帧、workspace 隐藏行为、`recentHistoryPage` 及它在 `thread-cache.js:88` 的读取 | 确认删除 | 20 | 正文重置、跨授权与切会话现有用例，原版和内存省略后各 1/1；实施后验证真实非空实例帧 ID 在 reset/dispose 时被取消 |
+| 040 | `scheduleStreamItemUpdate` 旧主面板转发：`assets/harness/core/actions.js:123,173,332–335`、`assets/harness/app.js:80`、`assets/harness/features/conversation/history-view.js:124–126`、`assets/harness/features/conversation/conversation-pane.js:2659`；`scripts/conversation-pane-dom.test.mjs:142`、`scripts/harness-ui-state/04-permissions-composer-theme.case.mjs:122`、`08-reconnect-side-drafts.case.mjs:611`；`app.js:22`、`scripts/session-active-sync.test.mjs:207` 仅删同行词元 | 旧类型、白名单、装配、转发和 `pane` 方法构成孤链；32 个注册项中只确认此项无产品调用 | 未见动态动作名或宿主调用；B 补出旧测试替身，A 已复核。`session-reader.js:2475,2491` → `conversation-pane.js:1266` → `scheduleStreamItemUpdateFor` 仍处理实际增量。保留 `_For`、`onStreamItemUpdate`、相关缓存及帧清理 | 确认删除 | 14 | 内存省略后的 app 入口与现行流式用例 2/2；实施后跑 Harness 资源检查及现有主侧流式、DOM 注册用例 |
+| 041 | `scripts/session-model.test.mjs:1362,1364–1365,1499–1509`，只去掉 10 条旧 setter/状态导出断言、注释和三个专属导入 | `[M1 审查回归]` 混合了有效状态测试和旧导出不存在的断言；后者与现行源码门禁重复 | B 核对 10 个名称均在 `scripts/check-harness-assets.mjs:485–524`，A 再查导出形式。主会话逐名向门禁输入旧导出均被拦下。AST 与运行时命名空间并非普遍等价，但四个模块无未覆盖的星号转出入口。保留 `approvalState`、队列版本和快照、审批隔离等行为断言；不删其他文件的否定检查 | 部分删除 | 14 | 现有 `[M1 审查回归]` 原版和内存省略后各 1/1；保留并运行现有门禁 |
+| 042 | `assets/harness/core/pane-registry.js:181–183` 的 `olderCursor` 投影；`scripts/conversation-pane.test.mjs:1850,1857,1864` 和 `scripts/windowed-transcript.test.mjs:4629,4638,4649` 的专属断言与夹具，测试标题仅去旧投影描述 | 只读视图的该属性仅被测试读取，生产分页直接读取 `windowController.olderCursor` 或 `liveStore.olderCursor` | B 未找到对整份视图做动态索引或枚举。保留窗口游标本体、`winMod` 的兄弟面板用法、请求所带游标及返回更新、DETACHED 上翻和返回最新位置用例 | 部分删除 | 9 | 内存省略后 DETACHED 上翻和 `[QA-R1]` 两项通过；实施后不改变游标、已加载历史或切回最新位置 |
+| 043 | `assets/harness/core/pane-registry.js:56–71,123–158,160–314`，`getMainConversationPane`、`readMainComposerState`、`readMainSessionState` 整体；`assets/harness/features/shell.js:185–196,894–898` | 名称像单例，实为当前主面板实例指针和实时读取视图，不是第二份会话状态。主、侧会话共用 `createSessionPanel` | 草稿/模型、事件分发与缓存保护仍依赖这些入口；`pane-registry.js:363–389` 需要主面板参与订阅和占用保护。四项现有用例验证挂载、动态重绑、分发隔离和镜像回滚 | 驳回删除 | 0 | 保留三入口及主侧同文档挂载；不是 042 所删单个无消费者属性 |
+| 044 | `assets/harness/features/conversation/history-state.js:74–92,95,108–120`，无主面板时全局 `#messages`、滚动及历史按钮回退 | 主侧统一后看似仅剩测试调用的全局 DOM 路径 | B 找到登出 `shell.js:697–705`、授权重连 `lifecycle.js:200–215` 的注销后等待窗口；`conversation-pane.js:3105–3111` 保留 attached DOM。迟到图片回调 `media.js:166–174` 仍改滚动按钮，页面读取退役 `lifecycle.js:491–514` 仍清理历史按钮。A 复核无可纯删缩小范围 | 驳回删除 | 0 | 现有历史按钮作用域用例 1/1；模拟未注册主面板且旧 DOM 尚在，真实 helper 仍隐藏滚动按钮并还原历史按钮文字和禁用态 |
+| 045 | `assets/harness/features/composer/skill-catalog.js:61–75,222–228`、`skills.js:243–263` 的 `skillChoices` / `skillScope` 主面板镜像 | 新共享目录被优先读取，但镜像仍随目录载入、新建和换授权写入或清空 | B 确认 `composer-editor-bindings.js:119–158` 的粘贴身份表及 `messages/tool-info.js:28` 的历史 Skill 名仍读镜像；`thread-cache.js:630–632` 防止换授权后回退读到旧目录。纯删需要补真实消费者职责 | 驳回删除 | 0 | 保留粘贴、历史工具信息、实例隔离和授权切换清理 |
+| 046 | `assets/harness/features/composer/prompt-editor.js:126`、`drafts.js:539,542–546` 对 `selectedInlineQuotes` 的主面板读取 | `readMainComposerState` 缺该 getter，主面板活动排队编辑存档读取会落到空数组 | 正常编辑器仍由 `composer-editor-bindings.js:354–365` 注入真实面板行内引用状态；侧边草稿也直读面板。现有投影缺口不是删除存档能力的理由，本轮不修复或改写 | 证据不足 | 0 | 保留行内引用字段及侧面板路径；另行实测主面板排队编辑重开时的恢复 |
+
+专项核对口径：32 个当前注册项以固定提交的 `ACTION_NAMES` 和 `app.js` 为准；架构文档已有的示例数量不是本次删除的行数来源。041 之外的其他镜像架构断言未成组删除；模型目录主镜像在 `model-catalog.js:106–120` 仍有显式读取。
+
+专项验证使用 Node 22，工作区有漂移时在内存从固定 Git blob 覆盖有差异的 JS 模块，未切换工作区或新建测试文件。已运行现有主面板挂载、换绑、派发及窗口回归；对帧槽、动作链、重复断言和游标投影分别做内存省略对照，保留的用例通过。未执行真实 PC/PWA/Android 运行验收。
+
+## 第四轮：Claude 旧 daemon 专项
+
+固定提交：`fca7819e6768c39c08c15bca4a9a0b2d76b2bb78`，Git 树 `58185c4ceab05d3a01e83f3218c074804b01c2da`。2026-11-23 的 `cb622ee28` 已移除旧 daemon 连接、终端画面识别及旧自动回收实现。现行 Claude 走原生 CLI `stream-json`：`claude/runtime.rs:63–126` 按实例选择 Windows Rust 宿主或 WSL `host.py`，`claude_sdk/mod.rs:100–118,150–166` 构造 CLI 启动参数并连接对应宿主。未发现可整目录或整文件删除的旧执行实现。
+
+| 序号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 048 | `scripts/claude-shared-history.test.py:36–54,337–347`，`dialog_text`、`waiting_dialog()` 和 `TOOL_GROUP_LINES`（含专属注释） | 旧终端对话框和工具分组画面夹具，现已无验证入口 | A 找到 `waiting_dialog()` 调用已不存在的 `screen.feed`；主会话补查了同类的工具分组样本 | B 核对 `unittest` 收集和引用，没有调用或动态读取。保留真实模型设置、历史事件及原生审批回归 | 确认删除 | 30 | 固定源码省略后，现有 43 项的收集和逐项结果不变；不删除仍有效的测试用例 |
+| 049 | `crates/elves-harness/src/claude_shared.py:1422,1425,1428–1429,1433–1434,2498,2749,2776,2836`，`NativeSession`、`SdkReader.poll`、`sdk_edit_lock_release`、`sdk_rewind` 和 `main` 的旧实例属性赋值 | `requests`、`incoming`、`preview_user`、`preview_basis`、`preview`、`preview_emitted` 只写不读 | 主会话补查旧 daemon 入队和预览属性在迁移后的剩余赋值；帧字段来自另外的代码 | B 反查动态属性访问和回退。`main()` 的局部输入队列、帧内 `"requests"`、`delivery_started`、两个实际预览缓存及 Rust 实时预览仍有效，不在删除范围 | 确认删除 | 10 | 发现和会话读取两个角色的协议回执不变；两条合成回退路径的正文截断、实际缓存清空、释放锁、发快照顺序一致 |
+| 050 | `scripts/claude-shared-history.test.py:214–216,332–333,1146`，两项测试与 `native_active()` 的旧 `lookup` 替身；`:406` 的 `job_id` 形参是同行词元 | 旧任务查询已移除，赋值不影响现行读取或断言 | A 查到只赋值的 `lookup`；其中 `:50` 已随 048 计入。保留历史工具消息不伪装运行态、真实设置投影及上下文阈值验证 | B 确认没有 `lookup` 消费者，`read()` 的 41 个调用均未使用 `job_id` 形参。只去掉驱动旧替身的循环，原断言保留一次，去缩进不计入整行删除 | 部分删除 | 6 | 现有读取器用例原版与内存省略的结果一致；保留真实历史、设置、预览和快照断言 |
+| 051 | `crates/elves-harness/src/claude_sdk/peer/tests.rs:155` 的 `snapshot()`，只省略 `job_id` 空键；生产 `claude_shared.py:2515` 暂留 | 测试夹具不必发送 Rust 合成时补回的空值 | A 追到 `peer.rs:1403–1408` 只缓存帧，`:559–575` 的统一出口调用 `state.rs:806–824`，无条件补回空 `job_id` | B 只认可删夹具空键，保留 `state.rs:823,1259–1266` 对旧非空值的清洗和测试。A 复核生产帧无语义读者，但主会话确认帧少 12 字节，`peer.rs:45–50,2158–2159,2179` 的估算间隔最多少 600 纳秒；实际长会话节流未验证，生产字段不计 | 部分删除 | 0 | 固定 Rust 状态与后台任务模块的现有测试，原输入与省略输入各 25/25；保留旧非空值的回归 |
+| 052 | `crates/elves-harness/src/claude.rs:1769–1773`、`lib.rs:1200–1213,1446–1452,1554–1555`；`service.rs:734–736,836,1272–1297,1372–1379` | `claudeCleanup` 和正常 `cleanup` 为旧回收报告形状，值固定完成 | A 区分报告与 `prepareShutdown` 的实际退出状态；没有发现现行网页或 Android 直接读取这些键 | B 核对 `entrypoint.rs:370–391` 按 `status` 配退出码，`Elves.nsi:1093–1100` 只读退出码。但产品规范 `core/product-behavior.md:1316` 明确保留字段给旧读取方。未知、忙碌、`pending_startup_check` 等不同响应也不得折叠成成功 | 驳回删除 | 0 | 保持报告形状；复用 `service.rs:1775,1827–1831,2028–2036` 的现有退出安全和字段断言 |
+| 053 | `crates/elves-harness/src/storage_upgrade.rs:866–878,1111–1119,1256–1281`，`migrate_claude` 清洗；旧 `remote-claude-cleanup.json` | `nativeJobId` 已不随现行业务输出，但安装导入可能收到旧记录 | A 追到 `Elves.nsi:1158` → `entrypoint.rs:145–167` → `storage_upgrade::install`。历史清理文件不由新业务读写 | B 用带 `nativeJobId` 的有效旧记录反证：校验不重建传入 `Value`，去掉清洗行会把旧字段写进 SQLite；未提交失败按旧数据恢复。旧清理文件留给旧版回滚；旧目录通用复制不是恢复旧回收逻辑 | 驳回删除 | 0 | 保留导入前清洗和提交前后的恢复边界；现有安装事务与回滚夹具见 `storage_upgrade/tests.rs:391–418,444–483,632–658`，本轮未运行安装 |
+| 054 | `assets/harness/background-tasks.js:54–74` 的数量摘要回退，以及 `claude.rs:617–640,2993–2998`、`claude/runtime.rs:108–114` 的摘要链 | 曾怀疑只匹配旧宿主的字符串；当前 SDK 仍有结构化任务明细 | A 找到 `backgroundTasks` 被传到网页，且仍有历史任务通知消费者 | B 查到 `claude_sdk/state.rs:782–789` 仍生产摘要，缺少明细时返回 `null`，只含 `"1 shell"` 的快照仍须判忙并支持重连。主会话复现仅有摘要时显示 3 项；直接删回退会在调用端读 `.length` 时报错。A 复核无可缩小的行为删除 | 驳回删除 | 0 | 保留无明细回退、空明细优先、占用和重连；既有用例 `claude/tests.rs:454–456`、`01-navigation-settings.case.mjs:2518–2535` |
+| 055 | `crates/elves-harness/src/claude_shared.py:1090–1094,1114–1161,1327–1333`、`claude_local/holders.rs:223–230`、`scripts/claude-shared-history.test.py:2221–2229,2241–2247`，旧任务登记 ID 与显式释放 | 名称含 daemon，但测试的不是已退役的自动回收 | A 追到用户确认「关闭其他占用」经 `claude/commands.rs:588–591`、`claude/runtime.rs:225–244` 重新枚举外部持有者 | B 确认有效 `jobId` / `parkedJobId` 仍用于停止旧后台任务；仅发信号可能被旧 daemon 重新拉起。主会话用假持有者对照：普通占用查询不停止，确认释放才对有效任务走原生停止；未执行真实 CLI 或信号 | 驳回删除 | 0 | 保留显式操作、真实身份复核和非法任务 ID 拒绝；不恢复自动停止、接管或迁移旧 daemon |
+| 056 | `crates/elves-harness/src/claude.rs:1800–1807,3021`、`claude_deletion.rs:85`、`claude_sdk/peer.rs:459–471,2054–2071` 的 `shared_shutdown` | 沿用旧名字，实际用于请求关闭现行空闲 CLI | A 核对到该帧仍从 `shutdown_process()` 发出 | 现行 peer 接收并处理，只在没有执行和后台任务时尝试关闭 CLI；否则返回未停止。现有 `claude/tests.rs:683,695,718` 校验此帧，不能因旧 daemon 的退出回收删除就移除 | 驳回删除 | 0 | 保留空闲会话删除清理及忙碌拒绝；托盘退出、升级仍按当前策略保留进行中的工作 |
+| 057 | `crates/elves-harness/src/claude_shared.py:1454–1456,1477`、`claude_sdk/state.rs:849–850` 与 `claude_queue.rs:721–744,909–925` 的 `versionRecovery` | Python 端未找到非空写入，不能据此判全部恢复逻辑失效 | A 区分固定空投影、Rust 合成净化和历史持久化状态 | 旧存档含 `pending/native_draft` 时，`claude.rs:1322–1326` 仍暂停未发队列，且 `claude_queue/tests.rs:1662–1681` 验证不会自动重试。整个链不能删；仅删除 Python 空投影的兼容性未闭合 | 驳回删除 | 0 | 保留旧草稿、未知送达和编辑暂停保护；不把 `compaction_screen_active` 混入，它仍由 SDK 压缩事件更新 |
+| 058 | `crates/elves-harness/src/claude_subagents.rs:199,211`、`antigravity/subagents.rs:3108,3131–3135` 的 `cliCommand`；`scripts/harness-ui-state/03-files-subagents-filters.case.mjs:1309` 的旧 attach 字符串 | 生产字段恒空，当前前端复制不读取它 | A 查到普通 Claude 会话不输出该字段，子代理详情仍把空字段放入 `thread` 响应 | B 未找到当前仓内字段读者，但省略会改子代理响应结构；`thread-cache.js:576–590` 保留未剔除的旧字段，现有夹具校验复制的是 `nativeId`。尚未闭合可支持的旧客户端合同 | 证据不足 | 0 | 保留返回字段与复制断言；不能只凭当前 UI 忽略它就删整个测试或公共键 |
+| 059 | `crates/elves-harness/src/claude_shared.py:1369`、`claude_local/discovery.rs:452`、`claude_local/reader.rs:257`、`claude_sdk/peer.rs:1528,1619` 的其他 `job_id` / `jobId` | 同为旧任务空值，但不能套用 051 的流式合成结论 | A 区分直接 `read_history` 快照、本机源、发送及原生命令成功回执 | B 确认真实旧进程登记和 stale 值净化必须保留；上述其他源及成功回执尚未全部闭合。本轮只批准 051，不假定这些输出可一并省略 | 证据不足 | 0 | 分别核对本机与 WSL 历史、编辑重发和原生命令回执，不把内部帧、公开响应、磁盘数据和进程登记合并验证 |
+
+本轮确认删除 40 行，部分删除中另确认 6 行；合计 46 行（产品源码 10、测试与夹具 36），去重后项目累计 2,853 行。另核实 050、051 的同行词元，不折算成整行。`remote-access-guide.md:65–74` 混有旧后台协议、旧数据布局和仍有效的未确认消息不重发、合并写盘规则；另作过时说明留存，不整段删除或计量。
+
+专项验证在 Windows 上从固定 Git blob 执行。Python 3.12.1 的现有读取器类在原版和内存省略范围内均为 41 项通过、1 项同样失败（原版已出现 `/model` 记录仍被投影）、1 项同样报错（Windows 创建符号链接 `WinError 1314`）；针对 POSIX 导入、UID、回退和持有者操作使用了不会启动真实进程的隔离替身。Node 22 验证摘要反例；Rust 1.95.0 在临时目录编译固定的纯状态模块及所需依赖，原输入和省略输入各 25/25 通过，不是整项目编译。未运行实际 Claude、WSL、安装升级或跨端验收；临时验证产物已清理，未修改源码、测试或用户数据，未提交。
+
+## 第五轮：SQLite 迁移后的旧 JSON 存储
+
+固定提交：`fb3c2d732c2900f75c16632ab7880cbe2b9c9938`，Git 树 `53c12241af6713793c380702b5bd2f3485beccd9`。`53e4087f1` 于 2026-11-30 将业务主档迁入 SQLite，`cfc3634ad` 于 2026-12-04 调整安装事务备份与提交后清理。下表未注明根路径的 Rust 文件相对于 `crates/elves-harness/src/`。
+
+运行边界：正常启动不导入或双写旧业务 JSON 主档；没有 `harness.db` 时只检查旧文件和恢复标记，不能据此初始化空库。`scripts/installer/windows/Elves.nsi:1145–1158` 在关停、旧目录复制之后调用 `--install-harness-upgrade`，经 `apps/elves/src-tauri/src/entrypoint.rs:144–168` 进入 `storage_upgrade::install`。安装转换持有服务锁和存储锁，先核对来源与备份、阻断运行，再启用并回读主库；提交前失败恢复旧程序和旧数据，提交后才清理。旧服务关停与迁移清理是两条链，此结论不代表旧版运行中的任务能跨升级继续。
+
+| 序号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 060 | `receipts.rs::load`、`ReceiptLog::start` / `start_with_recovered`（`:98–102,142–184,233,454–456,473–474,506,523,536`）；`auth_runtime.rs::AuthRuntime::load:104–122` | 旧 journal 脏标志已不可能触发启动时整表重写；仅保留有效恢复与测试 | A 追到 `load` 只读 SQLite，校验通过恒返回 `false`；测试专用 `start` 的两处调用也恒传 `false` | B 查明没有其他生产或 `cfg(test)` 调用可传 `true`。复核后保留测试构造器，不改测生产构造器；仅删失效参数、整表重写和恒假断言。启动仍将 `pending` 改为 `unknown`，在接收请求前按键提交，写入失败仍阻断启动 | 部分删除 | 10 | 产品整行 `receipts.rs:165,168–169`、`auth_runtime.rs:121`；测试整行 `receipts.rs:145–146,149–151,474`。元组、实参与 `else` 等只删同行词元，不另计。保留 FIFO、精简、落盘失败、非法回执和不双写断言；删后复跑，并检查冷启动仅更新待确认键且不重发 |
+| 061 | `storage_upgrade.rs::prepare_data:1170`，第二次捕获 `remote-access-receipts.journal` | 同一来源已登记，第二次返回值丢弃 | `Domain::ALL` 包含回执；`:1102–1107` 走 `read_receipts:824–826`，首次 `capture` 连文件不存在也登记原指纹 | B 反查 `Pending::capture:453–473` 与 `backup_dir:328–342`：第二次不读 journal、不添备份、不改清单；紧随还有两次校验相同备份目录的 `capture`，激活和回滚仍检查来源、目录和哈希。没有移除处理实际文件的校验或锁 | 确认删除 | 1 | 只删重复列表项，保留首次捕获、`verify_sources:574–582`、迁移白名单与恢复。复验无 journal、有效 journal、迟到来源被拒绝及升级中断恢复 |
+| 062 | `storage.rs::Domain::legacy_file:170–191`、`codex/store.rs::Store::open:368–372`、`storage_upgrade.rs::prepare_data:1064–1127` 的 `remote-harness-state.json` / `taskRecords` | 旧主档运行时读取已移除；不能因此去掉安装导入 | A 确认新运行读 SQLite；无库升级导入旧主档，专门剔除 `taskRecords`，再校验并回读 | B 构造无库、旧主档含置顶及任务字段：删导入会丢置顶等业务数据；只删 `object.remove("taskRecords")` 会把旧字段一起导入。有效库与旧根文件共存时先验证并提前返回，不以旧档覆盖库，也不走该分支清理旧档 | 驳回删除 | 0 | `codex/store.rs:929–960` 校验置顶保留、旧字段不入库；`storage_upgrade/tests.rs:444–483` 校验中断后恢复旧主档与程序。已有库与旧根文件共存的结论来自源码，不是旧版安装包实测 |
+| 063 | `storage.rs::legacy_present:366–385`、`Database::open:463–477`、`read_only:952–969`；`storage_upgrade.rs::Pending::target:367–383`、`prepare_data:1169–1175` 的 `remote-harness-task-records.json` | 旧任务侧档不再被业务解析，但文件仍用于缺库保护和安装处置 | A 未找到侧档运行时读取器；安装只捕获来源，不导入、不解析内容 | B 用只有损坏侧档、没有库的场景反证：移除门禁会把目录当作新装并创建空库；移除事务登记会跳过旧侧档的备份与成功后清理。不能把这些存储门禁当成旧服务的任务关停逻辑 | 驳回删除 | 0 | 保留 `codex/store.rs:963–973`：打开被拒绝，安装不解析损坏侧档，成功后侧档清理且数据库可打开 |
+| 064 | `docs/harness-architecture.md:406–407` 的 `sync_task_records`、`migrate_legacy_layout` | 两个名字是历史实现，不是存量代码 | `53e4087f1^` 中分别做旧任务侧档合并和 Claude 内联正文拆分，`53e4087f1` 已移除两个函数 | B 对固定仓库和安装入口核对：只剩架构文档的历史名称；现行 `prepare_data` 和 `migrate_claude` 并非旧函数的死别名 | 驳回删除（无源码目标） | 0 | 在固定提交上检查精确符号；保留历史记录和当前有调用方的安装代码 |
+| 065 | `codex/mod.rs:1781–1783`、`codex/background.rs::read_background_tasks:149–208`；`assets/harness/features/shell.js:939`、`assets/harness/session-menu.js:782–783`、`assets/harness/task-views.js:688–707` | 名称近似 `taskRecords`，实际是现行后台任务历史功能 | A 分离 `backgroundTaskRecords`、`taskRecordsAvailable` 与旧主档字段 | B 经菜单、API、Codex 原生 rollout 及后台终端查询闭合调用链。删除会使会话后台任务记录和详情不可用，与旧 JSON 是否存在无关 | 驳回删除 | 0 | 保留会话记录、任务详情与子代理/临时会话入口边界；不把当前原生 rollout 解析计入旧格式代码 |
+| 066 | `storage_upgrade.rs::read_receipts:824–864`、`prepare_data:1102–1123`、`receipts.rs::validate_storage:104–125` 和 `ReceiptLog::compact:207–226` | 旧 snapshot + journal 的安装重放仍有效；当前压缩不是旧日志压缩 | A 区分旧档安装重放与运行时增量提交 | B 复核有旧快照和 journal 时按序覆盖、删除并保留身份；仅可忽略解析明确为 EOF 的未换行末条，不忽略中间损坏或未知版本。拆掉安装路径会丢未确认回执；运行时精简与淘汰仍写 SQLite | 驳回删除 | 0 | `storage_upgrade/tests.rs:200–246` 与 `receipts.rs:494–538` 验证重放、非法日志不启用、失败不覆盖已提交回执。保留旧版回执不双写和防重复执行用例 |
+| 067 | `storage_upgrade.rs::migrate_claude:866–914`、`claude_store.rs::load_turns_with_cache:280–328`、`claude_turn_loader:89–108`；`turn_list.rs::SqliteTurnLoader::load_turns:63–126` | 旧共享正文仍用于真实升级，非共享或非规范 ID 的内联正文仍是现行表示 | A 确认旧规范共享内联正文安装拆为侧文件；新写入正文进 `session-store.db`，旧侧文件只读 | B 验证安装后若 `session_meta` 尚无该会话，打开历史会读侧文件；已有会话但零轮次以及 SQLite 读取报错均不会回退。主会话另核实 `claude.rs:1304–1313` 经 `turn_list.rs:593–605` 在启动时靠旧侧文件识别已有正文。固定版本 `0.1.3`，源码计划 `v0.1.5` 再审视，版本号不代替数据证据 | 驳回删除 | 0 | 保留 `claude_store.rs:1184–1273` 对非规范身份、升级后重开、内联优先于旧侧档的验证；不删除现有用户侧文件 |
+| 068 | `claude_store.rs::write_files:504–515`，非 `MAIN_FILE` 的 `atomic_write`（`:510–511`）；`Writer::submit` 及 `:1357–1388` 两项测试 | 产品路径不再提交旧 JSON 侧文件；但不是无消费者的整段代码 | 正文另写 SQLite，`claude.rs:2347–2375,2501–2503,2533–2538` 提交的 `main_file` 由 `claude_store.rs:439–445` 固定，主档分支实际写 `Domain::Claude` | B 反证：直接删非主档分支，`ordered.json` 用例收到成功却读不到结果，`blocked.json` 用例也不再收到写盘失败。A 重查后不缩减任何有效断言；替换测试路径不属于本轮纯删除 | 驳回删除 | 0 | 保留 FIFO、失败回执和 SQLite 主档写入用例；产品不可达的分支也不以删除有效测试换取行数 |
+| 069 | `public_prices.rs::refresh:221–278`、`read_cache:282–307`；`storage_upgrade.rs::upgrade_prices:916–939`、`prepare_data:1176–1186` | 旧 LiteLLM 格式仍是运行时离线回退；它是价格缓存，不是已迁移的业务主档 | A 确认安装转换已知源和格式并标记刷新，但运行时仍接受旧单源输入；`docs/harness-architecture.md:408` 的「只读当前价格格式」不符当前源码 | B 构造有有效主库同时保留旧价格表、冷启动且刷新失败：当前先把旧表载入内存，失败时仍返回价格；删回退则无法查到该表。Claude 与 Antigravity 仍调用价格缓存，已有主库的重装不一定转换旧表 | 驳回删除 | 0 | `public_prices.rs:1678–1717` 验证安装转换后离线可用及刷新成功；`storage_upgrade/tests.rs:172–184` 验证未知格式不冒充可用价格。原始旧格式未经安装直接离线的场景来自源码反证，不把上述用例当成它的实测 |
+
+本轮确认删除 **1 行**（061），部分删除中确认 **10 行**（060），共 **11 行**（产品源码 5、现有测试 6），没有整文件删除。062–069 不计入：分属仍有效的升级/恢复、当前产品能力、仍有真实验证的测试路径或已经移除的历史名称。没有仅靠证据不足而计入的候选。全台账去重后 **2,864 行**；实际删除 **0 行**，未提交。
+
+验证：在 Windows 上从 `git archive` 导出的固定快照用 Rust 1.100.1 执行 `cargo test --locked --offline -p elves-harness --lib --no-run`，随后在隔离状态目录运行现有用例。安装与回滚、回执、价格、Codex 旧档和 SQLite 缺库保护合计 **55/55**；`claude::store::tests::` **22/22**，合计 **77/77**。固定文本核对 060–061 只删除整行或同行词元，编号与三种统计维度核对一致。测试均为原版基线，未执行拟删除后的回归、真实旧版安装、WSL 或实际联网取价；无新测试文件入库。
+
+## 第六轮：Rust 未使用代码与编译入口
+
+固定提交：`9a5979ef4a4133f80a5f29224c01dd0546cf7099`，Git 树 `c83e45a6f80700a958aa3af4b2d037d59a6379b7`。`docs/harness-architecture.md:415–424,455` 在 2026-11-30 记录了未使用代码警告，未列出符号。本轮重新取证，不把历史告警当作当前删除清单。下表未注明根路径的 Harness Rust 文件相对于 `crates/elves-harness/src/`。
+
+编译证据：在 Windows 上从 `git archive` 导出固定快照，用 Rust/Cargo 1.100.1 运行 `cargo check --locked --offline --workspace --all-targets -j 4 --target-dir ../build --message-format json`，默认和追加 `--all-features` 均成功。默认 35 条去重 Rust 警告：`dead_code` 27、`unused_variables` 5、`unused_assignments`、`unused_imports`、`unused_mut` 各 1；全 Feature 34 条，少的那条是 `apps/elves/src-tauri/build.rs:7` 的 `unused_mut`，同一变量在 Debug 构建需要设置图标。归档不含 `apps/elves-management/dist/manager`，编译使用了复制到快照的本机既有产物，未重新构建前端。
+
+隐藏诊断：对 Core/Harness 库运行 `cargo clippy --locked --offline -p elves-core -p elves-harness --lib --no-deps -j 4 --target-dir ../build --message-format json -- --force-warn=dead_code --force-warn=unused_imports --force-warn=unused_crate_dependencies`，得到 72 条 `dead_code`、3 条 `unused_imports`。Rust 源中 65 行命中相关屏蔽属性，包含条件属性与同行字段属性；未见独立 `#[allow(unused)]`。这些数值是排查入口，不是可删数量。Cargo 清单警告另算；已有 005、011、027 的依赖范围不重记。
+
+### 前轮核减
+
+002 的旧 96 行按 `efa55823..9a5979ef` 逐行映射。`7e7f9f016` 已移除原 22 行测试辅助函数；当前 `codex_builtin_catalog.rs:576–588` 的 13 行测试改用 `cli_wrapper::codex_runtime_candidates_from_bin`，该函数仍被 `cli_wrapper.rs:138,145` 的生产候选发现使用。两条空分隔行不再计入。旧条目剩余 **59 行**（`:515–546,548–574`），累计核减 **37 行**；不把其他提交已经删掉的行当作本轮删除。`004` 的 `occupancy.rs:714–731` 仍与旧快照一致，新增范围从 `:732` 开始。`007`、`008`、`009` 的无调用辅助函数保持原计量。
+
+### 独立裁决
+
+| 序号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 070 | `crates/elves-core/src/relay_config/codex_builtin_catalog.rs` 的 `refresh_if_stale`、CLI 候选发现与导出、版本探测、`CodexCandidate` 及旧排序/筛选 | 生成模型目录曾从外部 Codex CLI 导出，现行入口只消费缓存和实例模型规格 | 强制 lint 命中入口；`2020e914d` 移走 `relay_config.rs` 的刷新调用。旧链为 `refresh_if_stale` → `export_bundled_catalog` → 候选查找、版本探测、排序过滤及子进程导出 | B 核对私有模块、平台目标与现行测试。旧排序优先托管候选并过滤已过时版本，与共享 CLI 排序不等价，但只有旧子链和 002 的两个旧测试依赖该策略。保留 `relay_config.rs:138` 的 schema 1 缓存读取、`refresh_if_stale_with` 夹具及当前共享函数的比较/发现测试 | 部分删除 | 169 | 删除后复跑 Core 库测试，检查已有缓存仍影响系统提示词、失败时仍保留可用缓存；不启动 Codex CLI |
+| 071 | `antigravity/mod.rs::OwnedLeaseEntry.kind`、`OwnedSessionTracker::acquire`、`IdleDetachSpec.lease_reason` 及跨模块标签传参 | 启动、分支、回退、同步和关闭流程只写入分类标签，未用于状态或诊断 | A 追到分支与回收只传入静态标签，结构体只写入；真实占用检查读取 `owner_thread_id` | B 复核关闭、重连、权限切换和请求取消，`Drop` 仅按 `lease_id` 移除租约并更新缓存代次；无序列化、格式化或统计读取，也无标签实参副作用。主会话核对全部透传层与现有门禁、取消用例，仅删标签，不动锁序、守卫、读缓存和诊断中的真实 `hitKind` | 部分删除 | 48 | 复跑本会话豁免、其他会话拒绝、空闲摘除、取消外层请求后仍释放、缓存失效用例 |
+| 072 | `antigravity/local_store/occupancy.rs:732–753`，`wsl_session_occupancy_detailed_with_exempt` | 已没有入口使用固定 `require_exempt_hit=false` 的中间包装 | A 找到 wrapper 只被 004 的旧空豁免包装调用，二者不接现行占用管理器 | B 检查 Windows/WSL 条件、重导出与测试；`occupancy_sync.rs:1269` 直达 `_with_exempt_mode`（`:950`），仍覆盖真实豁免、探测失败为未知、批次、拒绝删除与 `/proc` 扫描。只新增第二层包装，第一层 18 行仍归 004 | 确认删除 | 22 | 复跑 Windows 占用和未知保护、WSL 锁门控用例；落地时再验证真实 WSL 占用及豁免 |
+| 073 | `workspace.rs:2035–2054`，`resolve_strict_workspace_quote_target` | 旧单项包装未被接入，严格路径核验仍在使用 | A 找到 Codex 引用实际经 `controller_dispatch/cross_project.rs:310,491` 走批量入口 | B 核对可见性、测试及平台，旧单项返回目标错误、批量静默跳过，行为不完全相同但没有调用方依赖旧契约。保留 `workspace.rs:1980,2059–2083` 的共享校验、工作区外路径和 `.git` 拒绝 | 确认删除 | 20 | 复跑 `workspace/tests.rs:6180–6196` 批量解析，核对缺失、越界、`.git` 及可创建时的软链接逃逸 |
+| 074 | `turn_list.rs::TurnList::{first,to_vec,pop}`（`:356–359,377–380,530–540`） | 两个固有方法没有当前调用；深拷贝方法仍有有效测试 | A 发现 `first`、`to_vec`、`pop` 被屏蔽死代码告警，提议删除三个包装 | B 在 `claude/tests.rs:2027` 找到 `read.turns` 为 `TurnList<ClaudeTurnMeta>`，测试修改 `Vec<Value>` 副本验证后台通知不误报未读；切片的 `.to_vec()` 得到不同类型，不能替代。仅 `first`、`pop` 无任何路径调用；保留现有截断与 SQLite 脏标记 | 部分删除 | 15 | 保留 Claude 通知深拷贝、缓存与正文写入测试；只删 `:356–359,530–540` |
+| 075 | `queue_edit.rs:38–39` 的 `QueuedEditMessage::message_id`，`codex/store.rs:67–69`、`claude_queue.rs:195–197`、`antigravity/queue.rs:76–78`、`queue_edit.rs:613–615` | 三端队列视图适配器遗留一个无消费者的 getter | A 由默认 lint 追出 trait、三个实现及测试替身 | B 核查无默认实现调用、限定 trait 调用或派发入口；真实编辑仍通过具体消息 ID 做查找、身份校验和确认。删除 getter 不删 ID 字段、序列化或业务断言 | 确认删除 | 14 | 复跑 `queue_edit::tests` 及三端队列用例，核对编辑冲突、草稿恢复和消息身份 |
+| 076 | `antigravity/sides.rs:598–604`，`filter_side_local_turns` | 旧仅测试包装只丢弃分界信息，不再使用 | A 追到 `bb1033691` 改用物理分界后，编译器在测试目标标记该函数未用 | B 检查没有测试或间接调用；`antigravity/admin.rs:381–389`、`conversation.rs:1014–1025` 调用 `sanitize_side_local_turns` 且保留分界标记，不受此包装影响 | 确认删除 | 7 | 保留并复跑侧会话物理分界、任务输出和压缩后显示用例 |
+| 077 | `service.rs:1303–1308`，`try_request` | 首次启动链不再二次获取已验活端点 | A 追到 `6fc1b698a` 将 `request_or_start` 改为直接请求 `ensure_running_endpoint` 的返回端点 | B 未发现生产、测试、宏或回调注册；`:1310–1315` 仍执行支持动作校验、验活、按需启动和请求，不删除 `request`、`active_endpoint` 或安全退出路径 | 确认删除 | 6 | Harness 生产与测试目标编译，复跑后台端点验活和管理动作相关用例 |
+| 078 | `claude/runtime.rs:322–325`，`sdk_catalog` | 缓存改造后失效的仅测试转发函数 | A 检查 `0ca954fca` 后现行模型目录使用带 freshness 的返回值 | B 未找到闲置包装的测试调用；`:71,288,327` 的真实目录读取、主动探测和缓存刷新均独立存在 | 确认删除 | 4 | 保留并复跑目录缓存、失败回退和刷新用例，不调用在线模型 |
+| 079 | `crates/elves-harness/Cargo.toml:33`、`Cargo.lock:1372`，Harness 的 `if-addrs` 直接依赖边 | Harness 没有使用该 crate，Core 才是网卡查询的实际消费者 | A 在全平台 feature 树中分别找到 Core、Harness 两条 `link-local` 边；`elves-core/src/lan_proxy.rs:22–33` 使用它 | B 从 Core 清单 `:29` 及锁图核对全目标和 Windows 下包、版本与 feature 均仍由 Core 保留。仅去掉 Harness 的边，不能删包、根模板或局域网代理能力 | 确认删除 | 2 | 核对锁文件仅少一条 Harness 依赖边，独立 Harness 和 workspace 的默认/全 Feature 编译 |
+| 080 | `instance_settings.rs:8–9`，父级 `ConfigFile` 导入及屏蔽属性 | 类型名导入无消费者；权限模块绑定有效 | 强制 lint 命中尚被屏蔽的 `ConfigFile`，测试的 `use super::*` 并不引用它 | B 初步建议删除整条导入；主会话复查 `:12–13` 的 `#[path]`，`instance_settings_api.rs:13,1459` 仍从逻辑父模块获取 `permissions` 并锁定实例配置。B 重新核实后收窄为删第 8 行和第 9 行后缀 `::{self, ConfigFile}`，不是删除权限模块 | 部分删除 | 1 | 保留 `use super::permissions;`，编译实例设置 API 和测试，复跑配置锁用例；同行只删词元，不折算整行 |
+| 081 | `crates/elves-harness/Cargo.toml:15,25` 的 `elves-data` 边 | 旧会话数据类型直接调用已移除，仍有间接 feature 作用 | `9d4ada9de` 去掉原调用，源码已无 `elves_data` 路径 | B 用独立 `-p elves-harness` 的 `chrono` 反向 feature 树反证：`elves-data/Cargo.toml:11` 是 `clock`/`now` 来源；Harness 只声明 `std`，但 `session_metrics.rs:102` 使用 `Utc::now()`。单删依赖边破坏独立构建 | 驳回删除 | 0 | 保留依赖边；不要用 workspace 全 Feature 通过代替独立包解析 |
+| 082 | `http_api.rs:416,888–899` 的 `/api/entry-check`；`primary_route.rs::probe_entry`（`:378–416`） | 表层 GET handler 固定 404，但路径不是废弃入口 | A 没在浏览器调用中找到消费者，将固定 handler 作为候选 | B 找到 FRP 候选和主入口切换经 `primary_route.rs:356,570` 发 HTTP 探测，由中间件在短期探测许可有效时响应。无有效探测时，已注册的 GET-only 路径对其他方法是 405，默认无路由是 404；删除不能假定响应或中间件等价 | 驳回删除 | 0 | 保留 `primary_route.rs:734–780` 候选探测、错误挑战拒绝与旧入口继续可用的测试，不试切真实公网入口 |
+| 083 | `apps/elves/src-tauri/Cargo.toml:13,22,47`、`local_inputs.rs:339–367`；Core/Harness 的 `debug-edition` 定义 | 无显式 Rust 名称不等于未使用依赖；Debug Feature 有活动目标 | A 检查独立 Feature、构建脚本及 Windows 附件选择入口 | B 证实 `#[implement]` 由锁定的 `windows-implement 0.60.2` 生成 `::windows_core` 引用；`elves-debug` 需要 `debug-edition`，显式转发到 Core/Harness，并启用图标、隔离端口和禁用更新逻辑。未确认失效的命名 Feature | 驳回删除 | 0 | 保留正式和 Debug 的编译、混合文件/目录选择及独立状态目录验证 |
+| 084 | `claude/discovery.rs:755–795`、`antigravity/discovery_read.rs:605–638` 的占用缓存；`antigravity/mod.rs:1839`、`claude.rs:1496,1689`、`shared_settings.rs:361` 的预热/侧栏 | 测试条件剪掉消费者，不能据此删生产逻辑 | A 将默认日志中变量、赋值、缓存 TTL、指纹及预热警告定位到测试目标与生产差异 | B 追到生产占用缓存的读写、启用实例的预热及 `controller_dispatch/backend_sidebar.rs:206,251` 的侧栏变更读取。删除会改变占用探测成本、目录冷启动或侧栏通知，不属于无效缓存 | 驳回删除 | 0 | 保留生产与测试目标双编译及现行占用、侧栏和预热验收 |
+| 085 | `permissions.rs:44–57` 的读写守卫；`claude_sdk/peer.rs:126–143` 的 `guard`；`antigravity/acp.rs:177,488–490` 的 `order`；`antigravity/transcript_metrics.rs:39` 的 `Snapshot.usage` | 未显式读或只在测试读的字段仍有职责 | A 分了生命周期、生产排序、测试排序与累计账本字段 | B 查到守卫持有期决定解锁、CLI 进程/读取器释放；`SessionRoute.order` 在 `acp.rs:357,362,933,942` 参与路由，`AcpClient.order` 用于现有测试的顺序屏障。账本仍读取合并结果计算 `complete`，字段用于用例验证重启恢复与账单 | 驳回删除 | 0 | 保留权限串行、进程释放、事件顺序、账本重启恢复用例；不能只按字段读点删 guard |
+| 086 | `lib.rs:703`、`conversation_naming.rs:982,988`、`codex/store.rs:500`、`quote_refs.rs:572`、`workspace/mention_index.rs:563` 等仅在测试消费的辅助入口；`open_in/windows.rs:26`、`antigravity/subagents.rs:21` 的导入 | 一些生产目标发出告警，实际承担现行回归覆盖 | A 按测试目标追查附件恢复、命名投影、排队、引用、索引，以及其它有测试调用的 setter/适配器 | B 找到 `tests/remote_api_and_media.rs:919,1199,1214`、`conversation_naming/tests.rs:128,218,226`、`quote_refs.rs:2965`、`workspace/tests.rs:6232` 的使用。`WslShellContext` 被 Windows 测试消费，`MAX_DESCENDANT_DEPTH` 被 AGY 测试消费且限额本体仍在生产使用；去掉这些包装或导入会打断实际断言，本轮不迁移测试 | 驳回删除 | 0 | 保留对应现有用例；不把 `cfg(test)` 改造算作纯删除 |
+| 087 | `session_store_bridge.rs:808–819,869,1562–1578,2273–2292`；`antigravity/queue.rs:355–376` | 名称源自旧镜像 worker、旧队列副本，但剩余调用已接现行数据与并发语义 | A 确认 `PendingMirrorOp`、旧 worker、精确名 `enqueue_checked` 已由 `5d0a3ba4c`、`4b51bd607` 删除，不是当前存量 | B 追到 Claude/AGY 的 `commit_incremental_sync` 与生产 `enqueue_checked_unpausing`，现有测试保护代次、脏轮次合并、重启后单调、防复活、冲突 409 及不解除已有暂停。不能删现行提交/排队入口或用历史副本覆盖代替 | 驳回删除 | 0 | 保留现有落盘与恢复、队列冲突回归；方法测试不等于完整 HTTP 集成覆盖 |
+| 088 | `apps/elves/src-tauri/src/desktop.rs:314–327,3355` 的 `client_update_check`，`build.rs:34`、`permissions/connection.toml:44`、`apps/elves/web/theme-bridge.js:28` | 仓内未找到 `checkForUpdate` 的消费点；候选不是未注册命令 | A 将定义、handler、构建许可及前端桥列为 17 行候选，现行更新按钮走状态机 | B 逐项核了 Elves 16 个和管理器 2 个命令全部注册。该命令注入本机主工作区、受 ACL 与调用窗口校验；正式版强制检查并立即返回原快照，Debug 不更新。原生菜单能强制检查，但更新按钮在其他状态可能下载或启动，不是同合同。无证据确认已退役此桥 | 证据不足 | 0 | 明确 IPC 兼容边界后再评估；不启动真实更新，保留共享 `run_check`，不重计 009 |
+| 089 | 整个 `crates/elves-data/`；`src/lib.rs:1–17`、`.github/workflows/main-tests.yml:70–78` | 移走原直接调用不能证明整个公开数据访问 crate 没有现行用途 | A 将成员与 `elves-harness` 的窄依赖边分开核对，整库约 9,917 行不计入 | B 核实公开的本地会话目录、导出与同步能力，workspace 测试仍覆盖，架构文档仍分配职责。独立构建的具体 feature 反例见 081；未核实发布边界或实际仓外用户，不把整库计为孤儿 | 证据不足 | 0 | 先核清公开接口与消费者，再验证成员和锁图；当前不删模块、测试或依赖闭包 |
+
+### 计量明细与验证
+
+- 070 新增产品源码：`codex_builtin_catalog.rs:8,11,17–20,54–60,66–75,161–200,202–213,215–222,224–246,248–263,265–282,284–312`。`:3,10` 只删同行 `CodexCliVersion`、`PathBuf` 及必要导入分组符号，不计整行。现快照的 `:215–222` 是非测试的 `candidate_key`，不是旧快照 `:215–236` 的发现辅助函数。旧排序和筛选测试仅计 002 的 59 行，保留缓存读取及共享解析、比较与发现测试。
+- 071 产品 44 行：`antigravity/mod.rs:459–460,477,491,693,1952,1973,2065,2245,2931`；同目录 `occupancy_sync.rs:44,701,810,816,847,863,930`、`runtime_host.rs:559,623,956–962,971`、`runtime_reclaim.rs:476–480`、`commands.rs:779,1354`、`sides.rs:1256,1290,2059`、`turn_dispatch.rs:2695,2734`、`admin.rs:339`、`compaction.rs:160`、`deletion.rs:461,1270`、`discovery_read.rs:2166`。测试 4 行：`tests/turn_dispatch_and_stop.rs:1092,1113,1130`、`runtime_reclaim/tests.rs:860`；`runtime_host.rs:480`、`sides.rs:1677`、`runtime_reclaim/tests.rs:540,661` 仅删除同行标签词元。
+- Harness 的动态 HTTP action 仍受白名单和二次派发约束。Android 真实调用 `POST /api/read/notifications`，`workspace_context` 是 `/api/workspace/context` 的共享内部 helper；本机附件/管理路由的 `desktop` 注册条件是产品权限边界。独立服务的 `/admin/{action}` 有实际脚本消费。没有发现可计入的未注册 Tauri 命令、失效 Cargo Feature 或整目录；`item_ref`、`public_sanitize` 的有效重导出也不按屏蔽属性删除。
+- 本轮 **7 项确认删除，共 75 行**（072、073、075–079），**4 项部分删除，共 233 行**（070、071、074、080）；总计 **308 行**（产品源码 288、现有测试 18、依赖和锁文件 2）。081–087 为驳回，088–089 证据不足，均不计入。去重后项目累计 **3,135 行**，实际删除 **0 行**。
+- 固定快照定向基线 **20/20**：`cargo test --locked --offline -p elves-core -p elves-harness --lib -j 4 --target-dir ../build -- --test-threads=1 owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cache queue_edit::tests relay_config::codex_builtin_catalog::tests` 通过 16 项；复用同一 Harness 测试二进制执行 WSL 空批次锁门控、Claude 重启后通知未读、空闲摘除门禁和取消关闭调用后的租约释放，共另通过 4 项。WSL 锁用例没有执行真实 WSL 探测。
+- 仅更新台账，未改产品源码、测试、清单、锁文件或用户数据，未提交。以上是 Windows 隔离原版结果，未实际删代码做删后回归，未启动正式服务或真实 Agent，未执行非 Windows 编译、真实 WSL 或更新安装验收。工作区 `HEAD` 已推进，实施删除前须将范围重新映射到拟实施的提交。
+
+## 第七轮：构建、历史验收、测试夹具与前端资源
+
+固定快照：`4429c2960759d5921e8a11494a29fd2b66c26806`，树 `5b4e09564693330149734fd6190e149453e4abf7`。优先追查旧管理页构建输出的生产、手工和测试用途，再核对脚本导入、共享测试夹具、资源清单和历史验收入口。路径和行号均以该快照为准，不用推进后的 `HEAD` 替代。
+
+| 编号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 090 | `scripts/check-arch-ratchets.mjs:26,28,30–31,33–35,37–38`，`parseInternalKeyDefinitions`、两项 jscpd 工具及七项 Mock 计数辅助绑定 | 门禁曾在文件内使用辅助实现；现行实现只需保留部分本地绑定和独立重导出 | TypeScript 诊断定位 10 个本地未用绑定；同名 `export … from` 并不读取这些绑定 | 独立区分导入和重导出。潜在反例是删掉同名公开入口会中断外部调用和现有测试；主会话仅在内存省略上述导入，56 个导出名和 10 个相应重导出对象均不变 | 部分删除 | 8 | 只删 8 个导入整行及 `:28` 的 `parseJscpdScriptArgs`、`resolveJscpdEntry` 两个词元。保留 `:42–64`、模块加载和现行门禁；复跑架构门禁用例 |
+| 091 | `scripts/workspace-tabs.test.mjs:5,18–20,25` 的文件图标、时间格式、DOM 和文本菜单绑定；`scripts/harness-ui-state/08-reconnect-side-drafts.case.mjs:5` 的 `stub` | 测试已通过实际模块或 loader 提供桌面标签、移动端叠层和重连替身，旧局部导入无使用 | A 检查直接绑定及相应测试，`workspace-tabs.test.mjs:7457` 用的是 `realFormat`，后续三项是 Mock 属性；内存省略前后工作区选定用例各 3/3、重连用例各 1/1 | B 追查 ESM 初始化：图标表和 DOM 工具不自动装配界面，菜单监听在显式安装时执行；`channels.js:60–65` 的 Android 探测仍由工作区测试 `:4` 直接导入触发，`format.js` 仍由 `:17` 导入。两处 `stub` 不是 loader 或 DOM Mock 的调用对象 | 确认删除 | 4 | 只去掉 `:5,18–20` 四行和各处 `stub` 词元；保留模块加载器、重连 DOM 工具及所有断言。复跑工作区和 Harness UI 状态测试 |
+| 092 | `scripts/harness-e2e.mjs:19` 的 `verifyQueueRecoveryStage` | 主编排脚本不再直接绑定队列恢复校验器，校验由证据模块完成 | A 定位未用导入和现行证据模块调用 | B 确认 `scripts/harness-e2e-evidence.mjs:1708,2327` 仍定义并执行报告中的队列恢复校验；误删下游函数会降级验收。仅省略本地绑定时，主编排模块的 36 个公开名称不变 | 确认删除 | 1 | 保留下游队列恢复校验、编排和证据失败路径，复跑 `scripts/harness-e2e-evidence.test.mjs` 相应用例 |
+| 093 | `scripts/check-test-source-reads.mjs:15` 的 `relative` | 路径工具改用其余绑定，此名字不再参与运行时源码读取统计 | A 分开核对局部名字和整个观察脚本；不因所查 CI 未触发就提议删工具 | B 核实动态路径读取归集和基线只许收紧仍可主动执行，已有用例能检出超标；省略 `relative` 后 10 个公开名称不变 | 确认删除 | 0 | 只删同行词元。保留 `join`、`resolve` 及脚本，复跑 `scripts/check-test-source-reads.test.mjs` 的运行时读取观察项 |
+| 094 | `.github/workflows/main-tests.yml:58–66`、`pr-build.yml:115–123` 的管理前端双构建；`crates/elves-assets/build.rs:81–84`、`scripts/dev-harness.mjs:56`、`apps/elves-android/app/build.gradle:182` 的旧资源排除 | 候选理由：Tauri 消费 `dist/manager`，不是 `assets/harness/management`，旧页不应随 Harness 发布 | A 从 `apps/elves-management/vite.config.ts:55–61` 追到两个构建输出，并证实正确排除时有无旧页的 Rust 资源表逐字节相同 | B 找到 `crates/elves-harness/src/desktop.rs:694–715` 的管理页 404 边界。主会话隔离去掉排除条件后，只有输入中存在旧页时 `/management/index.html` 才进入供 `http_api.rs:382–387` 注册的表；没有旧构建输入，两种正确性不同的实现会得到相同资源表，验收无法发现这类错包 | 驳回删除 | 0 | 保留 CI 的负向输入和各端排除规则；按现有流程检查管理页不可由 Harness 提供，同时独立管理器可用。此轮只跑资源生成对照，未跑真实 HTTP 或 Vite |
+| 095 | `apps/elves-management/scripts/build-frontend.mjs` 全文件 84 行、`package.json:9–10` 的 `build` / `build:frontend` | 候选理由：正式客户端和独立管理器不消费旧缓存入口生成的目录 | A 沿三个 `scripts/build-windows-*.ps1` 核实正式构建使用独立产物 | B 找到仍可用的 `npm run build` → `build:frontend` 手工入口，负责输入与产物校验、缓存命中和 `--force`。`docs/build-performance.md:33` 另有 `vite:build` 的参数透传合同，两者不能互相代替，也不能用 `build:manager` 代替 | 驳回删除 | 0 | 保留两条手工构建合同、`check:harness` 及独立管理器构建；不要以正式打包成功替代对这些入口的验证 |
+| 096 | `scripts/harness-e2e.mjs::adoptRemoteAccessE2EThread`（`:495–625`）、`recoverRemoteAccessEnvironmentLease`（`:1459–1506`） | 候选理由：在仓内看不到普通编排调用 | A 从导出和调用关系分出人工接入及中止恢复入口 | B 按 `docs/remote-access-e2e.md:261,305` 构造反例：外层真实 UI 创建会话后，用原始创建回执、同轮 marker 和目标身份接入；进程中止后用原 scope 和 leaseKey 幂等归还环境。删除分别丢失外层验收关联和异常恢复，正常编排不能接替 | 驳回删除 | 0 | 保留文档合同与符合身份约束的证据，恢复过程不重发、不改原业务结果；本轮未执行真实 E2E 或故障注入 |
+| 097 | `scripts/fixtures/agy-discovery/cases.json` 169 行；`scripts/fixtures/session-deletion/agy-prepare-cases.json` 436 行、`claude-prepare-cases.json` 132 行 | 候选理由：不在产品包内，文件名像旧脚本数据 | A 枚举 3 份共享 JSON，共 24 个场景，并定位 Rust `include_str!` 与 Python 加载器 | B 核对 Harness 的 `antigravity/local_store/tests.rs:2310`、`session_deletion/agy.rs:2104` 和 `claude.rs:650`，以及 `scripts/agy-discovery.test.py:22`、`session-deletion.test.py:23,412–432`。两种实现共用发现、身份和删除准备的预期值；两个 CI 均执行相关测试，产品规范 `product-behavior.md:1247,1331` 仍要求双实现 | 驳回删除 | 0 | 保留双端夹具与测试；干净归档包含三份 JSON，不能只跑消费端之一或从另一套复制预期值 |
+| 098 | `assets/harness/` 下的 `features/appearance/dialog.js` 1,865 行、`markdown-renderer.js` 1,387 行、`vendor/mermaid.esm.js` 4,296 行、`ui/image-zoom.js` 117 行、`style.css` 10 行 | 候选理由：入口图按静态导入扫描时未遍历延迟模块和 CSS | A 核对入口脚本、按需资源及资源清单，不将未见普通 import 当作死代码 | B 追到 `assets/harness/login.js:505–519`、`shell.js:724–730` 的外观动态导入、Markdown 和图片预览的按需入口、SW 延迟清单及现有 UI 用例；`style.css` 直接加载五个分层样式。删文件会破坏登录或工作区外观、图表、媒体预览或布局 | 驳回删除 | 0 | 保留延迟加载及页面样式，按现有 UI 用例覆盖各入口；本轮不声称完成浏览器验收 |
+| 099 | `assets/harness/cache-recovery.html` 21 行、`cache-recovery.js` 248 行；`crates/elves-assets/build.rs` 的 `web_assets` 表 | 候选理由：恢复页不在普通清单中，旧二元组资产表看起来已被带哈希的表替代 | A 核对清单生成、恢复页和嵌入包的两种读取接口 | B 找到 `assets/harness/index.html:222` 的恢复入口、`crates/elves-harness/src/http_api.rs:313–320,413–414` 的单独 no-store 提供，`tests/auth_and_transport.rs:1410–1411,1467` 同时约束「不入清单」和「可访问」。同一 `http_api.rs:383` 仍消费 `web_assets()` 注册路由，带 SHA-256 的表另供 HTTP 清单及 Windows 缓存；Android 和 PWA 也有独立清单消费链 | 驳回删除 | 0 | 保留恢复页、路由表和清单，复跑现有缓存恢复用例；不在真实服务上模拟资源损坏 |
+| 100 | `assets/harness/icons/elves-logo-light.svg` 全文件 13 行 | 候选理由：仅查 Harness 页面引用时看似只有暗色资源生效 | A 将源码删除与仅裁剪某端包内副本分开 | B 找到 `apps/elves-management/src/ManagementApp.tsx:48` 的实际导入及品牌生成脚本。整文件删除会影响独立管理器浅色资源，不能只按网页资源图决定 | 驳回删除 | 0 | 保留品牌源文件、管理器浅色展示和生成入口；分发副本另见 102 |
+| 101 | `docs/validation/image-preview-window-20261023/index.html:55`，内联 `dataset.galleryReady` 标记 | 线索：画廊主体是静态 HTML，标记不像展示所需 | A 分离同行脚本与闭合标签，保留正文和 18 张归档截图 | B 未找到仓内读取、属性选择器或调用记录，历史也未说明同步合同。主会话复核脚本确实会写入 DOM 属性，未做画廊渲染或采集对照，静态无读点不足以确认是否可以清除标记 | 证据不足 | 0 | 暂保留；补证仅针对标记的真实消费者和渲染结果，不提出移除 HTML 或图片。同处删词元也不计整行 |
+| 102 | `assets/harness/icons/elves-logo-light.svg` 的 Harness 分发副本，非源文件 | 线索：如果某个消费者只用暗版，也不能推断全部资源交付端均不用浅版 | A 查到 Windows 和 Android 打包、PWA 缓存均不只按 JS 静态依赖消费资源 | B 反证源文件可达（100），并指出 Harness 资源清单会向各端公布。现有对照仅验证旧管理目录，未证明只裁浅版副本对资源清单、外观和缓存都无影响，也未确认能以纯删除完成 | 证据不足 | 0 | 在明确分发合同前保留，暂不改资源包、清单、生成逻辑 |
+
+### 计量明细与验证
+
+- **确认删除 5 行**（091、092；093 只删同行词元），**部分删除中确认可删 8 行**（090）；094–100 驳回，101–102 证据不足，不计行数。合计新增 **13 行**，与 001–089 无重叠；`docs/validation/remote-ui-20261018/button-sizing/serve-preview.mjs` 的 25 行和同目录 README 手工启动说明已计 003，不重计，保留自包含按钮页、截图及测量。`assertOwnedState` 的未用 `ctx` 参数只是线索，未完成对抗，不列为删除目标。
+- Windows Node `22.23.4`、TypeScript `5.9.3`：固定快照下扫描 110 个 `scripts/**/*.mjs` 得 64 条未用诊断，其中 18 条在导入，诊断数量不等于可删量。使用 `node --test --test-name-pattern` 分别运行选定架构门禁 3/3、E2E 证据 2/2、工作区 3/3、CLI 文件发现和重连合跑 2/2、运行时源码读取观察项 1/1。架构门禁初测的两项失败源于隔离快照未能按本地路径找到 TypeScript，补齐锁定版本后同条件通过。仅在进程内拦截指定导入行再跑工作区 3/3、重连 1/1；无新测试或断言，不是全库回归。
+- Windows Rust `1.100.1` 独立编译、运行固定快照的资源生成脚本：分别给隔离输入加入和不加入旧 `management/index.html`，两份 `web_assets.rs` 的 SHA-256 均为 `93D4C7E0330B8E435F967260D379D0265FFA148C5CC493EFDC066811F58F0FBF`。仅在另一份隔离编译输入中省略排除条件，结果为 `ROUND7_NEGATIVE_FIXTURE_DISTINGUISHES_EXCLUSION_REGRESSION: artifact present=True absent=False`。这验证了负向输入的判别力，不等同完整 `cargo test`、真实 HTTP 请求或 Vite 构建通过。
+- 本轮仅维护本台账，实际删除 **0 行**，未提交、未推送。未执行真实 Agent、WSL、浏览器、Android 打包、安装或发版验收。实施前需把固定快照的行号映射到拟实施提交，再运行表中对应的既有验收。
+
+## 第八轮：废弃代码防回流测试
+
+固定快照：`9ec7398630bcf6f094e37c6ee51cc607f59827d0`，树 `89a423e4eb7221dd6d20ef948e99c2e4d5f0f29e`。从 `scripts/` 的 47 个独立 Node 测试文件、20 个 UI 分片、4 个 Python 测试文件，以及含 Rust 测试标记的 244 个文件和 Android 的 3 个 JVM 测试文件中筛查旧文件、导出、路由、控件、文案和布局标记。「防回流」指专查退役产物或实现痕迹是否再出现，不等同于为当前产品验证“不能发生某事”。这是检索与重点对抗抽查，不是逐用例全量突变。
+
+| 编号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 103 | `scripts/harness-core-primitives.test.mjs:8,2734–2738`，`[P2-6]` 的三份旧 VM 夹具存在性检查 | 核心状态 setter 用例顺带重复了同一文件禁止检查 | A 找到 `harness-source.mjs`、`harness-ui-state/shared-core.mjs` 和 `shared-harnesses.mjs` 两处逐路径检查；此处的 `existsSync` 只服务该块 | B 核对 `scripts/harness-test-infra.test.mjs:511–513` 同根路径、同三文件，两套 CI 组合执行。主会话模拟文件出现，省略重复块后，专用卫生测试仍失败，七个 setter 用例通过 | 部分删除 | 6 | 保留 `:2740` 后的实际 setter、修订号与活绑定断言及卫生测试；标题 `:2733` 和注释 `:2740` 只移除旧描述词元 |
+| 104 | `scripts/harness-ui-state/01-navigation-settings.case.mjs:477–480,531–532`，命名方案 A 的退役阈值 DOM/CSS 类检查 | 旧选择器不是用户合同，当前按控件、行数和行为验收 | A 定位 `.conversation-naming-thresholds-row` 的 DOM/CSS 断言；`:471–476` 已检查更新卡片只有一行且无消息数、字数输入框 | B 核实这两段没有单独覆盖不同状态。主会话在真实模块里只恢复类名，原断言失败；省略后仍能检出新增阈值输入。只恢复旧 CSS 也不会影响现行底栏间距和静默命名检查的判别 | 部分删除 | 6 | 只删旧类检查及只供它使用的 `sheet`；保留卡片结构、可访问名称、文案、保存、只读和离线用例；`:2278` 已计 014，不重计 |
+| 105 | `scripts/windows-remote-titlebar.test.mjs:107–108`，窗口标题测试读取 capability JSON 后匹配旧权限名 | 旧权限字符串黑名单重复实际能力分配的精确断言 | A 分出当前原生标题同步、Rust 旧函数名断言和 capability 旧字符串断言 | B 核实 `:234–270` 已精确比较 `content-appearance` 等权限组、拒绝 `core:window:*`，正式版与 Debug 共用相同安全配置。主会话省略两行后两项通过，在同一 capability 增加额外权限名，保留的精确列表仍失败；它不等于测试了权限组内部 `commands.allow` 的所有变化 | 部分删除 | 2 | 保留 `:106`、窗口标题同步、正式与 Debug 能力矩阵；不改 ACL、IPC 注册或原生窗口逻辑 |
+| 106 | `scripts/conversation-pane.test.mjs:1040`，旧 `core/main-session-bridge.js` 的文件存在性断言 | 同一文件名已由现行资源门禁精确拒绝 | A 找到 `scripts/check-harness-assets.mjs:565–566,1356–1359` 的路径拒绝和标准 `check:harness` 入口 | B 确认所用 TypeScript 和 `npm run check` 在两套 CI 中均可用，旧路径即便无引用也能被门禁检测。主会话用无调用的合成源验证旧桥和旧 `pane-composer.js` 均被拒绝；单跑此测试文件不替代资源门禁 | 确认删除 | 1 | 保留主面板挂载、读写边界和扫描器自检。旧 `pane-composer.js` 的两行已计 012；实施 012、106 后可同时删 `:4` 的 `access` 同行词元 |
+| 107 | `scripts/harness-ui-state/12-instances-ui-components.case.mjs:1262`，远程官方 WebSocket 状态下旧探测按钮 ID 断言 | 同一渲染器、同一官方状态下的重复检查 | A 找到 `11-compaction-fork-scheduled.case.mjs:5395` 另一处同 ID 检查 | B 核实 `assets/harness/features/settings/instance-settings.js:1254–1266,2259` 的公共渲染不按本机或远程分支处理官方开关。临时在公共渲染中恢复探测按钮后，两处原断言都失败；省略远程重复项后，保留项仍失败 | 确认删除 | 1 | 保留 `11:5395`、官方开关只读、远程 API 设置入口隐藏与本机自定义 provider 可切换等现行断言，不删除其他 WebSocket 探测或恢复用例 |
+| 108 | `scripts/harness-ui-state/01-navigation-settings.case.mjs:530,2110`，命名更新页旧说明与失败提示 DOM | 旧文案和类名用于验证仍有效的用户可见边界 | A 找到正向精简文案、卡片结构、旧提示类检查和后台静默的独立用例 | B 复核 `docs/product-standards/core/product-behavior.md:606,612`：正确精简文案可以和错误说明同时出现；设置页不显示失败提示条，与后台失败不弹全局 Toast 是两件事。隔离中把旧阈值说明追加到正确文案时，`:530` 能检出，省略后其他断言通过。`:2110` 仍保护空状态不出现该失败条；它并非任意类名下都能检出的完整行为断言 | 驳回删除 | 0 | 保留这两处及 `16-ws-binary-media-collapsed.case.mjs:1444` 的 Toast 和手动失败反馈验证；不把旧失败 CSS 检查 014 混入 |
+| 109 | `scripts/harness-ui-state/11-compaction-fork-scheduled.case.mjs:5370–5371`，旧默认模型与思考深度 ID | 名称虽旧，仍是防止现行实例设置重新提供被禁用的默认栏 | A 找到两条 ID 断言和现行分组顺序检查 | B 指出 `product-behavior.md:415,501` 仍要求从输入区按实例记忆，而不是由设置页提供实例默认值；把旧控件加进已有分组不会改变标题顺序，现有正向断言不能替代 | 驳回删除 | 0 | 保留默认栏边界与模型选择记忆的两种测试，不改现有设置页 |
+| 110 | `scripts/mcp-settings.test.mjs:417`，MCP 主界面禁止「未纳管或存在差异」 | 词语源自旧实现，但反映当前只统计未纳管项、已纳管差异另看 | A 找到同用例当前角标和正确提示的 `:415,418` | B 核实 `assets/harness/features/settings/mcp-settings.js:79,87`、`crates/elves-harness/src/mcp/reconcile.rs:472–474` 和 `mcp/tests.rs:771–787` 分别控制提示和发现数据；Skill 仍可使用类似词语。主会话给正确提示追加旧说法时，此断言失败，省略它则通过 | 驳回删除 | 0 | 保留正负文案及后端「已纳管但有差异不计入发现」用例，不按全局旧术语删测试 |
+| 111 | `scripts/harness-ui-state/18-skills-effort-approval-deck.case.mjs:956,994,1296`，旧思考深度术语断言 | 旧词仍是现行术语统一规则的反例 | A 找到子智能体提示、关联会话展示及原生确认卡的旧词检查 | B 核对 `assets/harness/display-labels.js:4–8` 和 `product-behavior.md:564`；这些是不同输出位置。显示了正确术语不代表同一路径没有额外旧术语，未找到覆盖相同位置的等价断言 | 驳回删除 | 0 | 保留各输出位置的当前术语检查，不连带删技术日志的产品例外 |
+| 112 | `scripts/harness-core-primitives.test.mjs:3212`，管理器 `harness-bridge.css` 不引用整个 `assets/harness/style.css` | 候选理由：断言表面只禁止旧样式路径出现在注释里 | A 按断言消息将其列为只检查过期注释的候选 | B 指出它也能拦截真实 CSS 导入：`apps/elves-management/src/ManagementApp.tsx:45` 确实加载 bridge，导入整个样式会把布局、会话及功能层带进管理器。隔离中解析得到旧导入目标确实存在，原断言失败，省略它后其余正向检查通过 | 驳回删除 | 0 | 保留这一位置的直接导入检查；它不覆盖任意 TSX 位置，也未做 Vite 构建或实机视觉验证 |
+| 113 | `scripts/harness-core-primitives.test.mjs:772–786`，`buildComposerAddMenuOptions` 的旧参数调用 | 候选理由：当前产品入口已经传入统一 guard，旧离散参数似乎无人用 | A 追到 `assets/harness/features/composer/session-menu-controller.js:1989`，现行调用传 `guards` 和 `scheduledDisabled: null` | B 查到 `composer-rules.js:1417–1425,1495–1497` 仍保留兼容与显式覆盖，`scripts/session-model.test.mjs:291–302` 仍测试无 guard 调用。该块还精确验证共用菜单顺序；单删会缩小断言，不是删除一个禁止旧功能出现的检查 | 驳回删除 | 0 | 保留菜单顺序、禁用状态和兼容契约，不趁本轮改参数或迁移测试 |
+| 114 | `scripts/conversation-pane.test.mjs:503–507`，旧 iframe 标记扫描器自测 | 用例名字虽与已删架构相同，断言对象是仍在运行的资源门禁 | A 区分三条合成样本与运行中的主、侧、子会话 ID 验证；HTTP 路由测试只查可访问行为 | B 核对 `scripts/check-harness-assets.mjs:452–466,1339–1355` 的 CI 入口；样本证明扫描器能拒绝仍未挂载的旧标记且接受正常源。删样本会丢失扫描器自测，不能用实际 HTTP 404 代替，也不能把它描述成禁止所有 iframe | 驳回删除 | 0 | 保留正反样本、主/侧/子 DOM 行为及现行预览 iframe 的独立测试 |
+| 115 | `scripts/conversation-pane.test.mjs:633–636,640`，旧 `/side-thread` 路由/嵌入例外和 Windows 白名单的文本检查 | 候选理由：真实 HTTP 回归已经验证公开入口的部分结果 | A 找到 `crates/elves-harness/src/tests/auth_and_transport.rs:1360–1464` 的公开资源清单、旧路径 404 及当前安全头 | B 确认公开 HTTP 比源码匹配更直接，但不能以它推断全部入口等价。主会话核对 `crates/elves-harness/src/http_api.rs:372–411`，本机 `desktop` 分支可独立注册路由，公开端 404 不覆盖本机分支或 Windows 白名单；未做同授权状态、同入口的替代验证 | 证据不足 | 0 | 暂保留文本检查及 `:637–639` 的现行头部约束；本轮不启动 HTTP 服务，也不为此新增防回流测试 |
+| 116 | `scripts/windows-remote-titlebar.test.mjs:567,573`，托盘旧菜单项和公共分发旧 ID 检查 | 两处不是重复的旧名称检查，分别约束显示与分发 | A 找到托盘项和帮助菜单的现行正向清单及共享 dispatch 检查 | B 追到 `apps/elves/src-tauri/src/desktop.rs:2541–2546`、`app_menu.rs:1169–1183`、`app_bar.rs:1207`，分发还服务文件、帮助和调试菜单。仅查托盘显示不能保护公共分发；独立窗口正常最小化/最大化不走这些旧菜单 ID | 驳回删除 | 0 | 保留托盘和公共菜单测试、帮助菜单的检查更新入口；不误删当前窗口控制 |
+| 117 | `scripts/check-arch-ratchets.test.mjs:670–682`，旧窗口字段标识符、字符串键和注释样本 | 直接为防旧字段回流而写，但现行 0 上限门禁依赖它验证检测器 | A 分开了旧字段子块和相邻仍有效的相对导入兜底测试 | B 核对 `scripts/arch-ratchets-r14.mjs:217–230`、`scripts/check-arch-ratchets.mjs:2670–2684` 与两套 CI：这是检测旧属性和同名字符串键的显式正例。没有样本时，检测器失效可能在干净库上继续报 0 | 驳回删除 | 0 | 保留检查器测试与退役期限测试；两项选例在基线通过，不把门禁执行成功当成检测器已被验证 |
+| 118 | `crates/elves-harness/src/desktop.rs:456` 管理边界；`crates/elves-core/src/legacy_migration.rs:1155` 旧目录迁移；`crates/elves-harness/src/claude/tests.rs:637` 显式释放；`apps/elves/src-tauri/src/devtools_debug.rs:1410,1462` 本机 WebView2 安全 | 这些负向回归看似涉及旧架构，但测试的是现行能力 | A 从 Rust、Python 与 Android 测试入口筛查，将已计 048–050 的 Claude 旧终端夹具和实际源迁移分开 | B 核对远程请求不能取得本机管理权限，升级要保留旧数据来源并跳过运行态文件，显式释放仍用于外部占用且不释放自有进程，Elves 自身 WebView2 调试仍检查来源和目标。未找到可以互相替代的证据；迁移用例不是字节级未改证明，释放用例也不是真实进程实测 | 驳回删除 | 0 | 保留授权、迁移、占用和调试来源回归；本轮没有确认 Rust、Python 或 Android 的整条测试可据此删除 |
+
+### 计量明细与验证
+
+- **确认删除 2 行**（106、107），**部分删除中确认可删 14 行**（103–105），均为测试文件内物理行，合计新增 **16 行**。108–114、116–118 驳回，115 证据不足。006、010、012–014 已登记的旧样式、旧属性、旧路径或旧类检查不重计；本轮实测重合的 012、014 合计 3 行仍留原序号。未发现可有证据地整删的测试用例或测试文件。
+- 从固定 Git 对象隔离归档，用 Windows Node `22.23.4`、TypeScript `5.9.3` 跑 `node --test --test-name-pattern`：设置、MCP 和 Windows 原生选例 9/9，当前实际实例页另 1/1，会话架构、核心 setter 和测试卫生 4/4，ARCH-R14 两项 2/2，菜单和样式桥接两项 2/2。未做全库或多端实机回归。
+- 只在测试进程内改输入或省略精确断言，不修改跟踪文件。模拟旧文件存在时，原版四个检查全失败；省略重复项后通过 3 项，卫生测试仍识别旧 VM 夹具，同时资源门禁仍识别两个旧会话文件；无旧文件时省略版 4/4。旧阈值类只复原类名会击中旧断言，真实多出阈值输入仍被现行结构断言拦住；删除旧 CSS 检查后当前底栏间距错误仍被检出。假权限和共享 WebSocket 探测按钮分别被保留的能力矩阵与公共渲染用例检出。
+- 反向对照：在正确命名说明和正确 MCP 提示后追加错误旧说明，原版 0/2、去掉两条否定断言后 2/2，因此保留；在 bridge 对照文本中加入指向实际存在的完整 Harness 样式的 `@import`，原断言失败、省略后其余检查通过，因此保留。对照仅覆盖选定场景，不代表真实 Vite、窗口、WSL、Agent 或 HTTP 服务验收。
+- 本轮只更新台账，实际删除测试或业务代码 **0 行**，未新增测试、未提交、未推送。工作树 `HEAD` 已推进，实施前须以拟实施提交重新映射行号，再跑表内现有验收。
+
+## 第九轮：模块覆盖、Android 原生与 Windows 交付
+
+固定提交 `750c06206898b3415188ef4fcb7b23c05d69a1ca`，树 `fb5d66edbce971e86508608576aa0f1528615eaf`。以干净 `git archive` 统计固定树，并与 `git ls-tree -rlz` 的 2,020 个跟踪条目核对；文本归档的 CRLF 转换按 Git blob 内容归一校验。本轮确认 **89 行**，不是 874,897 行逐行判定后的剩余量。Windows 宿主、Android 及下表已复核的发布入口在验收时的 `HEAD`（`ea6191d`）与固定提交之间无相关文件差异；其他模块仍按固定提交解释。
+
+### 模块规模与本轮覆盖
+
+统计后缀：`rs js mjs cjs jsx ts tsx mts cts html css java kt kts gradle py ps1 psm1 sh bash bat cmd nsi nsh c cc cpp h hpp swift go rb lua sql`。计所有物理行（含空白、注释和符合后缀的测试、vendor、文档工具），不计锁文件、一般配置、二进制和无后缀文件；与第一轮母集口径不同。表中「盘点」只计量，「筛查」只找线索，「追踪」「对照」只覆盖列出的调用链或候选。
+
+| 模块 | 文件 | 物理行 | 本轮覆盖 |
+| --- | ---: | ---: | --- |
+| `crates/elves-harness` | 291 | 351,014 | Rust 模块名筛查；追踪会话存储调用，非全条件可达性 |
+| `scripts` | 128 | 219,514 | 追踪 Windows 交付及 Android 测试引用；其余未在本轮专项核验 |
+| `assets/harness`（不含 vendor） | 243 | 148,353 | 追踪 WebView 页内历史恢复；其余沿用前轮专项 |
+| `crates/elves-core` | 74 | 65,534 | Rust 模块名筛查；核对安装迁移与关停约束 |
+| `apps/elves-android` | 51 | 22,843 | 追踪 Manifest、资源和导航；七项候选做双变体 Java 对照 |
+| `apps/elves-management` | 38 | 16,155 | 盘点；此前已有入口、资源和测试专项 |
+| `apps/elves` | 28 | 15,568 | 追踪宿主模式、安装器入口及内嵌工具，未做安装验收 |
+| `crates/elves-data` | 9 | 9,893 | Rust 模块名筛查；未重判整库 |
+| `docs` 中符合后缀的文件 | 13 | 7,980 | 盘点 |
+| `assets/harness/vendor` | 4 | 6,925 | 盘点；第三方替换不在本轮范围 |
+| `crates/elves-protocol-types` | 6 | 4,668 | Rust 模块名筛查 |
+| `crates/elves-session-store` | 6 | 4,465 | 追踪 Harness 读取、恢复、分页和正文水合调用 |
+| `apps/elves-manager` | 4 | 1,347 | 追踪独立管理器的 `--proxy-service` |
+| `crates/elves-assets` | 2 | 405 | 盘点；此前已有 Web 资源打包专项 |
+| `crates/elves-unpack` | 1 | 163 | 盘点 |
+| `signing` | 1 | 45 | 盘点 |
+| 仓库根目录 | 1 | 25 | 追踪 Windows 手工构建入口 |
+| **合计** | **900** | **874,897** | **规模，不可作为审计覆盖率** |
+
+`scripts` 中 67 个 `.test.mjs`、`.test.js`、`.test.py` 或 `.case.mjs` 文件共 **180,735 行**，包含此前定向审查的用例，未全量验证。`crates` 和 `apps` 的 `src` 共 384 个 Rust 文件；排除 `lib/main/mod.rs` 和 `src/bin` 后的 359 个文件都能匹配模块声明或文件名文本。这个筛查未发现孤立文件，不是有效调用、宏或条件编译证明。`session_store_bridge.rs:354,363,376,396,411,542,570–572,612` 有生产调用，不能删除整个会话存储 crate。固定树中仍保留的 001、025、028 不重计。
+
+### 独立裁决
+
+Android Java 路径下文相对 `apps/elves-android/app/src/main/java/com/junxin367/elves/`。
+
+| 序号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 119 | `StartupStagingCleaner.java:1–74`：`cleanupOnce`、`cleanupAtProcessStart`、路径检查和递归删除 | 旧的启动时遍历全部服务目录的清理器，没有触发入口 | Java AST 找到无调用的 `cleanupOnce`；扩查固定树，余下方法也只有类内调用 | 两变体、Manifest、测试与配置均无加载入口；`MainActivity.java:98,171,733–735,1386–1394` 通过同一资源线程调用 `ResourceStore`，由 `ResourceStore.java:51–53,633–650` 首次按 origin 清理，`:359–360` 清理本次更新。`:browser` 进程不用它；`MainActivity.java:173` 调的 HEIF 清理另有职责 | 确认删除整文件；保留真实清理、并发门禁和 HEIF 文件回收 | 74 | 原版/省略版均通过缓存取消、重试、暂存与已发布资源隔离检查；实施后用测试设备验证中断下载、重启和继续加载 |
+| 035（复核） | `BrowserSession.java:2134–2136,2141–2144,2169`：`canGoForward`、`forward`、`stepHistory` 的同行前进分支 | 旧原生前进入口未接 UI 或桥接 | 唯一 `stepHistory(1)` 在 `forward`；实际 `BrowserActivity.java:3611–3617` 只调 `canGoBack` 和 `back` | 查按键、JS bridge、JNI、反射及变体未发现前进入口；当前 `related.js:428–438` 通过浏览器 `history.go` 恢复预览的历史位置，不走旧 Java 方法。`:2169` 的 `goBack`、共同历史读取和地址更新有效 | 部分删除；两方法 7 行；同行只删 `else view.goForward();`，保留后退、WebView 历史和 028 原计量 | 7 | 双变体符号编译和 JVM 状态机 28/28；实施后验证系统返回、主页退出和 WebView 预览历史 |
+| 120 | `ResourceStore.java:163–165`，`isTrial` | 旧的试用状态查询，不参与更新或回滚 | 包内无调用；只读 `trial`，与提交路径独立 | `MainActivity.java:1194,1559` 仍调用 `markReady`/`rollbackTrial`；`ResourceStore.java:51–70,167–184` 和 `ResourceStatePolicy.recoverInterruptedTrial` 仍处理恢复，不删状态或路径 | 确认删除只读方法 | 3 | 双变体编译、现有状态机；实施后验证冷启动试用中断、资源回滚和更新确认 |
+| 121 | `WebViewVersionPolicy.java:76–78`，`detectChromiumMajor` | 只取旧的单一主版本号，无消费者 | 该包装只读 `detect` 的 `chromiumMajor` | `MainActivity.java:2689` 直接调用 `detect` 并消费结果；保留 ROM 异常时的 UA/包版本回退、诊断版本和最低门槛 | 确认删除包装方法 | 3 | 双变体编译、现有版本策略 5/5；实施后用设备核对常规 WebView 和不可读包信息 |
+| 122 | `BrowserNavigationState.java:113`，`isLoadingStopped` | 未被引用的导航状态 getter | AST、固定树及测试未发现调用 | `:258` 仍用 `loadingStopped` 过滤停止后的迟到进度，`:479` 仍写入；保留字段和所有状态变化 | 确认删除 getter | 1 | 双变体编译、现有导航状态机 28/28；实施后验证停止加载和迟到进度 |
+| 123 | `BrowserSession.java:1878`，`diagnosticPageUrl` | 未被引用的诊断 URL 读取包装 | 只转调 `redactDiagnosticUrl(url)`；未发现调用 | `:1702,2247,2316,2336,2359,2415,2433,2841` 仍使用 `:2554` 的脱敏器，生产诊断事件不随包装删除 | 确认删除包装方法 | 1 | 双变体编译、核对保留调用；实施后确认诊断 URL 仍脱敏 |
+| 124 | `BrowserSession.java:2380`，`collectPerformanceSnapshot` 中 `SDK_INT < 19` | 低于现行安装下限 | `app/build.gradle:59` 两变体均 `minSdk 26`；`:2380` 与空值检查同行 | `:1143,1150` 仍调用诊断采集；必须保留 `webView == null` 和后续脚本。其他覆盖 API 26、27 的兼容分支仍有效 | 部分删除；只删 `Build.VERSION.SDK_INT < 19 \|\| ` 片段 | 0 | 双变体符号编译；实施后在 API 26 及现行设备核对诊断快照 |
+| 125 | `scripts/installer/windows/Elves.nsi:1058,1084,1093,1108,1158` 与 `apps/elves/src-tauri/src/entrypoint.rs:95,107,145,228,335–356` | 旧名称易误判为已停用的安装和迁移入口 | 正式安装、卸载与升级脚本仍发出对应五个参数 | 五个参数均命中现行 Rust 分支；迁移失败在替换程序前中止，升级失败保留现场，`crates/elves-core/src/legacy_migration.rs:1461–1492` 仍约束关停顺序 | 驳回删除；会影响有运行中客户端的升级、卸载及旧数据保留 | 0 | 现有迁移、关停顺序测试；本轮未运行安装器 |
+
+### 计量明细与验证
+
+- **确认删除 82 行**（119–123）；**部分删除中确认可删 7 行**（035），另有 035、124 各一处同行片段不折算。合计 **89 行**，均为产品 Java，测试、脚本、配置和资源无新增。驳回 125；本轮无新增未闭环计量项，未专项覆盖的目录不等于无冗余。
+- 手工构建脚本 `scripts/build-windows-installer.ps1` 的 285 行仍由 `build.ps1:15–17` 调用，也是 `CONTRIBUTING.md:32–37` 的手工入口；`.github/workflows/release-assets.yml:128–181` 的独立发版步骤不取代它。`apps/elves/src-tauri/src/main.rs:3–16`、`entrypoint.rs:3–50`、管理器的 `main.rs:3–12` 和 `apps/elves/src-tauri/build.rs:59–83` 分别保留服务启动、原生宿主与内嵌工具校验；它们不作为待删项。
+- Windows 上用 JDK `17.0.20.1`、Android SDK 35、现有 WebKit `1.17.1`、Core `1.1.0`、OkHttp `4.12.0` 等依赖和各变体现存的 `R.jar`、`BuildConfig.java`，在隔离目录执行 `javac` 等价的 `--release 17 -g:none -proc:none -implicit:none` 符号编译。Debug、Release 均是原版 48 个 Java 编译单元、省略版 47 个（均含 `BuildConfig`）；每组只少一个 `StartupStagingCleaner.class`，其余 144 个 `.class` 中 140 个字节相同，变化仅在表内其余四个类。
+- 两变体的原版、省略版均运行三项现有 `main` 入口：`BrowserStateMachineTest` 28/28、`HeifImagePolicyTest` 7/7、`WebViewVersionPolicyTest` 5/5。另在隔离目录直接运行 `ResourceStore.cleanupAbandonedStaging`：取消不删，重试删除遗留的 UUID 暂存目录，保留已发布内容和非匹配目录，同一 Store 重入不删除新建暂存目录。该检查绕过 Android `Context` 初始化，不等于 Activity 并发、真实下载、试用回滚或 WebView 实机验收。
+- 未运行 Gradle、APK、NSIS、真实服务或真机；没有新增持久测试，也未删跟踪代码、提交或推送。删除实施前按目标提交重新映射行号，并跑表内现有验收。
