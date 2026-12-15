@@ -1,73 +1,70 @@
 use super::*;
 
-#[test]
-fn turn_error_marks_local_fallback_vs_upstream_http_code() {
-    let local_err = map_acp_rpc_error(-32603, "RESOURCE_EXHAUSTED: Weekly quota exhausted.", None);
-    let projected = turn_error(&local_err);
+// 上游 HTTP 状态、会话内展示和对外响应是三条不同的边界，尤其不能把实例未登录当成设备掉线。
+#[rstest::rstest]
+#[case::quota(-32603, "RESOURCE_EXHAUSTED: Weekly quota exhausted.", None, 503, None, false)]
+#[case::rate_limit(429, "Too Many Requests", None, 429, Some(429), false)]
+#[case::overloaded(-32603, "Overloaded", Some(json!({"statusCode":529,"details":"Upstream busy"})), 529, Some(529), false)]
+#[case::http_auth(401, "Unauthorized", None, 401, Some(401), false)]
+#[case::rpc_auth(-32000, "Authentication required", None, 401, None, false)]
+#[case::data_auth(-32603, "Upstream rejected", Some(json!({"statusCode":401})), 401, Some(401), false)]
+// agy 1.5.20/1.5.23 的标准 -32002 与旧版 trajectory 文案都表示会话缺失，模型 404 不表示会话缺失。
+#[case::session(-32002, "session not found", None, 404, None, true)]
+#[case::trajectory(-32603, "Trajectory not found for id", None, 404, None, true)]
+#[case::model(-32603, "models/foo not found", Some(json!({"statusCode":404})), 404, Some(404), false)]
+#[case::http_not_found(404, "Not Found", None, 404, Some(404), false)]
+#[case::auth_before_session(-32002, "Authentication required", None, 401, None, false)]
+fn turn_error_marks_local_fallback_vs_upstream_http_code(
+    #[case] code: i64,
+    #[case] message: &str,
+    #[case] data: Option<Value>,
+    #[case] display: u16,
+    #[case] upstream: Option<u16>,
+    #[case] missing: bool,
+) {
+    let failure = map_acp_rpc_error(code, message, data.as_ref());
+    let api = failure.downcast_ref::<ApiError>().unwrap();
+    let projected = turn_error(&failure);
+    let login = display == 401;
+    assert_eq!(needs_login(&failure), login);
+    assert_eq!(api.is_backend_auth_required(), login);
+    assert_eq!(
+        api.status_code(),
+        if login {
+            crate::BACKEND_AUTH_REQUIRED_STATUS
+        } else {
+            display
+        }
+    );
+    assert_eq!(is_session_not_found(&failure), missing);
     assert_eq!(projected["source"], "antigravity");
-    assert_eq!(projected["statusCode"], 503);
-    assert_eq!(projected["statusCodeSource"], "localFallback");
-    assert!(
-        projected.get("upstreamStatusCode").is_none(),
-        "本地兜底 503 不得标为上游真实错误码"
-    );
-
-    let upstream_err = map_acp_rpc_error(429, "Too Many Requests", None);
-    let projected_upstream = turn_error(&upstream_err);
-    assert_eq!(projected_upstream["upstreamStatusCode"], 429);
-    assert_eq!(projected_upstream["statusCodeSource"], "upstream");
-
-    let data_529 = map_acp_rpc_error(
-        -32603,
-        "Overloaded",
-        Some(&json!({"statusCode": 529, "details": "Upstream busy"})),
-    );
-    let projected_529 = turn_error(&data_529);
-    assert_eq!(projected_529["statusCode"], 529);
-    assert_eq!(projected_529["upstreamStatusCode"], 529);
-    assert_eq!(projected_529["statusCodeSource"], "upstream");
-
-    let auth_401 = map_acp_rpc_error(401, "Unauthorized", None);
-    assert!(needs_login(&auth_401), "真实 401 状态码应触发登录引导");
+    assert_eq!(projected["code"], code);
+    assert_eq!(projected["nativeMessage"], message);
+    assert_eq!(projected["statusCode"], display);
     assert_eq!(
-        auth_401.downcast_ref::<ApiError>().map(|e| e.status_code()),
-        Some(crate::BACKEND_AUTH_REQUIRED_STATUS),
-        "下游上游 401 必须映射为 424，禁止对外输出 401 误踢 Elves 设备授权"
+        projected.get("backendAuthRequired"),
+        login.then_some(&Value::Bool(true))
     );
-    assert_eq!(turn_error(&auth_401)["statusCode"], 401);
-    assert_eq!(turn_error(&auth_401)["upstreamStatusCode"], 401);
-
-    let auth_rpc = map_acp_rpc_error(-32000, "Authentication required", None);
-    assert!(needs_login(&auth_rpc));
     assert_eq!(
-        auth_rpc
-            .downcast_ref::<ApiError>()
-            .map(|e| (e.status_code(), e.is_backend_auth_required())),
-        Some((crate::BACKEND_AUTH_REQUIRED_STATUS, true)),
-        "ACP -32000 Authentication required 必须映射为 424 而非 HTTP 401"
+        projected.get("upstreamStatusCode"),
+        upstream.map(Value::from).as_ref()
     );
-    let projected_auth_rpc = turn_error(&auth_rpc);
-    assert_eq!(projected_auth_rpc["statusCode"], 401);
-    assert_eq!(projected_auth_rpc["backendAuthRequired"], true);
+    assert_eq!(
+        projected["statusCodeSource"],
+        if upstream.is_some() {
+            "upstream"
+        } else {
+            "localFallback"
+        }
+    );
+}
 
+#[test]
+fn turn_error_keeps_device_auth_distinct_from_backend_login() {
     let bare_backend_auth = anyhow::Error::new(ApiError::backend_auth_required("Please sign in"));
     let projected_bare_auth = turn_error(&bare_backend_auth);
     assert_eq!(projected_bare_auth["statusCode"], 401);
     assert_eq!(projected_bare_auth["backendAuthRequired"], true);
-
-    let upstream_401_in_data = map_acp_rpc_error(
-        -32603,
-        "Upstream rejected",
-        Some(&json!({"statusCode": 401})),
-    );
-    assert!(needs_login(&upstream_401_in_data));
-    assert_eq!(
-        upstream_401_in_data
-            .downcast_ref::<ApiError>()
-            .map(|e| e.status_code()),
-        Some(crate::BACKEND_AUTH_REQUIRED_STATUS),
-        "data.statusCode=401 同样必须隔离为 424，不得透传为 Elves 401"
-    );
 
     // 出口硬防线：antigravity::api_error 与 claude::api_error 必须放行合法 Elves DeviceAuth (401)，
     // 且动态传入 401 的 ApiError::new(401, ...) 经出口与构造期双重隔离后恒为 424（保留 outcome_unknown）。
@@ -128,56 +125,14 @@ fn turn_error_marks_local_fallback_vs_upstream_http_code() {
     .unwrap_err();
     assert_eq!(bridged.status_code(), crate::BACKEND_AUTH_REQUIRED_STATUS);
     assert!(bridged.is_backend_auth_required());
+}
 
+#[test]
+fn turn_error_without_rpc_context_does_not_invent_an_upstream_or_missing_session() {
     let generic = anyhow::anyhow!("Antigravity CLI exited unexpectedly");
     let projected_generic = turn_error(&generic);
     assert_eq!(projected_generic["source"], "antigravity");
     assert_eq!(projected_generic["statusCodeSource"], "localFallback");
-
-    // agy 1.5.20/1.5.23 标准 -32002 必须映射为 404 且识别为 session_not_found，同时不伪造上游 HTTP 前缀。
-    let missing_session = map_acp_rpc_error(-32002, "session not found", None);
-    assert!(is_session_not_found(&missing_session));
-    assert_eq!(
-        missing_session
-            .downcast_ref::<ApiError>()
-            .map(|e| e.status_code()),
-        Some(404)
-    );
-    let projected_missing = turn_error(&missing_session);
-    assert_eq!(projected_missing["code"], -32002);
-    assert_eq!(projected_missing["statusCode"], 404);
-    assert_eq!(projected_missing["statusCodeSource"], "localFallback");
-    assert!(projected_missing.get("upstreamStatusCode").is_none());
-
-    // 旧版 `trajectory not found` 仍识别为会话缺失。
-    let legacy_missing = map_acp_rpc_error(-32603, "Trajectory not found for id", None);
-    assert!(is_session_not_found(&legacy_missing));
-
-    // 非会话缺失的上游 HTTP 404（如模型不存在）与带认证文案的 -32002 绝不得误判为 session_not_found。
-    let model_404 = map_acp_rpc_error(
-        -32603,
-        "models/foo not found",
-        Some(&json!({"statusCode": 404})),
-    );
-    assert_eq!(
-        model_404
-            .downcast_ref::<ApiError>()
-            .map(|e| e.status_code()),
-        Some(404)
-    );
-    assert!(
-        !is_session_not_found(&model_404),
-        "上游模型 404 不得被误判为会话不存在"
-    );
-    let raw_http_404 = map_acp_rpc_error(404, "Not Found", None);
-    assert!(!is_session_not_found(&raw_http_404));
-
-    let auth_with_32002 = map_acp_rpc_error(-32002, "Authentication required", None);
-    assert!(needs_login(&auth_with_32002));
-    assert!(
-        !is_session_not_found(&auth_with_32002),
-        "认证错误即使 code=-32002 也不得误判为 session_not_found"
-    );
 
     let bare_model_404 = anyhow::Error::new(ApiError::new(404, "models/bar not found"));
     assert!(!is_session_not_found(&bare_model_404));
@@ -529,6 +484,66 @@ async fn order_fixture_with(extra: &str) -> (Arc<AcpClient>, AcpChannels) {
         .await
         .unwrap();
     (client, channels)
+}
+
+#[tokio::test]
+async fn replay_unauthenticated_acp_session_load() {
+    // 2026-12-15，Windows 官方 agy acp 1.5.31，空用户目录。握手只留版本与加载能力，
+    // 两条 session/load 错误保留原文；通过 stdin 送入夹具，响应 id 跟随当前请求。
+    let frames = json!({
+        "initialize": {"jsonrpc":"2.0","result":{"protocolVersion":1,
+            "agentInfo":{"name":"Antigravity ACP Server","version":"1.5.31"},
+            "agentCapabilities":{"loadSession":true}}},
+        "load": {"jsonrpc":"2.0","error":{"code":-32000,"message":"Authentication required"}},
+        "missing": {"jsonrpc":"2.0","error":{"code":-32602,"message":"Missing sessionId"}}
+    });
+    let (client, _channels) = order_fixture_with(r#"
+        if (q.method === 'fixture/replay') globalThis.frames = q.params;
+        if (q.method === 'initialize' || q.method === 'session/load') {
+            const key = q.method === 'initialize' ? 'initialize' : q.params.sessionId ? 'load' : 'missing';
+            console.log(JSON.stringify({...frames[key], id:q.id}));
+            return;
+        }
+    "#).await;
+    let timeout = Duration::from_secs(5);
+    client
+        .request_with_timeout("fixture/replay", frames, Some(timeout))
+        .await
+        .unwrap();
+    let init = client.initialize_with_timeout(timeout).await.unwrap();
+    assert_eq!(init["protocolVersion"], 1);
+    assert_eq!(
+        client.initialize_result.lock().await["agentCapabilities"]["loadSession"],
+        true
+    );
+    let auth = client
+        .session_open(SessionOpenMethod::Load, "test", ".", None)
+        .await
+        .unwrap_err();
+    let invalid = client
+        .request_with_timeout("session/load", json!({}), Some(timeout))
+        .await
+        .unwrap_err();
+    client.close().await;
+
+    assert!(needs_login(&auth));
+    assert_eq!(
+        auth.downcast_ref::<ApiError>().unwrap().status_code(),
+        crate::BACKEND_AUTH_REQUIRED_STATUS
+    );
+    assert_eq!(turn_error(&auth)["code"], -32000);
+    assert_eq!(
+        turn_error(&auth)["nativeMessage"],
+        "Authentication required"
+    );
+    assert!(!needs_login(&invalid));
+    assert!(!is_session_not_found(&invalid));
+    assert_eq!(
+        invalid.downcast_ref::<ApiError>().unwrap().status_code(),
+        400
+    );
+    assert_eq!(turn_error(&invalid)["code"], -32602);
+    assert_eq!(turn_error(&invalid)["nativeMessage"], "Missing sessionId");
 }
 
 fn chunk_frame(text: &str) -> Value {
