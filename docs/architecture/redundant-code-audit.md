@@ -2,6 +2,26 @@
 
 ## 预计删除行数
 
+**业务职责与残余依赖复核（141–166，2026-12-15）**：基线 `103fa975f`。按仓内交付范围，在 Windows 归档副本验证了 22 个可整删或收窄的范围。**本轮独立净减 1,911 行**；若同时实施旧项 138，另可撤 2 行依赖声明，**本轮增量净减 1,913 行**。旧项 138 的 26 行本体不重复计数。主工作区实际删除产品和测试代码 **0 行**。
+
+| 裁决 | 项数 | 产品代码及样式净减 | 测试、夹具净减 | 清单、锁文件净减 | 预计净减 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 确认删除 | 8 | 1,069 | 326 | 0 | 1,395 |
+| 部分删除，含 159 的前置条件 | 14 | 348 | 168 | 2 | 518 |
+| 驳回删除 / 证据不足 | 3 / 1 | 0 | 0 | 0 | 0 |
+| **合计** | **26** | **1,417** | **494** | **2** | **1,913** |
+
+| 归属（含对应测试） | 涉及文件 | 删除 | 新增 | 预计净减 |
+| --- | ---: | ---: | ---: | ---: |
+| `crates/elves-core/` | 11 | 1,302 | 1 | 1,301 |
+| `crates/elves-harness/` | 13 | 126 | 77 | 49 |
+| `assets/harness/` | 10 | 365 | 12 | 353 |
+| `scripts/` | 13 | 235 | 26 | 209 |
+| 根 `Cargo.lock` | 1 | 1 | 0 | 1 |
+| **去重合计** | **48** | **2,029** | **116** | **1,913** |
+
+两张表是同一批差异，不能相加。正收益的 141–159 合计 1,936 行（含条件项 159），160 净减 0；165、166 解除旧依赖后，因保留有效断言、路径校验及正常格式化而分别**净增 11、12 行**，已扣回。只做本轮、不含 159 时是 46 个文件、删除 2,027 行、新增 116 行。数量不含本台账、资源版本或历史审计原估值，不代表全仓剩余上限。
+
 **六项疑似僵尸模块复核（135–140，2026-12-15）**：以 `404aa9d56` 为基线，仅在 Windows 归档副本中试删。按当前仓内产品及测试范围，预计净减 **1,799 行**，其中确认删除 **1,445 行**、部分删除 **354 行**。主工作区产品和测试实际删除 **0 行**。这是六项的去重结果，覆盖旧项 001、088、113 的相关范围，不与前九轮或 P0–P2 相加。
 
 | 编号 | 候选范围 | 裁决 | 产品及构建源码（含样式） | 测试及夹具 | 预计净减 |
@@ -527,3 +547,101 @@ validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_ev
 - **前端**：Windows、Node `v22.23.4`，`apps/elves-management` 下 `node node_modules/vite/bin/vite.js build --mode manager` 原版、去旧页面、再去表单镜像均通过。最终副本 `npm --prefix apps/elves-management run check` 通过（256 个资源、238 个 JS 和 TypeScript）。`node --test --test-concurrency=5 scripts/harness-core-primitives.test.mjs scripts/session-model.test.mjs scripts/file-mentions.test.mjs "scripts/harness-ui-state/*.case.mjs"` 菜单基线及最小省略版各 1,076/1,076。`node --test` 运行 `scripts/` 下 `remote-access-primary-order`、`desktop-update`、`windows-remote-titlebar`、`windows-remote-cache` 四个 `.test.mjs`，24/24 → 23/23，少的是旧 React 组件排序测试。最终副本另按 `.github/workflows/main-tests.yml:86` 全部 Node 测试清单执行，退出码 0，不叠加子集。
 - **Rust**：Windows、Cargo `1.100.1`，在副本中执行 `cargo check --locked --offline --workspace --all-targets`，默认及追加 `--all-features` 均通过，仍有编译警告。`cargo test --locked --offline -p <包名> --lib` 最终定向 20/20：`elves-core` 的 `ports::`、`paths::`、`codex_home::`、`local_proxy_service::` 从 17/17 到 10/10，差额为 7 项失去对象的专测；`elves-harness` 的 `owned_service_job_stops_service_and_releases_ports`、`controlled_shutdown_exits_service_without_changing_saved_settings`、`harness_sidebar_preserves_saved_projects_and_explicit_projectless_membership` 3/3；`elves-manager` 3/3；`elves` 的 `desktop_updates::` 和 `help_menu_spec_keeps` 4/4。配置临时探针不计入 20 项。
 - **实施边界**：本轮只登记方案。实际删除时应同步处理关联引用、格式化及 Harness 资源版本；不新增替代业务实现，不保留验证用探针，不把工作区外的历史文件或用户数据纳入删除。
+
+## 141–166：业务职责消亡与残余依赖
+
+2026-12-15，基线 `103fa975f65bfea2e5feaa1b65c271859aafa4cf`，行号均指原版。审计对象是仓库交付的应用、脚本、测试和已声明的接口契约。A 先从产品入口追到残留依赖；B 再独立查找调用者、旧发布、编译条件和可触发的反例；有冲突时回交 A 缩小范围。主会话另查入口并在 `git archive` 副本做省略对照。允许把现有调用直接接到同一实现，不允许补一套业务接替。没有发现另一个证据足够、可以整个退出工作区的 crate。
+
+**阅读方式**：下表 `C/` = `crates/elves-core/src/`，`H/` = `crates/elves-harness/src/`，`W/` = `assets/harness/`，`F/` = `assets/harness/features/`，`U/` = `scripts/harness-ui-state/`。末列为应保留的验收对象，实际执行结果及未覆盖边界见下文。删除行数为格式化后净减，负数表示净增。141、143、145、146、148、152 等 Rust 公共符号的裁决仅适用于仓内交付边界，不承诺未登记的仓外调用源码兼容。
+
+| 编号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 141 | `C/model_catalog.rs:1–571`，`crates/elves-core/tests/model_catalog.rs:1–285`，`C/lib.rs:22`、`H/lib.rs:32` | 旧 Codex 目录读取和单渠道拉模型整条链无现行入口 | 最后使用旧目录的提示优化已改；仅剩模块内调用、重导出及 6 项专测 | 实例 `models`、管理器渠道模型和内置目录缓存是三条独立活链。专测夹带的 Home 解析另有相同条件断言 | 确认删除 | 858 | 独立 Core/Harness、实例目录同步、WebSocket、原生目录与缓存回归 |
+| 142 | `F/settings/remote-settings.js:8,360–521` 的 `mountClaudeRecapSettings`，`W/styles/features.css:1242–1245,1634` 及旧 UI 测试 | 旧回顾页不再挂载，新入口为实例常规设置 | 现行对话框只挂普通远程设置和实例页；旧控件由测试自行创建 | 规范仍提兼容选择器，HTTP/WS 仍可调用。A 收窄为旧前端、专属样式和仅针对该组件的夹具；禁删接口、默认初始化和现行设置 | 部分删除 | 344 | 对照真实挂载链；在实例页验证保存、只读、换实例、未知回执、授权和失败 |
+| 143 | `C/env_conflicts.rs:1–193`、`C/lib.rs:13`、`C/windows_integration.rs:45–46,243–340` | 管理器环境变量冲突检测、备份及清理命令已退出 | 反向追到旧 Tauri 命令后，当前无注册、无启动或安装调用 | 旧 026 找到的注册表访问是真的，但其上层也已退出。仅连删专属读删和独立无消费者的删键函数，系统代理仍需 Registry | 确认删除 | 293 | Windows 独立编译、服务和代理回归；不执行环境清理 |
+| 144 | `F/composer/prompt-editor.js:186–210,252–294`、`selected-skills.js:3,6,24–47` 及模拟 | 旧选区边界、空行与相邻原子删除入口无人调用 | 选区和删除已在 ProseMirror 事务及编辑器绑定处理，残余引用为模拟字段 | 退格、粘贴和移除 Skill 仍有效；反查键盘事件和导出后只去四个未被取用的入口 | 确认删除 | 105 | 检查生成模块、编辑器原子删除、选择、粘贴及草稿回归 |
+| 145 | `C/settings.rs:272–313,1848–1871`，`infer_relay_protocol_for_model` 及专测 | 旧默认协议按模型族猜测，已无调用者 | 旧中继配置和提示优化调用均已撤出 | 当前协议选择依赖入站协议、探测和失败反馈，不是固定名称映射；保留现行回退和枚举 | 确认删除 | 66 | 对照模型族专测及网关跨协议回归 |
+| 146 | `C/layered_compaction.rs:2255–2259,2524–2546,2814–2834,2893–2897` | 旧压缩成功、失败包装和预算、摘要查询失去调用 | 核对 `gateway/compaction.rs:289,652` 实际传入已校验的 rollout | 不能丢失引用校验、失败 SSE 或基础估算；旧默认 Home 入口并非现行入口的通用替身 | 部分删除 | 54 | 保留压缩成功、校验失败、上游错误及响应模型还原 |
+| 147 | 旧 086，`H/conversation_naming.rs:982–1004`、`conversation_naming/tests.rs:128,217–229` | `messages` 仅转发；`split_refresh_turns` 只算旧增量边界 | 现行 `workflow.rs:1221` 取紧凑轮次和任务锚点，旧字段仍用于识别历史提示 | 不能连删提示迁移、正文过滤和超长截断。保留 `refresh_context` 断言，只去旧拆分专测块 | 部分删除 | 36 | 命名更新、手动再生成、最终回答优先与最新轮保留 |
+| 148 | `C/gateway/ir.rs:1189–1192,1201–1204`、`gateway/responses.rs:1564–1575`、`request_headers.rs:46–55` | 四个工具查询、编码和请求头构造入口无消费 | 实际走带上下文编码及 HTTP 头解析 | 自定义工具、工具搜索、用户代理头仍在处理；仅撤旧函数，不动字段或过滤链 | 部分删除 | 30 | 校验工具别名、搜索、协议编码和敏感头过滤 |
+| 149 | `F/conversation/stream-pacer.js:401–420` 的 `flushMainStreamPacer` 及 3 个测试文件 | 统一面板后不再按“非 pane 即主会话”冲刷 | 正式终态按面板前缀；旧入口只有单测和空模拟 | 无参调用会冲刷所有面板，不能直接替换。改用夹具的 `main:` 前缀，继续断言侧边监听与进度 | 部分删除 | 26 | 保留全量广播、主侧流式隔离及可控帧推进 |
+| 150 | `F/composer/model-choice.js:1,4–5,9–10,63–82` 的 `remoteFastKey` 及 `U/modules.mjs:578–581` | 旧 Fast 键只留定义和模拟 | `session-send-controller.js:1112–1154` 已从实例与会话计算 Fast 状态 | 实例、私有范围、模型默认值和 Fast 仍有消费；仅删旧键和专属导入 | 确认删除 | 25 | 切换实例、创建会话、Fast 发送状态及模块对照 |
+| 151 | 旧 113/139，`F/composer/composer-rules.js:16,1406–1417,1444,1471,1475`、`scripts/harness-core-primitives.test.mjs:35,713–762,812–817` | 菜单旧 `guardSnapshot` 输入和 `evaluateComposerActionGuards` 仅为测试保留 | 正式控制器传 `guards`，测试可先调用相同 `evaluateComposerGuards` | 直接删会改变 16,520 组只传旧快照的输入；改接后菜单等价。不扩大到控制器后备，不重算旧 139 | 部分删除 | 22 | 三后端、两种菜单、12 个布尔维度；检查顺序、原因、禁用态及回调 |
+| 152 | `H/lib.rs:1578–1597` 的 `local_settings_command` | 旧管理器直连本机设置分发已退出 | 旧 `management/dispatch.rs` 移除，现有前端走桌面专用路由 | 读凭据、生成和更换密钥仍需本机授权；核实三动作另有入口，不能撤真实动作、锁及管理 RPC | 确认删除 | 20 | 本机桌面路由授权和拒绝非本机请求的测试 |
+| 153 | `F/queue/state.js:308–322` 的 `queuedEditAttachmentKeys` 及两处模拟 | 排队附件键串无生产或断言消费 | `F/composer/drafts.js:398–404` 直接比对附件字段 | 旧键串缺 `url`，不能替换当前比较；保留附件原稿及恢复链 | 确认删除 | 17 | 附件差异、排队编辑和原稿恢复 |
+| 154 | `F/local-files.js:13,194–206` 的 `inferFallbackFileMenuCapabilities` 及 6 次测试调用 | 旧七字段投影只供测试 | 已有 `W/core/object-capabilities.js:511,614` 推断与实际消费链 | 不能删文件能力兜底；只改接所断言字段，后端探测和真实菜单时序均保留 | 部分删除 | 12 | 空 SVG、大图、PDF、Android、已删除文件、关闭取消及菜单顺序 |
+| 155 | `F/goal/state.js:234–243` 的 `assignGoalEditPending`、`U/modules.mjs:1264` | 单例 setter 已无写入者 | `setGoalEditPendingFor` 按线程维护，现行调用在 `F/goal/status.js:135–145` | 旧空值清全部与按线程清理不等价；确认无调用后只去旧写入口。保留镜像、全清、请求及持久化 | 确认删除 | 11 | 跨会话目标编辑、回执及清理隔离 |
+| 156 | 旧 086，`H/quote_refs.rs:630–635,2948` 的 `copy_thread` | 测试包装只传固定 `None` | 测试直接调 `copy_thread_filtered(source,target,None)` | 从历史中间分叉需白名单，真实 `controller_dispatch/cross_project.rs:737` 不可改成无过滤 | 部分删除 | 6 | 父删子存，分叉点后的引用不泄漏 |
+| 157 | `H/antigravity/queue.rs:664–668` 的 `reorder`、`antigravity/tests/elicitation_and_queue.rs:829` | 仅非法排序测试依赖的无预期值包装 | 直接调 `reorder_with_expected(None,ids)` | `antigravity/commands.rs:539` 仍传当前预期顺序；不能删冲突检查或 087 的入队/暂停职责 | 部分删除 | 5 | 重复 ID 拒绝且队列不变，保留冲突、暂停回归 |
+| 158 | 旧 086，`H/lib.rs:700–704` 的 `attach_history_images`，`input_files.rs:1769`、`tests/remote_api_and_media.rs:919,1199,1214` | 仅四次测试调用旧图片恢复包装 | 夹具没有显式线程；直接调 `attach_history_images_for_thread(None,value)` | `lib.rs:724–732` 本身会回读 `threadId`；保留 `http_api.rs:2121` 的实际身份和引用懒加载 | 部分删除 | 4 | 保留历史媒体、扁平轮次及附件恢复断言 |
+| 159 | `crates/elves-core/Cargo.toml:45`、`Cargo.lock:1322` | 仅 141 和旧 138 都退出后 Core 才不再解析 `toml` | `C/model_catalog.rs:556`、`C/codex_home.rs:4–29` 分别持有依赖 | 仅做 141 时仍需此边；独立包图缩小，工作区图不变。不能删根声明、Harness 依赖或相同包的锁定记录 | 部分删除 | 2 | 独立 Core、管理器及工作区的依赖图与编译 |
+| 160 | 旧 086，`H/codex/store.rs:499–502,856,1033,1052,1072` 的 `Store::queue` | 只替测试补传同一 Store 的 revision | 改为 `store.data.queue(thread,epoch,store.revision)` | 不能硬编码代次或改生产读取；`H/codex/mod.rs:1790–1791` 使用快照。格式化抵消节省 | 部分删除 | 0 | 重开、队列视图、epoch 与 revision 断言 |
+| 161 | `crates/elves-session-store/src/turn_store.rs:1026–1035` 的 `query_latest_turn_plan`，`src/lib.rs:7–9,41` | 仓内分页不再单独调用 | 现行分页在同一 WAL 快照读最新计划 | 已有连接可只读计划，不要求加载分页。独立 API 有明文用途，与分页成本及契约不同 | 驳回删除 | 0 | 核对独立调用合同及分页快照，不拿内部零引用抵消合同 |
+| 162 | 旧 086，`H/workspace/mention_index.rs:559–582`、`workspace/tests.rs:6166–6190` 的 `load_mention_change_set` | 看似能直接改测生产搜索 | 试改后也能拿到真实 Git 状态 `M` | 生产超时 1,200 ms，真实 Git 断言给 10 s；高负载会丢变更标记。A 追查历史修复后撤回，最终副本已恢复 | 驳回删除 | 0 | 分开验证慢 Git 的正确性和暂停时钟下的超时回退 |
+| 163 | `W/ui/menu-parts.js:287–300` 的 `createMenuButton`、`U/10-workspace-metrics-prosemirror.case.mjs:4281–4285` | 运行入口图未用到该导出 | 省略按钮和桩不影响当前入口 | 组件规范仍明确提供独立的图标文字居中按钮，菜单项不能等价替代。A 复核后保留组件、模拟与样式 | 驳回删除 | 0 | 核对共享组件契约；最终副本已恢复，不计这 19 行 |
+| 164 | `H/http_api.rs:469–470,1858,1910`、`H/permissions.rs:871–1136` 的 Claude 回顾接口 | 142 移除后疑似仅剩兼容路径 | 当前常规页走 `/api/settings/instance` | 仍接受独立 HTTP/WS 请求，旧客户端和回执合同未证实退出；新页可保存不等于旧请求可撤 | 证据不足 | 0 | 保留读写、只读拒绝、初始化及旧调用协议 |
+| 165 | 旧 068，`H/claude_store.rs:504–515,1358–1388` 的非主档 `atomic_write` 路径 | 仅两个 Writer 测试提交任意文件名 | 真实提交只有 Claude 主档；两项用例可改接同一 SQLite 域 | 直接删会假成功，去掉路径判定又可能误写主域。仅在拒绝非法路径、保留顺序与失败断言后成立 | 部分删除 | -11 | 用真实 `Saved` 连续提交 20 轮并注入写失败；丢最后一写和吞错均须检出 |
+| 166 | 旧 022，`H/instance_settings/catalog_visibility.rs:129–137`、`instance_settings.rs:54–57`、`instance_settings/tests.rs:69,84,86,114,125` | `decorate_claude_model_visibility` 只固定 API 模式为真 | 已有 `_for_mode`，5 处可原参追加 `true` | 不能删真实模型隐藏和实例隔离测试。原断言全部保留，格式化后测试增长超过包装长度 | 部分删除 | -12 | 模型默认可见、隐藏、恢复、新增模型及实例隔离 |
+
+### 旧入口及下游范围
+
+- **141、145**：`7a0d5c4e7^:crates/elves-harness/src/prompt_optimization.rs:38,87` 曾读旧模型目录并推断协议；`9d4ada9de^:crates/elves-core/src/relay_config.rs:1040` 也曾推断协议。旧 `C/model_catalog.rs:30,35,41,50` 的 `read_codex_model_catalog`、`read_codex_model_catalog_for_home`、`read_configured_model_catalog_model_ids_from_home`、`read_codex_model_catalog_from_home` 及配置、来源、解析私有链整体退出；`:301` 的 `fetch_relay_profile_model_ids` 另查渠道取模入口，未被管理器调用。只撤两个模块声明/重导出、整源文件和 6 项专测；`tests/model_catalog.rs:89–93` 涉及设置缺失、已有 `CODEX_HOME` 的公共解析行为，`C/codex_home.rs:120–138` 仍直接断言该条件。145 另撤 42 行推断与 24 行专测。
+- **会继续工作的模型路径**：`H/instance_settings/settings_dispatch.rs:284,711` → `native_config.rs:726–742` → 带授权和 `instanceId` 的 `models`；`apps/elves-manager/src-tauri/src/commands.rs:387,426,434` 的 `list_active_relay_models` → `models_cache().fetch_or_cached(profile)`；`C/relay_config.rs:65,137,305` 保留实例规格读写和 WebSocket 同步，`H/instance_settings/settings_dispatch.rs:961` 仍发起同步。`C/gateway/mod.rs:629` 的 `candidate_protocols` 仍选择协议。不得把 002/070 涉及的内置目录缓存、`reqwest`、`RelayProtocol` 或已配置实例数据一并去掉。
+- **143**：`2020e914d^:apps/elves-manager/src-tauri/src/commands.rs:1391,1400,1404,1406,1421`、同版本 `lib.rs:98` 是原管理器入口。`detect_env_conflicts:69` → 进程变量与 `detect_user_env_conflicts:163` → `read_current_user_string_values:268`；`remove_env_conflicts:82` → 备份、`remove_user_env_value:177` → `delete_current_user_value:244`。检测 `OPENAI_`、测试专用移除入口、非 Windows 回退与 `Pipe` 都在旧模块内。**不能先单删注册表函数**。`delete_current_user_key:334` 是另一个无调用的删键入口，不是上面两条链的必要步骤。合计模块 193、声明 1、底层 98 和导入净 1 行。旧 026 的字符串写入、快捷方式和创建键辅助不重复计数。`C/proxy.rs:107` 和 `windows_integration.rs:225` 仍需注册表能力；不动系统代理、进程枚举、Shell、安装器、用户变量或历史备份。
+- **146、148**：只去 `remote_compaction_v2_failure_sse`、`build_compaction_success_response`、`DEFAULT_COMPACTION_OUTPUT_RESERVE_TOKENS`、`estimate_compaction_request_tokens`、`compaction_output_reserve_tokens`、`has_completed_compaction_summary`。成功响应生产路径保留 `verified_rollout_reference` 和 `build_compaction_success_response_with_rollout`；`gateway/compaction.rs:604,726,763` 仍分别处理成功、HTTP 错误、校验失败。另去 `is_custom_alias`、`has_tool_search`（共 8）、`encode_response_with_custom_tools`（12）、`RequestContext::from_user_agent`（10）。保留 `is_tool_search_alias`、`tool_search_alias`、`can_execute_client_web_search`、`encode_response_with_context`、`from_headers`、`from_http_request` 及真实头值、工具调用和压缩载荷处理。
+- **152**：旧 `9d4ada9de^:crates/elves-harness/src/management/dispatch.rs:157` 直调路径已无上层；现行 `F/remote-access.js:300` → `/api/desktop/remote-access/{action}` → `H/http_api.rs:404` → `H/desktop_remote_access.rs:61–73,119,154–161`，仍实现 `credentials`、`setKey`、`generateKey`。保留 `H/lib.rs:162,1572` 的凭据导出、`service_admin_request` 和 `H/desktop.rs:766–821` 授权边界。`apps/elves/src-tauri/src/settings.rs:278` 的同名测试核对 URL，不调用旧函数。
+
+### 页面、菜单与测试接线
+
+- **142、164**：`551f7a538^:assets/remote-access/features/appearance/dialog.js:37,273,893` 曾创建旧容器。核对 `v0.1.0` 至 `v0.1.3` 和本轮基线的产品 JS，旧挂载名只剩定义。当前 `F/appearance/dialog.js:1521,1573–1590` → `mountRemoteSettings` / `mountInstanceSettingsPage`，后者经 `F/settings/instance-settings.js:1296,2396,2657–2764` 调 `/api/settings/instance`，发送 `section: general`、`operation: save`、`settings.awaySummaryEnabled` 和两种 revision；`H/instance_settings/native_config.rs:277,495` 读取和校验布尔设置。旧组件仍可被手工构造，使用的是另一条 `settings/claude-recap` 协议。`docs/product-standards/core/product-behavior.md:413,491` 和 `frontend/workspace-architecture-and-components.md:58` 保留兼容选择器或旧文件描述，实施时要区分旧组件和有效的实例选择、授权及回顾能力，不能据旧 UI 退出下线接口。
+- **142 计数**：仅去专属 JS 163 行（含开关导入）、CSS 4 行和同行旧 ID，`U/04-permissions-composer-theme.case.mjs:923–987,2632–2720` 去夹具、4 项直接构造旧组件的测试共 154 行，`U/15-streaming-scheduler-worker.case.mjs:233–235,256,302,307,355–373` 去旧挂载片段净 23 行。四项测试的 API 是模拟函数，不是旧服务的集成验收。保留 `04:2564,2595` 默认关闭失败及授权隔离、`01-navigation-settings.case.mjs:1345–1368` 常规页、`instance-catalog.js:94`、`claude_config_file.py`、权限与原生回顾事件。临时测试在现行实例页验证：保存所选实例及版本、只读拒写、结果未知不重试且须重读、授权变更丢弃迟到回执、读取失败不可写、旧实例控件不能向新实例写入。**6/6 通过，已恢复测试原文件**。这不能证明两种协议等价，也不等于仓内永久新增了这 6 项覆盖。
+- **144**：移除 `syncPromptTrailingBreak`、`promptBoundaryOffset`、`promptTokensBeforeBoundary`、`removeAdjacentPromptToken` 及独占导入。`7e821c5c2` 后的 `F/composer/prompt-editor.js:211–249,516–529`、`prosemirror-prompt.js:1264–1280,1366–1369` 的 `deleteAtomicNearCaret`、`composer-editor-bindings.js:389–417` 仍承担选区、删除和草稿同步，不删 `promptTokenKey` 或编辑器事务。11 行模拟净减来自 `U/modules.mjs:713–715,843`、`06-sidebar-prompt-queue-receipts.case.mjs:422`、`07-ownership-deletion-send-recovery.case.mjs:262,271,285`、`10-workspace-metrics-prosemirror.case.mjs:3448,4357`、`17-history-edit-handoff.case.mjs:109` 和 `scripts/network-probe.test.mjs:97`。
+- **149、150、153、155**：`F/conversation/conversation-pane.js:457,2687,3119–3124` 分配 `pane:${paneId}:`；`F/composer/session-send-controller.js:2247`、`F/conversation/session-reader.js:2402` 都传前缀。`scripts/conversation-pane.test.mjs:243,611,640,654–659` 按该测试键 `main:r7` 改用 `flushStreamPacer("main:")`，不是把生产主面板写死为 `main:`；去 `U/modules.mjs:1151` 和 `U/17-history-edit-handoff.case.mjs:439` 的空模拟。另计 `U/modules.mjs:580` 的 Fast 桩及格式化净 3 行、`:1504` 和 `U/09-claude-codex-history-models.case.mjs:518` 的附件桩 2 行、`:1264` 目标桩 1 行。`2f18fe5e3` 后的 `computeFastState`、`fe49eaccd` 后的 `F/goal/state.js:282–310` 仍在用。`docs/product-standards/frontend/workspace-architecture-and-components.md:81` 的旧 setter 示例应随实际删除更新；`:113,143` 对 163 则明确规定了组件本身的职责。
+- **151**：`F/composer/session-menu-controller.js:1985–1994` 即使未传 `guardEvaluator`，也是先算完 `guards` 才构造菜单。只改三个测试传参为 `guards: evaluateComposerGuards(snapshot)`，保留额度、队列编辑、未完成目标、描述和顺序断言，去掉仅对照薄包装的代码。单独保留旧 139 的离散布尔和 `scheduledDisabled`，也不撤控制器后备。以 Codex、Claude、Antigravity × 两种 `inlineDescriptions` × 12 位布尔组合对照：`readOnly`、`closed`、`ownedElsewhere`、`deleting`、`instanceEnabled`、`editingQueued`、`running`、`quotaLimited`、`hasQueuedMessages`、`hasUnfinishedGoal`、`goalMode`、`scheduling`。三种比较各 **24,576 组一致**：现行 `guards`、原快照改接同一评估器、无快照也无 `guards`。逐项比较菜单属性和测试回调返回的动作标识。故意让旧快照调用不改接，**16,520 组序列化菜单不同**；这证明旧输入有行为，不能向未迁移的外部调用者承诺兼容。
+- **154**：`scripts/object-capabilities.test.mjs:939,942`、`U/18-skills-effort-approval-deck.case.mjs:2458–2484` 共六处改用 `inferWorkspaceTargetFallbackCapabilities`。原来只读取结果字段，不依赖“恰好七个键”。不删 `normalizeFileMenuCapabilities`、菜单构建、探测缓存或取消逻辑；保留 `F/local-files.js:191–193` 的产品约束。
+
+### 反例与最小改接
+
+- **159，独立编译反例**：仿照 081/132，先查谁提供依赖，再比较每个产品的解析结果。在省略版中单独恢复 138，仍去掉 141 和 Core 的 `toml` 边，`cargo check --offline --locked -p elves-core --lib` **退出 101**，`C/codex_home.rs:7,9` 均报 ``error[E0433]: cannot find module or crate `toml` in this scope``。恢复清单和锁文件的两行后通过。反过来，原 `C/model_catalog.rs:556–557` 也直接需要 `toml`。只有同时撤两处调用，才可删除 Core 这一条边；不移除 `toml_edit.workspace` 或 `crates/elves-harness/Cargo.toml:53` 的 `toml.workspace`，不升级、降级或移除共享锁包。
+- **允许接线而仍被否决的 161、162**：`9ec739863` 后 `H/session_store_bridge.rs:403–416,1547–1611` → `turn_store.rs:948,1009–1010` 在同一快照里取计划，`H/claude/discovery.rs:1200` 仍展示 `sessionPlan`。但已有 `Connection` 只查计划时，`query_latest_turn_plan` 可直接进入 `:1036`，无须读分页或枚举轮次；删公开入口要么破坏现有调用合同，要么增加查询工作。162 曾试把旧测试换成 `mention_search_value`，虽能通过，`795c663d2` 记录的竞态仍成立：若真实 `git status` 耗时介于 1.2 和 10 秒之间，`H/workspace.rs:59,76` 两套预算会产生不同结果。过短预算会把应为 `M` 的文件当作无变更。保留真实 Git 用例和单独的暂停时钟超时用例，前者不能被后者替代。初版节省 25 行作废。
+- **147、156–158、160**：147 生产辅助净减 23，测试净减 13。当前刷新用 `compact_refresh_turns`（末 4 轮、6,000 字）和 `activeTaskAnchor`，`H/conversation_naming.rs:137` 的 `earlierContext/newTurnsSinceLastCheck` 仍要识别历史提示。`messages(&turns)` 直接换成 `refresh_context(&turns).turns`，不删同一用例的过滤、截断和最新轮次断言。156、157 固定传 `None` 与原包装逐参数相同。158 去 5 行旧方法，原测试改接净增 1 行。160 去 4 行包装，四处调用格式化后多 4 行；使用每个 `reopened` / `store` 自己的 revision，不跨对象借读。
+- **165，数据安全反例**：`H/claude_store.rs:28,439–445` 只生成 `directory.join(MAIN_FILE)`，64 MiB 限制保留。`H/claude.rs:2298,2469` → `Writer::submit` → `spawn_writer` → `write_files` → `storage::save(directory, Domain::Claude, &value)`；直接测试调用 `claude_store.rs:729,1289` 也取自 `prepared.main_file`。只有 `ordered.json`、`blocked.json` 走通用文件写入。保留文件名判断，改为非主档立即报错，不对任意路径写主域；不改写队列、完成通知、运行时重开、事务、正文读入或共享 `settings::atomic_write`。主档名称仍是路由标识，不代表旧主档仍被直接写入。
+- **165，反向破坏实验**：保留原 FIFO 和等待失败两项测试，换成真实 `Saved`，顺序提交同会话标题 `0` 至 `19`，从 Claude 域读回；失败路径使用已有 `storage::block_domain_for_tests` 检查等待方收到存储错误。故意跳过最后一写并吞掉失败时，**两项都失败**：读回 `18` 而非 `19`，`unwrap_err()` 收到 `Ok(())`。撤销故障后两项均通过。`claude_store.rs` 删除 14、新增 25，产品块等长，净增 11 行来自测试。禁止通过删除这两项测试来获取正收益。
+- **166**：`H/instance_settings.rs:28–31` 已提供 `decorate_claude_model_visibility_for_mode`。`H/claude/runtime.rs:720`、`H/instance_settings/settings_dispatch.rs:1336` 仍需按真实模式处理目录。删除的是硬编码 `true` 的 9 行包装，不是 `_for_mode` 或任一模式。测试导入净减 2，五次调用改接后 `instance_settings/tests.rs` 删除 12、新增 35，合计净增 12 行。不删可见性断言、不为控制行数折叠参数。
+
+### 既往驳回项复核
+
+按旧表 001–125 的原裁决筛出 **48 项驳回、13 项证据不足、1 项曾不足后改判**，共 62 个编号。下表以原编号回指其文件、函数和原始反例，区分已实施、能改接、职责仍在和未证实退役。复核包括当前源码、调用或门禁状态及上面的隔离对照；并未重新执行每一项历史实机、升级或在线验收。更早的“保留”不再自动阻止试验，早已移除的段落也不再当作存量。
+
+| 原编号 | 复核结果及决定性证据 |
+| --- | --- |
+| 015–018 | 015 的源码读取观察工具已随 P0 `70de147e5` 退出，不重计。016 的重放依赖本地材料且涉及上游请求，退役证据不足；017 的 `raw-evidence.zip` 和分析器仍能离线复核。018 的 `scripts/harness-e2e-evidence.mjs:2320` 仍认 `queue.edit_cancel` 或 `requiresQueueEditCancel`，旧合同能实际触发。 |
+| 019–022 | 调度器复位、确定性帧推进、核心状态复位分别服务 `U/15-streaming-scheduler-worker.case.mjs:1338`、`U/14-skeleton-scheduled-redesign.case.mjs:4090,4101,4138` 和 `scripts/harness-core-primitives.test.mjs:952`，不是无效果的空壳。**022 改判为 166**，只撤固定参数包装。 |
+| 032–035 | 032 `ReadAction::Events` 不能凭 HTTP 事件路由推断协议可删。`H/controller_dispatch/backend_dispatch.rs:682–685,869–872` 对 `Read` 拒绝、对 `Other` 转发，`H/codex/mod.rs:1726` 还有内部动作；兼容性仍不足。033 取证记录不是源码；034 `scripts/dev-management.ps1` 支持显式端口和退出码，未证实手工入口停用。035 已在第九轮收窄，不再累加。 |
+| 043–046 | 主面板注册、草稿、事件、镜像和占用保护仍有调用。`F/session/lifecycle.js:514` 注销/重连过渡期可无主面板，`F/conversation/history-state.js:108–120` 要清历史按钮。Skill 粘贴和历史工具名仍读身份镜像；引用草稿仍有主面板读取。046 缺少所有状态都等价的证据；不能借 144/149 移除这些路径。 |
+| 052–057 | 安装入口仍消费退出状态，旧记录的 `nativeJobId` 要在入库前净化；缺明细时任务摘要仍能证明忙碌。`jobId` / `parkedJobId` 的有效旧持有者停止、`shared` 释放、队列 pending 和草稿保护不是简单兼容别名。仅改接测试不能接替这些职责。 |
+| 058–059 | `cliCommand` 与其他来源的 `jobId` / `job_id` 仍涉及子代理响应、历史及成功回执。当前页面不读不证明可以改变公开结构；保留，未把本轮结果外推至任意旧客户端。 |
+| 062–069 | 062 无库升级仍要导入置顶并清 `taskRecords`，063 损坏侧档会阻止误建空库，064 的 `sync_task_records`、`migrate_legacy_layout` 只剩历史名称，065 后台任务仍有菜单/API。066 旧回执按 snapshot、journal 顺序恢复，067 缺会话的旧侧文件仍可能是唯一正文来源；069 仍有刷新失败时旧价格表可用的路径。**068 改判为 165**，不动升级、只读导入和退役条件。 |
+| 081–085 | 081 的 `chrono/clock` 技术依赖已在 P2 132 明确交给 `crates/elves-harness/Cargo.toml:25`，不是新节省。082 `/api/entry-check` 有短期探测许可和方法差异；083 `windows-core` 由宏生成引用，Debug 仍启用独立能力；084 占用缓存和预热存在生产读者；085 锁守卫、进程/读取器析构、ACP 顺序和账单恢复仍会影响实际行为。 |
+| 086–089 | **086 局部改判为 147、156、158、160，162 仍驳回**；保留 `WslShellContext` 及 `MAX_DESCENDANT_DEPTH` 的实际测试用途。087 增量提交、代次和 `enqueue_checked_unpausing` 仍在写业务状态，`H/antigravity/commands.rs:315,377` 有实际调用，不是 157。088 已有 140 的窄结论，089 整库已由 132 处理，均不重计。 |
+| 094–097 | `management` 资源隔离仍约束公开访问，双构建保留手工 `--force` 与缓存职责。`scripts/harness-e2e.mjs` 的 `assertOwnedState`、外层创建回执接入和中断后归还 lease 仍有效。跨环境发现与删除准备夹具仍由对应测试读取。 |
+| 098–102 | 动态加载的设置对话框、Markdown、Mermaid、菜单、缓存恢复页及浅色 Logo 仍有真实入口；101 的 `galleryReady` 与 102 分发副本的历史验收、交付契约未证实退出。不得按静态 import 数量删资源。 |
+| 108–112 | `U/01-navigation-settings.case.mjs:141,1834`、`U/11-compaction-fork-scheduled.case.mjs:5322–5323`、`scripts/mcp-settings.test.mjs:417`、`U/18-skills-effort-approval-deck.case.mjs:940,978,1280`、`scripts/harness-core-primitives.test.mjs:3077–3078` 仍分别约束现行文案、设置入口、术语和管理器样式隔离。正向内容存在不能排除额外错误内容。 |
+| 113–118 | 113 的顺序与门禁仍有效，只按 139 和本轮 151 拆分。114、115 的旧扫描样本及路由文本检查在现行 `scripts/conversation-pane.test.mjs` 已非原用例，117 的旧窗口字段门禁与专测已退出，不重计；`scripts/check-harness-assets.mjs:452–466,1339` 仍有资源扫描。116 公共菜单分发与托盘检查、118 权限、迁移、显式释放和 WebView2 来源安全仍各有职责。 |
+| 125（安装） | `scripts/installer/windows/Elves.nsi` 的五项启动参数仍有 Rust 分支。`elves-unpack` 由安装脚本 `:1120–1122` 和打包工作流使用，不能因不是普通 crate 依赖就撤掉。保留运行中升级、迁移失败中止和恢复。 |
+
+另对旧部分删除项回查：026 仅新增 143 的注册表下游，138 只作 159 前置，139 只新增 151 的输入桥。未把旧估计、曾用测试、已退役工具、本地残留空目录或安装数据加进本轮数字。
+
+### 覆盖与验收记录
+
+- **范围**：Windows，Node `v22.23.4`、Cargo `1.100.1`。按 `git ls-tree -rz --name-only 103fa975f` 清点 1,685 个跟踪文件，选取非 vendor 的 Rust、JS/TS/TSX/MJS、HTML/CSS、Java、Python、PowerShell 和 NSIS 等 **883 个文件、833,235 个换行**。覆盖客户端、管理器、Android、Harness、Core、协议和存储库、资源、打包、脚本与测试；清单、权限、锁文件、文档等另按引用核对。未跟踪的 `crates/elves-data/` 本地残留不算仓库代码。
+- **发现不等于可删**：按项目 Rust 分词、测试条件过滤和函数统计，检查 329 个生产候选文件中的 8,432 个函数，174 个标识符在该口径只出现一次。宏、嵌套条件编译及外部入口会造成假阳性，例如 `H/antigravity/input_receipt.rs:961` 仍调用 `inspect_input_observed`。解析 381 个非 vendor 脚本，识别 3,131 个导出声明和 399 个低引用候选；从工作区和管理器入口追到 261 个脚本。未从入口到达的产品文件仅 135 已登记的两个 React 文件和两份类型声明，后者不是运行模块。对注册命令、HTTP/WS、模板导入、资源分发、安装与手工脚本另查，不能把上述候选数当作删除量。
+- **前端生成代码**：Rollup 仅作独立引用分析，不替换产品构建。`app`、`pwa`、`events-worker`、`cache-recovery`、`workspace-preview`、`sw`，加上 `W/markdown.js:31,50` 动态加载的 `markdown-renderer`、`marked`、`DOMPurify` 共 9 个入口。两版各 238 个模块、无警告。5 个模块的生成文本不同；按非 vendor 模块去注释后的 JS 词元类型与值、vendor 原文对照，仅 `F/composer/composer-rules.js` 仍不同，见 151 的正反例。此证据不涵盖 CSS、外部动态导入或浏览器视觉。
+- **依赖图**：`cargo tree --locked --offline -p <包> --all-features -e normal,build --prefix none --format "{p}:{f}"`，另以 `--workspace` 替代 `-p`。剔除重复展开标记和本机路径后按包、版本、特性去重比较。独立方案 5 张图均与基线一致。联动 138/159 后 Core **264 → 260**、管理器 **428 → 424**，各少 `serde_spanned 0.6.9`、`toml 0.8.2`、`toml_edit 0.20.2`、`winnow 0.5.40`，`toml_datetime 0.6.11` 不再启用 `serde`。Harness **303**、Elves **460**、workspace **463** 均逐项相同。不是从整个工作区删了四个锁包。
+- **Rust 实测**：隔离目标目录，`cargo check --locked --offline` 分别加 `-p elves-core --lib`、`-p elves-harness --lib`、`-p elves-manager --all-targets`、`--workspace --all-targets` 及后者追加 `--all-features`。独立方案和联动方案各 **5/5 通过**，不代表编译警告清零。`cargo test --locked --offline --workspace --no-fail-fast -- --test-threads=5` 原版 **2,185 通过 → 联动版 2,178 通过**，均为 0 失败、22 忽略；独立方案未另跑一遍全套 Rust 测试。逐名比较少 141 的 6 个 `model_catalog_*` 和 145 的 `infers_default_protocol_family_from_model_name`，无其他差额。按输出 `test ...` 完整行排序、LF 拼接后取 SHA-256 前 14 位：通过名单 `a71699905bc7e1` → `8226315f18db32`，忽略名单均为 `a0797c68932302`。保留 7 个 `claude_recap` 测试，含 `H/tests/diagnostics_and_instances.rs:1671,1727,1810` 的未授权、只读、冲突、默认值和撤权回归，亦保留 `mention_search_real_git_marks_changed_file`。
+- **前端实测**：按 `.github/workflows/main-tests.yml:86` 原清单运行 `node --test --test-concurrency=8 --test-reporter=tap`，基线 **1,571/1,571**，最终版连续两次 **1,567/1,567**。中间版一次为 1,565/1,567，仅留下汇总，没有失败名称和堆栈；同一副本不改代码复跑全过，未认定原因，也不归为已证实的基线问题。按顶层 `# Subtest:` 行排序、LF 拼接，1,528 → 1,524，摘要 `714c024b925bad` → `cbc5886192cd87`；与含嵌套用例的总数口径不同。只少 142 的四个旧挂载用例，149 的一个名称随前缀改接变化。临时探针及菜单矩阵不计入测试总数。
+- **门禁与计数**：`npm --prefix apps/elves-management run check` 通过（256 个资源、238 个 JS 及管理器 TypeScript）；`npm --prefix apps/elves-management run dup:lock` 64/64，`node scripts/check-arch-ratchets.mjs` 22/22，含 Rust/前端格式检查。没有放宽门禁。用 `git diff --no-index --ignore-cr-at-eol --numstat` 对照同一基线的跟踪文件，整文件删除按原物理行，同行改动一增一删相抵，按原文件中的 `cfg(test)`、内联测试和独立夹具归类。独立方案与联动增量逐文件比较，差异只有清单和锁文件各 1 行。核对 26 个新编号、62 个旧编号和两种总量，不与历史合计相加。
+
+**裁决汇总**：确认删除 141、143–145、150、152、153、155，共 **1,395 行**。部分删除 142、146–149、151、154、156–160、165、166，共 **518 行**（不联动 138 则 **516 行**）。驳回 161–163；证据不足 164，均不计。原 022、068、086 从“直接删除会破坏测试”收窄为“可以解除特定依赖”，不表示这些测试或它们保护的能力已过时。
+
+**验证边界**：只在归档副本试验，未删除主工作区业务代码、测试或用户资料。未实跑其他操作系统、真实 CLI 账号与上游服务、安装升级、Android 包或真机、多端视觉验收。旧公开 Rust 符号被外部代码显式引用时，删除会导致外部源码编译失败；自定义前端导入和只传旧菜单参数也有可观察差异。若存在另行支持的外部调用合同，应把对应符号排除出可删范围。结论不能外推成所有历史版本和未登记消费者均无损，也不能用扫描结果证明全仓不存在其他遗留。
