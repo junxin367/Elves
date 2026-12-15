@@ -659,16 +659,20 @@ body {
 
 .screen {
   position: relative;
-  display: grid;
-  align-content: start;
   flex: 1 1 auto;
-  gap: 12px;
   min-width: 0;
   min-height: 0;
   overflow: auto;
   padding: 16px 20px 24px;
   animation: screen-enter 260ms var(--motion-ease) both;
   will-change: opacity, transform;
+}
+
+/* 整页加载和读取失败由共享 .ui-state-stage 的弹性留白按 4:6 定位；普通内容页才使用网格。 */
+.screen:where(:not(.ui-state-stage)) {
+  display: grid;
+  align-content: start;
+  gap: 12px;
 }
 
 .overview-screen {
