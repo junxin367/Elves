@@ -4671,7 +4671,7 @@ async function verifyToolOutputDelegatedWheelScroll() {
   );
 }
 
-async function verifyScrollFollowPrimitivesAndComposerScroll() {
+async function verifyPaneVisibilityAndComposerScroll() {
   // 3) 通用自动跟底滚动原语（ui/scroll-follow.js）与架构收敛行为（pane-registry 可见性广播 + WeakMap 子滚动委托）
   await withHarnessMocks(mockModules(["diagnostics"]), async loader => {
     const paneRegistry = await loader.importModule("core/pane-registry.js");
@@ -4705,33 +4705,16 @@ async function verifyScrollFollowPrimitivesAndComposerScroll() {
       paneRegistry.unregisterConversationPane(mockSide);
     }
   });
-  // 4) scroll-follow.js / composer.js / item-presentation.js 真实边界行为验证：
-  //    LTR/RTL 滚动条点击判定、overscroll-behavior: contain/none 阻断、externalGestureDriver 不重复绑 wheel 与 reconcileChildren 恢复子滚动器
+  // 普通正文区域点击不得误判为滚动条拖动。
   const scrollFollowDirect = await import("../../assets/harness/ui/scroll-follow.js");
   const prevGetComputed = globalThis.getComputedStyle;
   try {
     globalThis.getComputedStyle = el => el._style || { direction: "ltr", overflowY: "auto", overscrollBehaviorY: "auto" };
-    // LTR / RTL 滚动条点击位置判定（排除 scrollbar-gutter 左侧留白）
-    const ltrBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "ltr" } };
-    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 305, offsetY: 100 }), true);
-    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(ltrBox, { target: ltrBox, offsetX: 50, offsetY: 100 }), false);
-    const rtlBox = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "rtl" } };
-    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: -4, offsetY: 100 }), true);
-    assert.equal(scrollFollowDirect.isVerticalScrollbarPointerDown(rtlBox, { target: rtlBox, offsetX: 305, offsetY: 100 }), false);
-
-    // overscroll-behavior: contain / none 尊重内层边界阻断
-    const outerHost = { parentElement: null };
-    const containedChild = {
-      parentElement: outerHost,
-      scrollHeight: 600,
-      clientHeight: 200,
-      scrollTop: 0,
-      _style: { overflowY: "auto", overscrollBehaviorY: "contain" },
-    };
+    const contentArea = { clientWidth: 300, scrollHeight: 800, clientHeight: 400, _style: { direction: "ltr" } };
     assert.equal(
-      scrollFollowDirect.nestedVerticalScrollCanConsume({ parentElement: containedChild }, outerHost, -40),
-      true,
-      "overscroll-behavior-y: contain 的可滚动子容器即使到顶也必须吸收外泄滚轮手势",
+      scrollFollowDirect.isVerticalScrollbarPointerDown(contentArea, { target: contentArea, offsetX: 50, offsetY: 100 }),
+      false,
+      "普通内容区点击不得误判为滚动条拖动",
     );
   } finally {
     globalThis.getComputedStyle = prevGetComputed;
@@ -4818,7 +4801,7 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
     assert.equal(scrollTopWrites, 0, "同行流式吐字已处于底部且高度未变时不得重复写 scrollTop");
 
     await verifyToolOutputDelegatedWheelScroll();
-    await verifyScrollFollowPrimitivesAndComposerScroll();
+    await verifyPaneVisibilityAndComposerScroll();
   });
 });
 

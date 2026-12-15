@@ -1754,13 +1754,22 @@ test("PC 子智能体与侧边会话共用标签，重复打开和切换主会�
   h.api.dispose();
 });
 
-test("手机和 Android 拒绝打开子智能体标签，保留关联会话整页入口", async () => {
+test("手机和 Android 拒绝侧边与子智能体标签，桌面非法目标不创建面板", async () => {
   for (const options of [{ desktop: false }, { android: true }]) {
     const h = await harness(options);
     assert.equal(h.api.openSubagent({ id: "agent-a" }), false);
+    assert.equal(h.api.openSideThread({ id: "side-a" }), false);
+    assert.equal(h.api.openSideCreation({ requestId: "request-a" }), null);
     assert.equal(h.tablist.children.length, 0);
+    assert.equal(h.toggle.hidden, true);
     h.api.dispose();
   }
+
+  const h = await harness();
+  assert.equal(h.api.openSideThread({ id: "thread-a" }), false);
+  assert.equal(h.api.openSideThread({ id: "../outside" }), false);
+  assert.equal(h.tablist.children.length, 0);
+  h.api.dispose();
 });
 
 test("侧边名称变化原位同步标签、提示与面板标题，后台标签不重载或抢焦点", async () => {
@@ -2491,22 +2500,6 @@ test("父会话的回复不会盖住侧边审批，未知等待保留综合提�
     ["background", "terminal"],
   ])
     assert.equal(normalizeSessionStatus({ state, label: "说明", icon: "<script>" }).icon, icon);
-});
-
-test("手机和 Android 不打开右侧会话标签，非法目标不创建面板", async () => {
-  for (const options of [{ desktop: false }, { android: true }]) {
-    const h = await harness(options);
-    assert.equal(h.api.openSideThread({ id: "side-a" }), false);
-    assert.equal(h.api.openSideCreation({ requestId: "request-a" }), null);
-    assert.equal(h.tablist.children.length, 0);
-    assert.equal(h.toggle.hidden, true);
-    h.api.dispose();
-  }
-  const h = await harness();
-  assert.equal(h.api.openSideThread({ id: "thread-a" }), false);
-  assert.equal(h.api.openSideThread({ id: "../outside" }), false);
-  assert.equal(h.tablist.children.length, 0);
-  h.api.dispose();
 });
 
 test("PC 标签开关位于会话菜单右侧，展开空面板默认打开新标签页且不发读取，隐藏复开不重复新建", async () => {
@@ -8395,90 +8388,114 @@ async function mountDesktopShellPushFixture({
   };
 }
 
+function assertPushPanelAnimationCss(css, panel) {
+  const media = "min-width: 761px";
+  const enteringDecls = css.getDeclarations(panel.enteringState, { media });
+  const closingDecls = css.getDeclarations(panel.closingState, { media });
+  assert.equal(enteringDecls.has("transition"), false, `${panel.name}进入期间不得直接过渡布局轨道`);
+  assert.equal(closingDecls.has("transition"), false, `${panel.name}退出期间不得直接过渡布局轨道`);
+
+  const forbiddenTransitionPropRe = /(?:--workspace-reader-track|--sidebar-layout-width|grid-template-columns|padding-left|padding-right)/i;
+  for (const rule of css.allRules) {
+    const selector = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
+    if (!panel.transitionStates.some(state => selector.includes(state))) continue;
+    for (const declaration of rule.declarations || []) {
+      if (declaration.prop !== "transition" && declaration.prop !== "transition-property") continue;
+      assert.equal(
+        forbiddenTransitionPropRe.test(declaration.value),
+        false,
+        `${panel.name}规则 ${selector} 禁止过渡布局属性（实得 ${declaration.prop}: ${declaration.value}）`,
+      );
+    }
+  }
+
+  for (const selector of panel.noConversationTransitions) {
+    assert.equal(css.findRules(selector, { media }).length, 0, `${panel.name}期间不得逐帧过渡主会话布局`);
+  }
+
+  const assertDeclarations = ({ selector, expected }) => {
+    const declarations = css.getDeclarations(selector, { media });
+    for (const [property, value] of Object.entries(expected)) {
+      assert.equal(declarations.get(property), value, `${panel.name} ${selector} ${property}`);
+    }
+  };
+  assertDeclarations({
+    selector: panel.closingPanel.selector,
+    expected: {
+      position: "absolute",
+      top: "0",
+      [panel.closingPanel.edge]: "0",
+      bottom: "0",
+      width: panel.closingPanel.width,
+      "z-index": "12",
+      "pointer-events": "none",
+      "transform-origin": panel.closingPanel.transformOrigin,
+      "will-change": "transform,opacity",
+    },
+  });
+  assertDeclarations(panel.enterStart);
+  assertDeclarations({
+    ...panel.enterEnd,
+    expected: {
+      opacity: "1",
+      transform: "scale(1) translate3d(0,0,0)",
+      transition: "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
+    },
+  });
+  assertDeclarations({
+    ...panel.closeEnd,
+    expected: {
+      opacity: "0",
+      transform: panel.closeEnd.transform,
+      transition: "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
+    },
+  });
+
+  for (const selector of [panel.enterEnd.selector, panel.closeEnd.selector]) {
+    assert.equal(
+      css.getDeclarationValue(selector, "transition", { media: "prefers-reduced-motion: reduce" }),
+      "none",
+      `${panel.name}在 prefers-reduced-motion 下须瞬时收敛`,
+    );
+  }
+}
+
 test("PC 端右侧多标签面板方案 A（OPT-013）：反向红线与纯 GPU 合成层 CSS 契约", async () => {
   const css = loadHarnessCss();
 
-  // 1) 反向红线断言：彻底禁止推栏过渡期驱动 --workspace-reader-track / grid-template-columns / padding-left / padding-right
-  const readerEnteringDecls = css.getDeclarations(".workspace.workspace-reader-entering", { media: "min-width: 761px" });
-  const readerClosingDecls = css.getDeclarations(".workspace.workspace-reader-closing", { media: "min-width: 761px" });
-  assert.equal(readerEnteringDecls.has("transition"), false, "红线：.workspace.workspace-reader-entering 严禁存在逐帧网格/轨道 transition");
-  assert.equal(readerClosingDecls.has("transition"), false, "红线：.workspace.workspace-reader-closing 严禁存在逐帧网格/轨道 transition");
-  const forbiddenTransitionPropRe = /(?:--workspace-reader-track|--sidebar-layout-width|grid-template-columns|padding-left|padding-right)/i;
-  for (const rule of css.allRules) {
-    const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
-    if (!/(?:workspace-reader-entering|workspace-reader-closing)/.test(selText)) continue;
-    for (const decl of rule.declarations || []) {
-      if (decl.prop === "transition" || decl.prop === "transition-property") {
-        assert.equal(
-          forbiddenTransitionPropRe.test(decl.value),
-          false,
-          `红线：右侧推栏动画规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`,
-        );
-      }
-    }
-  }
-  assert.equal(
-    css.findRules(".workspace.workspace-reader-entering > .conversation > :is(.messages, .composer-area, .approval-area)", {
-      media: "min-width: 761px",
-    }).length,
-    0,
-    "红线：禁止 .workspace-reader-entering 期间逐帧过渡主会话 padding-left/right",
-  );
-  assert.equal(
-    css.findRules(".workspace.workspace-reader-closing > .conversation > :is(.messages, .composer-area, .approval-area)", {
-      media: "min-width: 761px",
-    }).length,
-    0,
-    "红线：禁止 .workspace-reader-closing 期间逐帧过渡主会话 padding-left/right",
-  );
+  assertPushPanelAnimationCss(css, {
+    name: "右侧推栏",
+    transitionStates: ["workspace-reader-entering", "workspace-reader-closing"],
+    enteringState: ".workspace.workspace-reader-entering",
+    closingState: ".workspace.workspace-reader-closing",
+    noConversationTransitions: [
+      ".workspace.workspace-reader-entering > .conversation > :is(.messages, .composer-area, .approval-area)",
+      ".workspace.workspace-reader-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+    ],
+    closingPanel: {
+      selector: ".workspace.workspace-reader-closing > .workspace-reader",
+      edge: "right",
+      width: "var(--workspace-reader-width,480px)",
+      transformOrigin: "right center",
+    },
+    enterStart: {
+      selector: ".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader",
+      expected: {
+        opacity: "0",
+        transform: "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
+      },
+    },
+    enterEnd: {
+      selector: ".workspace.workspace-reader-entering.workspace-reader-open > .workspace-reader",
+    },
+    closeEnd: {
+      selector: ".workspace.workspace-reader-closing:not(.workspace-reader-open) > .workspace-reader",
+      transform: "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
+    },
+  });
 
-  // 2) 正向纯 GPU 合成层规则断言
+  // 右侧面板特有的页面与会话子块约束
   assert.equal(css.getDeclarationValue(".workspace", "position", { media: null }), "relative", ".workspace 须声明 position:relative 作为离流面板绝对定位参照");
-  const readerClosingPanelDecls = css.getDeclarations(".workspace.workspace-reader-closing > .workspace-reader", {
-    media: "min-width: 761px",
-  });
-  assert.equal(readerClosingPanelDecls.get("position"), "absolute", "右侧面板收起动画期间须脱离三列占位，防止主列逐帧挤压重排");
-  assert.equal(readerClosingPanelDecls.get("top"), "0");
-  assert.equal(readerClosingPanelDecls.get("right"), "0");
-  assert.equal(readerClosingPanelDecls.get("bottom"), "0");
-  assert.equal(readerClosingPanelDecls.get("width"), "var(--workspace-reader-width,480px)");
-  assert.equal(readerClosingPanelDecls.get("z-index"), "12");
-  assert.equal(readerClosingPanelDecls.get("pointer-events"), "none");
-  assert.equal(readerClosingPanelDecls.get("transform-origin"), "right center");
-  assert.equal(readerClosingPanelDecls.get("will-change"), "transform,opacity");
-
-  const readerEnterStartDecls = css.getDeclarations(".workspace.workspace-reader-entering:not(.workspace-reader-open) > .workspace-reader", {
-    media: "min-width: 761px",
-  });
-  assert.equal(readerEnterStartDecls.get("opacity"), "0", "方案 A 右侧面板弹入起始态须绑定透明度 0");
-  assert.equal(
-    readerEnterStartDecls.get("transform"),
-    "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)",
-    "方案 A 右侧面板弹入起始态须绑定微缩放与右缘位移",
-  );
-
-  const readerEnterEndDecls = css.getDeclarations(".workspace.workspace-reader-entering.workspace-reader-open > .workspace-reader", {
-    media: "min-width: 761px",
-  });
-  assert.equal(readerEnterEndDecls.get("opacity"), "1");
-  assert.equal(readerEnterEndDecls.get("transform"), "scale(1) translate3d(0,0,0)");
-  assert.equal(
-    readerEnterEndDecls.get("transition"),
-    "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
-    "方案 A 右侧面板弹入须仅走纯 GPU transform + opacity（220ms）",
-  );
-
-  const readerExitEndDecls = css.getDeclarations(".workspace.workspace-reader-closing:not(.workspace-reader-open) > .workspace-reader", {
-    media: "min-width: 761px",
-  });
-  assert.equal(readerExitEndDecls.get("opacity"), "0");
-  assert.equal(readerExitEndDecls.get("transform"), "scale(var(--motion-scale-from)) translate3d(var(--motion-shift-panel),0,0)");
-  assert.equal(
-    readerExitEndDecls.get("transition"),
-    "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
-    "方案 A 右侧面板弹出须仅走纯 GPU transform + opacity（165ms）",
-  );
-
   // 路径 A1 强制红线：绝不再给 <main class="conversation"> 外壳本身设置 transform/will-change，避免顶栏断裂、滚动条飞出及污染 position:fixed 包含块
   const convSelfGpuDecls = css.getDeclarations(".workspace > .conversation.push-motion-gpu-shift", { media: "min-width: 761px" });
   assert.equal(convSelfGpuDecls.has("transform"), false, "红线：.conversation 外壳自身严禁设置 transform");
@@ -8524,20 +8541,6 @@ test("PC 端右侧多标签面板方案 A（OPT-013）：反向红线与纯 GPU 
     );
   }
 
-  assert.equal(
-    css.getDeclarationValue(".workspace.workspace-reader-entering.workspace-reader-open > .workspace-reader", "transition", {
-      media: "prefers-reduced-motion: reduce",
-    }),
-    "none",
-    "prefers-reduced-motion: reduce 下右侧面板弹入须瞬时收敛",
-  );
-  assert.equal(
-    css.getDeclarationValue(".workspace.workspace-reader-closing:not(.workspace-reader-open) > .workspace-reader", "transition", {
-      media: "prefers-reduced-motion: reduce",
-    }),
-    "none",
-    "prefers-reduced-motion: reduce 下右侧面板弹出须瞬时收敛",
-  );
   assert.equal(
     css.getDeclarationValue(
       ".workspace > .conversation.push-motion-gpu-shift:not(.push-motion-gpu-shift-from) > .messages-shell > .messages > *",
@@ -9223,95 +9226,41 @@ test("弹窗、遮罩层与顶部 Toast 运行时退场编排：ui/dialog.js 异
 test("PC 端左侧会话列表方案 A（OPT-013）：反向红线与独立合成层 CSS 契约", async () => {
   const css = loadHarnessCss();
 
-  // 1) CSS 反向红线 + 纯 GPU 合成层契约
-  const sidebarEnteringDecls = css.getDeclarations(".workspace.sidebar-entering", { media: "min-width: 761px" });
-  const sidebarClosingDecls = css.getDeclarations(".workspace.sidebar-closing", { media: "min-width: 761px" });
-  assert.equal(sidebarEnteringDecls.has("transition"), false, "红线：.workspace.sidebar-entering 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
-  assert.equal(sidebarClosingDecls.has("transition"), false, "红线：.workspace.sidebar-closing 严禁逐帧过渡 --sidebar-layout-width / grid-template-columns");
-  const forbiddenTransitionPropRe = /(?:--sidebar-layout-width|--workspace-reader-track|grid-template-columns|padding-left|padding-right)/i;
-  for (const rule of css.allRules) {
-    const selText = Array.isArray(rule.selectors) ? rule.selectors.join(",") : String(rule.selector || "");
-    if (!/(?:sidebar-entering|sidebar-closing)/.test(selText)) continue;
-    for (const decl of rule.declarations || []) {
-      if (decl.prop === "transition" || decl.prop === "transition-property") {
-        assert.equal(forbiddenTransitionPropRe.test(decl.value), false, `红线：左侧栏推栏规则 ${selText} 禁止过渡布局属性（实得 ${decl.prop}: ${decl.value}）`);
-      }
-    }
-  }
-  assert.equal(
-    css.findRules(".workspace.sidebar-entering > .conversation > :is(.messages, .composer-area, .approval-area)", {
-      media: "min-width: 761px",
-    }).length,
-    0,
-    "红线：禁止 .workspace.sidebar-entering 期间逐帧过渡主会话 padding-left/right",
-  );
-  assert.equal(
-    css.findRules(".workspace.sidebar-closing > .conversation > :is(.messages, .composer-area, .approval-area)", {
-      media: "min-width: 761px",
-    }).length,
-    0,
-    "红线：禁止 .workspace.sidebar-closing 期间逐帧过渡主会话 padding-left/right",
-  );
+  assertPushPanelAnimationCss(css, {
+    name: "左侧会话栏",
+    transitionStates: ["sidebar-entering", "sidebar-closing"],
+    enteringState: ".workspace.sidebar-entering",
+    closingState: ".workspace.sidebar-closing",
+    noConversationTransitions: [
+      ".workspace.sidebar-entering > .conversation > :is(.messages, .composer-area, .approval-area)",
+      ".workspace.sidebar-closing > .conversation > :is(.messages, .composer-area, .approval-area)",
+    ],
+    closingPanel: {
+      selector: ".workspace.sidebar-closing > .sidebar",
+      edge: "left",
+      width: "280px",
+      transformOrigin: "left center",
+    },
+    enterStart: {
+      selector: ".workspace.sidebar-entering.sidebar-collapsed > .sidebar",
+      expected: {
+        opacity: "0",
+        transform: "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)",
+      },
+    },
+    enterEnd: {
+      selector: ".workspace.sidebar-entering:not(.sidebar-collapsed) > .sidebar",
+    },
+    closeEnd: {
+      selector: ".workspace.sidebar-closing.sidebar-collapsed > .sidebar",
+      transform: "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)",
+    },
+  });
 
   // 侧栏动画离流期间显式锁定主会话第 2 列与右栏第 3 列，防止网格自动排布错位且不干扰非动画双列宿主
   assert.equal(css.getDeclarationValue(".workspace.sidebar-entering > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
   assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .conversation", "grid-column", { media: "min-width: 761px" }), "2");
   assert.equal(css.getDeclarationValue(".workspace.sidebar-closing > .workspace-reader", "grid-column", { media: "min-width: 761px" }), "3");
-
-  const sidebarClosingShellDecls = css.getDeclarations(".workspace.sidebar-closing > .sidebar", { media: "min-width: 761px" });
-  assert.equal(sidebarClosingShellDecls.get("position"), "absolute", "桌面侧栏收起动画期间须脱离网格列流，防止主列逐帧重排");
-  assert.equal(sidebarClosingShellDecls.get("top"), "0");
-  assert.equal(sidebarClosingShellDecls.get("left"), "0");
-  assert.equal(sidebarClosingShellDecls.get("bottom"), "0");
-  assert.equal(sidebarClosingShellDecls.get("width"), "280px");
-  assert.equal(sidebarClosingShellDecls.get("z-index"), "12");
-  assert.equal(sidebarClosingShellDecls.get("pointer-events"), "none");
-  assert.equal(sidebarClosingShellDecls.get("transform-origin"), "left center");
-  assert.equal(sidebarClosingShellDecls.get("will-change"), "transform,opacity");
-
-  const sidebarEnterStartDecls = css.getDeclarations(".workspace.sidebar-entering.sidebar-collapsed > .sidebar", {
-    media: "min-width: 761px",
-  });
-  assert.equal(sidebarEnterStartDecls.get("opacity"), "0", "桌面侧栏展开起始态须通过 --motion-* 绑定透明度");
-  assert.equal(
-    sidebarEnterStartDecls.get("transform"),
-    "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)",
-    "桌面侧栏展开起始态须通过 --motion-* 绑定左侧微缩放",
-  );
-
-  const sidebarEnterEndDecls = css.getDeclarations(".workspace.sidebar-entering:not(.sidebar-collapsed) > .sidebar", {
-    media: "min-width: 761px",
-  });
-  assert.equal(sidebarEnterEndDecls.get("opacity"), "1");
-  assert.equal(sidebarEnterEndDecls.get("transform"), "scale(1) translate3d(0,0,0)");
-  assert.equal(
-    sidebarEnterEndDecls.get("transition"),
-    "transform var(--motion-enter-ms) var(--motion-ease-enter),opacity var(--motion-enter-ms) var(--motion-ease-enter)",
-    "桌面侧栏展开态须仅走纯 GPU transform + opacity（220ms）",
-  );
-
-  const sidebarClosingEndDecls = css.getDeclarations(".workspace.sidebar-closing.sidebar-collapsed > .sidebar", {
-    media: "min-width: 761px",
-  });
-  assert.equal(sidebarClosingEndDecls.get("opacity"), "0");
-  assert.equal(sidebarClosingEndDecls.get("transform"), "scale(var(--motion-scale-from)) translate3d(calc(var(--motion-shift-panel) * -1),0,0)");
-  assert.equal(
-    sidebarClosingEndDecls.get("transition"),
-    "transform var(--motion-exit-ms) var(--motion-ease-exit),opacity var(--motion-exit-ms) var(--motion-ease-exit)",
-    "桌面侧栏收起态须引用 --motion-exit-ms / --motion-ease-exit 同步微缩放与淡出（165ms）",
-  );
-  assert.equal(
-    css.getDeclarationValue(".workspace.sidebar-entering:not(.sidebar-collapsed) > .sidebar", "transition", {
-      media: "prefers-reduced-motion: reduce",
-    }),
-    "none",
-  );
-  assert.equal(
-    css.getDeclarationValue(".workspace.sidebar-closing.sidebar-collapsed > .sidebar", "transition", {
-      media: "prefers-reduced-motion: reduce",
-    }),
-    "none",
-  );
 
   const sidebarActionDecls = css.getDeclarations(".sidebar-action", { media: null });
   assert.equal(sidebarActionDecls.get("display"), "grid", "侧栏新建/搜索槽须使用单格 Grid 保证交叉过渡期间 36px 恒高不跳动");

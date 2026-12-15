@@ -1538,7 +1538,7 @@ fn normalizes_cli_usage_groups_and_epoch_zero_reset_times() {
 }
 
 #[test]
-fn scans_local_transcript_windows_by_model_group_and_price_availability() {
+fn scans_local_transcript_windows_by_group_and_normalized_model_pricing() {
     let dir = tempfile::tempdir().unwrap();
     let gemini = dir.path().join(".gemini");
     write_transcript_lines(
@@ -1548,6 +1548,9 @@ fn scans_local_transcript_windows_by_model_group_and_price_availability() {
         &[
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:00:00Z","model":"gemini-2.5-pro-high","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
             r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:10:00Z","model":"claude-sonnet-4-5-high","input_tokens":2000,"cache_read_tokens":0,"output_tokens":300,"content":"hi"}"#,
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:20:00Z","model":"gemini-4-neon-xhigh","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
+            // 2026-12-03 实测：子代理调用 `gemini-4-hydrogen-tiered-high` 应按基础型号计价。
+            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:30:00Z","model":"gemini-4-hydrogen-tiered-high","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300,"content":"sub"}"#,
         ],
     );
     let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
@@ -1561,36 +1564,7 @@ fn scans_local_transcript_windows_by_model_group_and_price_availability() {
             "input_cost_per_token": 0.00000125,
             "cache_read_input_token_cost": 0.0000003125,
             "output_cost_per_token": 0.00001
-        }
-    });
-    let metrics = scan_local_transcript_windows(&gemini, &specs, &prices, now);
-    assert_eq!(metrics["gemini:fiveHour"]["usedTokens"], 5500);
-    assert!(metrics["gemini:fiveHour"]["usedCostUsd"].as_f64().unwrap() > 0.0);
-    assert_eq!(metrics["thirdParty:fiveHour"]["usedTokens"], 2300);
-    assert!(
-        metrics["thirdParty:fiveHour"].get("usedCostUsd").is_none(),
-        "缺少公开模型价格时保留真实 Token 统计且不伪造金额"
-    );
-}
-
-#[test]
-fn scans_local_transcript_windows_pricing_subagent_serving_tags_by_base_model() {
-    // 2026-12-03 实测：5 小时窗口里子代理调用 `gemini-4-hydrogen-tiered-high` 缺价，整个窗口只剩 Token。
-    let dir = tempfile::tempdir().unwrap();
-    let gemini = dir.path().join(".gemini");
-    write_transcript_lines(
-        &gemini,
-        "antigravity",
-        "sess-1",
-        &[
-            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":1000,"cache_read_tokens":4000,"output_tokens":500,"content":"ok"}"#,
-            r#"{"type":"PLANNER_RESPONSE","created_at":"2026-11-26T14:10:00Z","model":"gemini-4-hydrogen-tiered-high","input_tokens":2000,"cache_read_tokens":8000,"output_tokens":300,"content":"sub"}"#,
-        ],
-    );
-    let end_ms = rfc3339_ms("2026-11-26T17:00:00Z");
-    let now = rfc3339_ms("2026-11-26T15:00:00Z");
-    let specs = vec![five_hour_spec("gemini", end_ms)];
-    let prices = json!({
+        },
         "gemini-4-neon": {
             "input_cost_per_token": 3e-6,
             "cache_read_input_token_cost": 3e-7,
@@ -1603,18 +1577,29 @@ fn scans_local_transcript_windows_pricing_subagent_serving_tags_by_base_model() 
         }
     });
     let metrics = scan_local_transcript_windows(&gemini, &specs, &prices, now);
-    let window = &metrics["gemini:fiveHour"];
-    assert_eq!(window["usedTokens"], 15_800);
-    let expected = 1000.0 * 3e-6
+    let gemini_window = &metrics["gemini:fiveHour"];
+    assert_eq!(gemini_window["usedTokens"], 21_300);
+    let expected_cost = 1000.0 * 0.00000125
+        + 4000.0 * 0.0000003125
+        + 500.0 * 0.00001
+        + 1000.0 * 3e-6
         + 4000.0 * 3e-7
         + 500.0 * 1.5e-5
         + 2000.0 * 1.5e-6
         + 8000.0 * 7.5e-8
         + 300.0 * 7.5e-6;
-    let cost = window["usedCostUsd"]
+    let actual_cost = gemini_window["usedCostUsd"]
         .as_f64()
-        .expect("子代理调用按基础型号计价后窗口应有金额");
-    assert!((cost - expected).abs() < 1e-12, "{window}");
+        .expect("已知基础型号价格时应计算费用");
+    assert!(
+        (actual_cost - expected_cost).abs() < 1e-12,
+        "{gemini_window}"
+    );
+    assert_eq!(metrics["thirdParty:fiveHour"]["usedTokens"], 2300);
+    assert!(
+        metrics["thirdParty:fiveHour"].get("usedCostUsd").is_none(),
+        "缺少公开模型价格时保留真实 Token 统计且不伪造金额"
+    );
 }
 
 #[tokio::test]

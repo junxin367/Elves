@@ -801,19 +801,106 @@ fn remote_compaction_v2_without_summary_fails_closed() {
 }
 
 #[test]
-fn remote_compaction_v2_sse_without_summary_emits_failed_terminal_event() {
-    let response = bridge_response_json(
+fn remote_compaction_v2_sse_rejects_invalid_upstream_cases() {
+    let completed_without_summary = bridge_response_json(
         vec![function_call_item("call_only", "exec_command")],
         Some(bridge_default_usage()),
     );
-    let source = completed_sse_for(&response);
-    let rewritten =
-        rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
-            .expect("V2 SSE must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_summary_missing"));
-    assert!(!rewritten.contains("event: response.output_item.done"));
-    assert!(!rewritten.contains("event: response.completed"));
+    let multiple_terminal_failed = serde_json::to_string(&json!({
+        "type": "response.failed",
+        "response": {
+            "id": "resp_duplicate_terminal",
+            "status": "failed",
+            "output": [],
+            "error": { "message": "first terminal failed" }
+        }
+    }))
+    .unwrap();
+    let status_mismatch = serde_json::to_string(&json!({
+        "type": "response.failed",
+        "response": {
+            "id": "resp_mismatched_terminal",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "MISMATCHED SUMMARY MUST NOT BE USED"
+                }]
+            }]
+        }
+    }))
+    .unwrap();
+    let cases = [
+        (
+            "summary missing",
+            completed_sse_for(&completed_without_summary),
+            "remote_compaction_summary_missing",
+            None,
+        ),
+        (
+            "terminal response missing",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bridge\",\"status\":\"in_progress\"}}\n\n".to_string(),
+            "remote_compaction_terminal_response_missing",
+            None,
+        ),
+        (
+            "malformed event before completion",
+            format!(
+                "event: response.output_text.delta\ndata: {{malformed-json}}\n\n{}",
+                summary_sse("SUMMARY MUST NOT BE USED")
+            ),
+            "remote_compaction_sse_parse_failed",
+            Some("SUMMARY MUST NOT BE USED"),
+        ),
+        (
+            "multiple terminal events",
+            format!(
+                "event: response.failed\ndata: {multiple_terminal_failed}\n\n{}",
+                summary_sse("LATE SUMMARY MUST NOT BE USED")
+            ),
+            "remote_compaction_multiple_terminal_responses",
+            Some("LATE SUMMARY MUST NOT BE USED"),
+        ),
+        (
+            "terminal event status mismatch",
+            format!("event: response.failed\ndata: {status_mismatch}\n\n"),
+            "remote_compaction_terminal_response_invalid",
+            Some("MISMATCHED SUMMARY MUST NOT BE USED"),
+        ),
+        (
+            "upstream error before completion",
+            format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"upstream failed\"}}}}\n\n{}",
+                summary_sse("SUMMARY AFTER ERROR MUST NOT BE USED")
+            ),
+            "remote_compaction_upstream_failed",
+            Some("SUMMARY AFTER ERROR MUST NOT BE USED"),
+        ),
+    ];
+
+    for (case, source, expected_error, forbidden_text) in cases {
+        let rewritten =
+            rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
+                .expect("invalid V2 SSE must fail closed");
+        assert!(
+            rewritten.contains("event: response.failed"),
+            "{case}: {rewritten}"
+        );
+        assert!(rewritten.contains(expected_error), "{case}: {rewritten}");
+        assert!(
+            !rewritten.contains("event: response.output_item.done"),
+            "{case}: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("event: response.completed"),
+            "{case}: {rewritten}"
+        );
+        if let Some(forbidden_text) = forbidden_text {
+            assert!(!rewritten.contains(forbidden_text), "{case}: {rewritten}");
+        }
+    }
 }
 
 #[test]
@@ -840,101 +927,6 @@ fn remote_compaction_v2_incomplete_response_fails_closed() {
         "remote_compaction_upstream_incomplete"
     );
     assert!(rewritten.get("incomplete_details").is_none());
-}
-
-#[test]
-fn remote_compaction_v2_sse_without_terminal_event_fails_closed() {
-    let source = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bridge\",\"status\":\"in_progress\"}}\n\n".to_string();
-    let rewritten =
-        rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
-            .expect("V2 SSE without terminal response must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_terminal_response_missing"));
-    assert!(!rewritten.contains("event: response.output_item.done"));
-}
-
-#[test]
-fn remote_compaction_v2_malformed_sse_event_fails_even_if_completed_follows() {
-    let source = format!(
-        "event: response.output_text.delta\ndata: {{malformed-json}}\n\n{}",
-        summary_sse("SUMMARY MUST NOT BE USED")
-    );
-    let rewritten =
-        rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
-            .expect("malformed V2 SSE must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_sse_parse_failed"));
-    assert!(!rewritten.contains("event: response.output_item.done"));
-    assert!(!rewritten.contains("SUMMARY MUST NOT BE USED"));
-}
-
-#[test]
-fn remote_compaction_v2_multiple_terminal_events_fail_closed() {
-    let failed = serde_json::to_string(&json!({
-        "type": "response.failed",
-        "response": {
-            "id": "resp_duplicate_terminal",
-            "status": "failed",
-            "output": [],
-            "error": { "message": "first terminal failed" }
-        }
-    }))
-    .unwrap();
-    let source = format!(
-        "event: response.failed\ndata: {failed}\n\n{}",
-        summary_sse("LATE SUMMARY MUST NOT BE USED")
-    );
-    let rewritten =
-        rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
-            .expect("multiple V2 terminal events must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_multiple_terminal_responses"));
-    assert!(!rewritten.contains("event: response.completed"));
-    assert!(!rewritten.contains("LATE SUMMARY MUST NOT BE USED"));
-}
-
-#[test]
-fn remote_compaction_v2_terminal_event_status_mismatch_fails_closed() {
-    let source = serde_json::to_string(&json!({
-        "type": "response.failed",
-        "response": {
-            "id": "resp_mismatched_terminal",
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": "MISMATCHED SUMMARY MUST NOT BE USED"
-                }]
-            }]
-        }
-    }))
-    .unwrap();
-    let rewritten = rewrite_remote_compaction_v2_responses_sse(
-        &remote_compaction_v2_request(),
-        format!("event: response.failed\ndata: {source}\n\n"),
-    )
-    .expect("mismatched V2 terminal must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_terminal_response_invalid"));
-    assert!(!rewritten.contains("event: response.completed"));
-    assert!(!rewritten.contains("MISMATCHED SUMMARY MUST NOT BE USED"));
-}
-
-#[test]
-fn remote_compaction_v2_error_event_fails_even_if_completed_follows() {
-    let source = format!(
-        "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"upstream failed\"}}}}\n\n{}",
-        summary_sse("SUMMARY AFTER ERROR MUST NOT BE USED")
-    );
-    let rewritten =
-        rewrite_remote_compaction_v2_responses_sse(&remote_compaction_v2_request(), source)
-            .expect("V2 error event must fail closed");
-    assert!(rewritten.contains("event: response.failed"));
-    assert!(rewritten.contains("remote_compaction_upstream_failed"));
-    assert!(!rewritten.contains("event: response.completed"));
-    assert!(!rewritten.contains("SUMMARY AFTER ERROR MUST NOT BE USED"));
 }
 
 #[test]

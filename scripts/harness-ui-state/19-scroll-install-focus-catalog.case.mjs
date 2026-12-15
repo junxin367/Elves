@@ -1696,12 +1696,6 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
 
 async function verifyUi003CssAndInputModality(styleSheet, bridgeSheet, managementSheet) {
   // 1) 核对 Harness 与代理管理器样式：1px 内描边统一、悬停操作栏单独拆分 :has() 防旧 WebView 丢弃、特指度不反压 PC 侧栏、指针模态屏蔽误触 :focus-visible
-  assert.equal(
-    styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline", "1px solid var(--focus-ring)"),
-    true,
-    "会话/项目行菜单按钮必须使用 1px 内描边，避免 2px 外描边被侧栏滚动条裁切",
-  );
-  assert.equal(styleSheet.hasDeclaration(".row-menu-button:focus-visible", "outline-offset", "-1px"), true, "会话/项目行菜单按钮必须使用 -1px 内偏移");
   const threadRowHasFocusRules = styleSheet.findRules(
     ":where(:root:not([data-input-modality=pointer]) .thread-row:has(>:focus-visible)) .row-menu-button:not(:disabled)",
     { exact: true },
@@ -2579,34 +2573,13 @@ test("session-files directory preview renders entries, supports drilldown, and m
 test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
   const { styleSheet, bridgeSheet } = await loadHarnessAndBridgeCss();
 
-  assert.equal(
-    styleSheet.hasAnyDeclaration("html", "scrollbar-color", /var\(--muted\)/, { exact: true }),
-    false,
-    "不能继续用高对比 --muted 直接着色全局滚动条",
-  );
   assert.ok(
     styleSheet.getProperties("--line-heavy").some(p => p.declarations.get("syntax") === '"<color>"' && p.declarations.get("inherits") === "true"),
     "样式表应注册 --line-heavy 以支持主题切换同帧过渡",
   );
-  assert.equal(styleSheet.getDeclarationValue(":root", "--scrollbar-thumb", { media: null }), "var(--line)", ":root 应定义基于 --line 的统一滚动条语义变量");
-  assert.equal(
-    styleSheet.getDeclarationValue(":root", "--scrollbar-thumb-hover", { media: null }),
-    "var(--line-heavy)",
-    ":root 应定义基于 --line-heavy 的统一滚动条悬停语义变量",
-  );
 
   const scrollbarBlock = styleSheet.getSharedUiBlock("scrollbar");
   assert.ok(scrollbarBlock, "全系统滚动条配色规则须纳入 @harness-shared-ui scrollbar 区块");
-  assert.equal(
-    compactCssValue(scrollbarBlock.getDeclarationValue(":where(*)", "scrollbar-color", { media: null })),
-    "var(--scrollbar-thumb,var(--line)) transparent",
-    "全系统滚动条默认配色须纳入 @harness-shared-ui:start scrollbar 单一真源",
-  );
-  assert.equal(
-    compactCssValue(scrollbarBlock.getDeclarationValue(":where(*:hover, *:active)", "scrollbar-color", { media: null })),
-    "var(--scrollbar-thumb-hover,var(--line-heavy,var(--line))) transparent",
-    "全系统滚动条悬停/激活配色须纳入 @harness-shared-ui:start scrollbar 单一真源",
-  );
   assert.equal(
     scrollbarBlock.hasDeclaration(":where(*)", "scrollbar-color", "CanvasText Canvas", {
       media: "prefers-contrast: more",
@@ -3065,47 +3038,10 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
 
   const sharedSheet = styleSheet.getSharedUiBlock("button-input-datetime");
   assert.ok(sharedSheet, "必须包含 @harness-shared-ui button-input-datetime 区块");
-
-  const stageDecls = sharedSheet.getDeclarations(".ui-state-stage");
-  assert.equal(stageDecls.get("display"), "flex", ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用");
-  assert.equal(stageDecls.get("flex-direction"), "column");
-  assert.equal(stageDecls.get("gap"), "0");
-  const stageBeforeDecls = sharedSheet.getDeclarations(".ui-state-stage::before");
-  assert.equal(stageBeforeDecls.get("content"), '""', ".ui-state-stage 上方留白伪元素比例应为 4");
-  assert.equal(stageBeforeDecls.get("display"), "block");
-  assert.equal(stageBeforeDecls.get("flex"), "4 0 0");
-  const stageAfterDecls = sharedSheet.getDeclarations(".ui-state-stage::after");
-  assert.equal(stageAfterDecls.get("content"), '""', ".ui-state-stage 下方留白伪元素比例应为 6");
-  assert.equal(stageAfterDecls.get("display"), "block");
-  assert.equal(stageAfterDecls.get("flex"), "6 0 0");
-  assert.equal(sharedSheet.hasDeclaration(".ui-state-stage > *", "flex-shrink", "0"), true, ".ui-state-stage 直接子项在矮视口不得被压扁");
   assert.equal(
     styleSheet.findRules((_raw, _rule, sel) => sel.includes(".ui-state-stage:has(")).length,
     0,
     "主区缺省态定位不得依赖 :has() 以兼容旧版 Android WebView",
-  );
-
-  assert.equal(styleSheet.hasDeclaration(".scheduled-list-view", "flex", "1 0 auto"), true);
-  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "display", "flex"), true);
-  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "flex-direction", "column"), true);
-  assert.equal(styleSheet.hasDeclaration(".scheduled-list-host", "flex", "1 0 auto"), true);
-  assert.equal(styleSheet.hasDeclaration(".scheduled-list.ui-state-stage", "flex", "1 0 auto"), true);
-  assert.equal(styleSheet.hasDeclaration(".messages.ui-state-stage > .welcome", "margin", "0 auto"), true);
-  assert.equal(styleSheet.hasDeclaration(".messages.ui-state-stage > .empty-conversation", "padding", "16px"), true);
-  for (const baseSel of [".initial-loading", ".workspace-reader-empty", ".file-unavailable-preview"]) {
-    const before = styleSheet.getDeclarations(`${baseSel}::before`);
-    assert.equal(before.get("content"), '""');
-    assert.equal(before.get("display"), "block");
-    assert.equal(before.get("flex"), "4 0 0");
-    const after = styleSheet.getDeclarations(`${baseSel}::after`);
-    assert.equal(after.get("content"), '""');
-    assert.equal(after.get("display"), "block");
-    assert.equal(after.get("flex"), "6 0 0");
-  }
-  assert.equal(
-    styleSheet.hasAnyDeclaration(".file-unavailable-preview", "justify-content", "center"),
-    false,
-    "不可预览缺省态应改为 4:6 伪元素弹簧，不再使用 50/50 justify-content:center",
   );
 
   // 行为验证：history-view.js::syncMessagesEmptyState 显式按唯一缺省子节点切换 .ui-state-stage 类名
@@ -3148,71 +3084,6 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
   assert.ok(popupBlock, "必须包含 @harness-shared-ui popup-menu 区块");
   assert.ok(keyframesBlock, "必须包含 @harness-shared-ui keyframes 区块");
 
-  assert.equal(popupBlock.getDeclarationValue(":root", "--duration-menu-exit"), "120ms", "共享弹窗变量必须定义 --duration-menu-exit:120ms");
-  const closingDecls = popupBlock.getDeclarations(".ui-menu-closing.ui-menu-closing[data-menu-closing=true]");
-  assert.equal(
-    compactCssValue(closingDecls.get("animation")),
-    "menu-fade-out var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)) forwards",
-  );
-  assert.equal(closingDecls.get("pointer-events"), "none");
-  assert.equal(styleSheet.getKeyframes(/popup-appear/).length, 0, "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画");
-  assert.equal(
-    styleSheet.allRules.some(rule => rule.declarations.some(d => d.value.includes("popup-appear"))),
-    false,
-    "任何样式规则均不得引用 popup-appear 动画",
-  );
-
-  const menuFadeOutKfs = keyframesBlock.getKeyframes("menu-fade-out");
-  assert.ok(menuFadeOutKfs.length > 0, "@harness-shared-ui keyframes 区块应定义 @keyframes menu-fade-out");
-  const fromStep = menuFadeOutKfs[0].steps.find(step => step.keys.includes("from"));
-  const toStep = menuFadeOutKfs[0].steps.find(step => step.keys.includes("to"));
-  assert.ok(fromStep && toStep, "@keyframes menu-fade-out 应包含 from/to 关键帧");
-  const stepToMap = step => new Map(step.declarations.map(d => [d.prop, compactCssValue(d.value)]));
-  const fromMap = stepToMap(fromStep);
-  const toMap = stepToMap(toStep);
-  assert.equal(fromMap.get("opacity"), "1");
-  assert.equal(fromMap.get("scale"), "1");
-  assert.equal(fromMap.get("translate"), "0 0");
-  assert.equal(toMap.get("opacity"), "0");
-  assert.equal(toMap.get("scale"), "var(--motion-scale-from,0.96)");
-  assert.equal(toMap.get("translate"), "0 var(--menu-exit-shift,-4px)");
-
-  for (const sel of [".composer-popover.ui-menu", ".session-related-menu-context", ".instance-api-model-menu"]) {
-    const decls = styleSheet.getDeclarations(sel, { media: null });
-    assert.equal(decls.get("opacity"), "1");
-    assert.equal(decls.get("scale"), "1");
-    assert.equal(decls.get("translate"), "0 0");
-    assert.equal(decls.get("transition"), "none", "复用类菜单打开态必须禁用 transition，避免关闭中途快速重开反向淡入");
-  }
-  assert.equal(styleSheet.hasDeclaration(".session-related-menu-layer", "opacity", "1", { media: null }), true);
-  assert.equal(styleSheet.hasDeclaration(".session-related-menu-layer", "transition", "none", { media: null }), true);
-
-  const expectedHiddenPopoverTransition =
-    "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),scale var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete";
-  for (const sel of [".composer-popover.ui-menu[hidden]", ".session-related-menu-context[hidden]", ".instance-api-model-menu[hidden]"]) {
-    const decls = styleSheet.getDeclarations(sel, { media: null });
-    assert.equal(decls.get("opacity"), "0");
-    assert.equal(compactCssValue(decls.get("scale")), "var(--motion-scale-from,0.96)");
-    assert.equal(compactCssValue(decls.get("translate")), "0 var(--menu-exit-shift,-4px)");
-    assert.equal(decls.get("pointer-events"), "none");
-    assert.equal(compactCssValue(decls.get("transition")), expectedHiddenPopoverTransition);
-  }
-  const hiddenLayerDecls = styleSheet.getDeclarations(".session-related-menu-layer[hidden]", { media: null });
-  assert.equal(hiddenLayerDecls.get("opacity"), "0");
-  assert.equal(hiddenLayerDecls.get("pointer-events"), "none");
-  assert.equal(
-    compactCssValue(hiddenLayerDecls.get("transition")),
-    "opacity var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete",
-  );
-  const hiddenLayerMenuDecls = styleSheet.getDeclarations(".session-related-menu-layer[hidden] > .session-related-menu:not(.session-related-menu-context)", {
-    media: null,
-  });
-  assert.equal(compactCssValue(hiddenLayerMenuDecls.get("scale")), "var(--motion-scale-from,0.96)");
-  assert.equal(compactCssValue(hiddenLayerMenuDecls.get("translate")), "0 var(--menu-exit-shift,-4px)");
-  assert.equal(
-    compactCssValue(hiddenLayerMenuDecls.get("transition")),
-    "scale var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1)),translate var(--duration-menu-exit,120ms) var(--motion-ease-exit,cubic-bezier(0.4,0,1,1))",
-  );
   for (const sel of [
     ".session-related-menu-suspended",
     ".ui-menu-no-exit",

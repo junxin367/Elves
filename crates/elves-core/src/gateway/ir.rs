@@ -3211,8 +3211,7 @@ mod tests {
             thought_signature: Option<&'a str>,
             generate_missing_id: bool,
             remember_signature: bool,
-            expect_generated_id: bool,
-            expect_id: &'a str,
+            expected_id: Option<&'a str>,
             expect_sig: Option<&'a str>,
             expect_cached_sig: Option<&'a str>,
         }
@@ -3223,8 +3222,7 @@ mod tests {
                 thought_signature: None,
                 generate_missing_id: false,
                 remember_signature: false,
-                expect_generated_id: false,
-                expect_id: "",
+                expected_id: Some(""),
                 expect_sig: None,
                 expect_cached_sig: None,
             },
@@ -3233,8 +3231,7 @@ mod tests {
                 thought_signature: Some(""),
                 generate_missing_id: false,
                 remember_signature: false,
-                expect_generated_id: false,
-                expect_id: cached_id,
+                expected_id: Some(cached_id),
                 expect_sig: Some("sig_from_cache"),
                 expect_cached_sig: Some("sig_from_cache"),
             },
@@ -3243,8 +3240,7 @@ mod tests {
                 thought_signature: Some("sig_new"),
                 generate_missing_id: true,
                 remember_signature: true,
-                expect_generated_id: false,
-                expect_id: "call_r46_ir_resp_remember",
+                expected_id: Some("call_r46_ir_resp_remember"),
                 expect_sig: Some("sig_new"),
                 expect_cached_sig: Some("sig_new"),
             },
@@ -3253,8 +3249,7 @@ mod tests {
                 thought_signature: None,
                 generate_missing_id: true,
                 remember_signature: true,
-                expect_generated_id: false,
-                expect_id: cached_id,
+                expected_id: Some(cached_id),
                 expect_sig: None,
                 expect_cached_sig: Some("sig_from_cache"),
             },
@@ -3263,8 +3258,7 @@ mod tests {
                 thought_signature: Some("sig_generated_id"),
                 generate_missing_id: true,
                 remember_signature: true,
-                expect_generated_id: true,
-                expect_id: "",
+                expected_id: None,
                 expect_sig: Some("sig_generated_id"),
                 expect_cached_sig: Some("sig_generated_id"),
             },
@@ -3290,10 +3284,9 @@ mod tests {
             };
             assert_eq!(name, "read_file");
             assert_eq!(arguments, "{\"path\":\"a\"}");
-            if case.expect_generated_id {
-                assert!(id.starts_with("call_"));
-            } else {
-                assert_eq!(id, case.expect_id);
+            match case.expected_id {
+                Some(expected_id) => assert_eq!(id, expected_id),
+                None => assert!(id.starts_with("call_")),
             }
             assert_eq!(thought_signature.as_deref(), case.expect_sig);
             if let Some(expected_cached) = case.expect_cached_sig {

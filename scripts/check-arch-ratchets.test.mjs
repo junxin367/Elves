@@ -136,6 +136,57 @@ test("Rust 词法与 #[cfg(test)] 剥离：覆盖注释、嵌套块注释、原�
   );
 });
 
+// 迁自 wsl_python.rs：保留 CLI 实参与嵌入脚本的正反例，不再在 Rust 测试里另写词法分析器。
+test("Harness Python 仅放行 stdin 引导，不能借用上一条语句、同名方法或测试模块的豁免", async () => {
+  const root = await mkdtemp(join(tmpdir(), "elves-stdin-"));
+  try {
+    const file = "crates/elves-harness/src/demo.rs";
+    const valid = `
+      static SCRIPT: CachedScript = CachedScript::new("ok.py", include_str!("dir/ok.py"));
+      fn valid() {
+        Claude::wsl_login_exec(&mut cmd, "python3");
+        let bootstrap = SCRIPT.bootstrap();
+        cmd.args(["-I", "-c", &bootstrap]);
+        cmd.args(["python", "-c", &crate::wsl_python::build_stdin_bootstrap("demo.py")]);
+        const BODY: &str = r#"{"python", "python3", "-c", "body"}"#;
+      }
+      #[cfg(test)] mod tests { fn sample() { cmd.args(["python3", "-c", SCRIPT]); } }
+    `;
+    const scan = async extra => {
+      await writeText(root, file, valid + extra);
+      return collectArchRatchetMetrics(root, {
+        rustfmtRunner: noFormatIssues,
+        frontendFormatRunner: noFormatIssues,
+        collectDuplication: false,
+        collectInlineMocks: false,
+        requiredStdinScripts: ["ok.py"],
+      }).wslPythonStdin;
+    };
+    assert.deepEqual(await scan(""), []);
+    const invalid = [
+      'cmd.args(["--exec", "python3", "-u", "-c", SCRIPT]);',
+      `cmd.arg("python3").arg("-c").arg("import sys; print(1)");`,
+      'Claude::wsl_login_exec(&mut cmd, "python3"); cmd.args(["-c", INLINE_SCRIPT]);',
+      'cmd.args(["/usr/bin/python3", "-c", ABS_PATH_SCRIPT]);',
+      'cmd.args(["/usr/local/bin/python3.12", "-u", "-c", PY312_SCRIPT]);',
+      `cmd.arg("python3"); cmd.env("LONG","${"a".repeat(340)}"); cmd.args(["-c", FAR_SCRIPT]);`,
+      'let boot = fake_helper.bootstrap(); cmd.args(["python3", "-c", &boot]);',
+      'cmd.args(["python3", "-c", &evil.bootstrap()]);',
+      'let a = CachedScript::new("ok.py", include_str!("ok.py")); let b = include_str!("bare.py");',
+      '{ CachedScript::new("ok.py", include_str!("ok.py")) } let b = include_str!("after.py");',
+      'let pair = (CachedScript::new("ok.py", include_str!("ok.py")), include_str!("tuple.py"));',
+      'let a = CachedScript::new("ok.py", include_str!("ok.py")); { let b = include_str!("block.py"); }',
+    ];
+    const issues = await scan(invalid.map((body, index) => `fn bad${index}() { ${body} }`).join("\n"));
+    assert.deepEqual(
+      issues.map(issue => issue.split(" ")[0]),
+      invalid.map((_, index) => `${file}:${valid.split("\n").length + index}`),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Rust 函数长度统计：覆盖多行签名、字符串内花括号、trait 声明与 501 行巨函数", () => {
   const src = [
     "pub trait Runner {",
@@ -897,8 +948,7 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     });
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(r23Baseline, null, 2)}\n`);
 
-    // 复用上面对同一未改动目录刚跑完的真实四范围 jscpd 结果，避免重复启动 4 次 jscpd 子进程；
-    // 下面增加第三份副本后的 L1001 仍保留不传 duplicationRunner 的端到端真实 jscpd 调用。
+    // 复用同一未改动目录的四范围结果；增加第三份副本后再触发真实 jscpd。
     assert.equal(
       runCli(["--root", tempRoot, "--baseline", baselinePath], {
         rustfmtRunner: mockFmtOk,
@@ -911,6 +961,12 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     // 再加一份相同副本，重复行数上升，门禁必须以非零码退出且 --update 必须拒绝调高；
     // 通过不传 duplicationRunner 的真实 runCli 端到端触发四范围 jscpd 并核对生成的真实报告，避免再重复跑 4 次 jscpd 子进程。
     await writeText(tempRoot, "assets/harness/core/dup-c.js", `${duplicatedTenLines}\n`);
+    const quickArgs = ["--quick", "--root", tempRoot, "--baseline", baselinePath];
+    assert.throws(() => runCli([...quickArgs, "--update"]), /--update/);
+    assert.equal(
+      runCli(quickArgs, { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk, duplicationRunner: () => assert.fail("快检不得执行 jscpd") }),
+      0,
+    );
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 1);
     const afterProdReport = JSON.parse(await readFile(join(tempRoot, "temp/jscpd/frontend-prod/jscpd-report.json"), "utf8"));
     const afterFrontendDup = afterProdReport?.statistics?.total?.duplicatedLines ?? 0;

@@ -47,9 +47,7 @@ jobs:
       - name: 架构棘轮与格式门禁
         # 用户拍板 D4（2026-12-11 选项 A）与 ARCH-R18（D10）：在安装前端依赖后立刻运行，
         # 优先拦截 Rust 与前端 JS/脚本格式回归及全部只降不升架构棘轮指标；与 pr-build.yml 同步维护。
-        run: |
-          cargo fmt --all -- --check
-          node scripts/check-arch-ratchets.mjs
+        run: node scripts/check-arch-ratchets.mjs
 
       - name: TypeScript check
         working-directory: apps/elves-management

@@ -5,6 +5,17 @@
   "measuredAt": "2026-12-15",
   "notes": "架构棘轮只降不升基线（首次基线源自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd，后续随各整改阶段严格单调收紧）。禁止调高任何基线值，仅允许经 --update 严格单调收紧；退役期限合规为强通过项（不设豁免名单）。ARCH-R19 重口径 directInternalKeyAccess（按 internal_keys.rs 常量全量计数已清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks；ARCH-R23 新增 duplicatedLines（jscpd 4.3.0 四范围重复行数）；ARCH-R32 新增 duplicateLock（ast-grep 0.51.4 锁定跨模块共用唯一实现，命中数为 0）；ARCH-R30/R39 新增 frontendTestInlineMocks（含 mockModules 与 moduleLoader 派生重度覆盖监控）。已下线过时/重复/离线门禁：legacyWindowStateFields、internalUnderscoreKeys、runtimeContextsPubCrateFields、frontendLargeFileLines、testRuntimeHarnessJsSourceReads。",
   "metrics": {
+    "wslPythonStdin": {
+      "requiredScripts": [
+        "native_delete.py",
+        "wsl_skill_store.py",
+        "claude_usage_stats.py",
+        "claude_config_file.py",
+        "wsl_request_timing.py",
+        "wsl_mcp_file.py",
+        "wsl_discover.py"
+      ]
+    },
     "rustfmt": {
       "maxUnformattedFiles": 0,
       "target": 0

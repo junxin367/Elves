@@ -1960,6 +1960,16 @@ describe("conversation-pane-dom", () => {
         assert.equal(hardOffline.indicatorText, "连接中断");
         assert.equal(hardOffline.modelMenuHidden, true, "进入硬离线后应干净收起联机浮层，避免残留僵尸菜单");
         assert.equal(hardOffline.offlinePasteDelegatedToTextMenu, true, "硬离线右键粘贴应放行给原生纯文本剪贴板路径");
+        const keptUsageTip = await cdp.eval(`(() => {
+          const trigger = document.querySelector("#composer .context-info");
+          trigger.click();
+          const tip = document.getElementById(trigger.getAttribute("aria-describedby"));
+          document.getElementById("prompt").dispatchEvent(new Event("input", { bubbles: true }));
+          const kept = tip?.isConnected && trigger.getAttribute("aria-expanded") === "true";
+          if (kept) trigger.click();
+          return kept;
+        })()`);
+        assert.equal(keptUsageTip, true, "硬离线编辑草稿时应保留上下文用量提示");
 
         // 4) 第 2 轮回归（P1-2）：硬离线状态下存在真实活跃审批卡片（composer-focus）时，在编辑框持续输入草稿绝不触发 blur 踢焦
         try {

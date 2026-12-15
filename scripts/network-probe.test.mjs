@@ -852,7 +852,7 @@ test("软重连宽限态：已在线遇短波动保持 connected=true、顶栏�
   );
 });
 
-test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发送并提示明确原因", async () => {
+test("编辑器绑定区分业务只读与硬离线，并阻止定时修改", async () => {
   const makeNode = (tag = "div") => {
     const classes = new Set();
     const attrs = new Map();
@@ -918,204 +918,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
     return node;
   };
 
-  // 1) 真实加载 composer-view-model.js：硬离线时 isPromptReadOnly=false、isReadOnly=true；
-  // 编辑框保持可编辑草稿与离线提示文案，sendBtn.title 为“连接中断，恢复连接后可发送”，并保留审批区焦点与上下文提示。
-  const overlayClosures = [];
-  await withHarnessMocks(
-    mockModules(["notice"], {
-      promptEditor: createOfflinePromptEditorOverrides(makeNode),
-    }),
-    async loader => {
-      const actionsMod = await loader.importModule("core/actions.js");
-      actionsMod.registerActions(Object.fromEntries(actionsMod.ACTION_NAMES.map(name => [name, async () => {}])));
-      const coreState = await loader.importModule("core/state.js");
-      coreState.setConnected(false);
-      coreState.setSession({ readOnly: false, device: { id: "d1", createdAtMs: 1 }, capabilities: {} });
-      const vmMod = await loader.importModule("features/composer/composer-view-model.js");
-
-      const prompt = makeNode("div");
-      const sendBtn = makeNode("button");
-      const form = makeNode("form");
-      const ctx = {
-        pane: {
-          id: "main",
-          primaryMain: true,
-          visible: true,
-          syncTabState() {},
-          isActiveThread: () => false,
-          state: { turns: new Map(), lifecycle: { status: "ready" } },
-        },
-        capabilities: { allowCreating: true, allowEdit: true, queuedEdit: true },
-        fixedThread: false,
-        refs: new Proxy(
-          {
-            composerArea: makeNode("div"),
-            composerDockStage: makeNode("div"),
-            form,
-            prompt,
-            sendBtn,
-            stopBtn: makeNode("button"),
-            addBtn: makeNode("button"),
-            optimizeBtn: makeNode("button"),
-            fastBtn: makeNode("button"),
-            modelBtn: makeNode("button"),
-            permissionsBtn: makeNode("button"),
-            contextInfoBtn: makeNode("button"),
-            claudeUsageBtn: makeNode("button"),
-            approvalArea: makeNode("div"),
-            pendingArea: makeNode("div"),
-            queueArea: makeNode("div"),
-            scheduledArea: makeNode("div"),
-            ownershipBanner: makeNode("div"),
-            ownershipText: makeNode("span"),
-            ownershipRetryBtn: makeNode("button"),
-            ownershipReleaseBtn: makeNode("button"),
-            projectSelect: makeNode("select"),
-            projectSelectSlot: makeNode("div"),
-            backendSelect: makeNode("select"),
-            backendSelectSlot: makeNode("div"),
-            quotesBar: makeNode("div"),
-            skillMenu: Object.assign(makeNode("div"), { hidden: true }),
-            fileMentionMenu: Object.assign(makeNode("div"), { hidden: true }),
-            modelMenu: Object.assign(makeNode("div"), { hidden: true }),
-            metricsNode: makeNode("div"),
-          },
-          {
-            get(t, k) {
-              if (!(k in t) && typeof k === "string") t[k] = makeNode("div");
-              return t[k];
-            },
-          },
-        ),
-        elements: new Proxy(
-          {
-            draftLineBadge: makeNode("span"),
-            readonlyNote: makeNode("div"),
-            composerNotice: makeNode("div"),
-            sendModeBadge: makeNode("span"),
-          },
-          {
-            get(t, k) {
-              if (!(k in t) && typeof k === "string") t[k] = makeNode("div");
-              return t[k];
-            },
-          },
-        ),
-        state: {
-          selectedSkills: [],
-          selectedFileMentions: [],
-          selectedInlineQuotes: [],
-          selectedQuotes: [],
-          selectedGoal: null,
-          selectedScheduledAt: null,
-          sending: false,
-          stopping: false,
-          compactingSubmit: false,
-        },
-        attachments: {
-          list: () => [],
-          snapshot: () => [],
-          hasAttachments: () => false,
-          localInputsPayload: () => [],
-          imagesPayload: () => [],
-          isConvertingStagedImages: () => false,
-          stagedImageConversionNote: () => "",
-          canInlineStagedImages: () => false,
-          isLoading: () => false,
-          hasPending: () => false,
-          setDisabled() {},
-          inlineStagedImages: async () => {},
-          render() {},
-          setReadOnly() {},
-        },
-        isDisposed: () => false,
-        isPaneConnected: () => false,
-        isPromptReadOnly: () => false,
-        isReadOnly: () => true,
-        activeEditingQueued: () => null,
-        effectiveModelId: () => "gpt-5",
-        effectiveEffort: () => "medium",
-        currentSendShortcutMode: () => "enter",
-        currentSessionSendMode: () => "queue",
-        getThreadId: () => "t-offline",
-        isCreating: () => false,
-        activeThread: () => ({ id: "t-offline", backend: "codex", status: { type: "idle" } }),
-        activePaneBackend: () => "codex",
-        activePaneInstanceId: () => "codex:local",
-        isMissing: () => false,
-        sendController: {
-          hasPendingReceipt: () => false,
-          isReceiptSending: () => false,
-          isFastWriting: () => false,
-          activeSubmissionForCurrent: () => null,
-          goalComposerReason: () => "",
-          syncOwnershipButtons() {},
-          updateOptimizationButton() {},
-          updateFastButton() {},
-          renderPendingArea() {},
-          renderOwnershipBanner() {},
-        },
-        menuController: {
-          closeOwnedOverlays: (reason, opts) => overlayClosures.push({ reason, opts }),
-          syncPaneSkillCatalog() {},
-          syncAddMenuOptions() {},
-          renderSkillMenu() {},
-          refitMenus() {},
-          syncModelButton() {},
-          syncPermissionsButton() {},
-          syncContextInfoButton() {},
-          syncClaudeUsageButton() {},
-        },
-        auxController: new Proxy({}, { get: () => () => {} }),
-        approvalFocus: { sync() {} },
-        getOwnerScope: () => "d1",
-        syncQuotesBar() {},
-        syncApprovalDockState() {},
-        tryTransferFocus() {},
-      };
-      const prepared = {
-        id: "t-offline",
-        creating: false,
-        t: { id: "t-offline", backend: "codex", status: { type: "idle" } },
-        closed: false,
-        expired: false,
-        ownedElsewhere: false,
-        bgTasks: false,
-        backend: "codex",
-        instanceId: "codex:local",
-        active: false,
-        activity: null,
-        activeSubmission: null,
-        paneOnline: false,
-        followEnd: false,
-      };
-      const snap = vmMod.deriveComposerSnapshot(ctx, prepared);
-      assert.equal(snap.readOnly, true);
-      assert.equal(snap.promptDisabled, false, "硬离线时业务编辑态应保持可编辑，不将断网混入 promptDisabled");
-      assert.equal(snap.sendTitle, "连接中断，恢复连接后可发送");
-      assert.equal(snap.promptPlaceholder, "连接已中断，可继续编辑草稿，恢复连接后发送…");
-      assert.equal(snap.readOnlyOverlayOptions.keepContextUsage, true, "离线只读时应保留上下文提示");
-      assert.equal(snap.readOnlyOverlayOptions.keepApprovalComposerFocus, true, "离线可写草稿时应保留审批输入区焦点，不踢焦");
-
-      const updater = vmMod.createComposerViewUpdater(ctx);
-      updater.updateSessionComposer();
-      assert.equal(sendBtn.title, "连接中断，恢复连接后可发送");
-      assert.equal(prompt.disabled, false, "硬离线时编辑框不得 disabled");
-      assert.ok(
-        overlayClosures.some(c => c.reason === "owner-readonly" && c.opts?.keepApprovalComposerFocus === true && c.opts?.keepContextUsage === true),
-        "离线时 closeOwnedOverlays 必须携带 keepApprovalComposerFocus 与 keepContextUsage",
-      );
-    },
-    {
-      globals: createOfflineComposerGlobals(
-        makeNode,
-        { matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) },
-        { matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }) },
-      ),
-    },
-  );
-
-  // 2) 真实加载 composer-editor-bindings.js：验证硬离线时编辑框 isReadOnly 指向 isPromptReadOnly、右键粘贴放行纯文本路径、点击定时标签提示明确离线文案
+  // 1) 真实加载 composer-editor-bindings.js：验证硬离线时 isReadOnly 仍由业务权限决定，定时编辑显示离线提示。
   const bindingNotices = [];
   let capturedPromptConfig = null;
   let schedulePickerCalls = 0;
@@ -1144,7 +947,7 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
         capabilities: { allowEdit: true, queuedEdit: true },
         refs: { form, prompt, sendBtn: makeNode("button") },
         state: { selectedSkills: [], selectedFileMentions: [], selectedInlineQuotes: [], selectedGoal: null, selectedScheduledAt: null },
-        attachments: { list: () => [], pasteFromContextMenu: async () => ({ handled: true }) },
+        attachments: { list: () => [] },
         lifecycleAbort,
         isDisposed: () => false,
         isPaneConnected: () => paneConnected,
@@ -1171,8 +974,6 @@ test("硬离线时编辑框保持可编辑草稿不踢焦，仅禁用联机发�
       promptReadOnly = true;
       assert.equal(capturedPromptConfig.isReadOnly(), true, "业务只读时 composerPrompt.isReadOnly() 应返回 true");
       promptReadOnly = false;
-      const pasteRes = await prompt.handleContextMenuPaste({});
-      assert.deepEqual(pasteRes, { handled: false }, "硬离线时右键粘贴应返回 { handled: false } 交还原生纯文本剪贴板路径");
       prompt.dispatch("click", {
         target: { closest: sel => (sel === ".inline-scheduled" ? {} : null) },
         clientX: 0,

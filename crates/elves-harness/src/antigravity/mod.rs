@@ -3334,28 +3334,6 @@ impl Antigravity {
         }
     }
 
-    /// 仅测试用：返回不拆离 `deferOutput` 的内联全量历史投影，供 SQLite 补水逐字段等价断言对照。
-    #[cfg(test)]
-    pub(crate) async fn history_inline_for_test(
-        self: &Arc<Self>,
-        payload: &Value,
-    ) -> anyhow::Result<Value> {
-        let id = payload["threadId"]
-            .as_str()
-            .context("缺少 Antigravity 会话 ID")?;
-        let c = self.conversation(id).await?;
-        let occupied = self.is_externally_occupied_for_read(&c, "history").await;
-        let has_waiting = self
-            .requests
-            .lock()
-            .await
-            .get(id)
-            .is_some_and(|m| !m.is_empty());
-        let allow_edit = !has_waiting && !occupied && !c.is_side();
-        self.history_from_turns_slice(&c, id, c.turns.as_arcs(), payload, allow_edit, false)
-            .await
-    }
-
     async fn maybe_backfill_unbound_subagents_for_history(
         self: &Arc<Self>,
         c: &mut Conversation,

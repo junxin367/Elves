@@ -570,7 +570,7 @@ fn projects_acp_updates_and_permission_requests_cleanly() {
 }
 
 #[test]
-fn validates_local_and_wsl_configs_and_edit_replay_prompt() {
+fn local_and_wsl_instance_ids_and_edit_replay_prompt() {
     let local = EnvConfig {
         distribution: String::new(),
         user: String::new(),
@@ -582,7 +582,6 @@ fn validates_local_and_wsl_configs_and_edit_replay_prompt() {
     };
     assert!(local.is_local());
     assert_eq!(local.instance_id(), "antigravity:local");
-    assert!(crate::instances::validate_instance_env_config(&local).is_ok());
 
     let wsl = EnvConfig {
         distribution: "claude-us".into(),
@@ -591,7 +590,6 @@ fn validates_local_and_wsl_configs_and_edit_replay_prompt() {
     };
     assert!(!wsl.is_local());
     assert!(wsl.instance_id().starts_with("antigravity:wsl:"));
-    assert!(crate::instances::validate_instance_env_config(&wsl).is_ok());
 
     let replayed = projection::collect_replay_turns(
         &[

@@ -839,86 +839,50 @@ fn editing_queue_validates_combined_retained_and_new_image_size_without_losing_o
 }
 
 #[test]
-fn remote_queue_allows_multiple_concurrent_edits_and_preserves_positions_on_commit_or_undo() {
-    let make = queued_message;
+fn remote_queue_commit_keeps_other_edits_paused() {
     let mut queue = RemoteQueue {
         messages: vec![
-            make("m1", "第一条", 1),
-            make("m2", "第二条", 2),
-            make("m3", "第三条", 3),
+            queued_message("a", "A", 1),
+            queued_message("b", "B", 2),
+            queued_message("c", "C", 3),
         ],
         ..Default::default()
     };
-    // 连续取回第一条和第二条，不互相阻塞且不影响第三条可执行
     queue
-        .edit("beginQueuedEdit", &json!({"messageId":"m1","editId":"e1","originalText":"第一条","clientUserMessageId":"m1","createdAt":1}))
-        .unwrap();
-    queue
-        .edit("beginQueuedEdit", &json!({"messageId":"m2","editId":"e2","originalText":"第二条","clientUserMessageId":"m2","createdAt":2}))
-        .unwrap();
-    assert_eq!(
-        crate::queue_edit::build_queued_edits_snapshot(queue.edit_refs(""), "", queue.paused).len(),
-        2
-    );
-    let visible = queue.messages(&[]);
-    assert_eq!(visible.len(), 1);
-    assert_eq!(visible[0]["id"], "m3");
-    // 先提交第二条修改，再撤销取回第一条（Ctrl+Z 放回队列原位）
-    queue
-        .edit("editQueued", &json!({"editId":"e2","prompt":"第二条修改"}))
-        .unwrap();
-    queue
-        .edit("cancelQueuedEdit", &json!({"editId":"e1"}))
-        .unwrap();
-    assert_eq!(
-        crate::queue_edit::build_queued_edits_snapshot(queue.edit_refs(""), "", queue.paused).len(),
-        0
-    );
-    let after = queue.messages(&[]);
-    let ids: Vec<_> = after
-        .iter()
-        .map(|m| m["id"].as_str().unwrap().to_owned())
-        .collect();
-    let texts: Vec<_> = after
-        .iter()
-        .map(|m| m["text"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(ids, vec!["m1", "m2", "m3"]);
-    assert_eq!(texts, vec!["第一条", "第二条修改", "第三条"]);
-
-    // 多条并发编辑期间发生暂停，提交一条后再撤销另一条，被撤销项必须保留 paused 不绕过暂停自动发送
-    let mut paused_q = RemoteQueue {
-        messages: vec![make("a", "A", 1), make("b", "B", 2), make("c", "C", 3)],
-        ..Default::default()
-    };
-    paused_q
         .edit("beginQueuedEdit", &json!({"messageId":"a","editId":"ea","originalText":"A","clientUserMessageId":"a","createdAt":1}))
         .unwrap();
-    paused_q
+    queue
         .edit("beginQueuedEdit", &json!({"messageId":"b","editId":"eb","originalText":"B","clientUserMessageId":"b","createdAt":2}))
         .unwrap();
-    paused_q.pause_with_reason("轮次失败暂停");
-    paused_q
+    let edits =
+        crate::queue_edit::build_queued_edits_snapshot(queue.edit_refs("thread"), "thread", false);
+    assert_eq!(edits.len(), 2);
+    let visible = queue.messages(&[]);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["id"], "c");
+
+    queue.pause_with_reason("轮次失败暂停");
+    queue
         .edit("editQueued", &json!({"editId":"eb","prompt":"B-修改"}))
         .unwrap();
-    paused_q
+    queue
         .edit("cancelQueuedEdit", &json!({"editId":"ea"}))
         .unwrap();
-    assert_eq!(
-        paused_q.messages[0].state, "paused",
-        "撤销 A 须保留原暂停态"
-    );
-    assert_eq!(
-        paused_q.messages[1].state, "queued",
-        "提交的 B 应恢复 queued"
-    );
-    assert_eq!(
-        paused_q.messages[2].state, "paused",
-        "未授权的 C 仍为 paused"
-    );
-
-    // dismissQueuedEdit 对服务端已 missing 的 editId 幂等成功
-    let dismissed = paused_q
+    assert!(!queue.paused);
+    assert_eq!(queue.messages[0].state, "paused");
+    assert_eq!(queue.messages[0].reason, "轮次失败暂停");
+    assert_eq!(queue.messages[1].state, "queued");
+    assert_eq!(queue.messages[2].state, "paused");
+    let restored = queue.messages(&[]);
+    assert_eq!(restored.len(), 3);
+    for (row, (id, text)) in restored
+        .iter()
+        .zip([("a", "A"), ("b", "B-修改"), ("c", "C")])
+    {
+        assert_eq!(row["id"], id);
+        assert_eq!(row["text"], text);
+    }
+    let dismissed = queue
         .edit(
             "dismissQueuedEdit",
             &json!({"editId":"non-existent","confirmed":true}),

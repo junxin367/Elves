@@ -825,7 +825,10 @@ fn audit_invalid_reorder_does_not_change_queue() {
     for id in ["c", "a", "b"] {
         q.enqueue(json!({"clientUserMessageId":id,"prompt":id}), 1);
     }
-    assert!(q.reorder(&["a".into(), "a".into(), "b".into()]).is_err());
+    let err = q
+        .reorder(&["a".into(), "a".into(), "b".into()])
+        .unwrap_err();
+    assert_eq!(err.status_code(), 409);
     assert_eq!(
         q.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["c", "a", "b"]
@@ -857,73 +860,22 @@ fn audit_question_accepts_shared_frontend_response_shape() {
 }
 
 #[test]
-fn queue_supports_enqueue_reorder_edit_and_pause() {
-    let mut q = AntigravityQueue::default();
-    let m1 = q.enqueue(
-        json!({ "prompt": "first", "clientUserMessageId": "m1" }),
-        10,
-    );
-    let m2 = q.enqueue(
-        json!({ "prompt": "second", "clientUserMessageId": "m2" }),
-        20,
-    );
-    assert_eq!(m1.id, "m1");
-    assert_eq!(m2.id, "m2");
-    q.reorder(&["m2".into(), "m1".into()]).unwrap();
-    assert_eq!(q.messages[0].id, "m2");
-    crate::queue_edit::begin_edit(
-        &mut q,
-        "",
-        "m2",
-        "edit-1",
-        &json!({"originalText":"second","clientUserMessageId":"m2","createdAt":20}),
-    )
-    .unwrap();
-    assert_eq!(
-        q.snapshot("thread", "epoch")["queuedMessages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(q.next_ready().unwrap().id, "m1", "取回草稿不能阻塞其他消息");
-    q.reorder(&["m1".into()]).unwrap();
-    crate::queue_edit::commit_edit(&mut q, "", "edit-1", &json!({ "prompt": "second edited" }))
-        .unwrap();
-    assert_eq!(q.messages[0].payload["prompt"], "second edited");
-    assert!(
-        crate::queue_edit::commit_edit(
-            &mut q,
-            "",
-            "edit-1",
-            &json!({"prompt":"second edited","skills":[]})
-        )
-        .is_err(),
-        "完成后的不同输入不得当作同一次提交"
-    );
-    let next = q.next_ready().unwrap();
-    assert_eq!(next.id, "m2");
-    q.mark_sending(&next.id).unwrap();
-    assert!(q.next_ready().is_none());
-    q.confirm_sent(&next.id);
-    q.pause("stopped");
-    assert!(q.next_ready().is_none());
-
-    let mut cq = AntigravityQueue::default();
-    let compact_item = cq.enqueue_compact(json!({ "command": "compact" }), 30);
-    assert!(compact_item.compact);
+fn compact_queue_item_view_uses_compact_action() {
+    let mut queue = AntigravityQueue::default();
+    let compact_item = queue.enqueue_compact(json!({ "command": "compact" }), 30);
     let view = compact_item.view(false);
     assert_eq!(view["action"], "compact");
     assert_eq!(view["text"], "压缩上下文");
-    let err = crate::queue_edit::begin_edit(
-        &mut cq,
-        "",
+    let edit_error = crate::queue_edit::begin_edit(
+        &mut queue,
+        "thread",
         &compact_item.id,
-        "edit-compact",
-        &json!({"originalText":null,"clientUserMessageId":null,"createdAt":30}),
+        "compact-edit",
+        &json!({"originalText":"压缩上下文","createdAt":30}),
     )
     .unwrap_err();
-    assert_eq!(err.status_code(), 400);
+    assert_eq!(edit_error.status_code(), 400);
+    assert_eq!(queue.messages[0].state, "queued");
 }
 
 #[tokio::test]
@@ -1091,6 +1043,23 @@ async fn command_queue_edit_actions_characterization_via_entry() {
         409
     );
 
+    let begun_2 = ag
+        .command(
+            "beginQueuedEdit",
+            &json!({
+                "threadId": tid,
+                "messageId": "qe-2",
+                "editId": "edit-2",
+                "originalText": "待取消草稿",
+                "clientUserMessageId": "qe-2",
+                "createdAt": 200
+            }),
+            &auth,
+        )
+        .await
+        .unwrap();
+    assert_eq!(begun_2["editState"], "editing");
+
     // editQueued：正常提交合并 editState="committed" 与 message 并广播队列变更。
     ag.published_events.lock().unwrap().clear();
     let committed = ag
@@ -1112,23 +1081,16 @@ async fn command_queue_edit_actions_characterization_via_entry() {
             .iter()
             .any(|e| e["method"] == "thread/queue/changed")
     );
+    let snapshot = ag
+        .conversation(tid)
+        .await
+        .unwrap()
+        .remote_queue
+        .snapshot(tid, "epoch");
+    assert_eq!(snapshot["queuedEdits"][0]["editId"], "edit-2");
+    assert_eq!(snapshot["queuedMessages"][0]["id"], "qe-1");
 
     // cancelQueuedEdit + dismissQueuedEdit(confirmed=true)
-    let _ = ag
-        .command(
-            "beginQueuedEdit",
-            &json!({
-                "threadId": tid,
-                "messageId": "qe-2",
-                "editId": "edit-2",
-                "originalText": "待取消草稿",
-                "clientUserMessageId": "qe-2",
-                "createdAt": 200
-            }),
-            &auth,
-        )
-        .await
-        .unwrap();
     let canceled = ag
         .command(
             "cancelQueuedEdit",
@@ -1139,6 +1101,15 @@ async fn command_queue_edit_actions_characterization_via_entry() {
         .unwrap();
     assert_eq!(canceled["ok"], true);
     assert_eq!(canceled["editState"], "canceled");
+    let queue = ag.conversation(tid).await.unwrap().remote_queue;
+    assert_eq!(queue.messages[0].payload["prompt"], "修改后正文");
+    assert_eq!(queue.messages[1].payload["prompt"], "待取消草稿");
+    assert!(
+        queue
+            .messages
+            .iter()
+            .all(|message| message.state == "queued")
+    );
 
     // cancelQueuedEdit 后：缺 confirmed=true 仍报 409；带 confirmed=true 清除返回 editState="missing"。
     let dismiss_unconfirmed = ag

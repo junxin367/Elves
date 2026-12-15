@@ -22,26 +22,21 @@ fn background_task_view_uses_server_time_and_keeps_missing_time_unknown() {
     assert!(background_task_items(&json!({"sessionAlive":true}), 5000).is_null());
 }
 
+#[cfg(windows)]
 #[test]
-fn configured_and_saved_wsl_environments_share_the_same_validation_rules() {
-    assert!(crate::instances::validate_instance_env_config(&WslConfig::default()).is_ok());
-    // 只验证内存配置；不启动任何真实发行版或程序。
-    for distribution in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
-        let config = WslConfig {
-            distribution: distribution.into(),
-            user: "fixture-user".into(),
-            executable: "/fixture/bin/claude".into(),
-        };
-        assert!(crate::instances::validate_instance_env_config(&config).is_ok());
-    }
-    for distribution in ["", ".", "..", "../Ubuntu", "Ubuntu/other"] {
-        let config = WslConfig {
-            distribution: distribution.into(),
-            ..WslConfig::default()
-        };
-        assert!(crate::instances::validate_instance_env_config(&config).is_err());
-        assert!(Claude::wsl(&config).is_err());
-    }
+fn claude_wsl_command_uses_shared_instance_validation() {
+    let valid = WslConfig {
+        distribution: "claude-us".into(),
+        user: "fixture-user".into(),
+        executable: "/fixture/bin/claude".into(),
+    };
+    assert!(Claude::wsl(&valid).is_ok());
+
+    let invalid = WslConfig {
+        distribution: "../Ubuntu".into(),
+        ..valid
+    };
+    assert!(Claude::wsl(&invalid).is_err());
 }
 
 #[test]

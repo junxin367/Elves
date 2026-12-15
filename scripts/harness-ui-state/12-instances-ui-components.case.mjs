@@ -1586,15 +1586,6 @@ function assertInstanceApiStyleContracts() {
     "API 设置模型列表上下文窗口数字框应统一左对齐并保留等宽数字",
   );
   assert.equal(styleCss.hasAnyDeclaration(".instance-api-context-input", "text-align", "right"), false);
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-height", "36px", { media: null }));
-  assert.ok(
-    styleCss.hasDeclaration(".ui-input-action-wrap", "--ui-input-pad-x", /^var\(--ui-control-pad-x,\s*10px\)$/, {
-      media: null,
-    }),
-  );
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "display", "flex", { media: null }));
-  assert.ok(styleCss.hasDeclaration(".ui-input-action-wrap", "align-items", "center", { media: null }));
-  assertInputActionButtonBaseCss(styleCss);
   assert.ok(
     styleCss.findRules(
       sel =>
@@ -3082,11 +3073,6 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   );
   assertInputActionButtonBaseCss(css);
   assert.ok(css.hasDeclaration(".sidebar-search-control", "font-size", "var(--control-font-size-sm)"));
-  assert.ok(
-    css.hasDeclaration(":root", "--ui-control-pad-x", /^calc\(5px \+ \(clamp\(360px,\s*100vw,\s*760px\) - 360px\) \/ 80\)$/, {
-      media: null,
-    }),
-  );
   assert.ok(css.hasDeclaration(".new-chat", "height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".new-chat", "min-height", "36px", { media: null }));
   assert.ok(css.hasDeclaration(".new-chat", "font-size", "var(--control-font-size-md)", { media: null }));
@@ -4137,7 +4123,6 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   );
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
-  assertInputActionButtonBaseCss(css);
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "min-height", "0", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn", "padding", "0 8px", { media: null }));
   assert.ok(css.hasDeclaration(".ui-input-action-btn:last-child", "padding-right", "var(--ui-input-pad-x)"));

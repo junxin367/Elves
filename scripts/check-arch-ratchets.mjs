@@ -2,7 +2,7 @@
  * Elves 架构整改棘轮门禁脚本（ARCH-R00）。
  *
  * 用户与整改执行要求（见 `docs/待跟进/2026-12-11-ARCH-审核整改执行提示词.md` 第 4 节）：
- * 1. 默认执行 `node scripts/check-arch-ratchets.mjs`：逐项输出“当前值 / 基线值 / 结论”，任一项违规以非零码退出；
+ * 1. 默认执行全检；日常 `--quick` 不跑四范围 jscpd，四项规模预算仅报告，提交前及 CI 仍按原基线全检；
  * 2. 传入 `--update`：只允许将基线收紧（改小或移除已清零的白名单项）；只要任一项高于基线或新增未登记项，拒绝写入并报错退出；
  * 3. 首次基线必须取 `git archive <commit>` 干净副本的实测值，并在 `scripts/arch-ratchets.json` 中记录对应提交号；
  * 4. 统计口径零外部 npm 依赖，确保在不含 `node_modules` 的干净副本上也能得到完全一致的结果；
@@ -21,20 +21,9 @@ import {
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
   loadInternalKeyDefinitions,
-  parseInternalKeyDefinitions,
 } from "./arch-ratchets-r14.mjs";
-import { DUPLICATION_SCOPES, parseJscpdScriptArgs, resolveJscpdEntry, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
-import {
-  HEAVY_MOCK_OVERRIDE_MIN_LINES,
-  HEAVY_MOCK_OVERRIDE_MIN_PROPS,
-  TOP10_INLINE_MOCK_MODULES,
-  countHeavyMockOverridesInSource,
-  countInlineMocksInSource,
-  loadModuleRegistryAliases,
-  measureFrontendTestInlineMocks,
-  normalizeInlineMockModuleKey,
-  resolveMockOverrideModuleKey,
-} from "./arch-ratchets-r30.mjs";
+import { DUPLICATION_SCOPES, runDuplicationCheck } from "./arch-ratchets-r23.mjs";
+import { TOP10_INLINE_MOCK_MODULES, measureFrontendTestInlineMocks } from "./arch-ratchets-r30.mjs";
 import { runDuplicateLockCheck } from "./arch-ratchets-r32.mjs";
 
 export {
@@ -547,6 +536,72 @@ export function filterRustCfgTestTokens(tokens) {
 
 export function stripRustProductionTokens(source) {
   return filterRustCfgTestTokens(tokenizeRust(source));
+}
+
+// 嵌入的 Python 正文只能走 stdin。沿用 Rust 分词结果，注释、字符串正文和测试代码不参与匹配。
+function collectPythonTransport(tokens, file, missing, violations) {
+  const text = i => tokens[i]?.text;
+  const blocks = [new Set()];
+  const calls = [];
+  let pythonDepth = 0;
+  let statements = 0;
+  const trusted = (start, delimiters) => {
+    if (text(start) === "&") start++;
+    let i = start;
+    while (tokens[i]?.kind === "ident" && text(i + 1) === "::") i += 2;
+    if (text(i) === "build_stdin_bootstrap" && text(i + 1) === "(") {
+      return delimiters.includes(text(findMatchingToken(tokens, i + 1, "(", ")") + 1));
+    }
+    if (/^[A-Z0-9_]*SCRIPT[A-Z0-9_]*$/.test(text(i)) && text(i + 1) === "." && text(i + 2) === "bootstrap" && text(i + 3) === "(" && text(i + 4) === ")") {
+      return delimiters.includes(text(i + 5));
+    }
+    return i === start && blocks.at(-1).has(text(i)) && delimiters.includes(text(i + 1));
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const { text: word, kind, value, line } = tokens[i];
+    if (word === "{") blocks.push(new Set(blocks.at(-1)));
+    if (word === "}") {
+      blocks.pop();
+      if (pythonDepth > blocks.length) pythonDepth = 0;
+    }
+    if (word === ";" || word === "{" || word === "}") {
+      if (word === ";") statements++;
+      calls.length = 0;
+    }
+    if (word === "let") {
+      const name = i + (text(i + 1) === "mut" ? 2 : 1);
+      const bindings = blocks.at(-1);
+      bindings.delete(text(name));
+      if (name === i + 1 && text(name + 1) === "=" && trusted(name + 2, [";"])) bindings.add(text(name));
+    }
+    if (word === "(") {
+      calls.push(
+        (text(i - 3) === "CachedScript" && text(i - 2) === "::" && text(i - 1) === "new") ||
+          ["encode_script_header", "encode_script_and_stdin_payload"].includes(text(i - 1)),
+      );
+    }
+    if (word === ")") calls.pop();
+    if (word === "include_str" && text(i + 1) === "!" && text(i + 2) === "(") {
+      const path = tokens[i + 3]?.value;
+      if (path?.endsWith(".py")) {
+        missing.delete(posix.basename(path.replaceAll("\\", "/")));
+        if (!calls.includes(true)) violations.push(`${file}:${line} ${path} 未通过 stdin 传输`);
+      }
+    }
+    if (kind !== "string") continue;
+    if (/(?:^|[/\\])python(?:3(?:\.\d+)?)?(?:\.exe)?$/i.test(value.trim())) {
+      pythonDepth = blocks.length;
+      statements = 0;
+    }
+    // 允许解释器与 -c 之间夹有环境变量设置，但不能越过所在代码块或六条语句。
+    if (value !== "-c" || !pythonDepth || statements > 6 || !["(", "[", ","].includes(text(i - 1))) continue;
+    let arg;
+    if (text(i + 1) === ",") arg = i + 2;
+    else if (text(i + 1) === ")" && text(i + 2) === "." && text(i + 3) === "arg" && text(i + 4) === "(") arg = i + 5;
+    else continue;
+    if (!trusted(arg, [",", "]", ")"])) violations.push(`${file}:${line} python -c 只能传入 wsl_python 引导表达式`);
+    pythonDepth = 0;
+  }
 }
 
 // ============================================================================
@@ -1984,10 +2039,15 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const mutUnwrapHits = [];
   const errorSubstringHits = [];
   const elvesDataOpenHits = [];
+  const missingScripts = new Set(options.requiredStdinScripts);
+  const pythonViolations = [];
 
   for (const file of rustFiles) {
     const raw = readFileSync(file.absPath, "utf8");
     const tokens = stripRustProductionTokens(raw);
+    if (file.relPath.startsWith("crates/elves-harness/src/") && /include_str|python/i.test(raw)) {
+      collectPythonTransport(tokens, file.relPath, missingScripts, pythonViolations);
+    }
 
     for (const fn of measureRustFunctions(tokens)) {
       if (fn.lines >= 300) {
@@ -2108,6 +2168,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   return {
     rustfmt,
     frontendFormat,
+    wslPythonStdin: [...pythonViolations, ...Array.from(missingScripts, name => `未找到 ${name} 的嵌入引用`)],
     rustFunctionsGte500: {
       count: functionsGte500.length,
       functions: functionsGte500,
@@ -2180,7 +2241,17 @@ function failureLockMetric(toolError) {
   return { ok: false, toolError, violations: [], ruleTests: { ok: false, summary: "" } };
 }
 
-export function evaluateArchRatchets(metrics, baselineDoc) {
+// 三种写法合并报告，六个上限仍独立检查和收紧，防止一项下降掩盖另一项回升。
+const MOCK_LIMITS = [
+  ["内联", "total", "maxTotal", "byFile"],
+  ["内联前十", "top10Total", "maxTop10Total", "byFile"],
+  ["mockModules", "heavyOverrideTotal", "maxHeavyOverrideTotal", "heavyOverrideByFile"],
+  ["mockModules 前十", "heavyOverrideTop10Total", "maxHeavyOverrideTop10Total", "heavyOverrideByFile"],
+  ["moduleLoader", "loaderHeavyOverrideTotal", "maxLoaderHeavyOverrideTotal", "loaderHeavyOverrideByFile"],
+  ["moduleLoader 前十", "loaderHeavyOverrideTop10Total", "maxLoaderHeavyOverrideTop10Total", "loaderHeavyOverrideByFile"],
+];
+
+export function evaluateArchRatchets(metrics, baselineDoc, { quick = false } = {}) {
   const b = baselineDoc?.metrics;
   if (!b || typeof b !== "object") {
     throw new Error("基线文件格式无效：缺少顶层 metrics 对象");
@@ -2188,13 +2259,29 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
 
   const items = [];
   const violations = [];
+  const observations = [];
 
   const pushItem = (id, label, currentDisplay, baselineDisplay, ok, conclusion, details = []) => {
+    // 快检只把四项存量规模改为观察值。资源丢失或标记解析失败仍须拦截。
+    if (
+      quick &&
+      ["rustFunctionsGte300", "frontendExportLet", "cssImportant", "modulepreload"].includes(id) &&
+      !(id === "modulepreload" && metrics.modulepreload.error)
+    ) {
+      observations.push({ id, label, current: currentDisplay, baseline: baselineDisplay, exceeds: !ok });
+      return;
+    }
     items.push({ id, label, current: currentDisplay, baseline: baselineDisplay, ok, conclusion, details });
     if (!ok) {
       violations.push({ id, label, conclusion, details });
     }
   };
+
+  if (b.wslPythonStdin) {
+    const issues = metrics.wslPythonStdin ?? ["未采集 Python 传输检查"];
+    const ok = issues.length === 0;
+    pushItem("wslPythonStdin", "Harness 嵌入 Python 与 stdin 传输", `${issues.length} 处违规`, "0 处违规", ok, ok ? "通过" : "违规", issues);
+  }
 
   // 1) cargo fmt
   {
@@ -2506,7 +2593,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
   }
 
   // 19) ARCH-R23: jscpd 四范围重复行数（各自设基线，只降不升）
-  if (b.duplicatedLines) {
+  if (b.duplicatedLines && !quick) {
     const maxByScope = b.duplicatedLines.maxByScope || {};
     const dup = metrics.duplicatedLines || { ok: false, toolError: "未采集 duplicatedLines 指标", byScope: {} };
     for (const scope of DUPLICATION_SCOPES) {
@@ -2575,101 +2662,45 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     }
   }
 
-  // 21) ARCH-R30: 前端测试内联模拟数（只降不升）
+  // ARCH-R30 / R39：共用一次 AST 扫描与报告。
   if (b.frontendTestInlineMocks) {
     const bm = b.frontendTestInlineMocks;
     const cur = metrics.frontendTestInlineMocks;
     const details = [];
-    if (!cur || !cur.ok) {
+    const limits = MOCK_LIMITS.filter(([, , cap]) => typeof bm[cap] === "number");
+    if (!cur?.ok) {
       details.push(cur?.toolError || "前端测试内联模拟数统计未执行");
     } else {
-      if (typeof bm.maxTotal === "number" && cur.total > bm.maxTotal) {
-        details.push(`内联模拟总数超基线：${cur.total} > ${bm.maxTotal}`);
-      }
-      if (typeof bm.maxTop10Total === "number" && cur.top10Total > bm.maxTop10Total) {
-        details.push(`前 10 高频模块内联模拟合计超基线：${cur.top10Total} > ${bm.maxTop10Total}`);
-      }
-      if (details.length > 0) {
-        const topFiles = Object.entries(cur.byFile || {})
-          .sort((a, c) => c[1] - a[1] || compareAscii(a[0], c[0]))
+      const failedGroups = new Set();
+      for (const [label, key, cap, byFile] of limits) {
+        if (Number.isFinite(cur[key]) && cur[key] <= bm[cap]) continue;
+        details.push(`${label} 数量异常或超基线：${cur[key] ?? "缺失"}（上限 ${bm[cap]}）`);
+        if (failedGroups.has(byFile)) continue;
+        failedGroups.add(byFile);
+        const topFiles = Object.entries(cur[byFile] || {})
+          .sort(([a, x], [b, y]) => y - x || compareAscii(a, b))
           .slice(0, 8)
           .map(([f, n]) => `${f}=${n}`);
         if (topFiles.length > 0) details.push(`主要文件：${topFiles.join(", ")}`);
       }
     }
     const ok = details.length === 0;
-    const top10Label = typeof bm.maxTop10Total === "number" ? `（前 10 模块 ${cur?.top10Total ?? "?"} 处）` : "";
-    const top10Base = typeof bm.maxTop10Total === "number" ? `（前 10 模块 ≤ ${bm.maxTop10Total} 处）` : "";
     pushItem(
       "frontendTestInlineMocks",
-      "前端测试内联模拟数",
-      cur?.ok ? `${cur.total} 处${top10Label}` : "执行异常",
-      `≤ ${bm.maxTotal} 处${top10Base}`,
+      "前端测试模拟与重度覆盖",
+      cur?.ok ? limits.map(([label, key]) => `${label} ${cur[key] ?? "?"}`).join(" / ") : "执行异常",
+      limits.map(([, , cap]) => `≤ ${bm[cap]}`).join(" / "),
       ok,
-      ok ? "通过" : "违规（前端测试内联模拟数上升或解析器异常）",
+      ok ? "通过" : "违规（模拟数上升或解析器异常）",
       details,
     );
-    const pushHeavyOverrideRatchet = ({ id, label, totalKey, top10Key, byFileKey, maxTotalKey, maxTop10Key, scopeName }) => {
-      if (typeof bm[maxTotalKey] !== "number" && typeof bm[maxTop10Key] !== "number") return;
-      const heavyDetails = [];
-      if (!cur || !cur.ok) {
-        heavyDetails.push(cur?.toolError || `${label}统计未执行`);
-      } else {
-        if (typeof bm[maxTotalKey] === "number" && cur[totalKey] > bm[maxTotalKey]) {
-          heavyDetails.push(`${scopeName} 重度单模块覆盖总数超基线：${cur[totalKey]} > ${bm[maxTotalKey]}`);
-        }
-        if (typeof bm[maxTop10Key] === "number" && cur[top10Key] > bm[maxTop10Key]) {
-          heavyDetails.push(`前 10 高频模块重度覆盖合计超基线：${cur[top10Key]} > ${bm[maxTop10Key]}`);
-        }
-        if (heavyDetails.length > 0) {
-          const topHeavyFiles = Object.entries(cur[byFileKey] || {})
-            .sort((a, c) => c[1] - a[1] || compareAscii(a[0], c[0]))
-            .slice(0, 8)
-            .map(([f, n]) => `${f}=${n}`);
-          if (topHeavyFiles.length > 0) heavyDetails.push(`主要文件：${topHeavyFiles.join(", ")}`);
-        }
-      }
-      const heavyOk = heavyDetails.length === 0;
-      const heavyTop10Label = typeof bm[maxTop10Key] === "number" ? `（前 10 模块 ${cur?.[top10Key] ?? "?"} 处）` : "";
-      const heavyTop10Base = typeof bm[maxTop10Key] === "number" ? `（前 10 模块 ≤ ${bm[maxTop10Key]} 处）` : "";
-      const heavyBase = typeof bm[maxTotalKey] === "number" ? `≤ ${bm[maxTotalKey]} 处${heavyTop10Base}` : `未设上限${heavyTop10Base}`;
-      pushItem(
-        id,
-        label,
-        cur?.ok ? `${cur[totalKey]} 处${heavyTop10Label}` : "执行异常",
-        heavyBase,
-        heavyOk,
-        heavyOk ? "通过" : `违规（${scopeName} 重度单模块覆盖数上升或解析器异常）`,
-        heavyDetails,
-      );
-    };
-    // ARCH-R39 S2-2: mockModules(..., overrides) 与 moduleLoader(...) 派生调用重度单模块覆盖监控（>=8 行或 >=4 属性，各自只降不升）
-    pushHeavyOverrideRatchet({
-      id: "frontendTestInlineMocks:heavyOverrides",
-      label: "前端测试 mockModules 重度覆盖数",
-      totalKey: "heavyOverrideTotal",
-      top10Key: "heavyOverrideTop10Total",
-      byFileKey: "heavyOverrideByFile",
-      maxTotalKey: "maxHeavyOverrideTotal",
-      maxTop10Key: "maxHeavyOverrideTop10Total",
-      scopeName: "mockModules",
-    });
-    pushHeavyOverrideRatchet({
-      id: "frontendTestInlineMocks:loaderHeavyOverrides",
-      label: "前端测试 moduleLoader 派生重度覆盖数",
-      totalKey: "loaderHeavyOverrideTotal",
-      top10Key: "loaderHeavyOverrideTop10Total",
-      byFileKey: "loaderHeavyOverrideByFile",
-      maxTotalKey: "maxLoaderHeavyOverrideTotal",
-      maxTop10Key: "maxLoaderHeavyOverrideTop10Total",
-      scopeName: "moduleLoader 派生",
-    });
   }
 
   return {
     ok: violations.length === 0,
     items,
     violations,
+    ...(quick && { quick, observations, skipped: b.duplicatedLines ? ["duplicatedLines"] : [] }),
   };
 }
 
@@ -2812,48 +2843,12 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
 
   // 20) ARCH-R30: 前端测试内联模拟数（严格单调收紧）
   if (prev.frontendTestInlineMocks && metrics.frontendTestInlineMocks?.ok) {
-    if (typeof prev.frontendTestInlineMocks.maxTotal === "number" && metrics.frontendTestInlineMocks.total < prev.frontendTestInlineMocks.maxTotal) {
-      nextMetrics.frontendTestInlineMocks.maxTotal = metrics.frontendTestInlineMocks.total;
-      changed = true;
-    }
-    if (
-      typeof prev.frontendTestInlineMocks.maxTop10Total === "number" &&
-      metrics.frontendTestInlineMocks.top10Total < prev.frontendTestInlineMocks.maxTop10Total
-    ) {
-      nextMetrics.frontendTestInlineMocks.maxTop10Total = metrics.frontendTestInlineMocks.top10Total;
-      changed = true;
-    }
-    if (
-      typeof prev.frontendTestInlineMocks.maxHeavyOverrideTotal === "number" &&
-      typeof metrics.frontendTestInlineMocks.heavyOverrideTotal === "number" &&
-      metrics.frontendTestInlineMocks.heavyOverrideTotal < prev.frontendTestInlineMocks.maxHeavyOverrideTotal
-    ) {
-      nextMetrics.frontendTestInlineMocks.maxHeavyOverrideTotal = metrics.frontendTestInlineMocks.heavyOverrideTotal;
-      changed = true;
-    }
-    if (
-      typeof prev.frontendTestInlineMocks.maxHeavyOverrideTop10Total === "number" &&
-      typeof metrics.frontendTestInlineMocks.heavyOverrideTop10Total === "number" &&
-      metrics.frontendTestInlineMocks.heavyOverrideTop10Total < prev.frontendTestInlineMocks.maxHeavyOverrideTop10Total
-    ) {
-      nextMetrics.frontendTestInlineMocks.maxHeavyOverrideTop10Total = metrics.frontendTestInlineMocks.heavyOverrideTop10Total;
-      changed = true;
-    }
-    if (
-      typeof prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal === "number" &&
-      typeof metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal === "number" &&
-      metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal < prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal
-    ) {
-      nextMetrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTotal = metrics.frontendTestInlineMocks.loaderHeavyOverrideTotal;
-      changed = true;
-    }
-    if (
-      typeof prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total === "number" &&
-      typeof metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total === "number" &&
-      metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total < prev.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total
-    ) {
-      nextMetrics.frontendTestInlineMocks.maxLoaderHeavyOverrideTop10Total = metrics.frontendTestInlineMocks.loaderHeavyOverrideTop10Total;
-      changed = true;
+    for (const [, key, cap] of MOCK_LIMITS) {
+      const value = metrics.frontendTestInlineMocks[key];
+      if (typeof prev.frontendTestInlineMocks[cap] === "number" && value < prev.frontendTestInlineMocks[cap]) {
+        nextMetrics.frontendTestInlineMocks[cap] = value;
+        changed = true;
+      }
     }
   }
 
@@ -2877,6 +2872,12 @@ export function formatRatchetReport(evaluation, baselineDoc) {
   const lines = [];
   const commit = baselineDoc?.baselineCommit || "unknown";
   lines.push(`Elves 架构棘轮门禁校验（基线提交：${commit}）`);
+  if (evaluation.quick) {
+    lines.push("日常快检：不运行 jscpd；提交前与 CI 必须执行不带 --quick 的全检。");
+    for (const item of evaluation.observations) {
+      lines.push(`[巡检${item.exceeds ? "超线" : ""}] ${item.label} | 当前值: ${item.current} | 全检基线: ${item.baseline}`);
+    }
+  }
   lines.push("--------------------------------------------------------------------------------");
   for (const item of evaluation.items) {
     const tag = item.ok ? "通过" : "违规";
@@ -2901,6 +2902,7 @@ export function formatRatchetReport(evaluation, baselineDoc) {
 function parseCliArgs(argv) {
   const opts = {
     update: false,
+    quick: false,
     json: false,
     root: resolve(import.meta.dirname, ".."),
     baseline: null,
@@ -2909,6 +2911,7 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--update") opts.update = true;
+    else if (arg === "--quick") opts.quick = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--root" && argv[i + 1]) opts.root = resolve(argv[++i]);
     else if (arg === "--baseline" && argv[i + 1]) opts.baseline = resolve(argv[++i]);
@@ -2917,6 +2920,7 @@ function parseCliArgs(argv) {
       throw new Error(`不支持的参数：${arg}`);
     }
   }
+  if (opts.update && opts.quick) throw new Error("--update 只能在全检时执行，不能与 --quick 同用");
   if (!opts.baseline) {
     opts.baseline = join(opts.root, DEFAULT_BASELINE_REL_PATH);
   }
@@ -2943,7 +2947,8 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
       : Boolean(baselineDoc?.metrics?.frontendTestInlineMocks) || typeof options.inlineMockRunner === "function";
   const metrics = collectArchRatchetMetrics(cli.root, {
     ...options,
-    collectDuplication,
+    collectDuplication: !cli.quick && collectDuplication,
+    requiredStdinScripts: baselineDoc.metrics?.wslPythonStdin?.requiredScripts,
     collectDuplicateLock,
     collectInlineMocks,
     top10Modules: baselineDoc?.metrics?.frontendTestInlineMocks?.top10Modules || TOP10_INLINE_MOCK_MODULES,
@@ -2976,7 +2981,7 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
     return 0;
   }
 
-  const evaluation = evaluateArchRatchets(metrics, baselineDoc);
+  const evaluation = evaluateArchRatchets(metrics, baselineDoc, { quick: cli.quick });
   if (cli.json) {
     console.log(JSON.stringify({ ok: evaluation.ok, evaluation }, null, 2));
   } else {

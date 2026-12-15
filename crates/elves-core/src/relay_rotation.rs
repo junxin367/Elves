@@ -549,16 +549,8 @@ mod tests {
             "a"
         );
 
-        let updated_members = BackendSettings {
-            relay_profiles: vec![
-                make_relay("a", true),
-                make_relay("b", true),
-                make_relay("c", true),
-            ],
-            aggregate_relay_profiles: vec![make_aggregate(vec!["a", "b"])],
-            active_aggregate_relay_id: "agg-1".to_string(),
-            ..BackendSettings::default()
-        };
+        let mut updated_members = initial_settings.clone();
+        updated_members.aggregate_relay_profiles = vec![make_aggregate(vec!["a", "b"])];
 
         // 差异 1：仅 id/strategy 变化重建（select_for_request 语义）保留 request_index=1 -> 选中 "b"。
         let kept = registry

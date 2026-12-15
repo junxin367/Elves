@@ -1346,57 +1346,31 @@ fn query_history_page_returns_snapshot_turns_turn_ids_and_latest_plan() {
 }
 
 #[test]
-fn r02_phase_b_load_session_turns_hydrated_roundtrips_deferred_outputs() {
-    let store = SessionStore::open_in_memory().expect("打开内存库失败");
-    let sid = "sess-r02-hydrate-roundtrip";
-    assert_eq!(
-        store
-            .load_session_turns_hydrated(sid)
-            .expect("查询缺失会话失败"),
-        None,
-        "未导入的会话应返回 None 以允许调用方惰性导入旧 JSON"
-    );
-
-    let big_cmd = format!("HYDRATE-CMD\n{}", "line-".repeat(1200));
+fn r02_phase_b_wal_crash_recovery_preserves_hydrated_turns_after_aborted_write() {
+    let dir = tempdir().expect("创建临时目录失败");
+    let db_path = dir.path().join("r02-crash-recovery.db");
+    let sid = "sess-r02-crash";
+    let big_0 = "A".repeat(8192);
+    let big_1 = "B".repeat(8192);
     let big_diff = format!("@@ -1 +1 @@\n{}", "+added\n".repeat(900));
-    let mut t0 = make_turn("h-0", "第一轮", &big_cmd);
+    let mut t0 = make_turn("c-0", "已提交第一轮", &big_0);
     t0["items"].as_array_mut().unwrap().push(json!({
         "id": "fc-0",
         "type": "fileChange",
         "status": "completed",
         "changes": [{ "path": "src/main.rs", "diff": big_diff }]
     }));
-    let t1 = make_turn("h-1", "第二轮", "short-output");
-
-    store
-        .upsert_session_meta(&make_meta(sid, None))
-        .expect("写元数据失败");
-    store
-        .upsert_turn(sid, 0, &t0, 1_700_000_000_000)
-        .expect("写轮 0 失败");
-    store
-        .upsert_turn(sid, 1, &t1, 1_700_000_001_000)
-        .expect("写轮 1 失败");
-
-    let restored = store
-        .load_session_turns_hydrated(sid)
-        .expect("完整补水加载失败")
-        .expect("应命中已入库会话");
-    assert_eq!(restored, vec![t0, t1]);
-}
-
-#[test]
-fn r02_phase_b_wal_crash_recovery_preserves_committed_turns_after_aborted_write() {
-    let dir = tempdir().expect("创建临时目录失败");
-    let db_path = dir.path().join("r02-crash-recovery.db");
-    let sid = "sess-r02-crash";
-    let big_0 = "A".repeat(8192);
-    let big_1 = "B".repeat(8192);
-    let t0 = make_turn("c-0", "已提交第一轮", &big_0);
     let t1 = make_turn("c-1", "已提交第二轮", &big_1);
 
     {
         let store = SessionStore::open(&db_path).expect("打开写库失败");
+        assert_eq!(
+            store
+                .load_session_turns_hydrated(sid)
+                .expect("查询缺失会话失败"),
+            None,
+            "未导入的会话应返回 None 以允许调用方惰性导入旧 JSON"
+        );
         // 禁用自动 checkpoint，模拟进程在写入 WAL 后尚未 checkpoint 即崩溃的真实场景。
         store
             .connection()

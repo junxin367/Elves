@@ -42,18 +42,34 @@ fn bounded_capture_retains_response_head_and_tail() {
 }
 
 #[test]
-fn extracts_reasoning_tokens_from_responses_usage() {
-    let body = br#"{
+fn extracts_reported_reasoning_tokens_from_supported_usage_shapes() {
+    let bodies: &[&[u8]] = &[
+        br#"{
             "id": "resp_1",
             "usage": {
                 "output_tokens": 760,
-                "output_tokens_details": {
-                    "reasoning_tokens": 516
-                }
+                "output_tokens_details": { "reasoning_tokens": 516 }
             }
-        }"#;
-
-    assert_eq!(extract_reasoning_tokens_from_response_body(body), Some(516));
+        }"#,
+        br#"{
+            "id": "chatcmpl_1",
+            "usage": {
+                "completion_tokens": 760,
+                "completion_tokens_details": { "reasoning_tokens": 516 }
+            }
+        }"#,
+        br#"{
+            "id": "msg_1",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 760,
+                "output_tokens_details": { "thinking_tokens": 516 }
+            }
+        }"#,
+    ];
+    for body in bodies {
+        assert_eq!(extract_reasoning_tokens_from_response_body(body), Some(516));
+    }
 }
 
 #[test]
@@ -71,21 +87,6 @@ fn extracts_anthropic_output_config_effort_from_request_metadata() {
         metadata.reasoning_source.as_deref(),
         Some("output_config.effort")
     );
-}
-
-#[test]
-fn extracts_reasoning_tokens_from_chat_completions_usage() {
-    let body = br#"{
-            "id": "chatcmpl_1",
-            "usage": {
-                "completion_tokens": 760,
-                "completion_tokens_details": {
-                    "reasoning_tokens": 516
-                }
-            }
-        }"#;
-
-    assert_eq!(extract_reasoning_tokens_from_response_body(body), Some(516));
 }
 
 #[test]
@@ -174,22 +175,6 @@ fn extracts_output_tokens_from_websocket_json_lines() {
         super::extract_output_tokens_from_response_body(no_usage.as_bytes()),
         None
     );
-}
-
-#[test]
-fn extracts_thinking_tokens_from_anthropic_usage() {
-    let body = br#"{
-            "id": "msg_1",
-            "usage": {
-                "input_tokens": 10,
-                "output_tokens": 760,
-                "output_tokens_details": {
-                    "thinking_tokens": 516
-                }
-            }
-        }"#;
-
-    assert_eq!(extract_reasoning_tokens_from_response_body(body), Some(516));
 }
 
 #[test]

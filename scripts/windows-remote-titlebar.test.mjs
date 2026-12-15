@@ -450,10 +450,8 @@ test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无
   ]);
   assert.match(desktop, /\.inner_size\(512\.0,\s*288\.0\)/);
   assert.match(desktop, /append_pair\("theme",\s*if dark \{ "dark" \} else \{ "light" \}\)/);
-  assert.match(desktop, /fn sync_about_theme\([\s\S]*?apply_native_titlebar_dark_mode\(window,\s*dark\);/);
-  assert.match(desktop, /fn apply_native_titlebar_dark_mode\(/);
   const desktopCode = desktop.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, match => (match.startsWith('"') ? match : ""));
-  assert.doesNotMatch(desktopCode, /\bwindow\.set_theme\(/, "禁止调用 window.set_theme 污染主窗口共享 WebView2 Profile");
+  assert.match(desktopCode, /fn apply_about_window_state\([^{}]*\)\s*\{[^{}]*apply_native_titlebar_dark_mode\(window,\s*dark\);/);
   assert.match(desktop, /builder = builder\.with_environment\(environment\.0\);/, "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树");
   assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
   assert.match(

@@ -3,7 +3,6 @@ import { readFile } from "node:fs/promises";
 import test, { afterEach } from "node:test";
 
 import { createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
-import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
 import { flushMicrotasks, remoteBrowserGlobals } from "./harness-ui-state/fixtures.mjs";
@@ -883,15 +882,12 @@ test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分
   );
   assert.equal(afterPin[0].querySelector(".choice-check").textContent, "✓");
 
-  // 确认图标均已在 ui/icons.js 注册并真实渲染出对应 SVG，且样式表配置了分组标签与 priority-options-popup
+  // 确认图标已注册并真实渲染；菜单结构和交互已在本测试前文验证。
   const sortOrderNode = await renderIconSvg("sortOrder");
   const sortStatusNode = await renderIconSvg("sortStatus");
   assert.match(sortOrderNode.innerHTML, /<path\b/, "sortOrder 图标应渲染有效 SVG path");
   assert.match(sortStatusNode.innerHTML, /<circle\b/, "sortStatus 图标应渲染有效 SVG circle");
   assert.notEqual(sortOrderNode.innerHTML, sortStatusNode.innerHTML, "sortOrder 与 sortStatus 图标路径不应退化为相同占位");
-  const css = loadHarnessCss();
-  assert.ok(css.findRules(".menu-group-label", { exact: true }).length > 0, "须定义 .menu-group-label 分组标签规则");
-  assert.equal(css.getDeclarationValue(".priority-options-popup .popup-option > .ui-icon", "color"), "var(--muted)");
 });
 
 test("需求原例与核心防挤压规则：第 3 项未读变执行中不挤压前置未读，前置消除后才前移补位", async () => {

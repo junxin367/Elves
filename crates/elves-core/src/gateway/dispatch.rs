@@ -1856,6 +1856,24 @@ mod collect_stream_tests {
             codec_ctx: ProtocolCodecContext::default(),
             has_more_protocols_on_member: false,
         };
+        let make_state = || DispatchState {
+            audit: ProxyRequestAudit::default(),
+            cached_ir: None,
+            fallback_count: 0,
+            last_failure: None,
+            dispatch_track: None,
+        };
+        let make_response = |body: &'static str, content_type: &str| HttpSuccessResponse {
+            resp: reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(body)
+                    .unwrap(),
+            ),
+            status: 200,
+            content_type: content_type.into(),
+            headers: Vec::new(),
+        };
 
         // 1. 空响应/HTML 拦截文案差异
         for (always_collect, label, html_msg, body) in [
@@ -1873,30 +1891,13 @@ mod collect_stream_tests {
             ),
         ] {
             let mut ctx = make_ctx(Duration::from_secs(1));
-            let mut state = DispatchState {
-                audit: ProxyRequestAudit::default(),
-                cached_ir: None,
-                fallback_count: 0,
-                last_failure: None,
-                dispatch_track: None,
-            };
-            let resp = reqwest::Response::from(
-                axum::http::Response::builder()
-                    .status(200)
-                    .body(body)
-                    .unwrap(),
-            );
+            let mut state = make_state();
             let disp = gateway
                 .handle_buffered_http_response(
                     &mut ctx,
                     &target,
                     &mut state,
-                    HttpSuccessResponse {
-                        resp,
-                        status: 200,
-                        content_type: "application/json".into(),
-                        headers: Vec::new(),
-                    },
+                    make_response(body, "application/json"),
                     BufferedHttpResponseSpec {
                         read_label: label,
                         invalid_html_message: html_msg,
@@ -1936,30 +1937,13 @@ mod collect_stream_tests {
             ),
         ] {
             let mut ctx = make_ctx(Duration::from_secs(1));
-            let mut state = DispatchState {
-                audit: ProxyRequestAudit::default(),
-                cached_ir: None,
-                fallback_count: 0,
-                last_failure: None,
-                dispatch_track: None,
-            };
-            let resp = reqwest::Response::from(
-                axum::http::Response::builder()
-                    .status(200)
-                    .body(body)
-                    .unwrap(),
-            );
+            let mut state = make_state();
             let disp = gateway
                 .handle_buffered_http_response(
                     &mut ctx,
                     &target,
                     &mut state,
-                    HttpSuccessResponse {
-                        resp,
-                        status: 200,
-                        content_type: content_type.into(),
-                        headers: Vec::new(),
-                    },
+                    make_response(body, content_type),
                     BufferedHttpResponseSpec {
                         read_label: if always_collect {
                             "流式响应"

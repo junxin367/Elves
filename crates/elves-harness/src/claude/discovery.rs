@@ -1203,27 +1203,6 @@ impl Claude {
         }
     }
 
-    /// 仅测试用：返回不拆离 `deferOutput` 的内联全量历史投影，供 SQLite 补水逐字段等价断言对照。
-    #[cfg(test)]
-    pub(crate) async fn history_inline_for_test(&self, payload: &Value) -> anyhow::Result<Value> {
-        let id = payload["threadId"]
-            .as_str()
-            .context("缺少 Claude 会话 ID")?;
-        let c = self.conversation(id).await?;
-        self.history_from_memory_turns(&c, id, payload, false)
-    }
-
-    #[cfg(test)]
-    fn history_from_memory_turns(
-        &self,
-        c: &Conversation,
-        id: &str,
-        payload: &Value,
-        defer_outputs: bool,
-    ) -> anyhow::Result<Value> {
-        self.history_from_turns_slice(c, id, &c.turns, payload, defer_outputs)
-    }
-
     fn history_from_turns_slice<T: std::borrow::Borrow<Value>>(
         &self,
         c: &Conversation,

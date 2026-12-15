@@ -101,7 +101,8 @@ jscpd 查不到改名与重构后的重复，所以“jscpd 通过”不能证�
 
 | 场景 | 命令 | 说明 |
 | --- | --- | --- |
-| 提交前 | `node scripts/check-arch-ratchets.mjs` | 含 jscpd 四范围与 ast-grep 锁定规则 |
+| 日常改动自查 | `node scripts/check-arch-ratchets.mjs --quick` | 不运行 jscpd；≥300 行函数、export let、CSS !important、预加载规模只报告。快检不能更新基线或代替全检 |
+| 提交前、CI、更新基线前 | `node scripts/check-arch-ratchets.mjs` | 含 jscpd 四范围、ast-grep 锁定规则和全部规模上限，违规必须修复 |
 | 只查锁定规则 | `npm --prefix apps/elves-management run dup:lock` | 秒级 |
 | 新增了函数或组件，要确认没有同职责实现 | `node scripts/dup-tools.mjs slopo agent-review --config-version=1` | 自动启动本机向量服务；只对改动单元算向量；可加 `--base=<提交>` |
 | 排合并先后 | `node scripts/dup-tools.mjs cochange --cross-backend` | 约 10 秒；输出 `temp/dup-tools/`，用完删除 |

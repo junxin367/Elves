@@ -1906,92 +1906,74 @@ async fn try_save_compaction_preference_validates_and_persists_all_keys() {
         ]
     });
 
-    // 1. 错误场景表驱动校验（非 general、多字段、非法值、缺目录、未知模型）
-    let error_cases = [
+    let save = async |section: &str, payload: &Value, models: Option<&Value>| {
+        let (_, rev) = preferences(directory.path()).unwrap();
+        try_save_compaction_preference(
+            directory.path(),
+            instance,
+            section,
+            payload.as_object().unwrap(),
+            models,
+            &rev,
+            &authorization,
+        )
+        .await
+    };
+
+    // 三种设置都只能在 general 单独提交。
+    for (key, value, message) in [
         (
-            "models",
-            json!({"compactionModelEnabled": true}),
-            Some(&catalog),
-            400_u16,
+            "compactionModelEnabled",
+            json!(true),
             "手动压缩模型开关需要单独保存",
         ),
         (
-            "general",
-            json!({"compactionModelEnabled": true, "other": 1}),
-            Some(&catalog),
-            400,
-            "手动压缩模型开关需要单独保存",
+            "compactionModel",
+            json!("gpt-6.1-sol"),
+            "手动压缩模型需要单独保存",
         ),
         (
-            "general",
+            "compactionModelMode",
+            json!("cache_expired"),
+            "手动压缩模型策略需要单独保存",
+        ),
+    ] {
+        for (section, payload) in [
+            ("models", json!({key: value})),
+            ("general", json!({key: value, "other": 1})),
+        ] {
+            let err = save(section, &payload, Some(&catalog)).await.unwrap_err();
+            assert_eq!(err.status_code(), 400, "payload={payload}");
+            assert!(err.message.contains(message), "{}", err.message);
+        }
+    }
+    for (payload, cat, status, expected_msg) in [
+        (
             json!({"compactionModelEnabled": "yes"}),
             Some(&catalog),
             400,
             "手动压缩模型开关必须为布尔值",
         ),
         (
-            "models",
-            json!({"compactionModel": "gpt-6.1-sol"}),
-            Some(&catalog),
-            400,
-            "手动压缩模型需要单独保存",
-        ),
-        (
-            "general",
-            json!({"compactionModel": "gpt-6.1-sol", "other": 1}),
-            Some(&catalog),
-            400,
-            "手动压缩模型需要单独保存",
-        ),
-        (
-            "general",
             json!({"compactionModel": "gpt-6.1-sol"}),
             None,
             409,
             "尚未取得当前实例的模型目录",
         ),
         (
-            "general",
             json!({"compactionModel": "unknown-model"}),
             Some(&catalog),
             400,
             "不在当前实例的模型目录中",
         ),
         (
-            "models",
-            json!({"compactionModelMode": "cache_expired"}),
-            Some(&catalog),
-            400,
-            "手动压缩模型策略需要单独保存",
-        ),
-        (
-            "general",
-            json!({"compactionModelMode": "cache_expired", "other": 1}),
-            Some(&catalog),
-            400,
-            "手动压缩模型策略需要单独保存",
-        ),
-        (
-            "general",
             json!({"compactionModelMode": "invalid"}),
             Some(&catalog),
             400,
             "手动压缩模型策略仅支持",
         ),
-    ];
-    for (section, payload, cat, status, expected_msg) in error_cases {
-        let (_, rev) = preferences(directory.path()).unwrap();
-        let err = try_save_compaction_preference(
-            directory.path(),
-            instance,
-            section,
-            payload.as_object().unwrap(),
-            cat,
-            &rev,
-            &authorization,
-        )
-        .await
-        .unwrap_err();
+    ] {
+        let err = save("general", &payload, cat).await.unwrap_err();
         assert_eq!(err.status_code(), status, "payload={payload}");
         assert!(
             err.message.contains(expected_msg),
@@ -2000,22 +1982,12 @@ async fn try_save_compaction_preference_validates_and_persists_all_keys() {
         );
     }
 
-    // 2. 未命中压缩偏好键返回 Ok(false)
-    let (_, rev) = preferences(directory.path()).unwrap();
-    let untouched = try_save_compaction_preference(
-        directory.path(),
-        instance,
-        "general",
-        json!({"unrelated": true}).as_object().unwrap(),
-        Some(&catalog),
-        &rev,
-        &authorization,
-    )
-    .await
-    .unwrap();
+    let untouched = save("general", &json!({"unrelated": true}), Some(&catalog))
+        .await
+        .unwrap();
     assert!(!untouched);
 
-    // 3. 三键独立保存与“跟随会话模型”清空（保留已保存策略）
+    // 三键独立保存与“跟随会话模型”清空（保留已保存策略）
     let success_steps = [
         (
             json!({"compactionModelEnabled": true}),
@@ -2049,18 +2021,7 @@ async fn try_save_compaction_preference_validates_and_persists_all_keys() {
         ),
     ];
     for (payload, expected_enabled, expected_model, expected_mode) in success_steps {
-        let (_, rev) = preferences(directory.path()).unwrap();
-        let handled = try_save_compaction_preference(
-            directory.path(),
-            instance,
-            "general",
-            payload.as_object().unwrap(),
-            Some(&catalog),
-            &rev,
-            &authorization,
-        )
-        .await
-        .unwrap();
+        let handled = save("general", &payload, Some(&catalog)).await.unwrap();
         assert!(handled, "payload={payload}");
         let pref = compaction_model_preference(directory.path(), instance).unwrap();
         assert_eq!(pref.enabled, expected_enabled, "payload={payload}");
@@ -2121,12 +2082,15 @@ async fn save_preferences_patch_respects_expected_and_profile_sync() {
         assert_eq!(err.message, "实例偏好已变化，请重新读取后再保存");
     }
 
-    let profile_prefs_after_sync = crate::storage::Database::open(directory.path())
-        .unwrap()
-        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
-        .unwrap();
-    assert_eq!(profile_prefs_after_sync.len(), 1);
-    assert_eq!(profile_prefs_after_sync[0].1["contextWindow"], 200_000);
+    let profile_preferences = || {
+        let mut records = crate::storage::Database::open(directory.path())
+            .unwrap()
+            .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        records.pop().unwrap().1
+    };
+    assert_eq!(profile_preferences()["contextWindow"], 200_000);
 
     // 2. expected=None & sync_profile_preference=false：跳过前置 expected 比对、支持多键更新与 Null 删除、不覆盖激活方案偏好镜像
     let v_ctx_new = json!(500_000);
@@ -2153,11 +2117,7 @@ async fn save_preferences_patch_respects_expected_and_profile_sync() {
     assert!(doc["instances"][instance].get("obsoleteKey").is_none());
 
     // sync_profile_preference=false 未改写激活方案的镜像偏好（仍为 200_000）
-    let profile_prefs_no_sync = crate::storage::Database::open(directory.path())
-        .unwrap()
-        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
-        .unwrap();
-    assert_eq!(profile_prefs_no_sync[0].1["contextWindow"], 200_000);
+    assert_eq!(profile_preferences()["contextWindow"], 200_000);
 
     // 3. Null 删除已有键且 sync_profile_preference=true 同步清除镜像中的 contextWindow
     save_preferences_patch(
@@ -2176,9 +2136,5 @@ async fn save_preferences_patch_respects_expected_and_profile_sync() {
             .get("contextWindow")
             .is_none()
     );
-    let profile_prefs_cleared = crate::storage::Database::open(directory.path())
-        .unwrap()
-        .records_by_instance(crate::storage::Domain::ProfilePreferences, instance)
-        .unwrap();
-    assert!(profile_prefs_cleared[0].1["contextWindow"].is_null());
+    assert!(profile_preferences()["contextWindow"].is_null());
 }

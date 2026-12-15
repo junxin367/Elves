@@ -2,7 +2,16 @@
 
 ## 预计删除行数
 
-已裁决范围预计删除 **3,253 个物理行**，实际删除 **0 行**。其中源码、测试和工具脚本合计 **3,134 行**，另外 **119 行**为配置、锁文件、静态资源和文档。第九轮新增 **89 行**，均为 Android 原生源码；Windows 交付和宿主入口没有新增删量。这是已核实的范围，不是全库废弃代码总量，不计尚未对抗验证的候选或此前已提交的 iframe 清理。
+**P1 测试与门禁清理（126–131，2026-12-15）**：原审计估算净减 15,800–21,600 行。以 P0 提交 `70de147e5` 为基线，工作树非文档部分实际删除 **3,173** 行、新增 **836** 行，**净减 2,337 行**。明细见文末。原估算包含仍有效的场景，不作为删行配额。
+
+| P1 用途 | 文件数 | 删除 | 新增 | 净减 |
+| --- | ---: | ---: | ---: | ---: |
+| Rust 测试与测试专用入口 | 18 | 2,402 | 455 | 1,947 |
+| 前端及脚本测试（含迁入的扫描器用例） | 11 | 633 | 231 | 402 |
+| 门禁脚本、配置与两份 CI 工作流 | 4 | 138 | 150 | -12 |
+| **P1 合计，不含说明文档** | **33** | **3,173** | **836** | **2,337** |
+
+**前九轮只读审计（001–125）**：当时裁决预计删除 **3,253 个物理行**，探测阶段未执行删除。其中源码、测试和工具脚本合计 **3,134 行**，另外 **119 行**为配置、锁文件、静态资源和文档。第九轮新增 **89 行**，均为 Android 原生源码。以下三表按当时基线保留，不是当前待删余额，也不与 iframe、P0 或 P1 实施数字相加。
 
 ### 按用途
 
@@ -327,3 +336,53 @@ Android Java 路径下文相对 `apps/elves-android/app/src/main/java/com/junxin
 - Windows 上用 JDK `17.0.20.1`、Android SDK 35、现有 WebKit `1.17.1`、Core `1.1.0`、OkHttp `4.12.0` 等依赖和各变体现存的 `R.jar`、`BuildConfig.java`，在隔离目录执行 `javac` 等价的 `--release 17 -g:none -proc:none -implicit:none` 符号编译。Debug、Release 均是原版 48 个 Java 编译单元、省略版 47 个（均含 `BuildConfig`）；每组只少一个 `StartupStagingCleaner.class`，其余 144 个 `.class` 中 140 个字节相同，变化仅在表内其余四个类。
 - 两变体的原版、省略版均运行三项现有 `main` 入口：`BrowserStateMachineTest` 28/28、`HeifImagePolicyTest` 7/7、`WebViewVersionPolicyTest` 5/5。另在隔离目录直接运行 `ResourceStore.cleanupAbandonedStaging`：取消不删，重试删除遗留的 UUID 暂存目录，保留已发布内容和非匹配目录，同一 Store 重入不删除新建暂存目录。该检查绕过 Android `Context` 初始化，不等于 Activity 并发、真实下载、试用回滚或 WebView 实机验收。
 - 未运行 Gradle、APK、NSIS、真实服务或真机；没有新增持久测试，也未删跟踪代码、提交或推送。删除实施前按目标提交重新映射行号，并跑表内现有验收。
+
+## P1：存量测试与门禁清理
+
+来源：Antigravity 会话 `70db1dc4-bb0d-4fb1-86a7-2862b41c64ac` 的 `full-test-and-ratchet-audit.md` 第四节，原报告基线 `843c22735`。P0 提交 `70de147e5` 已先行净减 14,808 行（含文档）。本次仅以 `70de147e5f3d6fac10fa909b5944fa0b371c7b6a` 为起点，按 `git diff --numstat 70de147e5 -- . ':!docs'` 统计。与纯删除候选不同，本节同时记下合并测试、迁入检查所需的新增行。行号指本次工作树，已删除项标注原位置。
+
+| 编号 | 涉及代码 | 原预计净减 | 复核及裁决 | 删 / 增 | 实际净减 | 验收 |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| 126 | `scripts/` 前端用例，见下表 | 12,000–17,400 | 部分删除。合并同输入与同输出的重复夹具、同组已有实际交互覆盖的 CSS 检查；保留跨端、时序及可访问性差异 | 631 / 173 | 458 | 两份 CI 的 Node 文件清单一致，含全部 20 组界面用例 |
+| 127 | `crates/elves-core/src/`、`crates/elves-harness/src/`、`crates/elves-session-store/src/tests.rs:1349` | 约 1,400 | 部分删除。合并错误矩阵、偏好保存、计价和存储的重复准备；不删除协议字段往返、缓存淘汰和手工联调 | 523 / 302 | 221 | Core、Harness 和会话存储定向测试 |
+| 128 | `crates/elves-harness/src/` 的 `antigravity/queue.rs:760`、`antigravity/tests/{elicitation_and_queue.rs:823,discovery.rs:573}`、`claude_queue/tests.rs:842`、`claude/tests.rs:27` | 约 960 | 部分删除。并发取回、暂停、提交、取消共用队列准备；保留真实后端快照、错误码、顺序、图片来源、WSL 命令校验。Codex 的系统暂停和新旧轮次隔离不等于共享状态机 | 320 / 132 | 188 | `queue_edit`、`queue_input`、`queue_gate`、`claude::remote_queue`、Antigravity 队列及实例校验 |
+| 129 | `crates/elves-harness/src/wsl_python.rs` 原 `389–1180,1316–1534`，`scan_direct_python_c_sites`、`scan_include_str_py_sites` | 约 950 | 迁移后删除独立词法扫描器。原脚本传输规则与正反例移入 130，不能裸删；运行态引导、编解码、管道、超时和执行许可测试仍在 | 1,011 / 1 | 1,010 | `wsl_python::tests`、7 个嵌入脚本和 12 个违规样本；此行只计 Rust 侧 |
+| 130 | `scripts/check-arch-ratchets.mjs:542,2254,2930`、同名测试、`scripts/arch-ratchets.json`、`.github/workflows/{main-tests,pr-build}.yml` | 约 750 | 部分实施。删除重复 `cargo fmt`，三个 Mock 报告合一但六个上限独立，迁入 129。显式 `--quick` 仅用于日常自查，无参和 CI 继续全检。保留退役期限 | 140 / 208 | -68 | 完整门禁、快检、超限与资源缺失反例、两份 YAML 解析 |
+| 131 | `crates/elves-harness/src/tests/r02_sqlite_history_read.rs:271`，原 `antigravity/mod.rs:3337`、`claude/discovery.rs:1206` | 约 450 | 删除两条针对已退场内存实现的逐字段对照及两个 `history_inline_for_test` 和 `history_from_memory_turns`。保留压缩指标，改用同一真实 SQLite 响应补水前后比较；不再声称与旧实现逐字段等价 | 548 / 20 | 528 | Claude、Antigravity 各 40 轮，`limit=4/10`；Phase B、崩溃窗口和双库写失败回滚 |
+| | **合计** | **原报告总体估算见页首** | **129、130 合计净减 942 行；同一文件只统计一次** | **3,173 / 836** | **2,337** | |
+
+### 126 前端裁决
+
+| 分项 | 文件与实测入口（相对 `scripts/`） | 反例与保留范围 | 净减 |
+| --- | --- | --- | ---: |
+| 126.1 | `network-probe.test.mjs:855`、`conversation-pane-dom.test.mjs:1875` | 真实手机宽度用例已验硬离线草稿、发送禁用、审批焦点和菜单收起。将单独的上下文用量提示断言并入该场景，保留业务只读与定时编辑拦截 | 189 |
+| 126.2 | `harness-ui-state/12-instances-ui-components.case.mjs:1566`、`18-skills-effort-approval-deck.case.mjs:4674`、`19-scroll-install-focus-catalog.case.mjs:323,1697,2573,3035,3078` | 19 已覆盖 LTR/RTL 和嵌套滚动，保留 18 的普通正文点击；删重复组件样式检查。焦点、4:6 位置及菜单退场有浏览器验证，保留高对比度、旧 WebView、管理器和特殊关闭状态 | 161 |
+| 126.3 | `workspace-tabs.test.mjs:1757,8391` | 左右推栏共用动画断言，保留方向、尺寸、搜索框和 GPU 子块差异。手机和 Android 合并拒绝开标签的准备，但不删除导航、子智能体只读或授权边界 | 51 |
+| 126.4 | `quote-references.test.mjs:856,2529`、`priority-sort.test.mjs:805`、`harness-test-infra.test.mjs:453`、`windows-remote-titlebar.test.mjs:445` | 精简选择器断言，保留产品规范 `product-behavior.md:842,844` 的宽度、间距和横滚。关于窗口旧函数名失效，验证 `apply_about_window_state` 内的原生调用；第 20 组 `:1887` 另验 DWM 与共享 Profile 隔离 | 57 |
+| 126.5 | `windowed-transcript.test.mjs:2848–4205`、主侧与子智能体测试 | 驳回按轮次或主题整删。挂起期间完成、部分落盘、迟到补水、游标错位、主侧共看、跨端只读和标签重绑的触发顺序及可见结果不同 | 0 |
+
+### 127–131 保留依据
+
+- 127：`gateway/ir.rs:3205` 保留 ID 与签名缓存组合，`gateway/dispatch.rs:1805` 仍执行真实响应处理，`relay_rotation.rs:508` 仍测回退和成员变化。`layered_compaction/tests.rs:804` 合并六种 SSE 失败，`proxy_log/tests.rs:45` 仍区分三种 usage 结构。`instance_settings/tests.rs:1899,2034` 保留修订冲突和方案镜像，`tests/remote_api_and_media.rs:1417,1457` 保留 Skill 严格度、长度、数量和图片缓存字节限制。`antigravity/usage/tests.rs:1541` 仍验证未知价格与基础型号归一；会话存储将补水往返并入 WAL 中止恢复。
+- 127、128：`crates/elves-protocol-types/src/item_ref.rs:1800` 的访问器往返不是无效样板。`codex/mod.rs:2772,2802,2871,2904` 的手工 smoke 含真实运行时、次序或耗时校验，不按纯打印清理。`antigravity/commands.rs:539` 调用自有 `reorder_with_expected`，不是共享的 `queue_input::reorder_visible_items`，保留重复 ID 返回 409 且不改原序测试；`codex/queue_gate.rs:955,1018` 保留真实状态转换。
+- 129、130：复用 `stripRustProductionTokens` 和 `findMatchingToken`，`collectPythonTransport` 检查嵌入脚本与 `python -c` 实参。快检跳过四范围 jscpd；≥300 行函数、`export let`、预加载规模和 `!important` 只报告，不允许 `--quick --update`。`Cargo.toml:17` 仍为 `0.1.3`，`antigravity/mod.rs:1256` 和 `claude.rs:1233` 的旧 JSON 只读惰性导入计划在 `v0.1.5` 退役，`retirementDeadlines` 仍有对象。
+- 131：`r02_phase_b_write_and_memory.rs:16` 和 `r02_crash_window_recovery.rs:18` 仍使用认证、数据构造及补水夹具，不能整文件删除。两后端 `limit=4` 均为 120,089 → 5,813 字节（95.16%），`limit=10` 均为 299,015 → 13,325 字节（95.54%），超过保留的 85% 门槛。
+
+### P1 验收记录
+
+Windows，Node `v22.23.4`、Cargo `1.100.1`。仅测试与工程检查，未调整生产实现、发布版本或既有数值上限。对 7 个混有测试的 Rust 文件，逐个比较基线与工作树经 `stripRustProductionTokens` 剥离测试后的词法内容，结果一致。`apps/`、`assets/` 无差异。
+
+- **Rust 定向 271/271**：`cargo test --offline --locked -p <crate> --lib -- <过滤串> --test-threads=1 --quiet`。`elves-core` 137 项（`gateway::ir::`、`gateway::dispatch::`、`layered_compaction::tests::`、`proxy_log::tests::`、`relay_rotation::`），`elves-session-store` 全部 16 项，`elves-harness` 最终定向 118 项（下列过滤串）。较早的 226 项和复测 13 项有交集，不累计。未执行整个 workspace 或真实 Agent 手工联调。
+- **Node 1,572/1,572**：解析 `main-tests.yml`、`pr-build.yml` 确认两份 `node --test --test-concurrency=8` 清单一致，按该清单在本机执行，最终无跳过。首跑主侧回执矩阵等待 `Page.loadEventFired` 超时，单独复测 2/2 和整组重跑均通过。`windows-remote-titlebar.test.mjs:453` 的旧 `sync_about_theme` 断言在 `git archive 70de147e5` 副本同样失败；`a5c499d7f` 已将其合入 `apply_about_window_state`，校正后关于窗口和系统主题用例 2/2 通过。临时副本与归档已清理。
+- **门禁与格式**：`npm --prefix apps/elves-management run format:changed`、`npm --prefix apps/elves-management run check`、`git diff --check` 通过。`node scripts/check-arch-ratchets.mjs` 两次全检均 23/23；`npm --prefix apps/elves-management run dup:lock` 64/64，无新增锁定规则。jscpd 依次为前端生产 603、前端测试 2,115、Rust 生产范围 6,018、Rust 测试范围 745 行；按文件归类的 Rust 生产范围包含内联测试，不代表生产代码减少。未运行不覆盖 `.mjs` 的 slopo，本轮没有新增产品函数。
+- **快检与反例**：`node scripts/check-arch-ratchets.mjs --quick --json` 15/15，额外报告 4 项规模并明确跳过 `duplicatedLines`。在内存中逐一抬高 6 项 Mock 计数，快检和全检的 12 次超限均被拦截；缺嵌入脚本、预加载资源缺失仍阻断，预加载仅字节超限时快检报告、全检阻断。没有保留临时探针。P0 无参全检单次 98.968 秒，P1 并行验收期间两次全检 132.075 / 194.021 秒，快检 23.006 / 18.545 秒；运行负载与检查范围不同，不能据此认定完整门禁有加速。
+
+`elves-harness` 最终定向过滤串：
+
+```text
+wsl_python::tests:: r02_ r21_ scans_local_transcript_windows_by_group_and_normalized_model_pricing
+queue_edit:: queue_input:: queue_gate:: claude::remote_queue::tests:: antigravity::queue:: elicitation_and_queue::
+local_and_wsl_instance_ids_and_edit_replay_prompt claude_wsl_command_uses_shared_instance_validation instances::tests::
+try_save_compaction_preference_validates_and_persists_all_keys save_preferences_patch_respects_expected_and_profile_sync
+validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_evict_for_insert_respects_count_and_inline_byte_limits
+```

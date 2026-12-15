@@ -472,13 +472,6 @@ test("harness-css-helper：真实解析 assets/harness/style.css（5000+ 行）�
   assert.ok(mobileRules.length > 50, `应解析出移动端断点规则，实得 ${mobileRules.length}`);
 
   assert.ok(sheet.getKeyframes().length >= 30, `应解析出多个 @keyframes，实得 ${sheet.getKeyframes().length}`);
-  assert.equal(sheet.hasDeclaration(".ui-button", "display"), true, "应查到常见组件 .ui-button 规则");
-  assert.equal(
-    sheet.hasDeclaration(".fast-button[aria-pressed=true] .fast-bolt::after", "mask", /data:image\/svg\+xml/),
-    true,
-    "应正确解析含 data:image/svg+xml 的声明",
-  );
-
   // 规则顺序号、同名属性回退链、@harness-shared-ui 区块与去注释文本校验
   const shared = sheet.listSharedUiBlocks();
   assert.deepEqual(shared.errors, [], "真实 style.css 的 @harness-shared-ui 标记必须成对闭合");

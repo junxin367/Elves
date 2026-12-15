@@ -1415,155 +1415,73 @@ async fn goal_composer_actions_preserve_auth_read_only_and_idempotent_phase_rece
 
 #[test]
 fn validate_skills_selection_enforces_bounds_and_strict_keys_mode() {
-    let max_name = "a".repeat(256);
-    let over_name = "a".repeat(257);
-    let max_path = "p".repeat(4096);
-    let over_path = "p".repeat(4097);
-    let sixteen: Vec<Value> = (0..16)
+    let mut skills: Vec<Value> = (0..17)
         .map(|i| json!({"name": format!("s{i}"), "path": format!("/tmp/s{i}")}))
         .collect();
-    let seventeen: Vec<Value> = (0..17)
-        .map(|i| json!({"name": format!("s{i}"), "path": format!("/tmp/s{i}")}))
-        .collect();
-
-    let cases: [(&str, Option<Value>, bool, bool); 13] = [
-        ("absent_strict", None, true, true),
-        ("absent_lenient", None, false, true),
-        ("null_value", Some(Value::Null), false, false),
-        ("non_array", Some(json!("skill")), true, false),
-        (
-            "non_object_item_lenient",
-            Some(json!(["bad"])),
-            false,
-            false,
-        ),
-        ("non_object_item_strict", Some(json!([123])), true, false),
-        (
-            "exact_max_len_strict",
-            Some(json!([{"name": max_name, "path": max_path}])),
-            true,
-            true,
-        ),
-        ("sixteen_items_ok", Some(Value::Array(sixteen)), true, true),
-        (
-            "seventeen_items_rejected",
-            Some(Value::Array(seventeen)),
-            false,
-            false,
-        ),
-        (
-            "over_name_rejected",
-            Some(json!([{"name": over_name, "path": "/tmp/a"}])),
-            false,
-            false,
-        ),
-        (
-            "over_path_rejected",
-            Some(json!([{"name": "ok", "path": over_path}])),
-            true,
-            false,
-        ),
-        (
-            "extra_key_rejected_when_strict",
-            Some(json!([{"name": "ok", "path": "/tmp/a", "extra": 1}])),
-            true,
-            false,
-        ),
-        (
-            "extra_key_allowed_when_lenient",
-            Some(json!([{"name": "ok", "path": "/tmp/a", "extra": 1}])),
-            false,
-            true,
-        ),
-    ];
-
-    for (name, value, strict_keys, expected_ok) in cases {
-        let result = validate_skills_selection(
-            value.as_ref(),
-            strict_keys,
-            "Skill 选择无效，最多选择 16 项",
-        );
-        assert_eq!(result.is_ok(), expected_ok, "case {name}: {result:?}");
-        if let Err(err) = result {
-            assert_eq!(err.status_code(), 400, "case {name}");
-            assert_eq!(err.message, "Skill 选择无效，最多选择 16 项", "case {name}");
+    let seventeen = Value::Array(skills.clone());
+    skills.pop();
+    let sixteen = Value::Array(skills);
+    let max_lengths = json!([{"name": "a".repeat(256), "path": "p".repeat(4096)}]);
+    let extra_key = json!([{"name": "ok", "path": "/tmp/a", "extra": 1}]);
+    let invalid = "Skill 选择无效";
+    let limit = "Skill 选择无效，最多选择 16 项";
+    for strict in [false, true] {
+        for value in [None, Some(&sixteen), Some(&max_lengths)] {
+            validate_skills_selection(value, strict, invalid).unwrap();
+        }
+        for (value, expected) in [
+            (&Value::Null, limit),
+            (&json!("skill"), limit),
+            (&seventeen, limit),
+            (&json!(["bad"]), invalid),
+            (&json!([123]), invalid),
+            (&json!([{"name": "", "path": "/tmp/a"}]), invalid),
+            (
+                &json!([{"name": "a".repeat(257), "path": "/tmp/a"}]),
+                invalid,
+            ),
+            (&json!([{"name": "ok", "path": "p".repeat(4097)}]), invalid),
+        ] {
+            let err = validate_skills_selection(Some(value), strict, invalid).unwrap_err();
+            assert_eq!(err.status_code(), 400);
+            assert_eq!(err.message, expected, "strict={strict}: {value}");
         }
     }
-    let custom_item_err = validate_skills_selection(
-        Some(&json!([{"name": "", "path": "/tmp/a"}])),
-        false,
-        "Skill 选择无效",
-    )
-    .unwrap_err();
-    assert_eq!(custom_item_err.status_code(), 400);
-    assert_eq!(custom_item_err.message, "Skill 选择无效");
-    let custom_non_array_err =
-        validate_skills_selection(Some(&json!("bad")), false, "Skill 选择无效").unwrap_err();
-    assert_eq!(custom_non_array_err.status_code(), 400);
-    assert_eq!(
-        custom_non_array_err.message,
-        "Skill 选择无效，最多选择 16 项"
-    );
+    validate_skills_selection(Some(&extra_key), false, invalid).unwrap();
+    let err = validate_skills_selection(Some(&extra_key), true, invalid).unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    assert_eq!(err.message, invalid);
 }
 
 #[test]
 fn image_registry_evict_for_insert_respects_count_and_inline_byte_limits() {
-    enum CaseKind {
-        PathBelowCountWithLargeInline,
-        PathAtCountLimit,
-        InlineExceedsByteLimit,
-        EmptyOrderOversizeInline,
-    }
+    let mut reg = ImageRegistry::default();
+    reg.evict_for_insert(Some(MAX_REMOTE_INLINE_IMAGE_BYTES + 1));
+    assert!(reg.images.is_empty());
+    assert_eq!(reg.inline_bytes, 0);
 
-    let cases = [
-        (
-            "path_below_count_no_evict",
-            CaseKind::PathBelowCountWithLargeInline,
-        ),
-        ("path_at_count_evicts_oldest", CaseKind::PathAtCountLimit),
-        (
-            "inline_exceeds_bytes_evicts",
-            CaseKind::InlineExceedsByteLimit,
-        ),
-        ("empty_order_terminates", CaseKind::EmptyOrderOversizeInline),
-    ];
-
-    for (name, kind) in cases {
-        let mut reg = ImageRegistry::default();
-        match kind {
-            CaseKind::PathBelowCountWithLargeInline => {
-                let id = reg.register_inline(vec![1u8; 40 * 1024 * 1024], "image/png");
-                reg.evict_for_insert(None);
-                assert_eq!(reg.images.len(), 1, "case {name}");
-                assert!(reg.images.contains_key(&id), "case {name}");
-            }
-            CaseKind::PathAtCountLimit => {
-                let first_path = PathBuf::from("E:/tmp/img-0.png");
-                let first_id = reg.register(first_path.clone());
-                for i in 1..MAX_REMOTE_IMAGES {
-                    reg.register(PathBuf::from(format!("E:/tmp/img-{i}.png")));
-                }
-                assert_eq!(reg.images.len(), MAX_REMOTE_IMAGES, "case {name}");
-                reg.evict_for_insert(None);
-                assert_eq!(reg.images.len(), MAX_REMOTE_IMAGES - 1, "case {name}");
-                assert!(!reg.images.contains_key(&first_id), "case {name}");
-                assert!(!reg.paths.contains_key(&first_path), "case {name}");
-            }
-            CaseKind::InlineExceedsByteLimit => {
-                let path_img = PathBuf::from("E:/tmp/oldest.png");
-                let path_id = reg.register(path_img.clone());
-                let inline_id = reg.register_inline(vec![2u8; 40 * 1024 * 1024], "image/png");
-                reg.evict_for_insert(Some(30 * 1024 * 1024));
-                assert!(!reg.images.contains_key(&path_id), "case {name}");
-                assert!(!reg.paths.contains_key(&path_img), "case {name}");
-                assert!(!reg.images.contains_key(&inline_id), "case {name}");
-                assert_eq!(reg.inline_bytes, 0, "case {name}");
-            }
-            CaseKind::EmptyOrderOversizeInline => {
-                reg.evict_for_insert(Some(MAX_REMOTE_INLINE_IMAGE_BYTES + 1));
-                assert!(reg.images.is_empty(), "case {name}");
-                assert_eq!(reg.inline_bytes, 0, "case {name}");
-            }
-        }
+    let first_path = PathBuf::from("E:/tmp/img-0.png");
+    let first_id = reg.register(first_path.clone());
+    for i in 1..MAX_REMOTE_IMAGES {
+        reg.register(PathBuf::from(format!("E:/tmp/img-{i}.png")));
     }
+    assert_eq!(reg.images.len(), MAX_REMOTE_IMAGES);
+    reg.evict_for_insert(None);
+    assert_eq!(reg.images.len(), MAX_REMOTE_IMAGES - 1);
+    assert!(!reg.images.contains_key(&first_id));
+    assert!(!reg.paths.contains_key(&first_path));
+
+    // 普通路径不占内联预算；下一张内联图片超限时按登记顺序逐项淘汰。
+    let mut reg = ImageRegistry::default();
+    let path = PathBuf::from("E:/tmp/oldest.png");
+    let path_id = reg.register(path.clone());
+    let inline_id = reg.register_inline(vec![2u8; 40 * 1024 * 1024], "image/png");
+    reg.evict_for_insert(None);
+    assert_eq!(reg.images.len(), 2);
+    assert!(reg.images.contains_key(&inline_id));
+    reg.evict_for_insert(Some(30 * 1024 * 1024));
+    assert!(!reg.images.contains_key(&path_id));
+    assert!(!reg.paths.contains_key(&path));
+    assert!(!reg.images.contains_key(&inline_id));
+    assert_eq!(reg.inline_bytes, 0);
 }

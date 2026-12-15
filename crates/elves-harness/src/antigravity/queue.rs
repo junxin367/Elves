@@ -757,91 +757,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pause_for_error_and_commit_edit_keep_other_messages_paused() {
-        let mut queue = AntigravityQueue::default();
-        let m1 = queue.enqueue(json!({"prompt":"第一条","clientUserMessageId":"m1"}), 10);
-        let m2 = queue.enqueue(json!({"prompt":"第二条","clientUserMessageId":"m2"}), 20);
-        assert!(queue.pause_for_error("turn-failed", "上一轮出错，队列已暂停"));
-        assert!(queue.paused);
-        assert!(
-            queue.next_ready().is_none(),
-            "失败暂停后不能继续自动发送排队消息"
-        );
-        assert_eq!(queue.messages[0].state, "paused");
-        assert_eq!(queue.messages[1].state, "paused");
-        // 同一失败轮次不重复改写人工后续操作
-        assert!(!queue.pause_for_error("turn-failed", "重复调用"));
-
-        // 编辑第一条后只恢复第一条，第二条保持 paused 不被顺带续发
-        crate::queue_edit::begin_edit(
-            &mut queue,
-            "",
-            &m1.id,
-            "edit-1",
-            &json!({
-                "originalText": "第一条",
-                "clientUserMessageId": "m1",
-                "createdAt": 10
-            }),
-        )
-        .unwrap();
-        let committed = crate::queue_edit::commit_edit(
-            &mut queue,
-            "",
-            "edit-1",
-            &json!({"prompt": "修改后的第一条"}),
-        )
-        .unwrap()
-        .response;
-        assert!(
-            committed["message"]["pausedReason"].is_null(),
-            "提交后返回视图不应残留已暂停提示"
-        );
-        assert!(!queue.paused);
-        assert_eq!(queue.next_ready().unwrap().id, m1.id);
-        assert_eq!(
-            queue.messages.iter().find(|m| m.id == m2.id).unwrap().state,
-            "paused"
-        );
-
-        // 严格 FIFO：当队头处于 paused 时，后追加的 queued 消息不能越过队头自动发送。
-        let mut fifo = AntigravityQueue::default();
-        let a = fifo.enqueue(json!({"prompt":"A","clientUserMessageId":"a"}), 1);
-        assert!(fifo.pause_for_error("t1", "出错暂停"));
-        fifo.freeze_pending_if_paused();
-        fifo.paused = false;
-        let _b = fifo.enqueue(json!({"prompt":"B","clientUserMessageId":"b"}), 2);
-        assert_eq!(fifo.messages[0].id, a.id);
-        assert_eq!(fifo.messages[0].state, "paused");
-        assert!(
-            fifo.next_ready().is_none(),
-            "队头 paused 必须阻塞后续 queued，严守 FIFO"
-        );
-
-        // 编辑期间遇到错误暂停，取消编辑必须恢复为 paused。
-        let mut edit_pause = AntigravityQueue::default();
-        let c = edit_pause.enqueue(json!({"prompt":"C","clientUserMessageId":"c"}), 3);
-        crate::queue_edit::begin_edit(
-            &mut edit_pause,
-            "",
-            &c.id,
-            "e-c",
-            &json!({"originalText":"C","clientUserMessageId":"c","createdAt":3}),
-        )
-        .unwrap();
-        assert!(edit_pause.pause_for_error("t2", "出错暂停"));
-        crate::queue_edit::cancel_edit(&mut edit_pause, "", "e-c", &json!({"editId":"e-c"}))
-            .unwrap();
-        assert_eq!(edit_pause.messages[0].state, "paused");
-    }
-
-    #[test]
-    fn allows_multiple_concurrent_edits_and_preserves_positions_on_commit_or_undo() {
+    fn pause_for_error_commit_preserves_other_items() {
         let mut queue = AntigravityQueue::default();
         let m1 = queue.enqueue(json!({"prompt":"第一条","clientUserMessageId":"m1"}), 10);
         let m2 = queue.enqueue(json!({"prompt":"第二条","clientUserMessageId":"m2"}), 20);
         let m3 = queue.enqueue(json!({"prompt":"第三条","clientUserMessageId":"m3"}), 30);
-        // 连续取回两条，允许并存且第三条仍可执行
         crate::queue_edit::begin_edit(
             &mut queue,
             "",
@@ -858,85 +778,49 @@ mod tests {
             &json!({"originalText":"第二条","clientUserMessageId":"m2","createdAt":20}),
         )
         .unwrap();
-        let snap = queue.snapshot("t", "ep");
-        assert_eq!(snap["queuedEdits"].as_array().unwrap().len(), 2);
-        assert_eq!(snap["queuedEdits"][0]["createdAt"], 10);
-        assert_eq!(snap["queuedEdits"][0]["editState"], "editing");
-        assert_eq!(snap["queuedEdits"][1]["createdAt"], 20);
-        assert_eq!(snap["queuedEdits"][1]["editState"], "editing");
-        assert_eq!(snap["queuedMessages"].as_array().unwrap().len(), 1);
+        let editing_snapshot = queue.snapshot("thread", "epoch");
+        assert_eq!(editing_snapshot["queuedEdits"].as_array().unwrap().len(), 2);
         assert_eq!(queue.next_ready().unwrap().id, m3.id);
-        // 先提交第二条修改，再撤销取回第一条，均回到原相对位置
-        crate::queue_edit::commit_edit(&mut queue, "", "e2", &json!({"prompt":"第二条修改"}))
-            .unwrap();
-        crate::queue_edit::cancel_edit(&mut queue, "", "e1", &json!({"editId":"e1"})).unwrap();
-        let final_snap = queue.snapshot("t", "ep");
-        assert_eq!(final_snap["queuedEdits"].as_array().unwrap().len(), 0);
-        let msgs = final_snap["queuedMessages"].as_array().unwrap();
-        let texts: Vec<_> = msgs.iter().map(|m| m["text"].as_str().unwrap()).collect();
-        assert_eq!(texts, vec!["第一条", "第二条修改", "第三条"]);
 
-        // 多条并发编辑期间发生暂停，提交一条再撤销另一条，被撤销项必须保留 paused
-        let mut pq = AntigravityQueue::default();
-        let pa = pq.enqueue(json!({"prompt":"A","clientUserMessageId":"pa"}), 1);
-        let pb = pq.enqueue(json!({"prompt":"B","clientUserMessageId":"pb"}), 2);
-        let pc = pq.enqueue(json!({"prompt":"C","clientUserMessageId":"pc"}), 3);
-        crate::queue_edit::begin_edit(
-            &mut pq,
-            "",
-            &pa.id,
-            "ea",
-            &json!({"originalText":"A","clientUserMessageId":"pa","createdAt":1}),
-        )
-        .unwrap();
-        crate::queue_edit::begin_edit(
-            &mut pq,
-            "",
-            &pb.id,
-            "eb",
-            &json!({"originalText":"B","clientUserMessageId":"pb","createdAt":2}),
-        )
-        .unwrap();
-        pq.pause_for_error("turn-err", "失败暂停");
-        crate::queue_edit::commit_edit(&mut pq, "", "eb", &json!({"prompt":"B-修改"})).unwrap();
-        crate::queue_edit::cancel_edit(&mut pq, "", "ea", &json!({"editId":"ea"})).unwrap();
-        assert_eq!(pq.messages[0].state, "paused", "撤销 A 必须保留暂停态");
-        assert_eq!(pq.messages[1].state, "queued");
-        assert_eq!(pq.messages[2].id, pc.id);
-        assert_eq!(pq.messages[2].state, "paused");
-
-        // reorder 校验 expectedMessageIds 顺序基线冲突返回 409
-        let err = pq
-            .reorder_with_expected(
-                Some(&[pc.id.clone(), pb.id.clone(), pa.id.clone()]),
-                &[pb.id.clone(), pa.id.clone(), pc.id.clone()],
-            )
-            .unwrap_err();
-        assert_eq!(err.status_code(), 409);
-
-        // dismiss_edit 禁止清除仍在 editing 中的项或未确认项，对已 missing 项幂等返回
-        let mut dq = AntigravityQueue::default();
-        let dm = dq.enqueue(json!({"prompt":"D","clientUserMessageId":"dm"}), 5);
-        crate::queue_edit::begin_edit(
-            &mut dq,
-            "",
-            &dm.id,
-            "ed",
-            &json!({"originalText":"D","clientUserMessageId":"dm","createdAt":5}),
-        )
-        .unwrap();
-        let unconfirmed_err =
-            crate::queue_edit::dismiss_edit(&mut dq, "", "ed", false).unwrap_err();
-        assert_eq!(unconfirmed_err.status_code(), 409);
-        assert_eq!(unconfirmed_err.message, "编辑尚未结束");
-        let active_err = crate::queue_edit::dismiss_edit(&mut dq, "", "ed", true).unwrap_err();
-        assert_eq!(active_err.status_code(), 409);
-        assert_eq!(active_err.message, "编辑尚未结束");
-        assert_eq!(
-            crate::queue_edit::dismiss_edit(&mut dq, "", "missing-id", true)
+        queue.pause_for_error("turn-err", "失败暂停");
+        assert!(queue.paused);
+        assert!(queue.next_ready().is_none());
+        assert!(!queue.pause_for_error("turn-err", "重复调用"));
+        let committed =
+            crate::queue_edit::commit_edit(&mut queue, "", "e2", &json!({"prompt":"第二条修改"}))
                 .unwrap()
-                .response["editState"],
-            "missing"
+                .response;
+        assert!(committed["message"]["pausedReason"].is_null());
+        let committed_snapshot = queue.snapshot("thread", "epoch");
+        assert_eq!(
+            committed_snapshot["queuedEdits"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(committed_snapshot["queuedMessages"][0]["id"], m2.id);
+        assert_eq!(queue.next_ready().unwrap().id, m2.id);
+
+        crate::queue_edit::cancel_edit(&mut queue, "", "e1", &json!({"editId":"e1"})).unwrap();
+
+        assert!(!queue.paused);
+        assert_eq!(queue.messages[0].id, m1.id);
+        assert_eq!(queue.messages[0].state, "paused");
+        assert_eq!(queue.messages[1].id, m2.id);
+        assert_eq!(queue.messages[1].state, "queued");
+        assert_eq!(queue.messages[2].id, m3.id);
+        assert_eq!(queue.messages[2].state, "paused");
+        let final_snapshot = queue.snapshot("thread", "epoch");
+        assert_eq!(final_snapshot["queuePaused"], false);
+        assert!(final_snapshot["queuedEdits"].as_array().unwrap().is_empty());
+        assert_eq!(final_snapshot["queuedMessages"][0]["id"], m1.id);
+        assert_eq!(final_snapshot["queuedMessages"][0]["paused"], true);
+        assert_eq!(final_snapshot["queuedMessages"][1]["id"], m2.id);
+        assert_eq!(final_snapshot["queuedMessages"][1]["text"], "第二条修改");
+        assert_eq!(final_snapshot["queuedMessages"][1]["paused"], false);
+        assert_eq!(final_snapshot["queuedMessages"][2]["id"], m3.id);
+        assert_eq!(final_snapshot["queuedMessages"][2]["paused"], true);
+        assert!(
+            queue.next_ready().is_none(),
+            "暂停的队头不能被后面的消息越过"
         );
     }
 
