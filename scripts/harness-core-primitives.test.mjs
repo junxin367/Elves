@@ -777,7 +777,6 @@ test("composer-rules.js：buildComposerAddMenuOptions 接入集中式 Action Gua
 });
 
 test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards.js 单源对齐", () => {
-  assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: false, serviceSupported: true }).effective, "idle");
   assert.equal(resolveEffectiveSessionSendMode({ preference: "steer", active: true, serviceSupported: true }).effective, "steer");
 
   const compactRes = resolveEffectiveSessionSendMode({
@@ -786,8 +785,6 @@ test("composer-rules.js：resolveEffectiveSessionSendMode 与 core/action-guards
     compacting: true,
     serviceSupported: true,
   });
-  assert.equal(compactRes.effective, "queue");
-  assert.equal(compactRes.restricted, true);
   assert.equal(compactRes.restrictedReason, canSteerRunningTurn({ hasThread: true, running: true, compacting: true, requireDraftForSteer: false }).reason);
 
   const agyPassiveRes = resolveEffectiveSessionSendMode({
@@ -3469,8 +3466,6 @@ test("[R1-P2] core/store.js：多订阅者异常隔离保留剩余派发与 Aggr
 });
 
 test("[R1-P1] ARCH-003：fork.js::forkAvailable 真实经由 core/action-guards.js::canForkOrRewind 裁决", async () => {
-  let connected = true;
-  let readOnly = false;
   let currentThread = { id: "t-agy", backend: "antigravity", status: { type: "idle" }, requests: [] };
   await withHarnessMocks(
     mockModules(["dom", "coreActions", "pendingState", "receiptContext", "promptEditor"], {

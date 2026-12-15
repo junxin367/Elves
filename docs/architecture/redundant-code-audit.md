@@ -2,6 +2,20 @@
 
 ## 预计删除行数
 
+**P5 清理实施（224，2026-12-15）**：已落实 203–212 裁决的可删部分。相对 `ca1b8250b`，19 个测试或夹具文件**删 285、增 19、实际净减 266 行**，不含台账。删除 1 条重复用例，新增 0 条，产品代码和依赖无变化。原估算 251 行已包含在本次清理中，**这批已确认范围待删 0 行**。详见 [224 实施与验收](#224p5-测试清理实施与验收)。
+
+**P5 测试复核快照（203–223，2026-12-15）**：`ca1b8250b` 下，19 个测试或夹具文件预计净减 **251 行**，其中本轮新发现 **238 行**，与 010、013、014、091、104 重合 **13 行**。整条用例只减少 **1 条**，没有整文件、整目录退出。以下为实施前估算，详见 [203–223 逐项裁决](#逐项裁决)。
+
+| 分组 | 项数 | 预计净减 | 范围 |
+| --- | ---: | ---: | --- |
+| 确认删除 | 5 | 221 | 203、204 两组失效 Mock 189 行，205 重复表头测试和专用导入 22 行，207、209 无消费者的准备和导入 10 行 |
+| 部分删除 | 5 | 30 | 206 旧命名通知链 17 行；208、210 仅旧实现缺席 9 行；211、212 重复断言 4 行 |
+| 驳回删除 | 10 | 0 | 213–222，构造出只被拟删检查发现的行为差异，或验证两条路径不可互替 |
+| 证据不足 | 1 | 0 | 223，图片缩放仍有动态导入，保留 |
+| 去重合计 | 21 | **251** | 归档副本 `git diff --no-index --stat` 为删 267、增 16；16 行是删掉同行词元后的剩余内容，无新增接替逻辑 |
+
+原版前端 **1,854/1,854**，最终候选版 **1,853/1,853**，逐名只少 Skills 表头纯规则用例。可减少的主要是测试准备，不是大批有效场景。历史交集为 `010:4 + 013:2 + 014:1 + 091:4 + 104:2 = 13`，104 仅计 CSS 两行，不含其原列的 DOM 检查。不得将本表直接加到前几轮估算。
+
 **测试维护实施（202，2026-12-15）**：落实 186–188、190–192。相对 `59909c95b`，不含台账共 8 个测试和夹具文件，**删 64、增 65、净增 1 行**，产品和依赖 0 行。修改 8 个现有测试场景，无新增、删除测试或测试文件，不计作纯删除收益。
 
 **Mock 与断言复核（190–201，2026-12-15）**：基于 `59909c95b`，12 项裁决中，**6 项在已测范围内漏报、3 项局部漏报但其他用例能拦截、3 项驳回**。其中只有 190 对故障版运行了完整前端清单。建议整删 **0 条**，预计纯删除 **0 行**，产品与正式测试增删均为 0。测试应保留原职责并校正验证方式，不重复计入 185–189。
@@ -1007,3 +1021,123 @@ validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_ev
 验收：Node `v22.23.4` 按 `.github/workflows/main-tests.yml:86` 执行 `node --test --test-concurrency=8 --test-reporter=tap`，正常 **1,854/1,854**，190 故障版 **1,853/1,854**，两版零跳过、零取消，含套件的名称摘要均为 `6900f14539a3e6da`。`wsl.exe -d wsl-elves-us -u elves-test --exec python3 -I -B scripts/agy-discovery.test.py` 通过；JDK 17、SDK 35 下 `gradlew.bat --offline --no-daemon :app:runJvmTests --continue --no-build-cache --rerun-tasks` **40/40**。管理器 `format:changed`、`format:check`、`check` 通过，`node scripts/check-arch-ratchets.mjs` **22/22**。
 
 185、189、193–195 不在本次实施范围；196–198 有其他测试拦截，不单独改；199–201 保留。无新增依赖，不保留故障注入代码，未构建安装包或 APK。
+
+## 203–223：从现行功能反查 P5 测试
+
+基线 `main@ca1b8250bca413e6d6b311a7bed96c5931749671`，2026-12-15。以下为审计和归档副本试验，不是实施记录。P1 至 P5 是**测试所保护的风险**，不是此前维护工作的 P0、P1、P2 批次。分级单位是具体场景、断言或专属夹具，同一文件可以跨级。
+
+| 等级 | 实际判断 | 本轮例子 |
+| --- | --- | --- |
+| P1 | 失守可能丢数据、串授权、误执行或误恢复 | 旧档升级、跨会话请求归属、迟到快照不能覆盖新状态 |
+| P2 | 正常使用的主流程会失败 | 发送、排队、菜单操作、分支、设置保存 |
+| P3 | 只在特定环境或状态切换下才能发现的独立缺陷 | 父链被淘汰后的中断识别、宽转窄、从首页进入网页后停止 |
+| P4 | 低风险但有独立结果，不能只因简单就删除 | 可用列宽、聚焦、目录展开后保持同一节点 |
+| P5 | 现行行为没有新增保护，或仅要求无人使用的旧实现保持某种写法 | 未加载的模拟路径、旧入口空调用、共享纯函数的重复输入及断言。必须反证后才能计入 |
+
+### 范围与证据
+
+- 从 `git archive ca1b8250b` 导出完整树。按 `.github/workflows/main-tests.yml:68–114`、`pr-build.yml` 及 `android-jvm-tests.yml:28` 核入口。扫描 `scripts/` 下 107 个 MJS 和管理端 `manager-fixture.jsx`，用 TypeScript 解析直接及具名回调；检查 395 个 Rust 源文件，用仓内 `tokenizeRust`、`measureRustFunctions` 定位带测试属性的函数；另清点 4 个 Python 文件 130 个测试方法、Android 3 个 JVM 类 40 个方法。手工验收、真实凭据和外部实例不因未进自动清单就判废弃。
+- 脚本抽取 1,770 个注册调用，Rust 抽取 2,212 个函数候选。以断言表达式包含关系初筛，脚本 77 对、Rust 49 对；其中 17 对是父用例包含子用例。另有 190 对部分相似，329 个脚本辅助函数按标识符初筛仅在单个测试体中有外部引用。这些是检索线索，包含动态展开、嵌套、同名变量及不同输入，**不是删除数量或已穷尽审查的场景数**。
+- 先查现行入口和业务约束，再让独立复核者寻找差异；主会话用相同触发条件在原版和候选版制造错误。只把没有独立产品保护的部分计入；原版独有的报错也要区分是用户能遇到的故障，还是仅有旧符号、空调用或无使用者的转导出变化。没有以两版都通过作为唯一理由。
+- 下表中 `分片/` 为 `scripts/harness-ui-state/`，两位数字表示该目录中对应编号的唯一 `.case.mjs`；未带目录的 `.test.mjs` 在 `scripts/`，`前端/` 为 `assets/harness/`，`设置/` 为其中的 `features/settings/`，`后端/` 为 `crates/elves-harness/src/`。所有行号以基线为准。
+
+### 逐项裁决
+
+| 编号 | 涉及代码 | 删除原因或候选理由 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 203 | `分片/modules.mjs:39–2530` 的 30 个无实体路径及关联配置、局部容器，逐文件见下 | 旧测试准备仍创建模拟对象，但受测代码从未导入这些路径 | 230 个短名中 30 个没有对应资源。原版在完整清单中登记 548 次，实际解析和加载均为 0；其他同名业务从不同模块进入 | B 指出 `definition(name)` 仍是有效技术依赖。单删 `draftState` 注册，`20:3388` 经 `createSendingIsolationHarness → mockModules → definition` 报 `未定义的测试模块: draftState`。只可连同关联配置整体退出 | 确认删除 | 126 | 注册表 33 行、调用侧与专属状态 93 行。保留正常路径和动态图片缩放。主动导入正对照与跨会话发送、跨后端置顶反证见下 |
+| 204 | `分片/modules.mjs` 36 个有实体的模块工厂中，66 个错误位置的字段，逐项见下 | 模拟了真实模块不提供的接口；有的已不存在，有的由别处导出 | 真实 ESM 导出、具名导入和默认工厂分别核对。63 个整行，另 3 个字段在两处同行 | B 从命名空间访问、局部替身、同名状态和实际调用反查。`restoreDraft`、`restoreSmallInputRecoveries` 等仍有真实使用者；只删错位字段。保留 `closeHistory` 和所有正确路径 | 确认删除 | 63 | 两版主动核对正确导出未少；保留 `05:3053,3214` 草稿恢复、`16:1107` 媒体调度、`02:794` 消息元数据等用例，完整测试无新增失败 |
+| 205 | `skills-settings.test.mjs:10,22,25–26,31–33,40–54`，Skills 表头纯函数用例及专用导入 | 旧页面独自计算表头时的测试仍在，两页已改从同一处计算 | `mcp-settings.test.mjs:41–66` 对同一函数、同一 `LOCAL_3/MULTI_5`、同一分组辅助函数做了全部判断，还覆盖本机分组和额外发行版 | B 找到单独的 `SKILL_ICON_ONLY_THRESHOLD` 转导出；只破坏它确实只有原 Skills 测试失败。但已没有页面读该别名，不能因此删除两个页面各自的挂载测试 | 确认删除 | 22 | 只退出这一条和 7 行导入，含分隔空行。阈值、窄屏、两种列宽、分组和图标 6 种错误均仍被拦截 |
+| 206 | `分片/16:23,1453,1482–1487,1493,1512–1517,1522,1552`，`priority-sort.test.mjs:2018`，`分片/01:1867` | 通知已从设置页移出，旧模块只收到 `null`，额外搭建一套设置控件和缓存 | `1b21ae536` 后 `前端/features/conversation/events.js:304–320` 直接处理后台静默、手动失败和标题刷新；`设置/conversation-naming.js:32` 不是这条路径 | B 指出 `01` 仍通过 `features/appearance/dialog.js:78` 导入 `mountConversationNaming`。整项去掉会改变隔离，改为仅去掉旧方法；保留 `modules.mjs:1915` 的默认挂载替身 | 部分删除 | 17 | 保留 `16:1535–1589` 真实事件，删除旧调用、专属依赖及 `1522` 两个词元；`01` 保留空覆盖。后台误提示、手动漏提示都能拦截 |
+| 207 | `goal-completed-event.test.mjs:2,5,151`，`harness-core-primitives.test.mjs:3472–3473`，`quote-references.test.mjs:127` | 仓库路径、局部连接和只读标记、拆行结果都没有读取者 | 目标事件已不读源码；分支门禁用的是 `stateMod.setConnected/setSession`；引用正文直接使用 `md` | B 发现两条路径导入仍被 `rootDir` 使用。复查 `57d3880f2` 已删除最后的 `readFile(path.join(rootDir,...))`，故应把三行作为一条链退出，不能只删导入 | 确认删除 | 6 | 保留真实状态写入、目标耗时及正文还原检查；三文件包含在前端两版清单中 |
+| 208 | `分片/01:285–286,2008`、`分片/13:1848–1849`，旧命名及侧栏选择器，包含 013、014 和 104 的 CSS 部分 | 只断言没有旧 CSS 字面量 | 实际命名设置控件和静默通知受 `01:225–235,280–284,1836`、`16:1444` 保护；现行子代理栏尺寸由 `13:1842–1845` 检查 | B 指出解析规则与整段文本检查不完全相同。主会话只插入无人匹配的旧规则，原 1/4、候选 4/4；另加可见控件或把 36px 改为 20px，两版均失败 | 部分删除 | 5 | 保留 108 的旧说明和 DOM 负向断言、只读与手机整页行为、正式资源检查。退出的是 4 条 CSS 断言和一处专属读取 |
+| 209 | `workspace-tabs.test.mjs:4,15–17,22`、`分片/08:5`，旧项 091 | 只剩未读的局部导入 | `realFormat` 和现行 DOM、菜单替身不使用这些绑定 | B 核对顶层副作用；`format.js` 仍直接加载，`modules.mjs` 仍加载图标、DOM 与菜单工具。不能去掉模块的其余绑定 | 确认删除 | 4 | 只删 4 个整行和两处 `stub` 名字，保留侧栏交互及重连 |
+| 210 | `conversation-pane-dom.test.mjs:1726–1727,1733–1734`，旧项 010 | 仅探测两面板是否暴露旧 `handleEscape` 属性 | 当前由 `前端/features/composer/session-menu-controller.js:413–428` 注册菜单，`core/overlay-coordinator.js:144–166` 处理 Esc | B 指出这是唯一拦截该属性的断言。只加无调用的空方法，原版失败、候选 9/9；实际让侧边 Esc 不收起，两版同在 `:1445` 的 PC 子场景失败 | 部分删除 | 4 | 保留 `:1732,1735–1740` 的登记、租约、真实按键及面板保持。仅旧符号缺席不再受保护，不禁止其他设置页合法同名方法 |
+| 211 | `harness-core-primitives.test.mjs:780,789–790`，`resolveEffectiveSessionSendMode` | 复制了空闲和压缩时的 3 个相同输入结果 | `send-preferences.test.mjs:81,96–99` 已检查同一生产函数，输入字段和值一致 | B 找到 `:781` 默认后端与显式 Codex 的区别、`:791` 精确原因及后续 AGY 被动运行差异。不能删整个测试 | 部分删除 | 3 | 只改空闲返回、压缩时是否排队或受限，保留组均失败；只改变含“压缩”的原因文本时仍由 core 报错 |
+| 212 | `skills-settings.test.mjs:20,176` 的 `nativePngIconData` 正例 | 与 `mcp-settings.test.mjs:193–197` 传入同一 PNG，直接调用 `前端/format.js:114` | `62427ebdf` 已让两处直连同一函数，MCP 还验证拒绝非法输入 | B 反查真实 Skills 页仍分别验证桌面与移动端图标、菜单及空态。省略直断言后，合法 PNG 被拒仍被两页检出 | 部分删除 | 1 | 只去掉该正例和一处导入名，保留 `:175,213,231–232` 的值和实际渲染检查 |
+| 213 | `skills-settings.test.mjs:439–451` 对比 `mcp-settings.test.mjs:450–461` | 全开、全关的批量目标看似相同 | `设置/extension-matrix-model.js:71–74` 共用筛选函数及相同实例启用状态 | B 核实当前只读启用映射，但两种实体结构不同。主会话让有名称且全开的 Skill 在批量关闭时漏首个目标，仍有 3 项，菜单仍可用；原 2/3、整段省略 3/3 | 驳回删除 | 0 | 恢复后 `:449` 再次报实际 3、应为 4。保留完整数量及两页各自发出的目标列表 |
+| 214 | `mcp-settings.test.mjs:463–483` 对比 `skills-settings.test.mjs:604–703` | 都有跨实例并发和 `snapshotSeq` 判断 | Skills 还测同实例串行、独占及批量等待，看似包含 MCP | B 确认任务键和回调不同。主会话将 `extension-matrix-model.js:83` 错改为字符串比较，`5/4` 仍正常，`10/9` 却接受迟到数据。原 2/3、整段省略 3/3 | 驳回删除 | 0 | 恢复后 `:482` 再次拦截。保留不同环境实例、跨位数、真实页面并发和旧服务回退 |
+| 215 | `workspace-tabs.test.mjs:1883–1901` 对比 `:1661–1710` | 7 次显隐及释放断言的字面形式都在长用例中出现 | 前者有停靠区开关和宽转窄，后者有文件切换、草稿和主会话切换 | B 指出触发事件不同。`前端/session-tools/reader-layout.js:374` 仅桌面时通知隐藏，只有前者报错 | 驳回删除 | 0 | 两版均 1/2，检查窄屏后 `pane.visible` 必须为 `false` |
+| 216 | `分片/11:1221–1272` 对比 `:2084–2204` 以及 `harness-core-primitives.test.mjs:3471` | 测试标题仍称只有 Codex，且断言同为 `threadForkAllowed()` | 老场景仍覆盖临时、关联、只读、Claude；后两组针对 ACP 能力及执行中门禁 | B 指出 `forkAvailable` 的测试替换了能力函数。去掉 `前端/features/session/capabilities.js:228` 的临时会话限制，只旧场景失败 | 驳回删除 | 0 | 对照两个分支能力场景均为 1/2，不用标题代替实际输入 |
+| 217 | `conversation-pane.test.mjs:2278` 的 `.queued-delete` 缺席 | 看起来只是旧按钮名称 | `前端/features/queue/queue.js:724–770,806–809` 的现行更多菜单包含删除项，不限制额外按钮 | B 指出菜单可与独立按钮同时出现。保留菜单并额外放回有删除动作的旧按钮，原 0/1，移除此行 1/1 | 驳回删除 | 0 | 保留负向检查：旧按钮数量应为 0，实际变为 1；与 208 的无匹配样式不同 |
+| 218 | `分片/13:1087–1172,1447` 的 `verifySessionFilesInPlaceReuse` 对比 `19:2439` | 同一文件树挂载入口 | `前端/session-files.js:1010` 分到根目录 `open()` 和 `openFile("skills/demo")` 预览 | B 确认前者在版本变化但内容不变时检查节点复用，后者测目录钻取。禁用 `:1657` 的节点复用，只有前者报错 | 驳回删除 | 0 | 两版均 1/2，保留节点身份、未卸载与预览路径两组断言 |
+| 219 | `分片/03:1274` 对比 `file-mentions.test.mjs:1477` | 文件菜单外观相同 | 前者走 `前端/features/sidebar/actions.js:518`，后者走 `features/local-files.js:830` 的正文引用入口 | B 核对工作区变更文件和正文目录的权限差异。让 `:916` 允许目录按文件打开，只有正文用例失败；屏蔽工作区菜单，反过来只有 7 种环境用例失败 | 驳回删除 | 0 | 两版分别为 7/8 和 1/8，保留 03 专用窗口夹具和正文目录检查 |
+| 220 | `后端/codex/store.rs:962–973` 的 `obsolete_task_archive_is_cleaned_after_install_without_a_runtime_compatibility_reader` 对比 `:928–960` | 旧存档迁移后结果断言相同 | 一个输入是损坏的独立 `remote-harness-task-records.json`，另一个是 `remote-harness-state.json` 中的内联字段 | B 核实 `storage.rs:366–374` 的旧档检测。只移除 `storage_upgrade.rs:1171` 对独立文件的处理，`:969` 报旧文件仍存在，内联测试通过 | 驳回删除 | 0 | Rust 定向 2/2 → 1/2。仍需验证升级完成后可启动，禁止恢复旧主档运行时读写 |
+| 221 | `scripts/claude-shared-history.test.py:855,876`，`SharedQueueHistoryTests` 的 SDK 中断识别 | 都用 `sdk_stop_rows()` | 完整父链和 `ROW_LINK_LIMIT=1` 淘汰父链不同 | B 核实完整链另测同文真人输入、附件与待确认记录。取消 `后端/claude_shared.py:139` 的同提示关联回退，仅淘汰场景在 `:892` 缺少 `nativeSdkInterruption` | 驳回删除 | 0 | WSL 隔离日志 2/2 → 1/2，不启动 Claude |
+| 222 | `apps/elves-android/app/src/test/java/com/junxin367/elves/BrowserStateMachineTest.java:217,331` | 都在 `PageStarted` 后停止 | 前者已有已提交页面 A；后者从首页进入 B，需消费清历史标志 | B 确认后者还检查迟到的页面状态。令对应 `src/main/java/com/junxin367/elves/BrowserNavigationState.java:500` 不返回清历史指令，前者通过，后者 `:338` 失败 | 驳回删除 | 0 | JVM 三套原 28+7+5 通过；故障版导航套件失败，其余两套通过。不是 Android 真机验证 |
+| 223 | `分片/modules.mjs:2383` 的 `imageZoom`，`13:1928`、`16:29` 等 | 16 次登记，没有加载这一路替身 | 真实 `前端/ui/image-zoom.js` 存在，与 203 不同 | `前端/workspace-preview.js:276` 根据预览状态动态导入；未证明所有延迟回调和图像载入路径都无需隔离 | 证据不足 | 0 | 当前不删；只有实际触发缩放模块加载并比对生命周期后才能另判 |
+
+### 203 的关联范围
+
+`分片/modules.mjs:2532–2573` 的 `definition → mockModules.add → createStub` 生成路径映射，随后 `scripts/harness-esm-loader.mjs:399–410` 存入 `mockBucket`；只有解析和加载实际命中 `:190–193,225–230` 才会按 `:299–321` 生成虚拟 ESM。**没有真实文件不等于虚拟模块不可用。** 原版正对照主动导入 30 个路径，30 次解析和加载均能记录；候选版不再提供这些虚拟路径。实际完整清单中，原版 548 次登记、0 次解析命中、0 次加载，候选版 0 次登记。下列数字是源码行数，不是调用次数。
+
+| 位置 | 仅移除的短名、局部构造或整行范围 | 净减 |
+| --- | --- | ---: |
+| `分片/20` | 新建位置 `1030,1037–1039`；`createSendingIsolationHarness:2389` 的 `draftsMap`、`submittedDrafts` 和 `draftState` 覆盖 `2390–2391,2594–2615`；拖动、侧栏及已读 `3767,4126,4133–4140,4232`。`3051,4124` 只去 `promptPm,draftState` | 39 |
+| `分片/modules.mjs` | `347 panel`、`433 draftState`、`523 metricsView`、`655 options`、`763 promptPm`、`926 slashCommands`、`1045–1046 mainPaneCallbacks/messages`、`1156 transcriptCache`、`1197 fileActions`、`1386 preview`、`1388–1389 questions/renderer`、`1408 navigation`、`1513 quotesActions`、`1615 connectionIndicator`、`1716–1719 fastMode`、`1720 fileBrowser`、`1751 sessionNavigation`、`1916 settingsDialog`、`2126–2127 mobileDrawer/readState`、`2129 searchState`、`2131 sidebar`、`2142 workspaceLayout`、`2160 fileViewer`、`2430 overlayManager`、`2519 workspacePreviewLink`、`2524 bootstrap`、`2528 sidebarDeletion` | 33 |
+| `分片/06` | `createMessageImageRefreshHarness:2622`、`createIndependentPromptOptimizationHarness:3133,3187–3193,3201`、`createQueuedReceiptHarness:5249–5259`。`3124,5208` 只去 `fastMode,settingsDialog,panel`，保留数组及其他覆盖 | 21 |
+| `workspace-tabs.test.mjs` | `createBehaviorAppLoader` 的调用处 `6421–6428` 只给旧 `sidebarDeletion` 的 `extraMocks`；`mountDesktopShellPushFixture:8277` 的 `bootstrap`，保留 `changesPages` | 9 |
+| `分片/08` | `sideCreationNavigationHarness:1862,1918–1922`、`initialPageHarness:3032`、持久侧边关闭 `4225`；`4485,4632` 只去 `readState` | 8 |
+| `分片/03` | 手机侧栏 `2037–2038,2046,2072–2073`；`openWorkspaceWindowFixture:1209` 只去 `fileBrowser` | 5 |
+| `分片/13` | `createSidebarHarness:515,570`、`createLiveSelectionHarness:4306–4307,4383`；`716,1822` 只去 `readState` | 5 |
+| `分片/02` | `SESSION_COMPOSER_PLAIN_MODULES:195`、单会话重同步 `1439`、Claude 历史同步 `3865` 的 `promptPm` | 3 |
+| `分片/07`、`分片/11`、`conversation-pane.test.mjs` | 网络恢复 `07:4995` 的 `connectionIndicator`；分支回执 `11:1644` 的 `panel`；孤立事件 `:1948` 的 `sidebar`。各 1 行 | 3 |
+
+`4595d2ad3` 将 `20` 的 VM 用例改为 ESM 时已经有模拟草稿状态；`244c9fc9b` 收成短名。这个例子证明测试迁移时保留了无效准备，不证明每个虚拟路径曾经是生产文件。保留 `前端/features/composer/drafts.js:33–86` 的真实草稿集合、会话发送与 `core/stores.js` 上的 `transcriptCache`，也保留真正的 `features/approvals.js:213`、`features/session/related-state.js:63`、`features/sidebar/list.js:226`、`features/sidebar/thread-deletion.js:59`。不做同名全局删除。
+
+### 204 的关联范围
+
+按单个注册路径核对默认工厂与**同一模块**的实际导出。首次静态筛查 78 个不匹配键，排除 203 中已有的 11 个字段，再用 `分片/module-fixture.mjs:115–132` 的真实 ESM 探测排除 `modules.mjs:2518` 的 `prosemirrorEsm.closeHistory`。剩下 36 个模块 66 个键，以下行号都在 `分片/modules.mjs`。保留所有实际存在的模块、加载器和默认补全逻辑。
+
+例如 `前端/features/composer/drafts.js:339` 真正导出 `restoreSmallInputRecoveries`，`draft-restore.js:488` 真正导出 `restoreDraft`，`modules.mjs:485,424` 的正确替身都保留。`composer.js:43,46` 从 `send-state.js:75` 获得 `clearPendingFeedbackTimer`；`features/conversation/user-message-nav.js:17` 读取 `ui/tooltip.js:425` 的 `HOVER_POPUP_DELAY_MS`，不是 `registerTooltip`。生产状态对象上的同名属性、单用例自己构造的协作对象和第三方模块不在范围内。
+
+| 类别 | 默认工厂与范围 |
+| --- | --- |
+| 输入、模型、草稿 | `backgroundTasks:73`、`composerComposer:401`、`draftRestore:430`、`drafts:501`、`modelCatalog:571–575`、`optionsState:649`、`composerPermissions:661–662`、`promptEditor:707,725–729,733–734`、`promptOptimizationState:755–759`、`scheduledState:841` 仅 `maxScheduledAtMs`、`skillCatalog:898` |
+| 回执、目标和渲染 | `receiptContext:1082`、`receiptRegistry:1096`、`goalComposer:1218`、`goalState:1272`、`media:1353`、`messageEdit:1383`、`userContent:1405`、`queuedEdit:1439–1442`、`sentDisplay:1460`、`render:1549–1550` |
+| 会话、设置和平台 | `connectionState:1676–1677`、`related:1825,1833–1834`、`sidePanel:1847`、`threadCache:1886,1900–1902`、`sharedState:1943–1944`、`shellState:1980`、`shell:1986` 仅 `installSessionWindowTitleSync,applyWorkspaceWindowMode`、`sidebarActions:1999`、`deletionState:2016`、`listState:2072`、`threadDeletion:2136`、`platform:2228`、`pwa:2237–2239`、`sessionStatus:2262`、`tooltip:2513` |
+
+### 证据与复现
+
+**前端整体验收。** Windows、Node `v22.23.4`，以 `.github/workflows/main-tests.yml:86` 为文件清单，执行 `node --test --test-concurrency=8 --test-reporter=tap`，不与 `harness-ui-state.test.mjs` 聚合入口双跑。正常原版和加载跟踪原版各 **1,854/1,854**；仅省略 203、204、207–211 时 **1,854/1,854**；仅省略 205–212 的 62 行时 **1,853/1,853**；最终 251 行候选版带跟踪及不带跟踪各 **1,853/1,853**，均为 4 个套件、无取消或跳过。含套件的排序名称 SHA-256 前 16 位从 `6900f14539a3e6da` 到 `6b57c22cdfd642e2`，按名称和重数逐项比对仅少 205，无新增或改名。
+
+跟踪两版各有 46 份进程记录。`mockModules` 的登记次数 50,650 → 50,091，加载器的替身加载次数 46,369 → 46,358。差异来自 203 的 548 次无效登记及 206 的 11 次设置页相关替身加载；除了 16 分片，按测试文件和路径对比其他替身加载次数不变。`scripts/arch-ratchets-r30.mjs:322` 的 `measureFrontendTestInlineMocks` 在两版输出：内联 31 → 31，直接重度覆盖 228 → 228，加载器重度覆盖 304 → 300；未调整门槛。以上不是吞吐量或耗时结论。
+
+**故障核对。** 让 `前端/features/composer/session-send-controller.js:2055` 发送空线程 ID，`20:2853` 在两版都报错；将 `features/sidebar/actions.js:414` 误绑到当前后端，主会话 Codex 离线但另一实例在线的 `20:4119` 在两版都失败。主动探测 `drafts.restoreSmallInputRecoveries`、`draftRestore.restoreDraft`、`promptEditor.getPromptPmView`、`modelCatalog.modelContextKey` 在两版均为函数；66 个错误位置字段从有到无，所查工厂中其余与真实导出对应的键缺失数仍为 0。
+
+**205、212：为什么只退一条完整用例。** `7818e0653` 先有 MCP 测试；`fa8ffbc63` 把矩阵计算抽成共享模型并新增 Skills 测试。`84f1b22de^` 的 Skills 页面还从 `skills-header-model.js` 导入表头函数；`84f1b22de` 起两页使用公共外壳。现行 `设置/skills-settings.js:22,38` 和 `mcp-settings.js:18,54` 分别传入自身配置，`extension-settings-shell.js:37–48,179–194,653,775,790` 直接读共享模型，见 `docs/product-standards/core/product-behavior.md:524–525`。
+
+通过真实 ESM 对比，两套 header 模块有 11 个同名函数与共享模型是同一函数对象。将 `extension-matrix-model.js:7,13,17,19,34,42` 分别改为阈值 3、忽略窄宽、纯图标 60px、长名 104px、自定义发行版错误图标、合并不同发行版，两版均失败。反向只把 Skills 转导出常量从 4 指到 680，两文件原 18/19、候选 18/18：失去的是无人使用的别名检查，不是页面检查。三份设置测试正常版 21/21、最终版 20/20。Git 可确认需求迭代后未退掉等价检查，不能证明是谁或是否由 AI 编写。
+
+**206、208、210：确认有损失的检查内容。** `16` 中只删除与旧函数相关的默认设置导入、控件、配置和缓存，不动真实事件输入。让旧函数对 `null` 直接解引用，原 0/1、候选 1/1；把 `events.js:307` 改成后台也弹提示或手动失败不提示，两版分别 0/1。`01:1867` 整行省略会少一次设置模块替身加载，只删方法后仍加载。禁止把设置页面、失败条 DOM 或实际事件判断一并划掉。本轮不删生产导出。
+
+对 `conversation-pane-dom` 选择包含 `真实 index.html 端到端验收` 的父测试，并核实 PC 子测试实际运行；只匹配子标题时的文件占位结果不计。让模型菜单收到 Esc 后不收起，在真实无头 Chromium 和本地模拟服务中，两版均 7/9，失败是同一个 PC 子场景及其父测试，实际等待 `.model-settings` 隐藏超时。仅添加未调用的 `handleEscape` 或未命中 DOM 的旧 CSS 选择器，候选版不再报警。这是有意去除内部写法检查，非所有故障逐字等价。
+
+**跨语言反证。** 在隔离副本执行 `cargo test --offline --locked -q -j 6 --target-dir ../p5-target --config profile.test.debug=0 -p elves-harness --lib -- legacy_task_records_are_retired obsolete_task_archive_is_cleaned --test-threads=1`；`wsl.exe -d wsl-elves-us -u elves-test --exec python3 -I -B scripts/claude-shared-history.test.py` 限定上述两个 `SharedQueueHistoryTests` 方法；JDK 17、SDK 35 下在 Android 工程执行 `gradlew.bat --offline --no-daemon :app:runJvmTests --continue --no-build-cache`。只在副本注入反例，未运行发布、安装、付费实例或线上数据操作。原 193–194 的断言问题不等于业务场景可删，不并入本轮。
+
+## 224：P5 测试清理实施与验收
+
+2026-12-15，Windows x64、Node `v22.23.4`，基线 `main@ca1b8250bca413e6d6b311a7bed96c5931749671`。实施 203、204、205、207、209 和 206、208、210、211、212 的可删部分。213–222 的独立行为检查及 223 的图片缩放替身保留。未修改产品、依赖、工作流或架构门槛。
+
+| 实际范围（相对基线，不含台账） | 文件 | 删除行 | 新增行 | 净减行 |
+| --- | ---: | ---: | ---: | ---: |
+| `scripts/harness-ui-state/modules.mjs`：30 个无实体路径的短名和 36 个模块中 66 个错位字段 | 1 | 101 | 2 | 99 |
+| `scripts/harness-ui-state/*.case.mjs`：配套配置、无读取者的状态、旧通知调用和旧 CSS 检查 | 10 | 129 | 14 | 115 |
+| `scripts/*.test.mjs`：重复表头用例、等价断言、旧属性检查及无效准备 | 8 | 55 | 3 | 52 |
+| 合计 | **19** | **285** | **19** | **266** |
+
+`git diff --numstat -- scripts` 的新增侧是缩短后的数组、导入、解构和模拟配置，以及两条同步修正的注释，没有新增测试或接替逻辑。与试删的 251 行相比，Biome 将 `13-context-menu-live-store.case.mjs` 的依赖数组和 `modules.mjs` 的 `scheduledState` 分别多收起 11 行和 3 行，`goal-completed-event.test.mjs` 少 1 个空行。差额 15 行不代表另发现 15 行失效逻辑。
+
+**测试名单。** 修改 18 个既有测试文件及 1 个共享夹具，整删 205 的 Skills 表头纯规则用例 1 条，新增 0 条，未整删文件。按 `.github/workflows/main-tests.yml:86` 和 `pr-build.yml:140` 的相同清单运行 `node --test --test-concurrency=8 --test-reporter=tap`。`git archive` 原版 **1,854/1,854**，清理后工作区 **1,853/1,853**，各 4 个套件，失败、取消、跳过均为 0。按名称及重复次数核对，仅少 205；含套件的排序名称 SHA-256 前 16 位为 `6900f14539a3e6da` → `6b57c22cdfd642e2`。
+
+**故障复测。** 将正式清理后的 19 个文件复制到归档副本，先跑正常对照，再逐一注入和还原 13 种故障，全部由保留测试检出。下表分数为通过数 / 所选测试数，故障版失败符合预期。
+
+| 关联编号 | 在副本注入的故障 | 正常对照与故障结果 |
+| --- | --- | --- |
+| 203、204 | 发送时将线程 ID 清空；以主面板连接状态阻止在线的另一后端置顶 | 分片 20 各 1/1 → 0/1，分别报 `thread-a` 变空、置顶请求 1 次变 0 次 |
+| 205、212 | 图标阈值 4 改 3；拒绝合法 PNG | MCP 表头 1/1 → 0/1；MCP 和 Skills 图标 2/2 → 0/2 |
+| 206、208 | 后台命名失败误提示；手动失败漏提示；命名设置多出一行控件；只读子代理栏 36px 改 20px | 分片 16、01、13 的对应场景分别 1/1 → 0/1 |
+| 210 | 侧边模型菜单消费 Esc 却不关闭 | 真实浏览器 9/9 → 7/9，PC 子场景等待侧边 `.model-settings` 隐藏超时，父测试随之失败；手机子场景仍通过 |
+| 211 | 空闲误排队；压缩时误引导；压缩时漏报受限；仅改错受限原因 | 每次 2/2 → 1/2，前三种由 `send-preferences` 检出，最后一种仅由保留的 `harness-core-primitives` 检出 |
+
+`npm --prefix apps/elves-management run format:changed`、`format:check`（341 个文件）、`check`（256 项资源、238 个 JS 文件及类型检查）通过。`node scripts/check-arch-ratchets.mjs` 全检 **22/22**，内联模拟 31、`mockModules` 重度覆盖 228、`moduleLoader` 重度覆盖 304 → 300。未将试验脚本、注入故障或防旧写法回流的测试纳入项目。

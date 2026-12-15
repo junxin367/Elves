@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import path from "node:path";
 import test from "node:test";
 import "./harness-test-safety.mjs";
-import { fileURLToPath } from "node:url";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { withHarnessMocks } from "./harness-esm-loader.mjs";
 
@@ -147,8 +145,6 @@ const { flushPendingStreamItemsFor, flushStreamingTickFor, scheduleStreamItemUpd
 const { createWindowedTranscriptController } = await import("../assets/harness/features/conversation/windowed-transcript.js");
 const { clearStreamPacer, syncStreamText } = await import("../assets/harness/features/conversation/stream-pacer.js");
 const { installComposerTooltips, setComposerTooltips } = await import("../assets/harness/ui/tooltip.js");
-
-const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 test("stripGoalSentinelForDisplay 仅剥离非代码块正文中的完成与取消哨兵，流式期暂隐半截尾部", () => {
   assert.equal(stripGoalSentinelForDisplay("修复完成并通过验证。\n\n<!-- GOAL_COMPLETE -->"), "修复完成并通过验证。");

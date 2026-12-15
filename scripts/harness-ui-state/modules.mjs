@@ -70,7 +70,6 @@ const modules = {
       updateSessionMenuAria: noop,
       preserveBackgroundTaskSnapshot: value => value,
       visibleTaskTurn: value => value,
-      withBackgroundTaskPlaceholder: value => value,
       taskNoticeText: () => "",
     }),
   ],
@@ -344,7 +343,6 @@ const modules = {
       requestsSnapshotIsVersioned: () => false,
     }),
   ],
-  panel: ["features/approval/panel.js", () => ({ fitApprovalArea: noop, renderApprovals: noop, renderClaudeControlNotices: noop })],
   approvals: ["features/approvals.js"],
   claudeNotices: [
     "features/claude-notices.js",
@@ -398,7 +396,6 @@ const modules = {
       mountComposerScroll: () => ({ dispose: noop }),
       syncPendingFeedbackTimer: noop,
       buildMainComposerGuardSnapshot: () => ({}),
-      clearPendingFeedbackTimer: noop,
       updateComposer: noop,
       evaluateMainComposerGuards: () => ({}),
       canSendMainComposerMessage: () => true,
@@ -427,10 +424,8 @@ const modules = {
       restoreQueuedMessageEdit: noop,
       clearPrivateInputs: noop,
       clearSubmittedDraft: noop,
-      restoreSmallInputRecoveries: noop,
     }),
   ],
-  draftState: ["features/composer/draft-state.js", () => ({ recoveryGeneration: 1 })],
   drafts: [
     "features/composer/drafts.js",
     () => {
@@ -498,7 +493,6 @@ const modules = {
         ordinaryInputRecord: value => value,
         draftStorageError: "",
         draftKeyBackend: () => "codex",
-        restoreDraft: noop,
       };
       return api;
     },
@@ -520,7 +514,6 @@ const modules = {
     }),
   ],
   inputContent: ["features/composer/input-content.js", () => ({ queuedMessageInputDraft: () => ({}), composerInputContent: () => ({ prompt: "" }) })],
-  metricsView: ["features/composer/metrics-view.js"],
   metrics: [
     "features/composer/metrics.js",
     () => ({
@@ -568,11 +561,6 @@ const modules = {
       modelContext: () => ({ backend: "codex", instanceId: "codex:local", projectId: "" }),
       syncBackendModels: noop,
       modelIdentityMatches: () => false,
-      activeModelEffortChoices: () => [],
-      catalogModelsForScope: () => [],
-      modelDisplayName: value => value,
-      modelSearchLabel: value => value,
-      modelSupportsEffort: () => false,
     }),
   ],
   modelChoice: [
@@ -646,20 +634,16 @@ const modules = {
       minDisplayableModelCatalogVersion: 8,
       setModelDefaults: noop,
       setModelsScope: noop,
-      selectedEffort: "",
       modelsRetryAt: 0,
       modelsNeedsRevalidate: false,
       invalidateModelSettings: noop,
     }),
   ],
-  options: ["features/composer/options.js"],
   composerPermissions: [
     "features/composer/permissions.js",
     () => ({
       loadInstancePermissionCatalog: asyncNoop,
       changeComposerPermissions: asyncNoop,
-      composerPermissionOptions: () => [],
-      syncComposerPermissionsFor: noop,
       updateComposerPermissions: noop,
     }),
   ],
@@ -704,7 +688,6 @@ const modules = {
       insertPmSkillAtSlash: noop,
       skillNodeKey: s => `${s.name}\0${s.path}`,
       syncPmSkillMentions: noop,
-      syncPromptContent: noop,
       promptDomText: node => String(node?.value || ""),
       ensureScheduledPromptSpacing: noop,
       destroyProseMirrorPrompt: noop,
@@ -722,16 +705,9 @@ const modules = {
       insertPmInlineQuoteAtRange: noop,
       mountProseMirrorPrompt: () => ({ view: { state: { doc: { textContent: "" } } }, destroy: noop }),
       skillToken: s => `$${s?.name || ""}`,
-      clearPromptEditor: noop,
-      pastePromptCodexSkills: noop,
-      pastePromptInlineMentions: noop,
-      registerPromptEditorHandlers: noop,
-      installPromptEditor: noop,
       pmFileMentionNodeKey: () => "",
       pmInlineQuoteNodeKey: () => "",
       resolvePmDocRange: () => null,
-      configurePromptEditor: noop,
-      syncPromptEmptyClasses: noop,
     }),
   ],
   promptOptimizationState: [
@@ -752,15 +728,9 @@ const modules = {
       clearPromptOptimizations: noop,
       getPromptOptimizationSettingsDialog: () => null,
       setPromptOptimizationSettingsDialog: noop,
-      promptOptimizationSupported: () => true,
-      promptOptimizationNoticeMessage: () => "",
-      promptOptimizationTargetForPane: () => null,
-      syncOptimizationHosts: noop,
-      updatePromptOptimizationControl: noop,
     }),
   ],
   promptOptimization: ["features/composer/prompt-optimization.js"],
-  promptPm: ["features/composer/prompt-pm.js", () => ({ getPromptPmView: () => null })],
   prosemirrorPrompt: [
     "features/composer/prosemirror-prompt.js",
     () => ({
@@ -836,10 +806,7 @@ const modules = {
       cancelScheduledMessage: asyncNoop,
     }),
   ],
-  scheduledState: [
-    "features/composer/scheduled-state.js",
-    () => ({ scheduledTimeLabel: () => "", setSelectedScheduledAt: noop, maxScheduledAtMs: now => now + 86_400_000 }),
-  ],
+  scheduledState: ["features/composer/scheduled-state.js", () => ({ scheduledTimeLabel: () => "", setSelectedScheduledAt: noop })],
   selectedSkills: ["features/composer/selected-skills.js", () => ({ renderSelectedSkills: noop, removeAdjacentPromptToken: noop })],
   sendState: [
     "features/composer/send-state.js",
@@ -895,7 +862,6 @@ const modules = {
       setSkillLoading: noop,
       setSkillRenderVersion: noop,
       setSkillScope: noop,
-      availableSkillsForContext: () => [],
       skillLoading: false,
       readSkillsForScope: () => [],
       goalComposerIcon: () => "goal",
@@ -923,7 +889,6 @@ const modules = {
       subscribeSkillCatalog: () => noop,
     }),
   ],
-  slashCommands: ["features/composer/slash-commands.js"],
   warm: ["features/composer/warm.js", () => ({ warmSessionOnInput: noop })],
   compaction: [
     "features/conversation/compaction.js",
@@ -1042,8 +1007,6 @@ const modules = {
       liveThreadStoreCount: () => 0,
     }),
   ],
-  mainPaneCallbacks: ["features/conversation/main-pane-callbacks.js"],
-  messages: ["features/conversation/messages.js"],
   pendingState: [
     "features/conversation/pending-state.js",
     () => ({
@@ -1079,7 +1042,6 @@ const modules = {
       receiptStorageKey: "elves-pending",
       clearStoredReceipts: noop,
       clearReceiptActivity: noop,
-      reportMutationError: noop,
     }),
   ],
   receiptRegistry: [
@@ -1093,7 +1055,6 @@ const modules = {
       installReceipt: noop,
       stopReceiptChecks: noop,
       reserveReceipt: () => null,
-      receiptBelongsHere: () => false,
       syncReceiptView: noop,
       removeReceipt: noop,
       clearReceiptRegistry: noop,
@@ -1153,7 +1114,6 @@ const modules = {
     }),
   ],
   taskPlanScroll: ["features/conversation/task-plan-scroll.js", () => ({ taskPlanScrollHandled: () => false })],
-  transcriptCache: ["features/conversation/transcript-cache.js"],
   transcriptEvents: [
     "features/conversation/transcript-events.js",
     () => ({
@@ -1194,7 +1154,6 @@ const modules = {
     }),
   ],
   windowedTranscript: ["features/conversation/windowed-transcript.js"],
-  fileActions: ["features/files/file-actions.js"],
   composerSubmission: [
     "features/goal/composer-submission.js",
     () => ({
@@ -1215,7 +1174,6 @@ const modules = {
       goalPayloadForThread: () => null,
       goalComposerStorageRecord: value => value,
       validGoalComposerDraft: () => true,
-      goalComposerPlaceholder: "",
       restoreGoalComposerRecoveries: noop,
     }),
   ],
@@ -1269,7 +1227,6 @@ const modules = {
       goalEditBaseline: () => null,
       sameGoalEditBaseline: () => true,
       goalComposerReceiptMessage: () => "",
-      restoreGoalComposerDrafts: noop,
     }),
   ],
   status: ["features/goal/status.js", () => ({ resumePendingGoalEditReceipts: noop })],
@@ -1350,7 +1307,6 @@ const modules = {
       installMarkdownRefresh: noop,
       renderImageViewItem: () => null,
       renderImageViewGroup: () => null,
-      scheduleMermaidBlocks: noop,
     }),
   ],
   messageActions: ["features/messages/message-actions.js", () => ({ renderMessageActions: noop })],
@@ -1380,13 +1336,9 @@ const modules = {
       noteLocalMessageEditStarted: noop,
       isMessageEditApplied: () => false,
       messageEditor: () => null,
-      syncEditableMessageMetadata: noop,
     }),
   ],
-  preview: ["features/messages/preview.js"],
   questionReply: ["features/messages/question-reply.js", () => ({ claudeQuestionReplies: () => null, renderQuestionReplyPairs: noop })],
-  questions: ["features/messages/questions.js"],
-  renderer: ["features/messages/renderer.js"],
   subagents: ["features/messages/subagents.js", () => ({ isSubagentItem: () => false, subagentTool: () => null })],
   toolInfo: ["features/messages/tool-info.js", () => ({ skillReadInfo: () => null, commandText: item => item.command || "" })],
   toolOutput: ["features/messages/tool-output.js", () => ({ renderToolOutput: noop })],
@@ -1402,10 +1354,8 @@ const modules = {
       userMessageHasSkills: () => false,
       readMarkRequests: new Map(),
       messageEditText: () => "",
-      messageImageAsset: () => null,
     }),
   ],
-  navigation: ["features/navigation.js"],
   notifications: ["features/notifications.js", () => ({ drainPendingNotificationOpen: noop, setPendingNotificationOpen: noop })],
   queue: [
     "features/queue/queue.js",
@@ -1436,10 +1386,6 @@ const modules = {
       buildDraftFromQueuedPayload: () => null,
       mergeOrdinaryDrafts: a => a,
       restoreUnfinishedQueuedMessageEdit: noop,
-      renderQueuedEditRecoveryControls: noop,
-      queuedEditHasOriginalImages: () => false,
-      clearQueuedMessageEditState: noop,
-      hiddenQueuedEditingIds: () => null,
     }),
   ],
   sentDisplay: [
@@ -1457,7 +1403,6 @@ const modules = {
       sentMessageDisplayFor: () => null,
       sentMessageDisplays: new Map(),
       withSentMessageDisplays: value => value,
-      legacySentDisplayTurn: () => false,
     }),
   ],
   queueState: [
@@ -1510,7 +1455,6 @@ const modules = {
       sameQueueOrder: () => true,
     }),
   ],
-  quotesActions: ["features/quotes/actions.js"],
   model: [
     "features/quotes/model.js",
     () => ({
@@ -1546,8 +1490,6 @@ const modules = {
       renderMessageQuotesBar: noop,
       openQuotePreviewPopover: noop,
       locateQuoteTarget: noop,
-      renderComposerQuotes: noop,
-      renderQuoteChipStrip: noop,
     }),
   ],
   quotesSelection: ["features/quotes/selection.js", () => ({ resolveTargetWritablePane: () => null })],
@@ -1612,7 +1554,6 @@ const modules = {
       serviceSideThread: () => false,
     }),
   ],
-  connectionIndicator: ["features/session/connection-indicator.js"],
   connectionState: [
     "features/session/connection-state.js",
     () => ({
@@ -1673,8 +1614,6 @@ const modules = {
       connectionPollPending: false,
       setConnectionPollPending: noop,
       connectionRecoveryRequest: null,
-      composerDiagnosticState: "",
-      setComposerDiagnosticState: noop,
       restoreAuthenticationRequirement: noop,
       setLoginPageCleanup: noop,
       setSessionRequest: noop,
@@ -1713,11 +1652,6 @@ const modules = {
       installChannelConfigurationObserver: noop,
     }),
   ],
-  fastMode: [
-    "features/session/fast-mode.js",
-    () => ({ computeFastState: () => ({ visible: false, active: false, writing: false }), toggleFastMode: asyncNoop }),
-  ],
-  fileBrowser: ["features/session/file-browser.js"],
   instanceCatalog: [
     "features/session/instance-catalog.js",
     () => ({ loadSessionInstances: asyncNoop, setInstanceDisplay: asyncNoop, renderSessionInstances: noop }),
@@ -1748,7 +1682,6 @@ const modules = {
   lifecycle: ["features/session/lifecycle.js"],
   login: ["features/session/login.js", () => ({ showConnectionRecovery: noop, handleInitialConnectionError: noop })],
   nativeProjects: ["features/session/native-projects.js"],
-  sessionNavigation: ["features/session/navigation.js"],
   openIn: [
     "features/session/open-in.js",
     () => ({
@@ -1822,7 +1755,6 @@ const modules = {
       showSideCreation: noop,
       updateSideCreationStatus: noop,
       openRelatedThread: asyncNoop,
-      syncRelatedMenuCapabilities: noop,
       renderRelatedOperationStatus: noop,
       rememberTransientHistory: noop,
       loadRelatedThreads: asyncNoop,
@@ -1830,8 +1762,6 @@ const modules = {
       createDesktopSideThread: asyncNoop,
       restoreRelatedOperations: noop,
       runRelatedOperation: asyncNoop,
-      syncRequestedSideInput: noop,
-      syncSideThreadUnread: noop,
     }),
   ],
   sidePanel: [
@@ -1844,7 +1774,6 @@ const modules = {
       installSessionWindowTitleSync: noop,
       syncPaneSidePresence: noop,
       releasePaneSidePresence: noop,
-      activeWorkspaceSidePanel: () => false,
     }),
   ],
   threadCache: [
@@ -1883,7 +1812,6 @@ const modules = {
       restoreCachedModelCatalogEntry: noop,
       applyCachedModelCatalog: noop,
       rememberCachedModelCatalog: noop,
-      rememberThreadDisplayList: noop,
       workspaceViewCache: { get: () => null, set: noop, delete: noop, clear: noop },
       relatedMenuCache: { get: () => null, set: noop, delete: noop, clear: noop },
       normalizeCachedModelCatalog: value => value,
@@ -1897,9 +1825,6 @@ const modules = {
       scheduleReadingPosition: noop,
       readingPositionTimer: null,
       cachedModelCatalogs: new Map(),
-      rememberThreadDisplay: noop,
-      cachedThreadDisplay: () => null,
-      threadDisplayReady: () => true,
     }),
   ],
   threadDisplay: [
@@ -1913,7 +1838,6 @@ const modules = {
     }),
   ],
   conversationNaming: ["features/settings/conversation-naming.js", () => ({ mountConversationNaming: () => ({ show: noop, hide: noop, dispose: noop }) })],
-  settingsDialog: ["features/settings/dialog.js", () => ({ openSettingsDialog: noop })],
   instanceApiSettings: ["features/settings/instance-api-settings.js", () => ({ mountInstanceApiSettings: () => ({ dispose: noop }) })],
   instanceSettingsCache: [
     "features/settings/instance-settings-cache.js",
@@ -1940,8 +1864,6 @@ const modules = {
       subscribeSharedSettings: () => noop,
       sharedSettingsWritable: () => true,
       notifySharedSettings: noop,
-      receiveSharedSettings: noop,
-      saveSharedSettings: asyncNoop,
     }),
   ],
   shared: [
@@ -1977,13 +1899,12 @@ const modules = {
       setMessagesResizeObserver: noop,
       setSidebarLayoutCleanup: noop,
       setWorkspaceOpenIn: noop,
-      syncAppearanceThemeControls: noop,
       announceAppReady: noop,
       setDesktopSidebarOpen: noop,
       setSyncRelatedSidebarLayout: noop,
     }),
   ],
-  shell: ["features/shell.js", () => ({ installSessionWindowTitleSync: noop, applyWorkspaceWindowMode: noop, shell: noop })],
+  shell: ["features/shell.js", () => ({ shell: noop })],
   sidebarActions: [
     "features/sidebar/actions.js",
     () => ({
@@ -1996,7 +1917,6 @@ const modules = {
       restoreSidebarPreferences: noop,
       openIndependentThreadWindow: noop,
       bindSidebarRowMenu: noop,
-      sidebarPreferences: {},
       filterSideThreadSidebar: noop,
       sidebarFilters: {},
       hasPendingRecentPrioritySort: () => false,
@@ -2013,7 +1933,6 @@ const modules = {
       threadDeletionKey: value => value,
       threadDeletions: new Map(),
       threadDeletionChecks: new Set(),
-      threadDeletionRecord: () => null,
       threadDeletionStorageKey: "elves-thread-deletions",
       restoreThreadDeletions: noop,
       setThreadDeletion: noop,
@@ -2069,7 +1988,6 @@ const modules = {
         collapsedSidebarSections: new Set(),
         sidebarRecentDateGroups: items => (items.length ? [{ key: "today", label: "今天", items }] : []),
         cancelSidebarClearableRetry: noop,
-        recentPrioritySelectionSuppressions: new Set(),
         mergeIncompleteSidebar: (_p, c) => c,
         applySidebarThreadOwnership: noop,
         collapsed: new Set(),
@@ -2123,23 +2041,17 @@ const modules = {
       recentPriorityMenuOptions: () => [],
     }),
   ],
-  mobileDrawer: ["features/sidebar/mobile-drawer.js", () => ({ closeMobileSidebar: noop })],
-  readState: ["features/sidebar/read-state.js", () => ({ syncSideThreadUnread: noop, syncClientUnreadBadge: noop })],
   searchAutoClose: ["features/sidebar/search-auto-close.js"],
-  searchState: ["features/sidebar/search-state.js"],
   selectedThreadReconcile: ["features/sidebar/selected-thread-reconcile.js", () => ({ createSelectedThreadReconciler: () => ({ reconcile: () => {} }) })],
-  sidebar: ["features/sidebar/sidebar.js"],
   threadDeletion: [
     "features/sidebar/thread-deletion.js",
     () => ({
       applyThreadDeletion: noop,
-      deleteThread: asyncNoop,
       checkThreadDeletion: asyncNoop,
       deleteSidebarThread: asyncNoop,
       threadDeletionConflict: () => false,
     }),
   ],
-  workspaceLayout: ["features/workspace-layout.js"],
   filePreview: [
     "file-preview.js",
     () => ({
@@ -2157,7 +2069,6 @@ const modules = {
     }),
   ],
   fileReference: ["file-reference.js", () => ({ ...realFileReference })],
-  fileViewer: ["file-viewer.js"],
   format: [
     "format.js",
     () => ({
@@ -2225,7 +2136,6 @@ const modules = {
       postPlatformMessage: noop,
       setAndroidNotificationSettings: asyncNoop,
       installAndroidClickHapticFeedback: noop,
-      desktopClient: () => false,
     }),
   ],
   pwa: [
@@ -2234,9 +2144,6 @@ const modules = {
       beginPwaForegroundWork: () => noop,
       getPwaCacheState: () => ({ status: "idle" }),
       retryPwaCache: asyncNoop,
-      pwaInstalled: () => false,
-      isPwaStandalone: () => false,
-      setPwaThemeColor: noop,
     }),
   ],
   recoveryStore: ["recovery-store.js"],
@@ -2259,7 +2166,6 @@ const modules = {
     () => ({
       sessionStatusPresentation: () => ({ state: "idle", label: "" }),
       normalizeSessionStatus: () => null,
-      sidebarAttentionState: () => "idle",
       statusTypeOf: status => (typeof status === "string" ? status : status?.type || ""),
       isActiveStatusType: type => type === "active" || type === "inProgress" || type === "running",
     }),
@@ -2427,7 +2333,6 @@ const modules = {
     }),
   ],
   notice: ["ui/notice.js", () => ({ notice: noop, syncNoticeOwner: noop })],
-  overlayManager: ["ui/overlay-manager.js"],
   popup: [
     "ui/popup.js",
     () => {
@@ -2510,22 +2415,18 @@ const modules = {
       HOVER_POPUP_DELAY_MS: 300,
       sideTooltipPoint: () => ({ left: 0, top: 0 }),
       dismissPinnedRichTooltip: noop,
-      registerTooltip: noop,
     }),
   ],
   workspaceBranch: ["ui/workspace-branch.js"],
   mermaidEsm: ["vendor/mermaid.esm.js"],
   prosemirrorEsm: ["vendor/prosemirror.esm.js", () => ({ closeHistory: noop })],
-  workspacePreviewLink: ["workspace-preview-link.js"],
   workspacePreview: [
     "workspace-preview.js",
     () => ({ openWorkspacePreviewWindow: noop, normalizeWorkspacePreview: value => value, openImagePreviewDialog: () => ({ close: noop }) }),
   ],
-  bootstrap: ["core/bootstrap.js"],
   globalInput: ["features/global-input.js"],
   pageLifecycle: ["features/session/page-lifecycle.js"],
   lazySessionTools: ["features/session/lazy-session-tools.js"],
-  sidebarDeletion: ["features/sidebar/deletion.js"],
   changesPages: ["session-tools/changes-pages.js"],
 };
 

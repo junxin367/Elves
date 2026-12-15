@@ -2015,7 +2015,6 @@ test("三端统一 5 秒防重复刷新抑制与到期补拉（含 Codex readSta
         connectionState: { stream: { readyState: 1 } },
         related: { retireNativeSideThreads: asyncNoop },
         threadCache: { readScope: () => "scope-a", threadDisplayKey: () => "k" },
-        conversationNaming: { receiveConversationNaming: noop },
         shellState: { sessionMenu: { markSideThreadRead: noop, invalidate: () => false } },
       },
     ),

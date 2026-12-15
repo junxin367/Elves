@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mockAuxController, mockComposerController, plainPromptParts } from "./composer-fixture.mjs";
 import { forwardPaneEvent } from "./history-fixture.mjs";
-import { moduleLoader, stub, mockModules, loadModules } from "./modules.mjs";
+import { moduleLoader, mockModules, loadModules } from "./modules.mjs";
 import {
   noop,
   asyncNoop,
@@ -1859,7 +1859,6 @@ async function sideCreationNavigationHarness() {
       "render",
       "toolbar",
       "deletionState",
-      "readState",
       "approvalRequests",
       "approvalState",
     ],
@@ -1914,11 +1913,6 @@ async function sideCreationNavigationHarness() {
         requestSideComposerFocus: noop,
         syncRequestedSideInput: () => prompt.focus(),
         syncSideThreadPresence: noop,
-      },
-      mobileDrawer: {
-        closeMobileSidebar: () => {
-          sidebarOpen = false;
-        },
       },
       listState: {
         applySidebarThreadTitle: (...args) => hooks.applySidebarThreadTitle(...args),
@@ -3029,7 +3023,6 @@ async function initialPageHarness({ readOnly = false, suppress = false } = {}) {
       "shellState",
       "deletionState",
       "listState",
-      "mobileDrawer",
     ],
     overrides: {
       eventsClient: {
@@ -4222,7 +4215,6 @@ test("持久侧边关闭的迟到回执绑定原主会话，关闭隐藏标签�
     createCommonBaseMocks({
       overrides: {
         sessionFiles: { mountSessionFiles: () => ({ updateContext: noop, openFile: noop, dispose: noop }) },
-        fileViewer: { mountFileViewer: () => ({ openFile: noop, dispose: noop }) },
         position: { menuHorizontalLeft: () => 0 },
         format: { formatDurationMs: () => "1s" },
       },
@@ -4482,7 +4474,7 @@ test("新建侧边快捷键兼容 Ctrl+Alt+S 与 Cmd+Option+S，手机、只读�
   await withHarnessMocks(
     createCommonBaseMocks({
       paneRegMock: paneReg.mock,
-      plain: ["stores", "mobileScreen", "modelChoice", "optionsState", "liveStore", "userContent", "sidePanel", "readState"],
+      plain: ["stores", "mobileScreen", "modelChoice", "optionsState", "liveStore", "userContent", "sidePanel"],
       overrides: {
         coreState: {
           getConnected: () => true,
@@ -4629,7 +4621,7 @@ test("隐藏的侧边标签即使请求打开确认也不标记已读，显示�
         followMessages: true,
         messageVersion: 1,
       }).mock,
-      plain: ["deletionState", "readState"],
+      plain: ["deletionState"],
       overrides: {
         coreState: {
           getConnected: () => true,

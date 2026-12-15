@@ -1945,7 +1945,6 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
       mockModules([], {
         coreState: { ...stateMod, session: { device: { id: scope } } },
         coreActions: { ...actionsMod, loadSidebar: async () => {}, refreshSidebar: async () => {} },
-        sidebar: { scheduleSidebarRefresh: () => {}, markSidebarThreadActive: () => {} },
       }),
       async loader => {
         const evMod = await loader.importModule("features/conversation/events.js");

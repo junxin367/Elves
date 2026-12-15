@@ -1,7 +1,6 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { desktopImagePattern } from "../assets/harness/local-inputs.js";
-import { applyWorkspaceFileIcon } from "../assets/harness/ui/file-icons.js";
 import { MOTION_ENTER_FALLBACK_MS, MOTION_EXIT_FALLBACK_MS, computePanelExitDurationMs } from "../assets/harness/ui/motion.js";
 import {
   MOBILE_SCREEN_ENTER_DURATION_MS,
@@ -12,14 +11,11 @@ import {
 } from "../assets/harness/ui/mobile-screen.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "../assets/harness/session-status.js";
 import * as realFormat from "../assets/harness/format.js";
-import { formatDateTime, formatDurationMs, formatResponsiveDateTimeParts } from "../assets/harness/format.js";
-import { mergeClassList, normalizeSize, setAttr } from "../assets/harness/ui/dom.js";
-import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../assets/harness/ui/text-context-menu.js";
 import { buildTaskActionDescriptors, describeTaskObject } from "../assets/harness/core/object-capabilities.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { flushMicrotasks } from "./harness-ui-state/fixtures.mjs";
-import { createPopupMock, inactivePaneRegistry, mockModules, stub } from "./harness-ui-state/modules.mjs";
+import { createPopupMock, inactivePaneRegistry, mockModules } from "./harness-ui-state/modules.mjs";
 
 class NoopObserver {
   observe() {}
@@ -6418,14 +6414,6 @@ test("移动端子智能体关联清理：删除父会话移除挂起页、返�
   const replacedUrls = [];
   const delSession = { readOnly: true, device: { id: "dev-1", createdAtMs: 1 }, capabilities: { serviceSubagents: true } };
   const { loader: delLoader } = await createBehaviorAppLoader({
-    extraMocks: {
-      sidebarDeletion: {
-        applyThreadDeletion() {},
-        applySidebarDeletionSnapshot() {},
-        deleteThread() {},
-        restorePendingThreadDeletions() {},
-      },
-    },
     globalsOptions: {
       width: 390,
       height: 844,
@@ -8274,7 +8262,6 @@ async function mountDesktopShellPushFixture({
   const extraMocks = {};
   if (mockChangesPages) {
     extraMocks.changesPages = { mountSessionToolPages: renderer };
-    extraMocks.bootstrap = { announceAppReady() {} };
   }
 
   const mocks = mockSessionTools

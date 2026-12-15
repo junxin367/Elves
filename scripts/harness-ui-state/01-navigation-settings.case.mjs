@@ -277,13 +277,11 @@ test("会话命名设置方案 A 仅保留自动更新命名开关与精简说�
   assert.equal(titleMax.disabled, true);
   assert.equal(saveBtn.disabled, true);
 
-  // 5) 文案（含精简后的自动更新命名说明）与 CSS 清理防回归契约
+  // 5) 文案（含精简后的自动更新命名说明）
   const allText = nodes.map(node => node.textContent).join(" ");
   assert.match(allText, /命名更新/);
   assert.match(allText, /主任务切换后自动更新，手动命名保持原名/);
   assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|触发阈值|满足任一条件时检查|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
-  const sheet = loadHarnessCss();
-  assert.equal(sheet.findRules(/\.conversation-naming-thresholds-row/).length, 0, "旧触发阈值样式应已清理");
   mounted.dispose();
 });
 
@@ -1864,7 +1862,7 @@ async function verifySettingsDialogFooter() {
   const dialogLoader = await createSettingsFooterLoader(dialogDom, {
     querySelector: sel => getStub(sel),
     extraOverrides: {
-      conversationNaming: { receiveConversationNaming() {} },
+      conversationNaming: {},
       instanceSettings: {
         settingsNavigation: [{ id: "general-group", label: "常规", items: [{ id: "general", label: "常规", icon: "settings" }] }],
         instanceSettingPages: [
@@ -2005,7 +2003,6 @@ test("操作栏：指令输入区悬停与底栏样式优先级", () => {
   );
 
   // 3) DESIGN.md 31.1 防挤压/0增高样式契约。
-  assert.equal(sheet.findRules(/\.conversation-naming-failure\b/).length, 0, "样式表同步移除废弃的命名失败条样式");
   assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "display", "block", { media: null, important: true }));
   assert.ok(sheet.hasDeclaration(".instance-api-field-error.is-reserved[hidden]", "visibility", "hidden", { media: null }));
   assert.ok(

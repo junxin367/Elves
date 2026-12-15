@@ -2619,7 +2619,6 @@ async function createMessageImageRefreshHarness() {
         setPendingSendRequest: () => null,
         confirmPendingSend: async () => null,
       },
-      preview: { openImagePreview: () => {} },
       openIn: createOpenInMock(doc),
       transcript: {
         rememberTranscript: () => {
@@ -3121,7 +3120,7 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
   const paneReg = createPaneRegistryMock(mainStateProxy, { mainPane: pane });
 
   const loader = loadFixture(
-    ["fastMode", "settingsDialog"],
+    [],
     {
       attachments: createAttachmentsMock({ composerLocalInputsSupported: () => hooks.localInputsSupported() }),
       platform: createPlatformMock(),
@@ -3130,7 +3129,6 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
       icons: createIconsMock(doc),
       notice: createNoticeMock((message, error = false) => notices.push({ message, error })),
       popup: createPopupMock(),
-      overlayManager: { registerOverlay: () => () => {} },
       paneRegistry: paneReg.mock,
       util: { randomId: () => `opt-${++sequence}` },
       api: createApiMock(async (path, payload, id) => {
@@ -3184,13 +3182,6 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
         },
       },
       draftRestore: createDraftRestoreMock(),
-      options: {
-        applyModelSelection: () => {},
-        applyEffortSelection: () => {},
-        effortOptionsForModel: () => [],
-        modelLabel: () => "",
-        selectedModelRecord: () => null,
-      },
       scheduledMessage: createScheduledMessageMock(),
       scheduledState: { scheduledTimeLabel: (...args) => hooks.scheduledTimeLabel(...args) },
       skills: {
@@ -3198,7 +3189,6 @@ async function createIndependentPromptOptimizationHarness(initialBackend = "clau
         isSkillTargetWritable: () => true,
         resolveSkillCatalogTarget: () => null,
       },
-      slashCommands: { readSlashQuery: () => null },
       messageEdit: createMessageEditMock({
         setEditingMessage: v => {
           editingMessageVal = v;
@@ -5205,7 +5195,7 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
   };
 
   const loader = loadFixture(
-    ["scheduledState", "fork", "queuedEditRecovery", "fastMode", "settingsDialog", "panel"],
+    ["scheduledState", "fork", "queuedEditRecovery"],
     {
       attachments: createAttachmentsMock(),
       diagnostics: createDiagnosticsMock(),
@@ -5246,17 +5236,6 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
       }),
       instances: createInstancesMock(),
       deletionState: createDeletionStateMock(),
-      metricsView: {
-        composerMetricsCacheCountdown: () => null,
-        composerMetricsCompact: String,
-        composerMetricsDetail: () => null,
-        composerMetricsHasTurn: () => false,
-        composerMetricsTimingSummary: () => ({ timingData: null, details: [], modelDurationDetail: "" }),
-        composerMetricsTurnDuration: () => null,
-        composerMetricsTurnTimings: () => null,
-        normalizeComposerMetrics: () => null,
-      },
-      options: { modelContextKey: () => "" },
     },
     fixture.globals,
   );

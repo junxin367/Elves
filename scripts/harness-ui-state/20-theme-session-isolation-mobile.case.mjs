@@ -1027,16 +1027,12 @@ test("新建会话：切换实例后同步本机或 WSL 创建位置", async () 
       stores: { readCache: null, transcriptCache: null },
       util: { randomId: () => "sel-wsl-path" },
       theme: { appearance: appearanceObj },
-      draftState: { deleteDraft: noop, inputDraftEmpty: () => true, storeDraft: noop },
       drafts: { snapshotDraft: () => ({ text: "", attachments: [], skills: [], goalMode: null }) },
       newChatSettings: { refreshNewChatBranch: asyncNoop },
       modelCatalog: {
         modelContextKey: () => "codex:local",
         readModelCatalogForInstance: () => ({ models: [{ id: "m1" }], loadedAt: 1, catalogComplete: true }),
       },
-      messages: { messagesWidthAnchor: { invalidate: noop } },
-      transcriptCache: { rememberTranscript: noop },
-      sessionNavigation: { setSuppressAutomaticNewChat: noop, syncNewChatHash: noop },
       relatedState: { setRelatedReturnTranscript: noop },
       threadCache: { selectedThreadProjectId: () => "" },
     },
@@ -2387,8 +2383,6 @@ test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题
 });
 
 async function createSendingIsolationHarness(sessionObj) {
-  const draftsMap = new Map();
-  const submittedDrafts = new WeakMap();
   const mutatedCalls = [];
   const notices = [];
   let seq = 0;
@@ -2590,28 +2584,6 @@ async function createSendingIsolationHarness(sessionObj) {
           restrictedReason: "",
         }),
         shouldResetComposerModelChoice: () => false,
-      },
-      draftState: {
-        deleteDraft: key => draftsMap.delete(key),
-        failedInputRecoveries: new Map(),
-        inputDraftEmpty: d => !d?.text,
-        matchingDraft: (a, b) => (a?.text || "") === (b?.prompt || ""),
-        persistQueuedEditDraft: asyncNoop,
-        persistQueuedEdits: noop,
-        persistSmallInputRecoveries: noop,
-        rememberQueuedMessageEdit: noop,
-        scheduledMessageDrafts: new Map(),
-        storeDraft: (key, draft) => draftsMap.set(key, draft),
-        storedDraft: key =>
-          draftsMap.get(key) || {
-            text: "",
-            skills: [],
-            attachments: [],
-            quotes: [],
-            goalMode: null,
-            scheduledAtMs: null,
-          },
-        submittedDrafts,
       },
       drafts: { newDraftKey: (proj, backend, inst) => `$new:${backend}:${inst}:${proj || ""}` },
       inputContent: {
@@ -3048,7 +3020,7 @@ async function verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj) {
     const composer = { modelChoiceVersion: 0 };
     let creationDefaults = {};
     const ncLoader = openModules(
-      ["dom", "popup", "select", "coreActions", "draftRestore", "promptPm", "skills", "render", "toolbar", "capabilities", "connection"],
+      ["dom", "popup", "select", "coreActions", "draftRestore", "skills", "render", "toolbar", "capabilities", "connection"],
       {
         paneRegistry: {
           readMainSessionState: () => ({ creating: true, selectedId: null }),
@@ -3764,7 +3736,6 @@ test("跨会话隔离：销毁与隐藏面板的队列拖动互不干扰", async
         getConversationPanesForThread: id => (id === "thread-a" ? [liveHiddenSidePane] : []),
       },
       capabilities: { isActiveThread: () => true, privateInputScope: () => "scope-r2" },
-      sidebar: { applySidebarThreadQueue: () => false },
     },
     createBaseDomGlobals({
       document: {
@@ -4121,23 +4092,14 @@ test("侧栏：主面板 Codex 离线时仍可操作在线的 Antigravity 会话
   const sideActionMutates = [];
   const actSession = createSideActionSession();
   const actLoader = openModules(
-    ["platform", "button", "icons", "notice", "popup", "draftState", "relatedState", "related", "deletionState"],
+    ["platform", "button", "icons", "notice", "popup", "relatedState", "related", "deletionState"],
     {
-      workspacePreviewLink: { normalizeWorkspacePreview: () => null, openWorkspacePreviewWindow: noop },
       clipboard: { copyText: noop },
       dialog: { createModalDialog: () => ({}) },
       dom: { $: () => ({ contains: () => false, querySelectorAll: () => [] }), button: () => ({}) },
       input: { createTextInput: () => ({}) },
       coreActions: recordingMutate(sideActionMutates),
       paneRegistry: codexMainSessionReader(),
-      fileActions: {
-        buildFileContextMenuOptions: () => [],
-        fileOpenInMenu: () => [],
-        openLocalFileInBrowser: noop,
-        openPopupWithFileCapabilities: noop,
-        resolveFileCopyPaths: () => [],
-      },
-      quotesActions: { resolveTargetWritablePane: () => null },
       sharedState: { subscribeSharedSettings: noop },
     },
     createBaseDomGlobals({ document: { activeElement: null, getElementById: () => null } }),
@@ -4229,7 +4191,6 @@ test("侧边会话：主面板离线不妨碍在线面板上报已读", async ()
       composerRules: { resolveSessionSkillList: () => [], skillVisibleName: s => s },
       skillCatalog: { skillCatalogUsable: () => false },
       shellState: { sessionMenu: { markSideThreadRead() {} } },
-      sidebar: { markSidebarThreadReadLocally: () => true, sidebarReadRefreshSuppressions: new Set() },
     },
     createBaseDomGlobals({ document: { hidden: false } }),
   );

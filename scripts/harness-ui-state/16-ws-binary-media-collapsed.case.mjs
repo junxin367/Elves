@@ -20,7 +20,6 @@ import {
 } from "./r30-media-stream-fixture.mjs";
 import { loadHarnessCss } from "../harness-css-helper.mjs";
 import { withHarnessMocks } from "../harness-esm-loader.mjs";
-import { defaultSharedSettings } from "../../assets/harness/features/settings/shared-state.js";
 import { renderMessageActions } from "../../assets/harness/features/messages/message-actions.js";
 import { renderTurnErrorNotice } from "../../assets/harness/features/conversation/turn-error.js";
 import { blockF5Shortcut, installInputModalityAndF5Guards, isKeyboardNavigationKey, markPointerModality } from "../../assets/harness/ui/text-context-menu.js";
@@ -1450,7 +1449,6 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
       [
         "channels",
         "diagnostics",
-        "menuParts",
         "approvalRequests",
         "approvalState",
         "modelCatalog",
@@ -1479,18 +1477,11 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
         "threadDeletion",
       ],
       {
-        button: { createButton: noop },
-        dom: { element: noop },
-        icons: { icon: noop },
-        input: { createUnitInput: noop },
-        select: { selectControl: noop },
-        switch: { createSwitch: noop },
         notice: {
           notice(message, isError = false) {
             notices.push({ message, isError });
           },
         },
-        dialog: { openSettingsPrompt: noop },
         coreActions: { saveSharedSettings: async () => ({}) },
         coreState: {
           session: {
@@ -1509,17 +1500,11 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
         liveIngest: { ingestBackgroundThreadEvent: () => false },
         messageEdit: { applyMessageEditProgress: () => ({ applied: false }), consumeLocalEditRevertEcho: () => null },
         capabilities: { privateInputScope: () => "local" },
-        sharedState: {
-          sharedSettingsState: { ready: true, revision: 1, epoch: "naming-silent", settings: defaultSharedSettings() },
-        },
-        instanceSettingsCache: {
-          settingsPageCache: () => ({ identity: id => id, peek: () => null, read: async () => ({}) }),
-        },
         listState: { sidebarPriorityRefreshSuppressions: new Set() },
       },
     ),
     async loader => {
-      const [paneRegistry, namingMod, eventsMod] = await loadModules(loader, ["paneRegistry", "conversationNaming", "events"]);
+      const [paneRegistry, eventsMod] = await loadModules(loader, ["paneRegistry", "events"]);
       paneRegistry.registerMainConversationPane({
         id: "main",
         mode: "main",
@@ -1549,7 +1534,6 @@ test("自动命名后台失败与待核对静默处理不弹 Toast，完成静�
         method: "remote/conversationNaming",
         params: { state: "unknown", manual: false, threadId: "thread-active", message: "自动命名未完成：断流" },
       });
-      namingMod.receiveConversationNaming(null);
       assert.deepEqual(notices, [], "后台自动命名失败与待核对不得弹出全局 Toast 提醒用户");
       assert.equal(sidebarRefreshes, 0);
       assert.equal(reloads, 0);

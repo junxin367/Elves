@@ -1641,7 +1641,6 @@ async function createQueuedReceiptHarness({ disk = createMemoryStorage(), refres
       "permissions",
       "popup",
       "lazyPage",
-      "panel",
       "inputContent",
       "composerPermissions",
       "scheduledMessage",

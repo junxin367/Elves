@@ -501,19 +501,7 @@ async function createSidebarHarness({ useRealDomButton = false, customTimers = n
 
   let stateMod = null;
   const mocks = mockModules(
-    [
-      "diagnostics",
-      "workspacePreview",
-      "notice",
-      "popup",
-      "select",
-      "creationState",
-      "newChat",
-      "conversationSelection",
-      "eventSync",
-      "userContent",
-      "readState",
-    ],
+    ["diagnostics", "workspacePreview", "notice", "popup", "select", "creationState", "newChat", "conversationSelection", "eventSync", "userContent"],
     {
       platform: { isDesktopClient: () => true },
       channels: { requestRemote: async () => ({}) },
@@ -567,7 +555,6 @@ async function createSidebarHarness({ useRealDomButton = false, customTimers = n
         projectTypeVisible: (...args) => projectTypeVisibleFn(...args),
         sessionTypeVisible: (...args) => sessionTypeVisibleFn(...args),
       },
-      searchState: { search: "" },
       selectedThreadReconcile: { createSelectedThreadReconciler: () => ({ reconcile: noop }) },
       ...(useRealDomButton
         ? {}
@@ -713,7 +700,7 @@ test("切会话冗余侧栏重绘收敛：审批、定时摘要、已读与侧�
   };
 
   const loader = openModules(
-    ["notice", "popup", "approvalDeck", "composerMenus", "sendState", "media", "deletionState", "readState", "sidePanel"],
+    ["notice", "popup", "approvalDeck", "composerMenus", "sendState", "media", "deletionState", "sidePanel"],
     {
       dom: { $: sel => env.controls.get(sel) || null, element: env.element, button: env.button },
       button: { createButton: ({ label, onClick } = {}) => env.button(label || "", label || "", onClick) },
@@ -1819,7 +1806,7 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   let display = null;
   const mainState = { selectedId: "", creating: false, thread: null };
   const loader = openModules(
-    ["sidePanel", "itemPresentation", "readState", "shellState"],
+    ["sidePanel", "itemPresentation", "shellState"],
     {
       dom: { $: sel => env.controls.get(sel) || null, element: env.element, button: env.button },
       paneRegistry: { readMainSessionState: () => mainState },
@@ -1845,8 +1832,6 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
   assert.ok(styleSheet.hasDeclaration(".conversation-pane-meta", "min-height", "36px"));
   assert.equal(styleSheet.findRules(/\.thread-state-header\b/).length, 0, "标题区与元信息条状态图标样式已按 UI-001 移除");
   assert.doesNotMatch(styleSheet.strippedCss, /\.thread-state-header\b/, "标题区与元信息条状态图标样式已按 UI-001 移除");
-  assert.equal(styleSheet.findRules(/html\[data-workspace-side-panel=true\]/).length, 0, "旧 iframe data-workspace-side-panel 样式已彻底移除");
-  assert.doesNotMatch(styleSheet.strippedCss, /html\[data-workspace-side-panel=true\]/, "旧 iframe data-workspace-side-panel 样式已彻底移除");
 
   // 2) 主页面/手机整页侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
   mainState.selectedId = "side-1";
@@ -4303,8 +4288,6 @@ async function createLiveSelectionHarness({ readCacheGetImpl = null, onReplaceTr
       "shellState",
       "deletionState",
       "list",
-      "mobileDrawer",
-      "readState",
     ],
     {
       markdown: {
@@ -4380,7 +4363,6 @@ async function createLiveSelectionHarness({ readCacheGetImpl = null, onReplaceTr
           return {};
         },
       },
-      options: { resetComposerOptions: noop, reconcileRemoteFastPreference: v => v },
       receiptContext: { syncReceiptSelection: noop },
       transcriptEvents: {
         mergeLiveText: (snap, liveText) => ((liveText || "").length >= (snap || "").length ? liveText : snap),

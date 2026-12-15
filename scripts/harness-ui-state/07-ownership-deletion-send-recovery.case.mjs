@@ -4992,7 +4992,6 @@ test("实际offline再online回调立即退役旧显示读取并启动新读，�
         relatedState: { relatedHistoryKey: "rh" },
         shellState: { sessionTools: undefined },
         sidebarActions: { cancelPendingFileContextMenu: noop },
-        connectionIndicator: { renderConnectionIndicator: noop },
         connection: {
           refreshConnectedSession: async () => true,
           setConnection: value => {

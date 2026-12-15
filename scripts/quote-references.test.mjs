@@ -124,7 +124,6 @@ test("[OPT-011 单元测试] 数据模型：上限校验、隐私路径降级、
   assert.ok(md.endsWith("\n\n请结合以上内容修复"), "用户提问必须在引用之后");
 
   // 4) 0-based lineRange 脱壳还原（含跳过尾部附加本地文件块）
-  const lines = md.split("\n");
   const item = {
     type: "userMessage",
     text: `${md}\n\n附加的本地文件和文件夹：\n"demo.txt"`,

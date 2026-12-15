@@ -1206,7 +1206,7 @@ async function openWorkspaceWindowFixture(fixture, item) {
     "deletionState",
   ];
   const loader = openModules(
-    [...sharedWindowPlain, "threadCache", "fileBrowser", "channels"],
+    [...sharedWindowPlain, "threadCache", "channels"],
     { ...sharedWindowMocks, fileReference: { localFileReference } },
     createWindowGlobals(),
   );
@@ -2034,8 +2034,6 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
       "promptEditor",
       "conversationSelection",
       "messageEdit",
-      "questions",
-      "navigation",
       "capabilities",
       "openIn",
       "related",
@@ -2043,7 +2041,6 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
       "sidebarActions",
       "filters",
       "searchAutoClose",
-      "workspaceLayout",
       "connection",
     ],
     {
@@ -2069,8 +2066,6 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
         }),
       },
       sessionComposer: { createSessionComposer: () => ({}) },
-      mainPaneCallbacks: { createMainSessionPanelCallbacks: () => ({}) },
-      renderer: { welcomeNode: () => dom.element("div"), syncMessagesEmptyState: noop },
       relatedState: { setSyncRelatedSidebarLayout: noop },
       shellState: {
         setSidebarLayoutCleanup: fn => {

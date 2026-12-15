@@ -1711,7 +1711,7 @@ describe("conversation-pane-dom", () => {
         await cdp.clickSelector("#messages");
         await waitFor(`document.getElementById("model-settings")?.hidden === true`);
 
-        // [B5] 真实 index.html 验证：右侧侧边面板在无 handleEscape 外壳下经单一 overlay-coordinator 消费 Esc 收起模型菜单，且主/侧共享租约可观测
+        // [B5] 真实 index.html 验证：右侧侧边面板经单一 overlay-coordinator 消费 Esc 收起模型菜单，且主/侧共享租约可观测
         await cdp.clickSelector(".workspace-reader .conversation-pane--side .model-button");
         const sideModelOpened = await waitFor(`(async () => {
         const oc = await import("/core/overlay-coordinator.js");
@@ -1723,15 +1723,11 @@ describe("conversation-pane-dom", () => {
         if (!menu || menu.hidden || !sidePane || !mainPane) return null;
         return {
           hasSideModel: snap.some(item => item.id.startsWith("pane-model:")),
-          mainHasHandleEscape: typeof mainPane.handleEscape !== "undefined",
-          sideHasHandleEscape: typeof sidePane.handleEscape !== "undefined",
           mainLeaseCount: mainPane.getDiagnostics().leases.length,
           sideLeaseCount: sidePane.getDiagnostics().leases.length
         };
       })()`);
         assert.equal(sideModelOpened.hasSideModel, true, "[B5] 侧边模型菜单必须登记在 overlay-coordinator");
-        assert.equal(sideModelOpened.mainHasHandleEscape, false, "[B5] 主面板不得再保留已废弃的 handleEscape 外壳");
-        assert.equal(sideModelOpened.sideHasHandleEscape, false, "[B5] 侧边面板不得再保留已废弃的 handleEscape 外壳");
         assert.ok(sideModelOpened.mainLeaseCount >= 1 && sideModelOpened.sideLeaseCount >= 1, "[B5] 主/侧面板必须均持有活跃会话租约");
         await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
         await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });

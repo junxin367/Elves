@@ -7,7 +7,6 @@ import {
   LOCAL_3,
   MULTI_5,
   assertBulkMoreMenuStates,
-  assertMulti5EnvGroups,
   clickRowMenuAction,
   createModalTestDom,
   flushMicrotasks,
@@ -17,40 +16,19 @@ import {
   toggleCellCheckbox,
 } from "./extension-settings-test-helper.mjs";
 
-import { formatByteSize, nativePngIconData } from "../assets/harness/format.js";
+import { formatByteSize } from "../assets/harness/format.js";
 import {
-  SKILL_ICON_ONLY_THRESHOLD,
   bulkToggleTargetInstances,
   createInstanceMutationScheduler,
-  distroIconName,
-  distroKey,
   enabledCountForInstance,
   enabledCountForSkill,
   executeBatchToggle,
   filterSkills,
-  groupInstancesByEnv,
-  instanceColumnWidth,
-  isIconOnlyHeader,
   shouldApplySnapshotSeq,
   validateSkillDraft,
 } from "../assets/harness/features/settings/skills-header-model.js";
 import { openSkillEditModal, openSkillImportModal } from "../assets/harness/features/settings/skills-modals.js";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
-
-test("Skills 矩阵复用方案 B+ 阈值：<=3 宽桌面带名称，>=4 及窄桌面纯图标，环境分组默认常驻", () => {
-  assert.equal(SKILL_ICON_ONLY_THRESHOLD, 4);
-  assert.equal(isIconOnlyHeader(LOCAL_3), false);
-  assert.equal(isIconOnlyHeader(LOCAL_3, { compact: true }), true);
-  assert.equal(isIconOnlyHeader(MULTI_5), true);
-  assert.equal(instanceColumnWidth(LOCAL_3[0], false), 104);
-  assert.equal(instanceColumnWidth(LOCAL_3[2], false), 128);
-  assert.equal(instanceColumnWidth(LOCAL_3[2], true), 58);
-
-  assertMulti5EnvGroups(groupInstancesByEnv(MULTI_5));
-  assert.equal(distroKey("Ubuntu-24.04"), "ubuntu");
-  assert.equal(distroIconName("Debian"), "debian");
-  assert.equal(distroIconName("claude-us"), "wsl");
-});
 
 test("Skills 筛选、大小格式化与表单校验", () => {
   const skills = [
@@ -173,7 +151,6 @@ test("Skill 编辑与导入弹窗默认不渲染底部 2 个空错误占位元�
 
 test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL 图标复用原生 wslIcon", async () => {
   const validPng = "data:image/png;base64,iVBORw0KGgo=";
-  assert.equal(nativePngIconData(validPng), validPng);
 
   // 1) 真实导入 instance-settings.js：校验设置导航中 Skills 项图标为 skillCard
   await withHarnessMocks(
