@@ -171,7 +171,6 @@ function getBoundaryMockDefaults(spec) {
     case "features/session/related-state.js":
       return {
         conversationHistoryKey: "elvesConversationPosition",
-        conversationHistoryPosition: () => null,
         persistRelatedOperations: noop,
         relatedBackPending: false,
         relatedExitTransition: null,
@@ -294,7 +293,7 @@ function getBoundaryMockDefaults(spec) {
   }
 }
 
-const createHarnessModuleLoader = boundaryLoader({ noop, defaults: getBoundaryMockDefaults });
+const createHarnessModuleLoader = boundaryLoader({ defaults: getBoundaryMockDefaults });
 const loadConfigured = fixtureLoader(createHarnessModuleLoader, registerCleanup);
 const loadFixture = moduleLoader(createHarnessModuleLoader, registerCleanup);
 
@@ -4361,7 +4360,6 @@ test("切换会话清空旧轮次后沉淀之前已接替的成功记录", async
         sentDisplay: { settleSentMessageDisplays: id => calls.push({ id, loadedTurns: mainState.turns.size }) },
         connection: { syncSelectedThreadConnection: noop },
         related: { prepareRelatedSessionExit: () => null, requestSideComposerFocus: noop },
-        relatedState: { relatedNavigationOwner: "test", sideCreationHistoryKey: "sc" },
         threadDisplay: { syncThreadHeader: noop },
         shellState: {
           messagesWidthAnchor: undefined,

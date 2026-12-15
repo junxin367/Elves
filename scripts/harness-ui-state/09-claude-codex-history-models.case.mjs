@@ -524,10 +524,7 @@ function createQueueStateMock(overrides = {}) {
 
 function createRelatedStateMock(overrides = {}) {
   return stub("relatedState", {
-    conversationHistoryKey: () => "",
-    conversationHistoryPosition: 0,
-    relatedHistoryKey: () => "",
-    sideCreationHistoryKey: () => "",
+    conversationHistoryPosition: state => state?.elvesConversationPosition ?? 0,
     ...overrides,
   });
 }

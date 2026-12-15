@@ -23,7 +23,7 @@ import { boundaryLoader } from "./module-fixture.mjs";
 const ELVES_WEB_ROOT = resolve(import.meta.dirname, "../../apps/elves/web");
 const registerCleanup = cleanupStack({ async: true });
 
-const loadWithClasses = boundaryLoader({ noop, mode: "classes" });
+const loadBoundary = boundaryLoader();
 
 function createHarnessModuleLoader({ mocks, globals, assetRoot } = {}) {
   const trackedTimeouts = new Set();
@@ -66,7 +66,7 @@ function createHarnessModuleLoader({ mocks, globals, assetRoot } = {}) {
       return nativeClearInterval(id);
     };
   }
-  const loader = loadWithClasses({ mocks, globals: mergedGlobals, assetRoot });
+  const loader = loadBoundary({ mocks, globals: mergedGlobals, assetRoot });
   const wrapped = {
     ...loader,
     dispose() {
@@ -2053,6 +2053,17 @@ test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题�
           },
           appearanceThemeColors: () => ({}),
           automaticAppearanceTheme: () => nativeThemeNow,
+          fontStack: desktopThemeMod.fontStack,
+          appearanceButtonColor: desktopThemeMod.appearanceButtonColor,
+          currentFileReadingFontSize: () => 14,
+          localAppearance: desktopThemeMod.localAppearance,
+          setAutomaticThemeCandidate: desktopThemeMod.setAutomaticThemeCandidate,
+          get automaticThemeCandidate() {
+            return desktopThemeMod.automaticThemeCandidate;
+          },
+          beginThemeDiagnosticTransition: () => null,
+          finishThemeDiagnosticTransition: noop,
+          recordThemeDiagnostic: noop,
           builtinThemesLoaded: true,
           consumeRepairedThemeFallback: () => false,
           hasKnownCustomRemoteBackground: () => "0",
@@ -3003,16 +3014,19 @@ async function verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj) {
     let curProject = "proj-1";
     let curBackend = "codex";
     let curInstanceId = "codex:local";
+    const composer = { modelChoiceVersion: 0 };
+    let creationDefaults = {};
     const ncLoader = openModules(
       ["dom", "popup", "select", "coreActions", "draftRestore", "promptPm", "skills", "render", "toolbar", "capabilities", "connection"],
       {
         paneRegistry: {
           readMainSessionState: () => ({ creating: true, selectedId: null }),
-          readMainComposerState: () => ({ modelChoiceVersion: 0 }),
+          readMainComposerState: () => composer,
           getMainPaneRef: key => (key === "projectSelect" ? projSelect : key === "backendSelect" ? backendSelect : null),
           getMainConversationPane: () => ({ bumpBinding: () => newChatOrder.push("bumpBinding") }),
         },
         creationState: {
+          setCodexCreationDefaultsState: value => (creationDefaults = value),
           get creationBackend() {
             return curBackend;
           },
@@ -3034,7 +3048,7 @@ async function verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj) {
           refreshNewChatBranch: asyncNoop,
         },
         drafts: { snapshotDraft: emptyDraft },
-        optionsState: { setSelectedGoal: noop, setSelectedSkills: noop },
+        optionsState: { setSelectedGoal: noop, setSelectedSkills: noop, setModelChoiceVersion: value => (composer.modelChoiceVersion = value) },
         receiptRegistry: { syncReceiptSelection: () => newChatOrder.push("syncReceiptSelection") },
         connectionState: { stream: { readyState: 1 } },
         instances: {
@@ -3050,9 +3064,14 @@ async function verifyNewChatBindingQueueBusyAndRemoveReceipt(sessionObj) {
     );
     const ncMod = await ncLoader.importModule("features/composer/new-chat.js");
     ncMod.changeCreationProject();
+    assert.equal(creationDefaults, null);
+    assert.equal(composer.modelChoiceVersion, 0);
     assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"], "changeCreationProject 必须先 bumpBinding 再 syncReceiptSelection");
     newChatOrder.length = 0;
+    creationDefaults = {};
     ncMod.setCreationBackend("claude:local");
+    assert.equal(creationDefaults, null);
+    assert.equal(composer.modelChoiceVersion, 1);
     assert.deepEqual(newChatOrder, ["bumpBinding", "syncReceiptSelection"], "setCreationBackend 必须先 bumpBinding 再 syncReceiptSelection");
     ncLoader.dispose();
   }

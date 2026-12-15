@@ -18,7 +18,7 @@ import { sessionStatusPresentation } from "../../assets/harness/session-status.j
 const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const registerCleanup = cleanupStack({ async: true });
 
-const createHarnessModuleLoader = boundaryLoader({ noop, mode: "typed", registerCleanup });
+const createHarnessModuleLoader = boundaryLoader({ registerCleanup });
 const openModules = moduleLoader(createHarnessModuleLoader);
 
 class DomNode extends TestElement {
@@ -4385,7 +4385,6 @@ async function createLiveSelectionHarness({ readCacheGetImpl = null, onReplaceTr
         validRelatedThreadId: id => typeof id === "string" && id.length > 0,
       },
       related: { animateRelatedSessionExit: asyncNoop, canSelectRelatedView: () => true, syncThreadHash: noop },
-      relatedState: { relatedSelectionVersion: 0, setRelatedSelectionVersion: noop },
       threadCache: {
         cachedReadingPosition: (_snap, view) => ({ followMessages: false, scrollTop: view.scrollTop, anchor: null }),
         currentThreadDisplay: () => pane?.state?.thread || null,
@@ -4497,6 +4496,7 @@ test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪
   h.connStateMod.setStream({ readyState: 0 });
   h.setNextThreadResponse(id => ({ thread: { id, title: "冷启动首读会话" } }));
   await h.selectionMod.selectThread("cold-start-online");
+  assert.equal(h.env.window.history.state.elvesConversationPosition, 1);
   assert.equal(h.getPlaceholderCount(), 1, "冷启动首次在线阅读应直接显示加载占位");
   assert.equal(
     h.cacheCalls.some(([kind]) => kind === "transcript"),
@@ -4514,6 +4514,7 @@ test("切会话零加载与首读防三段闪烁：冷启动 SSE 握手中不闪
   h.stateMod.setConnected(false);
   h.connStateMod.setStream({ readyState: 2 });
   await h.selectionMod.selectThread("first-offline");
+  assert.equal(h.env.window.history.state.elvesConversationPosition, 2);
   assert.equal(
     h.cacheCalls.some(([kind, id]) => kind === "transcript" && id === "first-offline"),
     true,

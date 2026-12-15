@@ -104,9 +104,7 @@ function probeEnvironment() {
 }
 
 function exportKind(value) {
-  if (typeof value === "function") {
-    return Object.getOwnPropertyDescriptor(value, "prototype")?.writable === false ? "class" : "function";
-  }
+  if (typeof value === "function") return "function";
   if (value instanceof Map) return "map";
   if (value instanceof Set) return "set";
   if (value instanceof WeakMap) return "weakmap";
@@ -149,9 +147,13 @@ function exportTypes(spec) {
   return exportsByPath.get(file);
 }
 
-function placeholder(kind, mode, noop) {
-  if (mode === "noop" || kind === "function") return noop;
-  if (kind === "class") return mode === "classes" ? class {} : noop;
+// 允许只导入不用的具名导出，但实际调用必须显式声明，不能让隐式空函数的 undefined 参与状态计算。
+function placeholder(kind, spec, key) {
+  if (kind === "function") {
+    return function undeclaredMock() {
+      throw new Error(`未声明的测试调用：${spec}#${key}`);
+    };
+  }
   if (kind === "map") return new Map();
   if (kind === "set") return new Set();
   if (kind === "weakmap") return new WeakMap();
@@ -170,13 +172,13 @@ export function bindHarnessMocks(createLoader) {
   };
 }
 
-// 保留用例显式声明的边界、getter 和各分片原有的补全策略，未声明的模块一律走真实加载器。
-export function boundaryLoader({ noop, mode = "noop", defaults, registerCleanup }) {
+// 保留用例显式声明的边界及 getter，未声明的模块一律走真实加载器。
+export function boundaryLoader({ defaults, registerCleanup } = {}) {
   return ({ mocks = {}, ...options } = {}) => {
     const local = !options.assetRoot || resolve(options.assetRoot) === root;
     const prepared = {};
     for (const [spec, value] of Object.entries(mocks)) {
-      if (!local || (mode !== "noop" && (!value || typeof value !== "object" || Array.isArray(value)))) {
+      if (!local || !value || typeof value !== "object" || Array.isArray(value)) {
         prepared[spec] = value;
         continue;
       }
@@ -190,7 +192,7 @@ export function boundaryLoader({ noop, mode = "noop", defaults, registerCleanup 
       for (const [spec, target] of Object.entries(prepared)) {
         if (!target || typeof target !== "object" || Array.isArray(target)) continue;
         for (const [key, kind] of await exportTypes(spec)) {
-          if (!Object.hasOwn(target, key)) target[key] = placeholder(kind, mode, noop);
+          if (!Object.hasOwn(target, key)) target[key] = placeholder(kind, spec, key);
         }
       }
     }

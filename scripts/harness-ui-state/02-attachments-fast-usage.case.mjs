@@ -25,7 +25,7 @@ const HARNESS_ASSET_ROOT = resolve(import.meta.dirname, "../../assets/harness");
 const DEV_HARNESS_PATH = resolve(import.meta.dirname, "../dev-harness.mjs");
 const registerCleanup = cleanupStack({ async: true });
 
-const createHarnessModuleLoader = boundaryLoader({ noop, registerCleanup });
+const createHarnessModuleLoader = boundaryLoader({ registerCleanup });
 const openModules = moduleLoader(createHarnessModuleLoader);
 
 class FakeNode extends TestElement {

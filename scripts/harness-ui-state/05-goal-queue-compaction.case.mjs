@@ -97,7 +97,7 @@ function getBoundaryMockDefaults(spec) {
   }
 }
 
-const createHarnessModuleLoader = boundaryLoader({ noop, defaults: getBoundaryMockDefaults, registerCleanup });
+const createHarnessModuleLoader = boundaryLoader({ defaults: getBoundaryMockDefaults, registerCleanup });
 const openModules = moduleLoader(createHarnessModuleLoader);
 
 const withHarnessMocks = bindHarnessMocks(createHarnessModuleLoader);
@@ -2632,6 +2632,9 @@ test("完整排队编辑可打开 Skill 菜单，旧服务和历史编辑仍受�
       },
       capabilities: { queueCapability: () => allowQueueCap, privateInputScope: () => "dev-1" },
       skillCatalog: {
+        skillCatalogPending: () => false,
+        compactCommandIcon: () => makeIcon("compactContext"),
+        promptOptimizationCommandIcon: () => makeIcon("promptOptimization"),
         availableSkillsForContext: () => [{ name: "review", path: "/skills/review/SKILL.md", description: "代码审查" }],
         skillCatalogs: new Map([["context:same", { loadedAt: Date.now(), items: [{ name: "review", path: "/skills/review/SKILL.md" }] }]]),
         skillScopeKey: value => `context:${value}`,

@@ -20,7 +20,7 @@ const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
 const registerCleanup = cleanupStack({ async: true });
 
-const createHarnessModuleLoader = boundaryLoader({ noop, mode: "typed", registerCleanup });
+const createHarnessModuleLoader = boundaryLoader({ registerCleanup });
 const openModules = moduleLoader(createHarnessModuleLoader);
 
 function createBuiltinThemeFetch() {
@@ -2003,7 +2003,6 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
       "threadDisplay",
       "sidebarActions",
       "filters",
-      "listState",
       "searchAutoClose",
       "workspaceLayout",
       "connection",
