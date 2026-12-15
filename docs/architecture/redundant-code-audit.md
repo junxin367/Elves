@@ -2,6 +2,20 @@
 
 ## 预计删除行数
 
+**六项疑似僵尸模块复核（135–140，2026-12-15）**：以 `404aa9d56` 为基线，仅在 Windows 归档副本中试删。按当前仓内产品及测试范围，预计净减 **1,799 行**，其中确认删除 **1,445 行**、部分删除 **354 行**。主工作区产品和测试实际删除 **0 行**。这是六项的去重结果，覆盖旧项 001、088、113 的相关范围，不与前九轮或 P0–P2 相加。
+
+| 编号 | 候选范围 | 裁决 | 产品及构建源码（含样式） | 测试及夹具 | 预计净减 |
+| --- | --- | --- | ---: | ---: | ---: |
+| 135 | 管理器旧远程访问页、表单镜像及专属依赖 | 确认删除 | 1,288 | 13 | 1,301 |
+| 136 | 旧端口选择、锁守卫及测试包装，不含存活探测 | 部分删除 | 194 | 138 | 332 |
+| 137 | 旧会话备份清理程序，不含任何备份文件 | 确认删除 | 100 | 0 | 100 |
+| 138 | 旧 `projectless_workspace_root` 路径解析函数 | 确认删除 | 26 | 0 | 26 |
+| 139 | Composer 添加菜单的离散参数推断及覆写 | 部分删除 | 20 | 2 | 22 |
+| 140 | 桌面 `client_update_check` 专用桥，不含更新功能 | 确认删除 | 18 | 0 | 18 |
+| **合计** | **20 个涉及文件，含 1 个只删同行词元的权限文件** | **4 项确认、2 项部分** | **1,646** | **153** | **1,799** |
+
+口径为原文件与省略版的物理行数之差，包含随代码块移除的分隔空行；同行清理、文档换链和资源版本变更不计行。136 含两处测试调用去包装，三个真实监听器不减；若要求这条 Windows 测试的调用也完全不动，136 只计 307 行，六项合计 **1,774 行**。139 不计需要改接现有测试的两条分支。Rust 公共符号和桌面注入接口的仓外兼容边界见文末。
+
 **P2（132–134，2026-12-15）**：原审计估算净减 23,000–30,000 行。相对 P1 工作树，非文档部分实际删除 **13,577** 行、新增 **2,115** 行，**净减 11,462 行**。8 个实机用例保留并迁出，不能将旧位置删掉的行数算成净收益。P1 与 P2 相对 P0 合计净减 **13,799 行**，不含文档及图纸。
 
 | P2 用途 | 文件数 | 删除 | 新增 | 净减 |
@@ -450,3 +464,66 @@ validate_skills_selection_enforces_bounds_and_strict_keys_mode image_registry_ev
 - **前端**：P1、P2 归档分别执行 `node --test --test-concurrency=5 --test-reporter=tap "scripts/harness-ui-state/*.case.mjs"`，均为 1,003/1,003，零跳过。取 `# Subtest:` 行排序后以 LF 连接，SHA-256 均为 `78547548acd5da44b6c9c50f91d9fffaf3cdf1f75f02572cf6f09723f5c324a9`。逐文件 AST 比较 974 处 `test` 调用的首个参数和 11,660 处直接断言，内容及次序不变。两份工作流的 `node --test --test-concurrency=8` 清单一致，本机按清单 1,571/1,571；较 P1 仅少旧库专属门禁用例。
 - **反向验证**：P1、P2 隔离副本分别先跑原用例，再单独注入同一故障。将 `features/settings/conversation-naming.js:176` 的无效状态固定为假、`session-files.js:407` 的紧凑高度写成空字符串、`features/composer/composer-dom.js:214` 移除优化按钮类名、`features/messages/tool-output.js:203` 禁用既有正文复用、`file-preview.js:848` 跳过全屏时卸载视频源（均相对 `assets/harness/`）。两版原用例各 5/5 通过，注入后各 5/5 在预期断言处失败；不推及未测分支。
 - **工程检查**：`npm --prefix apps/elves-management run format:changed`、`check`（256 个资源、238 个 JS 及 TypeScript）、`dup:lock`（64/64）及 `git diff --check` 通过。`node scripts/check-arch-ratchets.mjs` 全检 22/22，`--quick` 快检 14/14。jscpd 前端生产 603→603、前端测试 2,115→1,951、Rust 生产 6,018→5,880、Rust 测试 745→729。复用原 `TestElement` 与 `mockModules`，没有新增产品实现或锁规则；`.mjs` 不在 slopo 扫描范围，未将其计为已验证。
+
+## 135–140：六项疑似僵尸模块复核
+
+2026-12-15，基线 `404aa9d5627c44a8a801ad377d89c49eec39222c`。以下行号均指省略前的源码。结论限当前仓库交付的 Elves、代理管理器、Harness 和配套脚本，不把仍可显式调用的接口说成不可达。只在 `git archive` 副本做删除实验，不要求新增业务代码接替职责。
+
+| 编号 | 涉及代码 | 删除原因 | A 的证据 | B 的对抗结果 | 最终裁决 | 预计删除行数 | 验收方式 |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| 135 | `apps/elves-management/src/components/RemoteAccessScreen.tsx:23`、`PrimaryRouteControls.tsx:24,66` 及管理器专属依赖 | 旧远程访问页未挂载，剩余镜像不负责保存远程配置 | 三页路由无入口，旧页独占两个子组件及重试时间格式化 | URL 也进不去；CSS 会入包、表单字段会随保存发送，但后端只写代理字段。Harness 同名页面和格式化仍在用 | 确认删除 | 1,301 | 对比三次构建，验证远程配置保留、并发写冲突、真实 frp/zrok 入口 |
+| 136 | `crates/elves-core/src/ports.rs:8–35,44–54,110–267` 选端口和锁守卫；`crates/elves-harness/src/service.rs:2064–2069,2082,2084` 测试包装 | 旧启动器退出后，守卫不再保护现行进程 | 选择器、文件锁、占用回退只剩链内调用及专测 | 活跃的监听查询会阻止重复拉起代理；Windows 测试需真实套接字，但无须旧 Guard。A 复核后保留三个套接字、重绑断言及模块重导出 | 部分删除 | 332 | 监听队列满、短暂缺失、服务监管、子进程启动及关停后端口释放 |
+| 137 | `crates/elves-core/src/paths.rs:1,3,37–40,171–264` 旧备份清理链 | 旧启动流程的一次性任务已无入口 | 两个公开入口均失去上层，内部锁、标记、文件名识别只服务它们 | 查回旧启动点，未发现当前启动、恢复、SQLite 迁移或升级路径调用。删除源码不能顺便清文件 | 确认删除 | 100 | 省略后编译及路径、服务测试，不调用清理程序 |
+| 138 | `crates/elves-core/src/codex_home.rs:4–29` 的 `projectless_workspace_root` | 旧管理器设置展示不再需要解析桌面默认目录 | 旧设置调用已移除，无项目创建使用实例目录 | 无项目会话是真功能；核到 `thread/start` 的实际 `cwd` 不来自旧函数 | 确认删除 | 26 | 保留项目归属和运行目录选择测试，核对无项目创建链 |
+| 139 | `assets/harness/features/composer/composer-rules.js:1417–1506` 的离散推断、`session-menu-controller.js:1994` 及两行旧参数测试材料 | 正式菜单有完整门禁结果，未使用旧推断及显式覆写 | 主侧面板共用回调；旧显式值在生产恒为 `null` | 缺少结果时旧参数能改变禁用态；快照、控制器后备另有有效测试依赖。A 复核后收窄到布尔分支 | 部分删除 | 22 | 三后端菜单对照、缺省参数反例和 1,076 项现有测试 |
+| 140 | `apps/elves/src-tauri/src/desktop.rs:314–328,3346` 的 `client_update_check` 及构建、权限、JS 桥 | 已注册但无随产品交付的调用者 | 当前按钮只查询状态和触发状态对应动作，原生菜单直接调用检查函数 | 手工调用确能强制检查，和状态动作不等价；只移除此专用接口，不能撤整个更新权限 | 确认删除 | 18 | 模拟 IPC、生成权限表、帮助菜单及更新状态机测试 |
+
+### 135 管理器旧页
+
+- **入口**：`apps/elves-management/src/main.tsx` → `ManagementApp.tsx:51–75,161–163,963–997`。`data-management-page` 和 `?page=` 均受三页白名单限制，`remoteAccess` 回到 `relay`。`RemoteAccessScreen.tsx:16,455,470–572` 是 `PrimaryRouteTabs` 和 `PrimaryRouteControls` 的消费方。真正的本机远程会话页由 `assets/harness/features/main-navigation.js:17,72,117` → `features/shell.js:744` 按需导入 `features/remote-access.js`，不是这套 React 页面。
+- **整文件删除**（相对 `apps/elves-management/src/`）：`components/RemoteAccessScreen.tsx` 749、`components/PrimaryRouteControls.tsx` 249、`remote-access.css` 108、`remote-access-types.ts` 162。再移除 `styles.css:4` 的导入、`management-screens.tsx:37,87,269,350–352` 的 6 行镜像、`lib/format.ts:123–135` 的 `formatTimeOnly` 及分隔空行。后者只为旧页 `:571` 的 zrok 重试时间服务。不删其他格式函数、Harness `format.js` 或 `features/remote-access.js:1441`。
+- **镜像有执行，但不承担写回**：`ManagementApp.tsx:321–334,453–498` 用 `normalizeSettings` 生成表单并把合成对象交给 `save_settings`。`apps/elves-manager/src-tauri/src/lib.rs:118–170` 解析设置及版本；`crates/elves-core/src/settings.rs:457–458` 允许字段缺省。`apps/elves-manager/src-tauri/src/commands.rs:181–207,218–253` 的写入白名单不含 `remoteAccess`，`settings.rs:871–940` 校验版本、合并最新磁盘配置并验证端口。不能删 Rust 类型、`settings.rs:1416–1438` 的实际远程配置更新、端口校验、版本锁、远程 API、凭据或隧道。
+- **关联清理**：删除 `scripts/remote-access-primary-order.test.mjs:3,70,246–255` 的旧源文件读取及排序检查，保留 `:128,219` 两个真实 Harness 用例；仅删 `scripts/harness-ui-state/12-instances-ui-components.case.mjs:1972` 的管理器同名函数对照，保留 `:1862–1863` 及其余跨端断言。`docs/remote-public-access.md:55` 改指 Harness，`features/remote-access.js:414` 仅去旧组件名，保留键盘和 DOM 顺序要求。旧项 001 的保留边界被新证据收窄，旧表不回填为当前数。
+- **反证**：只去旧页面、页面专属类型与样式，管理器 JS 前后均为 435,407 字节，SHA-256 均为 `ff9a34d985888b7b2ae5cfc8b80e887dd9aa6268d5ae6edaa831206f0a77a3b7`；再去表单镜像和专属格式函数后为 435,201 字节。CSS 从 194,512 降至 186,000 字节。逐条解析构建产物，差异含旧页规则、zrok 动画、20 个旧页工具类和 16 个不再引用的默认变量；其余选择器、上下文、声明及顺序相同。剩余 JS 的工具类字面量命中来自样式合并规则和图标路径，不是页面使用。
+- **数据保护**：在临时目录用合成设置分别测试不传 `remoteAccess`、传入与磁盘相反的值。经实际参数解析和 `persist_manager_settings_with_expected_revision` 保存压缩开关，两次均完整保留磁盘远程对象（含自定义端口、只读、审批及未知字段）；再次用旧版本写入均返回 `SettingsRevisionConflict`，磁盘字节不变。临时探针与原管理器测试共 4/4，移除探针后原测试 3/3。
+
+### 136 端口保护链
+
+- **旧调用链**：`786770fb4^` 的 `crates/codex-elves-core/src/launcher.rs:722` 用选择器，`apps/codex-elves-launcher/src/main.rs:289` 用守卫。现行产品已无这些入口。`crates/elves-core/src/ports.rs:8–35` 的 `select_platform_loopback_port` → `select_platform_loopback_port_with` → `can_bind_loopback_port` 旧逻辑在 Windows 冲突时改选空闲端口。移除它们，但不沿链删 `find_available_loopback_port:37–42`，它仍供 `:312` 的瞬时监听测试使用。
+- **删除旧锁链**：`acquire_resilient_loopback_port_guard` → `_at` → `_with` → `acquire_lock_guard` / `normalize_lock_error`、`acquire_loopback_port_guard`、`guard_listener_is_active` → `can_connect_loopback_port` / `listener_owners_are_gone`。一并去掉 `LoopbackPortGuard` 的监听、锁文件、回退路径及访问器。物理范围 `ports.rs:1,3–35,44–55,110–268,273–280,322–434`，第 2 行只去 `ToSocketAddrs`。共 326 行，其中测试 132 行，含只被自测调用的 `listener_owner_state:110–119`、该自测及 6 个旧锁链专测。它不是 Windows 生产监听查询的实现。
+- **唯一跨模块使用**：`crates/elves-harness/src/service.rs:2057–2119` 的 `owned_service_job_stops_service_and_releases_ports` 在创建子进程前绑定三个监听器。`:2064–2069` 的两个 `LoopbackPortGuard::listener` 只把原 socket 放入 `Arc`，`shared_listener` 只增加引用计数，不复制系统句柄，也不获取文件锁。测试直接持有原来两次 `crate::tests::bind_loopback_std_listener().0` 的结果作为 `manager_wake` 和 `launcher_control`，去掉两层包装和 `:2082,2084` 对应的释放，净减 6 行。保留三个端口、启动时机、释放顺序、逐端口重新绑定、鉴权拒绝及 `drop(job)` 后的退出和端口回收。不能仅为删类型而少测两个端口。
+- **推翻整文件删除**：`local_proxy_service.rs:172,233,298,320,322` 及 `apps/elves-manager/src-tauri/src/commands.rs:532` 仍经 `loopback_listener_is_running_once` / `loopback_listener_is_running` → `probe_loopback_listener_once:56–108` 做启动前检查、监管、设置收敛和状态显示。保留 Windows 监听表和进程存活检查、查询不可用时的 TCP 探测、重试及 `:281–321` 两个测试。保留 `crates/elves-harness/src/lib.rs:34` 的 `ports` 重导出、`windows_integration.rs:342,375`、代理 `local_proxy_service.rs:86`、管理器 `lib.rs:291` 和 Harness `service.rs:903,1394` 的实际锁或绑定，不能撤掉仍在用的 `fs2`。
+- **两次省略**：保留 `Arc`、`LoopbackPortGuard::listener/shared_listener` 和整条 Windows 测试时先减 307 行；再去无必要包装后合计 332 行，不叠加。两版均保留并通过相同的 10 项 Core、3 项 Harness 定向测试，含队列已满时仍识别监听、短暂缺失后重试、子进程不继承启动器端口、受控关停不改设置。
+
+### 137–138 旧文件入口
+
+- **137**：`786770fb4^` 的 `apps/codex-elves-launcher/src/main.rs:104` 曾从启动流程触发。`crates/elves-core/src/paths.rs:171,175` 的 `obsolete_session_backup_cleanup_needed` / `cleanup_obsolete_session_backups` → `:179,183` 两个 `_at` → `:206` 的 `session_backup_cleanup_marker_path_from`、`:212` 的 `cleanup_obsolete_session_backup_files` → `:252` 的 `obsolete_session_backup_filename`。它专门在锁内二次检查 `migrations/session-backups-v1.done`，筛选 `backups/<数字>-<32 位十六进制>.json` 普通文件并尝试清空目录。现行路径只剩内部互调。连同 `:1,3` 两个导入、`:37–40` 四个常量，共 100 行。`70de147e5` 已删的旧专测不再计入。**只删源码，不执行清理、不补写标记、不删任何已有目录、文件或用户配置**；保留当前存档、升级、备份恢复及通用状态目录逻辑。
+- **138**：`2863b141a^` 的 `apps/elves-manager/src-tauri/src/commands.rs:54,335,364` 曾为管理器设置读取桌面目录。`crates/elves-core/src/codex_home.rs:4–29` 单独解析 `config.toml` 的 `desktop.projectlessWorkspaceRoot` 并回退 `Documents/Codex`，旧消费者移除后无仓内调用。只去此函数及空行，保留 `codex_home` 模块其他实例路径函数、`paths` 和两者的 Harness 重导出；`model_catalog.rs:556` 仍用 `toml`。
+- **推翻删除无项目能力**：`crates/elves-harness/src/http_api.rs:1473` 暴露 `projectlessCreation`，`assets/harness/features/composer/composer-view-model.js:291` 与 `session-send-controller.js:1886` 检查能力。`crates/elves-harness/src/codex/commands.rs:2019,2048–2063,2090` 的 `create` 有项目走 `creation_project`，无项目走 `codex_home_dir_for_settings` → `remote-workspaces/<UUID>` → 建目录 → `thread/start`。旧路径解析器不参与两条分支。`codex/catalog.rs:706` 证明的是无项目归属保留，不等于用真实账号创建会话。
+
+### 139 Composer 添加菜单
+
+以下路径相对 `assets/harness/features/composer/`。必须区分三条支路，不能把“生产不取结果”和“从未执行”混为一谈。
+
+1. **计入 22 行**：`session-composer.js:267,297–299` 给主侧菜单注入 `sendController.evaluateActionGuards`，经 `session-send-controller.js:267–310` → `assets/harness/core/action-guards.js:1015–1027` 得到完整结果。`session-menu-controller.js:1986–1995` 传 `guards`，`scheduledDisabled` 恒为 `null`。删 `composer-rules.js:1424,1451,1485–1492,1497–1505` 两处参数和 `fallbackScheduleGuard` / `fallbackGoalGuard`，同行去 `:16,1418,1493,1495,1506` 的专属导入、说明及覆写；去控制器 `:1994` 和 `scripts/harness-core-primitives.test.mjs:762,765` 旧说明与传参。保留 `:763–776` 中五项次序、定时和目标可用性断言以及 `scripts/session-model.test.mjs:291–302` 的图标与顺序断言，不推翻 113 对整块测试的保留裁决。
+2. **快照桥不计**：`composer-rules.js:1406–1414,1444,1471,1475` 的 `evaluateComposerActionGuards` 和 `guardSnapshot` 不是生产输入，但 `scripts/harness-core-primitives.test.mjs:713,734,752` 直传快照。省略快照入口时 **32/33**，额度受限且 Antigravity 运行中的目标禁用断言失败。若后续单独清理，应让三个场景经现有 `evaluateComposerGuards` 传 `guards`，保留额度排队、编辑中、未完成目标的状态及原因断言，再移除包装器及 `:35,813–817` 的专属对照。不可把有效测试整段算作废弃。
+3. **控制器后备不计**：`composer-view-model.js:755`、点击和键盘路径都会调用 `session-menu-controller.js:1912` 的 `syncAddMenuOptions`。`:1924,1928–1937,1941–1988` 先读状态并构造本地 `rawGuardSnapshot`，即使有正式回调也执行，只是不用该结果。`sendController` 参数和无注入时的本地评估仍由测试直建控制器触发。强制只用正式回调时 **1,062/1,076**，出现 `evaluateActionGuards is not a function`。`scripts/harness-core-primitives.test.mjs:2040–2069,2498–2550` 的直接装配不等于 `session-composer.js` 的生产装配。后续如改接现有测试，须注入真实评估器，保留四入口一致性、删除锁、只读、实例三态、侧会话目标、附件和过期改期断言；不能用固定结果代替。
+
+**必须保留**：`scheduledAtMs: null` 让过期时间仍可修改，`supportsScheduled` / `supportsGoal` 按面板覆盖；保留全局锁、目标取消、`goalDisabled`、附件及压缩独立门禁、弹层重绘与点击回调。`session-menu-controller.js:798–825` 也读取回执和队列。核心 `canScheduleMessage` / `canStartGoal` 仍由 `scheduled-message.js:97`、`session-aux-controller.js:152`、`session-send-controller.js:561,569,1744` 等使用，只删旧推断的局部引用。
+
+**对照边界**：Codex、Claude、Antigravity × 两种说明样式 × 12 个二值状态（只读、删除、他处占用、队列编辑、未完成目标、发送中、待回执、目标、定时、执行中、额度受限、实例启用），给两版传同一正式评估结果，24,576 组序列化菜单选项一致，不把函数回调算作已比较。反例：无 `guards` 和快照、只传已选定时时，旧版会禁用目标，删推断后不会；只读时强传 `scheduledDisabled: false` 旧版可强开定时，新版不能。正式调用同时传门禁结果和目标限制，不满足这两个条件。该裁决不保证旧的独立参数调用语义不变。
+
+### 140 桌面更新桥
+
+- **不是未注册命令**：`apps/elves/web/theme-bridge.js:20–30` 顶层注入 `window.__ELVES_CLIENT__.checkForUpdate` → `client_update_check` → `apps/elves/src-tauri/src/desktop.rs:314–327` 复核调用窗口、取原快照、异步 `run_check(..., true)`，立即返回原快照。`5507e9074` 引入桥；核查本地 `v0.1.0` 至 `v0.1.3` 的 Harness 和脚本及当前树，没有找到产品消费者。旧项 088 此前是证据不足，本次只确认删除仓内无人使用的专用接口。
+- **同时移除**：`desktop.rs:314–328,3346` 函数、空行和处理器注册；`apps/elves/src-tauri/build.rs:34` 构建登记；`apps/elves/web/theme-bridge.js:28` 桥方法。`apps/elves/src-tauri/permissions/connection.toml:43–44` 只收窄说明及命令列表，保留 `capabilities/content-appearance.json:7` 的 `remote-desktop-updates` 和调用方校验。17 行代码及 1 行分隔空行。
+- **不能顺删**：`assets/harness/features/desktop-update.js:126,363,386` 实际使用 `getUpdateState`、`triggerUpdateAction` → `desktop.rs:291–312,3344–3345`。`desktop_updates.rs:575–609` 按状态可能无操作、检查、下载或启动，并非强制检查的等价替身。托盘和帮助 `desktop.rs:1385,1493,2598–2605` 直接手动检查，定时任务 `desktop_updates.rs:500,518` 独立运行；保留 Debug 禁用。Android `MainActivity.java:1394` → `ResourceStore.java:259` 是另一套资源更新。
+- **反证**：离线加载两版注入脚本，模拟顶层和子框架及 IPC。原版手工调用会发出 `client_update_check`，省略版只少 `checkForUpdate`；另外两个动作仍发原命令，子框架均不注入。核验 Tauri 生成的 `acl-manifests.json` 只保留 `client_update_state`、`client_update_action`，`capabilities.json` 仍授权原更新权限。未触发真实下载、安装或更新。
+
+### 验收与保留项
+
+- **确认删除**：135、137、138、140，共 1,445 行。**部分删除**：136、139，只计上述 354 行。**驳回**：整删 `ports` / 重导出、削减三个端口重绑覆盖、直接删菜单快照和控制器后备及相关行为断言、删除真实远程访问或无项目会话、撤销整个更新权限。均有当前调用或失败反例，不另计行。
+- **证据不足**：不能证明仓外 Rust 调用方、第三方注入脚本或任意自定义历史网页都不依赖这些符号。136–138 通过 `crates/elves-core/src/lib.rs:7,24–25` 公开，并经 `crates/elves-harness/src/lib.rs:25,33–34` 重导出；去掉具体符号会使仍直接引用它们的仓外源码无法编译。139 的旧参数、140 的强制检查桥也有可观察的兼容差异。若这些接口另有对外支持承诺，应保留对应接口，不能把仓内绿测当作外部兼容证明。未覆盖 Windows 以外的实际运行、已安装旧版升级、实机视觉或账号、公网联调。
+- **前端**：Windows、Node `v22.23.4`，`apps/elves-management` 下 `node node_modules/vite/bin/vite.js build --mode manager` 原版、去旧页面、再去表单镜像均通过。最终副本 `npm --prefix apps/elves-management run check` 通过（256 个资源、238 个 JS 和 TypeScript）。`node --test --test-concurrency=5 scripts/harness-core-primitives.test.mjs scripts/session-model.test.mjs scripts/file-mentions.test.mjs "scripts/harness-ui-state/*.case.mjs"` 菜单基线及最小省略版各 1,076/1,076。`node --test` 运行 `scripts/` 下 `remote-access-primary-order`、`desktop-update`、`windows-remote-titlebar`、`windows-remote-cache` 四个 `.test.mjs`，24/24 → 23/23，少的是旧 React 组件排序测试。最终副本另按 `.github/workflows/main-tests.yml:86` 全部 Node 测试清单执行，退出码 0，不叠加子集。
+- **Rust**：Windows、Cargo `1.100.1`，在副本中执行 `cargo check --locked --offline --workspace --all-targets`，默认及追加 `--all-features` 均通过，仍有编译警告。`cargo test --locked --offline -p <包名> --lib` 最终定向 20/20：`elves-core` 的 `ports::`、`paths::`、`codex_home::`、`local_proxy_service::` 从 17/17 到 10/10，差额为 7 项失去对象的专测；`elves-harness` 的 `owned_service_job_stops_service_and_releases_ports`、`controlled_shutdown_exits_service_without_changing_saved_settings`、`harness_sidebar_preserves_saved_projects_and_explicit_projectless_membership` 3/3；`elves-manager` 3/3；`elves` 的 `desktop_updates::` 和 `help_menu_spec_keeps` 4/4。配置临时探针不计入 20 项。
+- **实施边界**：本轮只登记方案。实际删除时应同步处理关联引用、格式化及 Harness 资源版本；不新增替代业务实现，不保留验证用探针，不把工作区外的历史文件或用户数据纳入删除。
