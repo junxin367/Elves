@@ -1,12 +1,9 @@
 id: rust-lock-queue-edit
 valid:
-  - 'use crate::queue_edit::{begin_edit, commit_edit, cancel_edit, dismiss_edit, build_queued_edits_snapshot, build_queue_edit_state_view, compact_edits_map, validate_return_draft_preflight, validate_return_draft_commit, restage_return_draft};'
+  - 'use crate::queue_edit::{dismiss_edit, build_queued_edits_snapshot, build_queue_edit_state_view, compact_edits_map, validate_return_draft_preflight, validate_return_draft_commit, restage_return_draft};'
   - 'fn snapshot_view() { let _ = crate::queue_edit::build_queued_edits_snapshot; }'
   - 'fn compact_edits_map_for_test() {}'
 invalid:
-  - 'pub(crate) fn begin_edit() {}'
-  - 'pub(crate) fn commit_edit() {}'
-  - 'fn cancel_edit() {}'
   - 'fn dismiss_edit() {}'
   - 'fn build_queued_edits_snapshot() {}'
   - 'pub(crate) fn build_queue_edit_state_view() {}'

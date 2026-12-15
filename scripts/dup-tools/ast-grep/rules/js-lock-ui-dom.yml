@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(bindLongPressPointerGesture|createNode|createSkeletonBox|createSkeletonLine|element|mergeClassList|normalizeSize|readCssPx|reconcileDomChildren|renderFileMentionNameElement|setAttr)$
+        regex: ^(bindLongPressPointerGesture|createSkeletonBox|createSkeletonLine|element|mergeClassList|normalizeSize|readCssPx|reconcileDomChildren|renderFileMentionNameElement|setAttr)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(bindLongPressPointerGesture|createNode|createSkeletonBox|createSkeletonLine|element|mergeClassList|normalizeSize|readCssPx|reconcileDomChildren|renderFileMentionNameElement|setAttr)$
+        regex: ^(bindLongPressPointerGesture|createSkeletonBox|createSkeletonLine|element|mergeClassList|normalizeSize|readCssPx|reconcileDomChildren|renderFileMentionNameElement|setAttr)$

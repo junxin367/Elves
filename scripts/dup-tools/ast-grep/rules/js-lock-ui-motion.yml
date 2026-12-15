@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(canAnimateMotion|computePanelExitDurationMs|nowMs|prefersReducedMotion|waitForMotionEnd)$
+        regex: ^(canAnimateMotion|prefersReducedMotion|waitForMotionEnd)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(canAnimateMotion|computePanelExitDurationMs|nowMs|prefersReducedMotion|waitForMotionEnd)$
+        regex: ^(canAnimateMotion|prefersReducedMotion|waitForMotionEnd)$

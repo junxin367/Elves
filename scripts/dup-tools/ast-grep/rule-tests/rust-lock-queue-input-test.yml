@@ -17,6 +17,5 @@ invalid:
   - 'fn build_queued_message_view() {}'
   - 'fn reorder_visible_items() {}'
   - 'fn image_source() {}'
-  - 'fn inline_image_source() {}'
   - 'fn queue_changed_event() {}'
   - 'async fn publish_queue_changed() {}'

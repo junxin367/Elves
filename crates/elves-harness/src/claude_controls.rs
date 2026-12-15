@@ -809,40 +809,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "显式提供 Elves 现有索引，仅回放指定测试 WSL 用户的压缩字段"]
-    fn replays_test_wsl_compaction_controls() {
-        let path = std::env::var_os("ELVES_TEST_CLAUDE_CONTROLS").unwrap();
-        let root: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
-        let rows = &root["conversations"];
-        let mut counts = [0; 4];
-        for c in rows
-            .as_object()
-            .into_iter()
-            .flat_map(|s| s.values())
-            .chain(rows.as_array().into_iter().flatten())
-            .filter(|c| {
-                c["config"]["distribution"] == TEST_WSL_DISTRIBUTION
-                    && c["config"]["user"] == "elves-test"
-            })
-        {
-            for e in c["nativeControl"]["compactionEvents"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|e| e["status"] == "completed")
-            {
-                let item = compaction_item(e).unwrap();
-                counts[0] += 1;
-                counts[1] += usize::from(item["recordedAtMs"].is_u64());
-                counts[2] += usize::from(item["compactionModel"].is_string());
-                counts[3] += usize::from(item["durationMs"].is_u64());
-            }
-        }
-        assert!(counts[0] > 0 && counts[0] == counts[1]);
-        eprintln!("测试 WSL 历史压缩条数/记录时间/型号/耗时：{counts:?}");
-    }
-
-    #[test]
     fn compaction_item_preserves_only_explicit_native_model() {
         let event = json!({"id":"compact","status":"completed","compactionModel":"actual-compression-model"});
         assert_eq!(

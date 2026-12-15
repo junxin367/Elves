@@ -8,4 +8,3 @@ invalid:
   - 'pub(crate) fn compare_codex_versions(a: &CodexCliVersion, b: &CodexCliVersion) -> Ordering { Ordering::Equal }'
   - 'fn outer() { fn parse_codex_cli_version(output: &str) -> Option<CodexCliVersion> { None } }'
   - 'fn compare_codex_candidate_order() -> Ordering { Ordering::Equal }'
-  - 'fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> { Vec::new() }'

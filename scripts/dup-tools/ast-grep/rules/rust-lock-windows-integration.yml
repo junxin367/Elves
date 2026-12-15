@@ -1,4 +1,4 @@
-# ARCH-R41/R44：Windows UTF-16 空终止编码、进程作业对象（ProcessJob / attach_process_job）与创建时间核验进程终止（terminate_process_verified）唯一实现位于 crates/elves-core/src/windows_integration.rs。
+# ARCH-R41/R44：Windows 进程作业对象（ProcessJob / attach_process_job）与创建时间核验进程终止（terminate_process_verified）唯一实现位于 crates/elves-core/src/windows_integration.rs。
 id: rust-lock-windows-integration
 language: Rust
 severity: error
@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(wide_null|terminate_process_verified)$
+    regex: ^(terminate_process_verified)$

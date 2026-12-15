@@ -5,12 +5,10 @@
  * 1. directInternalKeyAccess：动态解析 `crates/elves-protocol-types/src/internal_keys.rs` 中全部
  *    `pub const KEY_*: &str = "..."` 的常量名与键值，在 Rust 生产代码（排除测试、`#[cfg(test)]` 块
  *    及 5 个明确豁免模块）中统计两类出现：① 任意位置出现的常量名；② 与常量值相同的字符串字面量（含内嵌 JSON 键），目标 0；
- * 2. legacyWindowStateFields：统计 `assets/harness`（排除 `vendor/`、`management/`）中
- *    `historyCursor` / `windowHasOlder` / `windowHasNewer` / `windowTotalTurns` 引用次数，目标 0；
- * 3. importFallbackChecks：统计 `assets/harness`（排除 `vendor/`、`management/`）中对相对路径模块导入
+ * 2. importFallbackChecks：统计 `assets/harness`（排除 `vendor/`、`management/`）中对相对路径模块导入
  *    （命名导入、默认导入或 `import * as` 命名空间成员）做 `typeof … === "function"` / `!== "function"`
  *    或可选调用 `?.(` 的兜底写法，目标 0；
- * 4. retirementDeadlines：校验源码注释与 `docs/待跟进/架构优化方向索引.md` 退役清理台账中的退役期限
+ * 3. retirementDeadlines：校验源码注释与 `docs/待跟进/架构优化方向索引.md` 退役清理台账中的退役期限
  *    必须同时严格晚于运行当天、严格高于根 `Cargo.toml` 的 `workspace.package.version`（不设豁免名单）。
  */
 
@@ -31,8 +29,6 @@ export const DIRECT_INTERNAL_KEY_EXEMPT_FILES = new Set([
   "crates/elves-protocol-types/src/public_sanitize.rs",
   "crates/elves-harness/src/public_sanitize.rs",
 ]);
-
-export const LEGACY_WINDOW_STATE_FIELDS = new Set(["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"]);
 
 const COMPARE_EQ_OPS = new Set(["===", "!==", "==", "!="]);
 
@@ -210,23 +206,6 @@ export function collectDirectInternalKeyAccess(tokens, fileRel, options = {}) {
     }
   }
 
-  return hits;
-}
-
-/**
- * 统计 `assets/harness`（排除 `vendor/`、`management/`）中的旧窗口字段引用次数（ARCH-R14）。
- * 使用 JS 词法器剥离注释与正则，同时捕获标识符与同名字符串键（防 `obj["historyCursor"]` 绕过）。
- */
-export function collectLegacyWindowStateFields(source, tokenizeJs) {
-  const tokens = tokenizeJs(source);
-  const hits = [];
-  for (const t of tokens) {
-    if (t.kind === "ident" && LEGACY_WINDOW_STATE_FIELDS.has(t.text)) {
-      hits.push({ line: t.line, field: t.text, kind: "ident" });
-    } else if ((t.kind === "string" || t.kind === "template_full") && LEGACY_WINDOW_STATE_FIELDS.has(t.value)) {
-      hits.push({ line: t.line, field: t.value, kind: "string" });
-    }
-  }
   return hits;
 }
 

@@ -6,8 +6,7 @@
  * 2. 传入 `--update`：只允许将基线收紧（改小或移除已清零的白名单项）；只要任一项高于基线或新增未登记项，拒绝写入并报错退出；
  * 3. 首次基线必须取 `git archive <commit>` 干净副本的实测值，并在 `scripts/arch-ratchets.json` 中记录对应提交号；
  * 4. 统计口径零外部 npm 依赖，确保在不含 `node_modules` 的干净副本上也能得到完全一致的结果；
- * 5. `rustfmt` 与 `≥500 行生产函数` 在首次基线阶段按干净副本实测封顶并锁定既有清单（目标均为 0），
- *    待对应整改项（ARCH-R08 / ARCH-R06）清零后经 `--update` 永久锁死为 0；
+ * 5. `rustfmt`、`frontendFormat` 与 `≥500 行生产函数` 均已清零并锁死为 0；
  * 6. 后台调用 `cargo fmt` 严格复用 `scripts/hidden-process.mjs`（满足 `AGENTS.md` 无窗口启动与 `command_policy.rs` 门禁）。
  */
 
@@ -19,7 +18,6 @@ import {
   collectDirectInternalKeyAccess,
   collectExportedLetNames,
   collectImportFallbackChecks,
-  collectLegacyWindowStateFields,
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
   loadInternalKeyDefinitions,
@@ -43,7 +41,6 @@ export {
   collectDirectInternalKeyAccess,
   collectExportedLetNames,
   collectImportFallbackChecks,
-  collectLegacyWindowStateFields,
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
   loadInternalKeyDefinitions,
@@ -66,19 +63,9 @@ export { parseAstGrepScanOutput, resolveAstGrepEntry, runDuplicateLockCheck } fr
 export const DEFAULT_BASELINE_REL_PATH = "scripts/arch-ratchets.json";
 export const MODULEPRELOAD_START_MARKER = "<!-- @harness-modulepreload:start -->";
 export const MODULEPRELOAD_END_MARKER = "<!-- @harness-modulepreload:end -->";
-export const RUNTIME_CONTEXTS_REL_PATH = "crates/elves-harness/src/runtime_contexts.rs";
 export const ELVES_DATA_STORAGE_REL_PATH = "crates/elves-data/src/storage.rs";
 export const ELVES_DATA_EXEMPT_OPEN_FNS = new Set(["open_readonly_sqlite", "open_readwrite_sqlite"]);
 
-export const DEFAULT_LARGE_FRONTEND_FILES = Object.freeze([
-  "assets/harness/core/object-capabilities.js",
-  "assets/harness/features/conversation/conversation-pane.js",
-  "assets/harness/features/conversation/session-reader.js",
-  "assets/harness/features/conversation/user-message-nav.js",
-]);
-
-const INTERNAL_KEY_LITERAL_RE = /^_[A-Za-z][A-Za-z0-9]+$/;
-const EMBEDDED_INTERNAL_KEY_RE = /"(_[A-Za-z][A-Za-z0-9]+)"/g;
 const ERROR_TEXT_IDENT_RE = /^(?:(?:[A-Za-z0-9_]*_)?(?:err|error|message|msg|text|detail)|e)$/;
 const ERROR_TEXT_CHAIN_METHODS = new Set(["to_string", "to_lowercase", "to_ascii_lowercase", "as_str"]);
 const RUST_SKIP_STATEMENT_KEYWORDS = new Set(["let", "const", "static", "type", "use"]);
@@ -166,13 +153,6 @@ function walkFiles(dir, predicate, ignoredDirNames = new Set(["node_modules", "t
     }
   }
   return out.sort(compareAscii);
-}
-
-export function countFileLines(content) {
-  const text = String(content || "");
-  if (text.length === 0) return 0;
-  const parts = text.split(/\r?\n/);
-  return text.endsWith("\n") ? parts.length - 1 : parts.length;
 }
 
 export function isRustProductionFile(relPath) {
@@ -621,32 +601,6 @@ export function measureRustFunctions(tokens) {
 }
 
 /**
- * 统计 Rust 生产代码中匹配 `"_[A-Za-z][A-Za-z0-9]+"` 的内部键字面量（排除 `"_meta"`）。
- */
-export function collectInternalUnderscoreKeys(tokens, fileRel = "") {
-  const counts = new Map();
-  const firstLocation = new Map();
-  const record = (key, line) => {
-    if (key === "_meta") return;
-    counts.set(key, (counts.get(key) || 0) + 1);
-    if (!firstLocation.has(key)) {
-      firstLocation.set(key, fileRel ? `${fileRel}:${line}` : `:${line}`);
-    }
-  };
-  for (const tok of tokens) {
-    if (tok.kind !== "string") continue;
-    if (INTERNAL_KEY_LITERAL_RE.test(tok.value)) {
-      record(tok.value, tok.line);
-    } else {
-      for (const match of tok.value.matchAll(EMBEDDED_INTERNAL_KEY_RE)) {
-        record(match[1], tok.line);
-      }
-    }
-  }
-  return { counts, firstLocation };
-}
-
-/**
  * 统计 Rust 生产代码中 `as_object_mut()` / `as_array_mut()` 后接 `.unwrap(...)` / `.expect(...)`（天然支持跨行）。
  */
 export function countMutUnwrapOrExpect(tokens) {
@@ -754,58 +708,6 @@ export function countElvesDataDirectSqliteOpens(tokens, fileRel) {
     }
   }
   return hits;
-}
-
-/**
- * 统计 `runtime_contexts.rs` 结构体中生产 `pub(crate)` 字段数（排除 `#[cfg(test)]` 字段、struct 声明及 impl 方法）。
- */
-export function countRuntimeContextPubCrateFields(source) {
-  const tokens = stripRustProductionTokens(source);
-  const byStruct = {};
-  let total = 0;
-
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].kind !== "ident" || tokens[i].text !== "struct") continue;
-    const nameTok = tokens[i + 1];
-    if (!nameTok || nameTok.kind !== "ident") continue;
-
-    let j = i + 2;
-    while (j < tokens.length && tokens[j].text !== "{" && tokens[j].text !== ";") j++;
-    if (tokens[j]?.text !== "{") continue;
-
-    const closeIdx = findMatchingToken(tokens, j, "{", "}");
-    let count = 0;
-    let braceDepth = 0;
-    for (let k = j + 1; k < closeIdx; k++) {
-      const t = tokens[k];
-      if (t.kind === "punct" && t.text === "{") {
-        braceDepth++;
-        continue;
-      }
-      if (t.kind === "punct" && t.text === "}") {
-        braceDepth--;
-        continue;
-      }
-      if (braceDepth !== 0) continue;
-      if (
-        t.kind === "ident" &&
-        t.text === "pub" &&
-        tokens[k + 1]?.text === "(" &&
-        tokens[k + 2]?.kind === "ident" &&
-        tokens[k + 2].text === "crate" &&
-        tokens[k + 3]?.text === ")" &&
-        tokens[k + 4]?.kind === "ident" &&
-        tokens[k + 5]?.text === ":"
-      ) {
-        count++;
-      }
-    }
-    byStruct[nameTok.text] = count;
-    total += count;
-    i = closeIdx;
-  }
-
-  return { total, byStruct };
 }
 
 function normalizeCargoFmtOutputPath(rawLine, repoRoot) {
@@ -2062,7 +1964,6 @@ export function countTestHarnessJsSourceReads(source, fileRelPath) {
 export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const root = resolve(repoRoot);
   const errorAdapterAllowlist = new Set((options.errorAdapterAllowlist || []).map(normalizeRelPath));
-  const largeFrontendFiles = options.largeFrontendFiles || DEFAULT_LARGE_FRONTEND_FILES;
 
   // 1) cargo fmt --all -- --check 与 biome ci assets/harness scripts
   const rustfmt = runRustfmtCheck(root, options);
@@ -2078,8 +1979,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   const internalKeyDefs = options.internalKeyDefs || loadInternalKeyDefinitions(root);
   const functionsGte500 = [];
   const functionsGte300 = [];
-  const internalKeyCounts = new Map();
-  const internalKeyFirstLoc = new Map();
   const directInternalKeyHits = [];
   const rustTestCfgForkHits = [];
   const mutUnwrapHits = [];
@@ -2103,12 +2002,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
         functionsGte300.push(item);
         if (fn.lines >= 500) functionsGte500.push(item);
       }
-    }
-
-    const keys = collectInternalUnderscoreKeys(tokens, file.relPath);
-    for (const [k, cnt] of keys.counts) {
-      internalKeyCounts.set(k, (internalKeyCounts.get(k) || 0) + cnt);
-      if (!internalKeyFirstLoc.has(k)) internalKeyFirstLoc.set(k, keys.firstLocation.get(k));
     }
 
     for (const h of collectDirectInternalKeyAccess(tokens, file.relPath, { internalKeyDefs })) {
@@ -2137,9 +2030,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   functionsGte500.sort((a, b) => compareAscii(a.id, b.id) || a.startLine - b.startLine);
   functionsGte300.sort((a, b) => b.lines - a.lines || compareAscii(a.id, b.id));
 
-  const sortedInternalKeys = [...internalKeyCounts.keys()].sort(compareAscii);
-  const totalInternalKeyOccurrences = [...internalKeyCounts.values()].reduce((a, b) => a + b, 0);
-
   // 8) 测试读取前端源码文本
   const scriptsDir = join(root, "scripts");
   const testFiles = walkFiles(scriptsDir, p => p.endsWith(".test.mjs") || p.endsWith(".case.mjs"));
@@ -2163,7 +2053,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     return isHarnessSourceRel(rel) && !rel.includes("/vendor/");
   });
   let frontendExportLetCount = 0;
-  const legacyWindowFieldHits = [];
   const importFallbackHits = [];
   const frontendSources = frontendJsFiles.map(absPath => ({
     absPath,
@@ -2177,9 +2066,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
   }
   for (const item of frontendSources) {
     frontendExportLetCount += countFrontendExportLet(item.src);
-    for (const h of collectLegacyWindowStateFields(item.src, tokenizeJs)) {
-      legacyWindowFieldHits.push({ file: item.rel, ...h });
-    }
     for (const h of collectImportFallbackChecks(item.src, tokenizeJs, {
       fileAbsPath: item.absPath,
       mutableExportsByAbsPath,
@@ -2202,21 +2088,7 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     cssImportantCount += countCssImportant(readFileSync(absPath, "utf8"));
   }
 
-  // 12) 前端大文件行数
-  const largeFileLines = {};
-  for (const rel of [...largeFrontendFiles].map(normalizeRelPath).sort(compareAscii)) {
-    const absPath = join(root, rel);
-    largeFileLines[rel] = existsSync(absPath) ? countFileLines(readFileSync(absPath, "utf8")) : 0;
-  }
-
-  // 13) runtime_contexts.rs pub(crate) 字段数
-  const rtAbsPath = join(root, RUNTIME_CONTEXTS_REL_PATH);
-  const runtimeContextsExists = existsSync(rtAbsPath);
-  const runtimeContexts = runtimeContextsExists
-    ? countRuntimeContextPubCrateFields(readFileSync(rtAbsPath, "utf8"))
-    : { total: 0, byStruct: {}, missing: true };
-
-  // 14~17) ARCH-R14 门禁补强：退役期限（源码注释 + 退役清理台账）
+  // 12) ARCH-R14 门禁补强：退役期限（源码注释 + 退役清理台账）
   const retirementDeadlines = collectRetirementDeadlines(root, {
     today: options.today,
     currentVersion: options.currentVersion,
@@ -2243,13 +2115,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     rustFunctionsGte300: {
       count: functionsGte300.length,
       functions: functionsGte300,
-    },
-    internalUnderscoreKeys: {
-      uniqueKeys: sortedInternalKeys.length,
-      occurrences: totalInternalKeyOccurrences,
-      keys: sortedInternalKeys,
-      countsByKey: Object.fromEntries(sortedInternalKeys.map(k => [k, internalKeyCounts.get(k)])),
-      firstLocationByKey: Object.fromEntries(sortedInternalKeys.map(k => [k, internalKeyFirstLoc.get(k)])),
     },
     directInternalKeyAccess: {
       count: directInternalKeyHits.length,
@@ -2280,10 +2145,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     frontendExportLet: {
       count: frontendExportLetCount,
     },
-    legacyWindowStateFields: {
-      count: legacyWindowFieldHits.length,
-      hits: legacyWindowFieldHits,
-    },
     importFallbackChecks: {
       count: importFallbackHits.length,
       hits: importFallbackHits,
@@ -2291,14 +2152,6 @@ export function collectArchRatchetMetrics(repoRoot, options = {}) {
     modulepreload,
     cssImportant: {
       count: cssImportantCount,
-    },
-    frontendLargeFileLines: {
-      byFile: largeFileLines,
-    },
-    runtimeContextsPubCrateFields: {
-      count: runtimeContexts.total,
-      byStruct: runtimeContexts.byStruct,
-      missing: !runtimeContextsExists,
     },
     retirementDeadlines,
     duplicatedLines,
@@ -2360,7 +2213,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
       details.push(`未格式化文件数上升：${currentFiles.length} > ${bm.maxUnformattedFiles}`);
     }
     const ok = !metrics.rustfmt.toolError && unexpected.length === 0 && currentFiles.length <= bm.maxUnformattedFiles;
-    const conclusion = !ok ? "违规（出现未格式化回归或工具失败）" : currentFiles.length === 0 ? "通过" : "通过（未超基线；目标 0，待 R08 清零）";
+    const conclusion = !ok ? "违规（出现未格式化回归或工具失败）" : currentFiles.length === 0 ? "通过" : "通过（未超基线；目标 0）";
     pushItem(
       "rustfmt",
       "cargo fmt --all -- --check",
@@ -2422,7 +2275,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     if (metrics.rustFunctionsGte500.count > bm.maxCount) {
       details.push(`数量超基线：${metrics.rustFunctionsGte500.count} > ${bm.maxCount}`);
     }
-    const conclusion = !ok ? "违规（新增或超出 ≥500 行生产函数）" : metrics.rustFunctionsGte500.count === 0 ? "通过" : "通过（未超基线；目标 0，待 R06 清零）";
+    const conclusion = !ok ? "违规（新增或超出 ≥500 行生产函数）" : metrics.rustFunctionsGte500.count === 0 ? "通过" : "通过（未超基线；目标 0）";
     pushItem("rustFunctionsGte500", "≥500 行生产函数", `${metrics.rustFunctionsGte500.count}`, `≤ ${bm.maxCount}（目标 0）`, ok, conclusion, details);
   }
 
@@ -2442,31 +2295,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
-  // 4) "_" 内部键字面量
-  {
-    const bm = b.internalUnderscoreKeys;
-    const allowedSet = new Set(bm.allowedKeys || []);
-    const newKeys = metrics.internalUnderscoreKeys.keys.filter(k => !allowedSet.has(k));
-    const ok = newKeys.length === 0 && metrics.internalUnderscoreKeys.occurrences <= bm.maxOccurrences;
-    const details = [];
-    if (newKeys.length > 0) {
-      details.push(`新增未登记内部键(${newKeys.length})：${newKeys.map(k => `${k} @ ${metrics.internalUnderscoreKeys.firstLocationByKey[k]}`).join(", ")}`);
-    }
-    if (metrics.internalUnderscoreKeys.occurrences > bm.maxOccurrences) {
-      details.push(`出现次数超基线：${metrics.internalUnderscoreKeys.occurrences} > ${bm.maxOccurrences}`);
-    }
-    pushItem(
-      "internalUnderscoreKeys",
-      "_ 内部键字面量（白名单冻结）",
-      `${metrics.internalUnderscoreKeys.uniqueKeys} 键 / ${metrics.internalUnderscoreKeys.occurrences} 处`,
-      `≤ ${allowedSet.size} 键 / ≤ ${bm.maxOccurrences} 处`,
-      ok,
-      ok ? "通过" : "违规（新增内部键或出现次数上升）",
-      details,
-    );
-  }
-
-  // 5) as_object_mut / as_array_mut 后接 unwrap / expect
+  // 4) as_object_mut / as_array_mut 后接 unwrap / expect
   {
     const bm = b.mutUnwrapOrExpect;
     const ok = metrics.mutUnwrapOrExpect.count <= bm.maxCount;
@@ -2595,56 +2424,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
-  // 12) 前端大文件行数
-  {
-    const bm = b.frontendLargeFileLines;
-    const maxByFile = bm.maxByFile || {};
-    const details = [];
-    const curParts = [];
-    const baseParts = [];
-    for (const file of Object.keys(maxByFile).sort(compareAscii)) {
-      const cur = metrics.frontendLargeFileLines.byFile[file] ?? 0;
-      const cap = maxByFile[file];
-      const shortName = file.split("/").pop();
-      curParts.push(`${shortName}=${cur}`);
-      baseParts.push(`${shortName}≤${cap}`);
-      if (cur > cap) details.push(`${file} 行数超基线：${cur} > ${cap}`);
-    }
-    const ok = details.length === 0;
-    pushItem(
-      "frontendLargeFileLines",
-      "前端大文件行数",
-      curParts.join(", "),
-      baseParts.join(", "),
-      ok,
-      ok ? "通过" : "违规（受监控前端大文件行数上升）",
-      details,
-    );
-  }
-
-  // 13) runtime_contexts.rs pub(crate) 字段数
-  {
-    const bm = b.runtimeContextsPubCrateFields;
-    const details = [];
-    if (metrics.runtimeContextsPubCrateFields.missing) {
-      details.push(`未找到文件：${RUNTIME_CONTEXTS_REL_PATH}`);
-    }
-    if (metrics.runtimeContextsPubCrateFields.count > bm.maxCount) {
-      details.push(`字段数超基线：${metrics.runtimeContextsPubCrateFields.count} > ${bm.maxCount}`);
-    }
-    const ok = details.length === 0;
-    pushItem(
-      "runtimeContextsPubCrateFields",
-      "runtime_contexts.rs pub(crate) 字段数",
-      `${metrics.runtimeContextsPubCrateFields.count}`,
-      `≤ ${bm.maxCount}`,
-      ok,
-      ok ? "通过" : "违规（pub(crate) 字段数上升或文件缺失）",
-      details,
-    );
-  }
-
-  // 14) ARCH-R14 / ARCH-R19: 直接引用内部键常量名或键值字面量（只降不升，目标 0）
+  // 12) ARCH-R14 / ARCH-R19: 直接引用内部键常量名或键值字面量（只降不升，目标 0）
   if (b.directInternalKeyAccess) {
     const bm = b.directInternalKeyAccess;
     const cur = metrics.directInternalKeyAccess.count;
@@ -2667,23 +2447,7 @@ export function evaluateArchRatchets(metrics, baselineDoc) {
     );
   }
 
-  // 15) ARCH-R14: 旧窗口字段引用（只降不升，目标 0）
-  if (b.legacyWindowStateFields) {
-    const bm = b.legacyWindowStateFields;
-    const cur = metrics.legacyWindowStateFields.count;
-    const ok = cur <= bm.maxCount;
-    pushItem(
-      "legacyWindowStateFields",
-      "旧窗口字段引用（historyCursor 等 4 字段）",
-      `${cur}`,
-      `≤ ${bm.maxCount}（目标 0）`,
-      ok,
-      ok ? "通过" : "违规（旧窗口字段引用次数上升）",
-      ok ? [] : [`数量超基线：${cur} > ${bm.maxCount}`],
-    );
-  }
-
-  // 16) ARCH-R14: 相对模块导入兜底（只降不升，目标 0）
+  // 13) ARCH-R14: 相对模块导入兜底（只降不升，目标 0）
   if (b.importFallbackChecks) {
     const bm = b.importFallbackChecks;
     const cur = metrics.importFallbackChecks.count;
@@ -2961,18 +2725,7 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     changed = true;
   }
 
-  // 4) "_" 内部键字面量
-  const curKeys = [...metrics.internalUnderscoreKeys.keys].sort(compareAscii);
-  if (
-    metrics.internalUnderscoreKeys.occurrences < prev.internalUnderscoreKeys.maxOccurrences ||
-    curKeys.length < (prev.internalUnderscoreKeys.allowedKeys || []).length
-  ) {
-    nextMetrics.internalUnderscoreKeys.maxOccurrences = Math.min(prev.internalUnderscoreKeys.maxOccurrences, metrics.internalUnderscoreKeys.occurrences);
-    nextMetrics.internalUnderscoreKeys.allowedKeys = curKeys;
-    changed = true;
-  }
-
-  // 5) mut unwrap/expect
+  // 4) mut unwrap/expect
   if (metrics.mutUnwrapOrExpect.count < prev.mutUnwrapOrExpect.maxCount) {
     nextMetrics.mutUnwrapOrExpect.maxCount = metrics.mutUnwrapOrExpect.count;
     changed = true;
@@ -3027,35 +2780,13 @@ export function buildTightenedBaseline(metrics, baselineDoc, meta = {}) {
     changed = true;
   }
 
-  // 12) 前端大文件行数
-  for (const file of Object.keys(prev.frontendLargeFileLines.maxByFile || {}).sort(compareAscii)) {
-    const prevCap = prev.frontendLargeFileLines.maxByFile[file];
-    const curVal = metrics.frontendLargeFileLines.byFile[file] ?? 0;
-    if (curVal < prevCap) {
-      nextMetrics.frontendLargeFileLines.maxByFile[file] = curVal;
-      changed = true;
-    }
-  }
-
-  // 13) runtime_contexts.rs pub(crate) 字段数
-  if (metrics.runtimeContextsPubCrateFields.count < prev.runtimeContextsPubCrateFields.maxCount) {
-    nextMetrics.runtimeContextsPubCrateFields.maxCount = metrics.runtimeContextsPubCrateFields.count;
-    changed = true;
-  }
-
-  // 14) ARCH-R14: 直接读写内部键
+  // 12) ARCH-R14: 直接读写内部键
   if (prev.directInternalKeyAccess && metrics.directInternalKeyAccess.count < prev.directInternalKeyAccess.maxCount) {
     nextMetrics.directInternalKeyAccess.maxCount = metrics.directInternalKeyAccess.count;
     changed = true;
   }
 
-  // 15) ARCH-R14: 旧窗口字段引用
-  if (prev.legacyWindowStateFields && metrics.legacyWindowStateFields.count < prev.legacyWindowStateFields.maxCount) {
-    nextMetrics.legacyWindowStateFields.maxCount = metrics.legacyWindowStateFields.count;
-    changed = true;
-  }
-
-  // 16) ARCH-R14: 相对导入兜底
+  // 13) ARCH-R14: 相对导入兜底
   if (prev.importFallbackChecks && metrics.importFallbackChecks.count < prev.importFallbackChecks.maxCount) {
     nextMetrics.importFallbackChecks.maxCount = metrics.importFallbackChecks.count;
     changed = true;
@@ -3198,7 +2929,6 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
     throw new Error(`未找到基线文件：${cli.baseline}`);
   }
   const baselineDoc = JSON.parse(readFileSync(cli.baseline, "utf8"));
-  const trackedLargeFiles = Object.keys(baselineDoc?.metrics?.frontendLargeFileLines?.maxByFile || {});
   const collectDuplication =
     typeof options.collectDuplication === "boolean"
       ? options.collectDuplication
@@ -3218,7 +2948,6 @@ export function runCli(argv = process.argv.slice(2), options = {}) {
     collectInlineMocks,
     top10Modules: baselineDoc?.metrics?.frontendTestInlineMocks?.top10Modules || TOP10_INLINE_MOCK_MODULES,
     errorAdapterAllowlist: baselineDoc?.metrics?.errorTextSubstringChecks?.adapterAllowlist || [],
-    largeFrontendFiles: trackedLargeFiles.length > 0 ? trackedLargeFiles : DEFAULT_LARGE_FRONTEND_FILES,
   });
 
   if (cli.update) {

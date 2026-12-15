@@ -435,34 +435,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "只读回放显式指定的同一实例转录，不显示正文"]
-    fn replays_compaction_facts_from_native_rollout() {
-        let path = std::env::var_os("ELVES_TEST_CODEX_ROLLOUT").unwrap();
-        let thread = std::env::var("ELVES_TEST_CODEX_THREAD").unwrap();
-        let tr = trace(Path::new(&path), &thread).unwrap();
-        let mut counts = [0; 4];
-        for (turn, cuts) in &tr.turns {
-            let mut items: Vec<_> = cuts
-                .iter()
-                .enumerate()
-                .map(|(ix, c)| {
-                    json!({"type":"contextCompaction",
-                "id":c.item.clone().unwrap_or_else(||format!("event-{ix}"))})
-                })
-                .collect();
-            decorate(&mut items, turn, true, &[], &tr, &Receipts::new());
-            for i in items {
-                counts[0] += 1;
-                counts[1] += usize::from(i["recordedAtMs"].is_u64());
-                counts[2] += usize::from(i["compactionModelSource"] == "inferred");
-                counts[3] += usize::from(i["durationMs"].is_u64());
-            }
-        }
-        assert!(counts[0] > 0 && counts[0] == counts[1]);
-        eprintln!("原生压缩条数/记录时间/推定型号/耗时：{counts:?}");
-    }
-
-    #[test]
     fn compaction_trace_only_joins_matching_identities_and_complete_pages() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout.jsonl");

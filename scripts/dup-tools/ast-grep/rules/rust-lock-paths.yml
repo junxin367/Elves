@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(is_cargo_test_executable|skip_default_state_dir_for_unconfigured_test|safe_relative_path)$
+    regex: ^(skip_default_state_dir_for_unconfigured_test|safe_relative_path)$

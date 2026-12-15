@@ -883,29 +883,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "只读指定 AGY 原生转录和本地价格表，不启动 CLI"]
-    fn replay_session_fee_agy() {
-        let root = PathBuf::from(std::env::var_os("ELVES_REPLAY_GEMINI_ROOT").unwrap());
-        let snapshot = read(&root, &std::env::var("ELVES_REPLAY_AGY_ID").unwrap())
-            .unwrap()
-            .unwrap();
-        let mut metrics = json!({"source":"antigravity-acp","totalTokens":total(&snapshot.usage)});
-        attach_usage_bill(&mut metrics, &snapshot.usage);
-        let prices: Value = serde_json::from_reader(
-            File::open(std::env::var_os("ELVES_REPLAY_PRICES").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let billed = billing::with_prices(metrics, &prices["models"]);
-        assert!(snapshot.complete && billed["billing"]["sessionTotalCostUsd"].is_number());
-        println!(
-            "AGY steps={} total={} usd={}",
-            snapshot.usage["steps"],
-            billed["totalTokens"],
-            billed["billing"]["sessionTotalCostUsd"]
-        );
-    }
-
-    #[test]
     fn persisted_reader_completes_large_history_without_append_and_resumes_after_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.jsonl");

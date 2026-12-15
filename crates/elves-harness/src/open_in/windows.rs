@@ -1660,41 +1660,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "手动验收：设置预期 EXE 时只核对识别路径，否则在桌面打开指定应用"]
-    fn desktop_open_in_smoke() {
-        let target =
-            std::env::var("ELVES_OPEN_IN_SMOKE_TARGET").unwrap_or_else(|_| "fileManager".into());
-        let root =
-            std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
-        let spec = super::super::target_spec(&target).unwrap();
-        let (target, label) = (spec.id, spec.label);
-        let executable = find_application(target, &root).expect("目标应用必须已安装");
-        eprintln!("检测到 {label}: {}", executable.display());
-        if let Some(expected) = std::env::var_os("ELVES_OPEN_IN_SMOKE_EXPECTED_EXE") {
-            assert_eq!(
-                std::fs::canonicalize(&executable).unwrap(),
-                std::fs::canonicalize(expected).unwrap(),
-            );
-            return;
-        }
-        let outcome = start_launch(
-            &Application {
-                target,
-                label,
-                executable,
-                wsl_shell: None,
-                cli_session: None,
-                file: None,
-            },
-            &root,
-        )
-        .unwrap()
-        .wait_foreground();
-        eprintln!("前台确认: {}", outcome.foreground);
-        assert!(outcome.foreground, "启动成功但前台验收尚未通过");
-    }
-
-    #[test]
     fn build_wsl_terminal_script_args_validates_inputs_and_selects_invocation() {
         let mut inline_called = false;
         let script_args = build_wsl_terminal_script_args(

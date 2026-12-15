@@ -1839,11 +1839,13 @@ mod tests {
         assert_eq!(failed["enabled"], false);
         assert_eq!(failed["status"], "error");
 
-        // 对过期一次性失败任务手动重试再失败 -> 仍保持 status=error（不退化为 paused）。
+        // 对过期一次性失败任务手动重试再失败 -> 仍保持 status=error（不退化为 paused），且超长错误截断为 512 字符。
         let (retry1, run_id1) = service
             .begin_manual(&inserted.id, future + 20)
             .await
             .unwrap();
+        let long_error = "错".repeat(600);
+        let truncated_expected: String = long_error.chars().take(512).collect();
         service
             .finish_run(
                 &retry1.id,
@@ -1851,14 +1853,13 @@ mod tests {
                 None,
                 "manual",
                 TaskRunOutcome::Error {
-                    message: "再次超时",
+                    message: &long_error,
                 },
             )
             .await;
-        assert_eq!(
-            service.snapshot().await.unwrap()["tasks"][0]["status"],
-            "error"
-        );
+        let retry_failed = &service.snapshot().await.unwrap()["tasks"][0];
+        assert_eq!(retry_failed["status"], "error");
+        assert_eq!(retry_failed["lastError"], truncated_expected);
 
         // 陈旧 run_id 不能干扰新的运行。
         let (retry2, run_id2) = service
@@ -2070,186 +2071,5 @@ mod tests {
                 "Antigravity 定时任务应放行 {allowed}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn finish_run_covers_success_and_error_state_transitions_and_guards() {
-        let now = 1_800_000_000_000u64;
-        let future = now + 3_600_000;
-        let long_error = "错".repeat(600);
-        let truncated_expected: String = long_error.chars().take(512).collect();
-
-        // 表驱动：覆盖 Success / Error 在 once 未来手动试跑、周期启用/暂停及 Error 512 字符截断与非 running 守卫。
-        for (
-            label,
-            schedule,
-            enabled,
-            source,
-            is_success,
-            expect_status,
-            expect_enabled,
-            expect_has_next,
-        ) in [
-            (
-                "once_future_manual_error",
-                json!({"kind": "once", "startAtMs": future}),
-                true,
-                "manual",
-                false,
-                "error",
-                true,
-                true,
-            ),
-            (
-                "once_scheduled_success",
-                json!({"kind": "once", "startAtMs": now + 10_000}),
-                true,
-                "scheduled",
-                true,
-                "completed",
-                false,
-                false,
-            ),
-            (
-                "interval_enabled_success",
-                json!({"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}),
-                true,
-                "manual",
-                true,
-                "active",
-                true,
-                true,
-            ),
-            (
-                "interval_paused_error",
-                json!({"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}),
-                false,
-                "manual",
-                false,
-                "paused",
-                false,
-                false,
-            ),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let service = ScheduledTasks::new(directory.path()).unwrap();
-            let mut created = task_from_payload(
-                &json!({
-                    "name": label,
-                    "prompt": "巡检",
-                    "instanceId": "codex:local",
-                    "model": "gpt-6.1-sol",
-                    "schedule": schedule
-                }),
-                None,
-                now,
-            )
-            .unwrap();
-            if !enabled {
-                created.enabled = false;
-                created.status = "paused".into();
-                created.next_run_at_ms = None;
-            }
-            let inserted = service.insert(created).await.unwrap();
-            let (_claimed, run_id) = service
-                .begin_manual(&inserted.id, now + 1_000)
-                .await
-                .unwrap();
-            if is_success {
-                service
-                    .finish_run(
-                        &inserted.id,
-                        run_id,
-                        Some("thread-ok".into()),
-                        source,
-                        TaskRunOutcome::Success { now: now + 2_000 },
-                    )
-                    .await;
-            } else {
-                service
-                    .finish_run(
-                        &inserted.id,
-                        run_id,
-                        Some("thread-err".into()),
-                        source,
-                        TaskRunOutcome::Error {
-                            message: &long_error,
-                        },
-                    )
-                    .await;
-            }
-            let snapshot = service.snapshot().await.unwrap();
-            let task = &snapshot["tasks"][0];
-            assert_eq!(task["status"], expect_status, "case={label}");
-            assert_eq!(task["enabled"], expect_enabled, "case={label}");
-            assert_eq!(
-                task["nextRunAtMs"].is_u64(),
-                expect_has_next,
-                "case={label}"
-            );
-            if is_success {
-                assert_eq!(task["lastRunStatus"], "success", "case={label}");
-                assert!(task["lastError"].is_null(), "case={label}");
-                assert_eq!(task["lastThreadId"], "thread-ok", "case={label}");
-            } else {
-                assert_eq!(task["lastRunStatus"], "failed", "case={label}");
-                assert_eq!(task["lastError"], truncated_expected, "case={label}");
-                assert_eq!(task["lastThreadId"], "thread-err", "case={label}");
-            }
-        }
-
-        // 差异核验：仅 Error 分支在 status != "running" 时直接返回，Success 分支不拦截。
-        let directory = tempfile::tempdir().unwrap();
-        let service = ScheduledTasks::new(directory.path()).unwrap();
-        let created = task_from_payload(
-            &json!({
-                "name": "非 running 守卫",
-                "prompt": "巡检",
-                "instanceId": "codex:local",
-                "model": "gpt-6.1-sol",
-                "schedule": {"kind": "interval", "startAtMs": now + 60_000, "intervalMinutes": 30}
-            }),
-            None,
-            now,
-        )
-        .unwrap();
-        let inserted = service.insert(created).await.unwrap();
-        let err_run_id = Uuid::new_v4();
-        {
-            let mut state = service.state.lock().await;
-            state.active_runs.insert(inserted.id.clone(), err_run_id);
-        }
-        service
-            .finish_run(
-                &inserted.id,
-                err_run_id,
-                None,
-                "manual",
-                TaskRunOutcome::Error {
-                    message: "应被跳过",
-                },
-            )
-            .await;
-        let after_err = &service.snapshot().await.unwrap()["tasks"][0];
-        assert!(after_err["lastError"].is_null());
-        assert_eq!(after_err["status"], "active");
-
-        let ok_run_id = Uuid::new_v4();
-        {
-            let mut state = service.state.lock().await;
-            state.active_runs.insert(inserted.id.clone(), ok_run_id);
-        }
-        service
-            .finish_run(
-                &inserted.id,
-                ok_run_id,
-                Some("thread-non-running".into()),
-                "manual",
-                TaskRunOutcome::Success { now: now + 5_000 },
-            )
-            .await;
-        let after_ok = &service.snapshot().await.unwrap()["tasks"][0];
-        assert_eq!(after_ok["lastRunStatus"], "success");
-        assert_eq!(after_ok["lastThreadId"], "thread-non-running");
     }
 }

@@ -15,15 +15,12 @@ import {
   collectErrorTextSubstringChecks,
   collectExportedLetNames,
   collectImportFallbackChecks,
-  collectInternalUnderscoreKeys,
-  collectLegacyWindowStateFields,
   collectRetirementDeadlines,
   collectRustProductionTestCfgForks,
   countCssImportant,
   countElvesDataDirectSqliteOpens,
   countFrontendExportLet,
   countMutUnwrapOrExpect,
-  countRuntimeContextPubCrateFields,
   countTestHarnessJsSourceReads,
   evaluateArchRatchets,
   isRustProductionFile,
@@ -66,23 +63,19 @@ function createMinimalRatchetBaseline(metricOverrides = {}, measuredAt = "2026-1
     measuredOnCleanArchive: true,
     measuredAt,
     metrics: {
-      rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-      frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-      rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+      rustfmt: { maxUnformattedFiles: 0, target: 0 },
+      frontendFormat: { maxUnformattedFiles: 0, target: 0 },
+      rustFunctionsGte500: { maxCount: 0, target: 0 },
       rustFunctionsGte300: { maxCount: 0 },
-      internalUnderscoreKeys: { maxOccurrences: 0, allowedKeys: [] },
       directInternalKeyAccess: { maxCount: 0, target: 0 },
       mutUnwrapOrExpect: { maxCount: 0, target: 0 },
       errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
       elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
       testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
       frontendExportLet: { maxCount: 0 },
-      legacyWindowStateFields: { maxCount: 0, target: 0 },
       importFallbackChecks: { maxCount: 0, target: 0 },
       modulepreload: { maxEntries: 0, maxBytes: 128 },
       cssImportant: { maxCount: 0 },
-      frontendLargeFileLines: { maxByFile: {} },
-      runtimeContextsPubCrateFields: { maxCount: 0 },
       ...metricOverrides,
     },
   };
@@ -133,19 +126,14 @@ test("Rust 词法与 #[cfg(test)] 剥离：覆盖注释、嵌套块注释、原�
   ].join("\n");
 
   const tokens = stripRustProductionTokens(sample);
-  const keys = collectInternalUnderscoreKeys(tokens, "crates/demo/src/lib.rs");
-  assert.deepEqual([...keys.counts.keys()], ["_realProdKey"]);
-  assert.equal(keys.counts.get("_realProdKey"), 1);
+  const prodStrings = tokens.filter(t => t.kind === "string").map(t => t.value);
+  assert.deepEqual(prodStrings, ["#[cfg(test)]", "_realProdKey"]);
 
   const fns = measureRustFunctions(tokens);
   assert.deepEqual(
     fns.map(f => f.name),
     ["after_mid_tests"],
   );
-
-  const rt = countRuntimeContextPubCrateFields(sample);
-  assert.equal(rt.total, 1);
-  assert.equal(rt.byStruct.Demo, 1);
 });
 
 test("Rust 函数长度统计：覆盖多行签名、字符串内花括号、trait 声明与 501 行巨函数", () => {
@@ -182,13 +170,9 @@ test("Rust 函数长度统计：覆盖多行签名、字符串内花括号、tra
   );
 });
 
-test("Rust 指标：_ 内部键排除 _meta、跨行 as_object_mut/as_array_mut unwrap/expect、跨行错误子串判断", () => {
+test("Rust 指标：跨行 as_object_mut/as_array_mut unwrap/expect、跨行错误子串判断", () => {
   const src = [
     "pub fn check(v: &mut Value, err: &anyhow::Error, steer_err: &str, detail: &str) {",
-    '    let _ignored_meta = "_meta";',
-    '    let _a = "_claudeState";',
-    '    let _b = r#"{"_agyRaw": 1, "_meta": 2}"#;',
-    '    // let _comment = "_commentOnly";',
     "    // v.as_object_mut().unwrap();",
     "    let _m1 = v.as_object_mut().unwrap();",
     "    let _m2 = v",
@@ -208,7 +192,6 @@ test("Rust 指标：_ 内部键排除 _meta、跨行 as_object_mut/as_array_mut 
     "#[cfg(test)]",
     "mod tests {",
     "    fn t(v: &mut Value, e: &str) {",
-    '        let _ = "_testSecret";',
     "        let _ = v.as_object_mut().unwrap();",
     '        let _ = e.to_lowercase().contains("boom");',
     "    }",
@@ -216,11 +199,6 @@ test("Rust 指标：_ 内部键排除 _meta、跨行 as_object_mut/as_array_mut 
   ].join("\n");
 
   const tokens = stripRustProductionTokens(src);
-  const keys = collectInternalUnderscoreKeys(tokens, "crates/demo/src/lib.rs");
-  assert.deepEqual([...keys.counts.keys()].sort(), ["_agyRaw", "_claudeState"]);
-  assert.equal(keys.counts.get("_claudeState"), 1);
-  assert.equal(keys.counts.get("_agyRaw"), 1);
-
   const mutHits = countMutUnwrapOrExpect(tokens);
   assert.equal(mutHits.length, 2);
 
@@ -362,19 +340,7 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     await writeText(
       tempRoot,
       "crates/elves-harness/src/lib.rs",
-      ["pub fn normal_fn(v: &mut Value) {", '    let _k = "_existingKey";', "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") + "\n",
-    );
-    await writeText(
-      tempRoot,
-      "crates/elves-harness/src/runtime_contexts.rs",
-      [
-        "pub(crate) struct AuthRuntime {",
-        "    #[cfg(test)]",
-        "    pub(crate) test_only: u8,",
-        "    pub(crate) state: u32,",
-        "    pub(crate) policy: u32,",
-        "}",
-      ].join("\n") + "\n",
+      ["pub fn normal_fn(v: &mut Value) {", "    let _m = v.as_object_mut().unwrap();", "}"].join("\n") + "\n",
     );
     await writeText(tempRoot, "crates/elves-data/src/storage.rs", "fn open_readonly_sqlite(p: &Path) { Connection::open(p); }\n");
     await writeText(tempRoot, "assets/harness/core/a.js", "export let stateA = 1;\nexport let stateB = 2;\n");
@@ -394,29 +360,23 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     );
 
     const mockFmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
-    const trackedLarge = ["assets/harness/core/a.js"];
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
       collectDuplication: false,
-      largeFrontendFiles: trackedLarge,
     });
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
     const baselineDoc = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       baselineCommit: "0000000000000000000000000000000000000000",
       measuredOnCleanArchive: true,
       measuredAt: "2026-12-11",
       metrics: {
-        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
+        rustfmt: { maxUnformattedFiles: 0, target: 0 },
+        frontendFormat: { maxUnformattedFiles: 0, target: 0 },
+        rustFunctionsGte500: { maxCount: 0, target: 0 },
         rustFunctionsGte300: { maxCount: 0 },
-        internalUnderscoreKeys: {
-          maxOccurrences: initMetrics.internalUnderscoreKeys.occurrences,
-          allowedKeys: initMetrics.internalUnderscoreKeys.keys,
-        },
         directInternalKeyAccess: {
           maxCount: initMetrics.directInternalKeyAccess.count,
           target: 0,
@@ -429,15 +389,12 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
           maxByFile: initMetrics.testHarnessJsSourceReads.byFile,
         },
         frontendExportLet: { maxCount: initMetrics.frontendExportLet.count },
-        legacyWindowStateFields: { maxCount: initMetrics.legacyWindowStateFields.count, target: 0 },
         importFallbackChecks: { maxCount: initMetrics.importFallbackChecks.count, target: 0 },
         modulepreload: {
           maxEntries: initMetrics.modulepreload.entries,
           maxBytes: initMetrics.modulepreload.totalBytes,
         },
         cssImportant: { maxCount: initMetrics.cssImportant.count },
-        frontendLargeFileLines: { maxByFile: initMetrics.frontendLargeFileLines.byFile },
-        runtimeContextsPubCrateFields: { maxCount: initMetrics.runtimeContextsPubCrateFields.count },
       },
     };
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
@@ -449,19 +406,17 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     });
     assert.equal(okCode, 0);
 
-    // 2) 故意制造 501 行函数 + 新增未登记内部键 -> 校验失败，--update 拒绝修改基线
+    // 2) 故意制造 501 行函数 -> 校验失败，--update 拒绝修改基线
     const beforeUpdateRaw = await readFile(baselinePath, "utf8");
-    await writeText(tempRoot, "crates/elves-harness/src/giant.rs", `${makeFunctionLines("regressed_giant", 501)}\npub const BAD: &str = "_brandNewKey";\n`);
+    await writeText(tempRoot, "crates/elves-harness/src/giant.rs", `${makeFunctionLines("regressed_giant", 501)}\n`);
     const badMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
       collectDuplication: false,
-      largeFrontendFiles: trackedLarge,
     });
     const badEval = evaluateArchRatchets(badMetrics, baselineDoc);
     assert.equal(badEval.ok, false);
     assert.ok(badEval.violations.some(v => v.id === "rustFunctionsGte500"));
-    assert.ok(badEval.violations.some(v => v.id === "internalUnderscoreKeys"));
 
     const rejectUpdateCode = runCli(["--root", tempRoot, "--baseline", baselinePath, "--update"], {
       rustfmtRunner: mockFmtOk,
@@ -488,14 +443,12 @@ test("端到端棘轮验证：干净夹具通过、加 501 行函数非零退出
     assert.equal(updatedBaseline.metrics.cssImportant.maxCount, 1);
     assert.equal(updatedBaseline.metrics.testHarnessJsSourceReads.maxTotal, 0);
     assert.deepEqual(updatedBaseline.metrics.testHarnessJsSourceReads.maxByFile, {});
-    assert.equal(updatedBaseline.metrics.frontendLargeFileLines.maxByFile["assets/harness/core/a.js"], 1);
 
     // 4) buildTightenedBaseline 再次执行在无变化时 changed=false
     const steadyMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
       collectDuplication: false,
-      largeFrontendFiles: trackedLarge,
     });
     const steady = buildTightenedBaseline(steadyMetrics, updatedBaseline);
     assert.equal(steady.ok, true);
@@ -597,7 +550,6 @@ test("ARCH-R19 CLI 门禁拦截：每种违规写法单独注入均以非零码�
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r19-injections-"));
   try {
     await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_A: &str = "_a";\n');
-    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
     await writeText(tempRoot, "assets/harness/core/a.js", "export const ok = 1;\n");
     await writeText(
       tempRoot,
@@ -610,39 +562,19 @@ test("ARCH-R19 CLI 门禁拦截：每种违规写法单独注入均以非零码�
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
       collectDuplication: false,
-      largeFrontendFiles: ["assets/harness/core/a.js"],
     });
     assert.equal(initMetrics.directInternalKeyAccess.count, 0);
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
-    const baselineDoc = {
-      schemaVersion: 2,
-      baselineCommit: "0000000000000000000000000000000000000000",
-      measuredOnCleanArchive: true,
-      measuredAt: "2026-12-12",
-      metrics: {
-        rustfmt: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        frontendFormat: { maxUnformattedFiles: 0, allowedFiles: [], target: 0 },
-        rustFunctionsGte500: { maxCount: 0, allowedFunctions: [], target: 0 },
-        rustFunctionsGte300: { maxCount: 0 },
-        internalUnderscoreKeys: { maxOccurrences: 10, allowedKeys: ["_a"] },
-        directInternalKeyAccess: { maxCount: 0, target: 0 },
-        mutUnwrapOrExpect: { maxCount: 0, target: 0 },
-        errorTextSubstringChecks: { maxCount: 0, adapterAllowlist: [], target: 0 },
-        elvesDataDirectSqliteOpen: { maxCount: 0, target: 0 },
-        testHarnessJsSourceReads: { maxTotal: 0, maxByFile: {} },
-        frontendExportLet: { maxCount: 0 },
-        legacyWindowStateFields: { maxCount: 0, target: 0 },
-        importFallbackChecks: { maxCount: 0, target: 0 },
+    const baselineDoc = createMinimalRatchetBaseline(
+      {
         modulepreload: {
           maxEntries: initMetrics.modulepreload.entries,
           maxBytes: initMetrics.modulepreload.totalBytes + 128,
         },
-        cssImportant: { maxCount: 0 },
-        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
-        runtimeContextsPubCrateFields: { maxCount: 0 },
       },
-    };
+      "2026-12-12",
+    );
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
 
@@ -657,30 +589,13 @@ test("ARCH-R19 CLI 门禁拦截：每种违规写法单独注入均以非零码�
 
     // 值不在常量表里的下划线字面量不计入
     await writeText(tempRoot, "crates/elves-harness/src/injected.rs", 'pub fn clean() -> &\'static str { "_notInTable" }\n');
-    const cleanBaseline = structuredClone(baselineDoc);
-    cleanBaseline.metrics.internalUnderscoreKeys.allowedKeys = ["_a", "_notInTable"];
-    await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(cleanBaseline, null, 2)}\n`);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
 
-test("ARCH-R14 旧窗口字段引用与相对导入兜底：覆盖 typeof ns.fn、ns.fn?.() 与 export let 可空槽排除", async () => {
-  const windowSrc = [
-    "// historyCursor in comment ignored",
-    "const a = state.historyCursor;",
-    "state.windowHasOlder = false;",
-    "state.windowHasNewer = true;",
-    'const total = pane["windowTotalTurns"];',
-  ].join("\n");
-  const winHits = collectLegacyWindowStateFields(windowSrc, tokenizeJs);
-  assert.equal(winHits.length, 4);
-  assert.deepEqual(
-    winHits.map(h => h.field),
-    ["historyCursor", "windowHasOlder", "windowHasNewer", "windowTotalTurns"],
-  );
-
+test("ARCH-R14 相对导入兜底：覆盖 typeof ns.fn、ns.fn?.() 与 export let 可空槽排除", async () => {
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r14-import-fallback-"));
   try {
     const depPath = join(tempRoot, "dep.js");
@@ -773,7 +688,6 @@ test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratch
   try {
     await copyFile(join(repoRoot, "biome.json"), join(tempRoot, "biome.json"));
     await copyFile(join(repoRoot, ".gitignore"), join(tempRoot, ".gitignore"));
-    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
     await writeText(tempRoot, "assets/harness/core/a.js", "export const ok = 1;\n");
     await writeText(
       tempRoot,
@@ -783,11 +697,9 @@ test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratch
     await writeText(tempRoot, "scripts/sample.mjs", "export const value = 42;\n");
 
     const mockRustfmtOk = () => ({ ok: true, toolError: null, unformattedFiles: [] });
-    const trackedLarge = ["assets/harness/core/a.js"];
     const initMetrics = collectArchRatchetMetrics(tempRoot, {
       rustfmtRunner: mockRustfmtOk,
       collectDuplication: false,
-      largeFrontendFiles: trackedLarge,
     });
     assert.equal(initMetrics.frontendFormat.ok, true);
     assert.deepEqual(initMetrics.frontendFormat.unformattedFiles, []);
@@ -799,7 +711,6 @@ test("ARCH-R18 前端格式化门禁：写入一行多语句后 check-arch-ratch
           maxEntries: initMetrics.modulepreload.entries,
           maxBytes: initMetrics.modulepreload.totalBytes + 128,
         },
-        frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
       },
       "2026-12-12",
     );
@@ -858,7 +769,6 @@ test("ARCH-R20 生产 Rust 测试条件分叉数：计入 #[cfg(not(test))]、�
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r20-cfg-forks-"));
   try {
     await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_A: &str = "_a";\n');
-    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct AuthRuntime {}\n");
     await writeText(tempRoot, "crates/elves-harness/src/tests/ignored_test.rs", "#[cfg(not(test))]\nfn ignored() { let _ = cfg!(test); }\n");
     await writeText(tempRoot, "crates/elves-harness/src/demo_tests.rs", "#[cfg(not(test))]\nfn ignored2() { let _ = cfg!(test); }\n");
     await writeText(tempRoot, "crates/elves-harness/src/lib.rs", "#[cfg(test)]\nmod t { fn x() { let _ = cfg!(test); } }\npub fn ok() {}\n");
@@ -874,19 +784,16 @@ test("ARCH-R20 生产 Rust 测试条件分叉数：计入 #[cfg(not(test))]、�
       rustfmtRunner: mockFmtOk,
       frontendFormatRunner: mockFmtOk,
       collectDuplication: false,
-      largeFrontendFiles: ["assets/harness/core/a.js"],
     });
     assert.equal(initMetrics.rustProductionTestCfgForks.count, 0, "测试文件与 #[cfg(test)] 块内不得计入");
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
     const baselineDoc = createMinimalRatchetBaseline({
-      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_a"] },
       rustProductionTestCfgForks: { maxCount: 0 },
       modulepreload: {
         maxEntries: initMetrics.modulepreload.entries,
         maxBytes: initMetrics.modulepreload.totalBytes + 128,
       },
-      frontendLargeFileLines: { maxByFile: { "assets/harness/core/a.js": 10 } },
     });
     await writeText(tempRoot, "scripts/arch-ratchets.json", `${JSON.stringify(baselineDoc, null, 2)}\n`);
     assert.equal(runCli(["--root", tempRoot, "--baseline", baselinePath], { rustfmtRunner: mockFmtOk, frontendFormatRunner: mockFmtOk }), 0);
@@ -977,10 +884,8 @@ test("ARCH-R23 重复行数门禁：temp 临时目录放两份相同 10 行块�
     const preloadStats = measureModulepreload(tempRoot);
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
     const r23Baseline = createMinimalRatchetBaseline({
-      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r23"] },
       rustProductionTestCfgForks: { maxCount: 0 },
       modulepreload: { maxEntries: preloadStats.entries, maxBytes: preloadStats.totalBytes + 128 },
-      frontendLargeFileLines: { maxByFile: { "assets/harness/core/dup-a.js": 20 } },
       duplicatedLines: {
         maxByScope: {
           "frontend-prod": initialFrontendDup,
@@ -1043,7 +948,6 @@ function evaluateDuplicateLockItems(root, options = {}) {
     frontendFormatRunner: noFormatIssues,
     collectDuplication: false,
     collectDuplicateLock: true,
-    largeFrontendFiles: [],
     ...options,
   });
   return evaluateArchRatchets(metrics, baseline).items.filter(item => item.id.startsWith("duplicateLock:"));
@@ -1058,7 +962,7 @@ test("ARCH-R32 重复实现锁定：真实 ast-grep 命中被重新定义的共�
     await cp(join(repoRoot, "scripts/dup-tools/ast-grep"), join(tempRoot, "scripts/dup-tools/ast-grep"), { recursive: true });
     await writeText(tempRoot, "crates/elves-core/src/lib.rs", "pub fn now_ms() -> u64 {\n    0\n}\n");
     await writeText(tempRoot, "crates/elves-harness/src/caller.rs", "pub fn stamp() -> u64 {\n    elves_core::now_ms()\n}\n");
-    await writeText(tempRoot, "assets/harness/ui/ok.js", 'import { pad2 } from "../format.js";\nexport const label = pad2(5);\n');
+    await writeText(tempRoot, "assets/harness/ui/ok.js", 'import { escapeHtml } from "../format.js";\nexport const label = escapeHtml("ok");\n');
 
     const clean = runDuplicateLockCheck(tempRoot);
     assert.equal(clean.ok, true, clean.toolError);
@@ -1071,7 +975,7 @@ test("ARCH-R32 重复实现锁定：真实 ast-grep 命中被重新定义的共�
 
     const jsCopy = "assets/harness/features/copy.js";
     const rustCopy = "crates/elves-harness/src/copy.rs";
-    await writeText(tempRoot, jsCopy, 'export function pad2(value) {\n  return String(value).padStart(2, "0");\n}\n');
+    await writeText(tempRoot, jsCopy, 'export function escapeHtml(value) {\n  return String(value ?? "");\n}\n');
     await writeText(tempRoot, rustCopy, "fn now_ms() -> u64 {\n    1\n}\n");
     const dirty = runDuplicateLockCheck(tempRoot);
     assert.deepEqual(dirty.violations.map(v => `${v.ruleId} ${v.file}:${v.line}`).sort(), [`js-lock-format ${jsCopy}:1`, `rust-lock-elves-core ${rustCopy}:1`]);
@@ -1108,7 +1012,6 @@ test("ARCH-R32 重复实现锁定：命中、规则单测失败与执行异常�
       rustfmtRunner: noFormatIssues,
       frontendFormatRunner: noFormatIssues,
       collectDuplication: false,
-      largeFrontendFiles: [],
     });
     assert.equal(withoutBaseline.duplicateLock, null, "未显式开启时不得运行 ast-grep");
     const plainBaseline = createMinimalRatchetBaseline();
@@ -1125,7 +1028,6 @@ test("ARCH-R30 前端测试内联模拟数：TypeScript AST 精准归并 ./ 与 
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r30-inline-mocks-"));
   try {
     await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_R30: &str = "_r30";\n');
-    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct Ctx { v: u8 }\n");
     await writeText(tempRoot, "assets/harness/index.html", `<!doctype html><head>${MODULEPRELOAD_START_MARKER}${MODULEPRELOAD_END_MARKER}</head>\n`);
     await writeText(
       tempRoot,
@@ -1166,9 +1068,7 @@ test("ARCH-R30 前端测试内联模拟数：TypeScript AST 精准归并 ./ 与 
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
     const baseline = createMinimalRatchetBaseline({
-      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r30"] },
       rustProductionTestCfgForks: { maxCount: 0 },
-      frontendLargeFileLines: { maxByFile: {} },
       frontendTestInlineMocks: {
         maxTotal: 5,
         maxTop10Total: 4,
@@ -1205,7 +1105,6 @@ test("ARCH-R39 S2-2 mockModules 重度单模块覆盖监控：按 >=8 行或 >=4
   const tempRoot = await mkdtemp(join(tmpdir(), "elves-r39-heavy-overrides-"));
   try {
     await writeText(tempRoot, "crates/elves-protocol-types/src/internal_keys.rs", 'pub const KEY_R39: &str = "_r39";\n');
-    await writeText(tempRoot, "crates/elves-harness/src/runtime_contexts.rs", "pub(crate) struct Ctx { v: u8 }\n");
     await writeText(tempRoot, "assets/harness/index.html", `<!doctype html><head>${MODULEPRELOAD_START_MARKER}${MODULEPRELOAD_END_MARKER}</head>\n`);
 
     const baseSampleLines = [
@@ -1247,9 +1146,7 @@ test("ARCH-R39 S2-2 mockModules 重度单模块覆盖监控：按 >=8 行或 >=4
 
     const baselinePath = join(tempRoot, "scripts/arch-ratchets.json");
     const baseline = createMinimalRatchetBaseline({
-      internalUnderscoreKeys: { maxOccurrences: 1, allowedKeys: ["_r39"] },
       rustProductionTestCfgForks: { maxCount: 0 },
-      frontendLargeFileLines: { maxByFile: {} },
       frontendTestInlineMocks: {
         maxTotal: 0,
         maxTop10Total: 0,

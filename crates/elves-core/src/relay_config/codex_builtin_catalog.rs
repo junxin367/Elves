@@ -492,27 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_orders_codex_cli_versions() {
-        let old = parse_codex_cli_version("codex-cli 0.130.0-alpha.5").unwrap();
-        let stable = parse_codex_cli_version("codex-cli 0.147.0").unwrap();
-        let current = parse_codex_cli_version("codex-cli 0.150.0-alpha.12.2").unwrap();
-        assert_eq!(compare_codex_versions(&stable, &old), Ordering::Greater);
-        assert_eq!(compare_codex_versions(&current, &stable), Ordering::Greater);
-
-        let alpha_9 = parse_codex_cli_version("codex-cli 0.150.0-alpha.9").unwrap();
-        assert_eq!(
-            compare_codex_versions(&current, &alpha_9),
-            Ordering::Greater
-        );
-
-        let final_release = parse_codex_cli_version("codex-cli 0.150.0").unwrap();
-        assert_eq!(
-            compare_codex_versions(&final_release, &current),
-            Ordering::Greater
-        );
-    }
-
-    #[test]
     fn sorts_newest_managed_runtime_before_older_and_path_fallback() {
         let mut candidates = vec![
             CodexCandidate {

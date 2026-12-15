@@ -8,12 +8,10 @@ valid:
   - 'export { isKeyboardContextMenuEventLike } from "./other.js";'
 invalid:
   - 'function isKeyboardContextMenuEvent(event) { return !event; }'
-  - 'const isKeyboardContextMenu = event => !event;'
-  - 'export function hasFiniteContextPoint(event) { return Boolean(event); }'
   - 'const resolveContextMenuPopupOptions = function (event) { return { event }; };'
   - 'export { isKeyboardContextMenuEvent } from "./ui/popup.js";'
   - 'export { checkMenu as isKeyboardContextMenuEvent };'
-  - 'export { checkMenu as contextMenuPointerPosition } from "./ui/popup.js";'
+  - 'export { checkMenu as resolveContextMenuPopupOptions } from "./ui/popup.js";'
   - 'function createPopupArrowOpenKeyHandler(target) { return () => {}; }'
   - 'const createPopupArrowOpenKeyHandler = target => () => {};'
   - 'export { createPopupArrowOpenKeyHandler } from "./ui/popup.js";'

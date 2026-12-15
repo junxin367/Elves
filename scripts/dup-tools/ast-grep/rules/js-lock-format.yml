@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(countChar|duration|encodeBase64Bytes|escapeHtml|finiteTime|formatByteSize|formatMediaTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativePngIconData|nonempty|normalizeUnixTimestampMs|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs)$
+        regex: ^(countChar|encodeBase64Bytes|escapeHtml|finiteTime|formatByteSize|formatMediaTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativePngIconData|normalizeUnixTimestampMs|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(countChar|duration|encodeBase64Bytes|escapeHtml|finiteTime|formatByteSize|formatMediaTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativePngIconData|nonempty|normalizeUnixTimestampMs|pad2|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs)$
+        regex: ^(countChar|encodeBase64Bytes|escapeHtml|finiteTime|formatByteSize|formatMediaTime|isPlainObject|isValidNonNegativeNumber|maskAccountEmail|nativePngIconData|normalizeUnixTimestampMs|parseDateTimeLocalInputMs|resolveTomorrowLocalTimeMs)$

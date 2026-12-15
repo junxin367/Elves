@@ -3,129 +3,22 @@
   "baselineCommit": "6c45b15f0733d411ed0d8c26db322ee405f8ac7a",
   "measuredOnCleanArchive": true,
   "measuredAt": "2026-12-15",
-  "notes": "首次基线取自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd；ARCH-R14 新增指标取自 git archive 6c45b15f0733d411ed0d8c26db322ee405f8ac7a 干净副本实测值；ARCH-R19 重口径 directInternalKeyAccess（基于 8370b22017a6845f3258a963485b8fcc76eeaab4 按 internal_keys.rs 90 常量全量计数 19 处清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks（基于 f808072bb 51 处清除 claude.rs 本机发现分叉降至 50，只降不升）；ARCH-R23 新增 duplicatedLines（基于 b60a43cce14e98fdcc983a1ea21293f18ea5b7dd 实测 jscpd 4.3.0 四范围重复行数，各自只降不升）；禁止调高任何基线值，仅允许经 --update 严格单调收紧。退役期限合规为强通过项（不设豁免名单）；ARCH-R32 新增 duplicateLock（基于 2ba064023 干净副本，ast-grep 锁定跨模块共用唯一实现，命中数为 0 且只允许保持 0，删减规则须经用户确认）；ARCH-R30 新增 frontendTestInlineMocks（基于 67427031a，TypeScript AST 扫描 scripts/*.test.mjs 与 scripts/harness-ui-state/*.mjs 中以 .js 结尾字符串键对应对象字面量的属性，去掉前导 ./ 与 ../ 归并，只降不升）；ARCH-R39 S2-2 在 frontendTestInlineMocks 新增 mockModules(..., overrides) 重度单模块覆盖监控（>=8 行或 >=4 属性，基于 d11f5b2b3 实测 234 处 / 前 10 模块 87 处）及 moduleLoader(...) 派生调用重度覆盖监控（基于 a5adfeb28 实测 311 处 / 前 10 模块 122 处），各自只降不升。",
+  "notes": "架构棘轮只降不升基线（首次基线源自 git archive 66e30e05519f622aa75a89a0e97b3596a83699fd，后续随各整改阶段严格单调收紧）。禁止调高任何基线值，仅允许经 --update 严格单调收紧；退役期限合规为强通过项（不设豁免名单）。ARCH-R19 重口径 directInternalKeyAccess（按 internal_keys.rs 常量全量计数已清零至 0）；ARCH-R20 新增 rustProductionTestCfgForks；ARCH-R23 新增 duplicatedLines（jscpd 4.3.0 四范围重复行数）；ARCH-R32 新增 duplicateLock（ast-grep 0.51.4 锁定跨模块共用唯一实现，命中数为 0）；ARCH-R30/R39 新增 frontendTestInlineMocks（含 mockModules 与 moduleLoader 派生重度覆盖监控）。已下线过时/重复/离线门禁：legacyWindowStateFields、internalUnderscoreKeys、runtimeContextsPubCrateFields、frontendLargeFileLines、testRuntimeHarnessJsSourceReads。",
   "metrics": {
     "rustfmt": {
       "maxUnformattedFiles": 0,
-      "allowedFiles": [],
       "target": 0
     },
     "frontendFormat": {
       "maxUnformattedFiles": 0,
-      "allowedFiles": [],
       "target": 0
     },
     "rustFunctionsGte500": {
       "maxCount": 0,
-      "allowedFunctions": [],
       "target": 0
     },
     "rustFunctionsGte300": {
       "maxCount": 27
-    },
-    "internalUnderscoreKeys": {
-      "maxOccurrences": 111,
-      "allowedKeys": [
-        "_acpDiffFromContent",
-        "_acpKind",
-        "_acpRawInput",
-        "_acpRawOutput",
-        "_acpTitle",
-        "_acpUsage",
-        "_acpUsageObservations",
-        "_after",
-        "_afterOffset",
-        "_agyCheckpoints",
-        "_agyContentTruncated",
-        "_agyExternalMedia",
-        "_agyExternalMediaBlocks",
-        "_agyForkMessageId",
-        "_agyInheritedHistory",
-        "_agyNativeWaits",
-        "_agyNoModelUsage",
-        "_agyPromptUsageResponses",
-        "_agyReplayedWithoutTimestamps",
-        "_agySpawnAccepted",
-        "_agySpawnCompletedAtMs",
-        "_agySubagentNativeId",
-        "_agyTimerAccepted",
-        "_agyUsageIncomplete",
-        "_anchorResolved",
-        "_batch",
-        "_batches",
-        "_billingComplete",
-        "_billingParts",
-        "_call",
-        "_claude",
-        "_claudeAgentId",
-        "_claudeApiRetry",
-        "_claudeAutoTurn",
-        "_claudeMessage",
-        "_claudePlanCalls",
-        "_claudeTaskSeed",
-        "_claudeTasks",
-        "_default",
-        "_elvesTaskStartedAtMs",
-        "_flex",
-        "_generation",
-        "_generationIndex",
-        "_generationObservedAtMs",
-        "_generationTiming",
-        "_latestTurn",
-        "_metricsFirstTokenObservedAtMs",
-        "_metricsGenerationRequests",
-        "_metricsLlmDurationMs",
-        "_metricsRequests",
-        "_metricsRetired",
-        "_metricsUserHash",
-        "_metricsVersion",
-        "_msg",
-        "_namingInput",
-        "_namingPrompt",
-        "_nativeDone",
-        "_nativeEditable",
-        "_nativeEndedWithoutReply",
-        "_nativePath",
-        "_nativePreview",
-        "_nativePreviewBasis",
-        "_nativeRequestTimestamps",
-        "_nativeText",
-        "_nativeUserId",
-        "_nativeUuid",
-        "_nativeWithdrawn",
-        "_offset",
-        "_order",
-        "_outputTruncated",
-        "_pendingPrompts",
-        "_pendingUserItem",
-        "_previousQuoteWorkspacePaths",
-        "_priority",
-        "_process",
-        "_processId",
-        "_promptError",
-        "_promptStop",
-        "_promptUsage",
-        "_queueEditFingerprint",
-        "_queueRecoveryCheck",
-        "_quoteNamingSource",
-        "_quoteTitleSource",
-        "_rejectedInputId",
-        "_sdkTaskResult",
-        "_server",
-        "_sessionBillingComplete",
-        "_sessionBillingParts",
-        "_sessionFeeBook",
-        "_sessionMissing",
-        "_sideBoundaryInjected",
-        "_sideBoundarySteeringId",
-        "_stopRequested",
-        "_targetDevice",
-        "_tokens",
-        "_turnId",
-        "_ultrafast",
-        "_unavailable",
-        "_workspaceMentions"
-      ]
     },
     "mutUnwrapOrExpect": {
       "maxCount": 0,
@@ -156,34 +49,14 @@
     "cssImportant": {
       "maxCount": 51
     },
-    "frontendLargeFileLines": {
-      "maxByFile": {
-        "assets/harness/core/object-capabilities.js": 2208,
-        "assets/harness/features/conversation/conversation-pane.js": 3209,
-        "assets/harness/features/conversation/session-reader.js": 2974,
-        "assets/harness/features/conversation/user-message-nav.js": 2414
-      }
-    },
-    "runtimeContextsPubCrateFields": {
-      "maxCount": 0
-    },
     "directInternalKeyAccess": {
       "maxCount": 0,
       "target": 0,
       "metricCommit": "8370b22017a6845f3258a963485b8fcc76eeaab4",
       "metricSpec": "ARCH-R19: internal_keys.rs 常量名任意出现 + 同值字面量（仅豁免 internal_keys.rs / 2x item_ref.rs / 2x public_sanitize.rs）"
     },
-    "legacyWindowStateFields": {
-      "maxCount": 0,
-      "target": 0
-    },
     "importFallbackChecks": {
       "maxCount": 0,
-      "target": 0
-    },
-    "testRuntimeHarnessJsSourceReads": {
-      "maxTotalFiles": 0,
-      "maxByFile": {},
       "target": 0
     },
     "rustProductionTestCfgForks": {

@@ -1,7 +1,0 @@
-id: rust-lock-upstream-worktree-git
-valid:
-  - 'fn check(remotes: &[String], remote: &str) { let _ = ensure_remote_exists(remotes, remote); }'
-  - 'fn ensure_remote_exists_for_test() {}'
-invalid:
-  - 'fn ensure_remote_exists(remotes: &[String], remote: &str) -> UpstreamWorktreeResult<()> { Ok(()) }'
-  - 'pub(super) fn resolve_verified_source_ref(remote: &str, base_branch: &str, should_fetch: bool) -> UpstreamWorktreeResult<()> { Ok(()) }'

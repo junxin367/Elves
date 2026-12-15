@@ -15,4 +15,4 @@ rule:
   kind: function_item
   has:
     field: name
-    regex: ^(assemble_ordered_snapshots|backend_rank|backend_short_name|build_wsl_batch_targets|claude_config_dir_override|collect_sorted_targets|format_wsl_nonzero_exit|map_permissions_save_error|normalize_slash_and_trim|normalize_wsl_error_status|parse_wsl_write_response|partition_local_and_wsl_targets|run_wsl_batch_read|run_wsl_guarded_json_write|spawn_wsl_python_script|strip_windows_prefix|use_wsl_subprocess|validate_wsl_env)$
+    regex: ^(assemble_ordered_snapshots|build_wsl_batch_targets|claude_config_dir_override|collect_sorted_targets|format_wsl_nonzero_exit|map_permissions_save_error|normalize_slash_and_trim|partition_local_and_wsl_targets|run_wsl_batch_read|run_wsl_guarded_json_write|spawn_wsl_python_script|strip_windows_prefix|use_wsl_subprocess)$

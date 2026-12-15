@@ -1,13 +1,13 @@
 id: js-lock-extension-settings-shell
 valid:
-  - 'import { mountExtensionMatrixSettings } from "./extension-settings-shell.js";'
-  - 'const cached = readHotCache(store);'
-  - 'const api = { writeHotCache() { return null; } };'
-  - 'function readHotCacheSnapshot(store) { return store; }'
-  - 'export { readHotCacheSnapshot } from "./other.js";'
+  - 'import { createExtensionHotCacheStore, mountExtensionMatrixSettings } from "./extension-settings-shell.js";'
+  - 'const store = createExtensionHotCacheStore("mcp");'
+  - 'const api = { currentScopeKey() { return ""; } };'
+  - 'function createExtensionHotCacheStoreHelper(kind) { return kind; }'
+  - 'export { createExtensionHotCacheStoreHelper } from "./other.js";'
 invalid:
-  - 'export function readHotCache(store) { return store.value; }'
+  - 'export function createExtensionHotCacheStore(kind) { return { kind }; }'
   - 'function mountExtensionMatrixSettings(host, config) { return { host, config }; }'
-  - 'export { readHotCache } from "./extension-settings-shell.js";'
+  - 'export { createExtensionHotCacheStore } from "./extension-settings-shell.js";'
   - 'export { helper as formatSyncReportSuffix };'
-  - 'export { helper as writeHotCache } from "./extension-settings-shell.js";'
+  - 'export { helper as isPauseWriteError } from "./extension-settings-shell.js";'

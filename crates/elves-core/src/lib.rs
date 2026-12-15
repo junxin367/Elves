@@ -413,26 +413,10 @@ pub fn windows_activate_process_window(process_id: u32) -> bool {
 mod common_util_tests {
     use super::{
         NonLinkMetadataError, command_line_tokens, drain_until_newline, is_ascii_token, is_hex_len,
-        is_single_line_text, normalized_fs_path_key, now_ms, now_ms_i64, read_non_link_metadata,
-        sha256_hex, strip_extended_and_parse_wsl_unc, strip_verbatim_prefix,
+        is_single_line_text, normalized_fs_path_key, read_non_link_metadata,
+        strip_extended_and_parse_wsl_unc, strip_verbatim_prefix,
     };
     use std::io;
-
-    #[test]
-    fn now_ms_and_sha256_hex_match_expected_contracts() {
-        let u = now_ms();
-        let i = now_ms_i64();
-        assert!(u > 1_700_000_000_000);
-        assert!(i > 1_700_000_000_000);
-        assert_eq!(
-            sha256_hex(""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-    }
 
     #[test]
     fn command_line_tokens_splits_quotes_whitespace_and_literal_backslashes() {

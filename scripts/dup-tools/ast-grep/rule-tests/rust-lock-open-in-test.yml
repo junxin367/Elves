@@ -7,4 +7,3 @@ invalid:
   - 'fn format_cli_window_title() -> String { String::new() }'
   - 'pub(crate) fn build_local_or_wsl_cli_launch() {}'
   - 'fn ensure_terminal_release_allowed() {}'
-  - 'async fn open_agy_onboarding() {}'

@@ -1,10 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import "./harness-test-safety.mjs";
-import { access, readFile } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { validateNoLegacyIframeSideThread, validateSingleSourceMainSessionBoundary } from "./check-harness-assets.mjs";
 import { loadHarnessCss } from "./harness-css-helper.mjs";
 import { createHarnessModuleLoader, withHarnessMocks } from "./harness-esm-loader.mjs";
 import { TestElement } from "./harness-ui-state/element.mjs";
@@ -255,8 +251,6 @@ const {
 } = await import("../assets/harness/features/conversation/stream-pacer.js");
 const { registerActivityMap, unregisterActivityMap } = await import("../assets/harness/features/messages/activity-state.js");
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
 function makeFakePane(id, threadId, mode = "side") {
   const calls = [];
   const childNodes = new Set();
@@ -499,23 +493,7 @@ test("activity-state：支持动态注册与注销侧边面板活动映射表", 
   assert.doesNotThrow(() => unregisterActivityMap(null));
 });
 
-test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，后端强制 DENY 与 frame-ancestors 'none'", async () => {
-  // 前端全仓 assets/harness 静态扫描已统一收口至 scripts/check-harness-assets.mjs 的 validateNoLegacyIframeSideThread，
-  // 此处自检规则本身对违规符号与正常源码的判定精度，不在测试运行时读取 assets/harness JS 源码。
-  assert.equal(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "const x = '/side-thread';"]])).length, 1);
-  assert.equal(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "mountWorkspaceSideThread()"]])).length, 1);
-  assert.deepEqual(validateNoLegacyIframeSideThread(new Map([["features/demo.js", "export const ok = true;"]])), []);
-
-  const [libRs, httpApiRs, elvesAssetsRs, desktopRs] = await Promise.all([
-    readFile(path.join(repoRoot, "crates/elves-harness/src/lib.rs"), "utf8"),
-    readFile(path.join(repoRoot, "crates/elves-harness/src/http_api.rs"), "utf8"),
-    readFile(path.join(repoRoot, "crates/elves-assets/src/lib.rs"), "utf8"),
-    readFile(path.join(repoRoot, "apps/elves/src-tauri/src/desktop.rs"), "utf8"),
-  ]);
-
-  // 已归零移除旧版平行副本 pane-composer.js
-  await assert.rejects(access(path.join(repoRoot, "assets/harness/features/conversation/pane-composer.js")), "旧版平行副本 pane-composer.js 必须彻底归零移除");
-
+test("单实现运行时契约：createComposerDom 语义 ID 隔离与 ConversationPane 只读子代理面板钩子完整", async () => {
   // M2 单实现行为不变量：createComposerDom 仅在 semanticIds: true 时挂设主面板语义 #id，
   // 侧边面板（semanticIds: false）整棵 DOM 树零主会话全局 #id，防止多面板冲突。
   const makeTreeEl = (tag = "div") => new PaneDomEl(tag);
@@ -628,16 +606,6 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   } finally {
     globalThis.document = prevDocForTree;
   }
-
-  // Rust 后端与桌面端彻底移除 /side-thread 路由与同源嵌入例外（HTTP 路由位于 http_api.rs，安全响应头单源位于 elves-assets/src/lib.rs）
-  assert.doesNotMatch(libRs, /\.route\("\/side-thread"/, "Rust 后端 lib.rs 不得再注册 /side-thread 路由");
-  assert.doesNotMatch(libRs, /side_thread_panel/, "Rust 后端 lib.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
-  assert.doesNotMatch(httpApiRs, /\.route\("\/side-thread"/, "Rust 后端 http_api.rs 不得再注册 /side-thread 路由");
-  assert.doesNotMatch(httpApiRs, /side_thread_panel/, "Rust 后端 http_api.rs 不得再保留 /side-thread SAMEORIGIN 嵌入例外");
-  assert.match(httpApiRs, /for &\(name,\s*value\) in elves_assets::DEFAULT_SECURITY_HEADERS/);
-  assert.match(elvesAssetsRs, /\("x-frame-options",\s*"DENY"\)/);
-  assert.match(elvesAssetsRs, /frame-ancestors 'none'; form-action 'self'/);
-  assert.doesNotMatch(desktopRs, /"\/side-thread"/, "Windows 客户端白名单不得残留 /side-thread");
 });
 
 test("stream-pacer：无参 flushStreamPacer 传递侧边键组防崩溃，flushMainStreamPacer 仅冲刷主会话不打断侧边", () => {
@@ -1030,14 +998,6 @@ test("[B1] 生产入口与主会话单向写边界：shell.js 挂载主面板且
   ]) {
     assert.equal(Object.prototype.hasOwnProperty.call(stateMod, forbiddenExport), false, `core/state.js 不得重新导出主会话独占状态或写接口 ${forbiddenExport}`);
   }
-
-  // 3) 静态全仓架构边界由 scripts/check-harness-assets.mjs 的 validateSingleSourceMainSessionBoundary 守护；
-  //    此处自检规则对违规写入、越界导入及已删桥接文件的拦截能力。
-  assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/x.js", "readMainSessionState().selectedId = 'a';"]])).length, 1);
-  assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/x.js", 'import { setSelectedId } from "../core/state.js";']])).length, 1);
-  assert.equal(validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { thread } from "../core/state.js";']])).length, 1);
-  assert.deepEqual(validateSingleSourceMainSessionBoundary(new Map([["features/shell.js", 'import { app, session } from "../core/state.js";']])), []);
-  await assert.rejects(access(path.join(repoRoot, "assets/harness/core/main-session-bridge.js")), "M3 必须彻底删除 core/main-session-bridge.js");
 });
 
 test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore 实时摄入（零 main-session-bridge 残留）", async () => {

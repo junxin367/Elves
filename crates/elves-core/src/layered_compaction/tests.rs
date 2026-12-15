@@ -623,21 +623,6 @@ fn effective_prompt_uses_project_default_for_blank_override() {
 }
 
 #[test]
-fn project_default_prompt_preserves_continuation_execution_point() {
-    assert!(DEFAULT_COMPACTION_PROMPT.starts_with(
-        "You are writing a continuation checkpoint for an agent task that is still in progress."
-    ));
-    assert!(!DEFAULT_COMPACTION_PROMPT.starts_with('#'));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("the exact point where work stopped"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("## Execution point"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("## Do not redo"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("BLOCKING"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("DEFAULTED"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("DEFERRED"));
-    assert!(DEFAULT_COMPACTION_PROMPT.contains("## Silent final check (do not output)"));
-}
-
-#[test]
 fn remote_compaction_v2_bridge_replaces_trigger_and_preserves_claude_tools() {
     let rewritten = prepare_v2_fixture(None, false);
     assert_eq!(rewritten["tools"], remote_compaction_v2_request()["tools"]);

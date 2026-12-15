@@ -1,17 +1,17 @@
 id: js-lock-ui-motion
 valid:
-  - 'import { nowMs, canAnimateMotion, waitForMotionEnd } from "./ui/motion.js";'
-  - 'const started = nowMs();'
-  # 同名局部变量但值不是函数（真实代码里 action-guards.js 就有 const nowMs = typeof ... ? ... : Date.now()）
-  - 'const nowMs = typeof raw.nowMs === "number" ? raw.nowMs : Date.now();'
-  - 'const clock = { nowMs() { return Date.now(); } };'
-  - 'function nowMsLabel() { return ""; }'
-  - 'export { nowMsLabel } from "./other.js";'
+  - 'import { canAnimateMotion, prefersReducedMotion, waitForMotionEnd } from "./ui/motion.js";'
+  - 'const animated = canAnimateMotion();'
+  # 非函数同名局部变量不误报
+  - 'const canAnimateMotion = Boolean(raw.canAnimateMotion);'
+  - 'const motion = { canAnimateMotion() { return true; } };'
+  - 'function canAnimateMotionLabel() { return ""; }'
+  - 'export { canAnimateMotionLabel } from "./other.js";'
 invalid:
-  - 'function nowMs() { return Date.now(); }'
+  - 'function canAnimateMotion() { return true; }'
   - 'const prefersReducedMotion = () => false;'
   - 'export function waitForMotionEnd(node) { return Promise.resolve(node); }'
-  - 'export { nowMs } from "./ui/motion.js";'
-  - 'export { nowMs };'
-  - 'export { getNow as nowMs };'
-  - 'export { getNow as canAnimateMotion } from "./ui/motion.js";'
+  - 'export { canAnimateMotion } from "./ui/motion.js";'
+  - 'export { canAnimateMotion };'
+  - 'export { checkMotion as prefersReducedMotion };'
+  - 'export { checkMotion as canAnimateMotion } from "./ui/motion.js";'

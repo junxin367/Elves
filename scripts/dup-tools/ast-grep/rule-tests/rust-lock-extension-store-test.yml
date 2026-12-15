@@ -7,7 +7,6 @@ invalid:
   - 'fn sorted_sidebar_key() {}'
   - 'pub(crate) fn with_snapshot_seq(body: Value, _seq: u64) -> Value { body }'
   - 'fn dedup_toggle_batch_targets() {}'
-  - 'fn batch_failure_item() {}'
   - 'fn summarize_toggle_batch_outcomes() {}'
   - 'fn find_import_source_snapshot() {}'
   - 'async fn resolve_session_skills() {}'

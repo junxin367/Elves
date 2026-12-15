@@ -486,6 +486,3 @@ pub fn create_for_remote_project(
         "sourceHead": source.source_head,
     }))
 }
-
-#[cfg(test)]
-mod tests;

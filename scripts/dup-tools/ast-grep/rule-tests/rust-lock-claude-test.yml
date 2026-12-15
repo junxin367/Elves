@@ -1,5 +1,0 @@
-id: rust-lock-claude
-valid:
-  - 'async fn reclaim_idle_native_reader_slots_helper() {}'
-invalid:
-  - 'impl Claude { pub(super) fn cli_command(config: &WslConfig, cwd: Option<&str>) {} }'

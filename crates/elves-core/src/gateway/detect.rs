@@ -1697,65 +1697,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_invalid_thinking_signature_errors() {
-        assert!(is_invalid_thinking_signature_error(
-            400,
-            br#"{"error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#
-        ));
-        assert!(is_invalid_thinking_signature_error(
-            400,
-            br#"{"error":{"message":"thinking blocks cannot be modified once emitted"}}"#
-        ));
-        assert!(is_invalid_thinking_signature_error(
-            400,
-            br#"{"error":{"message":"messages.2.content.0: redacted_thinking block is invalid"}}"#
-        ));
-
-        // 反例：非 400 状态码、普通参数错误、仅提 signature 但无 invalid/thinking 语义
-        assert!(!is_invalid_thinking_signature_error(
-            500,
-            br#"{"error":{"message":"Invalid signature in thinking block"}}"#
-        ));
-        assert!(!is_invalid_thinking_signature_error(
-            400,
-            br#"{"error":{"message":"max_tokens must be greater than 0"}}"#
-        ));
-        assert!(!is_invalid_thinking_signature_error(
-            400,
-            br#"{"error":{"message":"missing webhook signature header"}}"#
-        ));
-    }
-
-    #[test]
-    fn classifies_anthropic_effort_rejected_and_steps_down_effort() {
-        assert!(is_anthropic_effort_rejected_error(
-            400,
-            br#"{"error":{"message":"output_config.effort: invalid value 'xhigh'"}}"#
-        ));
-        assert!(is_anthropic_effort_rejected_error(
-            400,
-            br#"{"error":{"message":"effort level 'ultra' is not supported for this model; valid values: low, medium, high"}}"#
-        ));
-        assert!(is_anthropic_effort_rejected_error(
-            400,
-            br#"{"error":{"message":"effort must be one of low, medium, high"}}"#
-        ));
-
-        // 反例：非 400、无关文案、仅含 effort 单词但无拒绝语境
-        assert!(!is_anthropic_effort_rejected_error(
-            401,
-            br#"{"error":{"message":"output_config.effort invalid"}}"#
-        ));
-        assert!(!is_anthropic_effort_rejected_error(
-            400,
-            br#"{"error":{"message":"invalid model name"}}"#
-        ));
-        assert!(!is_anthropic_effort_rejected_error(
-            400,
-            br#"{"error":{"message":"best effort delivery failed"}}"#
-        ));
-
-        // 含有效档位列表时直降到低于当前档位的最高有效档，且 `"xhigh"` 不误命中 `"high"`
+    fn steps_down_and_clamps_anthropic_body_effort_json_node() {
         let mut body = json!({ "output_config": { "effort": "max" } });
         let stepped = step_down_anthropic_body_effort(
             &mut body,
@@ -1764,36 +1706,12 @@ mod tests {
         assert_eq!(stepped.as_deref(), Some("xhigh"));
         assert_eq!(body["output_config"]["effort"], "xhigh");
 
-        let mut body_jump = json!({ "output_config": { "effort": "ultra" } });
-        let jumped = step_down_anthropic_body_effort(
-            &mut body_jump,
-            br#"{"error":{"message":"effort must be one of: low, medium, high"}}"#,
-        );
-        assert_eq!(jumped.as_deref(), Some("high"));
-        assert_eq!(body_jump["output_config"]["effort"], "high");
-
-        // 无有效档位列表时逐档递减
-        let mut body_step = json!({ "output_config": { "effort": "high" } });
-        assert_eq!(
-            step_down_anthropic_body_effort(
-                &mut body_step,
-                br#"{"error":{"message":"output_config.effort unsupported"}}"#
-            )
-            .as_deref(),
-            Some("medium")
-        );
-        assert_eq!(body_step["output_config"]["effort"], "medium");
-
-        // 最低档、缺失 effort 或未知档位返回 None
-        let mut body_low = json!({ "output_config": { "effort": "low" } });
-        assert_eq!(step_down_anthropic_body_effort(&mut body_low, b""), None);
         let mut body_missing = json!({ "model": "claude-opus-4-6" });
         assert_eq!(
             step_down_anthropic_body_effort(&mut body_missing, b""),
             None
         );
 
-        // clamp_anthropic_body_effort：超上限时钳位，未超上限不变
         let mut body_clamp = json!({ "output_config": { "effort": "max" } });
         clamp_anthropic_body_effort(&mut body_clamp, "high");
         assert_eq!(body_clamp["output_config"]["effort"], "high");

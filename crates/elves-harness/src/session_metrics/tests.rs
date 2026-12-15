@@ -81,23 +81,6 @@ fn session_fee_legacy_claude_v2_only_restores_same_native_request() {
 }
 
 #[test]
-#[ignore = "只读指定 Elves Claude 会话用量副本和本地价格表，不启动 CLI"]
-fn replay_session_fee_claude() {
-    let read = |key| {
-        serde_json::from_reader::<_, Value>(File::open(std::env::var_os(key).unwrap()).unwrap())
-            .unwrap()
-    };
-    let turns = read("ELVES_REPLAY_CLAUDE_TURNS");
-    let value = claude(turns.as_array().unwrap());
-    let bill = billing::with_prices(value, &read("ELVES_REPLAY_PRICES")["models"]);
-    assert!(bill["billing"]["sessionTotalCostUsd"].is_number());
-    println!(
-        "Claude total={} usd={}",
-        bill["totalTokens"], bill["billing"]["sessionTotalCostUsd"]
-    );
-}
-
-#[test]
 fn generation_timing_counts_only_output_spans_and_rejects_unknown_clock_and_scope() {
     use crate::generation_metrics::GenerationTiming;
     let mut timing = GenerationTiming::new("turn");
@@ -190,53 +173,6 @@ fn request_speed_starts_at_first_settlement_and_weights_by_request_time() {
     assert_eq!(metrics["timedOutputTokens"], 100);
     assert_eq!(metrics["requestDurationMs"], 1000.0);
     assert_eq!(metrics["timedRequests"], 2);
-}
-
-#[test]
-#[ignore = "显式指定原生转录、线程、轮次，仅读取同响应的代理摘要回放"]
-fn replay_codex_request_metrics() {
-    let path = PathBuf::from(std::env::var_os("ELVES_REPLAY_ROLLOUT").unwrap());
-    let thread = std::env::var("ELVES_REPLAY_THREAD").unwrap();
-    let turn = std::env::var("ELVES_REPLAY_TURN").unwrap();
-    use std::io::{BufRead, BufReader};
-    let mut parser = CodexMetrics::default();
-    for l in BufReader::new(File::open(path).unwrap()).lines() {
-        let line = l.unwrap();
-        parser.consume(line.as_bytes());
-        if parser.turn_id == turn && parser.ended.is_some() {
-            break;
-        }
-    }
-    assert_eq!(parser.turn_id, turn);
-    assert_eq!(parser.response_thread.as_deref(), Some(thread.as_str()));
-    assert!(!parser.response_ambiguous);
-    assert!(!parser.response_outputs.is_empty());
-    let matched = crate::proxy_log::matched_request_timing_rows(
-        &crate::proxy_log::default_log_path(),
-        &thread,
-        &turn,
-        &parser.response_outputs,
-    )
-    .unwrap_or_default();
-    let mut totals = crate::request_metrics::RequestTotals::default();
-    assert!(matched.len() <= parser.response_outputs.len());
-    for &(out, ms, first_ms) in matched.values() {
-        totals
-            .add_with_first_token(out, ms * 1000, first_ms.map(|v| v * 1000), 1)
-            .unwrap();
-    }
-    let mut metrics = json!({});
-    totals.apply(&mut metrics);
-    assert_eq!(
-        metrics.get("tokensPerSecond").is_some(),
-        !matched.is_empty()
-    );
-    println!(
-        "rolloutRequests={} rolloutOutput={} proxyMatches={} {metrics}",
-        parser.response_outputs.len(),
-        parser.output,
-        matched.len()
-    );
 }
 
 #[test]

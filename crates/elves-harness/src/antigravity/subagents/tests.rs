@@ -1686,53 +1686,6 @@ fn prompt_matching_handles_crlf_too_short_literal_marker_and_time_conflict() {
 }
 
 #[test]
-#[ignore = "需通过 ELVES_AGY_REAL_PARENT_ID 指定本机真实 AGY 会话 ID，仅只读核对"]
-fn reads_real_local_antigravity_parent_subagents_read_only() {
-    let parent_native =
-        std::env::var("ELVES_AGY_REAL_PARENT_ID").expect("ELVES_AGY_REAL_PARENT_ID");
-    let root = directories::BaseDirs::new()
-        .unwrap()
-        .home_dir()
-        .join(".gemini");
-    let parent_tid = format!("antigravity-{parent_native}");
-    let scanned = scan_parent_subagents(&parent_tid, &parent_native, &[], Some(&root), false);
-    assert!(
-        scanned.complete,
-        "真实父会话转录扫描应完整: {:?}",
-        scanned.error
-    );
-    let need_ids: Vec<String> = scanned
-        .entries
-        .iter()
-        .filter(|e| e.needs_occupancy)
-        .map(|e| e.rec.native_id.clone())
-        .collect();
-    let occupancy = local_store::local_session_occupancy(&root, &need_ids);
-    let resolved = finalize_scanned_subagents(scanned.entries, false, &occupancy);
-    assert!(!resolved.is_empty(), "应发现至少一个真实子智能体");
-    for item in &resolved {
-        eprintln!(
-            "real subagent: id={} name={:?} model={:?} effort={:?} status={} outcome={:?} elapsed={}ms",
-            item.native_id,
-            item.name,
-            item.model,
-            item.effort,
-            item.status,
-            item.outcome,
-            item.elapsed_ms
-        );
-        let parsed = local_store::read_subagent_local_transcript(
-            &root,
-            &item.native_id,
-            &item.parent_native_id,
-        )
-        .expect("子智能体转录应可解析");
-        assert!(!parsed.turns.is_empty());
-        assert_eq!(parsed.turns[0]["items"][0]["type"], "userMessage");
-    }
-}
-
-#[test]
 fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subagents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

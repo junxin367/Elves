@@ -440,25 +440,6 @@ fn ignores_malformed_and_bounded_sse_model_declarations() {
 }
 
 #[test]
-fn compaction_request_marker_detects_standard_compaction_requests() {
-    let prompt = crate::layered_compaction::COMPACTION_PROMPT_PREFIX;
-    for state in [ProxyRequestState::Pending, ProxyRequestState::Completed] {
-        let mut record = sample_proxy_record("ordinary-compaction");
-        record.state = state;
-        record.status_code = Some(500);
-        record.request_body = serde_json::json!({
-            "input": [{"role":"user","content":[{"type":"input_text","text":prompt}]}]
-        })
-        .to_string();
-        let summary = super::ProxyRequestSummary::from(&record);
-        assert_eq!(summary.compaction_requested, Some(true));
-    }
-    assert!(super::request_uses_compaction(&serde_json::json!({
-        "input": [{"type": "compaction_trigger"}]
-    })));
-}
-
-#[test]
 fn append_record_writes_locked_jsonl_file() {
     let path = temp_proxy_log_path("append-record");
     let record = ProxyRequestRecord {

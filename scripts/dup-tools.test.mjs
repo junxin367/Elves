@@ -224,9 +224,9 @@ test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免�
     // 正向基线：每个唯一实现文件只定义自身归属的函数，其余文件仅导入调用。
     await writeText(
       "assets/harness/format.js",
-      'import { nowMs } from "./ui/motion.js";\nexport function pad2(v) { return String(v).padStart(2, "0"); }\nexport const stamp = () => nowMs();\n',
+      'import { canAnimateMotion } from "./ui/motion.js";\nexport function escapeHtml(v) { return String(v ?? ""); }\nexport const animated = () => canAnimateMotion();\n',
     );
-    await writeText("assets/harness/ui/motion.js", "export function nowMs() { return Date.now(); }\n");
+    await writeText("assets/harness/ui/motion.js", "export function canAnimateMotion() { return true; }\n");
     await writeText("crates/elves-core/src/lib.rs", "pub fn now_ms() -> u64 {\n    0\n}\n");
     await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {\n    let _ = elves_core::now_ms();\n}\n");
 
@@ -235,15 +235,15 @@ test("ast-grep 锁定规则端到端回归：禁止跨唯一实现文件互免�
     assert.equal(clean.ruleTests.ok, true, clean.ruleTests.summary);
     assert.deepEqual(clean.violations, []);
 
-    // a) 跨 canonical 文件互相免疫回归：format.js 重新定义 ui/motion.js 的 nowMs。
+    // a) 跨 canonical 文件互相免疫回归：format.js 重新定义 ui/motion.js 的 canAnimateMotion。
     await writeText(
       "assets/harness/format.js",
-      'export function pad2(v) { return String(v).padStart(2, "0"); }\nexport function nowMs() { return Date.now(); }\n',
+      'export function escapeHtml(v) { return String(v ?? ""); }\nexport function canAnimateMotion() { return true; }\n',
     );
     // b) 重导出绕过回归：demo.js 通过 export { ... } / export { x as ... } 转发已锁定函数。
     await writeText(
       "assets/harness/features/demo.js",
-      'export { nowMs } from "../ui/motion.js";\nconst foo = () => true;\nexport { foo as isPlainObject };\nexport { pad2 };\nexport { foo as duration } from "../format.js";\n',
+      'export { canAnimateMotion } from "../ui/motion.js";\nconst foo = () => true;\nexport { foo as isPlainObject };\nexport { escapeHtml };\nexport { foo as formatByteSize } from "../format.js";\n',
     );
     // c) Rust 跨 canonical 文件互相免疫回归：instances.rs 重新定义 elves-core 的 now_ms。
     await writeText("crates/elves-harness/src/instances.rs", "pub(super) fn append_known_backend_instances() {}\nfn now_ms() -> u64 {\n    1\n}\n");

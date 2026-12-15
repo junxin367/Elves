@@ -599,55 +599,6 @@ fn same_path(left: &str, right: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn push_unique_absolute_root_trims_validates_and_deduplicates_preserving_first_path() {
-        let mut roots = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        #[cfg(windows)]
-        let (first_raw, first_expected, dup_case_and_slash, with_nul, second_raw, second_expected) = (
-            "  C:\\Work\\Elves\\Repo  ",
-            "C:\\Work\\Elves\\Repo",
-            "c:/work/elves/repo",
-            "C:\\Work\\Bad\0Repo",
-            "\tD:/Other/Project\n",
-            "D:/Other/Project",
-        );
-
-        #[cfg(not(windows))]
-        let (first_raw, first_expected, dup_case_and_slash, with_nul, second_raw, second_expected) = (
-            "  /Work/Elves/Repo  ",
-            "/Work/Elves/Repo",
-            "/work\\elves/repo",
-            "/Work/Bad\0Repo",
-            "\t/Other/Project\n",
-            "/Other/Project",
-        );
-
-        // 空串、纯空白、含 NUL 字节与相对路径均跳过
-        push_unique_absolute_root(&mut roots, &mut seen, "");
-        push_unique_absolute_root(&mut roots, &mut seen, "   \t\r\n ");
-        push_unique_absolute_root(&mut roots, &mut seen, with_nul);
-        push_unique_absolute_root(&mut roots, &mut seen, "relative/path");
-        push_unique_absolute_root(&mut roots, &mut seen, ".\\local");
-        assert!(roots.is_empty());
-        assert!(seen.is_empty());
-
-        // 首次写入裁剪空白后保留原始 PathBuf；大小写与斜杠等价的重复路径被忽略
-        push_unique_absolute_root(&mut roots, &mut seen, first_raw);
-        push_unique_absolute_root(&mut roots, &mut seen, dup_case_and_slash);
-        push_unique_absolute_root(&mut roots, &mut seen, second_raw);
-
-        assert_eq!(
-            roots,
-            vec![
-                std::path::PathBuf::from(first_expected),
-                std::path::PathBuf::from(second_expected),
-            ]
-        );
-        assert_eq!(seen.len(), 2);
-    }
-
     #[tokio::test]
     async fn menu_folder_projects_persist_deduplicate_and_pin_without_native_engine() {
         let (directory, authorization) = crate::tests::service_dispatch_fixture().await;

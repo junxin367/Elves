@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|normalizeReturnFocus|serializeDraftSignature|setDynamicError)$
+        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|serializeDraftSignature|setDynamicError)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|normalizeReturnFocus|serializeDraftSignature|setDynamicError)$
+        regex: ^(bindInputValue|clearFieldError|createDynamicError|createExtensionAsyncDetailModal|createExtensionFormModal|createExtensionImportModal|createFieldSlot|createImportSelectionCheckbox|createInstanceSourceChips|createReservedError|createTargetInstancesField|initialEnabledInstanceSet|serializeDraftSignature|setDynamicError)$

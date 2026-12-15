@@ -1,10 +1,9 @@
 id: rust-lock-extension-store-transport
 valid:
-  - 'use crate::extension_store::transport::{backend_rank, collect_sorted_targets, run_wsl_guarded_json_write};'
-  - 'fn rank(b: &str) -> u8 { crate::extension_store::transport::backend_rank(b) }'
-  - 'fn backend_rank_for_test() -> u8 { 0 }'
+  - 'use crate::extension_store::transport::{collect_sorted_targets, run_wsl_guarded_json_write};'
+  - 'fn targets() { let _ = crate::extension_store::transport::collect_sorted_targets; }'
+  - 'fn collect_sorted_targets_for_test() {}'
 invalid:
-  - 'fn backend_rank(backend: &str) -> u8 { 0 }'
   - 'fn claude_config_dir_override() {}'
   - 'fn collect_sorted_targets() {}'
   - 'fn build_wsl_batch_targets() {}'

@@ -15,7 +15,6 @@ valid:
 invalid:
   - 'function element(tag, className) { return [tag, className]; }'
   - 'export const element = (tag, className) => [tag, className];'
-  - 'function createNode(tag) { return document.createElement(tag); }'
   - 'function createSkeletonBox(w, h) { return [w, h]; }'
   - 'function readCssPx(node, prop, fallback) { return fallback; }'
   - 'const mergeClassList = function (a, b) { return `${a} ${b}`; };'

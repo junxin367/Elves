@@ -1,17 +1,15 @@
 id: rust-lock-conversation-naming
 valid:
-  - 'use crate::conversation_naming::{diff_settled_and_compactions, extract_turn_compaction_id, first_user_message};'
+  - 'use crate::conversation_naming::{compaction_item_id, diff_settled_and_compactions, first_user_message};'
   - 'fn inspect() { let _ = crate::conversation_naming::build_naming_context_value; }'
   - 'fn first_user_message_for_test() {}'
   - 'fn latest_anchor_candidate_for_test() {}'
 invalid:
-  - 'fn extract_turn_compaction_id() {}'
   - 'fn compaction_item_id(item: &Value, turn_id: &str) -> String { String::new() }'
   - 'pub(crate) fn item_confirmed_user_text() {}'
   - 'fn diff_settled_and_compactions() {}'
   - 'fn build_naming_context_value() {}'
   - 'fn first_user_message() {}'
-  - 'fn first_user_message_raw() {}'
   - 'pub(super) fn latest_anchor_candidate(turns: &[Value]) -> Option<String> { None }'
   - 'pub(crate) fn unique_fork_title(base: &str) -> String { String::new() }'
   - 'fn is_default_side_title(title: &str) -> bool { false }'

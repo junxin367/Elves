@@ -1,10 +1,9 @@
 id: rust-lock-windows-integration
 valid:
-  - 'use crate::windows_integration::wide_null;'
-  - 'fn encode(s: &str) -> Vec<u16> { crate::windows_integration::wide_null(s) }'
-  - 'fn wide_null_bytes(s: &str) -> Vec<u8> { Vec::new() }'
+  - 'use crate::windows_integration::terminate_process_verified;'
+  - 'fn stop(pid: u32, created: Option<u64>) -> bool { crate::windows_integration::terminate_process_verified(pid, created) }'
+  - 'fn terminate_process_verified_for_test(pid: u32) -> bool { pid > 0 }'
 invalid:
-  - 'fn wide_null(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> { Vec::new() }'
-  - 'pub fn wide_null(s: &str) -> Vec<u16> { Vec::new() }'
-  - 'fn outer() { fn wide_null(s: &str) -> Vec<u16> { Vec::new() } }'
   - 'fn terminate_process_verified(process_id: u32, expected_created: Option<u64>) -> bool { false }'
+  - 'pub fn terminate_process_verified(pid: u32, expected: Option<u64>) -> bool { false }'
+  - 'fn outer() { fn terminate_process_verified(pid: u32, expected: Option<u64>) -> bool { false } }'

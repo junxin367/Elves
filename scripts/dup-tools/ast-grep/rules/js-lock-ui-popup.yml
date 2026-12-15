@@ -18,8 +18,8 @@ rule:
     - matches: js-function-definition
       has:
         field: name
-        regex: ^(contextMenuPointerPosition|createPopupArrowOpenKeyHandler|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
+        regex: ^(createPopupArrowOpenKeyHandler|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
     - kind: export_specifier
       has:
         kind: identifier
-        regex: ^(contextMenuPointerPosition|createPopupArrowOpenKeyHandler|hasFiniteContextPoint|isKeyboardContextMenu|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$
+        regex: ^(createPopupArrowOpenKeyHandler|isKeyboardContextMenuEvent|resolveContextMenuPopupOptions)$

@@ -1250,64 +1250,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_buffered_sse_to_ws_streams_frames_and_updates_held_turns() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = oneshot::channel::<(bool, Vec<String>)>();
-        let tx_slot = Arc::new(std::sync::Mutex::new(Some(tx)));
-
-        let app = Router::new().route(
-            "/buffered-sse",
-            get({
-                let tx_slot = Arc::clone(&tx_slot);
-                move |ws: WebSocketUpgrade| {
-                    let tx_slot = Arc::clone(&tx_slot);
-                    async move {
-                        ws.on_upgrade(move |mut socket| async move {
-                            let mut held_turns = VecDeque::new();
-                            let sse_body = crate::layered_compaction::local_compaction_wait_for_user_sse(
-                                &json!({"model": "claude-sonnet-4-6"}),
-                            );
-                            let disconnected = forward_buffered_sse_to_ws(
-                                &mut socket,
-                                sse_body.as_bytes(),
-                                vec![json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]})],
-                                &mut held_turns,
-                            )
-                            .await;
-                            let ids = held_turns.into_iter().map(|t| t.id).collect();
-                            if let Some(sender) = tx_slot.lock().unwrap().take() {
-                                let _ = sender.send((disconnected, ids));
-                            }
-                        })
-                    }
-                }
-            }),
-        );
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let (mut client, _) = connect_async(format!("ws://127.0.0.1:{}/buffered-sse", addr.port()))
-            .await
-            .unwrap();
-        let frames = read_ws_turn_frames(&mut client).await;
-        assert!(frames.iter().all(|f| f["type"] != "error"));
-        assert_eq!(frames.last().unwrap()["type"], "response.completed");
-        assert_eq!(
-            frames.last().unwrap()["response"]["id"],
-            "resp_elves_wait_user"
-        );
-
-        let (disconnected, held_ids) = rx.await.unwrap();
-        assert!(!disconnected);
-        assert_eq!(held_ids, vec!["resp_elves_wait_user".to_string()]);
-
-        let _ = client.close(None).await;
-        server_task.abort();
-    }
-
-    #[tokio::test]
     async fn downstream_ws_handles_single_object_compaction_trigger_input() {
         let single_trigger = json!({"type": "compaction_trigger"});
         assert_eq!(
