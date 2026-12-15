@@ -1,6 +1,5 @@
 /**
- * 无头 Chromium 浏览器测试共享 CDP 客户端与轻量 WebSocket 帧协议工具（ARCH-R30）。
- * 统一替代分散在各浏览器回归脚本中的重复 CdpClient / encodeWsTextFrame / createWsFrameDecoder 实现。
+ * 无头 Chromium 浏览器测试共享 CDP 客户端（ARCH-R30）。
  */
 
 import assert from "node:assert/strict";
@@ -259,58 +258,4 @@ export class CdpClient {
       this.ws.close();
     } catch {}
   }
-}
-
-export function encodeWsTextFrame(text) {
-  const payload = Buffer.from(text, "utf8");
-  if (payload.length < 126) {
-    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-  }
-  if (payload.length < 65536) {
-    const header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(payload.length, 2);
-    return Buffer.concat([header, payload]);
-  }
-  const header = Buffer.alloc(10);
-  header[0] = 0x81;
-  header[1] = 127;
-  header.writeBigUInt64BE(BigInt(payload.length), 2);
-  return Buffer.concat([header, payload]);
-}
-
-export function createWsFrameDecoder(onMessage) {
-  let buf = Buffer.alloc(0);
-  return chunk => {
-    buf = Buffer.concat([buf, chunk]);
-    while (buf.length >= 2) {
-      const opcode = buf[0] & 0x0f;
-      const masked = (buf[1] & 0x80) !== 0;
-      let len = buf[1] & 0x7f;
-      let offset = 2;
-      if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        if (buf.length < 10) return;
-        len = Number(buf.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
-      const mask = masked ? buf.subarray(offset, offset + 4) : null;
-      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
-      buf = buf.subarray(offset + maskLen + len);
-      if (mask) {
-        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      }
-      if (opcode === 0x01) {
-        try {
-          onMessage(JSON.parse(payload.toString("utf8")));
-        } catch {}
-      }
-    }
-  };
 }

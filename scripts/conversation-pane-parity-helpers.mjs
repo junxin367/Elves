@@ -2,17 +2,19 @@
 // 所有无头浏览器进程统一经 ./harness-browser-launcher.mjs 的 launchHeadlessBrowserProcess 启动，
 // 所有静态资产统一经 ./harness-browser-static-server.mjs 的 serveHarnessStaticAsset 按 HTTP 伺服。
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { CdpClient, createWsFrameDecoder, encodeWsTextFrame } from "./harness-browser-cdp.mjs";
+import { CdpClient } from "./harness-browser-cdp.mjs";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "./harness-browser-launcher.mjs";
 import { DEFAULT_HARNESS_MIME_TYPES, serveHarnessStaticAsset } from "./harness-browser-static-server.mjs";
 import "./harness-test-safety.mjs";
 
 export { CdpClient, DEFAULT_HARNESS_MIME_TYPES };
 
+const devRequire = createRequire(new URL("../apps/elves-management/package.json", import.meta.url));
+const { WebSocketServer, WebSocket } = devRequire("ws");
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const assetRoot = path.join(repoRoot, "assets/harness");
 
@@ -266,13 +268,8 @@ export async function startHarnessMockServer({
   function pushEvent(event) {
     const raw = JSON.stringify(event);
     if (wsClients.size > 0 || !enableSse) {
-      const frame = encodeWsTextFrame(raw);
-      for (const sock of [...wsClients]) {
-        try {
-          sock.write(frame);
-        } catch {
-          wsClients.delete(sock);
-        }
+      for (const sock of wsClients) {
+        if (sock.readyState === WebSocket.OPEN) sock.send(raw);
       }
       return;
     }
@@ -315,56 +312,40 @@ export async function startHarnessMockServer({
     });
   });
 
-  server.on("upgrade", (req, socket) => {
-    const key = req.headers["sec-websocket-key"];
-    if (!key) {
-      socket.destroy();
-      return;
-    }
-    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write("HTTP/1.1 101 Switching Protocols\r\n" + "Upgrade: websocket\r\n" + "Connection: Upgrade\r\n" + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const sockets = new WebSocketServer({ server, clientTracking: false });
+  sockets.on("connection", socket => {
     wsClients.add(socket);
-    const decode = createWsFrameDecoder(async msg => {
+    socket.on("close", () => wsClients.delete(socket));
+    socket.on("error", () => wsClients.delete(socket));
+    socket.on("message", async (data, binary) => {
+      if (binary) return;
+      let msg;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
       if (msg?.type === "rpc" && typeof msg.id === "string" && typeof msg.action === "string") {
         const apiPath = msg.action.includes("/") ? `/api/${msg.action}` : `/api/read/${msg.action}`;
         const reply = await handleApi(apiPath, msg.payload || {}, {}, context);
-        if (wsClients.has(socket)) {
-          try {
-            socket.write(
-              encodeWsTextFrame(
-                JSON.stringify({
-                  method: "remote/rpcResult",
-                  id: msg.id,
-                  status: reply.status,
-                  body: reply.body,
-                }),
-              ),
-            );
-          } catch {}
+        if (wsClients.has(socket) && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ method: "remote/rpcResult", id: msg.id, status: reply.status, body: reply.body }));
         }
         onRpcReply?.({ pathname: apiPath, reply });
       }
     });
-    socket.on("data", decode);
-    socket.on("close", () => wsClients.delete(socket));
-    socket.on("error", () => wsClients.delete(socket));
-    try {
-      socket.write(encodeWsTextFrame(JSON.stringify({ method: "remote/connected", params: { serverId } })));
-    } catch {}
+    socket.send(JSON.stringify({ method: "remote/connected", params: { serverId } }));
   });
 
   function closeAllWs() {
-    for (const sock of [...wsClients]) {
-      try {
-        sock.destroy();
-      } catch {}
-    }
+    for (const sock of wsClients) sock.terminate();
     wsClients.clear();
   }
 
   async function close() {
     onBeforeClose?.();
     closeAllWs();
+    sockets.close();
     for (const res of [...sseClients]) {
       try {
         res.end();

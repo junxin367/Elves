@@ -1,10 +1,13 @@
-// Harness 零依赖结构化 CSS 解析与断言助手（面向 ARCH-007 样式拆分与 @layer 免疫设计）：
+// Harness 使用 PostCSS 解析语法，按样式表加载顺序生成供契约测试查询的规则。
 // 无论 assets/harness/style.css 保持单文件、按 index.html 拆成多份 <link rel="stylesheet">、
 // 通过 @import 递归组织，或整体包裹进 @layer，业务与视觉契约测试均无需改动断言代码。
 
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, posix, relative, resolve } from "node:path";
 
+const devRequire = createRequire(new URL("../apps/elves-management/package.json", import.meta.url));
+const postcss = devRequire("postcss");
 const DEFAULT_ASSET_ROOT = resolve(import.meta.dirname, "../assets/harness");
 const NESTED_GROUP_AT_RULES = new Set(["media", "supports", "container", "scope", "layer"]);
 const EXTERNAL_URL_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
@@ -54,16 +57,13 @@ function trySkipCssUrl(input, start, end) {
   return i;
 }
 
-function trySkipCssLiteral(input, i, end, { skipUrl = false, skipEscape = true } = {}) {
+function trySkipCssLiteral(input, i, end, skipEscape = true) {
   const ch = input[i];
   if (ch === '"' || ch === "'") {
     return skipQuotedCssString(input, i, end);
   }
   if (skipEscape && ch === "\\" && i + 1 < end) {
     return i + 2;
-  }
-  if (skipUrl) {
-    return trySkipCssUrl(input, i, end);
   }
   return -1;
 }
@@ -75,7 +75,7 @@ function normalizeCssTokens(text, { skipEscape = false, shouldAppendSpace = () =
   let i = 0;
 
   while (i < n) {
-    const literalEnd = trySkipCssLiteral(src, i, n, { skipEscape });
+    const literalEnd = trySkipCssLiteral(src, i, n, skipEscape);
     if (literalEnd >= 0) {
       out += src.slice(i, literalEnd);
       i = literalEnd;
@@ -100,31 +100,6 @@ function normalizeCssTokens(text, { skipEscape = false, shouldAppendSpace = () =
   }
 
   return out.trim();
-}
-
-function scanTopLevelCss(input, start, end, onTopLevel, options = {}) {
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let i = start;
-
-  while (i < end) {
-    const skipped = trySkipCssLiteral(input, i, end, options);
-    if (skipped >= 0) {
-      i = skipped;
-      continue;
-    }
-    const ch = input[i];
-    if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    else if (ch === "[") bracketDepth++;
-    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-    else if (parenDepth === 0 && bracketDepth === 0) {
-      const result = onTopLevel(ch, i);
-      if (result !== undefined) return result;
-    }
-    i++;
-  }
-  return undefined;
 }
 
 // 词法级剥离 CSS /* ... */ 注释：保留单/双引号字符串与未加引号 url(...) 内部文本（含 data:image/svg+xml）。
@@ -225,107 +200,45 @@ function normalizeValueForComparison(value) {
 }
 
 // 按顶层逗号拆分选择器列表（忽略括号 :is(...) / :not(...) / :has(...)、方括号及引号内部逗号）。
-function splitTopLevel(text, delimiter) {
+function splitTopLevel(text) {
   const parts = [];
   let start = 0;
-
-  scanTopLevelCss(text, 0, text.length, (ch, i) => {
-    if (ch === delimiter) {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const skipped = trySkipCssLiteral(text, i, text.length);
+    if (skipped >= 0) {
+      i = skipped;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
       const seg = text.slice(start, i).trim();
       if (seg) parts.push(seg);
       start = i + 1;
     }
-  });
+    i++;
+  }
 
   const tail = text.slice(start).trim();
   if (tail) parts.push(tail);
   return parts;
 }
 
-// 从 openBraceIndex（指向 '{'）找到配对的 '}' 下标，跳过字符串、未加引号 url(...) 与嵌套大括号。
-function findMatchingBrace(input, openBraceIndex, end) {
-  let depth = 0;
-  let i = openBraceIndex;
-
-  while (i < end) {
-    const skipped = trySkipCssLiteral(input, i, end, { skipUrl: true });
-    if (skipped >= 0) {
-      i = skipped;
-      continue;
-    }
-    const ch = input[i];
-    if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) return i;
-    }
-    i++;
-  }
-  return end;
-}
-
-function findTopLevelTerminator(input, start, end) {
-  return (
-    scanTopLevelCss(
-      input,
-      start,
-      end,
-      (ch, i) => {
-        if (ch === "{" || ch === ";") return { index: i, char: ch };
-      },
-      { skipUrl: true },
-    ) || { index: end, char: "" }
-  );
-}
-
-function parseDeclaration(rawDecl) {
-  const trimmed = rawDecl.trim();
-  if (!trimmed) return null;
-
-  const colonIdx = scanTopLevelCss(trimmed, 0, trimmed.length, (ch, i) => (ch === ":" ? i : undefined), { skipEscape: false });
-  if (colonIdx === undefined || colonIdx <= 0) return null;
-
-  const rawProp = trimmed.slice(0, colonIdx).trim();
-  if (!rawProp) return null;
-  const prop = rawProp.startsWith("--") ? rawProp : rawProp.toLowerCase();
-
-  let value = trimmed.slice(colonIdx + 1).trim();
-  let important = false;
-  if (/\s*!important\s*$/i.test(value)) {
-    important = true;
-    value = value.replace(/\s*!important\s*$/i, "").trim();
-  }
-  return { prop, value, important };
-}
-
-function iterateBlockStatements(input, start, end, { onBlock, onStatement } = {}) {
-  let cursor = start;
-
-  while (cursor < end) {
-    while (cursor < end && (/\s/.test(input[cursor]) || input[cursor] === ";")) cursor++;
-    if (cursor >= end) break;
-    const term = findTopLevelTerminator(input, cursor, end);
-    if (term.char === "{") {
-      const closeBrace = findMatchingBrace(input, term.index, end);
-      onBlock?.(cursor, term.index, closeBrace);
-      cursor = closeBrace + 1;
-    } else {
-      onStatement?.(cursor, term.index, term.char);
-      cursor = term.index + (term.char === ";" ? 1 : 0);
-    }
-  }
-}
-
-function parseDeclarationList(input, start, end) {
-  const declarations = [];
-  // 声明块内意外嵌套块：onBlock 缺省自动跳过以防污染声明列表
-  iterateBlockStatements(input, start, end, {
-    onStatement(cursor, termIndex) {
-      const decl = parseDeclaration(input.slice(cursor, termIndex));
-      if (decl) declarations.push(decl);
-    },
-  });
-  return declarations;
+function declarationsOf(node) {
+  // 只读直接子声明，嵌套选择器及条件块的声明由各自的上下文处理。
+  return node.nodes
+    .filter(child => child.type === "decl")
+    .map(decl => ({
+      prop: normalizePropName(decl.prop),
+      value: decl.value.trim(),
+      important: Boolean(decl.important),
+    }));
 }
 
 function unquoteCssString(raw) {
@@ -397,17 +310,14 @@ function parseImportPrelude(prelude) {
   return { href, conditions };
 }
 
-function parseKeyframesBlock(input, start, end) {
-  const steps = [];
-  iterateBlockStatements(input, start, end, {
-    onBlock(cursor, openBrace, closeBrace) {
-      const keyText = normalizePrelude(input.slice(cursor, openBrace));
-      const keys = splitTopLevel(keyText, ",").map(k => k.trim().toLowerCase());
-      const declarations = parseDeclarationList(input, openBrace + 1, closeBrace);
-      steps.push({ keyText, keys, declarations });
-    },
-  });
-  return steps;
+function parseKeyframesBlock(node) {
+  return node.nodes
+    .filter(child => child.type === "rule")
+    .map(step => {
+      const keyText = normalizePrelude(step.selector);
+      const keys = splitTopLevel(keyText).map(k => k.toLowerCase());
+      return { keyText, keys, declarations: declarationsOf(step) };
+    });
 }
 
 function expandNestedSelectors(parentSelectors, childSelectors) {
@@ -452,24 +362,9 @@ function enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source) {
   return childCtx;
 }
 
-function parseQualifiedRuleBody(input, start, end, rawSelectors, ctx, out, source, resolveImport) {
-  const declarations = [];
-  const nestedItems = [];
-
-  iterateBlockStatements(input, start, end, {
-    onBlock(cursor, openBrace, closeBrace) {
-      nestedItems.push({
-        header: input.slice(cursor, openBrace).trim(),
-        bodyStart: openBrace + 1,
-        bodyEnd: closeBrace,
-      });
-    },
-    onStatement(cursor, termIndex) {
-      const decl = parseDeclaration(input.slice(cursor, termIndex));
-      if (decl) declarations.push(decl);
-    },
-  });
-
+function parseQualifiedRuleBody(node, rawSelectors, ctx, out, source) {
+  const declarations = declarationsOf(node);
+  const nestedItems = node.nodes.filter(child => child.nodes);
   const selectors = rawSelectors.map(s => s.trim()).filter(Boolean);
   const normalizedSelectors = selectors.map(normalizeSelector);
   const normalizedSelectorText = normalizedSelectors.join(", ");
@@ -493,37 +388,28 @@ function parseQualifiedRuleBody(input, start, end, rawSelectors, ctx, out, sourc
 
   // 兼容原生 CSS Nesting（规则内嵌套 @media/@supports/@layer 或嵌套子选择器）
   for (const nested of nestedItems) {
-    if (nested.header.startsWith("@")) {
-      const match = nested.header.match(/^@([A-Za-z0-9_-]+)([\s\S]*)$/);
-      if (!match) continue;
-      const atName = match[1].toLowerCase();
-      const rawPrelude = match[2].trim();
-      if (NESTED_GROUP_AT_RULES.has(atName)) {
-        const childCtx = enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source);
-        parseQualifiedRuleBody(input, nested.bodyStart, nested.bodyEnd, selectors, childCtx, out, source, resolveImport);
-      }
-    } else {
-      const childSelectors = splitTopLevel(nested.header, ",");
-      const combined = expandNestedSelectors(selectors, childSelectors);
-      parseQualifiedRuleBody(input, nested.bodyStart, nested.bodyEnd, combined, ctx, out, source, resolveImport);
+    if (nested.type === "atrule") {
+      const atName = nested.name.toLowerCase();
+      if (!NESTED_GROUP_AT_RULES.has(atName)) continue;
+      const childCtx = enterNestedGroupAtRule(atName, nested.params, ctx, out, source);
+      parseQualifiedRuleBody(nested, selectors, childCtx, out, source);
+    } else if (nested.type === "rule") {
+      const combined = expandNestedSelectors(selectors, splitTopLevel(nested.selector));
+      parseQualifiedRuleBody(nested, combined, ctx, out, source);
     }
   }
 }
 
-function parseAtRuleHeader(input, cursor, termIndex) {
-  let nameEnd = cursor + 1;
-  while (nameEnd < termIndex && isIdentChar(input[nameEnd])) nameEnd++;
-  return {
-    atName: input.slice(cursor + 1, nameEnd).toLowerCase(),
-    rawPrelude: input.slice(nameEnd, termIndex).trim(),
-  };
-}
-
-function parseBlock(input, start, end, ctx, out, source, resolveImport) {
-  iterateBlockStatements(input, start, end, {
-    onStatement(cursor, termIndex, termChar) {
-      if (termChar !== ";" || input[cursor] !== "@") return;
-      const { atName, rawPrelude } = parseAtRuleHeader(input, cursor, termIndex);
+function parseBlock(parent, ctx, out, source, resolveImport) {
+  for (const node of parent.nodes) {
+    if (node.type === "rule") {
+      parseQualifiedRuleBody(node, splitTopLevel(node.selector), ctx, out, source);
+      continue;
+    }
+    if (node.type !== "atrule") continue;
+    const atName = node.name.toLowerCase();
+    const rawPrelude = node.params.trim();
+    if (!node.nodes) {
       if (atName === "import") {
         const parsedImport = parseImportPrelude(rawPrelude);
         out.atRules.push({
@@ -542,7 +428,7 @@ function parseBlock(input, start, end, ctx, out, source, resolveImport) {
           resolveImport(parsedImport.href, childCtx, out);
         }
       } else if (atName === "layer") {
-        const layers = splitTopLevel(rawPrelude, ",").map(s => s.replace(/\s+/g, ""));
+        const layers = splitTopLevel(rawPrelude).map(s => s.replace(/\s+/g, ""));
         out.atRules.push({
           name: "layer",
           prelude: rawPrelude,
@@ -560,66 +446,49 @@ function parseBlock(input, start, end, ctx, out, source, resolveImport) {
           source,
         });
       }
-    },
-    onBlock(cursor, openBrace, closeBrace) {
-      const bodyStart = openBrace + 1;
-      if (input[cursor] === "@") {
-        const { atName, rawPrelude } = parseAtRuleHeader(input, cursor, openBrace);
-        if (NESTED_GROUP_AT_RULES.has(atName)) {
-          const childCtx = enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source);
-          parseBlock(input, bodyStart, closeBrace, childCtx, out, source, resolveImport);
-        } else if (atName === "keyframes" || atName === "-webkit-keyframes") {
-          const name = unquoteCssString(rawPrelude);
-          const steps = parseKeyframesBlock(input, bodyStart, closeBrace);
-          const kf = {
-            name,
-            rawName: atName,
-            steps,
-            media: [...ctx.media],
-            supports: [...ctx.supports],
-            layer: [...ctx.layer],
-            source,
-          };
-          out.keyframes.push(kf);
-          out.atRules.push({ name: "keyframes", rawName: atName, prelude: name, normalizedPrelude: name, statement: false, source });
-        } else if (atName === "property") {
-          const name = rawPrelude.trim();
-          const declarationList = parseDeclarationList(input, bodyStart, closeBrace);
-          const declarations = new Map();
-          for (const decl of declarationList) declarations.set(decl.prop, decl.value);
-          const propRecord = {
-            name,
-            declarations,
-            declarationList,
-            media: [...ctx.media],
-            supports: [...ctx.supports],
-            layer: [...ctx.layer],
-            source,
-          };
-          out.properties.push(propRecord);
-          out.atRules.push({ name: "property", prelude: name, normalizedPrelude: name, statement: false, source });
-        } else {
-          const declarations = parseDeclarationList(input, bodyStart, closeBrace);
-          out.atRules.push({
-            name: atName,
-            prelude: rawPrelude,
-            normalizedPrelude: normalizePrelude(rawPrelude),
-            declarations,
-            statement: false,
-            source,
-          });
-        }
-        return;
-      }
-
-      // 普通样式规则
-      const rawSelectorText = input.slice(cursor, openBrace).trim();
-      if (rawSelectorText) {
-        const rawSelectors = splitTopLevel(rawSelectorText, ",");
-        parseQualifiedRuleBody(input, bodyStart, closeBrace, rawSelectors, ctx, out, source, resolveImport);
-      }
-    },
-  });
+      continue;
+    }
+    if (NESTED_GROUP_AT_RULES.has(atName)) {
+      const childCtx = enterNestedGroupAtRule(atName, rawPrelude, ctx, out, source);
+      parseBlock(node, childCtx, out, source, resolveImport);
+    } else if (atName === "keyframes" || atName === "-webkit-keyframes") {
+      const name = unquoteCssString(rawPrelude);
+      out.keyframes.push({
+        name,
+        rawName: atName,
+        steps: parseKeyframesBlock(node),
+        media: [...ctx.media],
+        supports: [...ctx.supports],
+        layer: [...ctx.layer],
+        source,
+      });
+      out.atRules.push({ name: "keyframes", rawName: atName, prelude: name, normalizedPrelude: name, statement: false, source });
+    } else if (atName === "property") {
+      const name = rawPrelude;
+      const declarationList = declarationsOf(node);
+      const declarations = new Map();
+      for (const decl of declarationList) declarations.set(decl.prop, decl.value);
+      out.properties.push({
+        name,
+        declarations,
+        declarationList,
+        media: [...ctx.media],
+        supports: [...ctx.supports],
+        layer: [...ctx.layer],
+        source,
+      });
+      out.atRules.push({ name: "property", prelude: name, normalizedPrelude: name, statement: false, source });
+    } else {
+      out.atRules.push({
+        name: atName,
+        prelude: rawPrelude,
+        normalizedPrelude: normalizePrelude(rawPrelude),
+        declarations: declarationsOf(node),
+        statement: false,
+        source,
+      });
+    }
+  }
 }
 
 function matchContextDimension(ruleList, matcher, { isLayer = false } = {}) {
@@ -653,7 +522,7 @@ function matchRuleSelector(rule, selectorMatcher, exact) {
   }
   const rawNeedle = String(selectorMatcher).trim();
   const needle = normalizeSelector(rawNeedle);
-  const needleParts = splitTopLevel(rawNeedle, ",");
+  const needleParts = splitTopLevel(rawNeedle);
   if (exact) {
     return rule.normalizedSelectorText === needle;
   }
@@ -907,7 +776,7 @@ export function parseCss(cssText, { source = "<inline>", resolveImport = null, i
     sharedUiBlocks: [...shared.blocks],
     sharedUiBlockErrors: [...shared.errors],
   };
-  parseBlock(stripped, 0, stripped.length, createEmptyContext(inheritedContext), out, source, resolveImport);
+  parseBlock(postcss.parse(stripped, { from: source }), createEmptyContext(inheritedContext), out, source, resolveImport);
   return new CssSheet(out);
 }
 
@@ -1013,7 +882,7 @@ export function loadHarnessCss(assetRoot = DEFAULT_ASSET_ROOT) {
     out.strippedChunks.push(stripped);
     const currentDir = dirname(filePath);
 
-    parseBlock(stripped, 0, stripped.length, ctx, out, label, (importHref, childCtx) => {
+    parseBlock(postcss.parse(stripped, { from: filePath }), ctx, out, label, (importHref, childCtx) => {
       const targetImport = resolveLocalCssPath(importHref, currentDir, rootDir);
       if (targetImport) loadFile(targetImport, childCtx);
     });
