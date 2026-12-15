@@ -1017,7 +1017,6 @@ mod tests {
     use axum::extract::ws::WebSocketUpgrade;
     use axum::routing::get;
     use futures_util::SinkExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio_tungstenite::connect_async;
@@ -1064,57 +1063,24 @@ mod tests {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream_listener.local_addr().unwrap().port();
         let (req_tx, req_rx) = oneshot::channel::<(String, Value)>();
+        let (stop, done) = oneshot::channel();
+        let senders = Arc::new(std::sync::Mutex::new(Some((req_tx, stop))));
+        let app = Router::new()
+            .fallback(move |uri: axum::http::Uri, body: Bytes| async move {
+                let (tx, stop) = senders.lock().unwrap().take().expect("额外的模型请求");
+                let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let _ = tx.send((uri.to_string(), parsed));
+                let _ = stop.send(());
+                ([("connection", "close")], axum::Json(resp_json))
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable());
         tokio::spawn(async move {
-            let (mut stream, _) = upstream_listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break buf.len();
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&buf[..header_end]);
-            let request_path = head
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_string();
-            let content_len = head
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
+            axum::serve(upstream_listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = done.await;
                 })
-                .unwrap_or(0);
-            while buf.len().saturating_sub(header_end) < content_len {
-                let n = stream.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let body_slice = &buf[header_end..buf.len().min(header_end + content_len)];
-            let captured_body = serde_json::from_slice::<Value>(body_slice).unwrap_or(Value::Null);
-            let _ = req_tx.send((request_path, captured_body));
-
-            let resp_body = serde_json::to_vec(&resp_json).unwrap();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                resp_body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.write_all(&resp_body).await;
-            let _ = stream.shutdown().await;
+                .await
+                .unwrap();
         });
         (upstream_port, req_rx)
     }

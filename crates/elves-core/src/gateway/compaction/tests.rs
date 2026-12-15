@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
@@ -8,9 +9,12 @@ use crate::settings::{
     AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, DetectedProtocolEndpoint,
     LayeredCompactionModels, SettingsStore,
 };
+use axum::extract::DefaultBodyLimit;
+use axum::http::{Method, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use futures_util::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 struct MockHttpResponse {
@@ -53,84 +57,33 @@ async fn bind_local_v1_listener() -> (TcpListener, String) {
     (listener, format!("http://127.0.0.1:{}/v1", addr.port()))
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    extra_headers: &[(String, String)],
-    resp_body: &[u8],
-) {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        _ => "Error",
-    };
-    let mut reply = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        resp_body.len()
-    );
-    for (name, val) in extra_headers {
-        reply.push_str(&format!("{name}: {val}\r\n"));
+impl IntoResponse for MockHttpResponse {
+    fn into_response(self) -> Response {
+        let mut response = Response::builder()
+            .status(self.status)
+            .header("content-type", self.content_type)
+            .header("connection", "close");
+        for (name, value) in self.extra_headers {
+            response = response.header(name, value);
+        }
+        response.body(self.body.into()).unwrap()
     }
-    reply.push_str("\r\n");
-    let _ = stream.write_all(reply.as_bytes()).await;
-    let _ = stream.write_all(resp_body).await;
-    let _ = stream.shutdown().await;
 }
 
-async fn accept_non_models_http_request(
-    listener: &TcpListener,
-) -> Option<(TcpStream, String, Value)> {
-    loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return None;
-        };
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap_or(0);
-            if n == 0 {
-                break buf.len();
+fn mock_router(
+    reply: impl Fn(String, Value) -> Response + Clone + Send + Sync + 'static,
+) -> Router {
+    Router::new()
+        .fallback(move |method: Method, uri: Uri, body: Bytes| async move {
+            let path = uri.to_string();
+            // 聚合选路后台静默拉取 `/v1/models` 时直接回复空列表，避免抢占测试预置的模型请求响应。
+            if method.as_str().eq_ignore_ascii_case("GET") && path.ends_with("/models") {
+                return MockHttpResponse::json(200, json!({"object":"list","data":[]}))
+                    .into_response();
             }
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]);
-        let mut first_line_parts = head.lines().next().unwrap_or_default().split_whitespace();
-        let method = first_line_parts.next().unwrap_or_default().to_string();
-        let request_path = first_line_parts.next().unwrap_or_default().to_string();
-        let content_len = head
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len().saturating_sub(header_end) < content_len {
-            let n = stream.read(&mut tmp).await.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        // 聚合选路后台静默拉取 `/v1/models` 时直接回复空列表，避免抢占测试预置的模型请求响应。
-        if method.eq_ignore_ascii_case("GET") && request_path.ends_with("/models") {
-            let empty_models = br#"{"object":"list","data":[]}"#;
-            write_http_response(&mut stream, 200, "application/json", &[], empty_models).await;
-            continue;
-        }
-        let body = &buf[header_end..buf.len().min(header_end + content_len)];
-        let parsed = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        return Some((stream, request_path, parsed));
-    }
+            reply(path, serde_json::from_slice(&body).unwrap_or(Value::Null))
+        })
+        .layer(DefaultBodyLimit::disable())
 }
 
 async fn spawn_mock_http_upstream(
@@ -138,25 +91,41 @@ async fn spawn_mock_http_upstream(
 ) -> (String, oneshot::Receiver<Vec<(String, Value)>>) {
     let (listener, base_url) = bind_local_v1_listener().await;
     let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
-        let mut captured = Vec::new();
-        for resp in responses {
-            let Some((mut stream, request_path, body)) =
-                accept_non_models_http_request(&listener).await
-            else {
-                break;
-            };
-            captured.push((request_path, body));
-            write_http_response(
-                &mut stream,
-                resp.status,
-                resp.content_type,
-                &resp.extra_headers,
-                &resp.body,
-            )
-            .await;
+    if responses.is_empty() {
+        let _ = tx.send(Vec::new());
+        return (base_url, rx);
+    }
+
+    struct Batch {
+        responses: std::vec::IntoIter<MockHttpResponse>,
+        captured: Vec<(String, Value)>,
+        stop: Option<oneshot::Sender<()>>,
+    }
+    let (stop, done) = oneshot::channel();
+    let batch = Arc::new(Mutex::new(Batch {
+        responses: responses.into_iter(),
+        captured: Vec::new(),
+        stop: Some(stop),
+    }));
+    let pending = batch.clone();
+    let app = mock_router(move |path, body| {
+        // 并发到达的请求必须按领取预置响应的顺序记录；最后一条响应发完再交付整批记录。
+        let mut batch = pending.lock().unwrap();
+        let response = batch.responses.next().expect("意外的额外请求");
+        batch.captured.push((path, body));
+        if batch.responses.len() == 0 {
+            let _ = batch.stop.take().unwrap().send(());
         }
-        let _ = tx.send(captured);
+        response.into_response()
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = done.await;
+            })
+            .await
+            .unwrap();
+        let _ = tx.send(std::mem::take(&mut batch.lock().unwrap().captured));
     });
     (base_url, rx)
 }
@@ -185,16 +154,12 @@ async fn spawn_mock_counting_upstream(
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let (listener, base_url) = bind_local_v1_listener().await;
-    let resp_body = serde_json::to_vec(&resp_json).unwrap();
-    let task = tokio::spawn({
-        let hits = Arc::clone(&hits);
-        async move {
-            while let Some((mut stream, _, _)) = accept_non_models_http_request(&listener).await {
-                hits.fetch_add(1, Ordering::SeqCst);
-                write_http_response(&mut stream, 200, "application/json", &[], &resp_body).await;
-            }
-        }
+    let counter = hits.clone();
+    let app = mock_router(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        ([("connection", "close")], Json(resp_json.clone())).into_response()
     });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_url, hits, task)
 }
 
