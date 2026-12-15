@@ -90,6 +90,8 @@ tokio = { workspace = true, features = ["test-util"] }
 # 用于端到端验证 axum_server HTTP/2（仅带 :authority 伪头无 Host 头）与多路复用。
 hyper = { version = "1", features = ["client", "http2"] }
 http-body-util = "0.1"
+rstest = { version = "0.29.1", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -576,6 +576,42 @@ fn history_error_records_preserve_native_fields_and_record_time() {
     );
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 64,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(184),
+        failure_persistence: None,
+        ..Default::default()
+    })]
+    #[test]
+    fn history_error_replay_preserves_step_order_and_last_message(
+        events in proptest::collection::vec((1u8..9, 0u8..4), 1..25),
+    ) {
+        use proptest::prop_assert_eq;
+        // 同一步可跨多条记录更新，不同步也可能同文；按首次出现的顺序展示各自最后一条原文。
+        let mut rows: Vec<_> = events.iter().map(|(step, text)| json!({
+            "type": "ERROR_MESSAGE", "step_index": step, "error": text.to_string()
+        })).collect();
+        let parsed = parse_rows(&rows, "test");
+        prop_assert_eq!(parsed.turns.len(), 1);
+        let turn = &parsed.turns[0];
+        prop_assert_eq!(&turn["status"], "completed");
+        prop_assert_eq!(turn.get("error"), None);
+        let items = turn["items"].as_array().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let steps = events.iter().map(|&(step, _)| step).filter(|step| seen.insert(*step));
+        for (index, step) in steps.enumerate() {
+            let (_, last) = events.iter().rev().find(|&&(s, _)| s == step).unwrap();
+            prop_assert_eq!(&items[index]["id"], &format!("agy-local-error-{step}"));
+            prop_assert_eq!(&items[index]["nativeMessage"], &last.to_string());
+        }
+        prop_assert_eq!(items.len(), seen.len());
+        rows.extend_from_within(..);
+        let replayed = parse_rows(&rows, "test");
+        prop_assert_eq!(replayed.turns, parsed.turns);
+    }
+}
+
 #[test]
 fn history_error_does_not_override_a_later_success_or_invent_a_user_message() {
     let raw = "  temporary upstream failure\r\n";
