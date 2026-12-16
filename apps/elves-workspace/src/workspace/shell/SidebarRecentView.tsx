@@ -3,14 +3,7 @@ import { type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouse
 import type { PreparedRecentSidebarView } from "../../stores/sidebarStore";
 import { EraserIcon, InstanceBackendIcon, SlidersHorizontalIcon } from "./ShellIcons";
 import { SidebarRowBadges } from "./SidebarRowBadges";
-import {
-  formatSidebarRelativeTime,
-  resolveSessionStatus,
-  resolveThreadProjectName,
-  resolveThreadSecondaryBadges,
-  type SidebarThreadEntry,
-  type ThreadDeletionRecord,
-} from "./shellModel";
+import { resolveSessionStatus, resolveThreadProjectName, resolveThreadSecondaryBadges, type SidebarThreadEntry, type ThreadDeletionRecord } from "./shellModel";
 
 export interface SidebarRecentViewProps {
   readonly view: PreparedRecentSidebarView;
@@ -22,6 +15,8 @@ export interface SidebarRecentViewProps {
   readonly readOnly: boolean;
   /** W-02：侧栏行菜单按钮全局禁用态（readOnly || sidebarBusy || !anyBackendConnected），不受主会话局部只读连坐禁用 */
   readonly rowMenuDisabled?: boolean;
+  /** 手机端/窄窗抽屉态下会话行 `...` 菜单按钮保持常显 */
+  readonly showRowMenuAlways?: boolean;
   readonly priorityClearing: boolean;
   readonly priorityOptionsMenuOpen: boolean;
   readonly priorityMenuItems: readonly PopoverMenuItem[];
@@ -44,33 +39,33 @@ export interface SidebarRecentViewProps {
 interface RecentSectionHeaderProps {
   readonly sectionKey: string;
   readonly label: string;
-  readonly count: number;
   readonly expanded: boolean;
   readonly isPriority?: boolean;
   readonly actions?: ReactNode;
   readonly onToggle: () => void;
 }
 
-function RecentSectionHeader({ sectionKey, label, count, expanded, isPriority = false, actions, onToggle }: RecentSectionHeaderProps) {
+function RecentSectionHeader({ sectionKey, label, expanded, isPriority = false, actions, onToggle }: RecentSectionHeaderProps) {
   return (
     <div
       data-section-header={sectionKey}
       className={cn("flex min-h-[30px] items-center justify-between gap-1.5 px-1.5 pt-2 pb-1 select-none [-webkit-user-select:none]", isPriority && "pt-1")}
     >
+      {/* 对齐旧基线 sidebar/list.js:1707：分组头折叠箭头置于文字右侧且不展示多余数字计数。 */}
       <button
         type="button"
         aria-expanded={expanded}
         aria-label={`${label}分组`}
         onClick={onToggle}
-        className="elves-focus-ring inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-1 py-0.5 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))] hover:text-fg"
+        className="elves-focus-ring inline-flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[6px] border-0 bg-transparent px-1 py-0.5 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))] hover:text-fg"
       >
+        <span className="truncate">{label}</span>
+        {/* 对齐 6072e9be6 layout.css:207：分组折叠箭头固定 12px。 */}
         <Icon
           name={expanded ? "chevronDown" : "chevronRight"}
-          size={11}
-          className="text-muted transition-transform duration-150 motion-reduce:transition-none"
+          size={12}
+          className="shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none"
         />
-        <span className="truncate">{label}</span>
-        {count > 0 ? <span className="shrink-0 tabular-nums opacity-75">{count}</span> : null}
       </button>
       {actions ? <div className="flex shrink-0 items-center gap-0.5">{actions}</div> : null}
     </div>
@@ -100,6 +95,7 @@ export function SidebarRecentView({
   showMultiInstanceBadge,
   readOnly,
   rowMenuDisabled = false,
+  showRowMenuAlways = false,
   priorityClearing,
   priorityOptionsMenuOpen,
   priorityMenuItems,
@@ -127,7 +123,6 @@ export function SidebarRecentView({
     const badges = resolveThreadSecondaryBadges(thread, { deletion });
     const titleText = thread.title?.trim() || thread.id;
     const projectName = resolveThreadProjectName(thread, view.projectNameById);
-    const timeText = formatSidebarRelativeTime(thread.recencyAt ?? thread.updatedAtMs ?? thread.updatedAt);
     const isSelected = selectedThreadId === thread.id;
     const openMenuAt = (point: ContextMenuPoint) => onOpenThreadContextMenu(thread, inPrioritySection, point);
 
@@ -175,7 +170,7 @@ export function SidebarRecentView({
           openMenuAt({ x: event.clientX, y: event.clientY });
         }}
         className={cn(
-          "elves-focus-ring group/thread flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
+          "elves-focus-ring group/thread flex min-h-[46px] w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control,8px)] px-2 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.35] text-fg select-none [-webkit-user-select:none]",
           "hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
           isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
           badges.isDeletionLocked && "opacity-60",
@@ -183,42 +178,36 @@ export function SidebarRecentView({
       >
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <div className="flex min-w-0 items-center gap-[3px]">
-            {showMultiInstanceBadge && thread.backend ? (
-              <InstanceBackendIcon backend={thread.backend} size={12} className="size-[1em] text-muted opacity-80" />
-            ) : null}
+            {/* 对齐 6072e9be6 conversation.css:426：保留原品牌配色且按文字 1em 缩放，严禁叠加 text-muted 或 opacity-* 覆盖品牌色。 */}
+            {showMultiInstanceBadge && thread.backend ? <InstanceBackendIcon backend={thread.backend} size="1em" className="shrink-0" /> : null}
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
           <span className="truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.2] text-muted">{projectName}</span>
         </div>
 
+        {/* 对齐旧基线 sidebar/list.js：最近视图会话行不强加相对时间；手机端/无悬停设备 ... 按钮保持常显。 */}
         <div className="flex shrink-0 items-center gap-1.5">
           <SidebarRowBadges status={status} badges={badges} />
-          <div className="relative flex items-center justify-end">
-            {timeText ? (
-              <span className="text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted transition-opacity duration-150 group-hover/thread:opacity-0 group-focus-within/thread:opacity-0">
-                {timeText}
-              </span>
-            ) : null}
-            <button
-              type="button"
-              data-row-menu-button="true"
-              disabled={rowMenuDisabled}
-              aria-label={`会话「${titleText}」更多操作`}
-              onClick={event => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (rowMenuDisabled) return;
-                const rect = event.currentTarget.getBoundingClientRect();
-                openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
-              }}
-              className={cn(
-                "elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted opacity-0 transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/thread:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
-                timeText && "absolute right-0",
-              )}
-            >
-              <Icon name="moreHorizontal" size={14} />
-            </button>
-          </div>
+          <button
+            type="button"
+            data-row-menu-button="true"
+            disabled={rowMenuDisabled}
+            aria-label={`会话「${titleText}」更多操作`}
+            onClick={event => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (rowMenuDisabled) return;
+              const rect = event.currentTarget.getBoundingClientRect();
+              openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
+            }}
+            className={cn(
+              "elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
+              showRowMenuAlways ? "opacity-100" : "opacity-0 group-hover/thread:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
+            )}
+          >
+            {/* 对齐 6072e9be6 shared-ui.css:352：会话行「…」操作图标保持 16px。 */}
+            <Icon name="moreHorizontal" size={16} />
+          </button>
         </div>
       </div>
     );
@@ -241,7 +230,6 @@ export function SidebarRecentView({
         <RecentSectionHeader
           sectionKey="list:priority"
           label="优先事项"
-          count={view.priorityThreads.length}
           expanded={priorityExpanded}
           isPriority
           onToggle={() => onToggleSection("list:priority")}
@@ -257,7 +245,8 @@ export function SidebarRecentView({
                     onClick={() => onClearPriorityRead(view.clearablePriorityIds)}
                     className="elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    <EraserIcon size={13} />
+                    {/* 对齐 6072e9be6 layout.css:210：优先事项清除已读图标固定 16px。 */}
+                    <EraserIcon size={16} />
                   </button>
                 </Tooltip>
               ) : null}
@@ -279,7 +268,8 @@ export function SidebarRecentView({
                     title="优先事项更多功能"
                     className="elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg"
                   >
-                    <SlidersHorizontalIcon size={13} />
+                    {/* 对齐 6072e9be6 layout.css:216：优先事项更多功能双滑杆图标固定 16px。 */}
+                    <SlidersHorizontalIcon size={16} />
                   </button>
                 }
               />
@@ -294,13 +284,7 @@ export function SidebarRecentView({
       {/* 2. 可选置顶分组（list:pinned）：开启「显示置顶」时始终保留分组标题 */}
       {showPinned ? (
         <section data-section-id="list:pinned">
-          <RecentSectionHeader
-            sectionKey="list:pinned"
-            label="置顶"
-            count={view.pinnedThreads.length}
-            expanded={pinnedExpanded}
-            onToggle={() => onToggleSection("list:pinned")}
-          />
+          <RecentSectionHeader sectionKey="list:pinned" label="置顶" expanded={pinnedExpanded} onToggle={() => onToggleSection("list:pinned")} />
           {pinnedExpanded && view.pinnedThreads.length > 0 ? (
             <div className="flex flex-col gap-0.5">{view.pinnedThreads.map(thread => renderRecentThreadRow(thread, "pinned", false))}</div>
           ) : null}
@@ -313,13 +297,7 @@ export function SidebarRecentView({
         const expanded = isSectionExpanded(sectionKey);
         return (
           <section key={sectionKey} data-section-id={sectionKey}>
-            <RecentSectionHeader
-              sectionKey={sectionKey}
-              label={group.label}
-              count={group.items.length}
-              expanded={expanded}
-              onToggle={() => onToggleSection(sectionKey)}
-            />
+            <RecentSectionHeader sectionKey={sectionKey} label={group.label} expanded={expanded} onToggle={() => onToggleSection(sectionKey)} />
             {expanded ? <div className="flex flex-col gap-0.5">{group.items.map(thread => renderRecentThreadRow(thread, group.key, false))}</div> : null}
           </section>
         );

@@ -1,4 +1,4 @@
-import { Button, ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn } from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, FileIcon, Icon, type IconName, Spinner, cn } from "@elves/ui";
 import { type KeyboardEvent, type MouseEvent, type ReactNode, type WheelEvent, useEffect, useMemo, useRef, useState } from "react";
 import { resolveSideThreadStatusBadge } from "./changesModels";
 import type { ReaderSessionDisplayState, ReaderTab, ReaderTabKind } from "./readerStore";
@@ -10,6 +10,8 @@ export interface ReaderTabBarProps {
   tabBarScrollLeft: number;
   isDesktopClient?: boolean;
   isAndroidContainer?: boolean;
+  /** 推栏入场过渡中显隐开关仍由主会话页头托管时传 true，预留右侧 59px 占位避免按钮跳动（T-08） */
+  toggleDetached?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
@@ -18,10 +20,11 @@ export interface ReaderTabBarProps {
   onCloseAllTabs: () => void;
   onHidePanel: () => void;
   onScrollLeftChange: (scrollLeft: number) => void;
+  /** @deprecated T-01：右侧标签栏不再额外渲染文件/变更快捷钮，保留可选类型兼容 */
   onOpenListTab?: (kind: "files" | "changes") => void;
-  /** 可选打开新标签启动器（+ 按钮） */
+  /** 可选打开新标签启动器（+ 按钮，紧跟 tablist 之后） */
   onOpenLauncher?: () => void;
-  /** 可选右侧工具栏附加槽位（如 SideSessionMenu 关联会话入口） */
+  /** @deprecated T-01：关联会话菜单仅归属主会话页头，保留可选类型兼容 */
   headerExtra?: ReactNode;
 }
 
@@ -30,23 +33,21 @@ const WHEEL_LINE_PX = 16;
 export function getReaderTabIconName(kind: ReaderTabKind): IconName {
   switch (kind) {
     case "files":
-      return "folder";
+      return "file";
     case "changes":
-      return "gitBranch";
     case "diff":
-      return "edit";
+      return "fileChange";
     case "html-preview":
-      return "globe";
+      return "file";
     case "side":
     case "side-creation":
-      return "sidebar";
+      return "chat";
     case "subagent":
     case "subagents":
-      return "sparkles";
+      return "subagents";
     case "records":
-      return "clock";
     case "task":
-      return "terminal";
+      return "clock";
     case "launcher":
       return "plus";
     case "file":
@@ -54,6 +55,9 @@ export function getReaderTabIconName(kind: ReaderTabKind): IconName {
       return "file";
   }
 }
+
+// 用户确认方案 B（星轨彗星）：新状态图形（含执行中 Spinner）在 14px 标签槽内居中显示为 12px SVG；error 与 idle 保留 14px，unread 保留 6px 蓝点（对齐 6072e9be6:layout.css:435-437）。
+const COMPACT_SIDE_STATUS_ICON_STATES = new Set<ReaderSessionDisplayState>(["occupied", "waiting", "approval", "reply", "background", "scheduled"]);
 
 function getSideStatusIconName(state: ReaderSessionDisplayState): IconName {
   switch (state) {
@@ -65,15 +69,15 @@ function getSideStatusIconName(state: ReaderSessionDisplayState): IconName {
     case "waiting":
       return "quote";
     case "error":
-      return "alertTriangle";
+      return "errorCircle";
     case "background":
       return "terminal";
     case "scheduled":
       return "clock";
     case "active":
-      return "sparkles";
+      return "sessionActive";
     default:
-      return "sidebar";
+      return "chat";
   }
 }
 
@@ -81,9 +85,9 @@ function getTabTooltip(tab: ReaderTab): string {
   const sourceSuffix = tab.sourceThreadId ? ` [来源会话 ${tab.sourceThreadId}]` : tab.sourceProjectId ? ` [来源项目 ${tab.sourceProjectId}]` : "";
   switch (tab.kind) {
     case "files":
-      return `项目文件${sourceSuffix}`;
+      return `打开文件${sourceSuffix}`;
     case "changes":
-      return `Git 变更${sourceSuffix}`;
+      return `变更${sourceSuffix}`;
     case "diff": {
       const repoPrefix = tab.repository ? `[${tab.repository}] ` : "";
       const sectionText = tab.section ? ` (${tab.section})` : "";
@@ -115,16 +119,177 @@ function getTabTooltip(tab: ReaderTab): string {
   }
 }
 
+function renderTabLeadingIcon(tab: ReaderTab, isActive: boolean, sideState: ReaderSessionDisplayState): ReactNode {
+  // 用户要求普通文件与 HTML 预览标签与文件树同形同色；其余标签严格对应 6072e9be6 语义图标。
+  if (tab.kind === "file" || tab.kind === "html-preview") {
+    return <FileIcon path={tab.path || tab.title} tab />;
+  }
+  if (tab.kind === "side-creation") {
+    return (
+      <span
+        aria-hidden="true"
+        data-state="active"
+        className="workspace-reader-tab-icon spinner inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-accent-solid"
+      >
+        <Spinner size={12} data-icon="sessionActive" />
+      </span>
+    );
+  }
+  if (tab.kind === "side") {
+    return (
+      <span
+        aria-hidden="true"
+        data-state={sideState}
+        className={cn(
+          "workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center",
+          sideState === "active" && "spinner text-accent-solid",
+          sideState === "unread" && "unread",
+          sideState === "error" && "text-danger-text",
+          (sideState === "occupied" || sideState === "approval" || sideState === "waiting") && "text-warning-text",
+          (sideState === "reply" || sideState === "background" || sideState === "scheduled") && "text-info",
+          sideState === "idle" && (isActive ? "text-fg" : "text-fg-secondary"),
+        )}
+      >
+        {sideState === "active" ? (
+          <Spinner size={12} data-icon="sessionActive" />
+        ) : sideState === "unread" ? (
+          <span className="block h-[6px] w-[6px] rounded-full bg-[#3076df]" />
+        ) : (
+          <Icon name={getSideStatusIconName(sideState)} size={COMPACT_SIDE_STATUS_ICON_STATES.has(sideState) ? 12 : 14} />
+        )}
+      </span>
+    );
+  }
+  if (tab.kind === "subagent") {
+    const isRunning = tab.subagentData?.status === "active";
+    if (isRunning) {
+      return (
+        <span aria-hidden="true" className="workspace-reader-tab-icon spinner inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-accent-solid">
+          <Spinner size={12} data-icon="sessionActive" />
+        </span>
+      );
+    }
+    const colorToken = tab.subagentData?.colorToken;
+    return (
+      <span
+        aria-hidden="true"
+        style={colorToken ? { color: colorToken } : undefined}
+        className="workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+      >
+        <Icon name="subagents" size={14} className={cn(!colorToken && (isActive ? "text-fg" : "text-fg-secondary"))} />
+      </span>
+    );
+  }
+  if (tab.kind === "task" && tab.taskDetailData?.status === "running") {
+    return (
+      <span aria-hidden="true" className="workspace-reader-tab-icon spinner inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-accent-solid">
+        <Spinner size={12} data-icon="sessionActive" />
+      </span>
+    );
+  }
+  return <Icon name={getReaderTabIconName(tab.kind)} size={14} className={cn("shrink-0", isActive ? "text-fg" : "text-fg-secondary")} />;
+}
+
 interface TabContextMenuState {
   open: boolean;
   tabId: string | null;
   point: ContextMenuPoint | null;
 }
 
+function ReaderTabItem({
+  tab,
+  index,
+  isActive,
+  onRegisterItem,
+  onRegisterButton,
+  onSelect,
+  onClose,
+  onKeyDown,
+  onContextMenu,
+}: {
+  readonly tab: ReaderTab;
+  readonly index: number;
+  readonly isActive: boolean;
+  readonly onRegisterItem: (tabId: string, node: HTMLDivElement | null) => void;
+  readonly onRegisterButton: (index: number, node: HTMLButtonElement | null) => void;
+  readonly onSelect: (tabId: string) => void;
+  readonly onClose: (tabId: string) => void;
+  readonly onKeyDown: (event: KeyboardEvent<HTMLButtonElement>, index: number, tabId: string) => void;
+  readonly onContextMenu: (event: MouseEvent<HTMLDivElement>, tabId: string, index: number) => void;
+}) {
+  const tooltip = getTabTooltip(tab);
+  const sideBadge = tab.kind === "side" && tab.sideSessionData ? resolveSideThreadStatusBadge(tab.sideSessionData) : null;
+  const sideState: ReaderSessionDisplayState = sideBadge?.state ?? "idle";
+  const displayTitle = tab.kind === "task" ? "任务详情" : tab.title;
+
+  return (
+    <div
+      ref={node => onRegisterItem(tab.id, node)}
+      data-reader-tab-id={tab.id}
+      data-reader-tab-kind={tab.kind}
+      data-active={isActive ? "true" : "false"}
+      data-state={tab.kind === "side" ? sideState : undefined}
+      onContextMenu={event => onContextMenu(event, tab.id, index)}
+      onMouseDown={event => {
+        // 用户要求 PC 中键点击关闭标签；按下时阻止浏览器自动滚屏，松开后复用正常关闭，不关闭服务端会话。
+        if (event.button === 1) event.preventDefault();
+      }}
+      onAuxClick={event => {
+        if (event.button === 1) {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose(tab.id);
+        }
+      }}
+      className={cn(
+        // 100px–220px 自适应胶囊，圆角 8px 8px 4px 4px，不设顶部蓝条/右竖线/非激活 hover 底色（T-02）
+        "workspace-reader-tab group relative mb-[3px] flex min-w-[100px] max-w-[220px] flex-[0_1_auto] items-center rounded-[8px_8px_4px_4px] border",
+        isActive ? "selected border-line bg-bg text-fg" : "border-transparent bg-transparent text-fg-secondary",
+      )}
+    >
+      <button
+        ref={node => onRegisterButton(index, node)}
+        type="button"
+        role="tab"
+        aria-selected={isActive}
+        aria-label={tooltip}
+        tabIndex={isActive ? 0 : -1}
+        title={tooltip}
+        onClick={() => onSelect(tab.id)}
+        onKeyDown={event => onKeyDown(event, index, tab.id)}
+        className="workspace-reader-tab-select elves-focus-ring flex h-8 min-w-0 max-w-[185px] flex-1 cursor-pointer items-center gap-[6px] border-0 bg-transparent pl-[10px] pr-[2px] text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-none text-inherit outline-none"
+      >
+        {renderTabLeadingIcon(tab, isActive, sideState)}
+        <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
+      </button>
+      {/* 用户要求关闭按钮保留 24×24 占位防标题抖动；桌面态默认 invisible（含激活态不常显），仅 hover/聚焦或无悬停触屏显现（T-03） */}
+      <button
+        type="button"
+        aria-label={`关闭标签：${displayTitle}`}
+        title={`关闭标签：${tooltip}`}
+        onClick={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose(tab.id);
+        }}
+        className={cn(
+          "workspace-reader-tab-close elves-focus-ring mr-[2px] inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent p-0 text-[16px] leading-none text-muted",
+          "invisible hover:text-fg group-hover:visible focus-visible:visible [@media(hover:none)]:visible",
+        )}
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+
 /**
- * 右侧多标签工作区头栏：
- * - 单标签宽度自适应 100px–220px，鼠标滚轮映射横向滚动（保留 Ctrl 缩放），按会话恢复横向滚动位置；
- * - 支持全 10 类标签图标与侧边会话活跃/未读点、中键关闭、键盘方向键 / Home / End / Delete 导航与 @elves/ui ContextMenu 右键批量关闭。
+ * 右侧多标签工作区 52px 头栏（对齐 T-01~T-06 / 6072e9be6:layout.css:402-502 & session-tools.js）：
+ * - 固定 52px 高，与主会话页头底边对齐，padding: 6px 24px 6px 6px，bg-side（自定义背景图下透明叠加 --side-tint）；
+ * - 顺序严格为：tablist → +（32×32，紧跟标签后）→ 唯一显隐开关（32×32，ms-auto 贴右 24px），无多余 files/changes/SideSessionMenu；
+ * - 单标签 100px–220px、8px 8px 4px 4px 圆角，激活态全框线+bg-bg（无顶部蓝条、无竖线、无非激活 hover 底色）；
+ * - 关闭钮 × 桌面态默认 invisible（含激活态也不常显），仅 hover / focus-visible / 无悬停设备显现；
+ * - 右键菜单 112px 紧凑宽度、严格 4 项语义图标（无「关闭当前」、全部关闭非红字+顶分隔线），支持 ContextMenu / Shift+F10。
  */
 export function ReaderTabBar({
   scopeKey,
@@ -133,6 +298,7 @@ export function ReaderTabBar({
   tabBarScrollLeft,
   isDesktopClient = false,
   isAndroidContainer = false,
+  toggleDetached = false,
   onSelectTab,
   onCloseTab,
   onCloseOtherTabs,
@@ -141,11 +307,10 @@ export function ReaderTabBar({
   onCloseAllTabs,
   onHidePanel,
   onScrollLeftChange,
-  onOpenListTab,
   onOpenLauncher,
-  headerExtra,
 }: ReaderTabBarProps) {
   const tablistRef = useRef<HTMLDivElement | null>(null);
+  const tabItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const contextTriggerIdxRef = useRef<number>(-1);
   const [contextMenu, setContextMenu] = useState<TabContextMenuState>({
@@ -163,11 +328,23 @@ export function ReaderTabBar({
     }
   }, [scopeKey, tabBarScrollLeft]);
 
+  // 活动标签变更时平滑滚动至视口可见（对齐 T-06）
+  useEffect(() => {
+    if (!activeTabId) return;
+    const item = tabItemRefs.current.get(activeTabId);
+    if (item && typeof item.scrollIntoView === "function") {
+      try {
+        item.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } catch {}
+    }
+  }, [activeTabId, scopeKey]);
+
   // 切换会话时自动收起可能打开的标签右键菜单
   useEffect(() => {
     setContextMenu(prev => (prev.open ? { open: false, tabId: null, point: null } : prev));
   }, [scopeKey]);
 
+  // 用户要求标签右键菜单严格 4 项（无“关闭当前”），全部关闭使用正常文本色+顶分隔线（T-05）
   const contextMenuItems = useMemo<ReadonlyArray<ContextMenuItem>>(() => {
     if (!contextMenu.tabId) return [];
     const targetIdx = tabs.findIndex(tab => tab.id === contextMenu.tabId);
@@ -179,38 +356,35 @@ export function ReaderTabBar({
 
     return [
       {
-        id: "close-current",
-        label: "关闭当前",
-        icon: <Icon name="close" size={14} />,
-        onSelect: () => onCloseTab(targetId),
-      },
-      {
         id: "close-others",
-        label: "关闭其他",
+        label: "关闭其他标签页",
+        icon: <Icon name="closeOthers" size={14} />,
         disabled: !hasOthers,
         onSelect: () => onCloseOtherTabs(targetId),
       },
       {
         id: "close-left",
         label: "关闭左侧标签页",
+        icon: <Icon name="closeLeft" size={14} />,
         disabled: !hasLeft || !onCloseTabsToLeft,
         onSelect: () => onCloseTabsToLeft?.(targetId),
       },
       {
         id: "close-right",
-        label: "关闭右侧",
+        label: "关闭右侧标签页",
+        icon: <Icon name="closeRight" size={14} />,
         disabled: !hasRight,
         onSelect: () => onCloseTabsToRight(targetId),
       },
       {
         id: "close-all",
-        label: "关闭全部",
+        label: "关闭全部标签页",
+        icon: <Icon name="closeCircle" size={14} />,
         separatorBefore: true,
-        danger: true,
         onSelect: () => onCloseAllTabs(),
       },
     ];
-  }, [contextMenu.tabId, tabs, onCloseTab, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs]);
+  }, [contextMenu.tabId, tabs, onCloseOtherTabs, onCloseTabsToLeft, onCloseTabsToRight, onCloseAllTabs]);
 
   const handleTablistWheel = (event: WheelEvent<HTMLDivElement>) => {
     // 用户要求标签栏滚轮横向浏览：保留触控板主滚动方向，普通竖向滚轮映射到横向。
@@ -232,8 +406,25 @@ export function ReaderTabBar({
     onScrollLeftChange(nextScrollLeft);
   };
 
+  const openContextMenuAtElement = (element: HTMLElement, tabId: string, index: number, clientPoint?: { x: number; y: number }) => {
+    contextTriggerIdxRef.current = index;
+    const rect = element.getBoundingClientRect();
+    setContextMenu({
+      open: true,
+      tabId,
+      point: clientPoint ?? { x: Math.round(rect.left + 12), y: Math.round(rect.bottom + 4) },
+    });
+  };
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number, tabId: string) => {
     if (tabs.length === 0) return;
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      event.stopPropagation();
+      openContextMenuAtElement(event.currentTarget, tabId, index);
+      return;
+    }
+
     let nextIdx = -1;
     if (event.key === "ArrowRight") {
       nextIdx = (index + 1) % tabs.length;
@@ -265,177 +456,78 @@ export function ReaderTabBar({
   const handleTabContextMenu = (event: MouseEvent<HTMLDivElement>, tabId: string, index: number) => {
     event.preventDefault();
     event.stopPropagation();
-    contextTriggerIdxRef.current = index;
     const isKeyboard = event.clientX === 0 && event.clientY === 0;
-    const rect = event.currentTarget.getBoundingClientRect();
-    setContextMenu({
-      open: true,
-      tabId,
-      point: isKeyboard ? { x: Math.round(rect.left + 12), y: Math.round(rect.bottom + 4) } : { x: event.clientX, y: event.clientY },
-    });
+    openContextMenuAtElement(event.currentTarget, tabId, index, isKeyboard ? undefined : { x: event.clientX, y: event.clientY });
   };
 
   return (
-    <div className="flex h-10 shrink-0 items-stretch border-b border-line bg-side select-none">
+    <header
+      className={cn(
+        // 52px 与主会话页头底边对齐；两处右内边距均为 24px、按钮 32px，确保右上角显隐开关坐标完全固定。
+        "workspace-reader-toolbar flex min-h-[52px] min-w-0 shrink-0 items-center gap-[3px] border-b border-line bg-side pt-[6px] pr-[24px] pb-[6px] pl-[6px] select-none",
+        toggleDetached && "workspace-reader-toolbar-toggle-detached",
+      )}
+    >
       <div
         ref={tablistRef}
         role="tablist"
         aria-label="工作区阅读标签栏"
         onWheel={handleTablistWheel}
         onScroll={event => onScrollLeftChange(event.currentTarget.scrollLeft)}
-        className="flex min-w-0 flex-1 items-stretch overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="workspace-reader-tabs flex min-w-0 flex-[0_1_auto] items-center gap-[3px] overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {tabs.map((tab, index) => {
-          const isActive = tab.id === activeTabId;
-          const iconName = getReaderTabIconName(tab.kind);
-          const tooltip = getTabTooltip(tab);
-          const sideBadge = tab.kind === "side" && tab.sideSessionData ? resolveSideThreadStatusBadge(tab.sideSessionData) : null;
-          const sideState: ReaderSessionDisplayState = sideBadge?.state ?? "idle";
-          const displayTitle = tab.kind === "task" ? "任务详情" : tab.title;
-
-          return (
-            <div
-              key={tab.id}
-              data-reader-tab-id={tab.id}
-              data-reader-tab-kind={tab.kind}
-              data-active={isActive ? "true" : "false"}
-              data-state={tab.kind === "side" ? sideState : undefined}
-              onContextMenu={event => handleTabContextMenu(event, tab.id, index)}
-              onMouseDown={event => {
-                // 用户要求 PC 中键点击关闭标签；按下时阻止浏览器自动滚屏，松开后复用正常关闭，不关闭服务端会话。
-                if (event.button === 1) {
-                  event.preventDefault();
-                }
-              }}
-              onAuxClick={event => {
-                if (event.button === 1) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onCloseTab(tab.id);
-                }
-              }}
-              className={cn(
-                // 标签宽度受 100px–220px 约束，不设 hover 底色以贴合产品规范，关闭按钮保留占位防标题跳动
-                "workspace-reader-tab group relative flex min-w-[100px] max-w-[220px] shrink-0 items-center border-r border-line",
-                isActive ? "bg-bg text-fg" : "bg-transparent text-muted",
-              )}
-            >
-              {isActive ? <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-accent-solid" /> : null}
-              <button
-                ref={node => {
-                  tabButtonRefs.current[index] = node;
-                }}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                aria-label={tooltip}
-                tabIndex={isActive ? 0 : -1}
-                title={tooltip}
-                onClick={() => onSelectTab(tab.id)}
-                onKeyDown={event => handleTabKeyDown(event, index, tab.id)}
-                className={cn(
-                  "elves-focus-ring flex h-full min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent pl-2.5 pr-1 text-left",
-                  "text-[12px] font-medium leading-none text-inherit cursor-pointer outline-none",
-                )}
-              >
-                {/* 用户要求普通文件标签与文件树同形同色；文件导航、变更、任务与会话状态仍使用各自图标。 */}
-                {tab.kind === "file" ? (
-                  <FileIcon path={tab.path || tab.title} tab />
-                ) : tab.kind === "side" ? (
-                  <span
-                    aria-hidden="true"
-                    data-state={sideState}
-                    className={cn(
-                      "workspace-reader-tab-icon inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center",
-                      sideState === "active" && "spinner text-accent-solid",
-                      sideState === "unread" && "unread",
-                      sideState === "error" && "text-danger-text",
-                      (sideState === "occupied" || sideState === "approval" || sideState === "waiting") && "text-warning-text",
-                      (sideState === "reply" || sideState === "background" || sideState === "scheduled") && "text-info",
-                      sideState === "idle" && (isActive ? "text-fg" : "text-muted"),
-                    )}
-                  >
-                    {sideState === "active" ? (
-                      <Spinner size={12} />
-                    ) : sideState === "unread" ? (
-                      <span className="block h-[6px] w-[6px] rounded-full bg-[#3076df]" />
-                    ) : (
-                      <Icon name={getSideStatusIconName(sideState)} size={14} />
-                    )}
-                  </span>
-                ) : (
-                  <Icon name={iconName} size={14} className={cn(isActive ? "text-fg" : "text-muted")} />
-                )}
-                <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`关闭标签：${displayTitle}`}
-                title={`关闭标签：${tooltip}`}
-                onClick={event => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onCloseTab(tab.id);
-                }}
-                className={cn(
-                  "elves-focus-ring mr-1 inline-grid h-6 w-6 shrink-0 place-items-center rounded-[5px] border-0 bg-transparent text-muted",
-                  "cursor-pointer transition-opacity duration-150 hover:bg-hover hover:text-fg",
-                  isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100",
-                )}
-              >
-                <Icon name="close" size={12} />
-              </button>
-            </div>
-          );
-        })}
+        {tabs.map((tab, index) => (
+          <ReaderTabItem
+            key={tab.id}
+            tab={tab}
+            index={index}
+            isActive={tab.id === activeTabId}
+            onRegisterItem={(id, node) => {
+              if (node) tabItemRefs.current.set(id, node);
+              else tabItemRefs.current.delete(id);
+            }}
+            onRegisterButton={(idx, node) => {
+              tabButtonRefs.current[idx] = node;
+            }}
+            onSelect={onSelectTab}
+            onClose={onCloseTab}
+            onKeyDown={handleTabKeyDown}
+            onContextMenu={handleTabContextMenu}
+          />
+        ))}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 border-l border-line px-1.5">
-        {/* 用户要求加号只新开工具选择页；与最右侧的显隐开关分开，不直接创建会话或终端。 */}
-        {onOpenLauncher ? (
-          <Button variant="ghost" size="sm" iconOnly aria-label="打开新标签页" title="新标签页" onClick={onOpenLauncher} className="h-7 w-7 min-h-7 min-w-7">
-            <Icon name="plus" size={14} />
-          </Button>
-        ) : null}
-        {onOpenListTab ? (
-          <>
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label="打开文件列表"
-              title="文件列表"
-              onClick={() => onOpenListTab("files")}
-              className="h-7 w-7 min-h-7 min-w-7"
-            >
-              <Icon name="folder" size={14} />
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label="打开变更列表"
-              title="变更列表"
-              onClick={() => onOpenListTab("changes")}
-              className="h-7 w-7 min-h-7 min-w-7"
-            >
-              <Icon name="gitBranch" size={14} />
-            </Button>
-          </>
-        ) : null}
-        {headerExtra}
-        {/* 用户要求开关固定在窗口右上角：展开时移到标签栏最右侧，收起时回到会话菜单右侧，避免被主栏与侧栏夹在中间。
-            两处右内边距均为 24px，按钮均为 32px；需与样式表的标签栏和会话页头同步保持坐标。
-            若当前仍在 220ms 入场推栏中，保持开关托管避免提前搬移踢焦。 */}
-        <Button variant="ghost" size="sm" iconOnly aria-label="隐藏标签页" title="隐藏标签页" onClick={onHidePanel} className="h-7 w-7 min-h-7 min-w-7">
-          <Icon name="panelRight" size={15} />
-        </Button>
-      </div>
+      {/* 用户要求加号紧跟最后一个标签页后，只新开工具选择页，与最右侧的显隐开关分开（T-01 / T-06） */}
+      {onOpenLauncher ? (
+        <button
+          type="button"
+          aria-label="打开新标签页"
+          title="新标签页"
+          onClick={onOpenLauncher}
+          className="workspace-reader-new-tab elves-focus-ring mb-[3px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+        >
+          <Icon name="plus" size={16} />
+        </button>
+      ) : null}
+
+      {/* 用户要求显隐开关固定在窗口右上角（32×32，距右缘 24px），与主会话页头完全重合；入场过渡托管期间隐藏并由 padding-right: 59px 占位 */}
+      {!toggleDetached ? (
+        <button
+          type="button"
+          aria-label="隐藏标签页"
+          title="隐藏标签页"
+          onClick={onHidePanel}
+          className="workspace-reader-toggle elves-focus-ring ms-auto mb-[3px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+        >
+          <Icon name="readerToggleExpanded" size={18} />
+        </button>
+      ) : null}
 
       <ContextMenu
         items={contextMenuItems}
         open={contextMenu.open}
         anchorPoint={contextMenu.point}
+        minWidth={112}
         onOpenChange={open => {
           if (!open) {
             setContextMenu({ open: false, tabId: null, point: null });
@@ -449,6 +541,6 @@ export function ReaderTabBar({
         isAndroidContainer={isAndroidContainer}
         ariaLabel="标签页操作菜单"
       />
-    </div>
+    </header>
   );
 }

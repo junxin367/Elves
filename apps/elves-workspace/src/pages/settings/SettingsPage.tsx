@@ -93,15 +93,17 @@ function SettingsOuterHeader({
   apiSubpageHeader: InstanceApiSubpageHeaderInfo | null;
   onCloseApiSubpage: () => void;
 }) {
+  // 用户要求设置页主标题沿用线上基线 1.65rem（手机 1.4rem），标题下距按“无描述 36px/32px、有描述 4px+14px”精确对齐垂直槽位。
+  const panelTitleClass = "m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]";
   if (currentPage === "instances" && apiSubpageHeader) {
     // 用户要求按方案 B：从会话实例进入 API 设置子页时原地切为「API 设置」主标题与实例标识，隐藏原说明文字。
     return (
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-3" data-testid="settings-instances-api-header">
+      <header className="mb-9 flex flex-wrap items-center justify-between gap-3 max-[760px]:mb-8" data-testid="settings-instances-api-header">
         <div className="flex min-w-0 items-center gap-2">
           <Button variant="ghost" size="sm" iconOnly aria-label="返回会话实例" onClick={onCloseApiSubpage}>
             <Icon name="chevronLeft" size={16} />
           </Button>
-          <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">API 设置</h2>
+          <h2 className={panelTitleClass}>API 设置</h2>
         </div>
         <span className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line bg-side px-2.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg-secondary">
           <InstanceBrandIcon backend={apiSubpageHeader.backend} size={14} />
@@ -112,16 +114,23 @@ function SettingsOuterHeader({
   }
   if (currentPage === "instances" || currentPage === "naming") {
     return (
-      <header className="mb-5 flex flex-col gap-1">
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">{currentPage === "instances" ? "会话实例" : "会话命名"}</h2>
-        {navItem?.description ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-muted">{navItem.description}</p> : null}
+      <header className={cn("flex flex-col", navItem?.description ? "mb-3.5 max-[760px]:mb-2.5" : "mb-9 max-[760px]:mb-8")}>
+        <h2 className={panelTitleClass}>{currentPage === "instances" ? "会话实例" : "会话命名"}</h2>
+        {navItem?.description ? <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">{navItem.description}</p> : null}
       </header>
     );
   }
-  if (currentPage === "permissions" || currentPage === "instructions") {
+  if (currentPage === "permissions") {
     return (
-      <header className={currentPage === "permissions" ? "mb-4 flex flex-col gap-1" : "mb-5 flex flex-col gap-1"}>
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">{currentPage === "permissions" ? "权限" : "自定义指令"}</h2>
+      <header className="flex flex-col">
+        <h2 className={panelTitleClass}>权限</h2>
+      </header>
+    );
+  }
+  if (currentPage === "instructions") {
+    return (
+      <header className="mb-9 flex flex-col max-[760px]:mb-8">
+        <h2 className={panelTitleClass}>自定义指令</h2>
       </header>
     );
   }
@@ -439,12 +448,13 @@ export function SettingsPage({
 
   return (
     <TooltipProvider delay={300}>
+      {/* 用户要求：桌面端与手机端统一采用左侧竖排导航 + 右侧内容双栏布局，手机端不改为顶部横滑 Tab。 */}
       <div
         ref={rootRef}
         data-testid="settings-page"
         data-workspace-surface="page"
         data-from-login={fromLogin ? "true" : undefined}
-        className={cn("flex h-full min-h-0 w-full overflow-hidden bg-bg text-fg max-[760px]:flex-col", className)}
+        className={cn("flex h-full min-h-0 w-full overflow-hidden bg-bg text-fg", className)}
       >
         <SettingsNavSidebar
           groups={visibleGroups}
@@ -460,9 +470,16 @@ export function SettingsPage({
         <div
           ref={contentScrollRef}
           data-testid="settings-content-scroll"
-          className="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 py-7 max-[760px]:px-4 max-[760px]:py-5"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pt-8 pb-10 max-[760px]:py-5"
         >
-          <div className="mx-auto flex w-full max-w-[1000px] flex-col">
+          {/* 用户要求：右侧设置页内容按 1000px 上限相对整窗视觉居中（受 222px 左侧导航偏移补偿），自定义指令页撑满可视剩余高度。 */}
+          <div
+            className={cn(
+              "flex w-[calc(100%-56px)] max-w-[1000px] flex-col ms-[max(28px,calc(50vw-var(--main-nav-width,0px)-222px-min(500px,max(0px,(100%-56px)/2))))]",
+              "max-[760px]:mx-4 max-[760px]:w-auto max-[760px]:max-w-none",
+              currentPage === "instructions" && "min-h-full flex-1",
+            )}
+          >
             <SettingsOuterHeader
               currentPage={currentPage}
               navItem={currentNavItem}

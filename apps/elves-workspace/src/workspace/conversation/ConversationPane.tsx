@@ -1,12 +1,26 @@
-import { ContextMenu, type ContextMenuItem, Icon, Spinner, StateBlock, StateStage, cn } from "@elves/ui";
-import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
-import { MarkdownView, type MermaidBlockRenderProps } from "../../engines/markdown";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, cn, showToast } from "@elves/ui";
+import { type MouseEvent, useCallback, useMemo, useRef, useState } from "react";
+import { type CopyImageResult, MarkdownView, type RemoteImageAssetLike, type RemoteVideoAssetLike } from "../../engines/markdown";
 import { VirtualizedTranscript } from "../../engines/virtual";
-import { ActivityGroup } from "./ActivityGroup";
 import { ConversationDockStage } from "./ConversationDockStage";
-import { type MessageRowProps, MessageVersionPager, QuestionRepliesContent, UserInlineSkillsStrip, renderSpecialRoleRow } from "./ConversationMessageRow";
-import { PreservedReceiptsFooter, SubagentMetaHeader, useConversationDockController, useConversationPaneInteractions } from "./ConversationPaneHelpers";
 import {
+  MessageRowContentLayers,
+  type MessageRowProps,
+  MessageVersionPager,
+  QuestionRepliesContent,
+  UserInlineSkillsStrip,
+  buildMessageRowProps,
+  renderSpecialRoleRow,
+} from "./ConversationMessageRow";
+import {
+  ConversationDefaultEmptyState,
+  PreservedReceiptsFooter,
+  SubagentMetaHeader,
+  useConversationDockController,
+  useConversationPaneInteractions,
+} from "./ConversationPaneHelpers";
+import {
+  type ConversationPaneIdentity,
   type TopQuoteCard,
   type TranscriptItem,
   collapseTranscriptRetryErrorItems,
@@ -15,23 +29,25 @@ import {
 } from "./conversationModel";
 import type { ConversationPaneProps, MessageQuoteSelectionPayload } from "./conversationPaneTypes";
 import { GoalBannerCard } from "./GoalBannerCard";
-import { MediaLightbox, MessageMediaStrip } from "./MediaLightbox";
-import { MessageEditInline } from "./MessageEditInline";
-import { EditedFilesSummaryCard } from "./MessageItemViews";
+import { MediaLightbox, VideoLightbox } from "./MediaLightbox";
 import type { PromptSubmitPayload } from "./PromptComposer";
 import { QuoteSelectionToolbar } from "./QuoteSelectionToolbar";
 import {
   type ExtendedTranscriptItem,
-  MessageActionBar,
-  UserFileAttachmentsStrip,
   collectUserFileCapsules,
+  evaluateMessageContextMenuEvent,
   readSelectionWithinNode,
+  resolveMarkdownVideoTarget,
   resolveQuoteIconMeta,
   resolveStaticQuoteDisplayText,
 } from "./UserMessageLayers";
 import { UserMessageNavRail } from "./UserMessageNavRail";
 
 export type { ConversationPaneProps, MessageQuoteSelectionPayload } from "./conversationPaneTypes";
+
+const DEFAULT_COPY_IMAGE_STATUS = (res: CopyImageResult) => {
+  showToast(res.message, { variant: res.ok ? "default" : "danger" });
+};
 
 /**
  * 用户消息第 3 层：静态引用胶囊条（.message-quotes-bar，对齐 quotes/render.js:2,23 & conversation.css:1674）：
@@ -96,38 +112,41 @@ function StaticUserQuotesBar({
   );
 }
 
-function MessageTextBubble({
-  item,
-  isUser,
-  onOpenFileLink,
-  onCopyCode,
-  renderMermaidBlock,
-  onSwitchMessageEditVersion,
-}: {
-  readonly item: ExtendedTranscriptItem;
-  readonly isUser: boolean;
-  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
-  readonly onCopyCode?: (code: string, language: string) => void;
-  readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
-  readonly onSwitchMessageEditVersion?: (item: TranscriptItem, versionIndex: number) => void;
-}) {
+function MessageTextBubble({ rowProps, isUser }: { readonly rowProps: MessageRowProps; readonly isUser: boolean }) {
+  const { item } = rowProps;
   const questionReplies = item.questionReplies ?? [];
   const hasVisibleBody =
     item.text.trim().length > 0 || questionReplies.length > 0 || (isUser && ((item.skills?.length ?? 0) > 0 || (item.inlineQuotes?.length ?? 0) > 0));
+  const remoteImages = item.remoteImages as readonly RemoteImageAssetLike[] | undefined;
+  const remoteVideos = item.remoteVideos as readonly RemoteVideoAssetLike[] | undefined;
 
   // 用户拍板 OPT-011（items.js:126,144）：空正文仅引用或仅附件时不产生空 .user-bubble 外框
   if (isUser && !hasVisibleBody) return null;
 
+  const handleBubbleClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!(event.target instanceof Element)) return;
+    const previewBtn = event.target.closest("button.message-video-preview");
+    if (!(previewBtn instanceof HTMLElement)) return;
+    const videoTarget = resolveMarkdownVideoTarget(previewBtn, remoteVideos);
+    if (!videoTarget) return;
+    event.preventDefault();
+    rowProps.onPreviewVideo(videoTarget);
+  };
+
   return (
     <div
       data-role={isUser ? "user-bubble" : "assistant-body"}
+      onClick={handleBubbleClick}
       className={cn(
-        "min-w-0 max-w-full text-[length:var(--font-size,14px)] leading-[1.6] text-fg select-text",
-        isUser ? "user-bubble max-w-[85%] rounded-[14px] border border-line bg-composer px-3.5 py-2.5" : "markdown w-full",
+        "min-w-0 max-w-full text-[length:var(--font-size,14px)] text-fg select-text",
+        // 用户要求（6072e9be6:conversation.css:15,842）：用户消息气泡无边框，使用主题 --user-message-bg / --user-message-text、18px 圆角、12px 18px 内边距
+        isUser
+          ? "user-bubble max-w-[85%] rounded-[18px] bg-[var(--user-message-bg)] px-[18px] py-[12px] leading-[1.625] text-[color:var(--user-message-text)]"
+          : "markdown w-full leading-[1.6]",
       )}
     >
       {/* 用户要求（user-content.js:212 & conversation.css:31）：无底框行内 Skill 标签统一到三端用户气泡；有效路径支持点击打开 SKILL.md */}
-      {isUser ? <UserInlineSkillsStrip item={item} onOpenFileLink={onOpenFileLink} /> : null}
+      {isUser ? <UserInlineSkillsStrip item={item} onOpenFileLink={rowProps.onOpenFileLink} /> : null}
 
       {/* 用户要求（question-reply.js:9）：经远程会话发出的提问回复以独立用户气泡可见，未作答题目显示“未回答” */}
       <QuestionRepliesContent questionReplies={questionReplies} />
@@ -139,33 +158,167 @@ function MessageTextBubble({
           streaming={item.streaming === true}
           userMessage={isUser}
           inlineQuotes={item.inlineQuotes}
-          onOpenFileLink={onOpenFileLink}
-          onCopyCode={onCopyCode}
-          renderMermaidBlock={renderMermaidBlock}
+          remoteImages={remoteImages}
+          remoteVideos={remoteVideos}
+          onPreviewMedia={rowProps.onPreviewMarkdownMedia}
+          onCopyImageStatus={rowProps.onCopyImageStatus ?? DEFAULT_COPY_IMAGE_STATUS}
+          onOpenFileLink={rowProps.onOpenFileLink}
+          onOpenBrowser={rowProps.onOpenBrowser}
+          getFileMenuOptions={rowProps.getFileMenuOptions}
+          openFileContextMenu={rowProps.openFileContextMenu}
+          prefetchFileContextMenu={rowProps.prefetchFileContextMenu}
+          onCopyCode={rowProps.onCopyCode}
+          renderMermaidBlock={rowProps.renderMermaidBlock}
         />
       ) : null}
 
-      {isUser ? <MessageVersionPager item={item} onSwitchMessageEditVersion={onSwitchMessageEditVersion} /> : null}
+      {isUser ? <MessageVersionPager item={item} onSwitchMessageEditVersion={rowProps.onSwitchMessageEditVersion} /> : null}
     </div>
   );
 }
 
-function MessageRow(props: MessageRowProps) {
-  const { item, isLastItem, pane, isRunning, pausedForApproval, isDesktopClient, isAndroidContainer, isHighlighted, isEditing, editingSubmitting } = props;
-  const rowRef = useRef<HTMLDivElement | null>(null);
+interface ControlledMenuState {
+  readonly open: boolean;
+  readonly point: ContextMenuPoint;
+  readonly items: readonly ContextMenuItem[];
+  readonly ariaLabel: string;
+  readonly minWidth?: number;
+}
+
+/**
+ * 构建并驱动消息行受控右键菜单（对齐 S6 正文右键 & I-04）：
+ * 1) 右键点击图片、视频、Mermaid、本地文件链接或子菜单已处理事件时绝不劫持拦截；
+ * 2) 当消息内存在非空正文选区时弹出旧版选区右键菜单（引用到输入框 + 复制 Ctrl+C），不得被外层覆写成「复制全文 / 分支到新聊天」；
+ * 3) 仅无选区且非媒体/文件链接处弹出消息级右键菜单。
+ */
+function useMessageRowContextMenu({
+  rowRef,
+  item,
+  pane,
+  hasCopyableText,
+  canEditThisUserMessage,
+  canForkThisTurn,
+  onCopyFullText,
+  onEditAndResend,
+  onForkAction,
+  onQuoteMessage,
+}: {
+  readonly rowRef: React.RefObject<HTMLDivElement | null>;
+  readonly item: ExtendedTranscriptItem;
+  readonly pane: ConversationPaneIdentity;
+  readonly hasCopyableText: boolean;
+  readonly canEditThisUserMessage: boolean;
+  readonly canForkThisTurn: boolean;
+  readonly onCopyFullText: () => void;
+  readonly onEditAndResend?: (item: TranscriptItem) => void;
+  readonly onForkAction: () => void;
+  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
+}) {
   const capturedSelectionRef = useRef("");
+  const [menuState, setMenuState] = useState<ControlledMenuState>({
+    open: false,
+    point: { x: 0, y: 0 },
+    items: [],
+    ariaLabel: "消息操作菜单",
+  });
+
+  const handleQuoteSelection = useCallback(() => {
+    const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || item.text || "";
+    if (!selected.trim()) return;
+    onQuoteMessage?.({ message: item, selectedText: selected.trim() });
+  }, [item, onQuoteMessage, rowRef]);
+
+  const messageMenuItems = useMemo<ContextMenuItem[]>(() => {
+    const entries: ContextMenuItem[] = [
+      {
+        id: "copy-full",
+        label: "复制全文",
+        icon: <Icon name="copy" size={14} />,
+        disabled: !hasCopyableText,
+        onSelect: onCopyFullText,
+      },
+    ];
+    if (pane.capabilities.canQuote && onQuoteMessage) {
+      entries.push({
+        id: "quote-selection",
+        label: "引用所选内容",
+        icon: <Icon name="info" size={14} />,
+        disabled: !item.text,
+        onSelect: handleQuoteSelection,
+      });
+    }
+    if (canEditThisUserMessage && onEditAndResend) {
+      entries.push({
+        id: "edit-resend",
+        label: "编辑并从此处重发",
+        icon: <Icon name="edit" size={14} />,
+        separatorBefore: true,
+        onSelect: () => onEditAndResend(item),
+      });
+    }
+    if (canForkThisTurn && item.turnId) {
+      entries.push({
+        id: "fork-turn",
+        label: "分支到新聊天",
+        icon: <Icon name="gitBranch" size={14} />,
+        separatorBefore: !(canEditThisUserMessage && onEditAndResend),
+        onSelect: onForkAction,
+      });
+    }
+    return entries;
+  }, [
+    canEditThisUserMessage,
+    canForkThisTurn,
+    handleQuoteSelection,
+    hasCopyableText,
+    item,
+    onCopyFullText,
+    onEditAndResend,
+    onForkAction,
+    onQuoteMessage,
+    pane.capabilities.canQuote,
+  ]);
+
+  const handleArticleContextMenu = useCallback(
+    (event: MouseEvent<HTMLElement>) => {
+      const evaluated = evaluateMessageContextMenuEvent({
+        event,
+        container: rowRef.current,
+        item,
+        threadId: pane.threadId,
+        canQuote: pane.capabilities.canQuote,
+        onQuoteMessage,
+        messageMenuItems,
+      });
+      if (!evaluated) return;
+      capturedSelectionRef.current = evaluated.selectedText;
+      setMenuState({
+        open: true,
+        point: evaluated.point,
+        items: evaluated.items,
+        ariaLabel: evaluated.ariaLabel,
+        minWidth: evaluated.minWidth,
+      });
+    },
+    [item, messageMenuItems, onQuoteMessage, pane.capabilities.canQuote, pane.threadId, rowRef],
+  );
+
+  const handleMenuOpenChange = useCallback((nextOpen: boolean) => {
+    setMenuState(prev => ({ ...prev, open: nextOpen }));
+  }, []);
+
+  return { menuState, handleArticleContextMenu, handleMenuOpenChange };
+}
+
+function MessageRow(props: MessageRowProps) {
+  const { item, pane, isDesktopClient, isAndroidContainer, isHighlighted, isEditing } = props;
+  const rowRef = useRef<HTMLDivElement | null>(null);
 
   const handleCopyFullText = useCallback(() => {
     const content = item.text || item.errorMessage || item.errorPayload?.message || "";
     if (!content) return;
     if (props.onCopyMessageText) props.onCopyMessageText(content, item);
     else if (typeof globalThis.navigator?.clipboard?.writeText === "function") void globalThis.navigator.clipboard.writeText(content);
-  }, [item, props]);
-
-  const handleQuoteSelection = useCallback(() => {
-    const selected = capturedSelectionRef.current || readSelectionWithinNode(rowRef.current) || item.text || "";
-    if (!selected.trim()) return;
-    props.onQuoteMessage?.({ message: item, selectedText: selected.trim() });
   }, [item, props]);
 
   const isUser = item.role === "user";
@@ -195,166 +348,67 @@ function MessageRow(props: MessageRowProps) {
   }, [canForkThisTurn, item, pane.backend, props]);
 
   const userFileCapsules = useMemo(() => (isUser ? collectUserFileCapsules(item) : []), [isUser, item]);
-
-  const contextMenuItems = useMemo<ContextMenuItem[]>(() => {
-    const entries: ContextMenuItem[] = [
-      {
-        id: "copy-full",
-        label: "复制全文",
-        icon: <Icon name="copy" size={14} />,
-        disabled: !hasCopyableText,
-        onSelect: handleCopyFullText,
-      },
-    ];
-    if (pane.capabilities.canQuote && props.onQuoteMessage) {
-      entries.push({
-        id: "quote-selection",
-        label: "引用所选内容",
-        icon: <Icon name="info" size={14} />,
-        disabled: !item.text,
-        onSelect: handleQuoteSelection,
-      });
-    }
-    if (canEditThisUserMessage && props.onEditAndResend) {
-      entries.push({
-        id: "edit-resend",
-        label: "编辑并从此处重发",
-        icon: <Icon name="edit" size={14} />,
-        separatorBefore: true,
-        onSelect: () => props.onEditAndResend?.(item),
-      });
-    }
-    if (canForkThisTurn && item.turnId && props.onForkTurn) {
-      entries.push({
-        id: "fork-turn",
-        label: "分支到新聊天",
-        icon: <Icon name="gitBranch" size={14} />,
-        separatorBefore: !(canEditThisUserMessage && props.onEditAndResend),
-        onSelect: handleForkAction,
-      });
-    }
-    return entries;
-  }, [
+  const { menuState, handleArticleContextMenu, handleMenuOpenChange } = useMessageRowContextMenu({
+    rowRef,
+    item,
+    pane,
+    hasCopyableText,
     canEditThisUserMessage,
     canForkThisTurn,
-    handleCopyFullText,
-    handleForkAction,
-    handleQuoteSelection,
-    hasCopyableText,
-    item,
-    pane.capabilities.canQuote,
-    props,
-  ]);
+    onCopyFullText: handleCopyFullText,
+    onEditAndResend: props.onEditAndResend,
+    onForkAction: handleForkAction,
+    onQuoteMessage: props.onQuoteMessage,
+  });
 
   const specialRow = renderSpecialRoleRow(props);
   if (specialRow) return specialRow;
 
-  const hasMediaLayer = isUser && (item.media?.length ?? 0) > 0;
-  const hasFileLayer = isUser && userFileCapsules.length > 0;
   const hasQuotesLayer = isUser && !isEditing && (item.quotes?.length ?? 0) > 0;
 
   return (
     <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-2">
-      <ContextMenu items={contextMenuItems} isDesktopClient={isDesktopClient} isAndroidContainer={isAndroidContainer} ariaLabel="消息操作菜单">
-        {/* 用户要求（items.js:59 & conversation.css:846,1674）：已发送用户消息严格采用「1. 图片/视频 → 2. 文件胶囊 → 3. 静态引用条 → 4. 正文气泡」四层独立兄弟结构 */}
-        <article
-          ref={rowRef}
-          data-message-id={item.id}
-          data-native-id={item.nativeId ?? undefined}
-          data-turn-id={item.turnId ?? undefined}
-          data-message-role={item.role}
-          data-pending-steering={isPendingSteering ? "true" : undefined}
-          data-highlighted={isHighlighted ? "true" : "false"}
-          onContextMenu={() => {
-            capturedSelectionRef.current = readSelectionWithinNode(rowRef.current);
-          }}
-          className={cn(
-            "message group/msg flex w-full min-w-0 flex-col gap-1.5 rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
-            isUser ? "user-message items-end" : "agent-message items-start",
-            isHighlighted && "user-msg-nav-flash bg-accent-solid/10 ring-1 ring-accent-solid/45",
-          )}
-        >
-          {item.activitySteps && item.activitySteps.length > 0 ? (
-            <div className="w-full">
-              <ActivityGroup
-                groupId={item.activityGroupId || `${item.id}:activity`}
-                steps={item.activitySteps}
-                running={item.activityRunning === true}
-                durationMs={item.activityDurationMs ?? null}
-                pausedForApproval={pausedForApproval}
-                onToggleOpen={props.onToggleActivity}
-                onOpenFileLink={props.onOpenFileLink}
-                onCopyCode={props.onCopyCode}
-                onHydrateToolOutput={props.onHydrateToolOutput}
-              />
-            </div>
-          ) : null}
+      {/* 用户要求（items.js:59 & conversation.css:846,1674）：已发送用户消息严格采用「1. 图片/视频 → 2. 文件胶囊 → 3. 静态引用条 → 4. 正文气泡」四层独立兄弟结构 */}
+      <article
+        ref={rowRef}
+        data-message-id={item.id}
+        data-native-id={item.nativeId ?? undefined}
+        data-turn-id={item.turnId ?? undefined}
+        data-message-role={item.role}
+        data-pending-steering={isPendingSteering ? "true" : undefined}
+        data-highlighted={isHighlighted ? "true" : "false"}
+        onContextMenu={handleArticleContextMenu}
+        className={cn(
+          "message group/msg flex w-full min-w-0 flex-col gap-1.5 rounded-[12px] transition-colors duration-300 motion-reduce:transition-none",
+          isUser ? "user-message items-end" : "agent-message items-start",
+          isHighlighted && "user-msg-nav-flash bg-accent-solid/10 ring-1 ring-accent-solid/45",
+        )}
+      >
+        <MessageRowContentLayers
+          props={props}
+          isUser={isUser}
+          isPendingSteering={isPendingSteering}
+          hasCopyableText={hasCopyableText}
+          canEditThisUserMessage={canEditThisUserMessage}
+          canForkThisTurn={canForkThisTurn}
+          userFileCapsules={userFileCapsules}
+          quotesSlot={hasQuotesLayer ? <StaticUserQuotesBar quotes={item.quotes!} onJumpToQuoteSource={props.onJumpToQuoteSource} /> : null}
+          textBubbleSlot={<MessageTextBubble rowProps={props} isUser={isUser} />}
+          onCopyFullText={handleCopyFullText}
+          onForkAction={handleForkAction}
+        />
+      </article>
 
-          {/* 第 1 层：图片或视频缩略图（.user-attachments） */}
-          {hasMediaLayer ? <MessageMediaStrip media={item.media!} onOpenImage={props.onOpenMediaImage} /> : null}
-
-          {/* 第 2 层：文件/文件夹胶囊（.user-file-attachments，与第 1 层物理分离） */}
-          {hasFileLayer ? <UserFileAttachmentsStrip files={userFileCapsules} onOpenFileLink={props.onOpenFileLink} /> : null}
-
-          {/* 第 3 层：静态引用胶囊条（.message-quotes-bar，编辑态隐藏） */}
-          {hasQuotesLayer ? <StaticUserQuotesBar quotes={item.quotes!} onJumpToQuoteSource={props.onJumpToQuoteSource} /> : null}
-
-          {/* 第 4 层：正文气泡或原地行内编辑器 */}
-          {isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit ? (
-            <div className="w-full max-w-[85%]">
-              <MessageEditInline
-                item={item}
-                sendShortcut={props.sendShortcut}
-                submitting={editingSubmitting}
-                revertsFiles={pane.backend === "antigravity"}
-                onSave={props.onSaveMessageEdit}
-                onCancel={props.onCancelMessageEdit}
-                onSwitchVersion={props.onSwitchMessageEditVersion}
-              />
-            </div>
-          ) : (
-            <MessageTextBubble
-              item={item}
-              isUser={isUser}
-              onOpenFileLink={props.onOpenFileLink}
-              onCopyCode={props.onCopyCode}
-              renderMermaidBlock={props.renderMermaidBlock}
-              onSwitchMessageEditVersion={props.onSwitchMessageEditVersion}
-            />
-          )}
-
-          {/* 用户要求（history-view.js:586）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），进行中指示器移至气泡下方承接 */}
-          {isPendingSteering && isLastItem && isRunning ? (
-            <div
-              data-role="pending-steering-indicator"
-              role="status"
-              className="mt-1 flex w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none"
-            >
-              <Spinner size={13} data-icon="sessionActive" />
-              <span>正在思考…</span>
-            </div>
-          ) : null}
-
-          {!isEditing ? (
-            <MessageActionBar
-              item={item}
-              isUser={isUser}
-              canCopy={hasCopyableText && (isUser || !item.streaming)}
-              canEdit={Boolean(canEditThisUserMessage && props.onEditAndResend)}
-              canFork={canForkThisTurn}
-              onCopy={handleCopyFullText}
-              onEdit={props.onEditAndResend ? () => props.onEditAndResend?.(item) : undefined}
-              onFork={handleForkAction}
-            />
-          ) : null}
-
-          {item.editedFiles && item.editedFiles.length > 0 ? (
-            <div className="w-full">
-              <EditedFilesSummaryCard files={item.editedFiles} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
-            </div>
-          ) : null}
-        </article>
-      </ContextMenu>
+      <ContextMenu
+        open={menuState.open}
+        anchorPoint={menuState.point}
+        items={menuState.items}
+        minWidth={menuState.minWidth}
+        isDesktopClient={isDesktopClient}
+        isAndroidContainer={isAndroidContainer}
+        ariaLabel={menuState.ariaLabel}
+        onOpenChange={handleMenuOpenChange}
+      />
     </div>
   );
 }
@@ -394,13 +448,14 @@ function ConversationTranscriptStage({
     hasOlderItems = false,
     isLoadingOlder = false,
     onAtTopLoadOlder,
-    sendShortcut = "ctrl_enter",
     onCheckReceiptStatus,
     scrollAnchorRef,
     onAutoFollowChange,
-    isDesktopClient = false,
     isAndroidContainer = false,
     isMobileViewport = false,
+    creating = false,
+    historyError,
+    onRetryHistory,
     emptyState,
   } = props;
 
@@ -432,7 +487,19 @@ function ConversationTranscriptStage({
           onQuoteSelection={payload => {
             const targetItem = visibleItems.find(entry => entry.id === payload.messageId) ?? visibleItems.at(-1);
             if (!targetItem) return;
-            props.onQuoteMessage?.({ message: targetItem, selectedText: payload.text });
+            props.onQuoteMessage?.({
+              message: targetItem,
+              selectedText: payload.text,
+              kind: payload.kind,
+              role: payload.role,
+              sourcePath: payload.sourcePath,
+              sourceProjectId: payload.sourceProjectId,
+              sourceThreadId: payload.sourceThreadId ?? pane.threadId ?? undefined,
+              lineStart: payload.lineStart,
+              lineEnd: payload.lineEnd,
+              language: payload.language,
+              inMobileFullScreen: payload.inMobileFullScreen,
+            });
           }}
         />
       ) : null}
@@ -451,50 +518,21 @@ function ConversationTranscriptStage({
         onAutoFollowChange={onAutoFollowChange}
         footer={<PreservedReceiptsFooter preservedReceipts={preservedReceipts} onCheckReceiptStatus={onCheckReceiptStatus} />}
         emptyState={
-          /* 用户要求（history-view.js:289 & conversation.css:471）：会话区独占缺省态统一复用 @elves/ui StateStage（.ui-state-stage）置于页面高度 4/6 线 */
-          emptyState ?? (
-            <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
-              <StateBlock
-                kind="empty"
-                density="compact"
-                title={pane.paneKind === "subagent" ? "子智能体暂无输出记录" : "开始新的对话"}
-                description={pane.paneKind === "subagent" ? "此视图为只读子智能体会话记录。" : "在下方输入框输入消息，或使用 @ 引用工作区文件。"}
-              />
-            </StateStage>
-          )
+          /* 用户要求（S5 & history-view.js:289 & conversation.css:471）：无边框默认空态/欢迎页/加载失败态，置于 StateStage 4/6 线 */
+          emptyState ?? <ConversationDefaultEmptyState pane={pane} creating={creating} historyError={historyError} onRetryHistory={onRetryHistory} />
         }
         renderItem={(item, idx) => (
           <MessageRow
-            item={item as ExtendedTranscriptItem}
-            isLastItem={idx === visibleItems.length - 1}
-            pane={pane}
-            isRunning={isRunning}
-            pausedForApproval={hasActiveDock}
-            isDesktopClient={isDesktopClient}
-            isAndroidContainer={isAndroidContainer}
-            isHighlighted={interactions.highlightedMessageId === item.id}
-            isEditing={props.editingMessageId === item.id}
-            editingSubmitting={Boolean(props.editingSubmitting)}
-            sendShortcut={sendShortcut}
-            retryingTurnError={props.retryingTurnErrorId === item.id}
-            collapsedRetryCount={retryChainSummary.latestErrorItemId === item.id ? retryChainSummary.collapsedCount : 0}
-            onToggleActivity={onToggleActivity}
-            onCopyMessageText={props.onCopyMessageText}
-            onQuoteMessage={props.onQuoteMessage}
-            onJumpToQuoteSource={interactions.handleJumpToQuoteSource}
-            onEditAndResend={props.onEditAndResend}
-            onSaveMessageEdit={props.onSaveMessageEdit}
-            onCancelMessageEdit={props.onCancelMessageEdit}
-            onSwitchMessageEditVersion={props.onSwitchMessageEditVersion}
-            onForkTurn={props.onForkTurn}
-            onHydrateToolOutput={props.onHydrateToolOutput}
-            onOpenDiff={props.onOpenDiff}
-            onOpenSubagent={props.onOpenSubagent}
-            onRetryTurnError={props.onRetryTurnError}
-            onOpenMediaImage={interactions.handleOpenMediaImage}
-            onOpenFileLink={props.onOpenFileLink}
-            onCopyCode={props.onCopyCode}
-            renderMermaidBlock={props.renderMermaidBlock}
+            {...buildMessageRowProps({
+              props,
+              item,
+              isLastItem: idx === visibleItems.length - 1,
+              isRunning,
+              hasActiveDock,
+              collapsedRetryCount: retryChainSummary.latestErrorItemId === item.id ? retryChainSummary.collapsedCount : 0,
+              interactions,
+              onToggleActivity,
+            })}
           />
         )}
       />
@@ -538,6 +576,7 @@ export function ConversationPane(props: ConversationPaneProps) {
     approvals = [],
     questions = [],
     elicitations = [],
+    dockRequestOrder,
     dockMode: controlledDockMode,
     onDockModeChange,
     models = [],
@@ -545,6 +584,8 @@ export function ConversationPane(props: ConversationPaneProps) {
     reasoningEffort = "",
     instanceDisplayName,
     activeGoal = null,
+    isDesktopClient = false,
+    isAndroidContainer = false,
     className,
   } = props;
 
@@ -554,8 +595,11 @@ export function ConversationPane(props: ConversationPaneProps) {
 
   const interactions = useConversationPaneInteractions({
     transcriptHostRef,
+    threadId: pane.threadId,
+    bindingEpoch: pane.bindingEpoch,
     onJumpToMessage: props.onJumpToMessage,
     onJumpToQuoteSource: props.onJumpToQuoteSource,
+    onOpenVideo: props.onOpenVideo,
   });
 
   const dock = useConversationDockController({
@@ -566,6 +610,7 @@ export function ConversationPane(props: ConversationPaneProps) {
     approvals,
     questions,
     elicitations,
+    requestOrder: dockRequestOrder,
     controlledDockMode,
     onDockModeChange,
   });
@@ -647,10 +692,7 @@ export function ConversationPane(props: ConversationPaneProps) {
       />
 
       {!pane.capabilities.readOnly && (pane.capabilities.canApprove || pane.capabilities.canSend) ? (
-        <div
-          data-role="composer-dock-stage"
-          className="composer-dock-stage mx-auto flex w-full max-w-[var(--conversation-width,950px)] shrink-0 flex-col gap-2 px-4 pt-1 pb-3"
-        >
+        <div data-role="composer-dock-stage" className="w-full shrink-0">
           <ConversationDockStage
             props={props}
             currentDockMode={dock.currentDockMode}
@@ -675,6 +717,17 @@ export function ConversationPane(props: ConversationPaneProps) {
         items={interactions.lightboxState.items}
         activeIndex={interactions.lightboxState.activeIndex}
         onActiveIndexChange={activeIndex => interactions.setLightboxState(prev => ({ ...prev, activeIndex }))}
+        isFlowchart={interactions.lightboxState.isFlowchart}
+        isDesktopClient={isDesktopClient}
+        isAndroidContainer={isAndroidContainer}
+      />
+
+      <VideoLightbox
+        open={interactions.videoLightboxState.open}
+        src={interactions.videoLightboxState.src}
+        poster={interactions.videoLightboxState.poster}
+        title={interactions.videoLightboxState.title}
+        onClose={interactions.closeVideoLightbox}
       />
     </section>
   );

@@ -1,13 +1,15 @@
-import { Icon, cn } from "@elves/ui";
+import { Icon, Spinner, cn } from "@elves/ui";
 import type { ReactNode } from "react";
-import type { MermaidBlockRenderProps } from "../../engines/markdown";
+import type { MarkdownViewProps, MediaPreviewTarget, MermaidBlockRenderProps } from "../../engines/markdown";
 import { ActivityGroup } from "./ActivityGroup";
 import type { ConversationPaneIdentity, TopQuoteCard, TranscriptItem, TranscriptMediaAsset } from "./conversationModel";
-import type { MessageQuoteSelectionPayload } from "./conversationPaneTypes";
-import type { MessageEditSavePayload } from "./MessageEditInline";
+import type { ConversationPaneProps, MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
+import type { useConversationPaneInteractions } from "./ConversationPaneHelpers";
+import { MessageMediaStrip } from "./MediaLightbox";
+import { MessageEditInline, type MessageEditSavePayload } from "./MessageEditInline";
 import { CompactionDivider, EditedFilesSummaryCard, SubagentCard, ToolCallDetailCard, TurnErrorNotice } from "./MessageItemViews";
 import { TranscriptEventLine } from "./TranscriptEventLine";
-import type { ExtendedTranscriptItem } from "./UserMessageLayers";
+import { type ExtendedTranscriptItem, MessageActionBar, UserFileAttachmentsStrip, type UserFileCapsuleEntry } from "./UserMessageLayers";
 
 export interface MessageRowProps {
   readonly item: ExtendedTranscriptItem;
@@ -37,7 +39,16 @@ export interface MessageRowProps {
   readonly onOpenSubagent?: (subagentId: string) => void;
   readonly onRetryTurnError?: (item: TranscriptItem) => void;
   readonly onOpenMediaImage: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
+  readonly onOpenMediaVideo: (asset: TranscriptMediaAsset) => void;
+  readonly onPreviewMarkdownMedia: (target: MediaPreviewTarget) => void;
+  readonly onPreviewVideo: (target: VideoPreviewTarget) => void;
+  readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void;
+  readonly onCopyImageStatus?: MarkdownViewProps["onCopyImageStatus"];
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];
+  readonly getFileMenuOptions?: MarkdownViewProps["getFileMenuOptions"];
+  readonly openFileContextMenu?: MarkdownViewProps["openFileContextMenu"];
+  readonly prefetchFileContextMenu?: MarkdownViewProps["prefetchFileContextMenu"];
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
 }
@@ -57,6 +68,8 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
           onOpenFileLink={props.onOpenFileLink}
           onCopyCode={props.onCopyCode}
           onHydrateToolOutput={props.onHydrateToolOutput}
+          onOpenMediaImage={props.onOpenMediaImage}
+          onCopyImageStatus={props.onCopyImageStatus}
         />
       </div>
     );
@@ -68,7 +81,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
       </div>
     );
   }
-  if (item.role === "edited_files" && (item.editedFiles?.length ?? 0) > 0) {
+  if ((item.role === "edited_files" || item.kind === "editedFilesSummary") && (item.editedFiles?.length ?? 0) > 0) {
     return (
       <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
         <EditedFilesSummaryCard files={item.editedFiles!} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
@@ -216,4 +229,187 @@ export function QuestionRepliesContent({
       ))}
     </div>
   );
+}
+
+/** 渲染单条消息内的活动组、用户四层结构（1 媒体 → 2 文件 → 3 引用槽位 → 4 编辑框/正文槽位）、引导指示器、操作栏与整轮末尾编辑文件汇总卡。 */
+export function MessageRowContentLayers({
+  props,
+  isUser,
+  isPendingSteering,
+  hasCopyableText,
+  canEditThisUserMessage,
+  canForkThisTurn,
+  userFileCapsules,
+  quotesSlot,
+  textBubbleSlot,
+  onCopyFullText,
+  onForkAction,
+}: {
+  readonly props: MessageRowProps;
+  readonly isUser: boolean;
+  readonly isPendingSteering: boolean;
+  readonly hasCopyableText: boolean;
+  readonly canEditThisUserMessage: boolean;
+  readonly canForkThisTurn: boolean;
+  readonly userFileCapsules: readonly UserFileCapsuleEntry[];
+  readonly quotesSlot: ReactNode;
+  readonly textBubbleSlot: ReactNode;
+  readonly onCopyFullText: () => void;
+  readonly onForkAction: () => void;
+}) {
+  const { item, isLastItem, pane, isRunning, pausedForApproval, isDesktopClient, isAndroidContainer, isEditing, editingSubmitting } = props;
+  const hasMediaLayer = isUser && (item.media?.length ?? 0) > 0;
+  const hasFileLayer = isUser && userFileCapsules.length > 0;
+
+  return (
+    <>
+      {item.activitySteps && item.activitySteps.length > 0 ? (
+        <div className="w-full">
+          <ActivityGroup
+            groupId={item.activityGroupId || `${item.id}:activity`}
+            steps={item.activitySteps}
+            running={item.activityRunning === true}
+            durationMs={item.activityDurationMs ?? null}
+            pausedForApproval={pausedForApproval}
+            onToggleOpen={props.onToggleActivity}
+            onOpenFileLink={props.onOpenFileLink}
+            onCopyCode={props.onCopyCode}
+            onHydrateToolOutput={props.onHydrateToolOutput}
+            onOpenMediaImage={props.onOpenMediaImage}
+            onCopyImageStatus={props.onCopyImageStatus}
+          />
+        </div>
+      ) : null}
+
+      {/* 第 1 层：图片或视频缩略图（.user-attachments） */}
+      {hasMediaLayer ? (
+        <MessageMediaStrip
+          media={item.media!}
+          onOpenImage={props.onOpenMediaImage}
+          onOpenVideo={props.onOpenMediaVideo}
+          onRetryMedia={props.onRetryMedia ? asset => props.onRetryMedia?.(asset, item) : undefined}
+          isDesktopClient={isDesktopClient}
+          isAndroidContainer={isAndroidContainer}
+          className="items-start justify-end"
+        />
+      ) : null}
+
+      {/* 第 2 层：文件/文件夹胶囊（.user-file-attachments，与第 1 层物理分离） */}
+      {hasFileLayer ? <UserFileAttachmentsStrip files={userFileCapsules} onOpenFileLink={props.onOpenFileLink} /> : null}
+
+      {/* 第 3 层：静态引用胶囊条（.message-quotes-bar，编辑态隐藏） */}
+      {quotesSlot}
+
+      {/* 第 4 层：正文气泡或原地行内编辑器 */}
+      {isUser && isEditing && props.onSaveMessageEdit && props.onCancelMessageEdit ? (
+        <div className="w-full max-w-[85%]">
+          <MessageEditInline
+            item={item}
+            sendShortcut={props.sendShortcut}
+            submitting={editingSubmitting}
+            revertsFiles={pane.backend === "antigravity"}
+            onSave={props.onSaveMessageEdit}
+            onCancel={props.onCancelMessageEdit}
+            onSwitchVersion={props.onSwitchMessageEditVersion}
+          />
+        </div>
+      ) : (
+        textBubbleSlot
+      )}
+
+      {/* 用户要求（history-view.js:586）：Antigravity 运行中引导双层模型，待落盘引导气泡复用标准用户气泡（无徽章无脉冲），进行中指示器移至气泡下方承接 */}
+      {isPendingSteering && isLastItem && isRunning ? (
+        <div
+          data-role="pending-steering-indicator"
+          role="status"
+          className="mt-1 flex w-full items-center gap-1.5 text-[length:var(--control-font-size-sm,12px)] text-muted select-none"
+        >
+          <Spinner size={13} data-icon="sessionActive" />
+          <span>正在思考…</span>
+        </div>
+      ) : null}
+
+      {!isEditing ? (
+        <MessageActionBar
+          item={item}
+          isUser={isUser}
+          canCopy={hasCopyableText && (isUser || !item.streaming)}
+          canEdit={Boolean(canEditThisUserMessage && props.onEditAndResend)}
+          canFork={canForkThisTurn}
+          onCopy={onCopyFullText}
+          onEdit={props.onEditAndResend ? () => props.onEditAndResend?.(item) : undefined}
+          onFork={onForkAction}
+        />
+      ) : null}
+
+      {item.editedFiles && item.editedFiles.length > 0 ? (
+        <div className="mt-1 w-full">
+          <EditedFilesSummaryCard files={item.editedFiles} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+/** 将会话面板与交互回调统一装配为单条 MessageRowProps，避免在主面板逐字段重复透传。 */
+export function buildMessageRowProps({
+  props,
+  item,
+  isLastItem,
+  isRunning,
+  hasActiveDock,
+  collapsedRetryCount,
+  interactions,
+  onToggleActivity,
+}: {
+  readonly props: ConversationPaneProps;
+  readonly item: TranscriptItem;
+  readonly isLastItem: boolean;
+  readonly isRunning: boolean;
+  readonly hasActiveDock: boolean;
+  readonly collapsedRetryCount: number;
+  readonly interactions: ReturnType<typeof useConversationPaneInteractions>;
+  readonly onToggleActivity: () => void;
+}): MessageRowProps {
+  return {
+    item: item as ExtendedTranscriptItem,
+    isLastItem,
+    pane: props.pane,
+    isRunning,
+    pausedForApproval: hasActiveDock,
+    isDesktopClient: props.isDesktopClient === true,
+    isAndroidContainer: props.isAndroidContainer === true,
+    isHighlighted: interactions.highlightedMessageId === item.id,
+    isEditing: props.editingMessageId === item.id,
+    editingSubmitting: Boolean(props.editingSubmitting),
+    sendShortcut: props.sendShortcut ?? "ctrl_enter",
+    retryingTurnError: props.retryingTurnErrorId === item.id,
+    collapsedRetryCount,
+    onToggleActivity,
+    onCopyMessageText: props.onCopyMessageText,
+    onQuoteMessage: props.onQuoteMessage,
+    onJumpToQuoteSource: interactions.handleJumpToQuoteSource,
+    onEditAndResend: props.onEditAndResend,
+    onSaveMessageEdit: props.onSaveMessageEdit,
+    onCancelMessageEdit: props.onCancelMessageEdit,
+    onSwitchMessageEditVersion: props.onSwitchMessageEditVersion,
+    onForkTurn: props.onForkTurn,
+    onHydrateToolOutput: props.onHydrateToolOutput,
+    onOpenDiff: props.onOpenDiff,
+    onOpenSubagent: props.onOpenSubagent,
+    onRetryTurnError: props.onRetryTurnError,
+    onOpenMediaImage: interactions.handleOpenMediaImage,
+    onOpenMediaVideo: interactions.handleOpenMediaVideo,
+    onPreviewMarkdownMedia: interactions.handlePreviewMarkdownMedia,
+    onPreviewVideo: interactions.handlePreviewVideo,
+    onRetryMedia: props.onRetryMedia,
+    onCopyImageStatus: props.onCopyImageStatus,
+    onOpenFileLink: props.onOpenFileLink,
+    onOpenBrowser: props.onOpenBrowser,
+    getFileMenuOptions: props.getFileMenuOptions,
+    openFileContextMenu: props.openFileContextMenu,
+    prefetchFileContextMenu: props.prefetchFileContextMenu,
+    onCopyCode: props.onCopyCode,
+    renderMermaidBlock: props.renderMermaidBlock,
+  };
 }

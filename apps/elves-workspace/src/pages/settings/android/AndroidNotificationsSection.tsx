@@ -379,9 +379,9 @@ export function AndroidNotificationsSection({ bridge, fromLogin = false, classNa
 
   return (
     <div data-testid="settings-section-android-notifications" className={cn("flex flex-col gap-6", className)}>
-      <header className="flex flex-col gap-1">
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">通知事件</h2>
-        <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">
+      <header className="mb-3.5 flex flex-col max-[760px]:mb-2.5">
+        <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">通知事件</h2>
+        <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">
           接收通知和事件类型由同一 Harness 的各客户端共用；系统通知权限与通知连接状态以当前设备为准。
         </p>
       </header>

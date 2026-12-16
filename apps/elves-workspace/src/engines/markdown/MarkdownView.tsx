@@ -5,21 +5,9 @@
 // 3. 完整保留 6072e9be6 交互：原始代码复制、图片/Mermaid 右键菜单（@elves/ui ContextMenu）、Mermaid 放大预览（@elves/ui Dialog）与源码切换、
 //    本地文件链接预热与打开、大 Markdown 文件预览（OPT-029 fileDocument:true）分段解析与按视口挂载。
 
-import {
-  ContextMenu,
-  type ContextMenuItem,
-  type ContextMenuPoint,
-  DialogBackdrop,
-  DialogClose,
-  DialogPopup,
-  DialogPortal,
-  DialogRoot,
-  DialogTitle,
-  DialogViewport,
-  Icon,
-  type IconName,
-} from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, type IconName, copyImage } from "@elves/ui";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SharedImageLightbox, SharedVideoLightbox } from "../../workspace/media";
 import {
   type ShikiCodeHighlightState,
   type ShikiTokenizedLine,
@@ -29,7 +17,7 @@ import {
   normalizeShikiLanguage,
 } from "../highlight/index";
 import "../highlight/highlight.css";
-import type { RemoteImageAssetLike, RemoteVideoAssetLike } from "./attachments";
+import { type RemoteImageAssetLike, type RemoteVideoAssetLike, remoteVideoPattern } from "./attachments";
 import { DEFAULT_FRAME_BUDGET_MS, FrameBudgetScheduler } from "./frameScheduler";
 import { createIncrementalMarkdownEngine } from "./incrementalEngine";
 import {
@@ -43,13 +31,7 @@ import {
 } from "./markdown";
 import "./markdown.css";
 import type { ImplicitFileVerdict, InlineQuoteInputLike, SkillDescriptorLike } from "./markdownRenderer";
-import {
-  COMPACT_MEDIA_MENU_MIN_WIDTH,
-  type CopyImageResult,
-  type MediaPreviewTarget,
-  copyImageElementToClipboard,
-  resolveImagePreviewTarget,
-} from "./mediaActions";
+import { COMPACT_MEDIA_MENU_MIN_WIDTH, type CopyImageResult, type MediaPreviewTarget, resolveImagePreviewTarget } from "./mediaActions";
 import type {
   CodeLineBucket,
   CodeMarkdownBlock,
@@ -71,6 +53,18 @@ export interface MermaidBlockRenderProps {
   readonly onCopy: () => void;
 }
 
+export interface MarkdownVideoPreviewTarget {
+  readonly src: string;
+  readonly poster?: string;
+  readonly title: string;
+}
+
+export interface MarkdownLocalFileContextTarget {
+  readonly path: string;
+  readonly line: number | null;
+  readonly element: HTMLAnchorElement;
+}
+
 export interface MarkdownViewProps {
   readonly text: string;
   readonly streaming?: boolean;
@@ -81,9 +75,11 @@ export interface MarkdownViewProps {
   readonly onOpenBrowser?: (path: string, line?: number | null) => void;
   readonly getFileMenuOptions?: (path: string, line: number | null) => readonly LocalFileMenuOption[];
   readonly openFileContextMenu?: LocalFileReferenceBindOptions["openContextMenu"];
+  readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
   readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
   readonly onPreviewMedia?: (target: MediaPreviewTarget) => void;
+  readonly onPreviewVideo?: (target: MarkdownVideoPreviewTarget) => void;
   readonly onCopyImageStatus?: (result: CopyImageResult) => void;
   readonly userMessage?: boolean;
   readonly fileDocument?: boolean;
@@ -118,10 +114,12 @@ interface MarkdownInteractionCallbacks {
   readonly onOpenBrowser?: (path: string, line?: number | null) => void;
   readonly getFileMenuOptions?: (path: string, line: number | null) => readonly LocalFileMenuOption[];
   readonly openFileContextMenu?: LocalFileReferenceBindOptions["openContextMenu"];
+  readonly onLocalFileContextMenu?: (event: MouseEvent, target: MarkdownLocalFileContextTarget) => void;
   readonly prefetchFileContextMenu?: (path: string) => void | Promise<void>;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
   readonly openManagedContextMenu: (anchor: ContextMenuPoint, items: readonly ContextMenuItem[], ariaLabel: string, minWidth?: number) => () => void;
   readonly openMediaPreview: (target: MediaPreviewTarget) => void;
+  readonly openVideoPreview: (target: MarkdownVideoPreviewTarget) => void;
   readonly onCopyImage: (imageOrGetter: HTMLImageElement | (() => HTMLImageElement | null)) => void;
 }
 
@@ -579,8 +577,61 @@ const HtmlBlockView = memo(function HtmlBlockView({
       });
     }
 
+    // 对齐 V-04 & 6072e9be6:attachments.js:842-862（bindMessageVideos）：
+    // DOMPurify 净化后为正文视频卡片补齐 aria-haspopup / aria-label 并激活远程封面加载（失败降级暗底占位）。
+    for (const button of el.querySelectorAll<HTMLButtonElement>("button.message-video-preview")) {
+      const poster = button.querySelector<HTMLImageElement>("img.message-video-poster");
+      const cover = button.querySelector<HTMLElement>(".message-video-cover");
+      const posterUrl = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
+      const source = posterUrl.replace(/\/poster$/u, "");
+      if (!remoteVideoPattern.test(source) || posterUrl !== `${source}/poster`) continue;
+      const name = button.querySelector(".message-video-name")?.textContent?.trim() || "视频";
+      button.removeAttribute("title");
+      button.setAttribute("aria-haspopup", "dialog");
+      button.setAttribute("aria-label", `播放视频：${name}`);
+      if (poster) {
+        const onPosterLoad = () => {
+          if (poster.naturalWidth > 0 && poster.naturalHeight > 0) {
+            poster.hidden = false;
+            cover?.classList.remove("message-video-cover-empty");
+          } else {
+            poster.hidden = true;
+            cover?.classList.add("message-video-cover-empty");
+          }
+        };
+        const onPosterError = () => {
+          poster.hidden = true;
+          cover?.classList.add("message-video-cover-empty");
+        };
+        poster.addEventListener("load", onPosterLoad);
+        poster.addEventListener("error", onPosterError);
+        if (poster.getAttribute("src") !== posterUrl) {
+          poster.src = posterUrl;
+        } else if (poster.complete) {
+          onPosterLoad();
+        }
+        cleanups.push(() => {
+          poster.removeEventListener("load", onPosterLoad);
+          poster.removeEventListener("error", onPosterError);
+        });
+      }
+    }
+
     const handleClick = (event: MouseEvent) => {
       const targetEl = event.target instanceof Element ? event.target : null;
+      const videoButton = targetEl?.closest<HTMLButtonElement>("button.message-video-preview");
+      if (videoButton) {
+        const poster = videoButton.querySelector<HTMLImageElement>("img.message-video-poster");
+        const posterUrl = poster?.getAttribute("data-remote-media") || poster?.getAttribute("src") || "";
+        const source = posterUrl.replace(/\/poster$/u, "");
+        if (!remoteVideoPattern.test(source) || posterUrl !== `${source}/poster`) return;
+        const title = videoButton.querySelector(".message-video-name")?.textContent?.trim() || "视频";
+        event.preventDefault();
+        event.stopPropagation();
+        callbacks.openVideoPreview({ src: source, poster: poster && !poster.hidden ? posterUrl : undefined, title });
+        return;
+      }
+
       const imageLink = targetEl?.closest<HTMLAnchorElement>("a.message-image-link");
       if (!imageLink) return;
       const img = imageLink.querySelector<HTMLImageElement>("img.message-image");
@@ -595,23 +646,39 @@ const HtmlBlockView = memo(function HtmlBlockView({
       const img =
         targetEl?.closest<HTMLImageElement>("img.message-image") ||
         targetEl?.closest("a.message-image-link")?.querySelector<HTMLImageElement>("img.message-image");
-      if (!img) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const point = { x: event.clientX, y: event.clientY };
-      callbacks.openManagedContextMenu(
-        point,
-        [
-          {
-            id: "copyImage",
-            label: "复制图片",
-            icon: <Icon name="copy" size={14} />,
-            onSelect: () => callbacks.onCopyImage(img),
-          },
-        ],
-        "图片操作",
-        COMPACT_MEDIA_MENU_MIN_WIDTH,
-      );
+      if (img) {
+        event.preventDefault();
+        event.stopPropagation();
+        const point = { x: event.clientX, y: event.clientY };
+        callbacks.openManagedContextMenu(
+          point,
+          [
+            {
+              id: "copyImage",
+              label: "复制图片",
+              icon: <Icon name="copy" size={14} />,
+              onSelect: () => callbacks.onCopyImage(img),
+            },
+          ],
+          "图片操作",
+          COMPACT_MEDIA_MENU_MIN_WIDTH,
+        );
+        return;
+      }
+
+      if (callbacks.onLocalFileContextMenu) {
+        const fileAnchor = targetEl?.closest<HTMLAnchorElement>("a.local-file-reference, a.message-file-reference");
+        if (fileAnchor) {
+          const path = fileAnchor.getAttribute("data-file-path") || fileAnchor.dataset.filePath || "";
+          if (path) {
+            const rawLine = fileAnchor.getAttribute("data-file-line") || fileAnchor.dataset.fileLine || "";
+            const parsedLine = /^\d+$/.test(rawLine) ? Number(rawLine) : null;
+            event.preventDefault();
+            event.stopPropagation();
+            callbacks.onLocalFileContextMenu(event, { path, line: parsedLine, element: fileAnchor });
+          }
+        }
+      }
     };
 
     el.addEventListener("click", handleClick);
@@ -780,9 +847,11 @@ export function MarkdownView({
   onOpenBrowser,
   getFileMenuOptions,
   openFileContextMenu,
+  onLocalFileContextMenu,
   prefetchFileContextMenu,
   renderMermaidBlock,
   onPreviewMedia,
+  onPreviewVideo,
   onCopyImageStatus,
   userMessage = false,
   fileDocument = false,
@@ -857,6 +926,7 @@ export function MarkdownView({
 
   const [contextMenuState, setContextMenuState] = useState<ActiveContextMenuState | null>(null);
   const [previewTarget, setPreviewTarget] = useState<MediaPreviewTarget | null>(null);
+  const [videoPreviewTarget, setVideoPreviewTarget] = useState<MarkdownVideoPreviewTarget | null>(null);
 
   useEffect(() => {
     const scheduler = new FrameBudgetScheduler({ frameBudgetMs });
@@ -952,10 +1022,27 @@ export function MarkdownView({
     [onPreviewMedia],
   );
 
+  const openVideoPreview = useCallback(
+    (target: MarkdownVideoPreviewTarget) => {
+      if (onPreviewVideo) {
+        onPreviewVideo(target);
+      } else {
+        setVideoPreviewTarget(target);
+      }
+    },
+    [onPreviewVideo],
+  );
+
+  // 对齐 I-04：统一经 @elves/ui copyImage 写入剪贴板（内置 Toast 反馈），并兼顾外部 onCopyImageStatus 监听
   const handleCopyImage = useCallback(
     (imageOrGetter: HTMLImageElement | (() => HTMLImageElement | null)) => {
-      void copyImageElementToClipboard(imageOrGetter).then(res => {
-        onCopyImageStatus?.(res);
+      const target = typeof imageOrGetter === "function" ? imageOrGetter() : imageOrGetter;
+      if (!target) {
+        onCopyImageStatus?.({ ok: false, message: "图片不可用，无法复制。" });
+        return;
+      }
+      void copyImage(target).then(ok => {
+        onCopyImageStatus?.({ ok, message: ok ? "图片已复制" : "图片复制失败，请稍后重试。" });
       });
     },
     [onCopyImageStatus],
@@ -970,10 +1057,12 @@ export function MarkdownView({
       onOpenBrowser,
       getFileMenuOptions,
       openFileContextMenu,
+      onLocalFileContextMenu,
       prefetchFileContextMenu,
       renderMermaidBlock,
       openManagedContextMenu,
       openMediaPreview,
+      openVideoPreview,
       onCopyImage: handleCopyImage,
     }),
     [
@@ -984,10 +1073,12 @@ export function MarkdownView({
       onOpenBrowser,
       getFileMenuOptions,
       openFileContextMenu,
+      onLocalFileContextMenu,
       prefetchFileContextMenu,
       renderMermaidBlock,
       openManagedContextMenu,
       openMediaPreview,
+      openVideoPreview,
       handleCopyImage,
     ],
   );
@@ -1018,31 +1109,29 @@ export function MarkdownView({
         />
       ) : null}
 
+      {/* 消灭第三套白框兜底弹窗（I-01 / V-04）：未传外部回调时直接复用全站唯一共享透明图片/视频灯箱 */}
       {previewTarget ? (
-        <DialogRoot
-          open={true}
+        <SharedImageLightbox
+          open
           onOpenChange={open => {
             if (!open) setPreviewTarget(null);
           }}
-        >
-          <DialogPortal>
-            <DialogBackdrop />
-            <DialogViewport>
-              <DialogPopup className="max-w-[96vw] p-3">
-                <div className="mb-2 flex items-center justify-between gap-3">
-                  <DialogTitle className="m-0 truncate text-[13px] font-medium text-fg">{previewTarget.alt}</DialogTitle>
-                  <DialogClose
-                    aria-label="关闭预览"
-                    className="elves-focus-ring inline-grid h-7 w-7 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
-                  >
-                    <Icon name="close" size={15} />
-                  </DialogClose>
-                </div>
-                <img className="md-media-preview-image" src={previewTarget.src} alt={previewTarget.alt} />
-              </DialogPopup>
-            </DialogViewport>
-          </DialogPortal>
-        </DialogRoot>
+          src={previewTarget.src}
+          originalSrc={previewTarget.src}
+          alt={previewTarget.alt}
+          isDiagram={previewTarget.kind === "mermaid"}
+          allowSvg={previewTarget.kind === "mermaid"}
+        />
+      ) : null}
+
+      {videoPreviewTarget ? (
+        <SharedVideoLightbox
+          open
+          src={videoPreviewTarget.src}
+          poster={videoPreviewTarget.poster}
+          title={videoPreviewTarget.title}
+          onClose={() => setVideoPreviewTarget(null)}
+        />
       ) : null}
     </div>
   );

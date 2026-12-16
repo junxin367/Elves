@@ -105,7 +105,16 @@ test("多实例会话内核：main / side / subagent 能力边界、subagent 强
   assert.equal(mainPane.capabilities.canSend, true);
   assert.equal(mainPane.capabilities.canApprove, true);
   assert.equal(mainPane.capabilities.canEditMessages, true);
-  assert.equal(mainPane.capabilities.canSwitchPermissionMode, true);
+  // 对齐 6072e9be6 permissions.js:182：缺省未声明 sessionPermissions 时不误显权限按钮，显式声明时主面板开放、侧边/subagent 强锁隐藏
+  assert.equal(mainPane.capabilities.canSwitchPermissionMode, false);
+  const mainPaneWithPerms = createConversationPaneIdentity({
+    paneId: "main-2",
+    paneKind: "main",
+    threadId: "thread-a",
+    backend: "codex",
+    capabilityOverrides: { canSwitchPermissionMode: true },
+  });
+  assert.equal(mainPaneWithPerms.capabilities.canSwitchPermissionMode, true);
   assert.equal(mainPane.capabilities.readOnly, false);
 
   const sidePane = createConversationPaneIdentity({
@@ -643,7 +652,7 @@ test("源码合规守卫：核心对话目录满足全部规范与零违规边�
 
   // W-31 守卫：新建项目 Select 传 searchLabelOnly + 置顶「不在项目中工作」+ 外部占用标题「已在另一个应用中打开」
   assert.match(bannersSource, /searchLabelOnly/, "W-31：新建会话项目选择必须开启 searchLabelOnly");
-  assert.match(bannersSource, /pinned:\s*true/, "W-31：「不在项目中工作」必须传入 pinned: true 置顶");
+  assert.match(bannersSource, /pinned:\s*"footer"/, 'W-31：「不在项目中工作」必须传入 pinned: "footer" 固定在菜单底部带分割线');
   assert.match(bannersSource, /excludeFromSearchThreshold:\s*true/, "W-31：「不在项目中工作」不得计入 9 项自动搜索阈值");
   assert.match(bannersSource, /searchPlaceholder="搜索项目名称"/, "W-31：项目搜索占位文案须对齐「搜索项目名称」");
   assert.match(bannersSource, /已在另一个应用中打开/, "外部占用锁提示标题须为「已在另一个应用中打开」");

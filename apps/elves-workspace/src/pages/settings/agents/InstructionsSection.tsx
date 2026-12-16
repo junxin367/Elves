@@ -24,8 +24,8 @@ export interface InstructionsSectionProps {
 }
 
 // 用户要求只选择会话实例，编辑其用户级全局指令；实例身份同时隔离各环境的未保存草稿。
-// 用户要求正常读取后不显示“已读取”；检测、读取及撤销编辑恢复原文时显示默认描述。
-const DEFAULT_DESCRIPTION = "编辑所选实例的用户级全局指令文件（AGENTS.md / CLAUDE.md / GEMINI.md）。";
+// 用户要求正常读取后不显示“已读取”；检测、读取及撤销编辑恢复原文时显示基线默认说明文案（对齐 dialog.js:647）。
+const DEFAULT_DESCRIPTION = "保存至所选实例的用户级全局指令文件，重新加载后生效。";
 
 interface ActiveInstructionRecord {
   instanceId: string;
@@ -42,9 +42,9 @@ function buildInstanceFingerprint(inst: SettingsInstanceRecord | undefined): str
   return JSON.stringify([inst.backend, inst.environmentId ?? "", inst.distribution ?? "", inst.user ?? "", inst.home ?? "", inst.executable ?? ""]);
 }
 
-// 遵循 DESIGN.md 第 30/49 条与用户要求：保存与已有内容重读使用按钮锁宽 Loading；首读编辑区叠加 0 增高纯代码骨架覆层，避免双重转圈。
+// 遵循 DESIGN.md 第 30/49 条与用户要求：保存与已有内容重读使用按钮锁宽 Loading；首读编辑区叠加 0 增高 4 行纯代码骨架覆层（36%/74%/88%/62%），避免双重转圈。
 function InstructionCodeSkeletonOverlay() {
-  const widths = ["42%", "88%", "74%", "92%", "60%", "84%", "51%", "79%", "66%"];
+  const widths = ["36%", "74%", "88%", "62%"];
   return (
     <div
       aria-hidden="true"
@@ -385,13 +385,13 @@ export function InstructionsSection({ runtimeBridge, adapters, active = true, pr
   };
 
   return (
-    <div className="flex flex-col gap-4" data-testid="settings-section-instructions">
-      {/* 用户要求只选择实例并编辑用户级全局指令；菜单仅由 Select 本体触发，设置行统一使用非交互 div 容器不转发标题点击，路径与 Select 同行显示在右侧（不插孤立骨架条）。 */}
-      <SettingsCard padded className="flex flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-3.5" data-testid="settings-section-instructions">
+      {/* 用户要求只选择实例并编辑用户级全局指令；对齐基线 .instruction-selectors（左侧上方标签+200px Select，右侧紧邻文件路径）与满高编辑区（hover 不变底色）。 */}
+      <SettingsCard padded className="flex min-h-[310px] flex-1 flex-col gap-3">
         <InstanceSelectField
           id="instruction-instance"
           label="会话实例"
-          layout="inline-right"
+          layout="stacked-left"
           instances={ctrl.instances}
           value={ctrl.selectedId}
           filePath={ctrl.current?.path}
@@ -405,18 +405,17 @@ export function InstructionsSection({ runtimeBridge, adapters, active = true, pr
           }}
         />
 
-        <div className="relative">
+        <div className="relative flex min-h-[220px] flex-1">
           <Textarea
             id="instruction-content"
             mono
-            rows={14}
             spellCheck={false}
             aria-label="全局自定义指令内容"
             placeholder="输入所选实例的全局自定义指令…"
             disabled={ctrl.saving || !ctrl.current || readOnly}
             value={ctrl.editorValue}
             onChange={event => handleTextareaChange(event.target.value)}
-            className="min-h-[300px]"
+            className="h-full min-h-[220px] flex-1 resize-none hover:enabled:bg-composer"
           />
           {initialReading ? <InstructionCodeSkeletonOverlay /> : null}
         </div>

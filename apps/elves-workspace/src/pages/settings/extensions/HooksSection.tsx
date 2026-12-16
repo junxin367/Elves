@@ -3,7 +3,7 @@
 // - Codex / Claude 顶部展示「钩子设置」卡片与「开启钩子」三态总开关（支持原生默认 null）；Antigravity 无总开关；
 // - 钩子条目列表支持独立开关即时保存（含回执核对与失败锁写回滚）、只读原因/状态展示，复用 instanceAdapter 60s 热缓存与 60ms IDB 持久快照竞速。
 
-import { Button, Icon, RevalidatingContainer, SkeletonBox, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
+import { RevalidatingContainer, SkeletonBox, StateBlock, Switch, Tooltip, cn, showToast } from "@elves/ui";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { isAbortError } from "../adapter/httpClient";
 import {
@@ -27,7 +27,6 @@ export interface HooksSectionProps {
   className?: string;
 }
 
-const FS_SM = "text-[length:var(--control-font-size-sm,12px)]";
 const FS_XS = "text-[length:var(--menu-description-font-size,11px)]";
 
 function toFingerprint(inst: SettingsInstanceRecord | undefined): InstanceFingerprint | null {
@@ -82,7 +81,8 @@ function TriStateSwitch({
 
 function HooksSkeleton() {
   return (
-    <div aria-hidden="true" className="flex flex-col gap-3">
+    <div aria-hidden="true" className="flex flex-col gap-[10px]">
+      <SkeletonBox width={72} height={14} />
       <SettingsCard>
         {[140, 175, 130, 155].map((w, idx) => (
           <div key={idx} className="flex items-center justify-between gap-4 border-b border-line px-4 py-3 last:border-b-0">
@@ -117,7 +117,7 @@ function HooksInventoryBody({
   const showGlobalSwitch = record.backend !== "antigravity";
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-[26px] max-[760px]:gap-5">
       {showGlobalSwitch ? (
         <SettingsSection title="钩子设置">
           <SettingsCard>
@@ -135,15 +135,14 @@ function HooksInventoryBody({
       {inventory.message ? <p className={cn("m-0 px-0.5 leading-[1.5] text-muted", FS_XS)}>{inventory.message}</p> : null}
 
       {rows.length === 0 ? (
-        <SettingsCard>
-          <StateBlock
-            kind={inventory.error ? "error" : "empty"}
-            density="compact"
-            className="border-0 rounded-none"
-            title={inventory.error ? "无法读取钩子" : "暂无钩子"}
-            description={inventory.error || "所选实例尚未返回钩子。"}
-          />
-        </SettingsCard>
+        /* 对齐线上基线 .ui-state-block.instance-settings-inventory-empty：直接呈现在分组区域外，留 12px 边距不套多余卡片壳。 */
+        <StateBlock
+          kind={inventory.error ? "error" : "empty"}
+          density="compact"
+          className="m-3"
+          title={inventory.error ? "无法读取钩子" : "暂无钩子"}
+          description={inventory.error || "所选实例尚未返回钩子。"}
+        />
       ) : (
         <SettingsSection title="所选实例的 钩子">
           <SettingsCard>
@@ -182,6 +181,7 @@ interface HooksEngineState {
   detecting: boolean;
   loading: boolean;
   revalidating: boolean;
+  manualReloading: boolean;
   saving: boolean;
   busyKey: string;
   needsRead: boolean;
@@ -276,6 +276,7 @@ function useHooksSettings(props: HooksSectionProps) {
     detecting: false,
     loading: false,
     revalidating: false,
+    manualReloading: false,
     saving: false,
     busyKey: "",
     needsRead: false,
@@ -368,6 +369,7 @@ function useHooksSettings(props: HooksSectionProps) {
         record: keepRec,
         loading: !keepRec,
         revalidating: Boolean(keepRec),
+        manualReloading: force && Boolean(keepRec),
         needsRead: force || cached?.blocked === true,
         message: "",
         error: "",
@@ -388,7 +390,7 @@ function useHooksSettings(props: HooksSectionProps) {
         });
         if (rt.disposed || version !== rt.gen || rt.selectedId !== targetId) return;
         rt.record = result;
-        setState(p => ({ ...p, record: result, loading: false, revalidating: false, needsRead: false, message: "", error: "" }));
+        setState(p => ({ ...p, record: result, loading: false, revalidating: false, manualReloading: false, needsRead: false, message: "", error: "" }));
       } catch (err) {
         if (rt.disposed || version !== rt.gen || rt.selectedId !== targetId || isAbortError(err)) return;
         const msg = err instanceof Error && err.message ? err.message : "读取钩子配置失败，请重新读取核对。";
@@ -396,6 +398,7 @@ function useHooksSettings(props: HooksSectionProps) {
           ...p,
           loading: false,
           revalidating: false,
+          manualReloading: false,
           needsRead: true,
           error: p.record ? "" : msg,
           message: p.record ? `后台核对失败，保留上次设置；重新读取后可继续修改。${msg}` : "",
@@ -478,28 +481,21 @@ export function HooksSection(props: HooksSectionProps) {
   const writeLocked = isReadOnly || state.needsRead || state.saving || state.loading || state.detecting;
   const loadingInitial = (state.detecting || state.loading) && !state.record;
 
-  const footerStatus = state.message ? (
-    <span className="inline-flex items-center gap-1.5 text-warning-text">
-      <Icon name="alertTriangle" size={14} className="shrink-0" />
-      <span>{state.message}</span>
-    </span>
-  ) : isReadOnly && state.record ? (
-    <span className="text-warning-text">{state.record.readOnlyReason || "当前为只读访问，仅可查看原生钩子配置。"}</span>
-  ) : (
-    "修改所选实例的原生钩子配置并立即生效；如需核对外部文件变更，请点击右侧「重新读取」。"
-  );
+  // 用户要求对齐线上基线：正常加载与空闲态底栏不显示多余常驻说明；仅输出真实状态/错误/只读提示，首读骨架期「重新读取」按钮禁用但不转圈。
+  const footerStatus =
+    state.message || state.error || (isReadOnly && state.record ? state.record.readOnlyReason || "当前为只读访问，仅可查看原生钩子配置。" : "");
+  const showManualReloadSpinner = state.manualReloading && state.revalidating && Boolean(state.record);
 
   return (
-    <div data-testid="settings-section-hooks" className={cn("flex flex-col gap-4", className)}>
-      <header className="flex flex-col gap-1">
-        <h3 className="m-0 text-[length:var(--control-font-size-lg,14px)] font-semibold leading-[1.35] text-fg">钩子</h3>
-        <p className={cn("m-0 leading-[1.45] text-muted", FS_SM)}>查看和管理所选实例的原生钩子。</p>
+    <div data-testid="settings-section-hooks" className={cn("flex flex-col", className)}>
+      <header className="mb-3.5 flex flex-col max-[760px]:mb-2.5">
+        <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">钩子</h2>
+        <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">查看和管理所选实例的原生钩子。</p>
       </header>
 
-      <SettingsCard>
+      <SettingsCard className="mb-[26px] max-[760px]:mb-5">
         <SettingRow
           title="会话实例"
-          description="选择需要查看与管理的已安装会话实例；未安装实例需先在「会话实例」页安装。"
           control={
             <InstanceSelectField
               instances={currentInstances}
@@ -519,21 +515,6 @@ export function HooksSection(props: HooksSectionProps) {
       <RevalidatingContainer revalidating={state.revalidating && Boolean(state.record)}>
         {loadingInitial ? (
           <HooksSkeleton />
-        ) : state.error && !state.record ? (
-          <SettingsCard>
-            <StateBlock
-              kind="error"
-              density="compact"
-              className="border-0 rounded-none"
-              title="无法读取钩子配置"
-              description={state.error}
-              actions={
-                <Button variant="secondary" size="sm" leadingIcon={<Icon name="refresh" size={14} />} onClick={() => void syncCatalogAndLoad(true)}>
-                  重新读取
-                </Button>
-              }
-            />
-          </SettingsCard>
         ) : state.record ? (
           <HooksInventoryBody
             record={state.record}
@@ -544,22 +525,15 @@ export function HooksSection(props: HooksSectionProps) {
               if (row.id) void saveHooks({ hook: { id: row.id, enabled: next } }, row.id);
             }}
           />
-        ) : (
-          <SettingsCard>
-            <StateBlock
-              kind="empty"
-              density="compact"
-              className="border-0 rounded-none"
-              title="暂不可配置钩子"
-              description={state.message || "请选择一个已安装且可用的会话实例。"}
-            />
-          </SettingsCard>
-        )}
+        ) : null}
       </RevalidatingContainer>
 
       <SettingsPageFooter
+        className="mt-4"
         status={footerStatus}
-        reloading={state.loading || state.revalidating || state.detecting}
+        statusTone="muted"
+        reloading={showManualReloadSpinner}
+        reloadDisabled={state.loading || state.detecting || state.saving}
         onReload={() => void syncCatalogAndLoad(true)}
       />
     </div>

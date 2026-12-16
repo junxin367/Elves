@@ -11,6 +11,7 @@ import { sharedSettingsState } from "../settings/shared-state";
 import { filterSideThreadSidebar, restoreSidebarPreferences, sidebarFilters } from "./actions";
 import { filterDeletedSidebar } from "./deletion-state";
 import {
+  applySidebarReadSuppressionToItems,
   cancelSidebarClearableRetry,
   clientUnreadBadgeRequest,
   clientUnreadBadgeTimer,
@@ -341,15 +342,7 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
         throw error;
       }
       if (generation !== foregroundReadGeneration || version !== sidebarVersion || !session || deviceId !== session.device.id) return;
-      const applyReadSuppressions = (items: any) =>
-        (items || []).map((item: any) => {
-          if (!sidebarReadRefreshSuppressions.has(item.id)) return item;
-          const priority: any =
-            item.priority?.attentionState === "unread"
-              ? { ...item.priority, attentionState: item.priority.active === true ? "active" : "idle" }
-              : item.priority;
-          return { ...item, hasUnreadTurn: false, ...(priority ? { priority } : {}) };
-        });
+      const applyReadSuppressions = (items: any) => applySidebarReadSuppressionToItems(items, sidebarReadRefreshSuppressions);
       const isMainThread = (item: any) => item.threadSource !== "subagent" && !item.source?.subAgent && !item.source?.subagent;
       result.recent = applyReadSuppressions(result.recent.filter(isMainThread));
       result.pinnedThreads = applyReadSuppressions(result.pinnedThreads.filter(isMainThread));
@@ -367,40 +360,7 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
       if (result.projectPreferencesWarning && result.projectPreferencesWarning !== getSidebar()?.projectPreferencesWarning)
         notice(result.projectPreferencesWarning, true);
       if (result.scheduledMessagesError && result.scheduledMessagesError !== getSidebar()?.scheduledMessagesError) notice(result.scheduledMessagesError, true);
-      // 用户要求（2026-12-10）：并发执行会话推进 priorityRevision 导致 recentPriorityClearableComplete=false 时，
-      // 同 priorityEpoch 下保留旧快照中仍留在优先事项且已核验非待处理的清除资格，避免已下沉会话“移出分组”瞬时闪灰；
-      // 同步对齐服务端 recent_priority::clearable 边界，排除未核验条目、requestsKnown=false 及 Codex 侧边不完整场景。
-      if (
-        result.recentPriorityClearableComplete === false &&
-        getSidebar() &&
-        Array.isArray(getSidebar().recentPriorityClearableIds) &&
-        getSidebar().recentPriorityClearableIds.length &&
-        Array.isArray(result.recentPriorityIds)
-      ) {
-        const prevEpoch: any = typeof getSidebar().priorityEpoch === "string" && getSidebar().priorityEpoch ? getSidebar().priorityEpoch : null;
-        const nextEpoch: any = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
-        if (prevEpoch === nextEpoch) {
-          const nextPrioritySet = new Set<any>(result.recentPriorityIds);
-          const nextThreadsById = new Map<any, any>();
-          for (const item of [...(result.recent || []), ...(result.pinnedThreads || [])]) {
-            if (item && typeof item.id === "string" && !nextThreadsById.has(item.id)) nextThreadsById.set(item.id, item);
-          }
-          const preserved: any = getSidebar().recentPriorityClearableIds.filter((id: any) => {
-            if (!nextPrioritySet.has(id)) return false;
-            if (freshReturnedIds && !freshReturnedIds.has(id)) return false;
-            const item: any = nextThreadsById.get(id);
-            if (!item || item.statusUnverified === true || item.requestsKnown === false) return false;
-            const isClaudeOrAgy: any = item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(id) || antigravityThreadId(id);
-            if (!isClaudeOrAgy && result.sideThreadsComplete === false) return false;
-            return typeof isRecentPriorityPendingState === "function"
-              ? !isRecentPriorityPendingState(item)
-              : item.hasUnreadTurn !== true && item.priority?.attentionState === "idle";
-          });
-          if (preserved.length) {
-            result.recentPriorityClearableIds = [...new Set<any>([...(result.recentPriorityClearableIds || []), ...preserved])];
-          }
-        }
-      }
+      result.recentPriorityClearableIds = preserveClearablePriorityIds(getSidebar(), result, freshReturnedIds);
       if (result.recentPriorityClearableComplete !== false) {
         if (clearableRetry.timer != null) {
           clearTimeout(clearableRetry.timer);
@@ -466,17 +426,89 @@ export async function loadSidebar(cursor: any = null, { fresh = false, resourceP
     if (sidebarRequest?.promise === promise) setSidebarRequest(null);
   }
 }
-const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "elves-priority-status-order-v1:";
-const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取优先事项常量、防闪灰锁、清理回执防倒写及状态优先下沉纯规则供 sidebarStore 委托复用。
+export const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "elves-priority-status-order-v1:";
+export const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
+export const PRIORITY_MAX_CLEAR_IDS = 4096;
+export const PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS = Object.freeze([600, 1_500, 3_000] as const);
 // 用户要求“状态优先”排序避免当前查看会话未读变已读或处理排队消息时立即下沉跳位：
 // 1. 当前正在查看的主会话变为已读空闲后持续原地保位，不启动下沉倒计时，直到切离会话或离开会话页；
 // 2. 切离无草稿会话后保留 4000ms 短缓冲（3～5 秒区间），存在未发送草稿时延长至 10000ms；
 // 3. 非当前会话从待处理变为已消除统一保留 3000ms 防抖宽限（吸收三端 750ms 队列出队到 turn/started 空窗与审批恢复间隙）；
 // 4. 倒计时到期时若指针悬停在优先事项区、正在按压或侧栏弹层展开，延后到交互结束后结算，避免在指针下跳行。
-const PRIORITY_DEMOTION_LEAVE_DELAY_MS = 4_000;
-const PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS = 10_000;
-const PRIORITY_DEMOTION_IDLE_GRACE_MS = 3_000;
-const PRIORITY_DEMOTION_POPUP_RECHECK_MS = 250;
+export const PRIORITY_DEMOTION_LEAVE_DELAY_MS = 4_000;
+export const PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS = 10_000;
+export const PRIORITY_DEMOTION_IDLE_GRACE_MS = 3_000;
+export const PRIORITY_DEMOTION_POPUP_RECHECK_MS = 250;
+
+// 用户要求（2026-12-10）：并发执行会话推进 priorityRevision 导致 recentPriorityClearableComplete=false 时，
+// 同 priorityEpoch 下保留旧快照中仍留在优先事项且已核验非待处理的清除资格，避免已下沉会话“移出分组”瞬时闪灰；
+// 同步对齐服务端 recent_priority::clearable 边界，排除未核验条目、requestsKnown=false 及 Codex 侧边不完整场景。
+export function preserveClearablePriorityIds(previousSidebar?: any, nextSidebar?: any, freshReturnedIds: any = null): any {
+  const baseClearable: any = Array.isArray(nextSidebar?.recentPriorityClearableIds) ? [...nextSidebar.recentPriorityClearableIds] : [];
+  if (
+    nextSidebar?.recentPriorityClearableComplete !== false ||
+    !previousSidebar ||
+    !Array.isArray(previousSidebar.recentPriorityClearableIds) ||
+    !previousSidebar.recentPriorityClearableIds.length ||
+    !Array.isArray(nextSidebar?.recentPriorityIds)
+  ) {
+    return baseClearable;
+  }
+  const prevEpoch: any = typeof previousSidebar.priorityEpoch === "string" && previousSidebar.priorityEpoch ? previousSidebar.priorityEpoch : null;
+  const nextEpoch: any = typeof nextSidebar.priorityEpoch === "string" && nextSidebar.priorityEpoch ? nextSidebar.priorityEpoch : null;
+  if (prevEpoch !== nextEpoch) return baseClearable;
+  const nextPrioritySet = new Set<any>(nextSidebar.recentPriorityIds);
+  const nextThreadsById = new Map<any, any>();
+  for (const item of [...(nextSidebar.recent || []), ...(nextSidebar.pinnedThreads || [])]) {
+    if (item && typeof item.id === "string" && !nextThreadsById.has(item.id)) nextThreadsById.set(item.id, item);
+  }
+  const preserved: any = previousSidebar.recentPriorityClearableIds.filter((id: any) => {
+    if (!nextPrioritySet.has(id)) return false;
+    if (freshReturnedIds && !freshReturnedIds.has(id)) return false;
+    const item: any = nextThreadsById.get(id);
+    if (!item || item.statusUnverified === true || item.requestsKnown === false) return false;
+    const isClaudeOrAgy: any = item.backend === "claude" || item.backend === "antigravity" || claudeThreadId(id) || antigravityThreadId(id);
+    if (!isClaudeOrAgy && nextSidebar.sideThreadsComplete === false) return false;
+    return !isRecentPriorityPendingState(item);
+  });
+  if (!preserved.length) return baseClearable;
+  return [...new Set<any>([...baseClearable, ...preserved])];
+}
+
+// 用户要求：对齐线上效果，协议规则以旧模块为准；从 6072e9be6 features/sidebar/list.js（L574-615）原样补迁 clearRecentPriority 回执版本防倒写与后台刷新裁决。
+export function evaluatePriorityClearResult(localState?: any, result?: any, submittedCount: any = 0): any {
+  if (!result?.removed || !Array.isArray(result.recentPriorityIds)) {
+    return { applied: false, needsBackgroundRefresh: false };
+  }
+  const serverRev: any = Number.isInteger(result.priorityRevision) ? result.priorityRevision : null;
+  const localRev: any = Number.isInteger(localState?.priorityRevision) ? localState.priorityRevision : null;
+  const serverEpoch: any = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
+  const localEpoch: any = typeof localState?.priorityEpoch === "string" && localState.priorityEpoch ? localState.priorityEpoch : null;
+  const epochChanged: any = serverEpoch !== null && localEpoch !== null && serverEpoch !== localEpoch;
+  const sameEpoch: any = !epochChanged && ((serverEpoch !== null && localEpoch !== null) || (serverEpoch === null && localEpoch === null));
+  const staleByRev: any = sameEpoch && serverRev !== null && localRev !== null && serverRev <= localRev;
+  if (staleByRev) {
+    return {
+      applied: false,
+      needsBackgroundRefresh: localState?.recentPriorityClearableComplete === false,
+    };
+  }
+  const remainingIds = new Set<any>(result.recentPriorityIds);
+  const removedIds = new Set<any>(Array.isArray(result.removedIds) ? result.removedIds : []);
+  const nextClearableIds: any = Array.isArray(localState?.recentPriorityClearableIds)
+    ? localState.recentPriorityClearableIds.filter((id: any) => remainingIds.has(id) && !removedIds.has(id))
+    : [];
+  const partialRemoval: any = submittedCount > 0 && result.removed < submittedCount;
+  return {
+    applied: true,
+    needsBackgroundRefresh: epochChanged || partialRemoval,
+    nextPriorityIds: [...new Set<any>(result.recentPriorityIds)],
+    nextClearableIds,
+    nextPriorityRevision: serverRev !== null ? serverRev : localRev,
+    nextPriorityEpoch: serverEpoch !== null ? serverEpoch : localEpoch,
+  };
+}
 let priorityStatusOrderCache: any = { scope: null, mode: null, state: null, observedRaw: null };
 let priorityStatusStorageProjectionOnly: any = false;
 let priorityDemotionState: any = { scope: null, entries: new Map<any, any>(), popupRecheckTimer: null };
@@ -564,6 +596,112 @@ function schedulePriorityDemotionTimer(entry?: any, now?: any): any {
   }, delay);
 }
 
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取状态优先下沉过渡纯状态机供 resolveEffectivePriorityPending 与 sidebarStore 共享唯一真源。
+export function stepPriorityDemotionState({
+  previousPending,
+  baseIds,
+  pendingById,
+  existingEntries,
+  nowMs,
+  focusedId,
+  blocked,
+  popupOnlyBlock = false,
+  hasUnsentDraft,
+}: any = {}): any {
+  const baseSet = new Set<any>(baseIds || []);
+  const nextEntries = new Map<any, any>();
+  const removedIds = new Set<any>();
+  const scheduledDueAt = new Map<any, any>();
+  const effectivePending = new Map<any, any>();
+  const demotedIds = new Set<any>();
+  const protectedIds = new Set<any>();
+  let needsPopupRecheck = false;
+
+  const getPrevPending = (id: any) =>
+    previousPending instanceof Map ? previousPending.get(id) === true : Boolean(previousPending && previousPending[id] === true);
+  const getExisting = (id: any) => (existingEntries instanceof Map ? existingEntries.get(id) || null : existingEntries?.[id] || null);
+
+  if (existingEntries instanceof Map) {
+    for (const id of existingEntries.keys()) {
+      if (!baseSet.has(id)) removedIds.add(id);
+    }
+  } else if (existingEntries && typeof existingEntries === "object") {
+    for (const id of Object.keys(existingEntries)) {
+      if (!baseSet.has(id)) removedIds.add(id);
+    }
+  }
+
+  for (const id of baseIds || []) {
+    if (!pendingById.has(id)) continue;
+    const rawPending = pendingById.get(id) === true;
+    const wasPending = getPrevPending(id);
+    const existing: any = getExisting(id);
+    if (rawPending) {
+      if (existing) removedIds.add(id);
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (!wasPending) {
+      if (existing) removedIds.add(id);
+      effectivePending.set(id, false);
+      continue;
+    }
+    // 以下为 wasPending === true && rawPending === false 的状态消除过渡期：
+    if (focusedId === id) {
+      if (existing) removedIds.add(id);
+      nextEntries.set(id, { mode: "focus-hold", dueAt: null });
+      effectivePending.set(id, true);
+      protectedIds.add(id);
+      continue;
+    }
+    if (!existing) {
+      const dueAt = nowMs + PRIORITY_DEMOTION_IDLE_GRACE_MS;
+      nextEntries.set(id, { mode: "grace", dueAt });
+      scheduledDueAt.set(id, dueAt);
+      effectivePending.set(id, true);
+      protectedIds.add(id);
+      continue;
+    }
+    if (existing.mode === "focus-hold") {
+      const hasDraft: any = typeof hasUnsentDraft === "function" ? Boolean(hasUnsentDraft(id)) : false;
+      const delay: any = hasDraft ? PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS : PRIORITY_DEMOTION_LEAVE_DELAY_MS;
+      const dueAt = nowMs + delay;
+      nextEntries.set(id, { mode: "grace", dueAt });
+      scheduledDueAt.set(id, dueAt);
+      effectivePending.set(id, true);
+      protectedIds.add(id);
+      continue;
+    }
+    if (existing.dueAt !== null && Number.isFinite(existing.dueAt) && nowMs < existing.dueAt) {
+      nextEntries.set(id, { mode: existing.mode, dueAt: existing.dueAt });
+      scheduledDueAt.set(id, existing.dueAt);
+      effectivePending.set(id, true);
+      protectedIds.add(id);
+      continue;
+    }
+    if (blocked) {
+      if (popupOnlyBlock) needsPopupRecheck = true;
+      nextEntries.set(id, { mode: existing.mode, dueAt: existing.dueAt ?? null });
+      effectivePending.set(id, true);
+      protectedIds.add(id);
+      continue;
+    }
+    removedIds.add(id);
+    effectivePending.set(id, false);
+    demotedIds.add(id);
+  }
+
+  return {
+    effectivePending,
+    demotedIds,
+    protectedIds,
+    nextEntries,
+    removedIds,
+    scheduledDueAt,
+    needsPopupRecheck,
+  };
+}
+
 function resolveEffectivePriorityPending(scope?: any, previous?: any, baseIds?: any, pendingById?: any): any {
   if (priorityDemotionState.scope !== scope) {
     clearPriorityDemotionState(scope);
@@ -573,88 +711,42 @@ function resolveEffectivePriorityPending(scope?: any, previous?: any, baseIds?: 
     clearPriorityDemotionState(scope);
     return { effectivePending: pendingById, demotedIds: new Set<any>() };
   }
-  const baseSet = new Set<any>(baseIds || []);
-  for (const [id, entry] of [...priorityDemotionState.entries.entries()]) {
-    if (!baseSet.has(id)) {
-      if (entry.timer != null) clearTimeout(entry.timer);
-      priorityDemotionState.entries.delete(id);
-    }
-  }
   const now: any = Date.now();
   const focusedId: any = focusedRecentPriorityThreadId();
   const blocked: any = isPriorityDemotionBlocked();
-  const effectivePending = new Map<any, any>();
-  const demotedIds = new Set<any>();
-  let needsPopupRecheck: any = false;
-  for (const id of baseIds || []) {
-    if (!pendingById.has(id)) continue;
-    const rawPending = pendingById.get(id) === true;
-    const wasPending = previous.pending?.get(id) === true;
-    const existing: any = priorityDemotionState.entries.get(id) || null;
-    if (rawPending) {
-      if (existing) {
-        if (existing.timer != null) clearTimeout(existing.timer);
-        priorityDemotionState.entries.delete(id);
-      }
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (!wasPending) {
-      if (existing) {
-        if (existing.timer != null) clearTimeout(existing.timer);
-        priorityDemotionState.entries.delete(id);
-      }
-      effectivePending.set(id, false);
-      continue;
-    }
-    // 以下为 wasPending === true && rawPending === false 的状态消除过渡期：
-    if (focusedId === id) {
-      if (existing?.timer != null) clearTimeout(existing.timer);
-      priorityDemotionState.entries.set(id, { mode: "focus-hold", dueAt: null, timer: null });
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (!existing) {
-      const entry: any = { mode: "grace", dueAt: now + PRIORITY_DEMOTION_IDLE_GRACE_MS, timer: null };
-      priorityDemotionState.entries.set(id, entry);
-      schedulePriorityDemotionTimer(entry, now);
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (existing.mode === "focus-hold") {
-      const hasDraft: any = threadHasUnsentDraft(id);
-      const delay: any = hasDraft ? PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS : PRIORITY_DEMOTION_LEAVE_DELAY_MS;
-      existing.mode = "grace";
-      existing.dueAt = now + delay;
-      schedulePriorityDemotionTimer(existing, now);
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (Number.isFinite(existing.dueAt) && now < existing.dueAt) {
-      if (existing.timer == null) schedulePriorityDemotionTimer(existing, now);
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (blocked) {
-      const root: any = $("#sidebar-content");
-      if (root?._sidebarPressGuard?.active !== true && root?._priorityHoverGuard?.hovering !== true) {
-        needsPopupRecheck = true;
-      }
-      effectivePending.set(id, true);
-      continue;
-    }
-    if (existing.timer != null) clearTimeout(existing.timer);
+  const root: any = $("#sidebar-content");
+  const popupOnlyBlock: any = root?._sidebarPressGuard?.active !== true && root?._priorityHoverGuard?.hovering !== true;
+  const stepped: any = stepPriorityDemotionState({
+    previousPending: previous.pending,
+    baseIds,
+    pendingById,
+    existingEntries: priorityDemotionState.entries,
+    nowMs: now,
+    focusedId,
+    blocked,
+    popupOnlyBlock,
+    hasUnsentDraft: threadHasUnsentDraft,
+  });
+  for (const id of stepped.removedIds) {
+    const existing: any = priorityDemotionState.entries.get(id);
+    if (existing?.timer != null) clearTimeout(existing.timer);
     priorityDemotionState.entries.delete(id);
-    effectivePending.set(id, false);
-    demotedIds.add(id);
   }
-  if (needsPopupRecheck) {
+  for (const [id, nextEntry] of stepped.nextEntries) {
+    const prev: any = priorityDemotionState.entries.get(id);
+    const entry: any = { mode: nextEntry.mode, dueAt: nextEntry.dueAt, timer: prev?.timer ?? null };
+    priorityDemotionState.entries.set(id, entry);
+    if (stepped.scheduledDueAt.has(id) && (prev?.mode !== entry.mode || prev?.dueAt !== entry.dueAt || entry.timer == null)) {
+      schedulePriorityDemotionTimer(entry, now);
+    }
+  }
+  if (stepped.needsPopupRecheck) {
     schedulePriorityDemotionPopupRecheck();
   } else if (!hasExpiredPriorityDemotion(now) && priorityDemotionState.popupRecheckTimer != null) {
     clearTimeout(priorityDemotionState.popupRecheckTimer);
     priorityDemotionState.popupRecheckTimer = null;
   }
-  return { effectivePending, demotedIds };
+  return { effectivePending: stepped.effectivePending, demotedIds: stepped.demotedIds };
 }
 
 export function recentPriorityOrderStorageKey(scope?: any): any {
@@ -823,27 +915,14 @@ function resetPriorityStatusOrderForDefault(scope?: any, authoritative?: any): a
   }
 }
 
-// 冷启动展示缓存（sidebarSnapshot）已剥离全部实时状态字段：纯只读投影已保存的状态优先序，
-// 绝不覆写内存状态机或 localStorage，防止首读返回前被单条 SSE/请求挤压前置未消除会话。
-function projectRecentPriorityReadOnly(scope?: any, baseIds?: any): any {
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取按已知状态优先序只读投影纯函数供 projectRecentPriorityReadOnly 与 sidebarStore 共享唯一真源。
+export function projectPriorityIdsByKnownOrder(knownOrder?: any, baseIds?: any): any {
   const uniqueBaseIds: any = [];
   const baseSet = new Set<any>();
   for (const id of baseIds || []) {
     if (typeof id !== "string" || !id || baseSet.has(id)) continue;
     baseSet.add(id);
     uniqueBaseIds.push(id);
-  }
-  const { available, raw } = readRawPersistedPriorityStatusOrder(scope);
-  let knownOrder: any = null;
-  if (
-    priorityStatusOrderCache.scope === scope &&
-    priorityStatusOrderCache.mode === "status" &&
-    priorityStatusOrderCache.state &&
-    (!available || raw === priorityStatusOrderCache.observedRaw)
-  ) {
-    knownOrder = priorityStatusOrderCache.state.order;
-  } else if (available) {
-    knownOrder = parsePersistedPriorityStatusOrder(raw)?.order || null;
   }
   if (!knownOrder?.length) return uniqueBaseIds;
   const placed = new Set<any>();
@@ -858,6 +937,24 @@ function projectRecentPriorityReadOnly(scope?: any, baseIds?: any): any {
     if (!placed.has(id)) projected.push(id);
   }
   return projected;
+}
+
+// 冷启动展示缓存（sidebarSnapshot）已剥离全部实时状态字段：纯只读投影已保存的状态优先序，
+// 绝不覆写内存状态机或 localStorage，防止首读返回前被单条 SSE/请求挤压前置未消除会话。
+function projectRecentPriorityReadOnly(scope?: any, baseIds?: any): any {
+  const { available, raw } = readRawPersistedPriorityStatusOrder(scope);
+  let knownOrder: any = null;
+  if (
+    priorityStatusOrderCache.scope === scope &&
+    priorityStatusOrderCache.mode === "status" &&
+    priorityStatusOrderCache.state &&
+    (!available || raw === priorityStatusOrderCache.observedRaw)
+  ) {
+    knownOrder = priorityStatusOrderCache.state.order;
+  } else if (available) {
+    knownOrder = parsePersistedPriorityStatusOrder(raw)?.order || null;
+  }
+  return projectPriorityIdsByKnownOrder(knownOrder, baseIds);
 }
 
 export function orderRecentPriorityByStatus(scope?: any, baseIds?: any, pendingById?: any): any {

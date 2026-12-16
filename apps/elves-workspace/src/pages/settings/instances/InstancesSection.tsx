@@ -751,7 +751,7 @@ export function InstancesSection(props: InstancesSectionProps) {
     !runtimeBridge.sharedSettings.sharedSettingsWritable();
 
   return (
-    <div className="flex flex-col gap-5" data-testid="settings-section-instances">
+    <div className="flex flex-col gap-[26px] max-[760px]:gap-5" data-testid="settings-section-instances">
       <InstanceHeaderCard
         instances={s.instances}
         selectedId={s.selectedId}
@@ -784,7 +784,7 @@ export function InstancesSection(props: InstancesSectionProps) {
       <InstanceGeneralBody ctrl={ctrl} runtimeBridge={runtimeBridge} effectiveHidden={effectiveHidden} showManualReloadSpinner={showManualReloadSpinner} />
       <SettingsPageFooter
         status={footerStatus}
-        statusTone={io.statusMessage && (io.needsRead || io.statusMessage.includes("失败") || io.statusMessage.includes("不可用")) ? "warning" : "muted"}
+        statusTone="muted"
         onReload={() => void ctrl.handleReloadAll()}
         reloading={showManualReloadSpinner}
         reloadDisabled={controlsLocked || io.loading || runtime.localBusy || !connected}

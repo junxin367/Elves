@@ -1,7 +1,8 @@
 import type { ReactNode, RefObject } from "react";
-import type { MermaidBlockRenderProps } from "../../engines/markdown";
+import type { MarkdownViewProps, MermaidBlockRenderProps } from "../../engines/markdown";
 import type { ScrollAnchorController } from "../../engines/virtual";
 import type { QuestionSubmissionPayload } from "./ApprovalDock";
+import type { ConversationDockStageOptionalExtras } from "./ConversationDockStage";
 import type { NewChatInstanceOption, NewChatProjectOption, PendingReceiptItem } from "./ComposerBanners";
 import type { MessageEditSavePayload } from "./MessageEditInline";
 import type {
@@ -29,6 +30,7 @@ import type {
   SlashAutocompleteItem,
   TopQuoteCard,
   TranscriptItem,
+  TranscriptMediaAsset,
   TranscriptWindowMode,
   UserMessageNavEntry,
   WorkspaceFileCandidate,
@@ -38,9 +40,24 @@ import type { PromptComposerFastModeState, PromptEditorBridge, PromptEditorDocSn
 export interface MessageQuoteSelectionPayload {
   readonly message: TranscriptItem;
   readonly selectedText: string;
+  readonly kind?: TopQuoteCard["kind"];
+  readonly role?: string;
+  readonly sourcePath?: string;
+  readonly sourceProjectId?: string;
+  readonly sourceThreadId?: string;
+  readonly lineStart?: number;
+  readonly lineEnd?: number;
+  readonly language?: string;
+  readonly inMobileFullScreen?: boolean;
 }
 
-export interface ConversationPaneProps {
+export interface VideoPreviewTarget {
+  readonly src: string;
+  readonly poster?: string;
+  readonly title: string;
+}
+
+export interface ConversationPaneProps extends Partial<ConversationDockStageOptionalExtras> {
   /** 多实例会话面板权威身份（main / side / subagent + bindingEpoch + capabilities） */
   readonly pane: ConversationPaneIdentity;
   /** 已对账的会话正文消息列表 */
@@ -85,11 +102,14 @@ export interface ConversationPaneProps {
   readonly approvals?: readonly ApprovalRequestItem[];
   readonly questions?: readonly QuestionRequestItem[];
   readonly elicitations?: readonly ElicitationRequestItem[];
+  /** 审批/提问/表单统一原始到达顺序 ID 列表（供 1/N 多请求 Deck 保序展示） */
+  readonly dockRequestOrder?: readonly string[];
   readonly dockMode?: ApprovalDockMode;
   readonly onDockModeChange?: (nextMode: ApprovalDockMode) => void;
   readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision) => void;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
+  readonly onSkipQuestion?: (requestId: string) => void;
   readonly onSubmitElicitation?: (payload: ElicitationSubmissionPayload) => void;
   /** 输入区受控状态与模型配置（subagent 只读面板自动隐藏） */
   readonly composerText?: string;
@@ -192,6 +212,13 @@ export interface ConversationPaneProps {
   readonly showUserMessageNavRail?: boolean;
   readonly onJumpToMessage?: (messageId: string, entry?: UserMessageNavEntry) => void;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onOpenBrowser?: MarkdownViewProps["onOpenBrowser"];
+  readonly getFileMenuOptions?: MarkdownViewProps["getFileMenuOptions"];
+  readonly openFileContextMenu?: MarkdownViewProps["openFileContextMenu"];
+  readonly prefetchFileContextMenu?: MarkdownViewProps["prefetchFileContextMenu"];
+  readonly onCopyImageStatus?: MarkdownViewProps["onCopyImageStatus"];
+  readonly onRetryMedia?: (asset: TranscriptMediaAsset, item?: TranscriptItem) => void;
+  readonly onOpenVideo?: (target: VideoPreviewTarget) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly onCheckReceiptStatus?: (receipt: TranscriptItem) => void;
   readonly renderMermaidBlock?: (props: MermaidBlockRenderProps) => ReactNode;
@@ -200,6 +227,9 @@ export interface ConversationPaneProps {
   readonly isDesktopClient?: boolean;
   readonly isAndroidContainer?: boolean;
   readonly isMobileViewport?: boolean;
+  /** 会话历史加载失败文案（无框内联展示 errorCircle + 文案 + 重试按钮，对齐 6072e9be6） */
+  readonly historyError?: string | null;
+  readonly onRetryHistory?: () => void;
   readonly emptyState?: ReactNode;
   readonly className?: string;
 }

@@ -648,7 +648,7 @@ export function ClaudeMappingsTable(props: ClaudeMappingsTableProps) {
                   disabled={disabled}
                   onClick={() => onRemoveRow(index)}
                 >
-                  <Icon name="trash" size={14} />
+                  <Icon name="trash" size={16} />
                 </Button>
               ) : null}
             </td>

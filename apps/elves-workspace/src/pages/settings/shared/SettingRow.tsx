@@ -12,16 +12,16 @@ export interface SettingsSectionProps {
 
 /**
  * 设置页分区容器：标题与可选右侧动作 + 分组内容。
- * 遵循 DESIGN.md 与产品规范：卡片标题使用正文加粗，外层留白清晰，支持自定义背景半透明透出。
+ * 对齐线上基线 .appearance-section > h4：分组小标题采用灰色次级文字（text-muted）与 10px 下间距，卡片圆角 16px，支持自定义背景半透明透出。
  */
 export function SettingsSection({ id, title, description, headerAction, children, className }: SettingsSectionProps) {
   return (
-    <section id={id} className={cn("flex flex-col gap-3", className)}>
+    <section id={id} className={cn("flex flex-col gap-[10px]", className)}>
       {title || description || headerAction ? (
-        <header className="flex flex-wrap items-end justify-between gap-2 px-0.5">
+        <header className="flex flex-wrap items-end justify-between gap-2">
           <div className="min-w-0 flex-1">
-            {title ? <h3 className="m-0 text-[length:var(--control-font-size-lg,14px)] font-semibold leading-[1.35] text-fg">{title}</h3> : null}
-            {description ? <p className="mt-0.5 mb-0 text-[length:var(--menu-description-font-size,11px)] leading-[1.45] text-muted">{description}</p> : null}
+            {title ? <h3 className="m-0 text-[0.92857rem] font-semibold leading-[1.5] text-muted">{title}</h3> : null}
+            {description ? <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">{description}</p> : null}
           </div>
           {headerAction ? <div className="flex shrink-0 items-center gap-2">{headerAction}</div> : null}
         </header>
@@ -39,11 +39,11 @@ export interface SettingsCardProps {
 
 /**
  * 标准设置卡片：
- * 显式声明 data-workspace-surface="card"，当开启自定义背景图时自动启用 52% 半透明卡片底色。
+ * 显式声明 data-workspace-surface="card"，当开启自定义背景图时自动启用 52% 半透明卡片底色，沿用基线 16px 圆角。
  */
 export function SettingsCard({ children, className, padded = false }: SettingsCardProps) {
   return (
-    <div data-workspace-surface="card" className={cn("rounded-[12px] border border-line bg-card overflow-hidden", padded && "p-4", className)}>
+    <div data-workspace-surface="card" className={cn("overflow-hidden rounded-[16px] border border-line bg-card", padded && "p-4 max-[760px]:p-3", className)}>
       {children}
     </div>
   );
@@ -99,7 +99,13 @@ export function SettingRow({
   const showMetaSlot = hasError || Boolean(description) || reserveErrorSlot;
 
   return (
-    <div className={cn("border-b border-line px-4 py-3 last:border-b-0 transition-opacity duration-150", disabled && "opacity-60", className)}>
+    <div
+      className={cn(
+        "flex min-h-[61px] flex-col justify-center border-b border-line px-4 py-3 last:min-h-[60px] last:border-b-0 transition-opacity duration-150 max-[760px]:p-3",
+        disabled && "opacity-60",
+        className,
+      )}
+    >
       <div
         className={cn(
           "flex min-h-[36px] justify-between gap-4",
@@ -107,26 +113,26 @@ export function SettingRow({
           stackOnNarrow && "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5",
         )}
       >
-        <div className={cn("flex min-w-0 flex-1 flex-col gap-0.5", reserveErrorSlot && !description && "min-h-[36px] justify-center")}>
+        <div className={cn("flex min-w-0 flex-1 flex-col gap-1.5", reserveErrorSlot && !description && "min-h-[36px] justify-center")}>
           <div className="flex flex-wrap items-center gap-2">
             {htmlFor ? (
-              <label htmlFor={htmlFor} className="text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.38] text-fg cursor-default select-none">
+              <label htmlFor={htmlFor} className="text-[1rem] font-normal leading-[1.5] text-fg cursor-default select-none">
                 {title}
               </label>
             ) : (
-              <span className="text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.38] text-fg">{title}</span>
+              <span className="text-[1rem] font-normal leading-[1.5] text-fg">{title}</span>
             )}
             {badge ? <span className="inline-flex items-center">{badge}</span> : null}
           </div>
 
           {showMetaSlot ? (
-            <div className={cn("min-h-[16px] text-[length:var(--menu-description-font-size,11px)] leading-[1.45]", !hasError && !description && "invisible")}>
+            <div className={cn("min-h-[16px] text-[0.85714rem] leading-[1.5] max-[760px]:text-[0.78571rem]", !hasError && !description && "invisible")}>
               {hasError ? (
                 <span role="alert" className="block break-words text-danger-text">
                   {error}
                 </span>
               ) : description ? (
-                <span className="block break-words text-muted">{description}</span>
+                <span className="block break-words text-fg-secondary">{description}</span>
               ) : (
                 <span aria-hidden="true">&nbsp;</span>
               )}
@@ -229,7 +235,7 @@ export function SettingsPageFooter({
       <div className="flex min-h-9 min-w-0 flex-1 flex-col justify-center gap-1">
         {leading}
         <p
-          role="status"
+          role={status ? "status" : undefined}
           aria-live="polite"
           className={cn("m-0 break-words text-[length:var(--control-font-size-sm,12px)] leading-[1.45]", statusToneClasses[statusTone])}
         >

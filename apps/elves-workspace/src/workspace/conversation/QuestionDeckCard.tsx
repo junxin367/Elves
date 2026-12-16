@@ -1,6 +1,7 @@
 import { cn } from "@elves/ui";
 import { type MouseEvent, type TouchEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type DockDeckEntry,
   QUESTION_AUTO_ADVANCE_MS,
   type QuestionFieldItem,
   type QuestionRequestItem,
@@ -27,9 +28,13 @@ export interface QuestionDeckCardProps {
   readonly allQuestions: readonly QuestionRequestItem[];
   readonly activeRequestIndex: number;
   readonly onSelectRequest: (id: string) => void;
+  readonly deckEntries?: readonly DockDeckEntry[];
+  readonly activeDeckIndex?: number;
+  readonly onSelectDeckRequest?: (id: string) => void;
   readonly backgroundApprovalCount: number;
   readonly onCollapse: () => void;
   readonly onSubmit?: (payload: QuestionSubmissionPayload) => void;
+  readonly onSkip?: (requestId: string) => void;
   readonly onCancel?: (requestId: string, kind: "cancel" | "deny") => void;
   readonly onProgressChange?: (answeredCount: number, totalCount: number) => void;
   readonly isMobile: boolean;
@@ -112,9 +117,13 @@ export function QuestionDeckCard({
   allQuestions,
   activeRequestIndex,
   onSelectRequest,
+  deckEntries,
+  activeDeckIndex,
+  onSelectDeckRequest,
   backgroundApprovalCount,
   onCollapse,
   onSubmit,
+  onSkip,
   onCancel,
   onProgressChange,
   isMobile,
@@ -244,11 +253,15 @@ export function QuestionDeckCard({
       data-mobile={isMobile ? "true" : "false"}
       aria-label="需要你回答"
       className={cn(
-        "approval-card question-card flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-composer text-fg",
+        // 用户要求（6072e9be6:conversation.css & OPT-023）：三段式卡片采用 20px（手机 18px）圆角与 bg-side 语义表面色
+        "approval-card question-card flex w-full min-w-0 flex-col overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side text-fg",
         isMobile ? "max-h-[min(430px,60dvh)]" : "max-h-[min(460px,56dvh)]",
       )}
     >
       <QuestionDeckHeader
+        deckEntries={deckEntries}
+        activeDeckIndex={activeDeckIndex}
+        onSelectDeckRequest={onSelectDeckRequest}
         allQuestions={allQuestions}
         activeRequestIndex={activeRequestIndex}
         questionRequest={questionRequest}
@@ -295,6 +308,7 @@ export function QuestionDeckCard({
         firstUnansweredRequiredIdx={firstUnansweredRequiredIdx}
         autoAdvance={autoAdvance}
         reducedMotion={reducedMotion}
+        onSkip={onSkip}
         onCancel={onCancel}
         onPrimaryAction={handlePrimaryAction}
       />

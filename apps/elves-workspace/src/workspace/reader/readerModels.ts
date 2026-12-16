@@ -19,8 +19,9 @@ import type {
  *   大文件分窗边界、全格式文件预览分派、压缩包目录树构造以及跨会话 HTML 预览 LRU 保活。
  */
 
-/** 面板宽度硬约束（px）：最小值 320px、最大值 960px、默认 480px（与原基线及拖拽/键盘调宽联动核对） */
+/** 面板宽度约束（px）：最小值 320px、默认 480px；超宽屏不设 960px 硬上限，由当前视口可用上限动态钳位（T-07） */
 export const READER_MIN_WIDTH = 320;
+/** 历史常量仅保留给未知视口宽度时的键盘 End 兜底参考，不再对超宽屏做 960px 硬截断 */
 export const READER_MAX_WIDTH = 960;
 export const READER_DEFAULT_WIDTH = 480;
 /** 右侧面板宽度持久化 localStorage 存储键（对齐旧工作区基线） */
@@ -101,18 +102,26 @@ export function sanitizeOptionalId(value: string | null | undefined): string | u
 }
 
 /**
- * 钳位右侧面板宽度至合法区间 [320, 960]（px），非法值回退默认值 480px。
- * 若传入当前视口可用上限 maxAvailableWidth，则在不超过上限的同时保证不低于最小下限 320px。
+ * 钳位右侧面板宽度（对齐 T-07 / 6072e9be6:reader-layout.js）：
+ * - 取消 960px 硬上限，支持超宽屏按视口动态上限自由拖宽；
+ * - 传入当前可用宽度 maxAvailableWidth 时钳位至 [320, max(320, floor(maxAvailableWidth))]；
+ * - 未传 maxAvailableWidth 时仅保底最小值 320px，不截断已持久化的用户偏好宽度。
  */
 export function clampReaderWidth(width: number, maxAvailableWidth?: number): number {
-  const effectiveMax =
-    typeof maxAvailableWidth === "number" && Number.isFinite(maxAvailableWidth) && maxAvailableWidth > 0
-      ? Math.max(READER_MIN_WIDTH, Math.min(READER_MAX_WIDTH, Math.floor(maxAvailableWidth)))
-      : READER_MAX_WIDTH;
+  const hasDynamicMax = typeof maxAvailableWidth === "number" && Number.isFinite(maxAvailableWidth) && maxAvailableWidth > 0;
+  const effectiveMax = hasDynamicMax ? Math.max(READER_MIN_WIDTH, Math.floor(maxAvailableWidth)) : Number.POSITIVE_INFINITY;
   if (typeof width !== "number" || !Number.isFinite(width)) {
     return Math.min(READER_DEFAULT_WIDTH, effectiveMax);
   }
   return Math.max(READER_MIN_WIDTH, Math.min(effectiveMax, Math.round(width)));
+}
+
+/**
+ * 分离持久化偏好宽度（preferredWidth）与当前窗口有效渲染宽度（effectiveWidth）：
+ * 窄窗口自动按 maxAvailableWidth 钳位，不覆盖 localStorage 中记录的偏好宽度，扩宽窗口时自动恢复。
+ */
+export function resolveEffectiveReaderWidth(preferredWidth: number, maxAvailableWidth?: number): number {
+  return clampReaderWidth(preferredWidth, maxAvailableWidth);
 }
 
 /**
@@ -442,7 +451,7 @@ export function deriveTabTitle(kind: ReaderTabKind, path?: string, explicitTitle
   if (custom) return custom;
   switch (kind) {
     case "files":
-      return "文件";
+      return "打开文件";
     case "changes":
       return "变更";
     case "side":
@@ -463,12 +472,16 @@ export function deriveTabTitle(kind: ReaderTabKind, path?: string, explicitTitle
     case "file": {
       const normalized = normalizeReaderPath(path);
       if (!normalized) {
-        if (kind === "diff") return "差异";
+        if (kind === "diff") return "变更";
         if (kind === "html-preview") return "HTML 预览";
         return "文件详情";
       }
       const segments = normalized.split("/").filter(Boolean);
-      return segments[segments.length - 1] ?? normalized;
+      const baseName = segments[segments.length - 1] ?? normalized;
+      if (kind === "diff") {
+        return baseName.endsWith(" · 变更") ? baseName : `${baseName} · 变更`;
+      }
+      return baseName;
     }
   }
 }

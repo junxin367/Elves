@@ -2,6 +2,7 @@ import { Badge, Button, Icon, Spinner, cn } from "@elves/ui";
 import { type ReactNode, useState } from "react";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
 import type { TranscriptEditedFileEntry, TranscriptErrorPayload, TranscriptSubagentInfo, TranscriptToolCallInfo } from "./conversationCoreModel";
+import { CommandShellBlock } from "./ConversationPaneHelpers";
 import {
   type CompactionStateSnapshot,
   isRetryableTurnError,
@@ -9,6 +10,24 @@ import {
   resolveCompactionBannerState,
   splitErrorLinkedSegments,
 } from "./transcriptFeaturesModel";
+
+function splitEditedFilePath(pathValue: string): { readonly dir: string; readonly name: string } {
+  const normalized = String(pathValue || "").replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  if (idx < 0) return { dir: "", name: normalized };
+  return { dir: normalized.slice(0, idx + 1), name: normalized.slice(idx + 1) };
+}
+
+function resolveEditedFileInlineDiff(file: TranscriptEditedFileEntry): string {
+  if (typeof file.diff === "string" && file.diff.trim()) return file.diff;
+  if (Array.isArray(file.records) && file.records.length > 0) {
+    return file.records
+      .map(record => (typeof record.diff === "string" ? record.diff.trim() : ""))
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  return "";
+}
 
 /* ---------- 1. 工具调用详情卡片与延迟工具输出按需水合 ---------- */
 
@@ -71,15 +90,16 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
         onClick={() => setOpen(prev => !prev)}
         className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[10px] border-0 bg-transparent px-3 py-2 text-left text-[length:var(--control-font-size-md,13px)] select-none [-webkit-user-select:none] hover:bg-hover/60"
       >
+        {/* 对齐 6072e9be6 conversation.css:558,563：工具卡运行态 Spinner 12px，中断及其他终态图标统一 14px。 */}
         <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
           {isRunning ? (
-            <Spinner size={13} data-icon="sessionActive" />
+            <Spinner size={12} data-icon="sessionActive" />
           ) : isFailed ? (
-            <Icon name="alertTriangle" size={14} className="text-danger-text" />
+            <Icon name="toolFailed" size={14} className="text-danger-text" />
           ) : isInterrupted ? (
-            <Icon name="stop" size={13} className="text-warning-text" />
+            <Icon name="toolInterrupted" size={14} className="text-warning-text" />
           ) : (
-            <Icon name={toolCall.command ? "terminal" : "settings"} size={14} className="text-muted" />
+            <Icon name={toolCall.command ? "terminal" : "toolDone"} size={14} className="text-muted" />
           )}
         </span>
         <span className="min-w-0 flex-1 truncate font-medium text-fg">{toolCall.title || toolCall.toolName}</span>
@@ -102,7 +122,8 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
               : "延迟输出"}
           </Badge>
         ) : null}
-        <Icon name="chevronRight" size={13} className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")} />
+        {/* 对齐 6072e9be6 conversation.css:798,813：工具卡折叠箭头固定 12px。 */}
+        <Icon name="chevronRight" size={12} className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")} />
       </button>
 
       {open ? (
@@ -111,25 +132,33 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
           className="tool-body flex flex-col gap-2 border-t border-line px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] select-text"
         >
           {toolCall.command ? (
-            <pre className="m-0 max-h-32 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg select-text">
-              <code>{toolCall.command}</code>
-            </pre>
-          ) : null}
+            <CommandShellBlock
+              commandText={toolCall.command}
+              outputText={toolCall.output || ""}
+              outputPreview={toolCall.outputPreview}
+              outputDeferred={needsHydration}
+              outputDataRole={toolCall.output ? "tool-call-hydrated-output" : undefined}
+            />
+          ) : (
+            <>
+              {toolCall.argumentsText ? (
+                <pre className="m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text">
+                  <code>{toolCall.argumentsText}</code>
+                </pre>
+              ) : null}
 
-          {toolCall.argumentsText ? (
-            <pre className="m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text">
-              <code>{toolCall.argumentsText}</code>
-            </pre>
-          ) : null}
+              {toolCall.output ? (
+                <pre
+                  data-role="tool-call-hydrated-output"
+                  className="tool-output m-0 max-h-64 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text"
+                >
+                  <code>{toolCall.output}</code>
+                </pre>
+              ) : null}
+            </>
+          )}
 
-          {toolCall.output ? (
-            <pre
-              data-role="tool-call-hydrated-output"
-              className="tool-output m-0 max-h-64 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text"
-            >
-              <code>{toolCall.output}</code>
-            </pre>
-          ) : needsHydration ? (
+          {!toolCall.output && needsHydration ? (
             <div data-role="tool-call-deferred-stub" className="flex flex-col gap-2">
               {toolCall.outputPreview ? (
                 <pre className="tool-output m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-bg px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-muted select-text">
@@ -159,16 +188,16 @@ export function ToolCallDetailCard({ itemId, toolCall, onHydrateToolOutput, clas
               </div>
               {hydrateError ? <p className="m-0 text-[length:var(--menu-description-font-size,11px)] text-danger-text select-text">{hydrateError}</p> : null}
             </div>
-          ) : (
+          ) : !toolCall.output && !toolCall.command ? (
             <p className="m-0 text-muted select-text">{isRunning ? "工具尚未返回结果。" : "此工具没有返回可展示的内容。"}</p>
-          )}
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-/* ---------- 2. 编辑文件汇总卡（点击直达右侧 Diff 标签 onOpenDiff） ---------- */
+/* ---------- 2. 编辑文件汇总卡（对齐 6072e9be6:edited-files.js & conversation.css:1062-1087） ---------- */
 
 export interface EditedFilesSummaryCardProps {
   readonly files: readonly TranscriptEditedFileEntry[];
@@ -177,84 +206,125 @@ export interface EditedFilesSummaryCardProps {
   readonly className?: string;
 }
 
-const EDITED_FILE_KIND_LABELS: Readonly<Record<NonNullable<TranscriptEditedFileEntry["kind"]>, string>> = {
-  add: "新增",
-  update: "修改",
-  delete: "删除",
-  rename: "移动",
-};
-
-// 用户要求（edited-files.js:458 & conversation.css:1061,1078）：
-// 图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸（40×40）与居中由独立容器 .edited-files-icon 承载，内部图标保持纯图形尺寸；
-// 文件阅读字号覆盖差异正文，文件名与汇总列表继续使用原界面字号。
+// 用户要求（edited-files.js:458 & conversation.css:1061-1087）：
+// - 图标尺寸仅按图形规格设置，不承担布局职责：底框尺寸（40×40）与居中由独立容器 .edited-files-icon 承载，内部 fileChange 图标保持 20px；
+// - 文件路径拆分为浅色目录前缀 + 前景色文件名（.edited-files-name），不叠多余标签徽章，右侧展示 +N -M；
+// - 超过 3 个文件时折叠，底部渲染全宽按钮“再显示 N 个文件 / 收起”（select-none 满足 T-D6）；
+// - 文件阅读字号覆盖差异正文（var(--file-reading-font-size, 13px)），文件名与汇总列表继续使用原界面字号。
 export function EditedFilesSummaryCard({ files, incomplete = false, onOpenDiff, className }: EditedFilesSummaryCardProps) {
   const [expanded, setExpanded] = useState(files.length <= 3);
   if (files.length === 0) return null;
 
   const visibleFiles = expanded ? files : files.slice(0, 3);
-  const allHaveStats = files.every(f => typeof f.additions === "number" && typeof f.deletions === "number");
-  const totalAdditions = allHaveStats ? files.reduce((sum, f) => sum + (f.additions ?? 0), 0) : null;
-  const totalDeletions = allHaveStats ? files.reduce((sum, f) => sum + (f.deletions ?? 0), 0) : null;
+  const hiddenCount = Math.max(0, files.length - visibleFiles.length);
+  const hasAnyStats = files.some(f => typeof f.additions === "number" || typeof f.deletions === "number");
+  const totalAdditions = hasAnyStats ? files.reduce((sum, f) => sum + (typeof f.additions === "number" ? f.additions : 0), 0) : null;
+  const totalDeletions = hasAnyStats ? files.reduce((sum, f) => sum + (typeof f.deletions === "number" ? f.deletions : 0), 0) : null;
 
   return (
     <section
       data-role="edited-files-summary-card"
       aria-label="已编辑文件汇总"
-      className={cn("edited-files-card flex w-full flex-col overflow-hidden rounded-[10px] border border-line bg-side/50 text-fg", className)}
+      className={cn(
+        "edited-files-card mb-2 flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-side text-[length:var(--font-size,14px)] text-fg",
+        className,
+      )}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-[length:var(--control-font-size-sm,12px)]">
-        <div className="flex min-w-0 items-center gap-2 font-medium text-fg">
-          <span className="edited-files-icon inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] text-muted" aria-hidden="true">
-            <Icon name="file" size={14} />
-          </span>
-          <span className="truncate">{incomplete ? `已加载 ${files.length} 个文件的修改` : `已编辑 ${files.length} 个文件`}</span>
+      <div className="edited-files-heading flex items-center gap-3 px-3.5 py-3 leading-[1.5]">
+        <span className="edited-files-icon inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-bg text-muted" aria-hidden="true">
+          <Icon name="fileChange" size={20} />
+        </span>
+        <div className="edited-files-title grid min-w-0 flex-1 gap-[3px]">
+          <span className="truncate font-semibold text-fg">{incomplete ? `已加载 ${files.length} 个文件的修改` : `已编辑 ${files.length} 个文件`}</span>
           {totalAdditions !== null && totalDeletions !== null ? (
-            <span className="inline-flex items-center gap-1.5 tabular-nums text-[length:var(--menu-description-font-size,11px)]">
-              <span className="text-success-text">+{totalAdditions}</span>
-              <span className="text-danger-text">-{totalDeletions}</span>
+            <span className="edited-files-counts flex items-center gap-2 text-[0.85714rem] font-normal tabular-nums">
+              <span className="diff-added text-success-text">+{totalAdditions}</span>
+              <span className="diff-deleted text-danger-text">-{totalDeletions}</span>
             </span>
           ) : null}
         </div>
-        {files.length > 3 ? (
-          <button
-            type="button"
-            onClick={() => setExpanded(prev => !prev)}
-            className="elves-focus-ring shrink-0 cursor-pointer border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-accent-text select-none hover:underline"
-          >
-            {expanded ? "收起" : `展开全部 ${files.length} 个`}
-          </button>
-        ) : null}
       </div>
 
-      <div className="flex flex-col divide-y divide-line/60">
+      <div className="edited-files-list flex flex-col border-t border-line">
         {visibleFiles.map(file => {
           const label = file.displayPath || file.path;
-          const kindLabel = file.kind ? EDITED_FILE_KIND_LABELS[file.kind] : "修改";
+          const { dir, name } = splitEditedFilePath(label);
+          const inlineDiff = resolveEditedFileInlineDiff(file);
+          const statsNode = (
+            <span className="edited-files-stats flex shrink-0 items-center gap-1.5 text-[0.85714rem] tabular-nums">
+              {typeof file.additions === "number" ? <span className="diff-added text-success-text">+{file.additions}</span> : null}
+              {typeof file.deletions === "number" ? <span className="diff-deleted text-danger-text">-{file.deletions}</span> : null}
+            </span>
+          );
+          const pathNode = (
+            <span className="edited-files-path min-w-0 flex-1 truncate text-[0.92857rem]" title={label}>
+              {dir ? <span className="text-muted">{dir}</span> : null}
+              <span className="edited-files-name font-medium text-fg">{name}</span>
+            </span>
+          );
+
+          if (onOpenDiff) {
+            return (
+              <button
+                key={file.path}
+                type="button"
+                data-role="edited-file-row"
+                data-file-path={file.path}
+                onClick={() => onOpenDiff(file.path)}
+                className="edited-files-item-summary elves-focus-ring flex w-full min-w-0 cursor-pointer items-center justify-between gap-2.5 border-0 border-b border-line bg-transparent px-3.5 py-2 text-left leading-[1.45] text-fg select-none [-webkit-user-select:none] last:border-b-0 hover:bg-hover"
+              >
+                {pathNode}
+                {statsNode}
+              </button>
+            );
+          }
+
+          if (inlineDiff) {
+            return (
+              <details
+                key={file.path}
+                data-role="edited-file-row"
+                data-file-path={file.path}
+                className="edited-files-item border-b border-line last:border-b-0"
+              >
+                <summary className="edited-files-item-summary flex w-full min-w-0 cursor-pointer list-none items-center justify-between gap-2.5 px-3.5 py-2 leading-[1.45] text-fg select-none [-webkit-user-select:none] hover:bg-hover [&::-webkit-details-marker]:hidden">
+                  {pathNode}
+                  {statsNode}
+                </summary>
+                <div className="edited-files-detail border-t border-line bg-code px-3.5 py-2 select-text">
+                  <pre className="edited-files-diff m-0 max-h-64 overflow-auto font-mono text-[length:var(--file-reading-font-size,13px)] leading-[1.5] text-fg-secondary select-text">
+                    <code>{inlineDiff}</code>
+                  </pre>
+                </div>
+              </details>
+            );
+          }
+
           return (
-            <button
+            <div
               key={file.path}
-              type="button"
               data-role="edited-file-row"
               data-file-path={file.path}
-              disabled={!onOpenDiff}
-              onClick={() => onOpenDiff?.(file.path)}
-              className="elves-focus-ring flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)] text-fg hover:bg-hover/70 disabled:cursor-default disabled:hover:bg-transparent"
+              className="edited-files-item-summary flex w-full min-w-0 items-center justify-between gap-2.5 border-b border-line px-3.5 py-2 leading-[1.45] text-fg last:border-b-0"
             >
-              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                <Badge variant="neutral" size="sm">
-                  {kindLabel}
-                </Badge>
-                <span className="truncate font-mono text-[length:var(--code-font-size,12px)]">{label}</span>
-              </span>
-              <span className="flex shrink-0 items-center gap-1.5 tabular-nums text-[length:var(--menu-description-font-size,11px)]">
-                {typeof file.additions === "number" ? <span className="text-success-text">+{file.additions}</span> : null}
-                {typeof file.deletions === "number" ? <span className="text-danger-text">-{file.deletions}</span> : null}
-                {onOpenDiff ? <Icon name="chevronRight" size={12} className="text-muted" /> : null}
-              </span>
-            </button>
+              {pathNode}
+              {statsNode}
+            </div>
           );
         })}
       </div>
+
+      {files.length > 3 ? (
+        <button
+          type="button"
+          data-role="edited-files-toggle-more"
+          onClick={() => setExpanded(prev => !prev)}
+          className="edited-files-more elves-focus-ring flex min-h-9 w-full cursor-pointer items-center justify-between gap-2 border-0 border-t border-line bg-transparent px-3.5 py-2 text-left text-[0.92857rem] font-medium text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
+        >
+          <span>{expanded ? "收起" : `再显示 ${hiddenCount} 个文件`}</span>
+          <Icon name="chevronDown" size={14} className={cn("shrink-0 transition-transform duration-150", expanded && "rotate-180")} />
+        </button>
+      ) : null}
     </section>
   );
 }
@@ -420,11 +490,12 @@ export function SubagentCard({ subagent, canOpenInSidePanel = true, onOpenSubage
       )}
     >
       <span className="flex min-w-0 flex-1 items-center gap-2">
+        {/* 对齐 6072e9be6 conversation.css:1092：子智能体图标容器固定 1.14286rem（默认 16px 并随界面字号缩放）。 */}
         <span
           data-variant={variant}
           aria-hidden="true"
           style={{ color: variantColor }}
-          className="subagent-icon inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center leading-none"
+          className="subagent-icon inline-flex h-[1.14286rem] w-[1.14286rem] shrink-0 items-center justify-center leading-none"
         >
           <svg
             viewBox="0 0 20 20"
@@ -546,7 +617,8 @@ export function TurnErrorNotice({ error, backend = "codex", canRetry, retrying =
               onClick={onRetry}
               className="elves-focus-ring ml-2 inline-flex align-middle cursor-pointer items-center gap-1 rounded-[6px] border border-current/35 bg-transparent px-2 py-0.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-current select-none hover:bg-current/10 disabled:cursor-wait disabled:opacity-60"
             >
-              <Icon name="refresh" size={12} className={cn(retrying && "animate-spin")} />
+              {/* 对齐 6072e9be6 conversation.css:749：错误内联重试按钮图标固定 13px。 */}
+              <Icon name="refresh" size={13} className={cn(retrying && "animate-spin")} />
               <span>{retrying ? "重试中…" : "重试"}</span>
             </button>
           ) : null}

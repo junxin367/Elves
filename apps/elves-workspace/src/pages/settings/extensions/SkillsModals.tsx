@@ -126,7 +126,7 @@ function SkillEditFormBody({
           )}
         >
           <span className="inline-flex h-[18px] shrink-0 items-center text-info">
-            <Icon name="info" size={14} />
+            <Icon name="info" size={15} />
           </span>
           <span>
             此 Skill 源目录还包含 {extraFiles.count} 个附带文件（共 {formatByteSize(extraFiles.totalBytes)}），编辑 SKILL.md
@@ -617,7 +617,7 @@ export function SkillDetailModal({ open, skill, fetchDetail, onCopy, onClose }: 
           <Button
             variant="secondary"
             size="md"
-            leadingIcon={<Icon name="copy" size={14} />}
+            leadingIcon={<Icon name="copy" size="1em" />}
             disabled={loading || Boolean(loadError) || !skillMd}
             onClick={() => void onCopy(skillMd)}
           >
@@ -659,7 +659,7 @@ export function SkillDetailModal({ open, skill, fetchDetail, onCopy, onClose }: 
                     className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border border-line bg-composer/35 px-3 py-2"
                   >
                     <span className={cn("inline-flex items-center gap-1.5 text-fg", FS_XS)}>
-                      <MatrixBrandIcon backend={item.backend} size={13} />
+                      <MatrixBrandIcon backend={item.backend} size={14} />
                       <span className="font-medium">{item.label || item.instanceId}</span>
                       {stateMeta ? (
                         <Badge variant={stateMeta.variant} size="sm">

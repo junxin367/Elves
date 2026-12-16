@@ -3,7 +3,8 @@
  * 1. 用户要求（2026-12-16）：对齐 6072e9be6 线上效果，Diff 渲染、语法高亮与行内词级对比只用 @pierre/diffs，
  *    通过宿主元素 CSS 变量映射至 Elves 语义变量（覆盖浅色、深色与自定义背景图主题），不写任何行内样式属性；
  * 2. 字体、字号（--file-reading-font-size，默认 13px）、行高（1.75）与 tab-size（4）严格对齐旧版 .session-tools-diff；
- * 3. 增删行基准色、选中背景、行号色与分隔条底色全部经宿主自定义属性穿透开放 Shadow DOM，无需 unsafeCSS。
+ * 3. 增删行基准色、选中背景、行号色与分隔条底色全部经宿主自定义属性穿透开放 Shadow DOM，配合 pierreDiff.ts 的
+ *    ELVES_PIERRE_DIFF_UNSAFE_CSS（仅变量映射）绕过库内 88%/80% color-mix 冲淡，精确呈现浅/深增删底色。
  */
 
 .elves-pierre-diff-scroller {
@@ -34,7 +35,7 @@
 .elves-pierre-diff-host {
   display: block;
   width: 100%;
-  --diffs-font-family: var(--code-font-family, monospace);
+  --diffs-font-family: var(--code-font-family, Consolas, "JetBrains Mono", monospace);
   --diffs-header-font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
   --diffs-font-size: var(--file-reading-font-size, 13px);
   --diffs-line-height: calc(var(--file-reading-font-size, 13px) * 1.75);

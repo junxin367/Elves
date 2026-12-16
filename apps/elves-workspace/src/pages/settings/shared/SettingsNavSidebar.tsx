@@ -20,13 +20,14 @@ export interface SettingsNavSidebarProps {
 
 /** 设置页左侧单层分组导航图标（统一复用 @elves/ui Icon 24×24、1.6 线宽与 0 边距规范；Skills 统一为 skillCard）。 */
 export function SettingsNavIcon({ iconKey }: { iconKey: SettingsPageIconKey }) {
-  return <Icon name={iconKey} size={15} />;
+  return <Icon name={iconKey} size={16} className="h-[1.14286rem] w-[1.14286rem] shrink-0 max-[760px]:h-[1rem] max-[760px]:w-[1rem]" />;
 }
 
 /**
- * 设置页单层分组侧栏导航：
- * - 桌面端固定 232px 独立滚动，按 4 大分组展示（设备工具仅 Android 显示）；
- * - 窄屏（<=760px）自动折叠为顶部可横向滚动单层分组条，顶部保留返回入口；
+ * 设置页单层分组侧栏导航（严格对齐 6072e9be6 线上基线）：
+ * - 桌面端固定 222px 独立滚动，顶部不画多余底线；
+ * - 手机端（<=760px）保留左侧竖排导航（宽 max(104px, 7.42857rem)），展示分组小标题与 44px 触控行高，不折叠为顶部横滑 Tab；
+ * - 选中态采用中性圆角底色（bg-selected），不加粗或显示强调色竖线；
  * - 仅在悬停或键盘聚焦导航项时触发 onPreloadPage 按需预读目标页数据。
  */
 export function SettingsNavSidebar({
@@ -40,19 +41,20 @@ export function SettingsNavSidebar({
   onRequestBack,
 }: SettingsNavSidebarProps) {
   return (
-    <aside
-      aria-label="设置分类"
-      className={cn("flex w-[232px] shrink-0 flex-col border-r border-line bg-side", "max-[760px]:w-full max-[760px]:border-r-0 max-[760px]:border-b")}
-    >
-      {/* 用户要求手机端保留顶部关闭按钮，不提供返回箭头；桌面端依靠主导航，系统返回仍按既有层级处理。 */}
-      <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-3">
+    <aside aria-label="设置分类" className={cn("flex w-[222px] shrink-0 flex-col border-r border-line bg-side", "max-[760px]:w-[max(104px,7.42857rem)]")}>
+      {/* 用户要求手机独立覆盖层（[data-settings-mobile=true]）顶部保留关闭按钮，不提供返回箭头；桌面窄窗依靠左侧主导航，不重复显示关闭按钮。 */}
+      <div className="flex items-center justify-between gap-2 pt-5 pr-3 pb-2 pl-5 max-[760px]:pt-3 max-[760px]:pr-1.5 max-[760px]:pb-1 max-[760px]:pl-2.5">
         {fromLogin ? (
-          <Button variant="ghost" size="sm" leadingIcon={<Icon name="chevronLeft" size={15} />} data-testid="settings-login-return" onClick={onRequestBack}>
+          <Button variant="ghost" size="md" leadingIcon={<Icon name="chevronLeft" size="1em" />} data-testid="settings-login-return" onClick={onRequestBack}>
             返回登录
           </Button>
         ) : (
           <div className="flex min-w-0 items-center gap-2">
-            <h1 id="appearance-title" tabIndex={-1} className="m-0 text-[15px] font-semibold leading-[1.3] text-fg outline-none">
+            <h1
+              id="appearance-title"
+              tabIndex={-1}
+              className="m-0 text-[1.07143rem] font-semibold leading-[32px] text-fg outline-none max-[760px]:leading-[28px]"
+            >
               设置
             </h1>
           </div>
@@ -66,7 +68,7 @@ export function SettingsNavSidebar({
             aria-label="关闭"
             data-testid="settings-close-button"
             onClick={onRequestBack}
-            className="appearance-close hidden max-[760px]:inline-flex"
+            className="appearance-close hidden [.appearance-screen[data-settings-mobile=true]_&]:inline-flex"
           >
             <Icon name="close" size={16} />
           </Button>
@@ -76,13 +78,13 @@ export function SettingsNavSidebar({
       <nav
         aria-label="设置导航"
         className={cn(
-          "flex flex-1 flex-col gap-4 overflow-y-auto px-2.5 py-3",
-          "max-[760px]:flex-row max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:overflow-x-auto max-[760px]:overflow-y-hidden max-[760px]:px-2 max-[760px]:py-2",
+          "flex flex-1 flex-col gap-[28px] overflow-y-auto px-2.5 pt-2 pb-5",
+          "max-[760px]:gap-6 max-[760px]:px-1 max-[760px]:pt-1.5 max-[760px]:pb-4",
         )}
       >
         {groups.map(group => (
-          <div key={group.id} data-nav-group={group.id} className="flex flex-col gap-1 max-[760px]:flex-row max-[760px]:items-center max-[760px]:gap-1">
-            <div className="px-2.5 py-1 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-none max-[760px]:hidden">
+          <div key={group.id} data-nav-group={group.id} className="flex flex-col gap-0.5">
+            <div className="mb-[7px] px-2.5 text-[0.92857rem] font-medium leading-[1.53846] text-muted select-none max-[760px]:mb-[5px] max-[760px]:px-1.5 max-[760px]:text-[0.78571rem] max-[760px]:leading-[1.81818]">
               {group.label}
             </div>
             {group.items.map(item => {
@@ -103,10 +105,10 @@ export function SettingsNavSidebar({
                   onFocus={() => onPreloadPage(item.id)}
                   onClick={() => onSelectPage(item.id)}
                   className={cn(
-                    "elves-focus-ring flex w-full items-center gap-2.5 rounded-[var(--radius-control,8px)] border-0 px-2.5 py-2 text-left text-[length:var(--control-font-size-md,13px)]",
+                    "elves-focus-ring flex min-h-[34px] w-full items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-[7px] text-left text-[1rem] font-normal leading-[1.42857] text-fg",
                     "cursor-pointer select-none whitespace-nowrap transition-[background-color,color] duration-150 motion-reduce:transition-none",
-                    "max-[760px]:w-auto max-[760px]:shrink-0 max-[760px]:px-2.5 max-[760px]:py-1.5",
-                    active ? "bg-selected font-medium text-fg" : "bg-transparent font-normal text-fg-secondary hover:bg-hover hover:text-fg",
+                    "max-[760px]:min-h-[44px] max-[760px]:gap-1.5 max-[760px]:rounded-[9px] max-[760px]:px-1.5 max-[760px]:py-2 max-[760px]:text-[0.85714rem] max-[760px]:leading-[1.5]",
+                    active ? "bg-selected text-fg" : "bg-transparent text-fg hover:bg-hover",
                     navDisabled && "cursor-not-allowed opacity-45",
                   )}
                 >

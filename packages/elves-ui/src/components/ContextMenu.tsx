@@ -196,7 +196,7 @@ function SubmenuChevron() {
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
-      className="ml-2 h-[14px] w-[14px] shrink-0 text-muted"
+      className="ml-2 h-[1em] w-[1em] shrink-0 text-muted"
     >
       <path d="m9 6 6 6-6 6" />
     </svg>

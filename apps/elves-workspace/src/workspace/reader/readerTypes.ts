@@ -324,6 +324,7 @@ export interface ReaderSubagentData {
   elapsedMs?: number;
   startedAtMs?: number;
   ephemeral?: boolean;
+  colorToken?: string;
 }
 
 export interface ReaderSubagentsSnapshot {

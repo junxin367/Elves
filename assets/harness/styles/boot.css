@@ -13,7 +13,7 @@
     background: var(--control-bg, var(--bg));
     color: var(--text);
     cursor: pointer;
-    font-size: 0.875rem;
+    font-size: var(--control-font-size-md, 13px);
     line-height: 1.2;
   }
 
@@ -43,7 +43,7 @@
     background: var(--notice-bg, var(--bg));
     color: var(--notice-text, var(--text));
     box-shadow: var(--menu-shadow);
-    font-size: 0.875rem;
+    font-size: var(--control-font-size-md, 13px);
     line-height: 1.45;
     opacity: 0;
     pointer-events: none;
@@ -81,14 +81,14 @@
 
   #initial-loading-status {
     margin: 0;
-    font-size: 0.9375rem;
+    font-size: 0.92857rem;
     color: var(--text);
   }
 
   #initial-loading-recovery {
     max-width: 440px;
     text-align: left;
-    font-size: 0.875rem;
+    font-size: 0.85714rem;
     line-height: 1.55;
     padding: 10px 14px;
     border: 1px solid var(--line);
@@ -115,7 +115,7 @@
   .session-tools-status {
     margin: auto;
     padding: 24px;
-    font-size: 0.9375rem;
+    font-size: 0.92857rem;
     color: var(--muted);
     text-align: center;
   }

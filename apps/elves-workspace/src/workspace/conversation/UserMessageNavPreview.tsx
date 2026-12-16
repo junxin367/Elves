@@ -182,7 +182,8 @@ export function NavPreviewBubble({
             bookmarked ? "is-bookmarked text-accent-text" : "text-muted hover:text-fg",
           )}
         >
-          <Icon name="pin" size={13} />
+          {/* 对齐 6072e9be6 features.css:2133：消息导航预览卡书签图标固定 14px。 */}
+          <Icon name="pin" size={14} />
         </button>
       </div>
 
@@ -193,13 +194,13 @@ export function NavPreviewBubble({
           {visibleArtifacts.map((chip, idx) => (
             <span
               key={`${chip.label}:${idx}`}
-              className="user-msg-nav-artifact-chip inline-flex max-w-[110px] truncate rounded-[4px] border border-line bg-side px-1.5 py-0.5 text-[10px] text-fg-secondary"
+              className="user-msg-nav-artifact-chip inline-flex max-w-[110px] truncate rounded-[4px] border border-line bg-side px-1.5 py-0.5 text-[0.71429rem] text-fg-secondary"
             >
               {chip.label}
             </span>
           ))}
           {overflowArtifacts > 0 ? (
-            <span data-role="user-msg-nav-artifacts-overflow" className="text-[10px] tabular-nums text-muted">
+            <span data-role="user-msg-nav-artifacts-overflow" className="text-[0.71429rem] tabular-nums text-muted">
               +{overflowArtifacts}
             </span>
           ) : null}

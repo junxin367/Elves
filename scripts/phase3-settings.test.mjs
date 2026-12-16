@@ -538,11 +538,11 @@ test("mergeSharedSettingsDraft：三方合并采纳服务端无冲突改动并�
 
 test("平台快捷键与能力边界：macOS/Win 快捷键区分、Antigravity 与远程网页禁用桌面 API 入口", () => {
   const macLabels = formatSendShortcutLabels("ctrl_enter", { isMac: true });
-  assert.equal(macLabels.ctrlEnterOptionLabel, "⌘+Enter");
+  assert.equal(macLabels.ctrlEnterOptionLabel, "⌘ + Enter");
   assert.equal(macLabels.settingSummary, "⌘ + Enter 发送，Enter 换行");
 
   const winLabels = formatSendShortcutLabels("enter", { isMac: false });
-  assert.equal(winLabels.ctrlEnterOptionLabel, "Ctrl+Enter");
+  assert.equal(winLabels.ctrlEnterOptionLabel, "Ctrl + Enter");
   assert.equal(winLabels.settingSummary, "Enter 发送，Ctrl + Enter 换行");
 
   const desktopCaps = { desktopInstanceApiSettings: true, desktopMcpManagement: true, desktopSkillsManagement: true };

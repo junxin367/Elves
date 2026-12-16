@@ -131,8 +131,11 @@ export interface ProseMirrorPromptBridgeOptions {
   readonly resolveProjectName?: (projectId: string) => string;
   /** 可选当前项目 ID 解析器 */
   readonly getCurrentProjectId?: () => string;
-  /** 可选透传键盘/粘贴/拖放/空撤销钩子 */
+  /** 可选透传键盘/选区/输入法/粘贴/拖放/空撤销钩子 */
   readonly onKeydown?: ProseMirrorPromptHooks["onKeydown"];
+  readonly onSelectionChanged?: ProseMirrorPromptHooks["onSelectionChanged"];
+  readonly onCompositionStart?: ProseMirrorPromptHooks["onCompositionStart"];
+  readonly onCompositionEnd?: ProseMirrorPromptHooks["onCompositionEnd"];
   readonly onPaste?: ProseMirrorPromptHooks["onPaste"];
   readonly onDrop?: ProseMirrorPromptHooks["onDrop"];
   readonly onUndoAtEmptyHistory?: ProseMirrorPromptHooks["onUndoAtEmptyHistory"];
@@ -262,6 +265,32 @@ function resolveBridgeOptions(
   return first ?? {};
 }
 
+/** 从 ProseMirror state 估算纯文本光标偏移量，供 `/` 与 `@` 实时补全查询与 textarea 保持一致行为。 */
+function computePlainCaretOffsetFromPmState(state: unknown, fallbackLength: number): { readonly caretOffset: number; readonly empty: boolean } {
+  const pmState = state as {
+    readonly doc?: {
+      readonly content?: { readonly size?: number };
+      readonly textBetween?: (from: number, to: number, blockSeparator?: string, leafText?: string) => string;
+    };
+    readonly selection?: { readonly from?: number; readonly to?: number; readonly empty?: boolean };
+  } | null;
+  const from = pmState?.selection?.from;
+  const to = pmState?.selection?.to;
+  const empty = pmState?.selection?.empty !== false && from === to;
+  if (typeof from === "number" && pmState?.doc && typeof pmState.doc.textBetween === "function") {
+    const docSize = typeof pmState.doc.content?.size === "number" ? pmState.doc.content.size : from;
+    const clampedFrom = Math.max(0, Math.min(from, docSize));
+    try {
+      // 原子芯片在 extractStateFromDoc 中不计入普通文本长度（通过 _offset 锚定），leafText 传空串保持纯文本偏移严格一致
+      const before = pmState.doc.textBetween(0, clampedFrom, "\n", "");
+      return { caretOffset: before.length, empty };
+    } catch {
+      return { caretOffset: fallbackLength, empty };
+    }
+  }
+  return { caretOffset: fallbackLength, empty };
+}
+
 function mountLoadedProseMirrorController(
   pmModule: ProseMirrorPromptModule,
   mountOptions: PromptEditorMountOptions,
@@ -272,16 +301,37 @@ function mountLoadedProseMirrorController(
     isReadOnly: () => mountOptions.readOnly,
     allowSkills: () => mountOptions.allowSkills,
     allowedSkillBackend: () => mountOptions.allowedSkillBackend,
-    resolveProjectName: bridgeOptions.resolveProjectName,
-    getCurrentProjectId: bridgeOptions.getCurrentProjectId,
-    onKeydown: bridgeOptions.onKeydown,
+    resolveProjectName: projectId => mountOptions.resolveProjectName?.(projectId) ?? bridgeOptions.resolveProjectName?.(projectId) ?? "",
+    getCurrentProjectId: () => mountOptions.getCurrentProjectId?.() ?? bridgeOptions.getCurrentProjectId?.() ?? "",
+    onKeydown: (view, event) => {
+      if (mountOptions.onKeydown?.(event) === true) return true;
+      return bridgeOptions.onKeydown?.(view, event);
+    },
+    onSelectionChanged: info => {
+      const caret = computePlainCaretOffsetFromPmState(info.state, 0);
+      mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing: info.composing });
+      bridgeOptions.onSelectionChanged?.(info);
+    },
+    onCompositionStart: () => {
+      mountOptions.onCompositionStart?.();
+      bridgeOptions.onCompositionStart?.();
+    },
+    onCompositionEnd: event => {
+      mountOptions.onCompositionEnd?.(event);
+      bridgeOptions.onCompositionEnd?.(event);
+    },
     onPaste: bridgeOptions.onPaste,
     onDrop: bridgeOptions.onDrop,
-    onUndoAtEmptyHistory: bridgeOptions.onUndoAtEmptyHistory,
-    onDocChanged: ({ extracted }) => {
+    onUndoAtEmptyHistory: () => {
+      mountOptions.onUndoAtEmptyHistory?.();
+      bridgeOptions.onUndoAtEmptyHistory?.();
+    },
+    onDocChanged: ({ state, extracted, composing }) => {
       const snapshot = normalizeExtractedSnapshot(extracted);
       onSnapshotUpdated(snapshot);
       mountOptions.onDocChanged(snapshot);
+      const caret = computePlainCaretOffsetFromPmState(state, snapshot.text.length);
+      mountOptions.onSelectionChanged?.({ caretOffset: caret.caretOffset, empty: caret.empty, composing });
     },
     resolveEnterAction: event => {
       const shortcut = bridgeOptions.getSendShortcut?.() ?? mountOptions.getSendShortcut?.() ?? mountOptions.sendShortcut ?? "ctrl_enter";

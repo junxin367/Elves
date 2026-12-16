@@ -68,8 +68,10 @@ function renderNavIcon(iconKey: MainNavIconKey) {
   switch (iconKey) {
     case "chat":
       return <ChatNavIcon size={20} />;
+    case "recent":
     case "clock":
-      return <Icon name="clock" size={20} />;
+      // 用户要求定时任务主导航图标与旧基线 main-navigation.js:19 保持一致，使用 16×16 viewBox 的 recent 图标（按钮内 20px）。
+      return <Icon name="recent" size={20} />;
     case "globe":
       return <Icon name="globe" size={20} />;
     case "settings":
@@ -304,7 +306,8 @@ export function MainNavigation({
     if (plan.showLogout && onLogout) {
       items.push({
         id: "logout",
-        label: "退出登录",
+        // 用户要求 PC 网页设置菜单退出项文案与旧基线 main-navigation.js:268 一致为「退出」。
+        label: "退出",
         icon: <LogoutNavIcon size={14} />,
         disabled: loggingOut,
         onSelect: () => onLogout(),

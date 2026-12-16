@@ -24,7 +24,7 @@ export const inputVariants = cva(
     "block min-w-[60px] max-w-full rounded-[var(--radius-control,8px)] border border-line",
     "bg-composer text-fg font-sans leading-[1.4]",
     "placeholder:text-muted",
-    "transition-[background-color,border-color,opacity] duration-150",
+    "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
     "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
     "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
     "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",
@@ -196,7 +196,7 @@ export function SearchInput({
       className={cn(
         "flex min-w-[60px] max-w-full w-full items-center rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer text-fg font-sans leading-[1.4]",
-        "transition-[background-color,border-color,opacity] duration-150",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
         !disabled && "hover:not-focus-within:bg-composer-hover",
         // DESIGN.md 第 42.1 / 42.2 条：外框统一承接单一 1px 内描边，内部 input 不再叠框
         "focus-within:outline focus-within:outline-1 focus-within:-outline-offset-1 focus-within:outline-focus-ring focus-within:border-transparent",
@@ -252,7 +252,7 @@ export function SearchInput({
             "[&>svg]:transition-transform [&>svg]:duration-150 active:[&>svg]:scale-90",
           )}
         >
-          <svg viewBox="0 0 16 16" width={14} height={14} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" aria-hidden="true">
             <path d="m4.5 4.5 7 7M11.5 4.5l-7 7" />
           </svg>
         </button>
@@ -282,7 +282,7 @@ export function Textarea({ mono = false, invalid = false, className, ref, ...pro
         "block min-h-[84px] w-full min-w-0 rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer px-[10px] py-2 text-fg leading-[1.55] resize-y",
         "placeholder:text-muted",
-        "transition-[background-color,border-color,opacity] duration-150",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
         "hover:not-disabled:not-focus:bg-composer-hover hover:not-disabled:not-focus:placeholder:text-fg-secondary",
         "focus:outline focus:outline-1 focus:-outline-offset-1 focus:outline-focus-ring focus:border-transparent",
         "aria-[invalid=true]:border-danger aria-[invalid=true]:focus:outline-danger aria-[invalid=true]:focus:border-transparent",

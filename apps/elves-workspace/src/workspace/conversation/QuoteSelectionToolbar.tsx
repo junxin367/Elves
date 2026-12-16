@@ -1,5 +1,5 @@
 import { Icon, type IconName, cn } from "@elves/ui";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type ExtractedSelectionQuoteCandidate,
   extractSelectionQuoteCandidate,
@@ -61,7 +61,13 @@ function clearBrowserSelection(): void {
   }
 }
 
-function computeDesktopBarCoords(range: Range): { readonly left: number; readonly top: number } | null {
+/**
+ * 计算 PC 划词浮动条坐标（D-Quote：支持传入 `getBoundingClientRect()` 真实测量宽高，首次挂载前以兜底初值入场并在 `useLayoutEffect` 中按真实尺寸精准对齐）。
+ */
+function computeDesktopBarCoords(
+  range: Range,
+  measuredSize?: { readonly width: number; readonly height: number } | null,
+): { readonly left: number; readonly top: number } | null {
   if (!range || typeof range.getBoundingClientRect !== "function") return null;
   const rects = typeof range.getClientRects === "function" ? [...range.getClientRects()].filter(r => r.width > 0 || r.height > 0) : [];
   const box = range.getBoundingClientRect();
@@ -73,15 +79,15 @@ function computeDesktopBarCoords(range: Range): { readonly left: number; readonl
   const vw = window.innerWidth || 1200;
   const vh = window.innerHeight || 800;
   if (lastRect.bottom < 0 || firstRect.top > vh) return null;
-  const estimatedWidth = 148;
-  const estimatedHeight = 36;
+  const barWidth = measuredSize && measuredSize.width > 0 ? measuredSize.width : 148;
+  const barHeight = measuredSize && measuredSize.height > 0 ? measuredSize.height : 36;
   const margin = 8;
   const centerX = firstRect.left + firstRect.width / 2;
-  const left = Math.max(margin, Math.min(vw - margin - estimatedWidth, centerX - estimatedWidth / 2));
-  let top = firstRect.top - estimatedHeight - 8;
+  const left = Math.max(margin, Math.min(vw - margin - barWidth, centerX - barWidth / 2));
+  let top = firstRect.top - barHeight - 8;
   // 顶部触顶或压盖顶部栏（约 56px）时自动翻转至选区末行下方 8px
   if (top < 56) {
-    top = Math.min(vh - margin - estimatedHeight, lastRect.bottom + 8);
+    top = Math.min(vh - margin - barHeight, lastRect.bottom + 8);
   }
   return { left: Math.round(left), top: Math.round(Math.max(margin, top)) };
 }
@@ -92,7 +98,7 @@ function mapQuoteIconName(quote: TopQuoteCard): IconName {
     path: quote.sourcePath,
     fileKind: quote.fileKind,
   });
-  if (raw === "folder") return "folder";
+  if (raw === "folder") return "folderClosed";
   if (raw === "document" || raw === "fileChange") return "file";
   if (raw === "code") return "terminal";
   return "quote";
@@ -116,13 +122,13 @@ function toPayload(candidate: ExtractedSelectionQuoteCandidate): FloatingSelecti
 }
 
 /**
- * OPT-011 划词引用工具条（PC 浮动条 + 触屏/Android 220ms 防抖固定底栏 + 全屏留页连续收集 dock，
- * 严格对齐 features/quotes/toolbar.js）：
+ * OPT-011 划词引用工具条（D-Quote，PC 实测浮动条 + 触屏/Android 220ms 防抖全宽吸底操作条 + 全屏留页连续收集 dock，
+ * 严格对齐 6072e9be6 features/quotes/toolbar.js 与 conversation.css:1701-1720）：
  * - 用户要求（2026-12-08）：引用完成后焦点自动返回编辑区且光标立即可见可用；必须先收起选区浮层并清空原只读区/消息区浏览器选区，
  *   再回调上层执行 addQuote 聚焦编辑框，防止先聚焦再清选区陷入无光标僵尸焦点态；
- * - PC 端使用 `setTimeout(..., 0)` 等待点击选区内部默认折叠落地后再判读选区，支持 `keyup` 键盘划词、滚屏 `requestAnimationFrame` 重定位与 `Escape` 关闭；
- * - 手机/PWA/Android 绝不挂载 PC 浮动条、绝不屏蔽系统原生长按选字与复制气泡；经 220ms 防抖 `selectionchange` 展示脱离文档流 `fixed z-[360]` 吸底条；
- * - 手机全屏文件/变更页支持留页连续收集（`quote-mobile-dock` 显示 `已引用 N 处` 与「返回会话」按钮）；划词确认条展示时自动隐藏 dock 防遮挡。
+ * - PC 端使用真实 `getBoundingClientRect()` 测量浮层宽高精准居中定位，并保留 `setTimeout(..., 0)` 防点击折叠闪现与 rAF 滚屏重定位；
+ * - 手机/PWA/Android 改回全宽吸底操作条（`left-3 right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] z-[345]`），不再居中窄药丸遮挡底部 `GPT-5.4` 按钮；
+ * - 手机全屏文件/变更页支持留页连续收集（全宽 `quote-mobile-dock` 显示 `已引用 N 处` 与「返回会话」按钮）；划词确认条展示时自动隐藏 dock 防遮挡。
  */
 export function QuoteSelectionToolbar({
   containerRef,
@@ -137,11 +143,19 @@ export function QuoteSelectionToolbar({
   const [desktopBar, setDesktopBar] = useState<FloatingBarPosition | null>(null);
   const [mobileCandidate, setMobileCandidate] = useState<ExtractedSelectionQuoteCandidate | null>(null);
   const activeCandidateRef = useRef<ExtractedSelectionQuoteCandidate | null>(null);
+  const desktopToolbarRef = useRef<HTMLDivElement | null>(null);
 
   const dismissAllSelectionBars = useCallback(() => {
     activeCandidateRef.current = null;
     setDesktopBar(null);
     setMobileCandidate(null);
+  }, []);
+
+  const readToolbarSize = useCallback((): { readonly width: number; readonly height: number } | null => {
+    const el = desktopToolbarRef.current;
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? { width: rect.width, height: rect.height } : null;
   }, []);
 
   const refreshSelection = useCallback(
@@ -163,15 +177,27 @@ export function QuoteSelectionToolbar({
         return;
       }
       setMobileCandidate(null);
-      const coords = computeDesktopBarCoords(candidate.range);
+      const coords = computeDesktopBarCoords(candidate.range, readToolbarSize());
       if (!coords) {
         setDesktopBar(null);
         return;
       }
       setDesktopBar({ left: coords.left, top: coords.top, candidate });
     },
-    [containerRef, dismissAllSelectionBars, enabled, inMobileFullScreen, isAndroidContainer],
+    [containerRef, dismissAllSelectionBars, enabled, inMobileFullScreen, isAndroidContainer, readToolbarSize],
   );
+
+  // D-Quote：PC 浮动条首次挂载或候选项变化后，用真实 DOM `getBoundingClientRect()` 二次校正位置，消除估算尺寸偏移
+  useLayoutEffect(() => {
+    if (!desktopBar) return;
+    const measured = readToolbarSize();
+    if (!measured) return;
+    const next = computeDesktopBarCoords(desktopBar.candidate.range, measured);
+    if (!next) return;
+    if (Math.abs(next.left - desktopBar.left) >= 1 || Math.abs(next.top - desktopBar.top) >= 1) {
+      setDesktopBar(prev => (prev ? { ...prev, left: next.left, top: next.top } : null));
+    }
+  }, [desktopBar, readToolbarSize]);
 
   const applyCandidate = useCallback(
     (candidate: ExtractedSelectionQuoteCandidate) => {
@@ -275,7 +301,7 @@ export function QuoteSelectionToolbar({
           setDesktopBar(null);
           return;
         }
-        const coords = computeDesktopBarCoords(current.range);
+        const coords = computeDesktopBarCoords(current.range, readToolbarSize());
         if (!coords) setDesktopBar(null);
         else setDesktopBar({ left: coords.left, top: coords.top, candidate: current });
       });
@@ -300,7 +326,7 @@ export function QuoteSelectionToolbar({
       document.removeEventListener("scroll", scheduleScrollReposition, { capture: true });
       window.removeEventListener("resize", scheduleScrollReposition);
     };
-  }, [dismissAllSelectionBars, enabled, isAndroidContainer, refreshSelection]);
+  }, [dismissAllSelectionBars, enabled, isAndroidContainer, readToolbarSize, refreshSelection]);
 
   const showMobileDock = Boolean(
     enabled && isTouchOrMobileEnvironment(isAndroidContainer) && inMobileFullScreen && !mobileCandidate && collectedQuoteCount > 0,
@@ -310,11 +336,12 @@ export function QuoteSelectionToolbar({
     <>
       {desktopBar ? (
         <div
+          ref={desktopToolbarRef}
           role="toolbar"
           aria-label="划词操作"
           data-role="quote-selection-toolbar"
           style={{ left: `${desktopBar.left}px`, top: `${desktopBar.top}px` }}
-          className="quote-selection-toolbar fixed z-[360] inline-flex items-center gap-1 rounded-[8px] border border-line bg-bg p-1 shadow-md select-none"
+          className="quote-selection-toolbar fixed z-[345] inline-flex items-center gap-0.5 rounded-[10px] border border-line bg-control p-[3px] shadow-[0_8px_24px_rgba(0,0,0,0.14)] select-none"
         >
           <button
             type="button"
@@ -325,9 +352,9 @@ export function QuoteSelectionToolbar({
               event.stopPropagation();
               applyCandidate(desktopBar.candidate);
             }}
-            className="elves-focus-ring inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-primary-bg px-2 text-[length:var(--control-font-size-sm,12px)] font-medium text-primary-fg hover:bg-primary-hover active:bg-primary-active"
+            className="quote-toolbar-btn is-primary elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-primary-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-primary-fg hover:bg-primary-hover active:bg-primary-active"
           >
-            <Icon name="quote" size={12} />
+            <Icon name="quote" size={14} />
             <span>引用</span>
           </button>
 
@@ -346,21 +373,22 @@ export function QuoteSelectionToolbar({
                 void navigator.clipboard.writeText(raw);
               }
             }}
-            className="elves-focus-ring inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] border-0 bg-transparent px-2 text-[length:var(--control-font-size-sm,12px)] text-fg hover:bg-hover"
+            className="quote-toolbar-btn elves-focus-ring inline-flex min-h-[28px] cursor-pointer items-center gap-[5px] rounded-[7px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium whitespace-nowrap text-fg hover:bg-hover"
           >
-            <Icon name="copy" size={12} />
+            <Icon name="copy" size={14} />
             <span>复制</span>
           </button>
         </div>
       ) : null}
 
+      {/* D-Quote：手机端全宽吸底操作条（left-3 right-3），避免居中悬浮窄条遮挡底部模型按钮 */}
       {mobileCandidate ? (
         <div
           role="region"
           aria-label="引用所选内容"
           data-role="quote-mobile-bar"
           className={cn(
-            "quote-mobile-bar fixed bottom-3 left-1/2 z-[360] -translate-x-1/2 rounded-full border border-line bg-bg p-1 shadow-lg select-none",
+            "quote-mobile-bar fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 z-[345] flex items-center justify-center rounded-[12px] border border-line bg-control px-3 py-2 shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none",
             mobileCandidate.inMobileFullScreen && "in-fullscreen-screen",
           )}
         >
@@ -373,9 +401,9 @@ export function QuoteSelectionToolbar({
               event.stopPropagation();
               applyCandidate(mobileCandidate);
             }}
-            className="elves-focus-ring inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-primary-bg px-3.5 text-[length:var(--control-font-size-sm,12px)] font-medium text-primary-fg"
+            className="quote-mobile-bar-btn elves-focus-ring inline-flex min-h-[36px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] border-0 bg-primary-bg px-3.5 text-[length:var(--control-font-size-md,13px)] font-medium text-primary-fg hover:bg-primary-hover active:bg-primary-active"
           >
-            <Icon name="quote" size={13} />
+            <Icon name="quote" size={15} />
             <span>引用所选内容</span>
           </button>
         </div>
@@ -384,14 +412,14 @@ export function QuoteSelectionToolbar({
       {showMobileDock ? (
         <div
           data-role="quote-mobile-dock"
-          className="quote-mobile-dock fixed bottom-3 left-1/2 z-[360] inline-flex -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-bg px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg shadow-lg select-none"
+          className="quote-mobile-dock fixed right-3 bottom-[calc(12px+var(--safe-area-bottom,0px))] left-3 z-[340] flex items-center justify-between gap-2.5 rounded-[12px] border border-line bg-control px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg shadow-[0_10px_28px_rgba(0,0,0,0.18)] select-none"
         >
-          <span>已引用 {collectedQuoteCount} 处</span>
+          <span className="quote-mobile-dock-count font-medium text-fg">已引用 {collectedQuoteCount} 处</span>
           <button
             type="button"
             data-role="quote-mobile-dock-back"
             onClick={() => onReturnToConversationFromMobileScreen?.()}
-            className="elves-focus-ring inline-flex h-7 cursor-pointer items-center rounded-full border-0 bg-primary-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] font-medium text-primary-fg"
+            className="quote-mobile-dock-back elves-focus-ring inline-flex min-h-[32px] cursor-pointer items-center rounded-[8px] border-0 bg-primary-bg px-3 text-[length:var(--control-font-size-sm,12px)] font-medium text-primary-fg hover:bg-primary-hover active:bg-primary-active"
           >
             返回会话
           </button>
@@ -442,7 +470,8 @@ export function MessageQuotesBar({ quotes, onJumpToQuoteSource, className }: Mes
 
         const content = (
           <>
-            <Icon name={iconName} size={12} className="shrink-0 text-accent-text" />
+            {/* 对齐 6072e9be6 conversation.css:1686：已发送静态引用胶囊图标固定 14px。 */}
+            <Icon name={iconName} size={14} className="shrink-0 text-accent-text" />
             <span className={cn("min-w-0 truncate", isMono && "font-mono text-[length:var(--menu-description-font-size,11px)]")}>{displayText}</span>
           </>
         );

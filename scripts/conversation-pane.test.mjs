@@ -79,7 +79,16 @@ test("多实例会话面板能力集（main / side / subagent）与 bindingEpoch
   assert.equal(mainPane.bindingEpoch, 1);
   assert.equal(mainPane.capabilities.canSend, true);
   assert.equal(mainPane.capabilities.canApprove, true);
-  assert.equal(mainPane.capabilities.canSwitchPermissionMode, true);
+  assert.equal(mainPane.capabilities.canSwitchPermissionMode, false);
+  const mainWithPerms = coreModel.createConversationPaneIdentity({
+    paneId: "main-perms",
+    paneKind: "main",
+    threadId: "t-a",
+    backend: "codex",
+    instanceId: "codex:local",
+    capabilityOverrides: { canSwitchPermissionMode: true },
+  });
+  assert.equal(mainWithPerms.capabilities.canSwitchPermissionMode, true);
   assert.equal(mainPane.capabilities.canUseGoalAndSchedule, true);
 
   const reboundMain = coreModel.rebindConversationPane(mainPane, "t-b", { backend: "claude" });

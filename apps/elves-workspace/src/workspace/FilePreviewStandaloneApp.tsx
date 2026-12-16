@@ -37,12 +37,12 @@ export const PREVIEW_FONT_TOKENS = new Set(["ui-font-family", "code-font-family"
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
 
-/** 校验独立预览窗口图片/视频来源白名单：仅放行安全内联图片（含 ICO、受控安全静态 SVG）或 64 位 hex 的 /api/workspace/media/ 路径。 */
+/** 校验独立预览窗口图片/视频来源白名单：默认放行安全内联图片（含 ICO、经 XML 净化的安全静态 SVG）或 64 位 hex 的 /api/workspace/media/ 路径。 */
 export function isAllowedStandaloneMediaSource(raw: string | null | undefined, options: { readonly allowSvg?: boolean } = {}): boolean {
   const value = String(raw ?? "").trim();
   if (!value) return false;
   if (validWorkspaceMediaPath(value)) return true;
-  return Boolean(safeInlineImageSource(value, { allowSvg: Boolean(options.allowSvg), allowIco: true }));
+  return Boolean(safeInlineImageSource(value, { allowSvg: options.allowSvg !== false, allowIco: true }));
 }
 
 export type StandalonePreviewTarget = DesktopPreviewTarget;
@@ -267,7 +267,7 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       store.getState().disposeAllSessions();
     };
     const onNativeBack = (event: Event) => {
-      const hasOpenPreview = Boolean(document.querySelector("#image-preview-dialog, #video-preview-dialog"));
+      const hasOpenPreview = Boolean(document.querySelector("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]"));
       if (hasOpenPreview) {
         event.preventDefault();
         closeActiveMediaPreviews();
@@ -341,6 +341,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       ) : activeTab.kind === "diff" ? (
         <DiffDetailView
           tab={activeTab}
+          visible
+          isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
           onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}
           onCopyText={text => void handleCopyText(text)}
           onRefresh={() =>
@@ -355,6 +357,8 @@ export function FilePreviewStandaloneApp({ hostDeps = {}, initialTarget, classNa
       ) : (
         <FileDetailView
           tab={activeTab}
+          visible
+          isDesktopClient={isNativeDesktopClient(hostDepsRef.current)}
           allowHtmlPreview={allowHtmlPreview}
           onChangeViewMode={(mode: ReaderFileViewMode) => store.getState().updateTab(activeTab.id, { viewMode: mode }, identity.scopeKey)}
           onToggleWrapLines={() => store.getState().updateTab(activeTab.id, { wrapLines: !activeTab.wrapLines }, identity.scopeKey)}

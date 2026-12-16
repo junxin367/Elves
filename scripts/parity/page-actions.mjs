@@ -430,7 +430,7 @@ export async function collectDiffRegionMaskAndStyles(cdp) {
   })()`);
 }
 
-export async function settleAndCapturePng(cdp, { collectMaskKind = "" } = {}) {
+export async function settleAndCapturePng(cdp, { collectMaskKind = "", clipSelectors = null, clipPadding = 12, collectStyleProbes = null } = {}) {
   await cdp.eval(`window.__PARITY_SETTLE__ ? window.__PARITY_SETTLE__() : true`);
   let meta = { masks: [], styles: [] };
   if (collectMaskKind === "markdown-code") {
@@ -438,7 +438,66 @@ export async function settleAndCapturePng(cdp, { collectMaskKind = "" } = {}) {
   } else if (collectMaskKind === "diff-region") {
     meta = await collectDiffRegionMaskAndStyles(cdp);
   }
-  const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+  if (Array.isArray(collectStyleProbes) && collectStyleProbes.length > 0) {
+    const probed = await cdp.eval(`(() => {
+      const probes = ${JSON.stringify(collectStyleProbes)};
+      const out = [];
+      for (const p of probes) {
+        let el = null;
+        for (const sel of (p.selectors || [])) {
+          const nodes = Array.from(document.querySelectorAll(sel));
+          el = nodes.find(node => {
+            const r = node.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(node).visibility !== "hidden";
+          });
+          if (el) break;
+        }
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        out.push({
+          label: p.label,
+          backgroundColor: cs.backgroundColor,
+          color: cs.color,
+          borderColor: cs.borderColor,
+          fontSize: cs.fontSize,
+          height: cs.height,
+        });
+      }
+      return out;
+    })()`);
+    if (Array.isArray(probed) && probed.length > 0) {
+      meta.styles = [...(meta.styles || []), ...probed];
+    }
+  }
+  let clip;
+  if (Array.isArray(clipSelectors) && clipSelectors.length > 0) {
+    const box = await cdp.eval(`(() => {
+      const selectors = ${JSON.stringify(clipSelectors)};
+      const pad = ${Number(clipPadding) || 0};
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const sel of selectors) {
+        const nodes = Array.from(document.querySelectorAll(sel));
+        const hit = nodes.find(node => {
+          const r = node.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(node).visibility !== "hidden";
+        });
+        if (!hit) continue;
+        const r = hit.getBoundingClientRect();
+        minX = Math.min(minX, r.left);
+        minY = Math.min(minY, r.top);
+        maxX = Math.max(maxX, r.right);
+        maxY = Math.max(maxY, r.bottom);
+      }
+      if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
+      const x = Math.max(0, Math.floor(minX - pad));
+      const y = Math.max(0, Math.floor(minY - pad));
+      const right = Math.min(window.innerWidth, Math.ceil(maxX + pad));
+      const bottom = Math.min(window.innerHeight, Math.ceil(maxY + pad));
+      return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y), scale: 1 };
+    })()`);
+    if (box) clip = box;
+  }
+  const shot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true, ...(clip ? { clip } : {}) });
   return {
     buffer: Buffer.from(shot.data, "base64"),
     masks: meta.masks || [],

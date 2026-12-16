@@ -46,27 +46,86 @@ export const MODEL_SELECT_MENU_WIDTH_PX = 320;
 export interface PermissionModeOption {
   readonly value: string;
   readonly label: string;
+  readonly shortLabel?: string;
+  readonly icon?: string;
   readonly description: string;
   readonly elevated?: boolean;
 }
 
+// 严格对齐 6072e9be6 assets/harness/permissions.js：
+// - 用户要求 Codex 菜单与 App 同名同义，只保留这四项；不新增只读、实例设置或命名配置入口；
+// - Claude 菜单只提供 App 的五种模式（5 个 20px Claude 专属图标）；
+// - 用户要求 Antigravity 权限菜单去除计划模式、增加无限制模式并参考 Claude 绕过权限的菜单效果与警示色。
 export const PERMISSION_MODES_BY_BACKEND: Readonly<Record<ConversationBackend, readonly PermissionModeOption[]>> = Object.freeze({
   codex: Object.freeze([
-    Object.freeze({ value: "default", label: "默认确认", description: "执行命令或修改外部状态前询问确认" }),
-    Object.freeze({ value: "full-auto", label: "工作区自动", description: "工作区内编辑与常见命令自动执行" }),
-    Object.freeze({ value: "read-only", label: "只读模式", description: "仅允许浏览与分析，禁止写入文件或执行变更命令" }),
+    Object.freeze({
+      value: "auto",
+      label: "请求批准",
+      icon: "permissionAsk",
+      description: "编辑外部文件和使用互联网时始终询问",
+    }),
+    Object.freeze({
+      value: "guardian-approvals",
+      label: "帮我批准",
+      icon: "shield",
+      description: "仅对检测到的风险操作请求批准",
+    }),
+    Object.freeze({
+      value: "full-access",
+      label: "完全访问权限",
+      shortLabel: "完全访问",
+      icon: "permissionFull",
+      description: "可不受限制地访问互联网和你电脑上的任何文件",
+      elevated: true,
+    }),
+    Object.freeze({
+      value: "configured",
+      label: "自定义 (config.toml)",
+      shortLabel: "自定义",
+      icon: "settings",
+      description: "使用 config.toml 中定义的权限",
+    }),
   ]),
   claude: Object.freeze([
-    Object.freeze({ value: "default", label: "询问确认", description: "写入文件与运行工具前请求确认" }),
-    Object.freeze({ value: "acceptEdits", label: "自动编辑", description: "自动接受文件修改，命令执行仍询问确认" }),
-    Object.freeze({ value: "plan", label: "计划模式", description: "先输出执行计划，批准后再实施修改" }),
-    Object.freeze({ value: "bypassPermissions", label: "绕过权限", description: "跳过审批提示直接执行所有工具操作", elevated: true }),
+    Object.freeze({ value: "default", label: "手动", icon: "claudeManual", description: "每次更改前都先询问" }),
+    Object.freeze({ value: "acceptEdits", label: "接受编辑", icon: "claudeEdits", description: "自动接受所有文件编辑" }),
+    Object.freeze({ value: "plan", label: "计划", icon: "claudePlan", description: "更改前先制定计划" }),
+    Object.freeze({ value: "auto", label: "自动", icon: "claudeAuto", description: "由 Claude 处理权限决策" }),
+    Object.freeze({
+      value: "bypassPermissions",
+      label: "绕过权限",
+      icon: "claudeBypass",
+      description: "接受所有权限请求",
+      elevated: true,
+    }),
   ]),
   antigravity: Object.freeze([
-    Object.freeze({ value: "default", label: "询问确认", description: "敏感操作与文件变更前请求确认" }),
-    Object.freeze({ value: "accept-edits", label: "自动编辑", description: "自动应用代码与文件编辑" }),
-    Object.freeze({ value: "auto", label: "自动执行", description: "按会话策略自动推进工具调用" }),
-    Object.freeze({ value: "bypassPermissions", label: "无限制模式", description: "跳过全部审批直接执行，请谨慎使用", elevated: true }),
+    Object.freeze({
+      value: "default",
+      label: "询问确认",
+      icon: "claudeManual",
+      description: "按权限设置，在编辑与执行命令前询问",
+    }),
+    Object.freeze({
+      value: "accept-edits",
+      label: "自动编辑",
+      icon: "claudeEdits",
+      description: "自动接受工作区文件修改，命令仍需确认",
+    }),
+    Object.freeze({
+      value: "auto",
+      label: "自动执行",
+      icon: "claudeAuto",
+      description: "自动批准文件编辑与安全命令，不可逆操作仍询问",
+    }),
+    Object.freeze({
+      value: "bypassPermissions",
+      label: "无限制模式",
+      shortLabel: "无限制",
+      icon: "claudeBypass",
+      description: "自动批准所有权限请求，不再询问",
+      elevated: true,
+    }),
   ]),
 });
 

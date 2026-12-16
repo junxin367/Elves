@@ -29,11 +29,18 @@ export interface ApprovalRequestItem {
   readonly kind: "command" | "file" | "mcp" | "plan" | "permission";
   readonly title: string;
   readonly description?: string;
+  readonly reason?: string;
   readonly command?: string;
+  readonly cwd?: string;
+  readonly planMarkdown?: string;
   readonly riskLevel?: "normal" | "high";
   readonly allowAlways?: boolean;
+  readonly availableDecisions?: readonly string[];
   readonly parameters?: readonly ApprovalToolParameter[];
   readonly status?: "pending" | "submitting" | "confirming";
+  /** 请求入队顺序索引（对齐 6072e9be6:approval-deck.js，严禁按类型强行覆写到达顺序） */
+  readonly arrivalIndex?: number;
+  readonly createdAtMs?: number;
 }
 
 export interface QuestionOptionItem {
@@ -46,7 +53,9 @@ export interface QuestionOptionItem {
 export interface QuestionFieldItem {
   readonly id: string;
   readonly header?: string;
-  readonly prompt: string;
+  /** 标准字段 prompt；同时兼容后端原始协议字段 question，避免未映射时显示空白 */
+  readonly prompt?: string;
+  readonly question?: string;
   readonly required?: boolean;
   readonly multiSelect?: boolean;
   readonly allowCustomInput?: boolean;
@@ -59,9 +68,20 @@ export interface QuestionRequestItem {
   readonly title?: string;
   readonly intro?: string;
   readonly questions: readonly QuestionFieldItem[];
+  readonly allowSkip?: boolean;
   readonly allowCancel?: boolean;
   readonly allowDeny?: boolean;
   readonly status?: "pending" | "submitting" | "confirming";
+  readonly arrivalIndex?: number;
+  readonly createdAtMs?: number;
+}
+
+/** 兼容读取提问字段文案（优先 prompt，回退后端原始字段 question）。 */
+export function resolveQuestionFieldPrompt(field: QuestionFieldItem | null | undefined): string {
+  if (!field) return "";
+  const prompt = typeof field.prompt === "string" ? field.prompt.trim() : "";
+  if (prompt) return prompt;
+  return typeof field.question === "string" ? field.question.trim() : "";
 }
 
 /* ---------- 2. MCP Elicitation JSON Schema 动态表单模型 ---------- */
@@ -140,6 +160,8 @@ export interface ElicitationRequestItem {
   readonly allowCancel?: boolean;
   readonly allowDeny?: boolean;
   readonly status?: "pending" | "submitting" | "confirming";
+  readonly arrivalIndex?: number;
+  readonly createdAtMs?: number;
 }
 
 export interface ElicitationSubmissionPayload {
@@ -156,6 +178,17 @@ export interface ElicitationValidationResult {
   readonly firstErrorMessage: string;
 }
 
+export type DockDeckEntry =
+  | { readonly kind: "question"; readonly id: string; readonly label: string; readonly item: QuestionRequestItem }
+  | { readonly kind: "elicitation"; readonly id: string; readonly label: string; readonly item: ElicitationRequestItem }
+  | { readonly kind: "approval"; readonly id: string; readonly label: string; readonly item: ApprovalRequestItem };
+
+export interface ResolveActiveDockOptions {
+  readonly selectedRequestId?: string | null;
+  /** 上游原始请求到达顺序 ID 列表（对齐 6072e9be6:features/approval-deck.js，严禁按类型强行覆写队列顺序） */
+  readonly requestOrder?: readonly string[];
+}
+
 export interface ActiveDockLayerResolution {
   readonly layer: ApprovalDockLayer;
   readonly activeQuestion: QuestionRequestItem | null;
@@ -163,6 +196,10 @@ export interface ActiveDockLayerResolution {
   readonly activeApproval: ApprovalRequestItem | null;
   readonly backgroundApprovalCount: number;
   readonly totalRequestCount: number;
+  /** 严格按队列到达顺序排列的统一多请求 Deck（供 1/N 翻页控制使用） */
+  readonly deck: readonly DockDeckEntry[];
+  readonly activeIndex: number;
+  readonly activeRequestId: string | null;
   /** 提问或 Elicitation 表单覆盖审批层时恒为 true，严格不叠加额外高度 */
   readonly overlaysWithoutExtraHeight: boolean;
 }
@@ -179,8 +216,54 @@ export function sanitizeQuestionIntro(intro: string | null | undefined): string 
 }
 
 /**
- * 解析审批队列、提问队列与 MCP Elicitation 表单的当前顶层显示层：
- * 当同时存在待审批与待提问/Elicitation 时，问答/表单覆盖展示在审批之上且严格不叠加额外高度。
+ * 构建统一 1/N 多请求 Deck 序列（对齐 6072e9be6:features/approval-deck.js）：
+ * - 当上游提供 requestOrder 或请求携带 arrivalIndex / createdAtMs 时，严格按到达顺序排列，绝不按类型强行覆写顺序；
+ * - 未提供显式顺序元数据且按类型分数组传入时，保持问答 -> 表单 -> 审批的确定性次序并全部纳入统一 Deck 支持 1/N 切换。
+ */
+export function buildOrderedDockDeck(
+  approvals: readonly ApprovalRequestItem[],
+  questions: readonly QuestionRequestItem[],
+  elicitations: readonly ElicitationRequestItem[] = [],
+  requestOrder?: readonly string[],
+): readonly DockDeckEntry[] {
+  const orderMap = new Map<string, number>();
+  requestOrder?.forEach((id, idx) => {
+    if (id && !orderMap.has(id)) orderMap.set(id, idx);
+  });
+
+  const ranked: Array<{ readonly entry: DockDeckEntry; readonly explicitRank: number | null; readonly fallbackRank: number }> = [];
+  const push = (entry: DockDeckEntry, arrivalIndex?: number, createdAtMs?: number) => {
+    const orderIdx = orderMap.get(entry.id);
+    const explicitRank =
+      orderIdx !== undefined
+        ? orderIdx
+        : typeof arrivalIndex === "number" && Number.isFinite(arrivalIndex)
+          ? arrivalIndex
+          : typeof createdAtMs === "number" && Number.isFinite(createdAtMs)
+            ? createdAtMs
+            : null;
+    ranked.push({ entry, explicitRank, fallbackRank: ranked.length });
+  };
+
+  for (const q of questions)
+    push({ kind: "question", id: q.id, label: resolveQuestionFieldPrompt(q.questions[0]) || q.title || "待回答", item: q }, q.arrivalIndex, q.createdAtMs);
+  for (const e of elicitations) push({ kind: "elicitation", id: e.id, label: e.title || e.serverName || "待填写", item: e }, e.arrivalIndex, e.createdAtMs);
+  for (const a of approvals) push({ kind: "approval", id: a.id, label: a.title || "待审批", item: a }, a.arrivalIndex, a.createdAtMs);
+
+  if (ranked.some(item => item.explicitRank !== null)) {
+    ranked.sort((l, r) => {
+      if ((l.explicitRank !== null) !== (r.explicitRank !== null)) return l.explicitRank !== null ? -1 : 1;
+      if (l.explicitRank !== null && r.explicitRank !== null && l.explicitRank !== r.explicitRank) return l.explicitRank - r.explicitRank;
+      return l.fallbackRank - r.fallbackRank;
+    });
+  }
+  return ranked.map(item => item.entry);
+}
+
+/**
+ * 解析审批、提问与 MCP Elicitation 的当前顶层显示项：
+ * - 对齐 6072e9be6:approval-deck.js，严格遵循统一多请求队列到达顺序（1/N Deck），不因类型强行覆盖已到达或用户选中的请求；
+ * - 问答/表单呈现时与审批共享同一停靠槽位，不叠加额外高度。
  */
 export function resolveActiveDockLayer(
   approvals: readonly ApprovalRequestItem[],
@@ -189,59 +272,42 @@ export function resolveActiveDockLayer(
   selectedApprovalId?: string | null,
   elicitations: readonly ElicitationRequestItem[] = [],
   selectedElicitationId?: string | null,
+  options: ResolveActiveDockOptions = {},
 ): ActiveDockLayerResolution {
-  const hasQuestions = questions.length > 0;
-  const hasElicitations = elicitations.length > 0;
-  const hasApprovals = approvals.length > 0;
-  const totalRequestCount = approvals.length + questions.length + elicitations.length;
-
-  if (hasQuestions) {
-    const activeQuestion = (selectedQuestionId ? questions.find(q => q.id === selectedQuestionId) : undefined) ?? questions[0] ?? null;
+  const deck = buildOrderedDockDeck(approvals, questions, elicitations, options.requestOrder);
+  if (deck.length === 0) {
     return {
-      layer: "question",
-      activeQuestion,
-      activeElicitation: null,
-      activeApproval: null,
-      backgroundApprovalCount: approvals.length,
-      totalRequestCount,
-      overlaysWithoutExtraHeight: true,
-    };
-  }
-
-  if (hasElicitations) {
-    const activeElicitation = (selectedElicitationId ? elicitations.find(e => e.id === selectedElicitationId) : undefined) ?? elicitations[0] ?? null;
-    return {
-      layer: "elicitation",
-      activeQuestion: null,
-      activeElicitation,
-      activeApproval: null,
-      backgroundApprovalCount: approvals.length,
-      totalRequestCount,
-      overlaysWithoutExtraHeight: true,
-    };
-  }
-
-  if (hasApprovals) {
-    const activeApproval = (selectedApprovalId ? approvals.find(a => a.id === selectedApprovalId) : undefined) ?? approvals[0] ?? null;
-    return {
-      layer: "approval",
+      layer: "none",
       activeQuestion: null,
       activeElicitation: null,
-      activeApproval,
-      backgroundApprovalCount: Math.max(0, approvals.length - 1),
-      totalRequestCount,
+      activeApproval: null,
+      backgroundApprovalCount: 0,
+      totalRequestCount: 0,
+      deck,
+      activeIndex: -1,
+      activeRequestId: null,
       overlaysWithoutExtraHeight: false,
     };
   }
 
+  let activeIndex = options.selectedRequestId ? deck.findIndex(e => e.id === options.selectedRequestId) : -1;
+  if (activeIndex < 0 && selectedQuestionId) activeIndex = deck.findIndex(e => e.kind === "question" && e.id === selectedQuestionId);
+  if (activeIndex < 0 && selectedElicitationId) activeIndex = deck.findIndex(e => e.kind === "elicitation" && e.id === selectedElicitationId);
+  if (activeIndex < 0 && selectedApprovalId) activeIndex = deck.findIndex(e => e.kind === "approval" && e.id === selectedApprovalId);
+  if (activeIndex < 0) activeIndex = 0;
+
+  const activeEntry = deck[activeIndex]!;
   return {
-    layer: "none",
-    activeQuestion: null,
-    activeElicitation: null,
-    activeApproval: null,
-    backgroundApprovalCount: 0,
-    totalRequestCount: 0,
-    overlaysWithoutExtraHeight: false,
+    layer: activeEntry.kind,
+    activeQuestion: activeEntry.kind === "question" ? activeEntry.item : null,
+    activeElicitation: activeEntry.kind === "elicitation" ? activeEntry.item : null,
+    activeApproval: activeEntry.kind === "approval" ? activeEntry.item : null,
+    backgroundApprovalCount: activeEntry.kind === "approval" ? Math.max(0, approvals.length - 1) : approvals.length,
+    totalRequestCount: deck.length,
+    deck,
+    activeIndex,
+    activeRequestId: activeEntry.id,
+    overlaysWithoutExtraHeight: activeEntry.kind !== "approval",
   };
 }
 

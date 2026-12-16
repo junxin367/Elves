@@ -27,8 +27,8 @@ function BackgroundImageGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={14}
-      height={14}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -44,7 +44,7 @@ function BackgroundImageGlyph() {
   );
 }
 
-// 用户要求背景图片透明度默认 5%（范围 1～100%），统一接入带单位数字框并在无背景图时禁用，配合 0 位移预留错误槽防止挤压。
+// 用户要求背景图片透明度改为纯数字输入（不显示滑块），默认 5%（范围 1～100%），统一接入 120px 带单位数字框并在无背景图时禁用，配合 0 位移预留错误槽防止挤压。
 function BackgroundOpacityRow({ value, disabled, onChange }: { value: number; disabled: boolean; onChange: (nextOpacity: number) => void }) {
   const bounds = APPEARANCE_BOUNDS.backgroundOpacity;
   const [error, setError] = useState<string>("");
@@ -56,50 +56,31 @@ function BackgroundOpacityRow({ value, disabled, onChange }: { value: number; di
       reserveErrorSlot
       disabled={disabled}
       control={
-        <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            type="range"
-            min={bounds.min}
-            max={bounds.max}
-            step={1}
-            disabled={disabled}
-            value={value}
-            aria-label="背景透明度滑块"
-            onChange={event => {
-              const nextValue = Number(event.target.value);
-              if (Number.isInteger(nextValue) && nextValue >= bounds.min && nextValue <= bounds.max) {
-                setError("");
-                onChange(nextValue);
-              }
-            }}
-            className="h-1.5 w-28 cursor-pointer accent-accent-solid disabled:cursor-not-allowed disabled:opacity-45"
-          />
-          <DraftInput<number>
-            id="appearance-background-opacity"
-            unit="%"
-            width={100}
-            size="md"
-            min={bounds.min}
-            max={bounds.max}
-            step={1}
-            disabled={disabled}
-            aria-label="背景透明度"
-            aria-description={`输入 ${bounds.min}～${bounds.max}%，按 Enter 或离开输入框应用`}
-            data-appearance-escape="restore"
-            value={String(value)}
-            parse={raw => {
-              const parsed = parseAppearanceNumberInput(raw, { min: bounds.min, max: bounds.max, clampToMax: false });
-              if (!parsed.valid || parsed.value === null) {
-                return { valid: false, error: `范围 ${bounds.min}～${bounds.max}% 整数` };
-              }
-              return { valid: true, value: parsed.value, normalizedDraft: String(parsed.value) };
-            }}
-            onErrorChange={setError}
-            onCommit={nextValue => {
-              if (nextValue !== value) onChange(nextValue);
-            }}
-          />
-        </div>
+        <DraftInput<number>
+          id="appearance-background-opacity"
+          unit="%"
+          width={120}
+          size="md"
+          min={bounds.min}
+          max={bounds.max}
+          step={1}
+          disabled={disabled}
+          aria-label="背景透明度"
+          aria-description={`输入 ${bounds.min}～${bounds.max}%，按 Enter 或离开输入框应用`}
+          data-appearance-escape="restore"
+          value={String(value)}
+          parse={raw => {
+            const parsed = parseAppearanceNumberInput(raw, { min: bounds.min, max: bounds.max, clampToMax: false });
+            if (!parsed.valid || parsed.value === null) {
+              return { valid: false, error: `范围 ${bounds.min}～${bounds.max}% 整数` };
+            }
+            return { valid: true, value: parsed.value, normalizedDraft: String(parsed.value) };
+          }}
+          onErrorChange={setError}
+          onCommit={nextValue => {
+            if (nextValue !== value) onChange(nextValue);
+          }}
+        />
       }
     />
   );
@@ -170,7 +151,7 @@ function useBackgroundFileActions(
 /**
  * 外观设置：背景图片分组卡片。
  * - 支持 PNG/JPG/WebP/GIF 上传（≤15MB 且 ≤1 亿像素，经 readAndValidateBackgroundFile 校验后写入本地存储）；
- * - 提供移除、缩略图与文件名预览、透明度滑块 + 百分比数值框、图片铺法 Select 与卡片外 0 位移预留错误槽。
+ * - 提供移除、缩略图与文件名预览、百分比数值框（不显示滑块）、图片铺法 Select 与卡片外 0 位移预留错误槽。
  */
 export function BackgroundImageCard({ bridge, appearanceState, externalBusy = false, onBusyChange, onAppearanceUpdated, className }: BackgroundImageCardProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -207,7 +188,7 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
                 size="md"
                 loading={busy}
                 disabled={externalBusy}
-                leadingIcon={hasBackground ? <Icon name="trash" size={14} /> : <BackgroundImageGlyph />}
+                leadingIcon={hasBackground ? <Icon name="trash" size="1em" /> : <BackgroundImageGlyph />}
                 onClick={() => {
                   if (hasBackground) removeFile();
                   else fileInputRef.current?.click();
@@ -225,7 +206,7 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
               id="appearance-background-thumbnail"
               src={remoteBackground.dataUrl}
               alt=""
-              className="h-10 w-16 shrink-0 rounded-[6px] border border-line object-cover"
+              className="h-12 w-[72px] shrink-0 rounded-[8px] border border-line object-cover"
             />
             <span
               id="appearance-background-name"

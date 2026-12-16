@@ -1,14 +1,45 @@
+// 侧栏状态切片 Store
+// 用户要求：对齐线上效果，协议规则以旧模块为准；本 Store 仅负责订阅、定时器生命周期与状态切片投影，
+// 所有侧栏日期分组、优先事项防挤压排序、并发防闪灰锁、清理回执防倒写、状态消除下沉保护、
+// 会话删除事务裁决与恢复校验、选中会话一致性复核、桌面未读角标汇总与 5s 已读抑制均直接委托 `apps/elves-workspace/src/protocol/sidebar/*`：
+// - `protocol/sidebar/list.ts`（isRecentPriorityPendingState / preserveClearablePriorityIds / evaluatePriorityClearResult / reconcileRecentPriorityStatusState / projectPriorityIdsByKnownOrder / stepPriorityDemotionState / parsePersistedPriorityStatusOrder / recentPriorityOrderStorageKey）
+// - `protocol/sidebar/list-state.ts`（sidebarRecentDateGroups / clientUnreadThreadCount / isMainSidebarThreadItem / applySidebarReadSuppressionToItems / manualUnreadHoldKey / SIDEBAR_READ_SUPPRESSION_WINDOW_MS）
+// - `protocol/sidebar/deletion-state.ts`（threadDeletionKey / threadDeletionStorageKey / parseRestoredThreadDeletionRecords）
+// - `protocol/sidebar/thread-deletion.ts`（PENDING_DELETION_POLL_DELAYS / deletionMessage / evaluateThreadDeletionOutcome）
+// - `protocol/sidebar/selected-thread-reconcile.ts`（OWNERSHIP_RETRY_DELAY_MS / createSelectedThreadReconciler）
+// - `protocol/sidebar/search-auto-close.ts`（SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS）
+
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { normalizeUnixTimestampMs } from "../../../../assets/harness/format.js";
-import { threadDeletionKey as protocolThreadDeletionKey } from "../protocol/sidebar/deletion-state";
 import {
+  parseRestoredThreadDeletionRecords as protocolParseRestoredThreadDeletionRecords,
+  threadDeletionKey as protocolThreadDeletionKey,
+  threadDeletionStorageKey as PROTOCOL_THREAD_DELETION_STORAGE_KEY,
+} from "../protocol/sidebar/deletion-state";
+import {
+  PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS as PROTOCOL_PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS,
+  PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS as PROTOCOL_PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS,
+  PRIORITY_DEMOTION_IDLE_GRACE_MS as PROTOCOL_PRIORITY_DEMOTION_IDLE_GRACE_MS,
+  PRIORITY_DEMOTION_LEAVE_DELAY_MS as PROTOCOL_PRIORITY_DEMOTION_LEAVE_DELAY_MS,
+  PRIORITY_DEMOTION_POPUP_RECHECK_MS as PROTOCOL_PRIORITY_DEMOTION_POPUP_RECHECK_MS,
+  PRIORITY_MAX_CLEAR_IDS as PROTOCOL_PRIORITY_MAX_CLEAR_IDS,
+  PRIORITY_STATUS_SORT_MAX_IDS as PROTOCOL_PRIORITY_STATUS_SORT_MAX_IDS,
+  PRIORITY_STATUS_SORT_STORAGE_PREFIX as PROTOCOL_PRIORITY_STATUS_SORT_STORAGE_PREFIX,
+  evaluatePriorityClearResult as protocolEvaluatePriorityClearResult,
   isRecentPriorityPendingState as protocolIsRecentPriorityPendingState,
   parsePersistedPriorityStatusOrder as protocolParsePersistedPriorityStatusOrder,
+  preserveClearablePriorityIds as protocolPreserveClearablePriorityIds,
+  projectPriorityIdsByKnownOrder as protocolProjectPriorityIdsByKnownOrder,
   recentPriorityOrderStorageKey as protocolRecentPriorityOrderStorageKey,
   reconcileRecentPriorityStatusState as protocolReconcileRecentPriorityStatusState,
+  stepPriorityDemotionState as protocolStepPriorityDemotionState,
 } from "../protocol/sidebar/list";
 import {
+  SIDEBAR_READ_SUPPRESSION_WINDOW_MS as PROTOCOL_SIDEBAR_READ_SUPPRESSION_WINDOW_MS,
+  applySidebarReadSuppressionToItems as protocolApplySidebarReadSuppressionToItems,
   clientUnreadThreadCount as protocolClientUnreadThreadCount,
+  isMainSidebarThreadItem as protocolIsMainSidebarThreadItem,
+  manualUnreadHoldKey as protocolManualUnreadHoldKey,
   sidebarRecentDateGroups as protocolSidebarRecentDateGroups,
 } from "../protocol/sidebar/list-state";
 import { SIDEBAR_SEARCH_AUTO_CLOSE_DELAY_MS } from "../protocol/sidebar/search-auto-close";
@@ -16,7 +47,11 @@ import {
   OWNERSHIP_RETRY_DELAY_MS as PROTOCOL_OWNERSHIP_RETRY_DELAY_MS,
   createSelectedThreadReconciler as protocolCreateSelectedThreadReconciler,
 } from "../protocol/sidebar/selected-thread-reconcile";
-import { PENDING_DELETION_POLL_DELAYS, deletionMessage as protocolDeletionMessage } from "../protocol/sidebar/thread-deletion";
+import {
+  PENDING_DELETION_POLL_DELAYS,
+  deletionMessage as protocolDeletionMessage,
+  evaluateThreadDeletionOutcome as protocolEvaluateThreadDeletionOutcome,
+} from "../protocol/sidebar/thread-deletion";
 import {
   type InstanceFilterValue,
   type PrioritySortMode,
@@ -36,7 +71,7 @@ import {
 import type { WorkspaceInstanceSummary } from "./sessionStore";
 
 /* ============================================================================
- * 1. 常量与纯函数基线（1:1 对齐 assets/harness/features/sidebar/* 语义）
+ * 1. 常量与纯函数基线（直接引用 protocol/sidebar/* 真源）
  * ========================================================================== */
 
 /** 最近视图默认展示条数与单次增量步长（每次点击「显示更多会话」增量 +40） */
@@ -47,28 +82,28 @@ export const RECENT_LIMIT_STEP = 40;
 export const DEFAULT_PROJECT_THREAD_LIMIT = 5;
 export const ALLOWED_PROJECT_THREAD_LIMITS = Object.freeze([5, 10, 20, 50] as const);
 
-/** 优先事项「状态优先」排序持久化前缀与上限 */
-export const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "elves-priority-status-order-v1:";
-export const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
-export const PRIORITY_MAX_CLEAR_IDS = 4096;
+/** 优先事项「状态优先」排序持久化前缀与上限（直接引用 `protocol/sidebar/list.ts`） */
+export const PRIORITY_STATUS_SORT_STORAGE_PREFIX: string = PROTOCOL_PRIORITY_STATUS_SORT_STORAGE_PREFIX;
+export const PRIORITY_STATUS_SORT_MAX_IDS: number = PROTOCOL_PRIORITY_STATUS_SORT_MAX_IDS;
+export const PRIORITY_MAX_CLEAR_IDS: number = PROTOCOL_PRIORITY_MAX_CLEAR_IDS;
 
 /**
- * 用户要求「状态优先」下沉延迟保护常量（对齐 list.js:648-656）：
+ * 用户要求「状态优先」下沉延迟保护常量（直接引用 `protocol/sidebar/list.ts`）：
  * - 切离无草稿当前会话保留 4000ms 短缓冲；
  * - 切离含未发送草稿的当前会话延长至 10000ms；
  * - 非当前会话从待处理变为已消除保留 3000ms 防抖宽限；
  * - 仅因弹层菜单展开阻断下沉时按 250ms 轻量复查。
  */
-export const PRIORITY_DEMOTION_LEAVE_DELAY_MS = 4_000;
-export const PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS = 10_000;
-export const PRIORITY_DEMOTION_IDLE_GRACE_MS = 3_000;
-export const PRIORITY_DEMOTION_POPUP_RECHECK_MS = 250;
+export const PRIORITY_DEMOTION_LEAVE_DELAY_MS: number = PROTOCOL_PRIORITY_DEMOTION_LEAVE_DELAY_MS;
+export const PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS: number = PROTOCOL_PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS;
+export const PRIORITY_DEMOTION_IDLE_GRACE_MS: number = PROTOCOL_PRIORITY_DEMOTION_IDLE_GRACE_MS;
+export const PRIORITY_DEMOTION_POPUP_RECHECK_MS: number = PROTOCOL_PRIORITY_DEMOTION_POPUP_RECHECK_MS;
 
-/** 三端主会话已读 5000ms 防重复刷新抑制窗口（对齐 list-state.js:59-78） */
-export const SIDEBAR_READ_SUPPRESSION_WINDOW_MS = 5_000;
+/** 三端主会话已读 5000ms 防重复刷新抑制窗口（直接引用 `protocol/sidebar/list-state.ts`） */
+export const SIDEBAR_READ_SUPPRESSION_WINDOW_MS: number = PROTOCOL_SIDEBAR_READ_SUPPRESSION_WINDOW_MS;
 
-/** 并发更新导致 recentPriorityClearableComplete=false 时的有界退避重试序列（ms） */
-export const PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS = Object.freeze([600, 1_500, 3_000] as const);
+/** 并发更新导致 recentPriorityClearableComplete=false 时的有界退避重试序列（直接引用 `protocol/sidebar/list.ts`） */
+export const PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS: readonly number[] = PROTOCOL_PRIORITY_CLEARABLE_BACKOFF_DELAYS_MS;
 
 /** 40s 删除请求转 pending 后核对原回执的退避轮询序列（直接引用 `protocol/sidebar/thread-deletion.ts::PENDING_DELETION_POLL_DELAYS`） */
 export const PENDING_DELETION_POLL_DELAYS_MS: readonly number[] = Object.freeze([...PENDING_DELETION_POLL_DELAYS]);
@@ -76,8 +111,8 @@ export const PENDING_DELETION_POLL_DELAYS_MS: readonly number[] = Object.freeze(
 /** 选中会话外部占用持续不一致时，距上一次补读至少间隔 3000ms 才允许再补读最后 1 次（直接引用 `protocol/sidebar/selected-thread-reconcile.ts::OWNERSHIP_RETRY_DELAY_MS`） */
 export const OWNERSHIP_RETRY_DELAY_MS: number = PROTOCOL_OWNERSHIP_RETRY_DELAY_MS;
 
-/** 会话删除事务 sessionStorage 键名 */
-export const THREAD_DELETION_STORAGE_KEY = "elves-thread-deletions";
+/** 会话删除事务 sessionStorage 键名（直接引用 `protocol/sidebar/deletion-state.ts::threadDeletionStorageKey`） */
+export const THREAD_DELETION_STORAGE_KEY: string = PROTOCOL_THREAD_DELETION_STORAGE_KEY;
 
 export interface StorageLike {
   readonly getItem: (key: string) => string | null;
@@ -256,55 +291,23 @@ export function isRecentPriorityPendingState(item: SidebarThreadEntry | null | u
   return Boolean(protocolIsRecentPriorityPendingState(normalized));
 }
 
-function isClaudeOrAntigravityThread(item: Pick<SidebarThreadEntry, "id" | "backend">): boolean {
-  if (item.backend === "claude" || item.backend === "antigravity") return true;
-  return /^claude-/i.test(item.id) || /^antigravity-/i.test(item.id);
-}
-
 /**
- * 并发防闪灰锁（对齐 list.js:407-440）：
- * 当并发执行会话推进 priorityRevision 导致服务端返回 recentPriorityClearableComplete=false 时，
- * 在同 priorityEpoch 下保留旧快照中仍留在优先事项且已核验非待处理的清除资格，避免已下沉会话「移出分组」瞬时闪灰。
+ * 并发防闪灰锁：
+ * 用户要求：对齐线上效果，协议规则以旧模块为准，直接委托 `protocol/sidebar/list.ts::preserveClearablePriorityIds`。
  */
 export function preserveClearableIdsOnConcurrentUpdate(
   prev: PriorityClearableSnapshot | null | undefined,
   next: PriorityClearableSnapshot,
   freshReturnedIds: ReadonlySet<string> | null = null,
 ): readonly string[] {
-  const baseClearable = Array.isArray(next.recentPriorityClearableIds) ? [...next.recentPriorityClearableIds] : [];
-  if (
-    next.recentPriorityClearableComplete !== false ||
-    !prev ||
-    !Array.isArray(prev.recentPriorityClearableIds) ||
-    prev.recentPriorityClearableIds.length === 0 ||
-    !Array.isArray(next.recentPriorityIds)
-  ) {
-    return baseClearable;
-  }
-
-  const prevEpoch = typeof prev.priorityEpoch === "string" && prev.priorityEpoch ? prev.priorityEpoch : null;
-  const nextEpoch = typeof next.priorityEpoch === "string" && next.priorityEpoch ? next.priorityEpoch : null;
-  if (prevEpoch !== nextEpoch) return baseClearable;
-
-  const nextPrioritySet = new Set(next.recentPriorityIds);
-  const nextThreadsById = new Map<string, SidebarThreadEntry>();
-  for (const item of [...(next.recent ?? []), ...(next.pinnedThreads ?? [])]) {
-    if (item && typeof item.id === "string" && !nextThreadsById.has(item.id)) {
-      nextThreadsById.set(item.id, item);
-    }
-  }
-
-  const preserved = prev.recentPriorityClearableIds.filter(id => {
-    if (!nextPrioritySet.has(id)) return false;
-    if (freshReturnedIds && !freshReturnedIds.has(id)) return false;
-    const item = nextThreadsById.get(id);
-    if (!item || item.statusUnverified === true || item.requestsKnown === false) return false;
-    if (!isClaudeOrAntigravityThread(item) && next.sideThreadsComplete === false) return false;
-    return !isRecentPriorityPendingState(item);
-  });
-
-  if (preserved.length === 0) return baseClearable;
-  return [...new Set([...baseClearable, ...preserved])];
+  const normalizeThreads = (list?: readonly SidebarThreadEntry[]) =>
+    list?.map(item => (typeof item.hasUnreadTurn === "boolean" || typeof item.unread !== "boolean" ? item : { ...item, hasUnreadTurn: item.unread }));
+  const normalizedNext = {
+    ...next,
+    ...(next.recent ? { recent: normalizeThreads(next.recent) } : {}),
+    ...(next.pinnedThreads ? { pinnedThreads: normalizeThreads(next.pinnedThreads) } : {}),
+  };
+  return protocolPreserveClearablePriorityIds(prev, normalizedNext, freshReturnedIds) as readonly string[];
 }
 
 /**
@@ -344,35 +347,17 @@ export function parsePersistedPriorityStatusOrder(raw: string | null | undefined
   return { order: parsed.order, pending, observedRaw: parsed.observedRaw };
 }
 
+/**
+ * 只读投影已知状态优先序：
+ * 用户要求：协议规则以旧模块为准，直接委托 `protocol/sidebar/list.ts::projectPriorityIdsByKnownOrder`。
+ */
 export function projectRecentPriorityReadOnly(knownOrder: readonly string[] | null | undefined, baseIds: readonly string[]): readonly string[] {
-  const uniqueBaseIds: string[] = [];
-  const baseSet = new Set<string>();
-  for (const id of baseIds) {
-    if (typeof id !== "string" || !id || baseSet.has(id)) continue;
-    baseSet.add(id);
-    uniqueBaseIds.push(id);
-  }
-  if (!knownOrder || knownOrder.length === 0) return uniqueBaseIds;
-  const placed = new Set<string>();
-  const projected: string[] = [];
-  for (const id of knownOrder) {
-    if (baseSet.has(id) && !placed.has(id)) {
-      placed.add(id);
-      projected.push(id);
-    }
-  }
-  for (const id of uniqueBaseIds) {
-    if (!placed.has(id)) projected.push(id);
-  }
-  return projected;
+  return protocolProjectPriorityIdsByKnownOrder(knownOrder, baseIds) as readonly string[];
 }
 
 /* ============================================================================
- * 5. 会话删除事务辅助（对齐 deletion-state.js + thread-deletion.js）
+ * 5. 会话删除事务辅助（委托 protocol/sidebar/deletion-state.ts + thread-deletion.ts）
  * ========================================================================== */
-
-const VALID_THREAD_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/;
-const VALID_RECEIPT_ID_RE = /^[a-zA-Z0-9-]{1,100}$/;
 
 export function threadDeletionKey(threadId: string, deviceId: string = ""): string {
   return String(protocolThreadDeletionKey(threadId, deviceId));
@@ -460,13 +445,9 @@ export interface UnreadBadgeSnapshotInput {
   readonly sideThreadIds?: readonly string[];
 }
 
+/** 判定是否属于侧栏主会话行：直接委托 `protocol/sidebar/list-state.ts::isMainSidebarThreadItem`。 */
 export function isMainSidebarThread(item: SidebarThreadEntry | null | undefined, sideIds?: ReadonlySet<string> | null): boolean {
-  if (!item || !item.id) return false;
-  if (item.archived === true) return false;
-  if (sideIds?.has(item.id)) return false;
-  if (item.parentThreadId && item.parentThreadId !== item.id) return false;
-  if (item.threadSource === "subagent" || item.source?.subAgent || item.source?.subagent) return false;
-  return true;
+  return Boolean(protocolIsMainSidebarThreadItem(item, sideIds));
 }
 
 /**
@@ -1080,7 +1061,7 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
       const trimmed = threadId.trim();
       if (!trimmed) return "";
       const resolvedScope = scopeOverride !== undefined ? scopeOverride : get().scope;
-      return `${resolvedScope || "default"}:${trimmed}`;
+      return String(protocolManualUnreadHoldKey(trimmed, resolvedScope));
     };
 
     return {
@@ -1430,40 +1411,35 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
 
       applyPriorityClearResult: (result, submittedCount = 0) => {
         const state = get();
-        if (!result.removed || !Array.isArray(result.recentPriorityIds)) {
-          return { applied: false, needsBackgroundRefresh: false };
-        }
-        const serverRev = Number.isInteger(result.priorityRevision) ? (result.priorityRevision as number) : null;
-        const localRev = state.priorityRevision;
-        const serverEpoch = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
-        const localEpoch = state.priorityEpoch;
-        const epochChanged = serverEpoch !== null && localEpoch !== null && serverEpoch !== localEpoch;
-        const sameEpoch = !epochChanged && ((serverEpoch !== null && localEpoch !== null) || (serverEpoch === null && localEpoch === null));
-        const staleByRev = sameEpoch && serverRev !== null && localRev !== null && serverRev <= localRev;
-
-        if (staleByRev) {
+        // 用户要求：对齐线上效果，协议规则以旧模块为准；委托 `protocol/sidebar/list.ts::evaluatePriorityClearResult` 执行版本防倒写裁决。
+        const evaluated = protocolEvaluatePriorityClearResult(
+          {
+            priorityRevision: state.priorityRevision,
+            priorityEpoch: state.priorityEpoch,
+            recentPriorityClearableIds: state.recentPriorityClearableIds,
+            recentPriorityClearableComplete: state.recentPriorityClearableComplete,
+          },
+          result,
+          submittedCount,
+        );
+        if (!evaluated.applied) {
           return {
             applied: false,
-            needsBackgroundRefresh: state.recentPriorityClearableComplete === false,
+            needsBackgroundRefresh: Boolean(evaluated.needsBackgroundRefresh),
           };
         }
 
-        const remainingIds = new Set(result.recentPriorityIds);
-        const removedIds = new Set(result.removedIds ?? []);
-        const nextClearableIds = state.recentPriorityClearableIds.filter(id => remainingIds.has(id) && !removedIds.has(id));
-        const partialRemoval = submittedCount > 0 && result.removed < submittedCount;
-
         set(s => ({
-          recentPriorityIds: [...new Set(result.recentPriorityIds ?? [])],
-          recentPriorityClearableIds: nextClearableIds,
-          priorityRevision: serverRev !== null ? serverRev : s.priorityRevision,
-          priorityEpoch: serverEpoch !== null ? serverEpoch : s.priorityEpoch,
+          recentPriorityIds: evaluated.nextPriorityIds,
+          recentPriorityClearableIds: evaluated.nextClearableIds,
+          priorityRevision: evaluated.nextPriorityRevision,
+          priorityEpoch: evaluated.nextPriorityEpoch,
           revision: s.revision + 1,
         }));
 
         return {
           applied: true,
-          needsBackgroundRefresh: epochChanged || partialRemoval,
+          needsBackgroundRefresh: Boolean(evaluated.needsBackgroundRefresh),
         };
       },
 
@@ -1552,137 +1528,65 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         const currentNow = now();
         const blocked = state.isPriorityDemotionBlocked();
         const prevDemotion = state.priorityDemotionState;
-        const nextEntries: Record<string, PriorityDemotionEntry> = prevDemotion.scope === scope ? { ...prevDemotion.entries } : {};
+        const prevEntries: Readonly<Record<string, PriorityDemotionEntry>> = prevDemotion.scope === scope ? prevDemotion.entries : {};
         if (prevDemotion.scope !== scope) {
           clearDemotionTimers();
         }
 
-        const effectivePending = new Map<string, boolean>();
-        const demotedIds = new Set<string>();
-        const protectedIds = new Set<string>();
-
         // 首次切入「状态优先」尚无上一帧演进态时，按真实状态一次性分层，不人为滞留旧已读会话
         if (!previous || previous.order.length === 0) {
           clearDemotionTimers();
+          const initialEffective = new Map<string, boolean>();
           for (const id of baseIds) {
-            if (pendingById.has(id)) effectivePending.set(id, pendingById.get(id) === true);
+            if (pendingById.has(id)) initialEffective.set(id, pendingById.get(id) === true);
           }
-          const nextOrder = reconcileRecentPriorityStatusState(null, baseIds, effectivePending);
+          const nextOrder = reconcileRecentPriorityStatusState(null, baseIds, initialEffective);
           if (scope) persistPriorityStatusOrder(scope, nextOrder);
           set(s => ({
             priorityStatusOrder: nextOrder,
             priorityDemotionState: { ...s.priorityDemotionState, scope: scope || null, entries: {} },
             revision: s.revision + 1,
           }));
-          return { order: nextOrder.order, effectivePending, demotedIds, protectedIds };
+          return { order: nextOrder.order, effectivePending: initialEffective, demotedIds: new Set<string>(), protectedIds: new Set<string>() };
         }
 
-        const baseSet = new Set(baseIds);
-        for (const id of Object.keys(nextEntries)) {
-          if (!baseSet.has(id)) {
-            const timerId = demotionTimers.get(id);
-            if (timerId !== undefined) {
-              clearTimer(timerId);
-              demotionTimers.delete(id);
-            }
-            delete nextEntries[id];
-          }
-        }
+        // 用户要求：对齐线上效果，协议规则以旧模块为准；委托 `protocol/sidebar/list.ts::stepPriorityDemotionState` 推进下沉状态机，Store 只负责调度定时器与投影。
+        const stepped = protocolStepPriorityDemotionState({
+          previousPending: previous.pending,
+          baseIds,
+          pendingById,
+          existingEntries: prevEntries,
+          nowMs: currentNow,
+          focusedId: focusedThreadId,
+          blocked,
+          popupOnlyBlock: !prevDemotion.pressingSidebar && !prevDemotion.hoveringPriorityArea,
+          hasUnsentDraft,
+        });
 
-        let needsPopupRecheck = false;
-        for (const id of baseIds) {
-          if (!pendingById.has(id)) continue;
-          const rawPending = pendingById.get(id) === true;
-          const wasPending = previous.pending[id] === true;
-          const existing = nextEntries[id] ?? null;
-
-          if (rawPending) {
-            if (existing) {
-              const timerId = demotionTimers.get(id);
-              if (timerId !== undefined) {
-                clearTimer(timerId);
-                demotionTimers.delete(id);
-              }
-              delete nextEntries[id];
-            }
-            effectivePending.set(id, true);
-            continue;
-          }
-
-          if (!wasPending) {
-            if (existing) {
-              const timerId = demotionTimers.get(id);
-              if (timerId !== undefined) {
-                clearTimer(timerId);
-                demotionTimers.delete(id);
-              }
-              delete nextEntries[id];
-            }
-            effectivePending.set(id, false);
-            continue;
-          }
-
-          // wasPending === true && rawPending === false：进入状态消除保护与延迟下沉流程
-          if (focusedThreadId === id) {
-            const timerId = demotionTimers.get(id);
-            if (timerId !== undefined) {
-              clearTimer(timerId);
-              demotionTimers.delete(id);
-            }
-            nextEntries[id] = { mode: "focus-hold", dueAt: null };
-            effectivePending.set(id, true);
-            protectedIds.add(id);
-            continue;
-          }
-
-          if (!existing) {
-            const dueAt = currentNow + PRIORITY_DEMOTION_IDLE_GRACE_MS;
-            nextEntries[id] = { mode: "grace", dueAt };
-            scheduleDemotionWakeup(id, dueAt, currentNow);
-            effectivePending.set(id, true);
-            protectedIds.add(id);
-            continue;
-          }
-
-          if (existing.mode === "focus-hold") {
-            const delay = hasUnsentDraft?.(id) ? PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS : PRIORITY_DEMOTION_LEAVE_DELAY_MS;
-            const dueAt = currentNow + delay;
-            nextEntries[id] = { mode: "grace", dueAt };
-            scheduleDemotionWakeup(id, dueAt, currentNow);
-            effectivePending.set(id, true);
-            protectedIds.add(id);
-            continue;
-          }
-
-          if (existing.dueAt !== null && currentNow < existing.dueAt) {
-            if (!demotionTimers.has(id)) {
-              scheduleDemotionWakeup(id, existing.dueAt, currentNow);
-            }
-            effectivePending.set(id, true);
-            protectedIds.add(id);
-            continue;
-          }
-
-          // 倒计时已到期，但用户正悬停优先事项区 / 按压侧栏 / 展开侧栏菜单：挂起下沉直到交互结束
-          if (blocked) {
-            if (!prevDemotion.pressingSidebar && !prevDemotion.hoveringPriorityArea) {
-              needsPopupRecheck = true;
-            }
-            effectivePending.set(id, true);
-            protectedIds.add(id);
-            continue;
-          }
-
-          // 正式结算下沉至已消除层顶部
+        for (const id of stepped.removedIds as Set<string>) {
           const timerId = demotionTimers.get(id);
           if (timerId !== undefined) {
             clearTimer(timerId);
             demotionTimers.delete(id);
           }
-          delete nextEntries[id];
-          effectivePending.set(id, false);
-          demotedIds.add(id);
         }
+
+        const nextEntries: Record<string, PriorityDemotionEntry> = {};
+        for (const [id, entry] of stepped.nextEntries as Map<string, PriorityDemotionEntry>) {
+          nextEntries[id] = entry;
+          const dueAt = (stepped.scheduledDueAt as Map<string, number>).get(id);
+          if (dueAt !== undefined) {
+            const prevEntry = prevEntries[id];
+            if (!prevEntry || prevEntry.mode !== entry.mode || prevEntry.dueAt !== entry.dueAt || !demotionTimers.has(id)) {
+              scheduleDemotionWakeup(id, dueAt, currentNow);
+            }
+          }
+        }
+
+        const effectivePending = stepped.effectivePending as Map<string, boolean>;
+        const demotedIds = stepped.demotedIds as Set<string>;
+        const protectedIds = stepped.protectedIds as Set<string>;
+        const needsPopupRecheck = Boolean(stepped.needsPopupRecheck);
 
         if (needsPopupRecheck && popupRecheckTimer === null) {
           popupRecheckTimer = setTimer(() => {
@@ -1782,29 +1686,19 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
         try {
           const raw = storage.getItem(THREAD_DELETION_STORAGE_KEY);
           if (!raw) return;
-          const records = JSON.parse(raw);
-          if (!Array.isArray(records)) return;
+          // 用户要求：对齐线上效果，协议规则以旧模块为准；委托 `protocol/sidebar/deletion-state.ts::parseRestoredThreadDeletionRecords` 执行格式校验与 submitting -> unknown 降级。
+          const records = protocolParseRestoredThreadDeletionRecords(raw) as Array<Record<string, unknown>>;
           const restored: Record<string, ThreadDeletionRecord> = { ...get().deletions };
           for (const rec of records) {
-            if (
-              !rec ||
-              typeof rec !== "object" ||
-              typeof rec.deviceId !== "string" ||
-              typeof rec.threadId !== "string" ||
-              !VALID_THREAD_ID_RE.test(rec.threadId) ||
-              !["submitting", "pending", "unknown", "deleted"].includes(rec.state) ||
-              (rec.state !== "deleted" && (typeof rec.id !== "string" || !VALID_RECEIPT_ID_RE.test(rec.id)))
-            ) {
-              continue;
-            }
-            const key = threadDeletionKey(rec.threadId, rec.deviceId);
-            // 提交中的记录刷新恢复后一律转为 unknown，避免重复删除
+            const threadId = String(rec.threadId);
+            const deviceId = String(rec.deviceId);
+            const key = threadDeletionKey(threadId, deviceId);
             restored[key] = {
               id: typeof rec.id === "string" ? rec.id : "",
-              deviceId: rec.deviceId,
-              threadId: rec.threadId,
+              deviceId,
+              threadId,
               title: typeof rec.title === "string" ? rec.title : "未命名会话",
-              state: rec.state === "submitting" ? "unknown" : (rec.state as ThreadDeletionState),
+              state: rec.state as ThreadDeletionState,
               time: Number.isFinite(rec.time) ? Number(rec.time) : now(),
             };
           }
@@ -1867,14 +1761,18 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
           time: now(),
         };
 
-        const isConfirmedDeleted =
-          outcome.ok === true &&
-          outcome.deleted === true &&
-          outcome.threadId === threadId &&
-          outcome.outcomeUnknown !== true &&
-          (outcome.receiptState === undefined || outcome.receiptState === "completed");
+        // 用户要求：对齐线上效果，协议规则以旧模块为准；委托 `protocol/sidebar/thread-deletion.ts::evaluateThreadDeletionOutcome` 执行删除回执裁决。
+        const evaluated = protocolEvaluateThreadDeletionOutcome(threadId, outcome, {
+          currentAttempt: current?.pollAttempt ?? 0,
+        }) as {
+          readonly nextState: ThreadDeletionState | "cleared";
+          readonly nextPollDelayMs: number | null;
+          readonly nextAttempt: number;
+          readonly noticeMessage: string;
+          readonly isErrorNotice: boolean;
+        };
 
-        if (isConfirmedDeleted) {
+        if (evaluated.nextState === "deleted") {
           get().clearDeletionPoll(threadId, resolvedDevice);
           const nextRecord: ThreadDeletionRecord = { ...baseRecord, state: "deleted", time: now() };
           const nextDeletions = { ...get().deletions, [key]: nextRecord };
@@ -1885,64 +1783,33 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
             recentPriorityClearableIds: state.recentPriorityClearableIds.filter(id => id !== threadId),
             revision: state.revision + 1,
           }));
-          const isPartial = outcome.status === "partial";
-          return {
-            nextState: "deleted",
-            nextPollDelayMs: null,
-            noticeMessage: isPartial ? outcome.message || "会话已永久删除，部分列表清理未完成。" : outcome.message || "会话已永久删除",
-            isErrorNotice: isPartial,
-          };
-        }
-
-        const isExplicitNotDeleted = outcome.outcomeUnknown !== true && outcome.ok === false && outcome.deleted !== true && outcome.receiptState === "failed";
-
-        if (isExplicitNotDeleted) {
+        } else if (evaluated.nextState === "cleared") {
           get().clearDeletionPoll(threadId, resolvedDevice);
           const nextDeletions = { ...get().deletions };
           delete nextDeletions[key];
           persistDeletions(nextDeletions, false);
           set(state => ({ deletions: nextDeletions, revision: state.revision + 1 }));
-          return {
-            nextState: "cleared",
-            nextPollDelayMs: null,
-            noticeMessage: normalizeDeletionErrorMessage(outcome.message) || "会话未删除，可重新操作",
-            isErrorNotice: true,
+        } else {
+          if (evaluated.nextState !== "pending") {
+            get().clearDeletionPoll(threadId, resolvedDevice);
+          }
+          const nextRecord: ThreadDeletionRecord = {
+            ...baseRecord,
+            state: evaluated.nextState,
+            time: now(),
+            pollAttempt: evaluated.nextAttempt,
+            message: outcome.message,
           };
+          const nextDeletions = { ...get().deletions, [key]: nextRecord };
+          persistDeletions(nextDeletions, false);
+          set(state => ({ deletions: nextDeletions, revision: state.revision + 1 }));
         }
-
-        const isPending = outcome.operationState === "pending" || outcome.receiptState === "pending";
-        const currentAttempt = current?.pollAttempt ?? 0;
-        const exhausted = isPending && currentAttempt >= PENDING_DELETION_POLL_DELAYS_MS.length;
-        const nextState: ThreadDeletionState = isPending && !exhausted ? "pending" : "unknown";
-        const nextPollDelayMs = nextState === "pending" ? (PENDING_DELETION_POLL_DELAYS_MS[currentAttempt] ?? null) : null;
-
-        if (nextState !== "pending") {
-          get().clearDeletionPoll(threadId, resolvedDevice);
-        }
-
-        const nextRecord: ThreadDeletionRecord = {
-          ...baseRecord,
-          state: nextState,
-          time: now(),
-          pollAttempt: nextState === "pending" ? currentAttempt + 1 : currentAttempt,
-          message: outcome.message,
-        };
-        const nextDeletions = { ...get().deletions, [key]: nextRecord };
-        persistDeletions(nextDeletions, false);
-        set(state => ({ deletions: nextDeletions, revision: state.revision + 1 }));
-
-        const trustedMsg =
-          isPending || outcome.operationState === "unknown" || outcome.receiptState === "unknown" || outcome.outcomeUnknown === true
-            ? normalizeDeletionErrorMessage(outcome.message)
-            : "";
 
         return {
-          nextState,
-          nextPollDelayMs,
-          noticeMessage: exhausted
-            ? "删除处理超时，结果尚未确认，请在侧栏菜单点击「核对删除结果」，勿重复删除。"
-            : trustedMsg || (nextState === "pending" ? "删除仍在处理中，请稍后再核对。" : "删除结果尚未确认，请在本机核对；不会自动重试删除。"),
-          isErrorNotice: nextState !== "pending",
+          nextState: evaluated.nextState,
+          nextPollDelayMs: evaluated.nextPollDelayMs,
+          noticeMessage: evaluated.noticeMessage,
+          isErrorNotice: evaluated.isErrorNotice,
         };
       },
 
@@ -2145,19 +2012,8 @@ export function createSidebarStore(options: SidebarStoreClockOptions = {}): Side
       applyReadRefreshSuppressions: items => {
         const suppressions = get().readRefreshSuppressions;
         if (Object.keys(suppressions).length === 0) return [...items];
-        return items.map(item => {
-          if (!Object.hasOwn(suppressions, item.id)) return item;
-          const priority =
-            item.priority?.attentionState === "unread"
-              ? { ...item.priority, attentionState: item.priority.active === true ? "active" : "idle" }
-              : item.priority;
-          return {
-            ...item,
-            hasUnreadTurn: false,
-            unread: false,
-            ...(priority ? { priority } : {}),
-          };
-        });
+        // 用户要求：对齐线上效果，协议规则以旧模块为准；直接委托 `protocol/sidebar/list-state.ts::applySidebarReadSuppressionToItems`。
+        return protocolApplySidebarReadSuppressionToItems(items, suppressions) as typeof items & Array<(typeof items)[number]>;
       },
 
       holdManualUnread: (threadId, scopeOverride) => {

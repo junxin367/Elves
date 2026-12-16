@@ -13,6 +13,7 @@ import {
   validateAccessKey,
   validateRemoteAccessFieldErrors,
 } from "./remoteAccessModel";
+import { REMOTE_PANEL_SURFACE_CLASS } from "./remoteAccessStyles";
 import { useRemoteAccessActions } from "./useRemoteAccessActions";
 import { useRemoteAccessState } from "./useRemoteAccessState";
 
@@ -122,27 +123,29 @@ export function RemoteAccessPage({
     <section
       aria-label="远程会话"
       data-testid="remote-access-page"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-bg px-[clamp(16px,4vw,56px)] pt-7 pb-10 text-fg"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto bg-bg px-[clamp(20px,4vw,56px)] pt-7 pb-10 text-fg max-[760px]:px-4 max-[760px]:pt-5 max-[760px]:pb-8"
     >
-      <div className="mx-auto flex w-full max-w-[1000px] flex-1 flex-col gap-5">
-        <header className="flex flex-wrap items-center gap-2.5">
-          <h1 className="m-0 text-[24px] font-semibold leading-[1.3] text-fg">远程会话</h1>
+      <div className="mx-auto flex w-full max-w-[1000px] flex-1 flex-col">
+        <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="m-0 text-[1.5rem] font-semibold leading-[1.3] text-fg">远程会话</h1>
 
-          {!state.permissionDenied ? (
-            <Tooltip content="刷新远程会话状态">
-              <Button
-                variant="ghost"
-                size="md"
-                iconOnly
-                loading={state.manualRefreshing}
-                disabled={state.initialLoading}
-                aria-label="刷新远程会话状态"
-                onClick={() => void state.refresh({ manual: true })}
-              >
-                <Icon name="refresh" size={16} />
-              </Button>
-            </Tooltip>
-          ) : null}
+            {!state.permissionDenied ? (
+              <Tooltip content="刷新远程会话状态">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  loading={state.manualRefreshing}
+                  disabled={state.initialLoading}
+                  aria-label="刷新远程会话状态"
+                  onClick={() => void state.refresh({ manual: true })}
+                >
+                  <Icon name="refresh" size={16} />
+                </Button>
+              </Tooltip>
+            ) : null}
+          </div>
         </header>
 
         {state.permissionDenied ? (
@@ -176,12 +179,12 @@ export function RemoteAccessPage({
             />
           </StateStage>
         ) : (
-          <RevalidatingContainer revalidating={state.manualRefreshing} bodyClassName="flex flex-col gap-5">
+          <RevalidatingContainer revalidating={state.manualRefreshing} bodyClassName="flex flex-col gap-4">
             {state.loadError ? (
               <div
                 role="alert"
                 data-testid="remote-access-error-banner"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-control,8px)] border border-danger/35 bg-danger/10 px-4 py-3 text-[13px] leading-[1.5] text-danger-text"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-control,8px)] border border-danger/35 bg-danger/10 px-4 py-3 text-[0.92857rem] leading-[1.5] text-danger-text"
               >
                 <span className="min-w-0 flex-1 break-words">{state.loadError}</span>
                 <Button variant="secondary" size="sm" loading={state.manualRefreshing} onClick={() => void state.refresh({ manual: true })}>
@@ -190,131 +193,134 @@ export function RemoteAccessPage({
               </div>
             ) : null}
 
-            <CoreConfigCard
-              settings={state.settings}
-              portText={state.portText}
-              expiryText={state.expiryText}
-              fieldErrors={fieldErrors}
-              serviceError={state.status?.error}
-              busy={state.busy}
-              activeAction={state.activeAction}
-              onToggleWebService={actions.handleToggleWebService}
-              onSaveServiceSettings={actions.handleSaveServiceSettings}
-              onBindHostChange={value => {
-                state.refs.settingsDirtyRef.current = true;
-                state.setSettings(prev => ({ ...prev, bindHost: value.trim() }));
-              }}
-              onPortTextChange={value => {
-                state.refs.settingsDirtyRef.current = true;
-                state.setPortText(value);
-                state.setSettings(prev => ({ ...prev, port: value.trim() === "" ? Number.NaN : Number(value) }));
-              }}
-              onExpiryEnabledChange={enabled => {
-                state.refs.settingsDirtyRef.current = true;
-                const nextHours = enabled ? DEFAULT_LIMITED_DEVICE_SESSION_HOURS : 0;
-                if (enabled) state.setExpiryText(String(nextHours));
-                state.setSettings(prev => ({ ...prev, deviceSessionHours: nextHours }));
-              }}
-              onExpiryTextChange={value => {
-                state.refs.settingsDirtyRef.current = true;
-                state.setExpiryText(value);
-                state.setSettings(prev => ({ ...prev, deviceSessionHours: value.trim() === "" ? Number.NaN : Number(value) }));
-              }}
-            />
+            {/* 用户要求：远程会话使用 1000px 单卡三分区结构（由分隔线划分三个业务区），不拆分为三张独立圆角卡片。 */}
+            <div data-workspace-surface="card" className={REMOTE_PANEL_SURFACE_CLASS}>
+              <CoreConfigCard
+                settings={state.settings}
+                portText={state.portText}
+                expiryText={state.expiryText}
+                fieldErrors={fieldErrors}
+                serviceError={state.status?.error}
+                busy={state.busy}
+                activeAction={state.activeAction}
+                onToggleWebService={actions.handleToggleWebService}
+                onSaveServiceSettings={actions.handleSaveServiceSettings}
+                onBindHostChange={value => {
+                  state.refs.settingsDirtyRef.current = true;
+                  state.setSettings(prev => ({ ...prev, bindHost: value.trim() }));
+                }}
+                onPortTextChange={value => {
+                  state.refs.settingsDirtyRef.current = true;
+                  state.setPortText(value);
+                  state.setSettings(prev => ({ ...prev, port: value.trim() === "" ? Number.NaN : Number(value) }));
+                }}
+                onExpiryEnabledChange={enabled => {
+                  state.refs.settingsDirtyRef.current = true;
+                  const nextHours = enabled ? DEFAULT_LIMITED_DEVICE_SESSION_HOURS : 0;
+                  if (enabled) state.setExpiryText(String(nextHours));
+                  state.setSettings(prev => ({ ...prev, deviceSessionHours: nextHours }));
+                }}
+                onExpiryTextChange={value => {
+                  state.refs.settingsDirtyRef.current = true;
+                  state.setExpiryText(value);
+                  state.setSettings(prev => ({ ...prev, deviceSessionHours: value.trim() === "" ? Number.NaN : Number(value) }));
+                }}
+              />
 
-            <PrimaryTunnelCard
-              settings={state.settings}
-              serviceConnected={state.status?.serviceConnected === true}
-              serviceRunning={state.status?.running === true}
-              statusOk={state.status?.status === "ok"}
-              zrok={state.status?.zrok}
-              primary={state.status?.primary}
-              editingPrimary={state.editingPrimary}
-              onEditingPrimaryChange={next => {
-                state.refs.initializedPrimaryRef.current = true;
-                state.setEditingPrimary(next);
-                state.setPrimaryFeedback(null);
-              }}
-              busy={state.busy}
-              activeAction={state.activeAction}
-              primaryOperation={state.primaryOperation}
-              primaryFeedback={state.primaryFeedback}
-              openingDirectory={state.openingDirectory}
-              frpConfig={state.frpConfig}
-              customPublicOrigin={state.customPublicOrigin}
-              frpToken={state.frpToken}
-              loadedFrpToken={state.loadedFrpToken}
-              frpTokenVisible={state.frpTokenVisible}
-              onFrpConfigChange={(nextConfig, nextCustomOrigin) => {
-                state.setFrpConfig(nextConfig);
-                state.setCustomPublicOrigin(nextCustomOrigin);
-                state.setPrimaryFeedback(null);
-              }}
-              onFrpTokenChange={value => {
-                state.refs.frpTokenDirtyRef.current = true;
-                state.setFrpToken(value);
-                state.setPrimaryFeedback(null);
-              }}
-              onFrpTokenVisibleChange={state.setFrpTokenVisible}
-              zrokValue={state.zrokValue}
-              fixedNameValue={state.fixedNameValue}
-              onZrokValueChange={value => {
-                state.refs.zrokInputDirtyRef.current = true;
-                state.setZrokValue(value);
-              }}
-              onFixedNameChange={value => {
-                state.refs.fixedNameDirtyRef.current = true;
-                state.setFixedNameValue(value);
-              }}
-              onZrokAction={actions.handleZrokAction}
-              onTestZrokUrl={actions.handleTestZrokUrl}
-              onExecutePrimary={actions.handleExecutePrimary}
-              onOpenFrpDirectory={() => void actions.handleOpenFrpDirectory()}
-              onCopyText={(value, scope) => void actions.handleCopyText(value, scope)}
-              secondarySlot={
-                <NgrokSecondaryCard
-                  webEnabled={state.settings.enabled}
-                  ngrokEnabled={state.settings.ngrokEnabled}
-                  ngrokStatus={state.status?.ngrok}
-                  ngrokToken={state.ngrokToken}
-                  ngrokTokenConfigured={state.ngrokTokenConfigured}
-                  loadedNgrokToken={state.loadedNgrokToken}
-                  ngrokTokenVisible={state.ngrokTokenVisible}
-                  busy={state.busy}
-                  activeAction={state.activeAction}
-                  onToggleNgrok={actions.handleToggleNgrok}
-                  onNgrokTokenChange={value => {
-                    state.refs.ngrokTokenDirtyRef.current = true;
-                    state.setNgrokToken(value);
-                  }}
-                  onNgrokTokenVisibleChange={state.setNgrokTokenVisible}
-                  onSaveNgrokToken={actions.handleSaveNgrokToken}
-                  onCopyText={value => void actions.handleCopyText(value, "status")}
-                />
-              }
-            />
+              <PrimaryTunnelCard
+                settings={state.settings}
+                serviceConnected={state.status?.serviceConnected === true}
+                serviceRunning={state.status?.running === true}
+                statusOk={state.status?.status === "ok"}
+                zrok={state.status?.zrok}
+                primary={state.status?.primary}
+                editingPrimary={state.editingPrimary}
+                onEditingPrimaryChange={next => {
+                  state.refs.initializedPrimaryRef.current = true;
+                  state.setEditingPrimary(next);
+                  state.setPrimaryFeedback(null);
+                }}
+                busy={state.busy}
+                activeAction={state.activeAction}
+                primaryOperation={state.primaryOperation}
+                primaryFeedback={state.primaryFeedback}
+                openingDirectory={state.openingDirectory}
+                frpConfig={state.frpConfig}
+                customPublicOrigin={state.customPublicOrigin}
+                frpToken={state.frpToken}
+                loadedFrpToken={state.loadedFrpToken}
+                frpTokenVisible={state.frpTokenVisible}
+                onFrpConfigChange={(nextConfig, nextCustomOrigin) => {
+                  state.setFrpConfig(nextConfig);
+                  state.setCustomPublicOrigin(nextCustomOrigin);
+                  state.setPrimaryFeedback(null);
+                }}
+                onFrpTokenChange={value => {
+                  state.refs.frpTokenDirtyRef.current = true;
+                  state.setFrpToken(value);
+                  state.setPrimaryFeedback(null);
+                }}
+                onFrpTokenVisibleChange={state.setFrpTokenVisible}
+                zrokValue={state.zrokValue}
+                fixedNameValue={state.fixedNameValue}
+                onZrokValueChange={value => {
+                  state.refs.zrokInputDirtyRef.current = true;
+                  state.setZrokValue(value);
+                }}
+                onFixedNameChange={value => {
+                  state.refs.fixedNameDirtyRef.current = true;
+                  state.setFixedNameValue(value);
+                }}
+                onZrokAction={actions.handleZrokAction}
+                onTestZrokUrl={actions.handleTestZrokUrl}
+                onExecutePrimary={actions.handleExecutePrimary}
+                onOpenFrpDirectory={() => void actions.handleOpenFrpDirectory()}
+                onCopyText={(value, scope) => void actions.handleCopyText(value, scope)}
+                secondarySlot={
+                  <NgrokSecondaryCard
+                    webEnabled={state.settings.enabled}
+                    ngrokEnabled={state.settings.ngrokEnabled}
+                    ngrokStatus={state.status?.ngrok}
+                    ngrokToken={state.ngrokToken}
+                    ngrokTokenConfigured={state.ngrokTokenConfigured}
+                    loadedNgrokToken={state.loadedNgrokToken}
+                    ngrokTokenVisible={state.ngrokTokenVisible}
+                    busy={state.busy}
+                    activeAction={state.activeAction}
+                    onToggleNgrok={actions.handleToggleNgrok}
+                    onNgrokTokenChange={value => {
+                      state.refs.ngrokTokenDirtyRef.current = true;
+                      state.setNgrokToken(value);
+                    }}
+                    onNgrokTokenVisibleChange={state.setNgrokTokenVisible}
+                    onSaveNgrokToken={actions.handleSaveNgrokToken}
+                    onCopyText={value => void actions.handleCopyText(value, "status")}
+                  />
+                }
+              />
 
-            <AuthorizedDevicesCard
-              credentials={state.credentials}
-              loginLocked={state.loginLocked}
-              keyValue={state.keyValue}
-              keyDirty={state.keyDirty}
-              keyVisible={state.keyVisible}
-              devices={devices}
-              busy={state.busy}
-              activeAction={state.activeAction}
-              onKeyValueChange={value => {
-                state.refs.keyDirtyRef.current = true;
-                state.setKeyDirty(true);
-                state.setKeyValue(value);
-              }}
-              onKeyVisibleChange={state.setKeyVisible}
-              onCopyKey={value => void actions.handleCopyText(value, "status")}
-              // 与原基线一致：生成直接填入待保存框，未点击「保存」不影响当前已生效密钥
-              onRequestGenerateKey={() => void actions.executeGenerateKey()}
-              onRequestSaveKey={handleRequestSaveKey}
-              onRequestRevokeDevice={device => setConfirmState({ open: true, payload: { kind: "revokeDevice", device } })}
-            />
+              <AuthorizedDevicesCard
+                credentials={state.credentials}
+                loginLocked={state.loginLocked}
+                keyValue={state.keyValue}
+                keyDirty={state.keyDirty}
+                keyVisible={state.keyVisible}
+                devices={devices}
+                busy={state.busy}
+                activeAction={state.activeAction}
+                onKeyValueChange={value => {
+                  state.refs.keyDirtyRef.current = true;
+                  state.setKeyDirty(true);
+                  state.setKeyValue(value);
+                }}
+                onKeyVisibleChange={state.setKeyVisible}
+                onCopyKey={value => void actions.handleCopyText(value, "status")}
+                // 与原基线一致：生成直接填入待保存框，未点击「保存」不影响当前已生效密钥
+                onRequestGenerateKey={() => void actions.executeGenerateKey()}
+                onRequestSaveKey={handleRequestSaveKey}
+                onRequestRevokeDevice={device => setConfirmState({ open: true, payload: { kind: "revokeDevice", device } })}
+              />
+            </div>
           </RevalidatingContainer>
         )}
       </div>

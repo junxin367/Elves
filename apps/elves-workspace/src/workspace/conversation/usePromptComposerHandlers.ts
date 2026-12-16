@@ -1,4 +1,15 @@
-import { type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject, useCallback, useEffect, useId, useMemo, useState } from "react";
+import {
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { buildFlattenedAutocompleteEntries, getAutocompleteOptionId } from "./ComposerAutocompleteMenu";
 import { captureDropAttachmentsSync, foldPastedTextToAttachment } from "./composerAttachments";
 import {
@@ -35,6 +46,11 @@ export interface UsePromptComposerHandlersOptions {
   readonly sendShortcut: "enter" | "ctrl_enter";
   readonly onSubmit: () => void;
   readonly onRecallLastQueuedMessage?: () => void;
+  /** 编辑排队消息态且回退至取回基线时按 Ctrl+Z 归还原队列位置 */
+  readonly editingQueued?: boolean;
+  readonly onUndoQueuedEdit?: () => void;
+  /** 是否无可见草稿内容（含芯片、引用、附件等），用于决定空框 ArrowUp 是否可撤回队尾 */
+  readonly isComposerEmpty?: boolean;
   readonly fileInputRef: RefObject<HTMLInputElement | null>;
 }
 
@@ -91,8 +107,13 @@ function handleAttachmentClipboardPaste(
  * - 用户要求（UI-006）：中文输入法组合字母时实时显示 `/` 与 `@` 查询，临时组合预览不能改写 Esc/已插入命令的抑制，
  *   确认键仍由 ProseMirror 的 IME 保护交给输入法；恢复焦点后 `/query` 与 `@query` 无需补空格就能显示。
  */
+type KeyEventLike = Pick<KeyboardEvent, "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "preventDefault"> & {
+  readonly isComposing?: boolean;
+  readonly nativeEvent?: { readonly isComposing?: boolean };
+};
+
 function handleAutocompleteMenuKey(
-  event: KeyboardEvent<HTMLTextAreaElement>,
+  event: KeyEventLike,
   params: {
     readonly activeTriggerQuery: ActiveTriggerQuery;
     readonly flatEntries: ReturnType<typeof buildFlattenedAutocompleteEntries>["flat"];
@@ -106,6 +127,11 @@ function handleAutocompleteMenuKey(
   },
 ): boolean {
   const { activeTriggerQuery, flatEntries, autocompleteIndex } = params;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    params.onEscapeTrigger(buildEscapedMenuSuppressionEntry(activeTriggerQuery, params.text, params.backend), activeTriggerQuery.trigger);
+    return true;
+  }
   if (flatEntries.length === 0) return false;
   if (event.key === "ArrowDown") {
     event.preventDefault();
@@ -123,11 +149,6 @@ function handleAutocompleteMenuKey(
     event.preventDefault();
     if (chosen.slashItem) params.onSelectSlashItem(chosen.slashItem, activeTriggerQuery);
     else if (chosen.fileItem) params.onSelectFileMention(chosen.fileItem, activeTriggerQuery);
-    return true;
-  }
-  if (event.key === "Escape") {
-    event.preventDefault();
-    params.onEscapeTrigger(buildEscapedMenuSuppressionEntry(activeTriggerQuery, params.text, params.backend), activeTriggerQuery.trigger);
     return true;
   }
   return false;
@@ -166,6 +187,9 @@ export function usePromptComposerHandlers({
   sendShortcut,
   onSubmit,
   onRecallLastQueuedMessage,
+  editingQueued = false,
+  onUndoQueuedEdit,
+  isComposerEmpty,
   fileInputRef,
 }: UsePromptComposerHandlersOptions) {
   const reactUid = useId();
@@ -175,6 +199,18 @@ export function usePromptComposerHandlers({
   const [escapedSlash, setEscapedSlash] = useState<EscapedMenuSuppressionEntry | null>(null);
   const [escapedAt, setEscapedAt] = useState<EscapedMenuSuppressionEntry | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const isComposingRef = useRef(false);
+  const queuedEditBaselineRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (editingQueued) {
+      if (queuedEditBaselineRef.current === null) {
+        queuedEditBaselineRef.current = text;
+      }
+    } else {
+      queuedEditBaselineRef.current = null;
+    }
+  }, [editingQueued, text]);
 
   const rawSlashQuery = useMemo(() => (slashItems.length > 0 ? readSlashQuery(text, caretPos, caretPos) : null), [caretPos, slashItems.length, text]);
   const rawAtQuery = useMemo(
@@ -262,7 +298,7 @@ export function usePromptComposerHandlers({
   );
 
   const handleDrop = useCallback(
-    (event: DragEvent<HTMLDivElement>) => {
+    (event: DragEvent<HTMLElement>) => {
       event.preventDefault();
       setDragOver(false);
       if (isDisabled || !canManageAttachments || !onAddAttachments) return;
@@ -276,9 +312,32 @@ export function usePromptComposerHandlers({
     [attachments.length, canManageAttachments, isDisabled, onAddAttachments],
   );
 
-  const handleTextareaKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (event.nativeEvent.isComposing || isDisabled) return;
+  const handleSelectionChanged = useCallback((info: { readonly caretOffset: number; readonly empty: boolean; readonly composing: boolean }) => {
+    setCaretPos(info.caretOffset);
+  }, []);
+
+  const handleCompositionStart = useCallback(() => {
+    isComposingRef.current = true;
+  }, []);
+
+  const handleCompositionEnd = useCallback(() => {
+    isComposingRef.current = false;
+  }, []);
+
+  const handleUndoAtEmptyHistory = useCallback(() => {
+    if (editingQueued && onUndoQueuedEdit) {
+      onUndoQueuedEdit();
+    }
+  }, [editingQueued, onUndoQueuedEdit]);
+
+  /**
+   * 统一编辑器键盘拦截（C-09）：
+   * ProseMirror `onKeydown` 与 `<textarea>` `onKeyDown` 共用同一套 `/`、`@` 导航、空框 `ArrowUp` 队列撤回与编辑队列 `Ctrl+Z` 归还规则。
+   */
+  const handleSharedKeyDown = useCallback(
+    (event: KeyEventLike, source: "prosemirror" | "textarea"): boolean => {
+      const composing = Boolean(isComposingRef.current || event.isComposing || event.nativeEvent?.isComposing);
+      if (composing || isDisabled) return false;
 
       if (activeTriggerQuery) {
         const handled = handleAutocompleteMenuKey(event, {
@@ -295,15 +354,32 @@ export function usePromptComposerHandlers({
             else setEscapedAt(entry);
           },
         });
-        if (handled) return;
+        if (handled) return true;
       }
 
       // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息；
       // 同步约定：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置。
-      if (event.key === "ArrowUp" && !text && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && onRecallLastQueuedMessage) {
+      const composerEmptyNow = isComposerEmpty !== undefined ? isComposerEmpty : !text;
+      if (event.key === "ArrowUp" && composerEmptyNow && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && onRecallLastQueuedMessage) {
         event.preventDefault();
         onRecallLastQueuedMessage();
-        return;
+        return true;
+      }
+
+      if (
+        source === "textarea" &&
+        editingQueued &&
+        onUndoQueuedEdit &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "z" &&
+        queuedEditBaselineRef.current !== null &&
+        text === queuedEditBaselineRef.current
+      ) {
+        event.preventDefault();
+        onUndoQueuedEdit();
+        return true;
       }
 
       // 用户要求（2026-12-08）：发送按钮处于禁用态时按 state.blockedBy 与 state.quoteConflictReason 分工处理快捷键：
@@ -317,27 +393,42 @@ export function usePromptComposerHandlers({
       // - 用户要求（2026-12-10）：排队消息取回为普通草稿时记录原队列位置锚点（后续消息 ID 列表），仅在草稿保持可见内容且普通发送重新进入队列时按锚点插回原队列位置，不影响空闲直发、目标模式、定时发送或新建会话，清空草稿后自动清除；
       // - 用户要求（AGY-003）：点击停止后的最后一条消息必须仍可编辑，停止收尾解除 stopping 门禁后须立即触发消息重渲染避免停留在无编辑按钮的旧 DOM；
       // - 用户要求（2026-12-08）：A 会话在发送中时，切换到其他已有会话或新建会话不得显示“发送中”或无法使用；切会话/重绑时立即清除旧会话遗留在主面板上的局部发送、停止与压缩提交展示态，切回原会话时由按归属隔离的 receipt-context 活动表自动恢复状态与防重保护。
-      if (event.key !== "Enter") return;
-      const shouldSend =
-        sendShortcut === "enter" ? !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey : (event.ctrlKey || event.metaKey) && !event.altKey;
-      if (shouldSend) {
-        event.preventDefault();
-        onSubmit();
+      if (source === "textarea" && event.key === "Enter") {
+        const shouldSend =
+          sendShortcut === "enter" ? !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey : (event.ctrlKey || event.metaKey) && !event.altKey;
+        if (shouldSend) {
+          event.preventDefault();
+          onSubmit();
+          return true;
+        }
       }
+      return false;
     },
     [
       activeTriggerQuery,
       autocompleteEntries.flat,
       autocompleteIndex,
       backend,
+      editingQueued,
       handleSelectFileMention,
       handleSelectSlashItem,
+      isComposerEmpty,
       isDisabled,
       onRecallLastQueuedMessage,
       onSubmit,
+      onUndoQueuedEdit,
       sendShortcut,
       text,
     ],
+  );
+
+  const handleProseMirrorKeyDown = useCallback((event: KeyboardEvent) => handleSharedKeyDown(event, "prosemirror"), [handleSharedKeyDown]);
+
+  const handleTextareaKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      handleSharedKeyDown(event, "textarea");
+    },
+    [handleSharedKeyDown],
   );
 
   return {
@@ -356,5 +447,10 @@ export function usePromptComposerHandlers({
     handlePaste,
     handleDrop,
     handleTextareaKeyDown,
+    handleProseMirrorKeyDown,
+    handleSelectionChanged,
+    handleCompositionStart,
+    handleCompositionEnd,
+    handleUndoAtEmptyHistory,
   };
 }

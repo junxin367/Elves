@@ -69,31 +69,33 @@ export function AppearanceSection({ bridge, className }: AppearanceSectionProps)
   };
 
   return (
-    <div data-testid="settings-section-appearance" className={cn("flex flex-col gap-6", className)}>
-      <header className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">外观</h2>
-          <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">外观设置仅保存在当前客户端。</p>
+    <div data-testid="settings-section-appearance" className={cn("flex flex-col", className)}>
+      <header className="mb-3.5 flex flex-wrap items-start justify-between gap-2 max-[760px]:mb-2.5">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">外观</h2>
+          <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">外观设置仅保存在当前客户端。</p>
         </div>
         <Button id="appearance-reset" variant="secondary" size="md" disabled={backgroundBusy || resetting} onClick={() => setResetConfirmOpen(true)}>
           恢复默认外观
         </Button>
       </header>
 
-      <SettingsSection title="视觉风格">
-        <ThemeModeCards bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
-        <ColorOverrideList bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
-      </SettingsSection>
+      <div className="flex flex-col gap-[30px] max-[760px]:gap-6">
+        <SettingsSection title="视觉风格">
+          <ThemeModeCards bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+          <ColorOverrideList bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+        </SettingsSection>
 
-      <BackgroundImageCard
-        bridge={bridge}
-        appearanceState={appearanceState}
-        externalBusy={resetting}
-        onBusyChange={setBackgroundBusy}
-        onAppearanceUpdated={refreshAppearanceState}
-      />
+        <BackgroundImageCard
+          bridge={bridge}
+          appearanceState={appearanceState}
+          externalBusy={resetting}
+          onBusyChange={setBackgroundBusy}
+          onAppearanceUpdated={refreshAppearanceState}
+        />
 
-      <TypographyAdvancedCard bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+        <TypographyAdvancedCard bridge={bridge} appearanceState={appearanceState} onAppearanceUpdated={refreshAppearanceState} />
+      </div>
 
       <ConfirmDialog
         open={resetConfirmOpen}

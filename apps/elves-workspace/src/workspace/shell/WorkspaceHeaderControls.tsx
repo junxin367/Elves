@@ -10,6 +10,7 @@ import {
   formatConnectionIndicatorText,
   normalizeOpenInLaunchResult,
   resolveOpenInCliOccupancyDecision,
+  resolveOpenInFallbackIconKind,
   resolveOpenInNativeIcon,
   type ConnectionChannelState,
   type ConnectionChannelStatus,
@@ -148,7 +149,8 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
           title={connectionRttDescription}
           onClick={handleClick}
           className={cn(
-            "connection-state elves-focus-ring inline-flex shrink-0 cursor-pointer flex-col items-end justify-center gap-0.5 rounded-[7px] border-0 bg-transparent px-2 py-1 text-[length:var(--menu-description-font-size,11px)] leading-none text-muted transition-colors hover:bg-hover hover:text-fg",
+            // 对齐旧基线 layout.css:330-344：无圆点纯文本指示，双通道分行展示，桌面 0.71429rem / 窄屏 0.64286rem。
+            "connection-state dual-channel elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer flex-col items-end justify-center gap-0.5 rounded-[7px] border-0 bg-transparent px-0 py-0 text-[0.71429rem] leading-[1.2] transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:text-[0.64286rem]",
             className,
           )}
         >
@@ -159,17 +161,15 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
                 : ch.status === "unavailable"
                   ? "中断"
                   : "…";
-            const dotClass = ch.status === "online" ? "bg-success-text" : ch.status === "unavailable" ? "bg-danger-text" : "bg-warning-text";
+            const routeTone = ch.status === "online" ? "text-success" : ch.status === "unavailable" ? "text-danger" : "text-muted";
             return (
               <span
                 key={ch.origin || ch.name}
                 data-channel-name={ch.name}
                 data-channel-status={ch.status}
-                className="inline-flex items-center gap-1.5 tabular-nums"
+                className={cn("connection-route block whitespace-nowrap tabular-nums", routeTone)}
               >
-                <span aria-hidden="true" className={cn("size-1.5 rounded-full", dotClass)} />
-                <span className="text-muted">{ch.name}</span>
-                <span className={cn(ch.status === "unavailable" ? "text-danger-text" : "text-fg-secondary")}>{label}</span>
+                {ch.name} {label}
               </span>
             );
           })}
@@ -178,8 +178,8 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
     );
   }
 
-  const dotTone = single.tone === "online" ? "bg-success-text" : single.tone === "offline" ? "bg-danger-text" : "bg-warning-text";
-  const textTone = single.tone === "offline" ? "text-danger-text" : single.tone === "pending" ? "text-warning-text" : "text-muted";
+  // 对齐旧基线 layout.css:90,330-336：单通道去圆点，在线用 --green（text-success）、中断用 --danger（text-danger）、探测/重连用 --muted（text-muted）。
+  const textTone = single.tone === "online" ? "text-success" : single.tone === "offline" ? "text-danger" : "text-muted";
 
   return (
     <Tooltip content={connectionRttDescription} delay={300}>
@@ -194,12 +194,13 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
         title={connectionRttDescription}
         onClick={handleClick}
         className={cn(
-          "connection-state elves-focus-ring inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-2 text-[length:var(--control-font-size-sm,12px)] tabular-nums transition-colors hover:bg-hover hover:text-fg",
+          "connection-state elves-focus-ring inline-flex min-h-8 shrink-0 cursor-pointer items-center justify-end rounded-[7px] border-0 bg-transparent px-0 text-[0.71429rem] leading-[1.2] whitespace-nowrap tabular-nums transition-opacity hover:opacity-85 max-[760px]:min-h-10 max-[760px]:max-w-[80px] max-[760px]:text-right max-[760px]:text-[0.64286rem] max-[760px]:whitespace-normal",
+          single.tone === "online" && "online",
+          single.tone === "pending" && "pending",
           textTone,
           className,
         )}
       >
-        <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", dotTone)} />
         <span>{single.text}</span>
       </button>
     </Tooltip>
@@ -208,25 +209,20 @@ export function ConnectionStateButton({ state, className }: { state: WorkspaceCo
 
 /**
  * 渲染 Open in 菜单/按钮图标（优先原生 PNG 原图，失败回退品牌/通用图标，菜单内统一 1em 随字号缩放）。
+ * 供顶栏 WorkspaceOpenInControl 与侧栏会话右键「打开方式 >」二级子菜单共同复用，避免重复图标映射逻辑。
  */
-function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]"): ReactNode {
+export function renderOpenInTargetIcon(target: OpenInTargetItem, sizeClass = "size-[1em]"): ReactNode {
   // 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
   // 与右键“打开方式”子菜单一致通过 renderIcon 交给公共菜单附加图标，不得手工绕过。
-  const pngSrc = resolveOpenInNativeIcon(target.iconData);
+  const pngSrc = resolveOpenInNativeIcon(target.iconData ?? target.icon);
   if (pngSrc) {
     return <img src={pngSrc} alt="" aria-hidden="true" className={cn(sizeClass, "shrink-0 rounded-[2px] object-contain")} />;
   }
-  if (target.target === "codexCli") return <InstanceBackendIcon backend="codex" className={sizeClass} />;
-  if (target.target === "claudeCli") return <InstanceBackendIcon backend="claude" className={sizeClass} />;
-  if (target.target === "antigravityCli" || target.target === "antigravity") {
-    return <InstanceBackendIcon backend="antigravity" className={sizeClass} />;
+  const fallbackKind = resolveOpenInFallbackIconKind(target.target);
+  if (fallbackKind === "codex" || fallbackKind === "claude" || fallbackKind === "antigravity") {
+    return <InstanceBackendIcon backend={fallbackKind} className={sizeClass} />;
   }
-  if (target.target === "explorer") return <Icon name="folder" className={sizeClass} />;
-  if (target.target === "wsl") return <Icon name="wsl" className={sizeClass} />;
-  if (target.target.includes("Terminal") || target.target === "powershell" || target.target === "cmd" || target.target === "gitBash") {
-    return <Icon name="terminal" className={sizeClass} />;
-  }
-  return <Icon name="externalLink" className={sizeClass} />;
+  return <Icon name={fallbackKind} className={sizeClass} />;
 }
 
 /**
@@ -260,6 +256,37 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
   });
 
   const effectiveThread = state.thread ?? state.fallbackThreadMeta ?? null;
+  const fetchTargetsRef = useRef(state.onFetchTargets);
+  useEffect(() => {
+    fetchTargetsRef.current = state.onFetchTargets;
+  }, [state.onFetchTargets]);
+
+  const threadContextKey = effectiveThread ? `${effectiveThread.id}::${effectiveThread.cwd ?? ""}::${effectiveThread.instanceId ?? ""}` : "";
+
+  // 当宿主仅传 onFetchTargets 而未预传 targets 时，按会话上下文静默预拉可用打开目标；无目标时保持彻底隐藏，不显示置灰占位按钮。
+  useEffect(() => {
+    if (!visible || state.targets !== undefined || !fetchTargetsRef.current) {
+      setFetchedTargets(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setFetchedTargets(null);
+    void Promise.resolve(fetchTargetsRef.current(controller.signal))
+      .then(list => {
+        if (!active || controller.signal.aborted) return;
+        setFetchedTargets(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (!active || controller.signal.aborted) return;
+        setFetchedTargets([]);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [visible, state.targets, threadContextKey]);
+
   const rawTargets = fetchedTargets ?? state.targets ?? [];
   const filteredTargets = useMemo(
     () =>
@@ -364,7 +391,8 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
     [state, syncLeftAlignedPosition],
   );
 
-  if (!visible) return null;
+  // 用户要求：当无 workspaceOpenIn 能力或可用打开方式列表为空时彻底隐藏 Open in 按钮组，不显示置灰「打开」占位。
+  if (!visible || filteredTargets.length === 0 || !primaryTarget) return null;
 
   const menuItems: PopoverMenuItem[] = filteredTargets.map(target => ({
     id: `open-in-${target.target}`,
@@ -420,7 +448,8 @@ export function WorkspaceOpenInControl({ state, className }: { state: WorkspaceO
               aria-expanded={menuOpen}
               className="elves-focus-ring inline-flex h-full w-6 cursor-pointer items-center justify-center border-0 border-l border-line bg-transparent text-muted transition-colors hover:bg-hover hover:text-fg"
             >
-              <Icon name="chevronDown" className="size-3.5" />
+              {/* 对齐 6072e9be6 features.css:555-556：Open in 下拉箭头固定 10px 并按 2.24 补偿描边，与左侧 14px 图标视觉线宽一致。 */}
+              <Icon name="chevronDown" size={10} strokeWidth={2.24} />
             </button>
           }
         />
@@ -463,6 +492,7 @@ export function WorkspaceSessionToolsTrigger({
   onOpenReaderChanges,
   readerOpen,
   showReaderToggle,
+  showEmptyTrigger = false,
   onToggleReader,
 }: {
   state?: WorkspaceSessionToolsState;
@@ -470,6 +500,8 @@ export function WorkspaceSessionToolsTrigger({
   onOpenReaderChanges?: () => void;
   readerOpen?: boolean;
   showReaderToggle?: boolean;
+  /** 欢迎页/新建页无可用会话子项时仍按旧基线保留 #open-session-tools 按钮可见 */
+  showEmptyTrigger?: boolean;
   onToggleReader?: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -572,7 +604,7 @@ export function WorkspaceSessionToolsTrigger({
     return list;
   }, [onOpenReaderChanges, onOpenReaderFiles, state]);
 
-  const hasToolsTrigger = !state?.hidden && items.length > 0;
+  const hasToolsTrigger = !state?.hidden && (items.length > 0 || showEmptyTrigger);
 
   return (
     <div className="flex shrink-0 items-center gap-1" data-slot="workspace-header-tools">
@@ -588,6 +620,7 @@ export function WorkspaceSessionToolsTrigger({
           sideOffset={6}
           searchMode="off"
           items={items}
+          emptyText="选择或新建会话后可查看工作区工具"
           trigger={
             <button
               id="open-session-tools"
@@ -603,7 +636,8 @@ export function WorkspaceSessionToolsTrigger({
                 state?.hasActiveBackgroundTasks && "text-accent-text",
               )}
             >
-              <Icon name="moreHorizontal" className="size-[18px]" />
+              {/* 用户要求 #open-session-tools 固定使用旧基线四宫格 tools 图标（18px），欢迎页保持可见。 */}
+              <Icon name="tools" className="size-[18px]" />
               {state?.hasActiveBackgroundTasks ? (
                 <span aria-hidden="true" className="pointer-events-none absolute right-1 top-1 size-1.5 rounded-full bg-accent-solid" />
               ) : null}
@@ -612,20 +646,21 @@ export function WorkspaceSessionToolsTrigger({
         />
       ) : null}
 
+      {/* T-08：界面上始终只保留唯一一个阅读器显隐开关（桌面展开态由右侧阅读器工具栏最右 24px 接管，此处自动隐藏；收起态在主顶栏最右展示 18px readerToggle 图标）。 */}
       {showReaderToggle && onToggleReader ? (
-        <Tooltip content={readerOpen ? "收起右侧工作区面板" : "展开右侧工作区面板"} delay={300}>
+        <Tooltip content={readerOpen ? "隐藏标签页" : "打开标签页"} delay={300}>
           <Button
             type="button"
             variant="ghost"
             size="sm"
             iconOnly
             data-action="toggle-reader"
-            aria-label={readerOpen ? "收起工作区面板" : "展开工作区面板"}
+            aria-label={readerOpen ? "隐藏标签页" : "打开标签页"}
             aria-expanded={readerOpen}
             onClick={onToggleReader}
-            className="size-8 shrink-0 text-muted hover:text-fg"
+            className="workspace-reader-toggle size-8 shrink-0 border-0 text-muted hover:text-fg"
           >
-            <Icon name="panelRight" className="size-[18px]" />
+            <Icon name={readerOpen ? "readerToggleExpanded" : "readerToggle"} size={18} />
           </Button>
         </Tooltip>
       ) : null}
@@ -668,8 +703,8 @@ export function RelatedSessionHeaderExtras({ state }: { state: RelatedSessionHea
           onClick={state.onBack}
           className="h-7 px-2 text-[length:var(--control-font-size-sm,12px)]"
         >
-          <Icon name="chevronLeft" className="size-3.5" />
-          <span>返回</span>
+          {/* 对齐 6072e9be6 shell.js:161：关联会话返回按钮保持纯文字「返回」，不额外叠加左箭头图标。 */}
+          返回
         </Button>
       ) : null}
     </div>

@@ -58,6 +58,8 @@ export interface WorkspaceFileCandidate {
   readonly projectId?: string;
   readonly projectName?: string;
   readonly modified?: boolean;
+  /** Git 变更单字母状态码（M / A / ? / U / R / D），缺省且 modified=true 时回退显示 M */
+  readonly changeStatus?: string;
 }
 
 function normalizeSlashSpaces(text: string): string {
@@ -347,6 +349,7 @@ export interface PromptOptimizationSettings {
   readonly reasoningEffort: string;
   readonly style: PromptOptimizationStyle;
   readonly includeRecentContext: boolean;
+  readonly systemPrompt?: string;
 }
 
 export interface PromptOptimizationState {

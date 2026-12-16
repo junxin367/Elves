@@ -1,4 +1,4 @@
-import { Badge, Button, ConfirmDialog, Icon, SkeletonBox, SkeletonLine, Spinner, Switch, cn, showToast } from "@elves/ui";
+import { Button, ConfirmDialog, Icon, SkeletonBox, SkeletonLine, Spinner, Switch, cn, showToast } from "@elves/ui";
 import { type ReactNode, type RefObject, useCallback, useEffect, useRef, useState } from "react";
 import { maskAccountEmail } from "../../../../../../assets/harness/format.js";
 import { toSettingsApiError } from "../adapter/httpClient";
@@ -487,8 +487,8 @@ function KeyGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={13}
-      height={13}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -507,8 +507,8 @@ function LoginGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={13}
-      height={13}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -527,8 +527,8 @@ function LogoutGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={13}
-      height={13}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -664,9 +664,10 @@ function resolveIdentityPresentation(
             </span>
           ) : null}
           {plan ? (
-            <Badge size="sm" variant="neutral">
+            /* 对齐线上基线 .instance-connection-plan：订阅计划标签采用淡紫色胶囊样式。 */
+            <span className="inline-flex h-5 items-center rounded-[6px] border border-[color-mix(in_srgb,#ad83e7_45%,transparent)] bg-[color-mix(in_srgb,#ad83e7_15%,transparent)] px-1.5 text-[0.78571rem] font-semibold leading-[18px] text-[color-mix(in_srgb,#ad83e7_65%,var(--text))]">
               {plan}
-            </Badge>
+            </span>
           ) : null}
           {logoutNode}
         </div>
@@ -787,10 +788,10 @@ export function InstanceIdentityRow(props: InstanceIdentityRowProps) {
   return (
     <div className="border-t border-line px-4 py-3">
       <div className="flex min-h-[36px] items-center justify-between gap-4 max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5">
-        <div className="flex min-h-[36px] min-w-0 flex-1 flex-col justify-center gap-0.5">
-          <span className="text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.38] text-fg">接入方式</span>
+        <div className="flex min-h-[36px] min-w-0 flex-1 flex-col justify-center gap-1.5">
+          <span className="text-[1rem] font-normal leading-[1.5] text-fg">接入方式</span>
           {hintText ? (
-            <span className={cn("min-h-[16px] break-words text-[length:var(--menu-description-font-size,11px)] leading-[1.45]", hintClass)}>{hintText}</span>
+            <span className={cn("min-h-[16px] break-words text-[0.85714rem] leading-[1.5] max-[760px]:text-[0.78571rem]", hintClass)}>{hintText}</span>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center justify-end gap-2 max-[760px]:w-full max-[760px]:justify-start">{rightContent}</div>
@@ -825,7 +826,7 @@ export interface InstanceHeaderCardProps {
 export function InstanceHeaderCard(props: InstanceHeaderCardProps) {
   return (
     <SettingsCard>
-      <div className="px-4 py-3">
+      <div className="flex min-h-[61px] flex-col justify-center px-4 py-3 max-[760px]:p-3">
         <InstanceSelectField
           id="settings-general-instance"
           label="会话实例"

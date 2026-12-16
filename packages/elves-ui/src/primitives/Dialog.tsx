@@ -589,7 +589,7 @@ export function ConfirmDialog({
             <div className="flex items-start gap-3.5 pr-[26px]">
               <span
                 className={cn(
-                  "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border",
+                  "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border [&>svg]:h-[18px] [&>svg]:w-[18px]",
                   tone === "danger" &&
                     "border-[var(--confirmation-danger-border,rgba(220,38,38,0.18))] bg-[var(--confirmation-danger-bg,rgba(220,38,38,0.08))] text-[var(--confirmation-danger-icon,var(--danger))]",
                   tone === "warning" &&
@@ -602,7 +602,7 @@ export function ConfirmDialog({
                 {icon ?? <ConfirmToneIcon tone={tone} />}
               </span>
               <div className="min-w-0 flex-1 pt-[1px]">
-                <BaseDialog.Title className="m-0 text-[15px] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
+                <BaseDialog.Title className="m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
                 {/* 用户要求在远程确认具体实例和完整项目目录，以及 Antigravity 登录前首次引导确认弹窗保留清晰分段换行，长路径不能被截断或撑出弹窗。 */}
                 {description ? (
                   <BaseDialog.Description className="mt-1.5 mb-0 whitespace-pre-line break-words [overflow-wrap:anywhere] text-[length:var(--control-font-size-md,13px)] leading-[1.55] text-muted">
@@ -695,7 +695,7 @@ export function ContainerDialog({
           >
             <header className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-[18px] py-3.5">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <BaseDialog.Title className="m-0 text-[15px] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
+                <BaseDialog.Title className="m-0 text-[1.07143rem] font-semibold leading-[1.35] text-fg">{title}</BaseDialog.Title>
                 {description ? (
                   <BaseDialog.Description className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">
                     {description}

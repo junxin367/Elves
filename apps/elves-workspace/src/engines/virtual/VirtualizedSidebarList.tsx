@@ -50,6 +50,12 @@ export interface VirtualizedSidebarListProps {
   readonly pinnedSectionLabel?: string;
   /** 置顶分区是否折叠 */
   readonly pinnedSectionCollapsed?: boolean;
+  /** 是否在非置顶项目上方显示“项目”顶级分组头（对齐旧基线 sidebar/list.js:1849），默认 true */
+  readonly showProjectsSection?: boolean;
+  /** 项目顶级分组标题文案，默认“项目” */
+  readonly projectsSectionLabel?: string;
+  /** 项目顶级分组是否折叠 */
+  readonly projectsSectionCollapsed?: boolean;
   /** 是否在原项目下隐藏已置顶会话，默认 `true` */
   readonly deduplicatePinnedFromProjects?: boolean;
   /** 当前选中会话 ID */
@@ -66,6 +72,8 @@ export interface VirtualizedSidebarListProps {
   readonly onToggleProject?: (projectId: string, nextCollapsed: boolean, row: FlattenedSidebarProjectRow) => void;
   /** 切换置顶分区折叠/展开状态 */
   readonly onTogglePinnedSection?: (nextCollapsed: boolean) => void;
+  /** 切换“项目”顶级分组折叠/展开状态 */
+  readonly onToggleProjectsSection?: (nextCollapsed: boolean) => void;
   /** 自定义分区标题行内容 */
   readonly renderSectionRow?: (row: FlattenedSidebarSectionRow, context: SidebarRowRenderContext) => ReactNode;
   /** 自定义项目标题行内容 */
@@ -78,6 +86,119 @@ export interface VirtualizedSidebarListProps {
   readonly className?: string;
   /** 列表无障碍标签 */
   readonly "aria-label"?: string;
+}
+
+type DisplaySidebarSectionRow = Omit<FlattenedSidebarSectionRow, "sectionId"> & {
+  readonly sectionId: "pinned" | "projects";
+};
+
+type DisplaySidebarItem = Exclude<FlattenedSidebarItem, FlattenedSidebarSectionRow> | DisplaySidebarSectionRow;
+
+function hasSearchFilterQuery(filter: string | SidebarTreeFilter | null | undefined): boolean {
+  if (typeof filter === "string") return filter.trim().length > 0;
+  return Boolean(filter && typeof filter.query === "string" && filter.query.trim().length > 0);
+}
+
+/**
+ * 在扁平化侧栏条目上按旧基线 `sidebar/list.js:1841-1856` 恢复顶级分组头：
+ * - 置顶项目归入「置顶」分组（无置顶会话时自动补出「置顶」分组头，且随 pinnedSectionCollapsed 折叠）；
+ * - 非置顶项目归入「项目」顶级分组头，并随 projectsSectionCollapsed 折叠/展开（搜索态下强制展开）。
+ */
+function buildDisplaySidebarItems(
+  baseItems: readonly FlattenedSidebarItem[],
+  options: {
+    readonly pinnedSectionLabel: string;
+    readonly pinnedSectionCollapsed: boolean;
+    readonly showProjectsSection: boolean;
+    readonly projectsSectionLabel: string;
+    readonly projectsSectionCollapsed: boolean;
+    readonly searchActive: boolean;
+  },
+): readonly DisplaySidebarItem[] {
+  if (baseItems.length === 0) return baseItems;
+
+  const effectivePinnedCollapsed = !options.searchActive && options.pinnedSectionCollapsed;
+  const effectiveProjectsCollapsed = !options.searchActive && options.projectsSectionCollapsed;
+
+  let hasPinnedSectionRow = false;
+  let pinnedProjectCount = 0;
+  let nonPinnedProjectCount = 0;
+  for (const item of baseItems) {
+    if (item.kind === "section" && item.sectionId === "pinned") hasPinnedSectionRow = true;
+    else if (item.kind === "project") {
+      if (item.pinned) pinnedProjectCount += 1;
+      else nonPinnedProjectCount += 1;
+    }
+  }
+
+  const result: DisplaySidebarItem[] = [];
+  let insertedSyntheticPinnedHeader = false;
+  let insertedProjectsHeader = false;
+  let skipPinnedProjectThreads = false;
+  let skipNonPinnedProjectThreads = false;
+
+  for (const item of baseItems) {
+    if (item.kind === "section") {
+      skipPinnedProjectThreads = false;
+      skipNonPinnedProjectThreads = false;
+      result.push(item);
+      continue;
+    }
+
+    if (item.kind === "project") {
+      if (item.pinned) {
+        if (!hasPinnedSectionRow && !insertedSyntheticPinnedHeader) {
+          insertedSyntheticPinnedHeader = true;
+          result.push({
+            kind: "section",
+            key: "section:pinned",
+            sectionId: "pinned",
+            label: options.pinnedSectionLabel,
+            count: pinnedProjectCount,
+            collapsed: effectivePinnedCollapsed,
+            estimatedHeight: SIDEBAR_SECTION_ROW_HEIGHT_PX,
+          });
+        }
+        skipNonPinnedProjectThreads = false;
+        if (effectivePinnedCollapsed) {
+          skipPinnedProjectThreads = true;
+          continue;
+        }
+        skipPinnedProjectThreads = false;
+        result.push(item);
+        continue;
+      }
+
+      skipPinnedProjectThreads = false;
+      if (options.showProjectsSection && !insertedProjectsHeader && nonPinnedProjectCount > 0) {
+        insertedProjectsHeader = true;
+        result.push({
+          kind: "section",
+          key: "section:projects",
+          sectionId: "projects",
+          label: options.projectsSectionLabel,
+          count: nonPinnedProjectCount,
+          collapsed: effectiveProjectsCollapsed,
+          estimatedHeight: SIDEBAR_SECTION_ROW_HEIGHT_PX,
+        });
+      }
+      if (options.showProjectsSection && effectiveProjectsCollapsed) {
+        skipNonPinnedProjectThreads = true;
+        continue;
+      }
+      skipNonPinnedProjectThreads = false;
+      result.push(item);
+      continue;
+    }
+
+    // thread 行
+    if (!item.isPinnedSection && (skipPinnedProjectThreads || skipNonPinnedProjectThreads)) {
+      continue;
+    }
+    result.push(item);
+  }
+
+  return result;
 }
 
 const DEFAULT_SIDEBAR_OVERSCAN = 8;
@@ -101,36 +222,44 @@ function ChevronIcon({ collapsed }: { readonly collapsed: boolean }) {
   );
 }
 
-function isRowInteractive(item: FlattenedSidebarItem, hasPinnedToggle: boolean): boolean {
-  if (item.kind === "section") return hasPinnedToggle;
+function isRowInteractive(item: DisplaySidebarItem, hasPinnedToggle: boolean, hasProjectsToggle: boolean): boolean {
+  if (item.kind === "section") {
+    return item.sectionId === "projects" ? hasProjectsToggle : hasPinnedToggle;
+  }
   return true;
 }
 
-function findNextInteractiveIndex(items: readonly FlattenedSidebarItem[], startIndex: number, step: 1 | -1, hasPinnedToggle: boolean): number {
+function findNextInteractiveIndex(
+  items: readonly DisplaySidebarItem[],
+  startIndex: number,
+  step: 1 | -1,
+  hasPinnedToggle: boolean,
+  hasProjectsToggle: boolean,
+): number {
   const len = items.length;
   if (len === 0) return -1;
   let idx = startIndex + step;
   while (idx >= 0 && idx < len) {
     const item = items[idx];
-    if (item && isRowInteractive(item, hasPinnedToggle)) return idx;
+    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return idx;
     idx += step;
   }
   return -1;
 }
 
-function findEdgeInteractiveIndex(items: readonly FlattenedSidebarItem[], edge: "first" | "last", hasPinnedToggle: boolean): number {
+function findEdgeInteractiveIndex(items: readonly DisplaySidebarItem[], edge: "first" | "last", hasPinnedToggle: boolean, hasProjectsToggle: boolean): number {
   const len = items.length;
   if (len === 0) return -1;
   if (edge === "first") {
     for (let i = 0; i < len; i++) {
       const item = items[i];
-      if (item && isRowInteractive(item, hasPinnedToggle)) return i;
+      if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return i;
     }
     return -1;
   }
   for (let i = len - 1; i >= 0; i--) {
     const item = items[i];
-    if (item && isRowInteractive(item, hasPinnedToggle)) return i;
+    if (item && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) return i;
   }
   return -1;
 }
@@ -164,6 +293,9 @@ export function VirtualizedSidebarList({
   filter,
   pinnedSectionLabel = "置顶",
   pinnedSectionCollapsed = false,
+  showProjectsSection = true,
+  projectsSectionLabel = "项目",
+  projectsSectionCollapsed = false,
   deduplicatePinnedFromProjects = true,
   selectedThreadId = null,
   activeProjectId = null,
@@ -172,6 +304,7 @@ export function VirtualizedSidebarList({
   onSelectThread,
   onToggleProject,
   onTogglePinnedSection,
+  onToggleProjectsSection,
   renderSectionRow,
   renderProjectRow,
   renderThreadRow,
@@ -183,42 +316,63 @@ export function VirtualizedSidebarList({
   const rowControlRefs = useRef<Map<string, HTMLElement>>(new Map());
   const pendingFocusKeyRef = useRef<string | null>(null);
 
-  const flatItems = useMemo(
-    () =>
-      flattenSidebarTree(groups, {
-        pinnedThreads,
-        collapsedProjectIds,
-        filter,
-        pinnedSectionLabel,
-        pinnedSectionCollapsed,
-        deduplicatePinnedFromProjects,
-      }),
-    [groups, pinnedThreads, collapsedProjectIds, filter, pinnedSectionLabel, pinnedSectionCollapsed, deduplicatePinnedFromProjects],
-  );
+  const searchActive = hasSearchFilterQuery(filter);
+
+  const flatItems = useMemo(() => {
+    const baseItems = flattenSidebarTree(groups, {
+      pinnedThreads,
+      collapsedProjectIds,
+      filter,
+      pinnedSectionLabel,
+      pinnedSectionCollapsed,
+      deduplicatePinnedFromProjects,
+    });
+    return buildDisplaySidebarItems(baseItems, {
+      pinnedSectionLabel,
+      pinnedSectionCollapsed,
+      showProjectsSection,
+      projectsSectionLabel,
+      projectsSectionCollapsed,
+      searchActive,
+    });
+  }, [
+    groups,
+    pinnedThreads,
+    collapsedProjectIds,
+    filter,
+    pinnedSectionLabel,
+    pinnedSectionCollapsed,
+    showProjectsSection,
+    projectsSectionLabel,
+    projectsSectionCollapsed,
+    searchActive,
+    deduplicatePinnedFromProjects,
+  ]);
 
   const hasPinnedToggle = typeof onTogglePinnedSection === "function";
+  const hasProjectsToggle = typeof onToggleProjectsSection === "function";
 
   // 维护当前键盘 roving focus 所在行的稳定键
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
 
   const effectiveFocusedKey = useMemo(() => {
-    if (focusedKey && flatItems.some(item => item.key === focusedKey && isRowInteractive(item, hasPinnedToggle))) {
+    if (focusedKey && flatItems.some(item => item.key === focusedKey && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle))) {
       return focusedKey;
     }
     if (selectedThreadId) {
       const selectedRow = flatItems.find(item => item.kind === "thread" && item.threadId === selectedThreadId);
       if (selectedRow) return selectedRow.key;
     }
-    const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle);
+    const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle);
     return firstIndex >= 0 ? (flatItems[firstIndex]?.key ?? null) : null;
-  }, [flatItems, focusedKey, hasPinnedToggle, selectedThreadId]);
+  }, [flatItems, focusedKey, hasPinnedToggle, hasProjectsToggle, selectedThreadId]);
 
   const estimateSize = useCallback(
     (index: number) => {
       const item = flatItems[index];
       if (!item) return SIDEBAR_THREAD_ROW_HEIGHT_PX;
       if (estimateRowSize) {
-        const custom = estimateRowSize(item, index);
+        const custom = estimateRowSize(item as FlattenedSidebarItem, index);
         if (Number.isFinite(custom) && custom > 0) return custom;
       }
       return item.estimatedHeight;
@@ -323,8 +477,16 @@ export function VirtualizedSidebarList({
     }
   }, []);
 
+  const toggleSectionById = useCallback(
+    (sectionId: "pinned" | "projects", nextCollapsed: boolean) => {
+      if (sectionId === "projects") onToggleProjectsSection?.(nextCollapsed);
+      else onTogglePinnedSection?.(nextCollapsed);
+    },
+    [onTogglePinnedSection, onToggleProjectsSection],
+  );
+
   const handleRowKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLElement>, index: number, item: FlattenedSidebarItem) => {
+    (event: KeyboardEvent<HTMLElement>, index: number, item: DisplaySidebarItem) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
       // 子操作按钮（如行内 `...` 菜单触发器）自带按键交互，不由外层行容器截获 Enter / Space
       if ((event.key === "Enter" || event.key === " ") && isInteractiveDescendantEvent(event.target, event.currentTarget)) {
@@ -334,25 +496,25 @@ export function VirtualizedSidebarList({
       switch (event.key) {
         case "ArrowDown": {
           event.preventDefault();
-          const nextIndex = findNextInteractiveIndex(flatItems, index, 1, hasPinnedToggle);
+          const nextIndex = findNextInteractiveIndex(flatItems, index, 1, hasPinnedToggle, hasProjectsToggle);
           if (nextIndex >= 0) moveFocusToIndex(nextIndex);
           break;
         }
         case "ArrowUp": {
           event.preventDefault();
-          const prevIndex = findNextInteractiveIndex(flatItems, index, -1, hasPinnedToggle);
+          const prevIndex = findNextInteractiveIndex(flatItems, index, -1, hasPinnedToggle, hasProjectsToggle);
           if (prevIndex >= 0) moveFocusToIndex(prevIndex);
           break;
         }
         case "Home": {
           event.preventDefault();
-          const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle);
+          const firstIndex = findEdgeInteractiveIndex(flatItems, "first", hasPinnedToggle, hasProjectsToggle);
           if (firstIndex >= 0) moveFocusToIndex(firstIndex);
           break;
         }
         case "End": {
           event.preventDefault();
-          const lastIndex = findEdgeInteractiveIndex(flatItems, "last", hasPinnedToggle);
+          const lastIndex = findEdgeInteractiveIndex(flatItems, "last", hasPinnedToggle, hasProjectsToggle);
           if (lastIndex >= 0) moveFocusToIndex(lastIndex);
           break;
         }
@@ -360,9 +522,9 @@ export function VirtualizedSidebarList({
           if (item.kind === "project" && !item.collapsed) {
             event.preventDefault();
             onToggleProject?.(item.projectId, true, item);
-          } else if (item.kind === "section" && !item.collapsed && onTogglePinnedSection) {
+          } else if (item.kind === "section" && !item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
             event.preventDefault();
-            onTogglePinnedSection(true);
+            toggleSectionById(item.sectionId, true);
           } else if (item.kind === "thread" && item.projectId && !item.isPinnedSection) {
             // 在项目子会话按左方向键时回跳到所属项目标题行
             const parentIndex = flatItems.findIndex(entry => entry.kind === "project" && entry.projectId === item.projectId);
@@ -377,9 +539,9 @@ export function VirtualizedSidebarList({
           if (item.kind === "project" && item.collapsed) {
             event.preventDefault();
             onToggleProject?.(item.projectId, false, item);
-          } else if (item.kind === "section" && item.collapsed && onTogglePinnedSection) {
+          } else if (item.kind === "section" && item.collapsed && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
             event.preventDefault();
-            onTogglePinnedSection(false);
+            toggleSectionById(item.sectionId, false);
           }
           break;
         }
@@ -390,8 +552,8 @@ export function VirtualizedSidebarList({
             onSelectThread?.(item.thread, item);
           } else if (item.kind === "project") {
             onToggleProject?.(item.projectId, !item.collapsed, item);
-          } else if (item.kind === "section" && onTogglePinnedSection) {
-            onTogglePinnedSection(!item.collapsed);
+          } else if (item.kind === "section" && isRowInteractive(item, hasPinnedToggle, hasProjectsToggle)) {
+            toggleSectionById(item.sectionId, !item.collapsed);
           }
           break;
         }
@@ -399,7 +561,7 @@ export function VirtualizedSidebarList({
           break;
       }
     },
-    [flatItems, hasPinnedToggle, moveFocusToIndex, onSelectThread, onTogglePinnedSection, onToggleProject],
+    [flatItems, hasPinnedToggle, hasProjectsToggle, moveFocusToIndex, onSelectThread, onToggleProject, toggleSectionById],
   );
 
   const handleRowActivateClick = useCallback((event: MouseEvent<HTMLElement>, action: () => void) => {
@@ -442,6 +604,7 @@ export function VirtualizedSidebarList({
           const rowTabIndex = isFocused ? 0 : -1;
 
           if (item.kind === "section") {
+            const canToggleSection = isRowInteractive(item, hasPinnedToggle, hasProjectsToggle);
             const context: SidebarRowRenderContext = {
               index: virtualRow.index,
               isSelected: false,
@@ -457,7 +620,7 @@ export function VirtualizedSidebarList({
                 className="absolute top-0 left-0 w-full"
                 style={{ transform: `translateY(${virtualRow.start}px)` }}
               >
-                {hasPinnedToggle ? (
+                {canToggleSection ? (
                   <div
                     ref={node => registerControlRef(item.key, node)}
                     role="option"
@@ -465,35 +628,26 @@ export function VirtualizedSidebarList({
                     aria-expanded={!item.collapsed}
                     tabIndex={rowTabIndex}
                     onFocus={() => setFocusedKey(item.key)}
-                    onClick={event => handleRowActivateClick(event, () => onTogglePinnedSection?.(!item.collapsed))}
+                    onClick={event => handleRowActivateClick(event, () => toggleSectionById(item.sectionId, !item.collapsed))}
                     onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
-                    className="elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2.5 py-1.5 text-left text-[11px] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))]"
+                    className="elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))] hover:text-fg"
                   >
                     {renderSectionRow ? (
-                      renderSectionRow(item, context)
+                      renderSectionRow(item as FlattenedSidebarSectionRow, context)
                     ) : (
-                      <>
-                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
-                          <ChevronIcon collapsed={item.collapsed} />
-                          <span className="truncate">{item.label}</span>
-                        </span>
-                        <span className="shrink-0 tabular-nums text-[11px] text-muted">{item.count}</span>
-                      </>
+                      /* 对齐旧基线 sidebar/list.js:1707：分组头折叠箭头位于文字右侧，且不展示冗余数字计数。 */
+                      <span className="inline-flex min-w-0 items-center gap-2 truncate">
+                        <span className="truncate">{item.label}</span>
+                        <ChevronIcon collapsed={item.collapsed} />
+                      </span>
                     )}
                   </div>
                 ) : (
                   <div
                     role="presentation"
-                    className="flex w-full select-none [-webkit-user-select:none] items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-medium text-muted"
+                    className="flex w-full select-none [-webkit-user-select:none] items-center justify-between gap-2 px-2.5 py-1.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted"
                   >
-                    {renderSectionRow ? (
-                      renderSectionRow(item, context)
-                    ) : (
-                      <>
-                        <span className="truncate">{item.label}</span>
-                        <span className="shrink-0 tabular-nums text-[11px] text-muted">{item.count}</span>
-                      </>
-                    )}
+                    {renderSectionRow ? renderSectionRow(item as FlattenedSidebarSectionRow, context) : <span className="truncate">{item.label}</span>}
                   </div>
                 )}
               </div>
@@ -528,20 +682,16 @@ export function VirtualizedSidebarList({
                   onClick={event => handleRowActivateClick(event, () => onToggleProject?.(item.projectId, !item.collapsed, item))}
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                   className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-2 text-left text-[12px] font-medium text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                    "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-2 text-left text-[length:var(--control-font-size-md,13px)] font-normal text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
                     isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                   )}
                 >
                   {renderProjectRow ? (
                     renderProjectRow(item, context)
                   ) : (
-                    <>
-                      <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
-                        <ChevronIcon collapsed={item.collapsed} />
-                        <span className="truncate">{item.label}</span>
-                      </span>
-                      <span className="shrink-0 tabular-nums text-[11px] text-muted">{item.threadCount}</span>
-                    </>
+                    <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                      <span className="truncate">{item.label}</span>
+                    </span>
                   )}
                 </div>
               </div>
@@ -578,9 +728,10 @@ export function VirtualizedSidebarList({
                 onClick={event => handleRowActivateClick(event, () => onSelectThread?.(item.thread, item))}
                 onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                 className={cn(
-                  "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1.5 pr-2.5 text-left text-[12px] leading-[1.5] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                  // 用户要求选中会话时标题不额外加粗，字号统一使用 --control-font-size-md（对齐旧基线 layout.css:234）。
+                  "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1.5 pr-2.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
                   item.depth === 1 ? "pl-7" : "pl-2.5",
-                  isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))] font-medium",
+                  isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                 )}
               >
                 {renderThreadRow ? (

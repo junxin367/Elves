@@ -29,6 +29,9 @@ export interface ReaderTabContentDispatcherProps {
   readonly scopeKey: string;
   readonly tab: ReaderTab;
   readonly visible?: boolean;
+  readonly hideDetailHeader?: boolean;
+  readonly isDesktopClient?: boolean;
+  readonly isAndroidContainer?: boolean;
   readonly connected?: boolean;
   readonly readOnly?: boolean;
   readonly allowHtmlPreview: boolean;
@@ -76,6 +79,9 @@ export function ReaderTabContentDispatcher({
   scopeKey,
   tab,
   visible = true,
+  hideDetailHeader = false,
+  isDesktopClient = false,
+  isAndroidContainer = false,
   connected = true,
   readOnly = false,
   allowHtmlPreview,
@@ -146,6 +152,9 @@ export function ReaderTabContentDispatcher({
         <FileDetailView
           tab={tab}
           visible={visible}
+          hideDetailHeader={hideDetailHeader}
+          isDesktopClient={isDesktopClient}
+          isAndroidContainer={isAndroidContainer}
           allowHtmlPreview={allowHtmlPreview}
           onChangeViewMode={mode => store.getState().updateTab(tab.id, { viewMode: mode }, scopeKey)}
           onToggleWrapLines={() => store.getState().updateTab(tab.id, { wrapLines: !tab.wrapLines }, scopeKey)}
@@ -184,6 +193,10 @@ export function ReaderTabContentDispatcher({
       return (
         <DiffDetailView
           tab={effectiveTab}
+          visible={visible}
+          hideDetailHeader={hideDetailHeader}
+          isDesktopClient={isDesktopClient}
+          isAndroidContainer={isAndroidContainer}
           onToggleWrapLines={handleToggleDiffWrap}
           onCopyText={onCopyText}
           onQuoteSelection={onQuoteDiffSelection}

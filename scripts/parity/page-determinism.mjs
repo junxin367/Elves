@@ -18,7 +18,7 @@ export function buildDeterministicInitScript({
   injectManagerTauri = false,
   managerFixture = null,
 } = {}) {
-  const effectiveTheme = theme === "dark" ? "dark" : "light";
+  const effectiveTheme = theme === "dark" || theme === "custom-theme-dark" ? "dark" : "light";
   const resolvedManagerFixture = injectManagerTauri ? managerFixture || buildProxyManagerFixture() : null;
 
   return `(() => {
@@ -239,9 +239,28 @@ export function buildDeterministicInitScript({
   })();`;
 }
 
+export const PARITY_CUSTOM_THEME_PALETTES = Object.freeze({
+  // 用户要求提供自定义配色主题对比，验证按钮、会话输入框与控件是否随自定义主题色联动变化：
+  // 选用与默认白/黑/Elver 绿高区分度的暖米底 + 紫强调 + 琥珀按钮（浅色）与午夜蓝底 + 紫强调 + 翡翠按钮（深色）。
+  "custom-theme-light": Object.freeze({
+    background: "#f4efe6",
+    foreground: "#241f19",
+    accent: "#7c3aed",
+    button: "#d97706",
+    contrast: 65,
+  }),
+  "custom-theme-dark": Object.freeze({
+    background: "#131a29",
+    foreground: "#e5edf8",
+    accent: "#c084fc",
+    button: "#10b981",
+    contrast: 72,
+  }),
+});
+
 export function buildStorageSeedScript({ theme = "light", customBackgroundDataUrl = "", isManager = false } = {}) {
   if (isManager) {
-    const mgrTheme = theme === "dark" ? "dark" : "light";
+    const mgrTheme = theme === "dark" || theme === "custom-theme-dark" ? "dark" : "light";
     return `(async () => {
       localStorage.clear();
       localStorage.setItem("elves-manager-theme", ${JSON.stringify(mgrTheme)});
@@ -249,11 +268,30 @@ export function buildStorageSeedScript({ theme = "light", customBackgroundDataUr
     })()`;
   }
   const isCustomBg = theme === "custom-bg";
-  const effectiveTheme = theme === "dark" ? "dark" : "light";
+  const isCustomThemeLight = theme === "custom-theme-light";
+  const isCustomThemeDark = theme === "custom-theme-dark";
+  const effectiveTheme = theme === "dark" || isCustomThemeDark ? "dark" : "light";
+  const customPalette = isCustomThemeLight
+    ? PARITY_CUSTOM_THEME_PALETTES["custom-theme-light"]
+    : isCustomThemeDark
+      ? PARITY_CUSTOM_THEME_PALETTES["custom-theme-dark"]
+      : null;
   const appearanceRecord = {
     themeMode: effectiveTheme,
     theme: effectiveTheme,
     themePreset: "elver",
+    ...(customPalette
+      ? {
+          customPaletteOverrides: {
+            elver: {
+              [effectiveTheme]: { ...customPalette },
+            },
+          },
+          colors: {
+            [effectiveTheme]: { ...customPalette },
+          },
+        }
+      : {}),
     backgroundOpacity: 40,
     backgroundFit: "cover",
     conversationWidth: 950,

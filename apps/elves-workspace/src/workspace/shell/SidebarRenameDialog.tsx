@@ -155,7 +155,7 @@ export function SidebarRenameDialog({
     >
       <form id={formId} onSubmit={handleSubmit} aria-busy={saving || undefined} className="flex flex-col gap-3">
         <div className="flex flex-col gap-1.5">
-          <label htmlFor={inputId} className="text-[length:var(--control-font-size,13px)] font-medium text-fg select-none [-webkit-user-select:none]">
+          <label htmlFor={inputId} className="text-[length:var(--control-font-size-md,13px)] font-medium text-fg select-none [-webkit-user-select:none]">
             会话名称
           </label>
           <Input

@@ -982,7 +982,7 @@ export function RelayScreen({
                         size="sm"
                         variant="ghost"
                       >
-                        <Trash2 aria-hidden="true" />
+                        <Trash2 size={16} aria-hidden="true" />
                       </Button>
                     </div>
                   </div>
@@ -1104,7 +1104,7 @@ export function RelayScreen({
                         size="sm"
                         variant="ghost"
                       >
-                        <Trash2 aria-hidden="true" />
+                        <Trash2 size={16} aria-hidden="true" />
                       </Button>
                     </div>
                   </div>
@@ -2480,7 +2480,7 @@ export function LocalProxyLogDetailDialog({
                   />
                 }
               >
-                <X aria-hidden="true" />
+                <X size={16} aria-hidden="true" />
               </DialogClose>
             </header>
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-[18px] py-4 proxy-log-detail-body">

@@ -10,7 +10,8 @@ export const THINKING_FALLBACK_DELAY_MS = 320;
 export const ACTIVITY_CROSSFADE_MS = 180;
 export const ACTIVITY_EXIT_MS = 140;
 
-export type ActivityStepKind = "reasoning" | "idle-gap-thinking" | "command" | "fileChange" | "webSearch" | "tool" | "skill" | "summary";
+export type ActivityStepKind =
+  "reasoning" | "idle-gap-thinking" | "command" | "fileChange" | "webSearch" | "tool" | "dynamicToolCall" | "imageView" | "skill" | "summary";
 export type ActivityStepStatus = "running" | "inProgress" | "completed" | "failed" | "interrupted" | "unknown";
 
 export interface ActivityStepItem {
@@ -25,6 +26,19 @@ export interface ActivityStepItem {
   readonly outputPreview?: string;
   readonly deferredByteLen?: number;
   readonly durationMs?: number | null;
+  readonly server?: string;
+  readonly tool?: string;
+  readonly query?: string;
+  readonly action?: { readonly query?: string };
+  readonly exitCode?: number | null;
+  readonly backgroundStatus?: string;
+  readonly paths?: readonly string[];
+  readonly imagePaths?: readonly string[];
+  readonly remoteImages?: readonly Record<string, unknown>[];
+  readonly imageUrl?: string;
+  readonly source?: string;
+  readonly argumentsText?: string;
+  readonly error?: string;
 }
 
 export interface ActivityPresentation {
@@ -33,9 +47,14 @@ export interface ActivityPresentation {
   readonly itemId: string;
   readonly active: boolean;
   readonly thinking: boolean;
-  readonly icon: "thinking" | "terminal" | "file" | "globe" | "sparkles" | "settings";
+  readonly icon: "thinking" | "terminal" | "file" | "globe" | "sparkles" | "settings" | "image";
   readonly description: string;
 }
+
+export type ActivityBlockEntry =
+  | { readonly kind: "command-group"; readonly id: string; readonly steps: readonly ActivityStepItem[] }
+  | { readonly kind: "image-view-group"; readonly id: string; readonly steps: readonly ActivityStepItem[] }
+  | { readonly kind: "skill-read"; readonly id: string; readonly step: ActivityStepItem };
 
 export interface ActivityDisplayState {
   readonly committed: ActivityPresentation | null;
@@ -85,14 +104,145 @@ function isStepInProgress(status: ActivityStepStatus): boolean {
   return status === "running" || status === "inProgress";
 }
 
+/** 归一化步骤类型（兼容测试与历史投影中传入的 thinking 别名）。 */
+export function normalizeActivityStepKind(kind: string): Exclude<ActivityStepKind, "idle-gap-thinking" | "summary"> {
+  if (kind === "thinking" || kind === "reasoning") return "reasoning";
+  if (kind === "command" || kind === "commandExecution") return "command";
+  if (kind === "fileChange") return "fileChange";
+  if (kind === "webSearch") return "webSearch";
+  if (kind === "dynamicToolCall") return "dynamicToolCall";
+  if (kind === "imageView") return "imageView";
+  if (kind === "skill") return "skill";
+  return "tool";
+}
+
+/** 对齐 6072e9be6:items.js，思考步骤标题固定按状态返回，不以正文首句覆写标题。 */
+export function resolveReasoningStepTitle(status: ActivityStepStatus): string {
+  if (isStepInProgress(status)) return "正在思考";
+  if (status === "completed") return "已完成思考";
+  return "思考";
+}
+
+/** 对齐 6072e9be6:tool-info.js，MCP / 动态工具标题分隔符统一使用 ` · `（不再用 `/`）。 */
+export function formatMcpStepTitle(step: ActivityStepItem): string {
+  const server = typeof step.server === "string" ? step.server.trim() : "";
+  const tool = typeof step.tool === "string" ? step.tool.trim() : "";
+  if (server && tool) return `${server} · ${tool}`;
+  if (tool) return tool;
+  if (server) return server;
+  const raw = (step.title || "").trim();
+  if (!raw) return "工具调用";
+  // 兼容上游投影暂仍按 "server / tool" 拼接的情况，统一转为旧版中点分隔符
+  if (raw.includes(" / ") && !/^[a-zA-Z]:[\\/]|^\/|^\.\.?\//.test(raw)) {
+    return raw.replace(/\s+\/\s+/g, " · ");
+  }
+  return raw;
+}
+
+/** 对齐 6072e9be6:items.js，读取网页搜索词（依次兼容 query / action.query / 非默认 title）。 */
+export function resolveWebSearchQuery(step: ActivityStepItem): string {
+  const direct = typeof step.query === "string" ? step.query.trim() : "";
+  if (direct) return direct;
+  const fromAction = typeof step.action?.query === "string" ? step.action.query.trim() : "";
+  if (fromAction) return fromAction;
+  const title = (step.title || "").trim();
+  if (title && title !== "webSearch" && title !== "搜索网页") return title;
+  return "";
+}
+
+/** I-08：计算 imageView 分组标题（对齐 6072e9be6:activity.js）。 */
+export function resolveImageViewSummaryLabel(steps: readonly ActivityStepItem[]): string {
+  if (steps.some(step => isStepInProgress(step.status))) return "正在查看图像";
+  if (steps.some(step => step.status === "failed")) return "图像查看失败";
+  let imageCount = 0;
+  for (const step of steps) {
+    const remoteCount = Array.isArray(step.remoteImages) ? step.remoteImages.length : 0;
+    const pathCount = Array.isArray(step.imagePaths) ? step.imagePaths.length : 0;
+    const singleCount = step.imageUrl || step.source ? 1 : 0;
+    imageCount += Math.max(remoteCount, pathCount, singleCount, 1);
+  }
+  return imageCount > 1 ? `已查看 ${imageCount} 张图像` : "已查看图像";
+}
+
+/**
+ * 将活动步骤切分为旧版中层折叠块（对齐 6072e9be6:assets/harness/features/messages/activity.js）：
+ * - 连续的思考/命令/文件变更/搜索/工具/动态工具并入可折叠 command-group；
+ * - 连续的 imageView 并入独立 image-view-group（默认展开，展示缩略图条）；
+ * - skill 步骤保留独立只读行。
+ */
+export function splitActivityBlocks(steps: readonly ActivityStepItem[]): readonly ActivityBlockEntry[] {
+  const blocks: ActivityBlockEntry[] = [];
+  let commandBucket: ActivityStepItem[] = [];
+  let imageBucket: ActivityStepItem[] = [];
+  let blockSeq = 0;
+
+  const flushCommands = () => {
+    if (commandBucket.length === 0) return;
+    blockSeq += 1;
+    blocks.push({ kind: "command-group", id: `cmd-group-${blockSeq}`, steps: commandBucket });
+    commandBucket = [];
+  };
+
+  const flushImages = () => {
+    if (imageBucket.length === 0) return;
+    blockSeq += 1;
+    blocks.push({ kind: "image-view-group", id: `img-group-${blockSeq}`, steps: imageBucket });
+    imageBucket = [];
+  };
+
+  for (const step of steps) {
+    const kind = normalizeActivityStepKind(step.kind);
+    if (kind === "imageView") {
+      flushCommands();
+      imageBucket.push(step);
+      continue;
+    }
+    if (kind === "skill") {
+      flushCommands();
+      flushImages();
+      blockSeq += 1;
+      blocks.push({ kind: "skill-read", id: `skill-${step.id}-${blockSeq}`, step });
+      continue;
+    }
+    flushImages();
+    commandBucket.push(step);
+  }
+
+  flushCommands();
+  flushImages();
+  return blocks;
+}
+
+/** 计算外层 `<details class="activity-group">` 的总览摘要文案（对齐 6072e9be6:activity-state.js）。 */
+export function summarizeOuterActivityLabel(steps: readonly ActivityStepItem[], running: boolean): string {
+  if (running) {
+    const activeStep = [...steps].reverse().find(step => isStepInProgress(step.status));
+    if (!activeStep) return "正在处理";
+    const kind = normalizeActivityStepKind(activeStep.kind);
+    if (kind === "reasoning") return "正在思考";
+    if (kind === "command") return "正在运行命令";
+    if (kind === "fileChange") return "正在编辑文件";
+    if (kind === "webSearch") return "正在搜索网页";
+    if (kind === "imageView") return "正在查看图像";
+    if (kind === "skill") return "正在使用技能";
+    return "正在调用工具";
+  }
+  const normalizedKinds = steps.map(step => normalizeActivityStepKind(step.kind));
+  const onlyReasoning = normalizedKinds.length > 0 && normalizedKinds.every(kind => kind === "reasoning");
+  if (onlyReasoning) return "已思考";
+  return "已完成操作";
+}
+
 /** 将过程步骤列表归约为折叠摘要行展示模型（含运行态当前步骤、空窗思考兜底与结束态汇总）。 */
 export function summarizeActivitySteps(steps: readonly ActivityStepItem[], running: boolean): ActivityPresentation {
-  const commandCount = steps.filter(s => s.kind === "command").length;
-  const fileCount = steps.filter(s => s.kind === "fileChange").length;
-  const searchCount = steps.filter(s => s.kind === "webSearch").length;
-  const toolCount = steps.filter(s => s.kind === "tool").length;
-  const skillCount = steps.filter(s => s.kind === "skill").length;
-  const reasoningCount = steps.filter(s => s.kind === "reasoning").length;
+  const kinds = steps.map(step => normalizeActivityStepKind(step.kind));
+  const commandCount = kinds.filter(k => k === "command").length;
+  const fileCount = kinds.filter(k => k === "fileChange").length;
+  const searchCount = kinds.filter(k => k === "webSearch").length;
+  const toolCount = kinds.filter(k => k === "tool" || k === "dynamicToolCall").length;
+  const imageCount = kinds.filter(k => k === "imageView").length;
+  const skillCount = kinds.filter(k => k === "skill").length;
+  const reasoningCount = kinds.filter(k => k === "reasoning").length;
   const failedCount = steps.filter(s => s.status === "failed").length;
 
   const description = [
@@ -100,6 +250,7 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     toolCount ? `${toolCount} 次工具调用` : "",
     fileCount ? `${fileCount} 个文件修改` : "",
     searchCount ? `${searchCount} 次网页搜索` : "",
+    imageCount ? `${imageCount} 次查看图像` : "",
     skillCount ? `${skillCount} 项技能` : "",
     reasoningCount ? `${reasoningCount} 条思考记录` : "",
     failedCount ? `${failedCount} 项失败，展开查看详情` : "",
@@ -112,10 +263,11 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     if (!latest) {
       return { text: "正在思考", kind: "idle-gap-thinking", itemId: "idle-gap-empty", active: true, thinking: true, icon: "thinking", description };
     }
-    if (latest.kind !== "reasoning" && !isStepInProgress(latest.status)) {
+    const latestKind = normalizeActivityStepKind(latest.kind);
+    if (latestKind !== "reasoning" && !isStepInProgress(latest.status)) {
       return { text: "正在思考", kind: "idle-gap-thinking", itemId: `idle-gap:${latest.id}`, active: true, thinking: true, icon: "thinking", description };
     }
-    if (latest.kind === "reasoning") {
+    if (latestKind === "reasoning") {
       return {
         text: latest.title.replace(/\s+/gu, " ").trim() || "正在思考",
         kind: "reasoning",
@@ -130,23 +282,33 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
       command: "正在运行命令",
       fileChange: "正在修改文件",
       webSearch: "正在搜索网页",
+      imageView: "正在查看图像",
       skill: "正在使用技能",
       tool: "正在执行操作",
+      dynamicToolCall: "正在调用工具",
     };
     const iconMap: Record<Exclude<ActivityStepKind, "reasoning" | "idle-gap-thinking" | "summary">, ActivityPresentation["icon"]> = {
       command: "terminal",
       fileChange: "file",
       webSearch: "globe",
+      imageView: "image",
       skill: "sparkles",
       tool: "settings",
+      dynamicToolCall: "settings",
     };
+    const resolvedTitle =
+      latestKind === "webSearch"
+        ? resolveWebSearchQuery(latest) || labelMap.webSearch
+        : latestKind === "tool" || latestKind === "dynamicToolCall"
+          ? formatMcpStepTitle(latest)
+          : latest.title.trim() || labelMap[latestKind];
     return {
-      text: latest.title.trim() || labelMap[latest.kind],
-      kind: latest.kind,
+      text: resolvedTitle,
+      kind: latestKind,
       itemId: latest.id,
       active: true,
       thinking: false,
-      icon: iconMap[latest.kind],
+      icon: iconMap[latestKind],
       description,
     };
   }
@@ -155,6 +317,7 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
   if (toolCount) summaryParts.push("使用了工具");
   if (skillCount) summaryParts.push("使用了技能");
   if (searchCount) summaryParts.push("搜索了网页");
+  if (imageCount) summaryParts.push("查看了图像");
   if (fileCount) summaryParts.push("编辑了文件");
   if (commandCount) summaryParts.push("运行了命令");
   const text = summaryParts.join("，") || (reasoningCount ? "已完成思考" : "已完成操作");
@@ -162,13 +325,15 @@ export function summarizeActivitySteps(steps: readonly ActivityStepItem[], runni
     ? "globe"
     : skillCount
       ? "sparkles"
-      : fileCount
-        ? "file"
-        : commandCount
-          ? "terminal"
-          : reasoningCount
-            ? "thinking"
-            : "settings";
+      : imageCount
+        ? "image"
+        : fileCount
+          ? "file"
+          : commandCount
+            ? "terminal"
+            : reasoningCount
+              ? "thinking"
+              : "settings";
 
   return { text, kind: "summary", itemId: "summary", active: false, thinking: false, icon, description };
 }

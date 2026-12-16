@@ -75,12 +75,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { TooltipProvider } from "@elves/ui";
 import {
-  ImageLightboxDialog,
   MediaFilePreviewer,
   RichDocumentPreviewer,
+  SharedImageLightbox,
+  SharedVideoLightbox,
   SideSessionMenu,
   SpreadsheetPreviewer,
-  VideoLightboxDialog,
   WorkspaceReader,
   closeActiveMediaPreviews,
   computeSideMenuBounds,
@@ -388,7 +388,7 @@ function WorkspaceTabsFixtureApp() {
           )}
         />
 
-        <ImageLightboxDialog
+        <SharedImageLightbox
           open={standaloneImageModal.open}
           onOpenChange={open => setStandaloneImageModal(prev => ({ ...prev, open }))}
           src={standaloneImageModal.src}
@@ -401,11 +401,11 @@ function WorkspaceTabsFixtureApp() {
           loadTimeoutMs={standaloneImageModal.loadTimeoutMs}
         />
 
-        <VideoLightboxDialog
+        <SharedVideoLightbox
           open={standaloneVideoModal.open}
-          onOpenChange={(open, resumeTime) => {
-            if (!open) logsRef.current.videoResumes.push(resumeTime);
-            setStandaloneVideoModal(prev => ({ ...prev, open }));
+          onClose={resumeTime => {
+            logsRef.current.videoResumes.push(resumeTime ?? 0);
+            setStandaloneVideoModal(prev => ({ ...prev, open: false }));
           }}
           src={standaloneVideoModal.src}
           title={standaloneVideoModal.title}
@@ -1729,7 +1729,8 @@ describe("WorkspaceReader 右侧多标签阅读器、关联会话菜单、媒体
       true,
     );
     assert.equal(clampReaderWidth(100), READER_MIN_WIDTH);
-    assert.equal(clampReaderWidth(2000), READER_MAX_WIDTH);
+    assert.equal(clampReaderWidth(2000), 2000);
+    assert.equal(clampReaderWidth(2000, READER_MAX_WIDTH), READER_MAX_WIDTH);
     assert.equal(normalizeReaderPath("./src\\app.ts"), "src/app.ts");
     assert.equal(normalizeReaderPath("../escape"), "");
     assert.equal(isSafeMediaStreamUrl("javascript:alert(1)"), false);

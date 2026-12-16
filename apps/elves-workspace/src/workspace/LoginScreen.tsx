@@ -35,7 +35,7 @@ function LoginCard({ description, children }: { readonly description?: string; r
         <div className="flex items-center gap-3">
           {/* 产品规范：Harness 登录页固定使用深色主版 SVG（不随浅/深主题切换），预设 40×40 防止布局偏移 */}
           <img src="/icons/elves-logo.svg" alt="" width={40} height={40} className="h-10 w-10 shrink-0 rounded-[10px] select-none" />
-          <h1 className="m-0 text-[24px] font-semibold leading-[1.3] tracking-[-0.01em] text-fg">Elves</h1>
+          <h1 className="m-0 text-[2rem] max-[520px]:text-[1.75rem] font-semibold leading-[1.3] tracking-[-0.01em] text-fg">Elves</h1>
         </div>
         {description ? <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.5] text-muted">{description}</p> : null}
       </header>
@@ -265,7 +265,8 @@ export function LoginScreen({
                       keyInputRef.current?.focus({ preventScroll: true });
                     }}
                   >
-                    <Icon name={keyVisible ? "eyeOff" : "eye"} size={15} />
+                    {/* 对齐 6072e9be6 features.css:353：登录页密钥显隐按钮图标固定 20×20px。 */}
+                    <Icon name={keyVisible ? "eyeOff" : "eye"} size={20} />
                   </ActionInputButton>
                 }
               />
@@ -290,8 +291,12 @@ export function LoginScreen({
                 {submitLabel}
               </Button>
             </form>
-            <details className="rounded-[10px] border border-line/80 bg-[var(--bg)]/60 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted">
-              <summary className="cursor-pointer select-none font-medium text-fg-secondary">在哪里获取访问密钥？</summary>
+            <details className="group rounded-[10px] border border-line/80 bg-[var(--bg)]/60 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-muted">
+              {/* 对齐 6072e9be6 features.css:366-369：隐藏默认三角，右侧显示 16px 展开旋转箭头。 */}
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 select-none font-medium text-fg-secondary [&::-webkit-details-marker]:hidden">
+                <span>在哪里获取访问密钥？</span>
+                <Icon name="chevronDown" size={16} className="shrink-0 text-muted transition-transform duration-150 group-open:rotate-180" />
+              </summary>
               <p className="mt-2 mb-0 leading-[1.55] text-muted">访问密钥由 Elves 的「远程会话」页面设置，请使用设置时保存的密钥。它不是 OpenAI API Key。</p>
             </details>
             <footer className="flex items-center justify-between border-t border-line/70 pt-3">
@@ -300,7 +305,8 @@ export function LoginScreen({
                 ref={settingsBtnRef}
                 variant="ghost"
                 size="sm"
-                leadingIcon={<Icon name="settings" size={14} />}
+                // 对齐 6072e9be6 features.css:375：底部设置按钮图标随按钮文字 1em 等大缩放。
+                leadingIcon={<Icon name="settings" size="1em" />}
                 onClick={() => setSettingsOpen(true)}
                 className="border-0 text-fg-secondary hover:bg-hover hover:text-fg"
               >

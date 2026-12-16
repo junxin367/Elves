@@ -1,19 +1,28 @@
 import { Icon, type IconName, Spinner, cn } from "@elves/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDurationMs } from "../../../../../assets/harness/format.js";
-import { MarkdownView } from "../../engines/markdown";
+import { type CopyImageResult, MarkdownView } from "../../engines/markdown";
 import { useThemeStore } from "../../stores/themeStore";
+import { CommandShellBlock, ImageViewGroupBlock } from "./ConversationPaneHelpers";
 import {
   ACTIVITY_EXIT_MS,
+  type ActivityBlockEntry,
   type ActivityDisplayState,
   type ActivityPresentation,
   type ActivityStepItem,
   type ActivityStepStatus,
+  type TranscriptMediaAsset,
   computeActivityDisplayTransition,
   createInitialActivityDisplayState,
   flushPendingActivityTransition,
+  formatMcpStepTitle,
+  normalizeActivityStepKind,
   resolveActivityCrossfadeMs,
+  resolveReasoningStepTitle,
+  resolveWebSearchQuery,
+  splitActivityBlocks,
   summarizeActivitySteps,
+  summarizeOuterActivityLabel,
 } from "./conversationModel";
 
 export interface ActivityGroupProps {
@@ -27,6 +36,8 @@ export interface ActivityGroupProps {
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
   readonly onHydrateToolOutput?: (stepId: string) => void | Promise<void>;
+  readonly onOpenMediaImage?: (asset: TranscriptMediaAsset, allMedia: readonly TranscriptMediaAsset[]) => void;
+  readonly onCopyImageStatus?: (result: CopyImageResult) => void;
   readonly className?: string;
 }
 
@@ -39,17 +50,19 @@ interface ExitingTitleGhost {
 function mapPresentationIcon(icon: ActivityPresentation["icon"]): IconName {
   switch (icon) {
     case "thinking":
-      return "sparkles";
+      return "thinking";
     case "terminal":
       return "terminal";
     case "file":
-      return "file";
+      return "fileChange";
     case "globe":
       return "globe";
+    case "image":
+      return "image";
     case "sparkles":
-      return "sparkles";
+      return "skillCard";
     case "settings":
-      return "settings";
+      return "toolModules";
   }
 }
 
@@ -65,22 +78,6 @@ function formatActivityDuration(durationMs: number | null | undefined, running: 
   return `${prefix} ${formatted}`;
 }
 
-function StepStatusGlyph({ status }: { readonly status: ActivityStepStatus }) {
-  if (status === "running" || status === "inProgress") {
-    return <Spinner size={14} className="text-muted" />;
-  }
-  if (status === "completed") {
-    return <Icon name="check" size={14} className="text-success-text" aria-label="已完成" />;
-  }
-  if (status === "failed") {
-    return <Icon name="close" size={14} className="text-danger-text" aria-label="失败" />;
-  }
-  if (status === "interrupted") {
-    return <Icon name="alertTriangle" size={14} className="text-warning-text" aria-label="已中断" />;
-  }
-  return <Icon name="info" size={14} className="text-muted" aria-label="状态未知" />;
-}
-
 function nowTimestampMs(): number {
   if (typeof performance !== "undefined" && typeof performance.now === "function") {
     return performance.now();
@@ -88,80 +85,190 @@ function nowTimestampMs(): number {
   return Date.now();
 }
 
-function ActivityStepDetailsPanel({
-  steps,
+function StepStateGlyph({ kind, status }: { readonly kind: ReturnType<typeof normalizeActivityStepKind>; readonly status: ActivityStepStatus }) {
+  // 对齐 6072e9be6 conversation.css:556-563：第 3 层单步工具运行中 Spinner 12px，非运行态状态图标统一 14px。
+  if (status === "running" || status === "inProgress") {
+    return <Spinner size={12} data-icon="sessionActive" className="tool-state is-active text-muted" />;
+  }
+  if (status === "failed") {
+    return <Icon name="toolFailed" size={14} className="tool-state is-failed text-danger-text" aria-label="失败" />;
+  }
+  if (status === "interrupted") {
+    return <Icon name="toolInterrupted" size={14} className="tool-state is-interrupted text-warning-text" aria-label="已中断" />;
+  }
+  if (status === "unknown") {
+    return <Icon name="toolUnknown" size={14} className="tool-state is-unknown text-muted" aria-label="状态未知" />;
+  }
+  if (kind === "command") return <Icon name="terminal" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
+  if (kind === "fileChange") return <Icon name="fileChange" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
+  if (kind === "webSearch") return <Icon name="globe" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
+  if (kind === "reasoning") return <Icon name="thinking" size={14} className="tool-state is-done text-muted" aria-hidden="true" />;
+  return <Icon name="toolDone" size={14} className="tool-state is-done text-success-text" aria-label="已完成" />;
+}
+
+/** 第 3 层单步工具/思考折叠项（<details class="tool-item" data-command-group-item>）。 */
+function ActivityStepItemDetails({
+  step,
   onOpenFileLink,
   onCopyCode,
   onHydrateToolOutput,
 }: {
-  readonly steps: readonly ActivityStepItem[];
+  readonly step: ActivityStepItem;
   readonly onOpenFileLink?: (path: string, line?: number | null) => void;
   readonly onCopyCode?: (code: string, language: string) => void;
-  readonly onHydrateToolOutput?: (itemId: string) => void | Promise<void>;
+  readonly onHydrateToolOutput?: (stepId: string) => void | Promise<void>;
 }) {
+  const [open, setOpen] = useState(false);
+  const kind = normalizeActivityStepKind(step.kind);
+  const isRunning = step.status === "running" || step.status === "inProgress";
+  const stepDuration =
+    typeof step.durationMs === "number" && Number.isFinite(step.durationMs) && step.durationMs >= 0
+      ? formatDurationMs(step.durationMs, { precision: "seconds", minSeconds: 1, fallback: "" })
+      : "";
+
+  const reasoningBody = useMemo(() => {
+    if (kind !== "reasoning") return "";
+    const rawTitle = (step.title || "").trim();
+    const rawDetail = (step.detail || "").trim();
+    const isDefaultReasoningLabel = !rawTitle || rawTitle === "思考过程" || rawTitle === "正在思考" || rawTitle === "已完成思考" || rawTitle === "思考";
+    if (!isDefaultReasoningLabel && rawTitle && !rawDetail.includes(rawTitle)) {
+      return rawDetail ? `${rawTitle}\n\n${rawDetail}` : rawTitle;
+    }
+    return rawDetail || (isDefaultReasoningLabel ? "" : rawTitle);
+  }, [kind, step.detail, step.title]);
+
+  const summaryPrefix =
+    kind === "reasoning"
+      ? resolveReasoningStepTitle(step.status)
+      : kind === "command"
+        ? isRunning
+          ? "正在运行"
+          : step.status === "completed"
+            ? "已运行"
+            : "执行命令"
+        : kind === "webSearch"
+          ? "搜索网页"
+          : kind === "fileChange"
+            ? "文件变更"
+            : formatMcpStepTitle(step);
+
+  const summaryMeta =
+    kind === "command"
+      ? (step.command || (step.title !== "执行命令" ? step.title : "")).trim()
+      : kind === "webSearch"
+        ? resolveWebSearchQuery(step)
+        : kind === "fileChange"
+          ? step.paths?.length
+            ? step.paths.join(", ")
+            : step.title.replace(/^文件变更\s*[·:/-]\s*/u, "").trim()
+          : "";
+
+  const statusTag =
+    kind === "command" && typeof step.exitCode === "number" && step.exitCode !== 0
+      ? `退出码 ${step.exitCode}`
+      : step.status === "failed"
+        ? "失败"
+        : step.status === "interrupted"
+          ? "已中断"
+          : "";
+
   return (
-    <div
-      data-role="activity-group-panel"
-      className="command-group-panel mt-1 ml-2 flex flex-col gap-1.5 border-l border-line pl-3 text-[length:var(--control-font-size-sm,12px)] select-text"
+    <details
+      open={open}
+      data-command-group-item={step.id}
+      data-step-id={step.id}
+      data-step-kind={kind}
+      className={cn("tool-item min-w-0 rounded-[8px]", step.status === "failed" && "is-failed")}
     >
-      {steps.length === 0 ? (
-        <div className="py-1 text-muted">暂无详细步骤记录</div>
-      ) : (
-        steps.map(step => {
-          const stepDuration =
-            typeof step.durationMs === "number" && Number.isFinite(step.durationMs) && step.durationMs >= 0
-              ? formatDurationMs(step.durationMs, { precision: "seconds", minSeconds: 1, fallback: "" })
-              : "";
-          return (
-            <div key={step.id} data-step-id={step.id} data-step-kind={step.kind} className="flex flex-col gap-1 py-0.5">
-              <div className="flex items-start gap-2">
-                <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center">
-                  <StepStatusGlyph status={step.status} />
-                </span>
-                <span className="min-w-0 flex-1 break-words text-fg select-text">{step.title}</span>
-                {stepDuration ? (
-                  <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">{stepDuration}</span>
-                ) : null}
+      <summary
+        onClick={event => {
+          event.preventDefault();
+          setOpen(prev => !prev);
+        }}
+        className="flex cursor-pointer list-none items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg-secondary select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden"
+      >
+        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+          <StepStateGlyph kind={kind} status={step.status} />
+        </span>
+        <strong className="shrink-0 font-medium text-fg">{summaryPrefix}</strong>
+        {summaryMeta ? (
+          <span className={cn("min-w-0 flex-1 truncate text-muted", kind === "command" && "font-mono text-[length:var(--code-font-size,12px)]")}>
+            {summaryMeta}
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1" />
+        )}
+        {statusTag ? (
+          <span
+            className={cn(
+              "shrink-0 text-[length:var(--menu-description-font-size,11px)]",
+              step.status === "failed" || (typeof step.exitCode === "number" && step.exitCode !== 0) ? "text-danger-text" : "text-warning-text",
+            )}
+          >
+            {statusTag}
+          </span>
+        ) : null}
+        {stepDuration ? <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">{stepDuration}</span> : null}
+        <Icon name="chevronDown" size={12} className={cn("shrink-0 text-muted transition-transform duration-150", !open && "-rotate-90")} />
+      </summary>
+
+      {open ? (
+        kind === "command" ? (
+          <CommandShellBlock
+            commandText={(step.command || step.title || "").trim()}
+            outputText={step.output || step.detail || ""}
+            outputPreview={step.outputPreview}
+            outputDeferred={step.outputDeferred}
+            onHydrate={onHydrateToolOutput ? () => onHydrateToolOutput(step.id) : undefined}
+            className="tool-body mt-1.5"
+          />
+        ) : kind === "reasoning" ? (
+          <div className="tool-body mt-1 pl-5 text-fg-secondary select-text">
+            {reasoningBody ? (
+              <div className="tool-output reasoning-output markdown">
+                <MarkdownView text={reasoningBody} streaming={isRunning} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} />
               </div>
-              {step.command ? (
-                <pre className="tool-body m-0 max-h-40 overflow-auto rounded-[6px] border border-line bg-side px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg select-text">
-                  <code>{step.command}</code>
-                </pre>
-              ) : null}
-              {step.detail ? (
-                <div className="tool-body pl-6 text-fg-secondary select-text">
-                  <MarkdownView
-                    text={step.detail}
-                    streaming={step.status === "running" || step.status === "inProgress"}
-                    onOpenFileLink={onOpenFileLink}
-                    onCopyCode={onCopyCode}
-                  />
-                </div>
-              ) : null}
-              {step.output ? (
-                <pre className="tool-output m-0 ml-6 max-h-48 overflow-auto rounded-[6px] border border-line bg-side px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text">
+            ) : (
+              <p className="m-0 text-muted">{isRunning ? "正在思考…" : "无详细思考内容。"}</p>
+            )}
+          </div>
+        ) : (
+          <div className="tool-body generic-tool-body mt-1 flex flex-col gap-1.5 pl-5 text-fg-secondary select-text">
+            {step.argumentsText ? (
+              <pre className="m-0 max-h-36 overflow-auto rounded-[6px] border border-line bg-code px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] text-fg-secondary select-text">
+                <code>{step.argumentsText}</code>
+              </pre>
+            ) : null}
+            {step.detail ? <MarkdownView text={step.detail} streaming={isRunning} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} /> : null}
+            {step.output ? (
+              <div className="tool-result-section flex flex-col gap-1">
+                <pre className="tool-output m-0 max-h-56 overflow-auto rounded-[6px] border border-line bg-code px-2.5 py-1.5 font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg-secondary select-text">
                   <code>{step.output}</code>
                 </pre>
-              ) : step.outputDeferred && onHydrateToolOutput ? (
-                <div className="ml-6 flex items-center gap-2">
-                  {step.outputPreview ? (
-                    <span className="truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted select-text">{step.outputPreview}</span>
-                  ) : null}
-                  <button
-                    type="button"
-                    aria-label="加载完整输出"
-                    onClick={() => void onHydrateToolOutput(step.id)}
-                    className="elves-focus-ring shrink-0 cursor-pointer rounded-[6px] border border-line bg-transparent px-2 py-0.5 text-[length:var(--menu-description-font-size,11px)] text-accent-text select-none hover:bg-hover"
-                  >
-                    加载完整输出
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          );
-        })
-      )}
-    </div>
+              </div>
+            ) : step.error ? (
+              <p className="m-0 text-danger-text select-text">{step.error}</p>
+            ) : step.outputDeferred && onHydrateToolOutput ? (
+              <div className="flex items-center gap-2">
+                {step.outputPreview ? (
+                  <span className="truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted select-text">{step.outputPreview}</span>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="加载完整输出"
+                  onClick={() => void onHydrateToolOutput(step.id)}
+                  className="elves-focus-ring shrink-0 cursor-pointer rounded-[6px] border border-line bg-transparent px-2 py-0.5 text-[length:var(--menu-description-font-size,11px)] text-accent-text select-none hover:bg-hover"
+                >
+                  加载完整输出
+                </button>
+              </div>
+            ) : !step.detail && !step.argumentsText ? (
+              <p className="m-0 text-muted">{isRunning ? "执行中…" : "无额外输出内容。"}</p>
+            ) : null}
+          </div>
+        )
+      ) : null}
+    </details>
   );
 }
 
@@ -306,31 +413,28 @@ function useActivitySmoothedDisplay({
   return { committed: displayState.committed ?? targetPresentation, exitingGhost, enteringActive };
 }
 
-/**
- * 可折叠工具调用 / 思考过程摘要组组件（对齐产品规范方案 A，activity.js:109 & activity-state.js:33,56,116 & items.js:275 & conversation.css:565 & T-D6）：
- * - 摘要行遵守 420ms 最小停留节流（停留期内合并尾帧，不排队重播旧步骤）；
- * - 非思考工具完成后的空窗兜底「正在思考」延迟 320ms 显现，吸收短间隙闪烁；
- * - 跨步骤切换使用 180ms 纯 opacity 交叉淡入淡出（旧文案 140ms 锁宽退场避免长切短瞬间截断）；
- * - 严格遵守 prefers-reduced-motion 降级为 0ms 瞬切；
- * - 用户要求（conversation.css:565）：运行态内容流光每行统一只显示单个流光，长行首尾呼应、短行保留休止间隔避免频闪；
- * - 用户要求（T-D6 & activity.js:109 & items.js:275）：折叠摘要行仅禁选标题文字（select-none）且不设冗余浏览器默认 title（仅保留 aria-label）；
- *   展开明细面板始终实时反映全部 steps，正文、命令摘要与输出保持 select-text 可选中复制；
- * - 用户要求（activity-state.js:33,56）：尾部报错独立成行展示不并入前置折叠活动；待启动轮次仅呈现已接收反馈，不作为执行或入队依据。
- */
-export function ActivityGroup({
-  groupId,
+/** 第 2 层过程步级分组折叠容器（<details class="command-group">，保留 420ms/320ms/180ms 节流与 T-D6 选区边界）。 */
+function CommandGroupBlock({
   steps,
-  running = false,
-  durationMs = null,
-  defaultOpen = false,
-  pausedForApproval = false,
-  onToggleOpen,
+  running,
+  defaultOpen,
+  pausedForApproval,
+  reducedMotion,
+  onToggle,
   onOpenFileLink,
   onCopyCode,
   onHydrateToolOutput,
-  className,
-}: ActivityGroupProps) {
-  const reducedMotion = useThemeStore(state => state.reducedMotion);
+}: {
+  readonly steps: readonly ActivityStepItem[];
+  readonly running: boolean;
+  readonly defaultOpen: boolean;
+  readonly pausedForApproval: boolean;
+  readonly reducedMotion: boolean;
+  readonly onToggle?: (open: boolean) => void;
+  readonly onOpenFileLink?: (path: string, line?: number | null) => void;
+  readonly onCopyCode?: (code: string, language: string) => void;
+  readonly onHydrateToolOutput?: (stepId: string) => void | Promise<void>;
+}) {
   const [open, setOpen] = useState(defaultOpen);
   const titleMeasureRef = useRef<HTMLSpanElement | null>(null);
   const { committed, exitingGhost, enteringActive } = useActivitySmoothedDisplay({
@@ -342,44 +446,35 @@ export function ActivityGroup({
   });
   const crossfadeDurationMs = resolveActivityCrossfadeMs(reducedMotion);
   const exitDurationMs = reducedMotion ? 0 : ACTIVITY_EXIT_MS;
-  const durationLabel = formatActivityDuration(durationMs, running);
   const summaryAriaLabel = committed.description ? `${committed.text}，${committed.description}` : committed.text;
 
-  const handleToggle = () => {
-    setOpen(prev => {
-      const next = !prev;
-      onToggleOpen?.(next);
-      return next;
-    });
-  };
-
   return (
-    <div
-      data-activity-group-id={groupId}
+    <details
+      open={open}
       data-running={committed.active ? "true" : "false"}
       data-thinking={committed.thinking ? "true" : "false"}
       data-reduced-motion={reducedMotion ? "true" : "false"}
-      aria-busy={committed.active || undefined}
-      className={cn("command-group rounded-[10px] text-fg", className)}
+      className="command-group min-w-0 rounded-[8px] text-fg"
     >
-      {/* 折叠摘要行：按产品规范仅禁选操作标题文字，展开明细正文保留选中复制 */}
-      <button
-        type="button"
-        aria-expanded={open}
+      <summary
         aria-label={summaryAriaLabel}
-        onClick={handleToggle}
+        onClick={event => {
+          event.preventDefault();
+          setOpen(prev => {
+            const next = !prev;
+            onToggle?.(next);
+            return next;
+          });
+        }}
         className={cn(
-          "command-group-summary elves-focus-ring group flex w-full min-w-0 items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-1.5 py-1",
+          "command-group-summary elves-focus-ring flex w-full min-w-0 cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1.5 py-1",
           "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg-secondary",
-          "cursor-pointer select-none [-webkit-user-select:none] hover:bg-hover/60",
+          "select-none [-webkit-user-select:none] hover:bg-hover/60 [&::-webkit-details-marker]:hidden",
         )}
       >
         <span className="command-group-state inline-flex h-4 w-4 shrink-0 items-center justify-center text-muted" aria-hidden="true">
-          {committed.active && !reducedMotion ? (
-            <Icon name={mapPresentationIcon(committed.icon)} size={15} className="animate-pulse motion-reduce:animate-none" />
-          ) : (
-            <Icon name={mapPresentationIcon(committed.icon)} size={15} />
-          )}
+          {/* 对齐 6072e9be6 conversation.css:620,623：命令组运行态 Spinner 12px，非运行态图标 16px。 */}
+          {committed.active ? <Spinner size={12} data-icon="sessionActive" /> : <Icon name={mapPresentationIcon(committed.icon)} size={16} />}
         </span>
 
         <span className="command-group-title-stage relative flex min-w-0 flex-1 items-center overflow-hidden">
@@ -404,9 +499,7 @@ export function ActivityGroup({
             ref={titleMeasureRef}
             role="status"
             aria-live="polite"
-            style={{
-              transitionDuration: `${crossfadeDurationMs}ms`,
-            }}
+            style={{ transitionDuration: `${crossfadeDurationMs}ms` }}
             className={cn(
               "command-group-title block min-w-0 truncate transition-opacity ease-out motion-reduce:transition-none",
               enteringActive ? "opacity-0" : "opacity-100",
@@ -417,19 +510,148 @@ export function ActivityGroup({
           </span>
         </span>
 
-        {durationLabel ? <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">{durationLabel}</span> : null}
-
+        {/* 对齐 6072e9be6 conversation.css:664：命令组折叠箭头固定 12px。 */}
         <Icon
-          name="chevronRight"
-          size={13}
-          className={cn("command-group-chevron text-muted transition-transform duration-150 motion-reduce:transition-none", open && "rotate-90")}
+          name="chevronDown"
+          size={12}
+          className={cn("command-group-chevron shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none", !open && "-rotate-90")}
         />
-      </button>
+      </summary>
 
-      {/* 展开明细面板：始终实时反映全部 steps，不受摘要行 420ms/320ms 节流影响，且允许选字复制 */}
       {open ? (
-        <ActivityStepDetailsPanel steps={steps} onOpenFileLink={onOpenFileLink} onCopyCode={onCopyCode} onHydrateToolOutput={onHydrateToolOutput} />
+        <div
+          data-role="activity-group-panel"
+          className="command-group-panel mt-1 ml-2 flex flex-col gap-1 border-l border-line pl-2.5 text-[length:var(--control-font-size-sm,12px)] select-text"
+        >
+          {steps.length === 0 ? (
+            <div className="py-1 text-muted">暂无详细步骤记录</div>
+          ) : (
+            steps.map(step => (
+              <ActivityStepItemDetails
+                key={step.id}
+                step={step}
+                onOpenFileLink={onOpenFileLink}
+                onCopyCode={onCopyCode}
+                onHydrateToolOutput={onHydrateToolOutput}
+              />
+            ))
+          )}
+        </div>
       ) : null}
-    </div>
+    </details>
+  );
+}
+
+/**
+ * 三层独立可折叠过程活动组（对齐 6072e9be6:features/messages/activity.js & conversation.css:617-708）：
+ * - 第 1 层 `details.activity-group.collapsible`：整组活动总览 + 耗时（formatDurationMs 中文格式）；
+ * - 第 2 层 `details.command-group` / `details.image-view-item` / `.skill-read-item`：中层分组折叠（保留 420ms/320ms/180ms 平滑节流）；
+ * - 第 3 层 `details.tool-item[data-command-group-item]`：单步思考/命令/文件变更/搜索/MCP/动态工具独立展开详情；
+ * - 用户要求（T-D6）：所有折叠标题 `<summary>` 禁选（select-none），展开明细区保持 select-text 可选中复制。
+ */
+export function ActivityGroup({
+  groupId,
+  steps,
+  running = false,
+  durationMs = null,
+  defaultOpen = false,
+  pausedForApproval = false,
+  onToggleOpen,
+  onOpenFileLink,
+  onCopyCode,
+  onHydrateToolOutput,
+  onOpenMediaImage,
+  onCopyImageStatus,
+  className,
+}: ActivityGroupProps) {
+  const reducedMotion = useThemeStore(state => state.reducedMotion);
+  const [outerOpen, setOuterOpen] = useState(defaultOpen || running);
+  const blocks = useMemo<readonly ActivityBlockEntry[]>(() => splitActivityBlocks(steps), [steps]);
+  const outerLabel = useMemo(() => summarizeOuterActivityLabel(steps, running), [steps, running]);
+  const durationLabel = formatActivityDuration(durationMs, running);
+  const outerTitle = durationLabel ? `${outerLabel} · ${durationLabel}` : outerLabel;
+
+  return (
+    <details
+      open={outerOpen}
+      data-activity-group-id={groupId}
+      data-running={running ? "true" : "false"}
+      aria-busy={running || undefined}
+      className={cn("activity-group collapsible min-w-0 text-fg", className)}
+    >
+      <summary
+        aria-label={outerTitle}
+        onClick={event => {
+          event.preventDefault();
+          setOuterOpen(prev => {
+            const next = !prev;
+            onToggleOpen?.(next);
+            return next;
+          });
+        }}
+        className="activity-summary elves-focus-ring inline-flex max-w-full cursor-pointer list-none items-center gap-1.5 rounded-[8px] px-1 py-1 text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-muted select-none [-webkit-user-select:none] hover:text-fg [&::-webkit-details-marker]:hidden"
+      >
+        {running ? <Spinner size={12} data-icon="sessionActive" className="shrink-0" /> : null}
+        <span className="truncate font-medium">{outerTitle}</span>
+        {/* 对齐 6072e9be6 conversation.css:695：活动外层折叠箭头固定 12px。 */}
+        <Icon
+          name="chevronDown"
+          size={12}
+          className={cn("shrink-0 transition-transform duration-150 motion-reduce:transition-none", !outerOpen && "-rotate-90")}
+        />
+      </summary>
+
+      {outerOpen ? (
+        <div className="activity-body mt-1 flex flex-col gap-1.5 pl-1">
+          {blocks.length === 0 ? (
+            <CommandGroupBlock
+              steps={[]}
+              running={running}
+              defaultOpen={defaultOpen}
+              pausedForApproval={pausedForApproval}
+              reducedMotion={reducedMotion}
+              onToggle={onToggleOpen}
+              onOpenFileLink={onOpenFileLink}
+              onCopyCode={onCopyCode}
+              onHydrateToolOutput={onHydrateToolOutput}
+            />
+          ) : (
+            blocks.map((block, idx) => {
+              if (block.kind === "image-view-group") {
+                return <ImageViewGroupBlock key={block.id} steps={block.steps} onOpenMediaImage={onOpenMediaImage} onCopyImageStatus={onCopyImageStatus} />;
+              }
+              if (block.kind === "skill-read") {
+                return (
+                  <div
+                    key={block.id}
+                    data-step-id={block.step.id}
+                    data-step-kind="skill"
+                    className="skill-read-item flex items-center gap-1.5 px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary"
+                  >
+                    {/* 对齐 6072e9be6 conversation.css:686-687：技能读取行双层技能卡图标固定 16px。 */}
+                    <Icon name="skillCard" size={16} className="shrink-0 text-accent-text" />
+                    <span className="truncate font-medium text-fg">{block.step.title || "已读取技能"}</span>
+                  </div>
+                );
+              }
+              return (
+                <CommandGroupBlock
+                  key={block.id}
+                  steps={block.steps}
+                  running={running && idx === blocks.length - 1}
+                  defaultOpen={defaultOpen}
+                  pausedForApproval={pausedForApproval}
+                  reducedMotion={reducedMotion}
+                  onToggle={onToggleOpen}
+                  onOpenFileLink={onOpenFileLink}
+                  onCopyCode={onCopyCode}
+                  onHydrateToolOutput={onHydrateToolOutput}
+                />
+              );
+            })
+          )}
+        </div>
+      ) : null}
+    </details>
   );
 }

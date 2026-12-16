@@ -1,4 +1,4 @@
-import { Button, ConfirmDialog, StateBlock, StateStage, copyText as copyTextToClipboard } from "@elves/ui";
+import { ConfirmDialog, copyText as copyTextToClipboard } from "@elves/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createDefaultScheduledTasksAdapter } from "../pages/scheduled-tasks/scheduledTasksAdapter";
 import { MAIN_RECEIPT_OWNER_KEY, isThreadSliceActive, workspaceStores } from "../stores";
@@ -7,7 +7,7 @@ import {
   type ComposerModelCapability,
   type ConversationBackend,
   type PromptSubmitPayload,
-  type QueuedMessageItem,
+  type QueueDisplayItem,
   type WorkspaceFileCandidate,
   createConversationPaneIdentity,
 } from "./conversation/index";
@@ -16,12 +16,12 @@ import { useReaderStore } from "./reader/index";
 import type { ComposerDraftPayload } from "./runtime/composerController";
 import { type WorkspaceHostDeps, useWorkspaceRuntime } from "./runtime/useWorkspaceRuntime";
 import type { MainNavRouteId, SidebarThreadEntry } from "./shell/index";
+import { useWorkspaceRootAux } from "./useWorkspaceRootAux";
 import { WorkspaceApp } from "./WorkspaceApp";
 import {
   EMPTY_COMPOSER_DRAFT,
   buildPreviewWindowTarget,
   buildQuestionAnswerMap,
-  createQuoteCardFromMessage,
   createWorkspaceReaderLoaders,
   inferConversationBackend,
   projectDockEntries,
@@ -69,7 +69,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   const [selectedInstanceId, setSelectedInstanceId] = useState("");
   const [draft, setDraft] = useState<ComposerDraftPayload>(EMPTY_COMPOSER_DRAFT);
   const [modelState, setModelState] = useState<ModelState>({ list: [], selectedId: "", effort: "", allowUltra: true });
-  const [permissionMode, setPermissionMode] = useState("default");
+  const [permissionMode, setPermissionMode] = useState("configured");
   const [fileSearch, setFileSearch] = useState<{ list: readonly WorkspaceFileCandidate[]; loading: boolean }>({ list: [], loading: false });
   const [inlineOp, setInlineOp] = useState<InlineOpState>({ editId: null, editBusy: false, retryId: null });
   const [dockMode, setDockMode] = useState<ApprovalDockMode>("card");
@@ -123,6 +123,35 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
     () => ({ scopeKey: activeScopeKey ?? undefined, threadId: selectedThreadId, projectId: selectedProjectId }),
     [activeScopeKey, selectedProjectId, selectedThreadId],
   );
+
+  // 同步当前会话/后端权限模式（Codex 默认 configured，Claude/AGY 默认 default；已有会话优先用服务端值）
+  const threadPermissionMode = readNonEmptyString((threadSlice?.thread as Record<string, unknown> | undefined)?.permissionMode);
+  useEffect(() => {
+    if (!creating && threadPermissionMode) {
+      setPermissionMode(threadPermissionMode);
+    } else {
+      setPermissionMode(activeBackend === "codex" ? "configured" : "default");
+    }
+  }, [activeBackend, creating, selectedThreadId, threadPermissionMode]);
+
+  const aux = useWorkspaceRootAux({
+    ownerKey: OWNER,
+    authenticated: authState.authenticated,
+    creating,
+    selectedThreadId,
+    selectedProjectId,
+    activeBackend,
+    activeInstanceId,
+    capabilities: authState.capabilities,
+    draft,
+    updateDraft,
+    composer,
+    approval,
+    transport,
+    showNotice,
+    saveSharedSettings: patch => transport.request("/api/settings/shared", { method: "POST", body: { patch } }),
+    threadFastMode: (threadSlice?.thread as Record<string, unknown> | undefined)?.fastMode === true,
+  });
 
   useEffect(() => useReaderStore.getState().setActiveSessionScope(activeScopeKey), [activeScopeKey]);
 
@@ -178,9 +207,9 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         const backend = inferConversationBackend(opts.thread.backend, opts.thread.id);
         await conversation.selectAndLoadThread(opts.thread.id, { backend, instanceId: opts.thread.instanceId });
       } catch (err) {
+        // S5：历史加载失败仅在正文内渲染无框错误状态块，不再弹出多余红色底部 Toast
         const msg = err instanceof Error ? err.message : "加载会话失败";
         setThreadLoadError({ threadId: opts.thread.id, message: msg });
-        showNotice(msg, true);
       }
     },
     [composer, conversation, showNotice],
@@ -209,6 +238,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
       if (outcome.status === "completed" || outcome.status === "queued") {
         draftDirtyRef.current = false;
         setDraft(EMPTY_COMPOSER_DRAFT);
+        aux.clearQueuedEditMeta();
         if (creating && outcome.threadId) {
           setCreating(false);
           void conversation.selectAndLoadThread(outcome.threadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
@@ -232,13 +262,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
 
   const sidebarData = useMemo(() => projectSidebarData(sessionState.sidebar), [sessionState.sidebar]);
   const transcriptItems = useMemo(() => projectTurnsToTranscript(threadSlice?.turns), [threadSlice?.turns]);
-  const { approvals, questions, elicitations } = useMemo(
+  const { approvals, questions, elicitations, dockRequestOrder } = useMemo(
     () => projectDockEntries(receiptOwner?.approvals ?? [], receiptOwner?.questions ?? []),
     [receiptOwner?.approvals, receiptOwner?.questions],
   );
   const queuedMessages = useMemo(() => projectQueuedMessages(threadSlice?.queue.messages), [threadSlice?.queue.messages]);
   const pendingReceipts = useMemo(() => projectPendingReceipts(receiptOwner?.pending), [receiptOwner?.pending]);
   const isRunning = isThreadSliceActive(threadSlice);
+  const sessionPermissionsSupported = authState.capabilities.sessionPermissions === true;
   const paneIdentity = useMemo(
     () =>
       createConversationPaneIdentity({
@@ -247,12 +278,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         threadId: creating ? null : selectedThreadId,
         backend: activeBackend,
         instanceId: activeInstanceId,
-        capabilityOverrides: { readOnly: authState.readOnly },
+        capabilityOverrides: { readOnly: authState.readOnly, canSwitchPermissionMode: sessionPermissionsSupported },
       }),
-    [activeBackend, activeInstanceId, authState.readOnly, creating, selectedThreadId],
+    [activeBackend, activeInstanceId, authState.readOnly, creating, selectedThreadId, sessionPermissionsSupported],
   );
 
-  const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader), [reader]);
+  const readerLoaders = useMemo(() => createWorkspaceReaderLoaders(reader, transport), [reader, transport]);
   const scheduledTasksAdapter = useMemo(
     () =>
       createDefaultScheduledTasksAdapter({
@@ -307,10 +338,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
   );
 
   const openReaderTab = useCallback(
-    (kind: "changes" | "files" | "task" | "subagents") => {
+    (kind: "changes" | "files" | "records" | "subagents") => {
       if (!activeScopeKey) return;
       const store = useReaderStore.getState();
-      const titleMap = { changes: "变更", files: "文件", task: "后台任务", subagents: "子智能体" } as const;
+      const titleMap = { changes: "变更", files: "打开文件", records: "后台任务", subagents: "子智能体" } as const;
       store.openTab({ kind, title: titleMap[kind] }, activeScopeKey);
       store.setPanelOpen(true, activeScopeKey);
     },
@@ -363,7 +394,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           hidden: !activeScopeKey,
           onOpenChanges: () => openReaderTab("changes"),
           onOpenFiles: () => openReaderTab("files"),
-          onOpenBackgroundTasks: () => openReaderTab("task"),
+          onOpenBackgroundTasks: () => openReaderTab("records"),
           onOpenSubagents: () => openReaderTab("subagents"),
           subagentsEnabled: !creating && Boolean(selectedThreadId),
           sideThreadsEnabled: !creating && Boolean(selectedThreadId),
@@ -372,7 +403,7 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
         openIn={
           isDesktopClient
             ? {
-                workspaceOpenIn: authState.capabilities.workspaceOpenIn !== false,
+                workspaceOpenIn: authState.capabilities.workspaceOpenIn === true,
                 isDesktopClient,
                 creating,
                 readOnlyApartFromOwnership: authState.readOnly,
@@ -432,6 +463,12 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onSubmitRenameThread: async (thread, title) => void (await sidebar.renameThread(thread.id, title)),
           onAutoNameThread: async (thread, mode) => void (await sidebar.triggerConversationNaming(thread.id, mode)),
           onOpenThreadInWindow: isDesktopClient ? thread => void runtime.openThreadInWindow(thread.id) : undefined,
+          onLoadThreadOpenInTargets: isDesktopClient ? async thread => (await reader.loadOpenInTargets({ threadId: thread.id })).targets : undefined,
+          onOpenThreadInTarget: isDesktopClient
+            ? async (thread, target) => {
+                await reader.openInApplication({ threadId: thread.id }, target.target);
+              }
+            : undefined,
           onCopyThreadCwd: thread => copyText(thread.cwd || ""),
           onCopyThreadSessionId: thread => copyText(thread.nativeId || thread.id),
           onRemoveThreadFromPriority: thread => void sidebar.clearRecentPriority([thread.id], { single: true }),
@@ -455,17 +492,21 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           queuedMessages,
           supportsRemoteQueue: true,
           onReorderQueued: withThread((tid, ids: readonly string[]) => approval.reorderQueuedMessages(OWNER, tid, queuedIds, ids)),
-          onSteerQueued: withThread((tid, item: QueuedMessageItem) => approval.steerQueuedMessage(OWNER, tid, item.id)),
-          onEditQueued: withThread((tid, item: QueuedMessageItem) =>
-            approval.withdrawQueuedMessageToDraft(OWNER, tid, item.id).then(res => {
-              const prompt = readNonEmptyString(res.withdrawnDraft?.prompt);
-              if (res.status === "completed" && prompt !== undefined) updateDraft(p => ({ ...p, text: prompt }));
-            }),
-          ),
+          onSteerQueued: withThread((tid, item: QueueDisplayItem) => approval.steerQueuedMessage(OWNER, tid, item.id)),
+          onPauseQueued: withThread((tid, item: QueueDisplayItem) => approval.pauseQueuedMessage(OWNER, tid, item.id)),
+          onResumeQueued: withThread((tid, item: QueueDisplayItem) => approval.resumeQueuedMessage(OWNER, tid, item.id)),
+          onEditQueued: item => void aux.handleWithdrawQueuedToDraft(item),
+          onRecallLastQueuedMessage: () => {
+            const last = queuedMessages.at(-1);
+            if (last) void aux.handleWithdrawQueuedToDraft(last);
+          },
+          editingQueued: aux.editingQueued,
+          onUndoQueuedEdit: () => aux.clearQueuedEditMeta(),
           onDeleteQueued: withThread((tid, itemId: string) => approval.removeQueuedMessage(OWNER, tid, itemId)),
           approvals,
           questions,
           elicitations,
+          dockRequestOrder,
           dockMode,
           onDockModeChange: setDockMode,
           onApproveDecision: withThread((tid, id: string, decision) => {
@@ -477,6 +518,10 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             if (!raw) return;
             const map = buildQuestionAnswerMap(payload.answers, payload.customInputs);
             return raw.isAsync ? approval.submitAsyncQuestion(OWNER, tid, raw, map) : approval.submitBlockingQuestion(OWNER, tid, raw, map);
+          }),
+          onSkipQuestion: withThread((tid, id: string) => {
+            const raw = findQuestion(id);
+            return raw ? (raw.isAsync ? approval.submitAsyncQuestion(OWNER, tid, raw, null, { skip: true }) : cancelOrDecline(tid, id, "cancel")) : undefined;
           }),
           onCancelQuestion: withThread((tid, id: string, kind) => {
             const raw = findQuestion(id);
@@ -494,16 +539,45 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onRemoveSkill: t => updateDraft(p => ({ ...p, skills: p.skills.filter(i => i.name !== t.name || i.path !== t.path) })),
           onRemoveInlineQuote: id => updateDraft(p => ({ ...p, inlineQuotes: p.inlineQuotes.filter(i => i.id !== id) })),
           onRemoveQuote: id => updateDraft(p => ({ ...p, quotes: p.quotes.filter(i => i.id !== id) })),
+          onClearAllQuotes: () => updateDraft(p => ({ ...p, quotes: [], inlineQuotes: [] })),
           onRemoveAttachment: id => updateDraft(p => ({ ...p, attachments: p.attachments.filter(i => i.id !== id) })),
           onAddAttachments: (next, notice) => {
             updateDraft(p => ({ ...p, attachments: [...p.attachments, ...next] }));
             if (notice) showNotice(notice);
           },
-          onQuoteMessage: ({ message, selectedText }) =>
-            updateDraft(p => ({ ...p, quotes: [...p.quotes, createQuoteCardFromMessage(message, selectedText, selectedThreadId)] })),
+          onQuoteMessage: aux.handleQuoteMessage,
           onClearGoalMode: () => updateDraft(p => ({ ...p, goalMode: false })),
+          onToggleGoalMode: () => updateDraft(p => ({ ...p, goalMode: !p.goalMode })),
           onClearScheduledAt: () => updateDraft(p => ({ ...p, scheduledAtMs: null })),
           onSetScheduledAt: scheduledAtMs => updateDraft(p => ({ ...p, scheduledAtMs })),
+          connected: sessionState.connected,
+          hasProject: Boolean(creating ? selectedProjectId : activeThreadMeta?.cwd),
+          slashItems: aux.slashItems,
+          loadingSkills: aux.loadingSkills,
+          gitBranch: aux.gitBranch,
+          fastMode: aux.fastMode,
+          onToggleFastMode: aux.onToggleFastMode,
+          promptOptimization: aux.promptOptimization,
+          onTriggerPromptOptimization: aux.onTriggerPromptOptimization,
+          onCancelPromptOptimization: aux.onCancelPromptOptimization,
+          onUndoPromptOptimization: aux.onUndoPromptOptimization,
+          onSavePromptOptimizationSettings: aux.onSavePromptOptimizationSettings,
+          contextWindowInfo: aux.contextWindowInfo,
+          composerMetrics: aux.composerMetrics,
+          quotaSummary: aux.quotaSummary,
+          onQuotaRefresh: aux.onQuotaRefresh,
+          sessionPermissionsSupported,
+          onCopyImageNotice: (message, isError) => showNotice(message, isError),
+          onOpenFileMention: (path, opts) => {
+            const targetId = opts?.projectId ? { scopeKey: `new:${opts.projectId}`, projectId: opts.projectId } : readerIdentity;
+            if (!targetId.scopeKey) return;
+            if (opts?.isDir) void reader.openFilesTab(targetId, { path });
+            else void reader.openFileTab(targetId, path);
+          },
+          onRetryMedia: () => {
+            if (selectedThreadId)
+              void conversation.selectAndLoadThread(selectedThreadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(() => {});
+          },
           models: modelState.list,
           selectedModelId: modelState.selectedId,
           onModelChange: selectedId => setModelState(prev => ({ ...prev, selectedId })),
@@ -526,7 +600,14 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           onProjectChange: setSelectedProjectId,
           instances: enabledInstances,
           selectedInstanceId: activeInstanceId,
-          onInstanceChange: setSelectedInstanceId,
+          onInstanceChange: nextInstanceId => {
+            const nextBackend = enabledInstances.find(item => item.id === nextInstanceId)?.backend ?? "codex";
+            setSelectedInstanceId(nextInstanceId);
+            // N-06：跨后端切换实例共用 $new 单草稿，保留正文/附件/引用，清理异构后端 Skill 与原实例专属目标/定时字段
+            if (creating && nextBackend !== activeBackend) {
+              updateDraft(prev => ({ ...prev, skills: [], goalMode: false, scheduledAtMs: null }));
+            }
+          },
           externalWriter: threadSlice?.externalWriter === true,
           pendingReceipts,
           onCheckPendingReceipt: r => void composer.pollPendingReceipt(OWNER, r.id, { threadId: selectedThreadId }),
@@ -578,32 +659,15 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
             const blobId = found?.toolCall?.deferredBlobId;
             if (blobId) return conversation.hydrateToolOutput(tid, { blobId, itemId, turnId: found.turnId ?? undefined });
           }),
-          emptyState:
-            !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId && transcriptItems.length === 0 ? (
-              <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
-                <StateBlock
-                  kind="error"
-                  density="compact"
-                  title="会话历史加载失败"
-                  description={threadLoadError.message}
-                  actions={
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      compact
-                      onClick={() => {
-                        setThreadLoadError(null);
-                        void conversation.selectAndLoadThread(selectedThreadId).catch(err => {
-                          setThreadLoadError({ threadId: selectedThreadId, message: err instanceof Error ? err.message : "加载会话失败" });
-                        });
-                      }}
-                    >
-                      重试
-                    </Button>
-                  }
-                />
-              </StateStage>
-            ) : undefined,
+          historyError:
+            !creating && selectedThreadId && threadLoadError?.threadId === selectedThreadId && transcriptItems.length === 0 ? threadLoadError.message : null,
+          onRetryHistory: () => {
+            if (!selectedThreadId) return;
+            setThreadLoadError(null);
+            void conversation.selectAndLoadThread(selectedThreadId, { backend: activeBackend, instanceId: activeInstanceId }).catch(err => {
+              setThreadLoadError({ threadId: selectedThreadId, message: err instanceof Error ? err.message : "加载会话失败" });
+            });
+          },
           retryingTurnErrorId: inlineOp.retryId,
           onOpenFileLink: (path, line) => activeScopeKey && void reader.openFileTab(readerIdentity, path, { line }),
           onOpenDiff: path => activeScopeKey && void reader.openDiffTab(readerIdentity, { path, section: "unstaged" }),
@@ -619,6 +683,19 @@ export function WorkspaceRootApp({ hostDeps = {}, className }: WorkspaceRootAppP
           isDesktopClient,
           isAndroidContainer,
           allowHtmlPreview: authState.capabilities.workspaceHtmlPreview !== false,
+          launcherCapabilities: {
+            hasTarget: Boolean(activeScopeKey),
+            canCreateSide: !creating && Boolean(selectedThreadId) && !authState.readOnly,
+            subagentsEnabled: !creating && Boolean(selectedThreadId),
+            taskScopeSupported: !creating && Boolean(selectedThreadId),
+            connected: sessionState.connected,
+          },
+          onQuoteFileCode: aux.handleQuoteReaderCode,
+          onQuoteDiffSelection: aux.handleQuoteReaderDiff,
+          onQuoteFileTarget: aux.handleQuoteReaderFileTarget,
+          onOpenExternalHtml: (_path, previewUrl) => {
+            if (previewUrl && typeof window !== "undefined") window.open(previewUrl, "_blank", "noopener,noreferrer");
+          },
           onRevokeHtmlPreviewLease: (leaseId, _url, reason) => void reader.revokeHtmlPreviewLease(leaseId, { keepalive: reason === "page-dispose" }),
           onCopyText: copyText,
           onLoadOpenInApps: async target => (await reader.loadOpenInTargets(readerIdentity, target.path)).targets,

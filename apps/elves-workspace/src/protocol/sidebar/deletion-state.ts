@@ -7,10 +7,11 @@ export const threadDeletions = new Map<any, any>(),
   threadDeletionChecks = new Set<any>(),
   threadDeletionPollTimers = new Map<any, any>();
 export const threadDeletionStorageKey = "elves-thread-deletions";
-// 从会话存储恢复删除会话的待核对记录；提交中的记录恢复为结果未知。
-export function restoreThreadDeletions(): any {
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取删除记录恢复校验纯函数供 sidebarStore 委托复用。
+export function parseRestoredThreadDeletionRecords(raw?: any): any {
+  const restored: any = [];
   try {
-    const records: any = JSON.parse(sessionStorage.getItem(threadDeletionStorageKey) || "[]");
+    const records: any = JSON.parse(raw || "[]");
     if (Array.isArray(records))
       for (const record of records) {
         if (
@@ -21,11 +22,20 @@ export function restoreThreadDeletions(): any {
           (record.state !== "deleted" && (typeof record.id !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id)))
         )
           continue;
-        threadDeletions.set(JSON.stringify([record.deviceId, record.threadId]), {
+        restored.push({
           ...record,
           state: record.state === "submitting" ? "unknown" : record.state,
         });
       }
+  } catch {}
+  return restored;
+}
+// 从会话存储恢复删除会话的待核对记录；提交中的记录恢复为结果未知。
+export function restoreThreadDeletions(): any {
+  try {
+    for (const record of parseRestoredThreadDeletionRecords(sessionStorage.getItem(threadDeletionStorageKey))) {
+      threadDeletions.set(JSON.stringify([record.deviceId, record.threadId]), record);
+    }
   } catch {}
 }
 export function threadDeletionKey(id?: any, deviceId: any = session?.device.id): any {

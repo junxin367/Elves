@@ -131,7 +131,7 @@ export function Segmented<T extends string = string>({
               "elves-focus-ring",
               "inline-flex items-center justify-center gap-[5px] border-0 bg-transparent py-0 font-medium leading-none whitespace-nowrap",
               "text-muted cursor-pointer select-none touch-manipulation",
-              "transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none",
+              "transition-[background-color,color,box-shadow] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
               size === "sm"
                 ? "h-[22px] rounded-[4px] px-2 text-[length:var(--menu-description-font-size,11px)]"
                 : "h-7 rounded-[6px] px-2.5 text-[length:var(--control-font-size-sm,12px)]",
@@ -140,7 +140,9 @@ export function Segmented<T extends string = string>({
               "disabled:opacity-45 disabled:cursor-not-allowed",
             )}
           >
-            {option.icon ? <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">{option.icon}</span> : null}
+            {option.icon ? (
+              <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{option.icon}</span>
+            ) : null}
             <span>{option.label}</span>
           </button>
         );

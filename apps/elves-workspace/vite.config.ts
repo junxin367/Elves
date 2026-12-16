@@ -244,6 +244,12 @@ export default defineConfig({
           groups: [
             { name: "vendor-react", test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/, priority: 30 },
             { name: "vendor-baseui", test: /[\\/]node_modules[\\/](?:@base-ui|@floating-ui)[\\/]/, priority: 20 },
+            { name: "workspace-media", test: /[\\/]workspace[\\/]media[\\/]/, priority: 18 },
+            {
+              name: "composer-dock",
+              test: /[\\/]workspace[\\/]conversation[\\/](?:ApprovalDock|QuestionDeck|ElicitationForm|QueueSection|ComposerAuxBars|ComposerFooterBar|composerFooterHelpers)/,
+              priority: 15,
+            },
             { name: "vendor-virtual", test: /[\\/]node_modules[\\/](?:@tanstack|zustand)[\\/]/, priority: 10 },
           ],
         },

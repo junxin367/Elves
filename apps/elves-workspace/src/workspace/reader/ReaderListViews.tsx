@@ -253,14 +253,14 @@ export function FilesTreeView({
         {/* 用户要求第一阶段补充手动刷新；两页只增加同一个刷新动作，不增加审阅或 Git 写操作。 */}
         {onRefresh ? (
           <Button variant="secondary" size="sm" iconOnly aria-label="刷新文件列表" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={16} />
           </Button>
         ) : null}
       </div>
 
       {/* 遵循 DESIGN.md 第 31.1 条与用户要求：使用常驻固定 28px 元信息栏替代反复显隐的 listStatus，
           搜索或切换目录时文件树顶边坐标 0px 跳动，且不再在搜索框与列表间插入“正在搜索项目文件…”。 */}
-      <div className="flex h-7 min-h-7 shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 text-[11px] text-muted">
+      <div className="flex h-7 min-h-7 shrink-0 items-center justify-between gap-2 border-b border-line bg-side/40 px-3 text-[0.78571rem] text-muted">
         <span className="min-w-0 truncate">{tab.sourceProjectId ? `项目 ${tab.sourceProjectId}` : "当前工作区"}</span>
         <span className="shrink-0 tabular-nums">{entries.length > 0 ? `${flatRows.length} 项可见` : tab.loadState === "loading" ? "读取中" : "0 项"}</span>
       </div>
@@ -347,7 +347,7 @@ export function FilesTreeView({
                         onPointerLeave={() => onItemHoverCancel?.()}
                         style={{ paddingLeft: `${paddingLeftPx}px` }}
                         className={cn(
-                          "elves-focus-ring flex h-8 w-full items-center gap-1.5 pr-3 text-left text-[13px] text-fg",
+                          "elves-focus-ring flex h-8 w-full items-center gap-1.5 pr-3 text-left text-[0.92857rem] text-fg",
                           "border-0 bg-transparent cursor-pointer transition-colors duration-150 hover:bg-hover",
                         )}
                       >
@@ -390,7 +390,7 @@ export function FilesTreeView({
                       onClick={() => (htmlCapable ? onOpenHtmlPreview(normalizedPath) : onOpenFile(normalizedPath))}
                       style={{ paddingLeft: `${paddingLeftPx + 18}px` }}
                       className={cn(
-                        "elves-focus-ring flex h-8 min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent pr-2 text-left text-[13px] text-fg",
+                        "elves-focus-ring flex h-8 min-w-0 flex-1 items-center gap-1.5 border-0 bg-transparent pr-2 text-left text-[0.92857rem] text-fg",
                         "cursor-pointer outline-none",
                       )}
                     >
@@ -405,7 +405,7 @@ export function FilesTreeView({
                           compact
                           aria-label={`查看源码：${node.name}`}
                           onClick={() => onOpenFile(normalizedPath)}
-                          className="h-6 min-h-6 min-w-0 px-1.5 text-[11px]"
+                          className="h-6 min-h-6 min-w-0 px-1.5"
                         >
                           源码
                         </Button>
@@ -415,7 +415,7 @@ export function FilesTreeView({
                           compact
                           aria-label={`沙盒预览：${node.name}`}
                           onClick={() => onOpenHtmlPreview(normalizedPath)}
-                          className="h-6 min-h-6 min-w-0 px-1.5 text-[11px]"
+                          className="h-6 min-h-6 min-w-0 px-1.5"
                         >
                           预览
                         </Button>
@@ -496,7 +496,7 @@ export function ChangesListView({
         />
         {onRefresh ? (
           <Button variant="secondary" size="sm" iconOnly aria-label="刷新变更列表" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={16} />
           </Button>
         ) : null}
       </div>
@@ -564,15 +564,15 @@ export function ChangesListView({
                       {/* 用户要求路径与分支清楚区分：路径和带图标、边框的分支标签使用独立元素，长文本分别省略。 */}
                       <span className="flex min-w-0 flex-1 items-center gap-1.5">
                         <Icon name={isRepoCollapsed ? "chevronRight" : "chevronDown"} size={14} className="text-muted" />
-                        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-fg">{repo.label}</span>
+                        <span className="min-w-0 flex-1 truncate text-[0.85714rem] font-semibold text-fg">{repo.label}</span>
                         {repo.branchLabel ? (
                           <Badge variant="info" size="sm" title={`Git 分支：${repo.branchLabel}`} className="shrink-0 border border-line">
-                            <Icon name="gitBranch" size={11} />
+                            <Icon name="gitBranch" size={13} />
                             <span className="max-w-[120px] truncate">{repo.branchLabel}</span>
                           </Badge>
                         ) : null}
                       </span>
-                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                      <span className="flex shrink-0 items-center gap-1.5 font-mono text-[0.78571rem] tabular-nums">
                         {repo.additions > 0 ? <span className="text-success-text">+{repo.additions}</span> : null}
                         {repo.deletions > 0 ? <span className="text-danger-text">-{repo.deletions}</span> : null}
                         <Badge variant="neutral" size="sm">
@@ -606,7 +606,7 @@ export function ChangesListView({
                               onClick={() => toggleSection(secKey)}
                               className={cn(
                                 "elves-focus-ring flex h-8 w-full items-center justify-between gap-2 border-0 bg-side/50 px-3 text-left",
-                                "text-[12px] font-semibold text-fg-secondary cursor-pointer hover:bg-hover",
+                                "text-[0.85714rem] font-semibold text-fg-secondary cursor-pointer hover:bg-hover",
                               )}
                             >
                               <span className="flex min-w-0 items-center gap-1.5">
@@ -659,8 +659,8 @@ export function ChangesListView({
                                     >
                                       <div className="flex min-w-0 flex-1 flex-col">
                                         <div className="flex min-w-0 items-center gap-1.5">
-                                          <FileIcon path={item.path} size={14} />
-                                          <span className="truncate text-[13px] font-medium text-fg">{displayWorkspaceName(fileName || item.path)}</span>
+                                          <FileIcon path={item.path} />
+                                          <span className="truncate text-[0.92857rem] font-medium text-fg">{displayWorkspaceName(fileName || item.path)}</span>
                                           {!repo.useRepoHeader && item.repository ? (
                                             <Badge variant="neutral" size="sm">
                                               {item.repository}
@@ -668,7 +668,7 @@ export function ChangesListView({
                                           ) : null}
                                         </div>
                                         {dirName || item.oldPath ? (
-                                          <span className="truncate text-[11px] text-muted">
+                                          <span className="truncate text-[0.78571rem] text-muted">
                                             {item.oldPath
                                               ? `${displayWorkspacePath(item.oldPath)} → ${displayWorkspacePath(item.path)}`
                                               : displayWorkspacePath(dirName)}
@@ -678,7 +678,7 @@ export function ChangesListView({
 
                                       <div className="flex shrink-0 items-center gap-2">
                                         {typeof item.additions === "number" || typeof item.deletions === "number" ? (
-                                          <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums">
+                                          <span className="inline-flex items-center gap-1 font-mono text-[0.78571rem] tabular-nums">
                                             {typeof item.additions === "number" && item.additions > 0 ? (
                                               <span className="text-success-text">+{item.additions}</span>
                                             ) : null}

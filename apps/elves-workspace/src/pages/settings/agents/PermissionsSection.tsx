@@ -65,7 +65,7 @@ function buildModeSelectOptions(backend: ExtensionBackend, supportedModes?: read
       value: opt.value,
       label: opt.label,
       description: opt.description,
-      icon: isDanger ? <Icon name="alertTriangle" size={14} className="text-danger-text" /> : <Icon name="shield" size={14} className="text-muted" />,
+      icon: isDanger ? <Icon name="alertTriangle" size="1em" className="text-danger-text" /> : <Icon name="shield" size="1em" className="text-muted" />,
     };
   });
   const normalizedVal =
@@ -413,12 +413,17 @@ function PermissionFieldsBody({
             menuWidth={340}
             disabled={!canWrite || record.result.supportedModes?.length === 0}
             renderValue={selected => (
-              <span
-                className={cn("inline-flex min-w-0 flex-1 items-center gap-1.5", selected?.value === "bypassPermissions" && "font-medium text-danger-text")}
-              >
-                {selected?.icon ? <span className="inline-flex shrink-0 items-center">{selected.icon}</span> : null}
-                <span className="truncate">{selected?.label || "请选择权限模式"}</span>
-              </span>
+              <>
+                <span
+                  className={cn("inline-flex min-w-0 flex-1 items-center gap-1.5", selected?.value === "bypassPermissions" && "font-medium text-danger-text")}
+                >
+                  {selected?.icon ? (
+                    <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{selected.icon}</span>
+                  ) : null}
+                  <span className="truncate">{selected?.label || "请选择权限模式"}</span>
+                </span>
+                <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
+              </>
             )}
             onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "permissionMode", val)}
           />
@@ -480,52 +485,54 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
   const reloadDisabled = isReading || isWriting || !ctrl.selectedId || !currentInstance || Boolean(currentInstance.error) || !currentInstance.installed;
 
   return (
-    <div className="flex flex-col gap-4" data-testid="settings-section-permissions">
-      <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-muted">
+    <div className="flex flex-col" data-testid="settings-section-permissions">
+      <p className="mt-1 mb-3.5 text-[0.85714rem] leading-[1.5] text-fg-secondary max-[760px]:mb-2.5">
         修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。
       </p>
 
-      <SettingsCard>
-        <div className="px-4 py-3">
-          <InstanceSelectField
-            id="permission-instance"
-            label="会话实例"
-            layout="path-middle"
-            instances={ctrl.instances}
-            value={ctrl.selectedId}
-            filePath={currentRecord?.result.path}
-            allowUninstalled={false}
-            allowUnavailable={false}
-            ariaLabel="权限设置的会话实例"
-            disabled={ctrl.instances.length === 0 || isWriting}
-            onValueChange={nextId => {
-              ctrl.setSelectedId(nextId);
-              void ctrl.loadForInstance(nextId);
-            }}
-          />
-        </div>
+      <div className="flex flex-col gap-3.5">
+        <SettingsCard>
+          <div className="px-4 py-3 max-[760px]:p-3">
+            <InstanceSelectField
+              id="permission-instance"
+              label="会话实例"
+              layout="path-middle"
+              instances={ctrl.instances}
+              value={ctrl.selectedId}
+              filePath={currentRecord?.result.path}
+              allowUninstalled={false}
+              allowUnavailable={false}
+              ariaLabel="权限设置的会话实例"
+              disabled={ctrl.instances.length === 0 || isWriting}
+              onValueChange={nextId => {
+                ctrl.setSelectedId(nextId);
+                void ctrl.loadForInstance(nextId);
+              }}
+            />
+          </div>
 
-        {isInitialReading ? (
-          <PermissionsSkeletonRows backend={currentInstance?.backend} />
-        ) : currentRecord ? (
-          <PermissionFieldsBody record={currentRecord} canWrite={canWrite} onUpdateField={updateDraftField} />
-        ) : null}
-      </SettingsCard>
+          {isInitialReading ? (
+            <PermissionsSkeletonRows backend={currentInstance?.backend} />
+          ) : currentRecord ? (
+            <PermissionFieldsBody record={currentRecord} canWrite={canWrite} onUpdateField={updateDraftField} />
+          ) : null}
+        </SettingsCard>
 
-      {/* 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」并启用锁宽 Loading。 */}
-      <SettingsPageFooter
-        status={statusText}
-        statusTone={currentRecord?.needsRead || ctrl.readErrors[ctrl.selectedId] ? "warning" : "muted"}
-        onReload={() => {
-          if (hasChanges) ctrl.setReloadConfirmOpen(true);
-          else void ctrl.loadForInstance(ctrl.selectedId, true);
-        }}
-        reloading={isReading && Boolean(currentRecord)}
-        reloadDisabled={reloadDisabled}
-        onSave={() => void ctrl.handleSave()}
-        saving={isWriting}
-        saveDisabled={!canWrite || !hasChanges}
-      />
+        {/* 用户要求全部设置页操作栏统一移至卡片外部底部、采用“左状态 + 右按钮”同行底栏，保存按钮统一文案为「保存」并启用锁宽 Loading。 */}
+        <SettingsPageFooter
+          status={statusText}
+          statusTone={currentRecord?.needsRead || ctrl.readErrors[ctrl.selectedId] ? "warning" : "muted"}
+          onReload={() => {
+            if (hasChanges) ctrl.setReloadConfirmOpen(true);
+            else void ctrl.loadForInstance(ctrl.selectedId, true);
+          }}
+          reloading={isReading && Boolean(currentRecord)}
+          reloadDisabled={reloadDisabled}
+          onSave={() => void ctrl.handleSave()}
+          saving={isWriting}
+          saveDisabled={!canWrite || !hasChanges}
+        />
+      </div>
 
       <ConfirmDialog
         open={ctrl.reloadConfirmOpen}

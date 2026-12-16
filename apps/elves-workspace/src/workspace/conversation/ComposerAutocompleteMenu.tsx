@@ -1,5 +1,6 @@
-import { Badge, Icon, cn } from "@elves/ui";
-import { useEffect, useMemo } from "react";
+import { FileIcon, Icon, PROMPT_OPTIMIZATION_EMOJI, cn } from "@elves/ui";
+import { type ReactNode, useEffect, useMemo } from "react";
+import { getAutocompleteOptionId } from "./composerFileMentions";
 import {
   type ActiveTriggerQuery,
   type SlashAutocompleteItem,
@@ -7,7 +8,6 @@ import {
   filterFileMentionCandidates,
   filterSlashAutocompleteItems,
 } from "./composerModel";
-import { getAutocompleteOptionId } from "./composerFileMentions";
 
 export { getAutocompleteOptionId };
 
@@ -23,6 +23,8 @@ export interface ComposerAutocompleteMenuProps {
   readonly onDismissEscape?: () => void;
   readonly loadingFiles?: boolean;
   readonly loadingSkills?: boolean;
+  /** 是否已选择工作区项目（供 `@` 补全空态区分未选项目与无匹配） */
+  readonly hasProject?: boolean;
   readonly className?: string;
 }
 
@@ -62,18 +64,56 @@ export function buildFlattenedAutocompleteEntries(
   return { skills: [], commands: [], files, flat };
 }
 
+function renderSlashCommandLeadingIcon(item: SlashAutocompleteItem): ReactNode {
+  const key = `${item.id} ${item.name} ${item.displayName ?? ""}`.toLowerCase();
+  if (key.includes("optimize") || key.includes("优化")) {
+    return (
+      <span aria-hidden="true" className="prompt-optimize-emoji inline-grid h-4 w-4 shrink-0 place-items-center text-[1.07143rem] leading-none">
+        {PROMPT_OPTIMIZATION_EMOJI}
+      </span>
+    );
+  }
+  // 对齐 6072e9be6 shared-ui.css:422：命令补全菜单前置图标按所属文字 1em 缩放。
+  if (key.includes("compact") || key.includes("压缩")) {
+    return <Icon name="compactContext" size="1em" className="slash-command-icon shrink-0 text-fg" />;
+  }
+  if (key.includes("goal") || key.includes("目标")) {
+    return <Icon name="target" size="1em" className="slash-command-icon shrink-0 text-fg" />;
+  }
+  return <Icon name="terminal" size="1em" className="slash-command-icon shrink-0 text-fg" />;
+}
+
+function formatSlashCommandLabel(item: SlashAutocompleteItem): string {
+  const raw = (item.displayName || item.name || "").replace(/^\/+/, "");
+  const lower = raw.toLowerCase();
+  if (lower === "compact") return "压缩";
+  if (lower === "goal") return "目标";
+  if (lower === "optimize" || lower === "prompt-optimization") return "提示词优化";
+  return raw;
+}
+
+function gitStatusBadgeClass(status: string): string {
+  if (status === "A" || status === "?" || status === "U") {
+    return "text-[color:var(--green-text,var(--green))] bg-[color-mix(in_srgb,var(--green)_10%,var(--bg))]";
+  }
+  if (status === "M" || status === "R") {
+    return "text-[color:var(--skill-text,var(--skill))] bg-[color-mix(in_srgb,var(--skill)_10%,var(--bg))]";
+  }
+  if (status === "D") {
+    return "text-danger-text bg-[color-mix(in_srgb,var(--danger)_10%,var(--bg))]";
+  }
+  return "text-muted bg-[color-mix(in_srgb,var(--text)_7%,transparent)]";
+}
+
 /**
- * `/` 斜杠命令/Skill 与 `@` 工作区文件补全浮层（ComposerAutocompleteMenu，修复 W-30 & W-33）：
- * - W-33：外层容器采用 `overflow-y-auto`（移除阻断滚动的 `overflow-hidden`），极端低视口下外层可作为兜底滚动容器，
- *   同时保持 Skill 内层滚动区与底部命令组 `shrink-0` 永不压缩裁切完整露出；
+ * `/` 斜杠命令/Skill 与 `@` 工作区文件补全浮层（C-07 + C-08 + 修复 W-30 & W-33）：
+ * - 外层采用 `bottom-[calc(100%+10px)] left-0 w-[min(380px,100%)] max-h-[min(480px,80vh)] bg-control`；
+ * - W-33：外层容器采用 `overflow-y-auto`（严禁 `overflow-hidden`），极端低视口下外层可兜底滚动，同时保持 Skill 滚动区与底部命令组 `shrink-0` 完整露出；
  * - W-30：为 `role="listbox"` 绑定 `id={menuId}`，为每个 `role="option"` 分配稳定 `id`，与编辑器 `aria-activedescendant` 同步；
- * - 用户要求在已有文字或文件内容后面输入 `/` 时同样显示 Skill，并对齐 Codex App 支持多词空格、连写与 CamelHumps 匹配及组内按匹配分排序；
- * - 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标；用户要求 Slash 菜单保持编辑器焦点，不能点击菜单按钮时抢走光标（所有选项 `onMouseDown={e => e.preventDefault()}`）；
- * - 用户要求 Skill 缓存优先且静默更新：有可用缓存（含后台静默刷新）时绝不进入 loading 阶段，仅首次完全无可用缓存且冷加载真正在途时展示轻量读取提示；
- * - 用户要求在 `/` 菜单提供提示词优化（服务未开启时以禁用态展示），点击只移除 `/` 查询文本，保留其余提示词、Skill 和附件；
- * - 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开；
- * - 用户要求（2026-12-08）将 Codex App 风格无底框行内 Skill 标签统一到 Codex / Claude / Antigravity 全部实例；
- * - 用户要求减少 `@` 候选菜单非必要默认 hover `title`，文件名与路径已完整展示，仅保留 `aria-label`。
+ * - C-07：`/` 弹层去除分组标题、去除 Skill 图标与 `/` 前缀、改双行纵向（名称 + 单行截断描述）；底栏透明背景 + 顶分隔线 + 无 `/` 前缀 3 项内置命令（`压缩` / `目标` / `提示词优化 ✨️`）；
+ * - C-08：`@` 弹层改双行纵向 + `FileIcon` / `folderClosed` + 单字母彩色 Git 状态徽章（`M`/`A`/`?`/`U`/`R`/`D`）；`@` 候选区禁止 hover `title`，保留完整 `aria-label`；
+ * - 用户要求 Slash 菜单保持编辑器焦点，不能点击菜单按钮时抢走光标（所有选项 `onMouseDown={e => e.preventDefault()}`）；
+ * - 用户要求 Skill 缓存优先且静默更新：有可用缓存时绝不进入 loading 阶段，仅冷加载且无候选时展示轻量读取提示。
  */
 export function ComposerAutocompleteMenu({
   menuId = "composer-autocomplete-menu",
@@ -86,6 +126,7 @@ export function ComposerAutocompleteMenu({
   onSelectFileMention,
   loadingFiles = false,
   loadingSkills = false,
+  hasProject = true,
   className,
 }: ComposerAutocompleteMenuProps) {
   const { skills, commands, files, flat } = useMemo(
@@ -103,7 +144,6 @@ export function ComposerAutocompleteMenu({
   if (!activeQuery) return null;
 
   const isSlash = activeQuery.trigger === "/";
-  // 缓存优先：有可用候选（含后台静默刷新）时绝不显示 loading 占位，仅冷加载且无候选时提示
   const showColdSkillLoading = isSlash && loadingSkills && skills.length === 0 && commands.length === 0;
 
   return (
@@ -114,25 +154,25 @@ export function ComposerAutocompleteMenu({
       data-role="composer-autocomplete-menu"
       data-trigger={activeQuery.trigger}
       className={cn(
-        "absolute right-2 bottom-full left-2 z-[40] mb-1.5 flex max-h-[280px] flex-col overflow-y-auto rounded-[12px] border border-line bg-bg text-fg shadow-lg",
+        "composer-popover absolute bottom-[calc(100%+10px)] left-0 z-[40] flex max-h-[min(480px,80vh)] w-[min(380px,100%)] flex-col overflow-x-hidden overflow-y-auto overscroll-contain rounded-[12px] border border-line bg-control p-1 text-fg shadow-lg",
+        isSlash ? "skill-menu" : "file-mention-menu",
         className,
       )}
     >
       {isSlash ? (
         <>
           {showColdSkillLoading ? (
-            <div className="px-3 py-3 text-[length:var(--control-font-size-sm,12px)] text-muted">正在读取技能列表…</div>
+            <div className="px-2.5 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">正在读取 Skill…</div>
           ) : skills.length === 0 && commands.length === 0 ? (
-            <div className="px-3 py-3 text-[length:var(--control-font-size-sm,12px)] text-muted">未找到匹配的技能或命令</div>
+            <div className="px-2.5 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">没有匹配的可用 Skill</div>
           ) : (
             <>
-              {/* Skill 列表独立滚动区，单行省略描述 */}
               {skills.length > 0 ? (
-                <div data-role="autocomplete-skills-list" className="min-h-0 flex-1 overflow-y-auto p-1">
-                  <div className="px-2 py-1 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-none">技能</div>
+                <div data-role="autocomplete-skills-list" className="skill-options min-h-0 flex-1 overflow-y-auto overscroll-contain">
                   {skills.map((item, idx) => {
                     const selected = idx === activeIndex;
                     const optionId = getAutocompleteOptionId(menuId, `skill:${item.id}`);
+                    const label = (item.displayName || item.name).replace(/^\/+/, "");
                     return (
                       <button
                         key={item.id}
@@ -141,19 +181,21 @@ export function ComposerAutocompleteMenu({
                         role="option"
                         aria-selected={selected}
                         disabled={item.disabled}
+                        title={item.description || label}
                         onMouseEnter={() => onActiveIndexChange(idx)}
                         onMouseDown={event => event.preventDefault()}
                         onClick={() => onSelectSlashItem(item, activeQuery)}
                         className={cn(
-                          "elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)]",
-                          selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/60",
+                          "skill-option elves-focus-ring flex w-full min-w-0 cursor-pointer flex-col items-start gap-0.5 rounded-[8px] border-0 px-2.5 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
+                          selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/70",
                           item.disabled && "cursor-not-allowed opacity-45",
                         )}
                       >
-                        <Icon name="sparkles" size={13} className="shrink-0 text-accent-text" />
-                        <span className="shrink-0 font-medium">/{item.displayName || item.name}</span>
+                        <strong className="menu-item-name block max-w-full truncate font-medium text-fg">{label}</strong>
                         {item.description ? (
-                          <span className="min-w-0 flex-1 truncate text-[length:var(--menu-description-font-size,11px)] text-muted">{item.description}</span>
+                          <span className="menu-description block max-w-full truncate text-[length:var(--menu-description-font-size,11px)] text-muted">
+                            {item.description}
+                          </span>
                         ) : null}
                       </button>
                     );
@@ -161,14 +203,18 @@ export function ComposerAutocompleteMenu({
                 </div>
               ) : null}
 
-              {/* 用户要求：底部内置命令组绝不收缩（shrink-0），始终完整露出 */}
+              {/* 用户要求：底部内置命令组绝不收缩（shrink-0），透明底色 + 顶分隔线完整露出 */}
               {commands.length > 0 ? (
-                <div data-role="autocomplete-commands-group" className="shrink-0 border-t border-line bg-side/45 p-1">
-                  <div className="px-2 py-1 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-none">命令</div>
+                <div
+                  data-role="autocomplete-commands-group"
+                  className={cn("skill-menu-footer shrink-0 overflow-visible bg-transparent", skills.length > 0 && "mt-1 border-t border-menu-divider pt-1")}
+                >
                   {commands.map((item, cmdIdx) => {
                     const flatIdx = skills.length + cmdIdx;
                     const selected = flatIdx === activeIndex;
                     const optionId = getAutocompleteOptionId(menuId, `cmd:${item.id}`);
+                    const label = formatSlashCommandLabel(item);
+                    const desc = item.disabledReason || item.description;
                     return (
                       <button
                         key={item.id}
@@ -181,16 +227,16 @@ export function ComposerAutocompleteMenu({
                         onMouseDown={event => event.preventDefault()}
                         onClick={() => onSelectSlashItem(item, activeQuery)}
                         className={cn(
-                          "elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)]",
-                          selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/60",
+                          "slash-command-option elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.4]",
+                          selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/70",
                           item.disabled && "cursor-not-allowed opacity-45",
                         )}
                       >
-                        <Icon name="terminal" size={13} className="shrink-0 text-muted" />
-                        <span className="shrink-0 font-medium">/{item.displayName || item.name}</span>
-                        {item.description || item.disabledReason ? (
-                          <span className="min-w-0 flex-1 truncate text-[length:var(--menu-description-font-size,11px)] text-muted">
-                            {item.disabledReason || item.description}
+                        {renderSlashCommandLeadingIcon(item)}
+                        <span className="menu-item-name shrink-0 font-medium text-fg">{label}</span>
+                        {desc ? (
+                          <span className="menu-description min-w-0 flex-1 truncate text-[length:var(--menu-description-font-size,11px)] text-muted">
+                            {desc}
                           </span>
                         ) : null}
                       </button>
@@ -202,17 +248,21 @@ export function ComposerAutocompleteMenu({
           )}
         </>
       ) : (
-        <div data-role="autocomplete-files-list" className="min-h-0 flex-1 overflow-y-auto p-1">
+        <div data-role="autocomplete-files-list" className="file-mention-options min-h-0 flex-1 overflow-y-auto overscroll-contain">
           {loadingFiles ? (
-            <div className="px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">正在搜索工作区文件…</div>
+            <div className="px-2.5 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">正在搜索工作区文件…</div>
           ) : files.length === 0 ? (
-            <div className="px-3 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">未找到匹配的工作区文件</div>
+            <div className="px-2.5 py-2.5 text-[length:var(--control-font-size-sm,12px)] text-muted">
+              {hasProject ? "没有匹配的工作区文件或目录" : "请先选择项目文件夹，再使用 @ 引用工作区文件"}
+            </div>
           ) : (
             files.map((file, idx) => {
               const selected = idx === activeIndex;
               const baseName = file.path.split("/").at(-1) || file.path;
               const entryKey = `file:${file.projectId ?? ""}:${file.path}`;
               const optionId = getAutocompleteOptionId(menuId, entryKey);
+              const gitStatus = (file.changeStatus || (file.modified ? "M" : "")).trim().toUpperCase().slice(0, 1);
+
               return (
                 <button
                   key={`${file.projectId ?? ""}:${file.path}`}
@@ -225,17 +275,30 @@ export function ComposerAutocompleteMenu({
                   onMouseDown={event => event.preventDefault()}
                   onClick={() => onSelectFileMention(file, activeQuery)}
                   className={cn(
-                    "elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)]",
-                    selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/60",
+                    "file-mention-option elves-focus-ring flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.35]",
+                    selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/70",
                   )}
                 >
-                  <Icon name={file.isDir ? "folder" : "file"} size={13} className="shrink-0 text-info" />
-                  <span className="shrink-0 font-medium">{file.isDir ? `${baseName}/` : baseName}</span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[length:var(--menu-description-font-size,11px)] text-muted">{file.path}</span>
-                  {file.modified ? (
-                    <Badge variant="warning" size="sm">
-                      已修改
-                    </Badge>
+                  {/* 对齐 6072e9be6 shared-ui.css:422：文件补全菜单目录/文件图标按文字 1em 缩放。 */}
+                  {file.isDir ? (
+                    <Icon name="folderClosed" size="1em" className="shrink-0 text-muted" />
+                  ) : (
+                    <FileIcon path={file.path} tab size="1em" className="shrink-0" />
+                  )}
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <strong className="menu-item-name block max-w-full truncate font-medium text-fg">{file.isDir ? `${baseName}/` : baseName}</strong>
+                    <span className="menu-description block max-w-full truncate font-mono text-[0.78em] text-muted">{file.path}</span>
+                  </span>
+                  {gitStatus ? (
+                    <span
+                      data-status={gitStatus}
+                      className={cn(
+                        "file-mention-git-badge inline-flex min-w-[1.6em] shrink-0 items-center justify-center rounded-[4px] px-[5px] py-[1px] font-mono text-[0.71429rem] font-semibold leading-[1.3]",
+                        gitStatusBadgeClass(gitStatus),
+                      )}
+                    >
+                      {gitStatus}
+                    </span>
                   ) : null}
                 </button>
               );

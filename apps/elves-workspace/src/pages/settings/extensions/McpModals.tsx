@@ -231,7 +231,7 @@ function McpKeyValueTable({
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
         <span className={cn("font-medium text-fg", FS_SM)}>{label}</span>
-        <Button variant="secondary" size="sm" leadingIcon={<Icon name="plus" size={13} />} disabled={disabled} onClick={onAdd}>
+        <Button variant="secondary" size="sm" leadingIcon={<Icon name="plus" size="1em" />} disabled={disabled} onClick={onAdd}>
           {addLabel}
         </Button>
       </div>
@@ -273,10 +273,10 @@ function McpKeyValueTable({
                 aria-label={row.visible ? "隐藏值" : "显示值"}
                 onClick={() => onToggleVis(row.uid)}
               >
-                <Icon name={row.visible ? "eyeOff" : "eye"} size={14} />
+                <Icon name={row.visible ? "eyeOff" : "eye"} size={16} />
               </Button>
               <Button variant="ghost" size="sm" iconOnly disabled={disabled} aria-label="移除此行" onClick={() => onRemove(row.uid)}>
-                <Icon name="trash" size={14} />
+                <Icon name="trash" size={16} />
               </Button>
             </div>
           ))}
@@ -989,7 +989,7 @@ export function McpPreviewModal({ open, server, instances, canSync, fetchPreview
           <Button
             variant="secondary"
             size="md"
-            leadingIcon={<Icon name="copy" size={14} />}
+            leadingIcon={<Icon name="copy" size="1em" />}
             disabled={loading || Boolean(loadError) || !snippet}
             onClick={() => void onCopy(snippet)}
           >

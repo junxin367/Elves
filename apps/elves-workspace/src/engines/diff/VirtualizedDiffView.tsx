@@ -171,9 +171,10 @@ export function VirtualizedDiffView({
     content.replaceChildren(hostEl);
     diffsHostRef.current = hostEl;
 
+    // 12,000 行大 Diff 虚拟化预算（F6 / 6.2）：上下预渲染边界收紧至 500px（约 44 行），兼顾 60fps 滚动流畅与极低挂载行开销
     const virtualizer = new Virtualizer({
       overscrollSize: 500,
-      intersectionObserverMargin: 1000,
+      intersectionObserverMargin: 500,
       resizeDebugging: false,
     });
     virtualizer.setup(scroller, content);
@@ -305,7 +306,7 @@ export function VirtualizedDiffView({
         data-quote-diff-section={section || undefined}
         data-quote-diff-repo={repository || undefined}
         data-quote-source-thread-id={sourceThreadId || undefined}
-        className={`flex min-h-[120px] items-center justify-center rounded-[var(--radius-control,8px)] border border-line bg-bg px-4 py-6 text-[13px] text-muted ${className}`}
+        className={`flex min-h-[120px] items-center justify-center rounded-[var(--radius-control,8px)] border border-line bg-bg px-4 py-6 text-[0.92857rem] text-muted ${className}`}
       >
         没有可显示的文本差异。
       </div>

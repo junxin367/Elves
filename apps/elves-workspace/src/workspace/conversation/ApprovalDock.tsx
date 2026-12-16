@@ -9,12 +9,14 @@ import {
   type ApprovalDecision,
   type ApprovalDockMode,
   type ApprovalRequestItem,
+  type DockDeckEntry,
   type ElicitationRequestItem,
   type ElicitationSubmissionPayload,
   type QuestionRequestItem,
   resolveActiveDockLayer,
+  resolveQuestionFieldPrompt,
 } from "./approvalElicitationModel";
-import { ElicitationFormCard } from "./ElicitationFormCard";
+import { DockMultiRequestStrip, ElicitationFormCard } from "./ElicitationFormCard";
 import { QuestionDeckCard, type QuestionSubmissionPayload } from "./QuestionDeckCard";
 import { formatReasoningEffortLabel } from "./conversationModel";
 
@@ -24,10 +26,12 @@ export interface ApprovalDockProps {
   readonly approvals: readonly ApprovalRequestItem[];
   readonly questions: readonly QuestionRequestItem[];
   readonly elicitations?: readonly ElicitationRequestItem[];
+  readonly requestOrder?: readonly string[];
   readonly mode: ApprovalDockMode;
   readonly onModeChange: (nextMode: ApprovalDockMode) => void;
   readonly onApproveDecision?: (requestId: string, decision: ApprovalDecision) => void;
   readonly onSubmitQuestion?: (payload: QuestionSubmissionPayload) => void;
+  readonly onSkipQuestion?: (requestId: string) => void;
   readonly onCancelQuestion?: (requestId: string, kind: "cancel" | "deny") => void;
   readonly onSubmitElicitation?: (payload: ElicitationSubmissionPayload) => void;
   /** 允许调用方在测试或移动端容器内显式覆写窄屏判定（默认监听 <= 760px） */
@@ -120,7 +124,8 @@ function CollapsedDockCapsule({
           </Badge>
         ) : null}
         <span className="text-[length:var(--menu-description-font-size,11px)] font-medium text-accent-text">展开</span>
-        <Icon name="chevronDown" size={14} className="rotate-180 text-muted" />
+        {/* 对齐 6072e9be6 conversation.css:1555：收起态展开胶囊箭头固定 13px。 */}
+        <Icon name="chevronDown" size={13} className="rotate-180 text-muted" />
       </span>
     </button>
   );
@@ -177,9 +182,9 @@ function ApprovalActionFooter({
 
         <MobileScreen open={mobileSheetOpen} onClose={() => setMobileSheetOpen(false)} title={kindLabel} subtitle={approval.title} ariaLabel="审批操作面板">
           <div className="flex flex-col gap-3 p-4">
-            {approval.description ? <p className="m-0 text-[13px] leading-[1.5] text-fg-secondary select-text">{approval.description}</p> : null}
+            {approval.description ? <p className="m-0 text-[0.92857rem] leading-[1.5] text-fg-secondary select-text">{approval.description}</p> : null}
             {approval.command ? (
-              <pre className="m-0 max-h-48 overflow-auto rounded-[8px] border border-line bg-side p-3 font-mono text-[12px] text-fg select-text">
+              <pre className="m-0 max-h-48 overflow-auto rounded-[8px] border border-line bg-side p-3 font-mono text-[length:var(--code-font-size,12px)] text-fg select-text">
                 <code>{approval.command}</code>
               </pre>
             ) : null}
@@ -242,32 +247,48 @@ function ApprovalActionFooter({
   }
 
   return (
-    <div data-role="approval-desktop-actions" className="flex items-center justify-end gap-2">
-      <Button variant="secondary" size="sm" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")}>
-        拒绝
-      </Button>
-      <div data-role="approval-split-button" className="inline-flex items-stretch">
-        <Button
-          variant="primary"
-          size="sm"
-          disabled={locked}
-          loading={approval.status === "submitting"}
-          onClick={() => onDecision?.(approval.id, "allow_once")}
-          className="rounded-r-none border-r border-r-white/20"
-        >
-          允许一次
+    <div data-role="approval-desktop-actions" className="flex items-center justify-between gap-2">
+      {/* 用户要求（D-Conv ⑦ & 6072e9be6:approvals.js）：恢复 PC 审批卡独立 … 更多菜单按钮，同时保留右侧拒绝与 Split Button 审批 */}
+      <PopoverMenu
+        items={splitMenuItems}
+        side="top"
+        align="start"
+        menuLabel="更多审批操作"
+        trigger={
+          <Button variant="secondary" size="sm" iconOnly data-role="approval-more-button" disabled={locked} aria-label="更多审批操作">
+            <Icon name="moreHorizontal" size={16} />
+          </Button>
+        }
+      />
+
+      <div className="flex items-center gap-2">
+        <Button variant="secondary" size="sm" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")}>
+          拒绝
         </Button>
-        <PopoverMenu
-          items={splitMenuItems}
-          side="top"
-          align="end"
-          menuLabel="更多审批选项"
-          trigger={
-            <Button variant="primary" size="sm" iconOnly disabled={locked} aria-label="展开更多审批选项" className="rounded-l-none border-l-0">
-              <Icon name="chevronDown" size={13} />
-            </Button>
-          }
-        />
+        <div data-role="approval-split-button" className="inline-flex items-stretch">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={locked}
+            loading={approval.status === "submitting"}
+            onClick={() => onDecision?.(approval.id, "allow_once")}
+            className="rounded-r-none border-r border-r-white/20"
+          >
+            允许一次
+          </Button>
+          <PopoverMenu
+            items={splitMenuItems}
+            side="top"
+            align="end"
+            menuLabel="更多审批选项"
+            trigger={
+              <Button variant="primary" size="sm" iconOnly disabled={locked} aria-label="展开更多审批选项" className="rounded-l-none border-l-0">
+                {/* 对齐 6072e9be6 conversation.css:1564：PC 审批拆分主按钮下拉箭头固定 14px。 */}
+                <Icon name="chevronDown" size={14} />
+              </Button>
+            }
+          />
+        </div>
       </div>
     </div>
   );
@@ -275,6 +296,9 @@ function ApprovalActionFooter({
 
 function ApprovalActionCard({
   approval,
+  deckEntries,
+  activeDeckIndex,
+  onSelectDeckRequest,
   totalApprovalCount,
   onCollapse,
   onDecision,
@@ -282,6 +306,9 @@ function ApprovalActionCard({
   readOnly,
 }: {
   readonly approval: ApprovalRequestItem;
+  readonly deckEntries: readonly DockDeckEntry[];
+  readonly activeDeckIndex: number;
+  readonly onSelectDeckRequest: (requestId: string) => void;
   readonly totalApprovalCount: number;
   readonly onCollapse: () => void;
   readonly onDecision?: (requestId: string, decision: ApprovalDecision) => void;
@@ -326,6 +353,8 @@ function ApprovalActionCard({
   //   修改意见对应原生 “Tell Claude what to change”；
   // - 网页可关闭原版终端回退菜单（只取消、不回退，确认回退只能在终端操作，关闭前二次确认避免打断终端选择）。
   const isPlanApproval = approval.kind === "plan";
+  const detailText = approval.planMarkdown || approval.description || approval.reason || "";
+  const hasMultiDeck = deckEntries.length > 1;
   const kindLabel =
     approval.kind === "command"
       ? "终端命令审批"
@@ -343,9 +372,18 @@ function ApprovalActionCard({
       data-dock-layer="approval"
       data-approval-kind={approval.kind}
       aria-label={kindLabel}
-      className="approval-card flex w-full min-w-0 flex-col gap-2 overflow-hidden rounded-[12px] border border-line bg-composer p-3 text-fg"
+      className="approval-card flex w-full min-w-0 flex-col gap-2.5 overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side p-3.5 text-fg"
     >
-      <div className="flex items-start justify-between gap-2">
+      {hasMultiDeck ? (
+        <DockMultiRequestStrip
+          deckEntries={deckEntries}
+          activeDeckIndex={activeDeckIndex}
+          onSelectDeckRequest={onSelectDeckRequest}
+          className="-mx-3.5 -mt-3.5"
+        />
+      ) : null}
+
+      <div className="approval-deck-top-row flex items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-1.5 select-none [-webkit-user-select:none]">
             <Badge variant={approval.riskLevel === "high" ? "danger" : "warning"} size="sm" dot>
@@ -356,24 +394,24 @@ function ApprovalActionCard({
                 较高风险
               </Badge>
             ) : null}
-            {totalApprovalCount > 1 ? (
+            {!hasMultiDeck && totalApprovalCount > 1 ? (
               <Badge variant="neutral" size="sm">
                 共 {totalApprovalCount} 项待审批
               </Badge>
             ) : null}
           </div>
-          {/* T-D6：审批卡片标题、说明与命令摘要正文保持可选复制（select-text），仅折叠/操作入口禁选 */}
-          <strong className="text-[length:var(--control-font-size-md,13px)] font-semibold leading-[1.4] text-fg select-text">{approval.title}</strong>
-          {approval.description ? (
+          {/* T-D6 & 6072e9be6：审批标题 0.92857rem font-medium、说明 0.78571rem font-normal，正文与命令摘要保持可选复制（select-text） */}
+          <strong className="approval-title text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
+          {detailText ? (
             isPlanApproval ? (
               <div
                 data-role="approval-plan-markdown"
-                className="approval-plan-body max-h-[min(240px,26dvh)] overflow-y-auto rounded-[8px] border border-line bg-side px-2.5 py-2 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg select-text"
+                className="approval-plan-body max-h-[min(240px,26dvh)] overflow-y-auto rounded-[10px] border border-line bg-bg px-2.5 py-2 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg select-text"
               >
-                <MarkdownView text={approval.description} />
+                <MarkdownView text={detailText} />
               </div>
             ) : (
-              <p className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted select-text">{approval.description}</p>
+              <p className="approval-reason m-0 text-[0.78571rem] font-normal leading-[1.45] text-muted select-text">{detailText}</p>
             )
           ) : null}
         </div>
@@ -389,7 +427,7 @@ function ApprovalActionCard({
       </div>
 
       {approval.command ? (
-        <div className="approval-command-preview flex flex-col gap-1 rounded-[8px] border border-line bg-side px-2.5 py-2">
+        <div className="approval-command-preview flex flex-col gap-1 rounded-[10px] border border-line bg-code px-3 py-2">
           <pre
             className={cn(
               "approval-command-code m-0 overflow-x-auto font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg select-text",
@@ -412,7 +450,7 @@ function ApprovalActionCard({
       ) : null}
 
       {approval.parameters && approval.parameters.length > 0 ? (
-        <details className="approval-tool-details rounded-[8px] border border-line bg-side px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
+        <details className="approval-tool-details rounded-[10px] border border-line bg-code px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
           {/* T-D6：仅折叠标题 <summary> 禁选，展开的参数名称与取值正文保持 select-text 可复制 */}
           <summary className="cursor-pointer select-none [-webkit-user-select:none] font-medium text-fg-secondary">查看工具参数</summary>
           <div data-role="approval-tool-params" className="mt-1.5 flex flex-col gap-1.5 select-text">
@@ -457,10 +495,12 @@ export function ApprovalDock({
   approvals,
   questions,
   elicitations = [],
+  requestOrder,
   mode,
   onModeChange,
   onApproveDecision,
   onSubmitQuestion,
+  onSkipQuestion,
   onCancelQuestion,
   onSubmitElicitation,
   isMobileViewport,
@@ -469,13 +509,12 @@ export function ApprovalDock({
 }: ApprovalDockProps) {
   const reducedMotion = useThemeStore(state => state.reducedMotion);
   const isMobile = useIsMobileViewport(isMobileViewport);
-  const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
-  const [selectedElicitationId, setSelectedElicitationId] = useState<string | null>(null);
+  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
   const [questionProgressMap, setQuestionProgressMap] = useState<Readonly<Record<string, { answered: number; total: number }>>>({});
 
   const resolved = useMemo(
-    () => resolveActiveDockLayer(approvals, questions, selectedQuestionId, null, elicitations, selectedElicitationId),
-    [approvals, questions, selectedQuestionId, elicitations, selectedElicitationId],
+    () => resolveActiveDockLayer(approvals, questions, null, null, elicitations, null, { selectedRequestId, requestOrder }),
+    [approvals, questions, elicitations, selectedRequestId, requestOrder],
   );
 
   const activeQuestionId = resolved.activeQuestion?.id ?? null;
@@ -513,8 +552,8 @@ export function ApprovalDock({
   const questionCapsuleBadge =
     questionTotal > 1
       ? `已答 ${questionAnswered}/${questionTotal}`
-      : questions.length > 1
-        ? `项 ${activeQuestionIndex + 1}/${questions.length}`
+      : resolved.deck.length > 1
+        ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
         : questionTotal === 1
           ? `已答 ${questionAnswered}/1`
           : "待回答";
@@ -533,7 +572,7 @@ export function ApprovalDock({
           layer={resolved.layer}
           title={
             resolved.layer === "question"
-              ? resolved.activeQuestion?.questions[0]?.prompt || resolved.activeQuestion?.title || "需要你回答"
+              ? resolveQuestionFieldPrompt(resolved.activeQuestion?.questions[0]) || resolved.activeQuestion?.title || "需要你回答"
               : resolved.layer === "elicitation"
                 ? resolved.activeElicitation?.title || "工具请求补充信息"
                 : resolved.activeApproval?.title || "等待审批确认"
@@ -542,11 +581,11 @@ export function ApprovalDock({
             resolved.layer === "question"
               ? questionCapsuleBadge
               : resolved.layer === "elicitation"
-                ? elicitations.length > 1
-                  ? `项 ${activeElicitationIndex + 1}/${elicitations.length}`
+                ? resolved.deck.length > 1
+                  ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
                   : "待填写"
-                : approvals.length > 1
-                  ? `${approvals.length} 项待审批`
+                : resolved.deck.length > 1
+                  ? `${resolved.activeIndex + 1}/${resolved.deck.length}`
                   : "待审批"
           }
           backgroundApprovalCount={resolved.backgroundApprovalCount}
@@ -557,10 +596,14 @@ export function ApprovalDock({
           questionRequest={resolved.activeQuestion}
           allQuestions={questions}
           activeRequestIndex={activeQuestionIndex}
-          onSelectRequest={setSelectedQuestionId}
+          onSelectRequest={setSelectedRequestId}
+          deckEntries={resolved.deck}
+          activeDeckIndex={resolved.activeIndex}
+          onSelectDeckRequest={setSelectedRequestId}
           backgroundApprovalCount={resolved.backgroundApprovalCount}
           onCollapse={() => onModeChange("manual-collapse")}
           onSubmit={onSubmitQuestion}
+          onSkip={onSkipQuestion}
           onCancel={onCancelQuestion}
           onProgressChange={handleQuestionProgressChange}
           isMobile={isMobile}
@@ -572,7 +615,10 @@ export function ApprovalDock({
           request={resolved.activeElicitation}
           allRequests={elicitations}
           activeRequestIndex={activeElicitationIndex}
-          onSelectRequest={setSelectedElicitationId}
+          onSelectRequest={setSelectedRequestId}
+          deckEntries={resolved.deck}
+          activeDeckIndex={resolved.activeIndex}
+          onSelectDeckRequest={setSelectedRequestId}
           backgroundApprovalCount={resolved.backgroundApprovalCount}
           onCollapse={() => onModeChange("manual-collapse")}
           onSubmit={onSubmitElicitation}
@@ -582,6 +628,9 @@ export function ApprovalDock({
       ) : resolved.layer === "approval" && resolved.activeApproval ? (
         <ApprovalActionCard
           approval={resolved.activeApproval}
+          deckEntries={resolved.deck}
+          activeDeckIndex={resolved.activeIndex}
+          onSelectDeckRequest={setSelectedRequestId}
           totalApprovalCount={approvals.length}
           onCollapse={() => onModeChange("manual-collapse")}
           onDecision={onApproveDecision}

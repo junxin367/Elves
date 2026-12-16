@@ -1,17 +1,20 @@
 // 写操作回执、活动态、审批/提问与已发送消息防消失守卫 Store
-// （单向投影桥接 pending.js + pending-state.js + receipt-registry.js + receipt-context.js + approval-state.js + sent-display.js）：
-// 1. 按 ownerKey（"main" 或 "side:<threadId>"）完全隔离多面板的 pending、activities、deferredErrors、approvals/questions 与 confirmedMessages；
-// 2. 守住 AGENTS.md 远程会话发送铁律：
-//    - 普通消息仅明确确认当前会话正在执行（排除自身启动占位与旧队列残留）时允许入队；
-//    - 发送中/引导中/仅确认入队/结果未知的消息严禁提前插正文；
-//    - 已确认展示的消息绝不因空队列、空快照或迟到快照消失，原生消息到达后按稳定身份接替去重；
-// 3. 更换授权或登出时经 resetForAuthChange(authEpoch) 彻底清空全部敏感态并拦截旧授权代次迟到写入。
+// 用户要求：对齐线上效果，协议规则以旧模块为准；本 Store 仅负责按 ownerKey 订阅、隔离与状态切片投影，
+// 所有发送路由、回执放弃门槛、审批分区与已发送消息对账/去重均直接委托 `apps/elves-workspace/src/protocol/` 原样迁移模块：
+// - `protocol/queue/sent-display.ts`（withSentMessageDisplays / confirmSendDisplay / sentMessageIdentities）
+// - `protocol/conversation/pending-state.ts`（acceptedSendItem）
+// - `protocol/composer/send-state.ts`（claudeGiveUpDelayMs / pendingFeedbackReady）
+// - `protocol/composer/session-send-rules.ts`（evaluateSendSubmissionPolicy）
+// - `protocol/approval-state.ts`（mcpToolApprovalPresentation / replaceApprovalRequests / requestsSnapshotIsVersioned）
 
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { mcpToolApprovalPresentation, replaceApprovalRequests, requestsSnapshotIsVersioned } from "../protocol/approval-state";
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "../protocol/composer/send-state";
 import { evaluateSendSubmissionPolicy } from "../protocol/composer/session-send-rules";
 import { acceptedSendItem } from "../protocol/conversation/pending-state";
+import { session as protocolSession, setSession as setProtocolSession } from "../protocol/core/state";
+import { confirmSendDisplay, sentMessageDisplays, sentMessageIdentities, withSentMessageDisplays } from "../protocol/queue/sent-display";
+import { privateInputScope } from "../protocol/session/capabilities";
 import {
   type MessageSendStatus,
   type SendDisposition,
@@ -264,27 +267,23 @@ export function normalizeReceiptOwnerKey(ownerKey: string | null | undefined): s
 
 /**
  * 判定待确认回执是否已达到允许人工「放弃等待」的条件：
- * 委托 `protocol/composer/send-state.ts::pendingFeedbackReady`（并兼容单测显式传入 `abandonableAfterMs` / `nowMs`）。
+ * 用户要求：协议规则以旧模块为准，无条件委托 `protocol/composer/send-state.ts::pendingFeedbackReady` 判定。
  */
 export function isPendingReceiptAbandonable(entry: PendingReceiptEntry | null | undefined, nowMs: number = Date.now()): boolean {
   if (!entry) return false;
-  const isUnknownOrBroken = entry.state === "unknown" || entry.invalid === true || entry.receiptMissing === true || entry.recoveryUnavailable === true;
-  if (!isUnknownOrBroken) return false;
-  if (entry.abandonableAfterMs === null) return false;
-  if (!Number.isFinite(entry.abandonableAfterMs) || entry.abandonableAfterMs < 0) return false;
-  if (entry.abandonableAfterMs === claudeGiveUpDelayMs && entry.createdAt && nowMs === Date.now()) {
-    return Boolean(
-      pendingFeedbackReady({
-        id: entry.receiptId ?? entry.clientMessageId,
-        action: entry.action ?? "send",
-        feedbackState: entry.state === "unknown" ? "unknown" : "",
-        feedbackSince: entry.createdAt,
-        invalid: entry.invalid,
-        receiptMissing: entry.receiptMissing,
-        recoveryUnavailable: entry.recoveryUnavailable,
-      }),
-    );
+  if (
+    !pendingFeedbackReady({
+      id: entry.receiptId ?? entry.clientMessageId,
+      action: entry.action ?? "send",
+      receiptState: entry.state,
+      invalid: entry.invalid,
+      receiptMissing: entry.receiptMissing,
+      recoveryUnavailable: entry.recoveryUnavailable,
+    })
+  ) {
+    return false;
   }
+  if (entry.abandonableAfterMs === null || !Number.isFinite(entry.abandonableAfterMs) || entry.abandonableAfterMs < 0) return false;
   return nowMs - entry.createdAt >= entry.abandonableAfterMs;
 }
 
@@ -408,7 +407,7 @@ export function classifyProtocolRequests(
   return { approvals, questions };
 }
 
-/* ---------- 已发送消息防消失守卫（AGENTS.md 远程会话发送与显示铁律） ---------- */
+/* ---------- 已发送消息防消失守卫（委托 protocol/queue/sent-display.ts 真源） ---------- */
 
 function toNormalizedIdSet(ids?: ReadonlyArray<string> | ReadonlySet<string> | null): Set<string> {
   const result = new Set<string>();
@@ -423,17 +422,11 @@ function toNormalizedIdSet(ids?: ReadonlyArray<string> | ReadonlySet<string> | n
 
 function collectTurnItemIdentities(item: ThreadTurnItem | null | undefined): string[] {
   if (!item || typeof item !== "object") return [];
-  const candidates = [
-    item.clientId,
-    item.clientUserMessageId,
-    item.serverClientUserMessageId,
-    item.clientMessageId,
-    item.serverUserMessageId,
-    item.nativeId,
-    item.id,
-  ];
-  const identities: string[] = [];
-  for (const value of candidates) {
+  // 协议规则以旧模块为准：以 `protocol/queue/sent-display.ts::sentMessageIdentities` 为基础，仅补齐 Store 契约别名字段。
+  const base = sentMessageIdentities(item) as string[];
+  const extra = [item.clientMessageId, item.serverUserMessageId, item.nativeId];
+  const identities = [...base];
+  for (const value of extra) {
     if (typeof value === "string" && value.trim() && !identities.includes(value.trim())) {
       identities.push(value.trim());
     }
@@ -467,75 +460,11 @@ function isConfirmedRecordAllowedInTranscript(record: ConfirmedMessageRecord): b
   return record.confirmed !== false;
 }
 
-function buildConfirmedDisplayItem(record: ConfirmedMessageRecord): ThreadTurnItem {
-  if (record.item) {
-    return {
-      ...record.item,
-      id: record.item.id || `remote-confirmed-input:${record.clientMessageId}`,
-      type: record.item.type || "userMessage",
-      clientId: record.item.clientId ?? record.clientMessageId,
-      clientMessageId: record.clientMessageId,
-      remotePendingInput: record.item.remotePendingInput ?? true,
-      remoteConfirmedInput: true,
-    };
-  }
-  const content =
-    Array.isArray(record.content) && record.content.length > 0
-      ? record.content
-      : typeof record.text === "string" && record.text.length > 0
-        ? [{ type: "text", text: record.text }]
-        : [];
-  return {
-    id: `remote-confirmed-input:${record.clientMessageId}`,
-    type: "userMessage",
-    clientId: record.clientMessageId,
-    clientMessageId: record.clientMessageId,
-    remotePendingInput: true,
-    remoteConfirmedInput: true,
-    remoteDirectSend: true,
-    ...(typeof record.text === "string" ? { text: record.text } : {}),
-    content,
-  };
-}
-
-function mergeNativeWithConfirmedFallback(nativeItem: ThreadTurnItem, fallbackItem: ThreadTurnItem | null): ThreadTurnItem {
-  if (!fallbackItem) {
-    return nativeItem.remoteConfirmedInput === true ? nativeItem : { ...nativeItem, remoteConfirmedInput: true };
-  }
-  const hasNativeContent = Array.isArray(nativeItem.content) && nativeItem.content.length > 0;
-  const hasFallbackContent = Array.isArray(fallbackItem.content) && fallbackItem.content.length > 0;
-  const hasNativeImages = Array.isArray(nativeItem.remoteImages) && nativeItem.remoteImages.length > 0;
-  const hasNativeVideos = Array.isArray(nativeItem.remoteVideos) && nativeItem.remoteVideos.length > 0;
-  const hasNativeFiles = Array.isArray(nativeItem.fileAttachments) && nativeItem.fileAttachments.length > 0;
-  const hasNativeQuotes = Array.isArray(nativeItem.quotedReferences) && nativeItem.quotedReferences.length > 0;
-
-  return {
-    ...nativeItem,
-    clientId: nativeItem.clientId ?? fallbackItem.clientId ?? fallbackItem.clientMessageId ?? null,
-    remotePendingInput: false,
-    remoteConfirmedInput: true,
-    ...(!hasNativeContent && hasFallbackContent ? { content: fallbackItem.content } : {}),
-    ...(!hasNativeImages && Array.isArray(fallbackItem.remoteImages) && fallbackItem.remoteImages.length > 0
-      ? { remoteImages: fallbackItem.remoteImages }
-      : {}),
-    ...(!hasNativeVideos && Array.isArray(fallbackItem.remoteVideos) && fallbackItem.remoteVideos.length > 0
-      ? { remoteVideos: fallbackItem.remoteVideos }
-      : {}),
-    ...(!hasNativeFiles && Array.isArray(fallbackItem.fileAttachments) && fallbackItem.fileAttachments.length > 0
-      ? { fileAttachments: fallbackItem.fileAttachments }
-      : {}),
-    ...(!hasNativeQuotes && Array.isArray(fallbackItem.quotedReferences) && fallbackItem.quotedReferences.length > 0
-      ? { quotedReferences: fallbackItem.quotedReferences, quotePromptText: fallbackItem.quotePromptText ?? "" }
-      : {}),
-  };
-}
-
 /**
- * 已发送消息防消失守卫（对齐 AGENTS.md 远程会话发送与显示约束及 sent-display.js::withSentMessageDisplays）：
- * 1. 发送中 / 引导中 / 仅确认入队 / 结果未知 / 失败的消息严禁提前插入正文（记入 rejectedUnconfirmedIds）；
- * 2. 已确认展示的消息绝不因空快照（incomingTurns = []）、空队列或迟到快照而消失；
- * 3. 原生 userMessage 到达后按稳定身份（clientMessageId / clientId / messageId / nativeId / id）接替已确认投影并去重；
- * 4. 仅 explicitRemovalIds（编辑回退、会话删除）或权威轮次顺序下自然滚出窗口且已被原生接替的旧轮允许移除。
+ * 已发送消息防消失守卫：
+ * 用户要求：对齐线上效果，协议规则以旧模块为准；Store 不自写对账、去重、顺序补插或 AGY-010 窗口退出规则，
+ * 全程委托 `protocol/queue/sent-display.ts::withSentMessageDisplays`（配合 `confirmSendDisplay` 与 `pending-state.ts::acceptedSendItem`）执行，
+ * 本函数仅负责显式删除前置过滤、临时隔离上下文切换与返回结果切片投影。
  */
 export function reconcileConfirmedMessages(
   confirmed: readonly ConfirmedMessageRecord[],
@@ -543,7 +472,6 @@ export function reconcileConfirmedMessages(
   options: ReconcileConfirmedMessagesOptions = {},
 ): ReconcileConfirmedMessagesResult {
   const removalSet = toNormalizedIdSet(options.explicitRemovalIds);
-  const knownTurnIdSet = options.knownTurnIds ? toNormalizedIdSet(options.knownTurnIds) : null;
   const removedIds: string[] = [];
   const rejectedUnconfirmedIds: string[] = [];
   const matchedClientMessageIds: string[] = [];
@@ -564,172 +492,143 @@ export function reconcileConfirmedMessages(
     eligibleConfirmed.push(record);
   }
 
-  const byIdentity = new Map<string, ConfirmedMessageRecord>();
-  for (const record of eligibleConfirmed) {
-    for (const id of collectConfirmedRecordIdentities(record)) {
-      byIdentity.set(id, record);
-    }
-  }
-
-  const windowIsKnown = Boolean(knownTurnIdSet && knownTurnIdSet.size > 0) && incomingTurns.some(turn => knownTurnIdSet?.has(turn.id));
-
-  // 先收集快照中全部真实原生 userMessage 的身份，用于消除同时存在的临时投影副本
-  const nativeIdentities = new Set<string>();
-  for (const turn of incomingTurns) {
-    for (const item of turn.items ?? []) {
-      if (item?.type === "userMessage" && !item.remotePendingInput && !item.remoteCompactionInput) {
-        for (const id of collectTurnItemIdentities(item)) nativeIdentities.add(id);
-      }
-    }
-  }
-
-  const sourceTurnIds = new Set<string>(incomingTurns.map(turn => turn.id));
-  const matchedRecords = new Set<ConfirmedMessageRecord>();
-
-  const displayedTurns: Array<{
-    readonly base: ThreadTurnRecord;
-    id: string;
-    status?: ThreadTurnRecord["status"];
-    items: ThreadTurnItem[];
-    mutated: boolean;
-  }> = [];
-
-  for (const turn of incomingTurns) {
+  // 先对 incomingTurns 执行显式删除过滤，并将 Store 别名字段（clientMessageId）映射为 sent-display 识别的 clientId。
+  const cleanedTurns: ThreadTurnRecord[] = incomingTurns.map(turn => {
     const rawItems = Array.isArray(turn.items) ? turn.items : [];
     const nextItems: ThreadTurnItem[] = [];
-    let turnMutated = false;
-
     for (const item of rawItems) {
       if (!item) continue;
       const itemIdentities = collectTurnItemIdentities(item);
       if (itemIdentities.some(id => removalSet.has(id))) {
-        turnMutated = true;
         if (item.id && !removedIds.includes(item.id)) removedIds.push(item.id);
         continue;
       }
-
-      // 拦截快照中残留的未确认发送占位（非压缩、非已确认）
-      if (item.remotePendingInput === true && !item.remoteConfirmedInput && !item.remoteCompactionInput) {
-        turnMutated = true;
-        continue;
+      if (item.type === "userMessage" && !item.clientId && typeof item.clientMessageId === "string" && item.clientMessageId.trim()) {
+        nextItems.push({ ...item, clientId: item.clientMessageId.trim() });
+      } else {
+        nextItems.push(item);
       }
-
-      // 若同一消息的真实原生正文已存在，丢弃快照中重复的临时投影副本
-      if (item.remotePendingInput === true && item.remoteConfirmedInput === true && itemIdentities.some(id => nativeIdentities.has(id))) {
-        turnMutated = true;
-        continue;
-      }
-
-      if (item.type === "userMessage" && !item.remoteCompactionInput) {
-        let matched: ConfirmedMessageRecord | undefined;
-        for (const id of itemIdentities) {
-          const hit = byIdentity.get(id);
-          if (hit) {
-            matched = hit;
-            break;
-          }
-        }
-        if (!matched) {
-          // 兜底委托 `protocol/conversation/pending-state.ts::acceptedSendItem` 做原生发送身份匹配。
-          for (const candidate of eligibleConfirmed) {
-            if (acceptedSendItem([item], candidate.clientMessageId)) {
-              matched = candidate;
-              break;
-            }
-          }
-        }
-        if (matched) {
-          // 同一已确认记录只能展示一次，防止重复副本
-          if (matchedRecords.has(matched)) {
-            turnMutated = true;
-            continue;
-          }
-          matchedRecords.add(matched);
-          matchedClientMessageIds.push(matched.clientMessageId);
-          if (!item.remotePendingInput) {
-            const fallbackItem = matched.item ?? null;
-            const merged = mergeNativeWithConfirmedFallback(item, fallbackItem);
-            if (!Object.is(merged, item)) turnMutated = true;
-            nextItems.push(merged);
-            continue;
-          }
-        }
-      }
-
-      nextItems.push(item);
     }
+    return { ...turn, items: nextItems };
+  });
 
-    displayedTurns.push({
-      base: turn,
-      id: turn.id,
-      status: turn.status,
-      items: nextItems,
-      mutated: turnMutated,
-    });
+  const targetThreadId = eligibleConfirmed.find(r => typeof r.threadId === "string" && r.threadId)?.threadId || "__receipt_store_reconcile__";
+  const knownTurnIds = options.knownTurnIds ? [...options.knownTurnIds] : undefined;
+
+  // 在同步隔离区内委托 `protocol/queue/sent-display.ts::withSentMessageDisplays`，结束后严格还原全局状态。
+  const savedDisplays = [...sentMessageDisplays.entries()];
+  const hadProtocolSession = Boolean(protocolSession);
+  const previousSession = protocolSession;
+  sentMessageDisplays.clear();
+  if (!hadProtocolSession) {
+    setProtocolSession({ device: { id: "__receipt_store_reconcile__" } });
   }
 
-  // 对尚未被原生正文接替（或因空快照/迟到快照缺席）的已确认记录执行防消失补回
-  const sortedConfirmed = [...eligibleConfirmed].sort(
-    (left, right) => (left.confirmationOrder ?? Number.MAX_SAFE_INTEGER) - (right.confirmationOrder ?? Number.MAX_SAFE_INTEGER),
-  );
+  let displayedTurns: ThreadTurnRecord[];
+  const trackedEntries: Array<{
+    readonly record: ConfirmedMessageRecord;
+    readonly entry: any;
+    readonly initialNativeMarker: unknown;
+  }> = [];
 
-  for (const record of sortedConfirmed) {
-    if (matchedRecords.has(record)) continue;
-
-    let targetTurn = record.turnId ? displayedTurns.find(turn => turn.id === record.turnId) : undefined;
-    // 对齐 sent-display.js:341 & 343：已结算旧视图记录或权威顺序下自然滚出窗口的旧轮不补插孤立提问
-    if (!targetTurn && record.settled === true) continue;
-    if (!targetTurn && record.nativeMatched === true && windowIsKnown && record.turnId && knownTurnIdSet?.has(record.turnId)) {
-      continue;
-    }
-
-    const displayItem = buildConfirmedDisplayItem(record);
-    if (!targetTurn) {
-      const syntheticTurnId = record.turnId || `remote-confirmed-turn:${record.clientMessageId}`;
-      const syntheticTurn: ThreadTurnRecord = {
-        id: syntheticTurnId,
-        status: "completed",
-        items: [displayItem],
+  try {
+    const scope = privateInputScope(protocolSession);
+    for (let idx = 0; idx < eligibleConfirmed.length; idx += 1) {
+      const record = eligibleConfirmed[idx]!;
+      const payload = {
+        threadId: targetThreadId,
+        clientUserMessageId: record.clientMessageId,
+        prompt: typeof record.text === "string" ? record.text : "",
       };
-      const entry = {
-        base: syntheticTurn,
-        id: syntheticTurnId,
-        status: syntheticTurn.status,
-        items: [displayItem],
-        mutated: true,
-      };
-      const nextIdx = record.nextTurnId ? displayedTurns.findIndex(turn => turn.id === record.nextTurnId) : -1;
-      const prevIdx = record.previousTurnId ? displayedTurns.findIndex(turn => turn.id === record.previousTurnId) : -1;
-      let insertAt =
-        nextIdx >= 0
-          ? nextIdx
-          : prevIdx >= 0
-            ? prevIdx + 1
-            : Math.min(typeof record.turnIndex === "number" && record.turnIndex >= 0 ? record.turnIndex : displayedTurns.length, displayedTurns.length);
-      if (nextIdx < 0) {
-        while (insertAt < displayedTurns.length && !sourceTurnIds.has(displayedTurns[insertAt]!.id)) {
-          insertAt += 1;
-        }
+      confirmSendDisplay(payload, {
+        ok: true,
+        deliveryState: "accepted",
+        threadId: targetThreadId,
+        turnId: record.turnId ?? null,
+        messageId: record.messageId ?? record.nativeId ?? null,
+      });
+      const displayKey = JSON.stringify([targetThreadId, record.clientMessageId]);
+      const entry = sentMessageDisplays.get(displayKey);
+      if (!entry) continue;
+      entry.scope = scope;
+      entry.confirmationOrder = typeof record.confirmationOrder === "number" ? record.confirmationOrder : idx + 1;
+      if (record.turnId !== undefined) entry.turnId = record.turnId;
+      if (record.messageId || record.nativeId) entry.messageId = record.messageId ?? record.nativeId;
+      if (record.previousTurnId !== undefined) entry.previousTurnId = record.previousTurnId;
+      if (record.nextTurnId !== undefined) entry.nextTurnId = record.nextTurnId;
+      if (record.nextItemId !== undefined) entry.nextItemId = record.nextItemId;
+      if (typeof record.turnIndex === "number" && record.turnIndex >= 0) entry.index = record.turnIndex;
+      if (typeof record.itemIndex === "number" && record.itemIndex >= 0) entry.itemIndex = record.itemIndex;
+      if (record.settled === true) entry.settled = true;
+      const initialNativeMarker = record.nativeMatched === true ? { id: record.nativeId || record.clientMessageId } : null;
+      if (initialNativeMarker) entry.nativeItem = initialNativeMarker;
+      if (record.item) {
+        entry.item = {
+          ...record.item,
+          id: record.item.id || `remote-confirmed-input:${record.clientMessageId}`,
+          type: record.item.type || "userMessage",
+          clientId: record.item.clientId ?? record.clientMessageId,
+          clientMessageId: record.clientMessageId,
+          remotePendingInput: record.item.remotePendingInput ?? true,
+          remoteConfirmedInput: true,
+        };
+      } else if (Array.isArray(record.content) && record.content.length > 0 && entry.item) {
+        entry.item = { ...entry.item, content: record.content };
       }
-      displayedTurns.splice(insertAt, 0, entry);
-      preservedClientMessageIds.push(record.clientMessageId);
-      continue;
+      trackedEntries.push({ record, entry, initialNativeMarker });
     }
 
-    const nextItemIdx = record.nextItemId ? targetTurn.items.findIndex(item => item.id === record.nextItemId) : -1;
-    const insertItemAt =
-      nextItemIdx >= 0
-        ? nextItemIdx
-        : Math.min(typeof record.itemIndex === "number" && record.itemIndex >= 0 ? record.itemIndex : targetTurn.items.length, targetTurn.items.length);
-    targetTurn.items.splice(insertItemAt, 0, displayItem);
-    targetTurn.mutated = true;
-    preservedClientMessageIds.push(record.clientMessageId);
-  }
+    displayedTurns = withSentMessageDisplays(cleanedTurns, targetThreadId, knownTurnIds ? { knownTurnIds } : {}) as ThreadTurnRecord[];
 
-  const finalTurns: ThreadTurnRecord[] = displayedTurns.map(entry => (entry.mutated ? { ...entry.base, items: entry.items } : entry.base));
+    const displayedItemSet = new Set<unknown>();
+    const displayedItems: ThreadTurnItem[] = [];
+    for (const turn of displayedTurns) {
+      for (const item of turn.items ?? []) {
+        displayedItemSet.add(item);
+        displayedItems.push(item);
+      }
+    }
+
+    for (const { record, entry, initialNativeMarker } of trackedEntries) {
+      const matchedByProtocol =
+        (entry.nativeItem && entry.nativeItem !== initialNativeMarker) || Boolean(acceptedSendItem(displayedItems, record.clientMessageId));
+      if (matchedByProtocol) {
+        matchedClientMessageIds.push(record.clientMessageId);
+      } else if (entry.item && displayedItemSet.has(entry.item)) {
+        preservedClientMessageIds.push(record.clientMessageId);
+      }
+    }
+
+    // Store 投影归一化：被原生正文接替的已确认项统一将 `remotePendingInput` 规范化为 `false`，满足 ThreadTurnItem 视图契约。
+    const nativeMatchedItems = new Set<unknown>();
+    for (const { entry, initialNativeMarker } of trackedEntries) {
+      if (entry.nativeItem && entry.nativeItem !== initialNativeMarker && entry.item) {
+        nativeMatchedItems.add(entry.item);
+      }
+    }
+    if (nativeMatchedItems.size > 0) {
+      displayedTurns = displayedTurns.map(turn => {
+        let changed = false;
+        const nextItems = (turn.items ?? []).map(item => {
+          if (nativeMatchedItems.has(item) && !item.remotePendingInput && item.remotePendingInput !== false) {
+            changed = true;
+            return { ...item, remotePendingInput: false };
+          }
+          return item;
+        });
+        return changed ? { ...turn, items: nextItems } : turn;
+      });
+    }
+  } finally {
+    sentMessageDisplays.clear();
+    for (const [k, v] of savedDisplays) sentMessageDisplays.set(k, v);
+    if (!hadProtocolSession) {
+      setProtocolSession(previousSession);
+    }
+  }
 
   return {
-    turns: finalTurns,
+    turns: displayedTurns,
     matchedClientMessageIds,
     preservedClientMessageIds,
     rejectedUnconfirmedIds,
@@ -777,6 +676,35 @@ function normalizeRequestVersion(epoch: unknown, revision: unknown): RequestPart
     return Object.freeze({ epoch: epoch as string, revision: revision as number });
   }
   return null;
+}
+
+/**
+ * 阻塞请求快照版本门控（与 `protocol/approval-state.ts::requestsSnapshotIsVersioned` 及 `protocol/conversation/live-ingest.ts:416-432` 同源）。
+ */
+function advanceBlockingRequestVersion(
+  base: ReceiptOwnerSlice,
+  epoch: unknown,
+  revision: unknown,
+): { readonly accepted: boolean; readonly nextVersion: RequestPartitionVersion | null; readonly nextRetired: readonly string[] } {
+  const incomingVersion = normalizeRequestVersion(epoch, revision);
+  if (!incomingVersion) {
+    return { accepted: true, nextVersion: base.blockingRequestsVersion, nextRetired: base.retiredRequestEpochs };
+  }
+  if (base.retiredRequestEpochs.includes(incomingVersion.epoch)) {
+    return { accepted: false, nextVersion: base.blockingRequestsVersion, nextRetired: base.retiredRequestEpochs };
+  }
+  if (
+    base.blockingRequestsVersion &&
+    base.blockingRequestsVersion.epoch === incomingVersion.epoch &&
+    incomingVersion.revision < base.blockingRequestsVersion.revision
+  ) {
+    return { accepted: false, nextVersion: base.blockingRequestsVersion, nextRetired: base.retiredRequestEpochs };
+  }
+  const nextRetired =
+    base.blockingRequestsVersion && base.blockingRequestsVersion.epoch !== incomingVersion.epoch
+      ? [...base.retiredRequestEpochs, base.blockingRequestsVersion.epoch]
+      : base.retiredRequestEpochs;
+  return { accepted: true, nextVersion: incomingVersion, nextRetired };
 }
 
 /**
@@ -987,33 +915,15 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
         if (!ownerKey || !input || isStaleAuthEpoch(input.authEpoch)) return false;
 
         const base = getOrCreateOwner(ownerKey);
-        const incomingVersion = normalizeRequestVersion(input.requestsEpoch, input.requestsRevision);
-        let nextVersion = base.blockingRequestsVersion;
-        let nextRetired = base.retiredRequestEpochs;
-
-        if (incomingVersion) {
-          if (base.retiredRequestEpochs.includes(incomingVersion.epoch)) {
-            return false;
-          }
-          if (
-            base.blockingRequestsVersion &&
-            base.blockingRequestsVersion.epoch === incomingVersion.epoch &&
-            incomingVersion.revision < base.blockingRequestsVersion.revision
-          ) {
-            return false;
-          }
-          if (base.blockingRequestsVersion && base.blockingRequestsVersion.epoch !== incomingVersion.epoch) {
-            nextRetired = [...base.retiredRequestEpochs, base.blockingRequestsVersion.epoch];
-          }
-          nextVersion = incomingVersion;
-        }
+        const versionCheck = advanceBlockingRequestVersion(base, input.requestsEpoch, input.requestsRevision);
+        if (!versionCheck.accepted) return false;
 
         commitOwner(ownerKey, {
           ...base,
           approvals: input.approvals ? [...input.approvals] : base.approvals,
           questions: input.questions ? [...input.questions] : base.questions,
-          blockingRequestsVersion: nextVersion,
-          retiredRequestEpochs: nextRetired,
+          blockingRequestsVersion: versionCheck.nextVersion,
+          retiredRequestEpochs: versionCheck.nextRetired,
         });
         return true;
       },
@@ -1024,25 +934,14 @@ export function createReceiptStore(options: ReceiptStoreOptions = {}): ReceiptSt
 
         const base = getOrCreateOwner(ownerKey);
         const partition = ingestOptions.partition ?? "all";
-        const incomingVersion = normalizeRequestVersion(ingestOptions.requestsEpoch, ingestOptions.requestsRevision);
         let nextVersion = base.blockingRequestsVersion;
         let nextRetired = base.retiredRequestEpochs;
 
-        if (partition !== "async" && incomingVersion) {
-          if (base.retiredRequestEpochs.includes(incomingVersion.epoch)) {
-            return false;
-          }
-          if (
-            base.blockingRequestsVersion &&
-            base.blockingRequestsVersion.epoch === incomingVersion.epoch &&
-            incomingVersion.revision < base.blockingRequestsVersion.revision
-          ) {
-            return false;
-          }
-          if (base.blockingRequestsVersion && base.blockingRequestsVersion.epoch !== incomingVersion.epoch) {
-            nextRetired = [...base.retiredRequestEpochs, base.blockingRequestsVersion.epoch];
-          }
-          nextVersion = incomingVersion;
+        if (partition !== "async") {
+          const versionCheck = advanceBlockingRequestVersion(base, ingestOptions.requestsEpoch, ingestOptions.requestsRevision);
+          if (!versionCheck.accepted) return false;
+          nextVersion = versionCheck.nextVersion;
+          nextRetired = versionCheck.nextRetired;
         }
 
         // 直接委托原样迁移真源 `protocol/approval-state.ts::replaceApprovalRequests` 按 blocking / async / all 分区替换，互不抹除另一分区请求。

@@ -1,5 +1,5 @@
-import { ActionInput, ActionInputButton, Badge, Button, Icon, Input, Segmented, type SegmentedOption } from "@elves/ui";
-import { type ReactNode, useState } from "react";
+import { ActionInput, ActionInputButton, Badge, Button, Icon, Input, cn } from "@elves/ui";
+import { type KeyboardEvent, type ReactNode, useRef, useState } from "react";
 import { SecretActionInput } from "./SecretActionInput";
 import {
   type FrpConfig,
@@ -20,7 +20,7 @@ import {
   patchFrpConfigWithAutoOrigin,
   validateFixedTunnelName,
 } from "./remoteAccessModel";
-import { REMOTE_CARD_SURFACE_CLASS, REMOTE_FIELD_ERROR_CLASS, REMOTE_FIELD_HINT_CLASS, REMOTE_FIELD_LABEL_CLASS } from "./remoteAccessStyles";
+import { REMOTE_FIELD_ERROR_CLASS, REMOTE_FIELD_HINT_CLASS, REMOTE_FIELD_LABEL_CLASS, REMOTE_SECTION_CLASS } from "./remoteAccessStyles";
 
 export interface PrimaryFeedbackState {
   text: string;
@@ -62,34 +62,87 @@ export interface PrimaryTunnelCardProps {
   secondarySlot?: ReactNode;
 }
 
-// 用户要求：公网入口主链路面包屑固定按 frp / zrok 顺序展示（frp 在前、zrok 在后）；
-// 需与键盘 Home/End 导航、面板 DOM 顺序及产品规范保持一致。遵循产品规范：查看表单不改变运行中主链路。
-const PRIMARY_SEGMENTED_OPTIONS: ReadonlyArray<SegmentedOption<PrimaryProvider>> = [
-  {
-    value: "frp",
-    label: (
-      <span className="inline-flex items-center gap-1.5">
-        <span>frp</span>
-        <Badge variant="warning" size="sm">
-          ⚡️推荐
-        </Badge>
-      </span>
-    ),
-    title: "查看或编辑 FRP 主链路配置",
-  },
-  {
-    value: "zrok",
-    label: (
-      <span className="inline-flex items-center gap-1.5">
-        <span>zrok</span>
-        <Badge variant="success" size="sm">
-          免费
-        </Badge>
-      </span>
-    ),
-    title: "查看或编辑 zrok 主链路配置",
-  },
+// 用户要求：公网入口主链路切换器恢复线上基线的下划线 Tab + `/` 分隔符（不采用 Segmented 胶囊框），
+// 固定按 frp / zrok 顺序展示（frp 在前、zrok 在后），支持 ArrowLeft / ArrowRight / Home / End 键盘导航；查看表单不改变运行中主链路。
+const PRIMARY_PROVIDER_TABS: ReadonlyArray<{
+  value: PrimaryProvider;
+  label: string;
+  tag: string;
+  tagTone: "recommend" | "free";
+  title: string;
+}> = [
+  { value: "frp", label: "frp", tag: "⚡️推荐", tagTone: "recommend", title: "查看或编辑 FRP 主链路配置" },
+  { value: "zrok", label: "zrok", tag: "免费", tagTone: "free", title: "查看或编辑 zrok 主链路配置" },
 ];
+
+const NO_SPINNER_NUMBER_CLASS = "[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none";
+
+function PrimaryProviderTabs({ value, disabled, onChange }: { value: PrimaryProvider; disabled: boolean; onChange: (next: PrimaryProvider) => void }) {
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (disabled) return;
+    let nextIndex = -1;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % PRIMARY_PROVIDER_TABS.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + PRIMARY_PROVIDER_TABS.length) % PRIMARY_PROVIDER_TABS.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = PRIMARY_PROVIDER_TABS.length - 1;
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    const target = PRIMARY_PROVIDER_TABS[nextIndex];
+    if (!target) return;
+    onChange(target.value);
+    buttonRefs.current[nextIndex]?.focus();
+  };
+
+  return (
+    <div role="tablist" aria-label="主链路配置" className="inline-flex items-center gap-3">
+      {PRIMARY_PROVIDER_TABS.map((tab, index) => {
+        const selected = tab.value === value;
+        return (
+          <span key={tab.value} className="inline-flex items-center gap-3">
+            {index > 0 ? (
+              <span aria-hidden="true" className="text-[0.82rem] text-muted select-none">
+                /
+              </span>
+            ) : null}
+            <button
+              ref={el => {
+                buttonRefs.current[index] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`remote-primary-panel-${tab.value}`}
+              tabIndex={selected ? 0 : -1}
+              disabled={disabled}
+              title={tab.title}
+              onClick={() => onChange(tab.value)}
+              onKeyDown={event => handleKeyDown(event, index)}
+              className={cn(
+                "elves-focus-ring inline-flex items-center gap-[5px] rounded-none border-0 border-b-2 bg-transparent px-[1px] pt-1 pb-1.5 text-[length:var(--control-font-size-md,13px)] leading-none cursor-pointer select-none",
+                "transition-[color,border-color] duration-150 motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-45",
+                selected ? "border-b-accent-solid font-semibold text-fg" : "border-b-transparent font-normal text-muted hover:enabled:text-fg",
+              )}
+            >
+              <span>{tab.label}</span>
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-full border px-1.5 py-0.5 text-[0.68rem] font-semibold leading-[1.2] whitespace-nowrap",
+                  tab.tagTone === "recommend"
+                    ? "border-[rgba(217,119,6,0.32)] bg-[rgba(217,119,6,0.12)] text-[#d97706]"
+                    : "border-[color-mix(in_srgb,var(--green)_35%,transparent)] bg-[color-mix(in_srgb,var(--green)_12%,transparent)] text-success-text",
+                )}
+              >
+                {tab.tag}
+              </span>
+            </button>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
 
 interface FrpTunnelPanelProps {
   frpConfig: FrpConfig;
@@ -127,8 +180,9 @@ function FrpTunnelPanel({
   const frpOriginInvalid = Boolean(activeOriginForValidation.trim() && !computedOrigin);
 
   return (
-    <div role="tabpanel" id="remote-primary-panel-frp" aria-label="FRP 主链路配置" className="mt-4 flex flex-col gap-4">
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_80px_80px]">
+    <div role="tabpanel" id="remote-primary-panel-frp" aria-label="FRP 主链路配置" className="mt-3.5 flex flex-col gap-3.5">
+      {/* 用户要求：FRP 第一行 PC 按 服务器地址 / Token / 服务端口(80px) / 公网映射端口(80px) 4 列排布并隐藏端口上下箭头；<=900px 手机端使用 2 列网格。 */}
+      <div className="grid grid-cols-[minmax(180px,1fr)_minmax(180px,1fr)_80px_80px] gap-x-3 gap-y-3.5 max-[900px]:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-1.5">
           <label htmlFor="remote-frp-server" className={REMOTE_FIELD_LABEL_CLASS}>
             服务器地址
@@ -179,6 +233,7 @@ function FrpTunnelPanel({
             inputMode="numeric"
             min={1}
             max={65535}
+            className={NO_SPINNER_NUMBER_CLASS}
             value={frpConfig.serverPort ? String(frpConfig.serverPort) : ""}
             disabled={primaryPending}
             onChange={event => {
@@ -198,6 +253,7 @@ function FrpTunnelPanel({
             inputMode="numeric"
             min={1}
             max={65535}
+            className={NO_SPINNER_NUMBER_CLASS}
             value={frpConfig.remotePort ? String(frpConfig.remotePort) : ""}
             disabled={primaryPending}
             onChange={event => {
@@ -238,7 +294,7 @@ function FrpTunnelPanel({
           }}
           actions={
             <ActionInputButton label="复制固定公网地址" disabled={primaryPending || !computedOrigin} onClick={() => onCopyText(computedOrigin, "primary")}>
-              <Icon name="copy" size={15} />
+              <Icon name="copy" size={16} />
             </ActionInputButton>
           }
         />
@@ -317,16 +373,16 @@ function ZrokTunnelPanel({
               href="https://api-v2.zrok.io/"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-[12px] text-accent-text no-underline hover:underline"
+              className="inline-flex items-center gap-1 text-[0.85714rem] text-accent-text no-underline hover:underline"
             >
-              <Icon name="externalLink" size={13} />
+              <Icon name="externalLink" size="1em" />
               <span>访问官网</span>
             </a>
           </div>
 
           {zrokDownloading ? (
             <div className="flex min-w-[180px] max-w-[260px] flex-1 items-center justify-end gap-2">
-              <span className="shrink-0 text-[12px] text-muted tabular-nums">
+              <span className="shrink-0 text-[0.85714rem] text-muted tabular-nums">
                 {zrok?.downloadTotalBytes ? `下载程序 ${zrokDownloadPercent}%` : "正在下载程序"}
               </span>
               <div
@@ -350,13 +406,13 @@ function ZrokTunnelPanel({
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 sm:flex-nowrap">
+        <div className="flex items-center gap-2.5 max-[760px]:flex-wrap">
           <Input
             id="remote-zrok-account"
             type="text"
             spellCheck={false}
             autoComplete="off"
-            className={isToken ? "min-w-[180px] flex-[1_1_58%]" : "min-w-[180px] flex-1"}
+            className={isToken ? "min-w-[180px] flex-[1_1_58%] max-[760px]:basis-full" : "min-w-[180px] flex-1 max-[760px]:basis-full"}
             value={zrokValue}
             disabled={busy || zrokTransitioning}
             placeholder={zrok?.bound ? "已绑定；也可输入邮箱重新注册" : "输入 zrok token 或邮箱"}
@@ -372,7 +428,7 @@ function ZrokTunnelPanel({
               maxLength={63}
               aria-label="固定公网名称"
               placeholder="固定公网名称"
-              className="min-w-[140px] flex-[1_1_42%]"
+              className="min-w-[140px] flex-[1_1_42%] max-[760px]:basis-full"
               value={fixedNameValue}
               invalid={Boolean(fixedNameError)}
               disabled={busy || zrokTransitioning}
@@ -411,16 +467,16 @@ function ZrokTunnelPanel({
         <label htmlFor="remote-zrok-url" className={REMOTE_FIELD_LABEL_CLASS}>
           固定公网地址
         </label>
-        <div className="flex flex-wrap items-center gap-2.5 sm:flex-nowrap">
+        <div className="flex items-center gap-2.5 max-[760px]:flex-wrap">
           <ActionInput
             id="remote-zrok-url"
             readOnly
-            className="min-w-[180px] flex-1"
+            className="min-w-[180px] flex-1 max-[760px]:basis-full"
             value={zrokPublicUrl}
             placeholder={zrokTransitioning ? "正在准备 zrok 固定公网地址…" : "绑定并启动后显示固定公网地址"}
             actions={
               <ActionInputButton label="复制固定公网地址" disabled={!zrokPublicUrl} onClick={() => onCopyText(zrokPublicUrl, "status")}>
-                <Icon name="copy" size={15} />
+                <Icon name="copy" size={16} />
               </ActionInputButton>
             }
           />
@@ -517,9 +573,10 @@ function PrimaryRouteFooter({
           : "text-muted";
 
   return (
-    <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4 md:flex-row md:items-center md:justify-between">
+    /* 对齐线上基线 .remote-primary-actions：直接位于固定公网地址下方，不加多余顶部分割线；<=900px 竖排且按钮组右对齐。 */
+    <div className="mt-4 flex items-center justify-between gap-4 max-[900px]:flex-col max-[900px]:items-stretch max-[900px]:gap-2.5">
       {frpDownloading ? (
-        <div className="grid max-w-[360px] flex-1 grid-cols-[minmax(0,1fr)_auto] gap-x-2 gap-y-1 text-[12px] text-muted tabular-nums">
+        <div className="grid max-w-[360px] flex-1 grid-cols-[minmax(0,1fr)_auto] gap-x-2 gap-y-1 text-[0.76rem] text-muted tabular-nums">
           <span className="truncate">{`下载 frp${frpDownloadPercent !== null ? ` ${frpDownloadPercent}%` : "…"}`}</span>
           <span>
             {frpDownloadTotal > 0
@@ -547,7 +604,7 @@ function PrimaryRouteFooter({
           </div>
         </div>
       ) : (
-        <p role="status" aria-live="polite" aria-atomic="true" className={`m-0 min-w-0 flex-1 break-words text-[12px] leading-[1.6] ${feedbackTextClass}`}>
+        <p role="status" aria-live="polite" aria-atomic="true" className={`m-0 min-w-0 flex-1 break-words text-[0.76rem] leading-[1.6] ${feedbackTextClass}`}>
           {activeFeedback?.text ?? defaultPrimaryHint}
         </p>
       )}
@@ -557,7 +614,7 @@ function PrimaryRouteFooter({
           <Button
             variant="secondary"
             size="md"
-            leadingIcon={<Icon name="folder" size={14} />}
+            leadingIcon={<Icon name="folderClosed" size="1em" />}
             loading={openingDirectory}
             disabled={openingDirectory}
             onClick={onOpenFrpDirectory}
@@ -642,23 +699,20 @@ export function PrimaryTunnelCard({
   const localTokenChanged = frpToken.trim() !== String(loadedFrpToken ?? "").trim();
   const frpConfigChanged = editingPrimary === "frp" && (primary?.frp?.configMatchesActive === false || localFrpChanged || localTokenChanged);
 
+  const frpBadgeVariant = activeBadge.variant === "neutral" ? "warning" : activeBadge.variant;
+
   return (
-    <section aria-labelledby="remote-primary-heading" data-workspace-surface="card" className={REMOTE_CARD_SURFACE_CLASS}>
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-          <div className="flex flex-wrap items-center gap-3">
-            <h2 id="remote-primary-heading" className="m-0 text-[16px] font-semibold leading-[1.35] text-fg">
+    <section aria-labelledby="remote-primary-heading" className={REMOTE_SECTION_CLASS}>
+      {/* 对齐线上基线 .remote-panel-head：<=760px 竖排，保证主链路副文案全宽展开不被挤成窄条。 */}
+      <div className="mb-3.5 flex items-start justify-between gap-4 max-[760px]:flex-col">
+        <div className="flex w-full min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-baseline gap-3">
+            <h2 id="remote-primary-heading" className="m-0 text-[1rem] font-semibold leading-[1.35] text-fg">
               公网入口
             </h2>
-            <Segmented
-              ariaLabel="主链路配置"
-              value={editingPrimary}
-              onValueChange={onEditingPrimaryChange}
-              disabled={tabsDisabled}
-              options={PRIMARY_SEGMENTED_OPTIONS}
-            />
+            <PrimaryProviderTabs value={editingPrimary} disabled={tabsDisabled} onChange={onEditingPrimaryChange} />
           </div>
-          <p className="m-0 text-[12px] leading-[1.55] text-muted">
+          <p className="m-0 text-[0.82rem] leading-[1.5] text-muted">
             {editingPrimary === "frp" ? (
               <>
                 自行搭建或者购买，速度快稳定性好，<strong className="font-semibold text-fg">frp程序会被误杀需要自行加白</strong>
@@ -671,13 +725,23 @@ export function PrimaryTunnelCard({
           </p>
         </div>
 
-        <Badge variant={activeBadge.variant} dot title={activeBadge.title || undefined} data-testid="remote-primary-status-badge">
-          {`当前主链路：${activeProvider === "frp" ? "FRP" : "zrok"} · ${activeBadge.label}`}
-        </Badge>
+        {/* 对齐线上基线：FRP 主链路显示单个带圆点状态胶囊；zrok 主链路拆分为左侧纯文字「当前主链路：zrok」+ 右侧独立状态徽章。 */}
+        {activeProvider === "frp" ? (
+          <Badge variant={frpBadgeVariant} dot title={activeBadge.title || undefined} data-testid="remote-primary-status-badge" className="shrink-0">
+            {`当前主链路：FRP · ${activeBadge.label}`}
+          </Badge>
+        ) : (
+          <div className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap">
+            <span className="text-[0.78rem] text-muted whitespace-nowrap">当前主链路：zrok</span>
+            <Badge variant={activeBadge.variant} dot title={activeBadge.title || undefined} data-testid="remote-primary-status-badge">
+              {activeBadge.label}
+            </Badge>
+          </div>
+        )}
       </div>
 
       {!primary && statusOk ? (
-        <p className="mt-3 mb-0 text-[12px] leading-[1.55] text-warning-text">当前运行的远程后台尚不支持主链路切换，请更新并重新启动后台。</p>
+        <p className="mt-3 mb-0 text-[0.85714rem] leading-[1.55] text-warning-text">当前运行的远程后台尚不支持主链路切换，请更新并重新启动后台。</p>
       ) : null}
 
       {editingPrimary === "frp" ? (

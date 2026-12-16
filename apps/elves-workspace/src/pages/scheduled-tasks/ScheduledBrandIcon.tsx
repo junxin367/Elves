@@ -13,8 +13,7 @@ export interface ScheduledBrandIconProps {
 export function ScheduledBrandIcon({ backend, size = 14, className }: ScheduledBrandIconProps) {
   const normalized = String(backend || "").toLowerCase();
   if (normalized === "codex" || normalized === "claude" || normalized === "antigravity") {
-    const numericSize = typeof size === "number" ? size : Number.parseFloat(size) || 14;
-    return <InstanceBackendIcon backend={normalized} size={numericSize} className={className} />;
+    return <InstanceBackendIcon backend={normalized} size={size} className={className} />;
   }
   return <Icon name="clock" size={size} className={className} />;
 }

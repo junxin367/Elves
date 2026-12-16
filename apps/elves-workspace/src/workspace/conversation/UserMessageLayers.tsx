@@ -1,9 +1,26 @@
-import { FileIcon, Icon, PopoverMenu, type PopoverMenuItem, cn } from "@elves/ui";
-import { useMemo, useState } from "react";
+import {
+  COMPACT_CONTEXT_MENU_MIN_WIDTH,
+  type ContextMenuItem,
+  type ContextMenuPoint,
+  FileIcon,
+  Icon,
+  PopoverMenu,
+  type PopoverMenuItem,
+  cn,
+  copyRichContent,
+  copyText,
+  platformContextShortcuts,
+  selectionContainsPoint,
+  serializeRichSkillSelection,
+  showToast,
+} from "@elves/ui";
+import { type MouseEvent, useMemo, useState } from "react";
 import * as quotesModelModule from "../../../../../assets/harness/features/quotes/model.js";
 import { formatMessageTimestamp } from "../../../../../assets/harness/format.js";
-import { isMentionOwnedByInlineFileMentions } from "./composerFileMentions";
+import type { RemoteVideoAssetLike } from "../../engines/markdown";
+import { extractSelectionQuoteCandidate, isMentionOwnedByInlineFileMentions } from "./composerFileMentions";
 import type { TopQuoteCard, TranscriptItem } from "./conversationModel";
+import type { MessageQuoteSelectionPayload, VideoPreviewTarget } from "./conversationPaneTypes";
 import type { TranscriptEventPayload } from "./TranscriptEventLine";
 
 interface QuotesModelRuntimeExt {
@@ -18,6 +35,157 @@ export interface ExtendedTranscriptItem extends TranscriptItem {
   readonly pendingSteering?: boolean;
   readonly eventPayload?: TranscriptEventPayload;
   readonly questionReplies?: ReadonlyArray<{ readonly question: string; readonly answer: string }>;
+}
+
+export const NON_MESSAGE_MENU_TARGET_SELECTOR =
+  'img, .message-image, .message-image-link, .mermaid-diagram-trigger, .message-video-preview, video, .local-file-reference, .local-file-link, [data-local-file-path], a.message-file-mention, [role="menu"]';
+
+export function resolveContextMenuAnchorPoint(
+  clientX: number,
+  clientY: number,
+  target: EventTarget | null,
+  fallbackContainer: HTMLElement | null,
+): ContextMenuPoint {
+  if (clientX !== 0 || clientY !== 0) return { x: clientX, y: clientY };
+  const rect = (target instanceof Element ? target : fallbackContainer)?.getBoundingClientRect();
+  return rect ? { x: Math.round(rect.left + 8), y: Math.round(rect.bottom + 4) } : { x: 16, y: 16 };
+}
+
+/**
+ * 构建正文非空选区右键菜单（对齐 S6 正文右键 & 6072e9be6:ui/text-context-menu.js）：
+ * 仅展示「引用到输入框」+「复制（Ctrl+C / ⌘C）」，不被外层消息级菜单覆写。
+ */
+export function buildBodySelectionMenuItems({
+  container,
+  selection,
+  selectedText,
+  item,
+  threadId,
+  canQuote,
+  onQuoteMessage,
+}: {
+  readonly container: HTMLElement | null;
+  readonly selection: Selection | null;
+  readonly selectedText: string;
+  readonly item: TranscriptItem;
+  readonly threadId: string | null;
+  readonly canQuote: boolean;
+  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
+}): readonly ContextMenuItem[] {
+  const shortcuts = platformContextShortcuts();
+  const range = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  const richSkillCopy = range ? serializeRichSkillSelection(range) : null;
+  const extractedCandidate = container ? extractSelectionQuoteCandidate(container) : null;
+  const entries: ContextMenuItem[] = [];
+
+  if (canQuote && onQuoteMessage) {
+    entries.push({
+      id: "quote-to-composer",
+      label: "引用到输入框",
+      icon: <Icon name="quote" size="1em" />,
+      onSelect: () => {
+        const q = extractedCandidate?.quote;
+        onQuoteMessage({
+          message: item,
+          selectedText: q?.text || selectedText,
+          kind: q?.kind ?? "message",
+          role: q?.role ?? item.role,
+          sourcePath: q?.sourcePath,
+          sourceProjectId: q?.sourceProjectId,
+          sourceThreadId: q?.sourceThreadId ?? threadId ?? undefined,
+          lineStart: q?.lineStart,
+          lineEnd: q?.lineEnd,
+          language: q?.language,
+          inMobileFullScreen: extractedCandidate?.inMobileFullScreen,
+        });
+      },
+    });
+  }
+
+  entries.push({
+    id: "copy-selection",
+    label: "复制",
+    icon: <Icon name="copy" size="1em" />,
+    shortcut: shortcuts.copy,
+    ariaKeyShortcuts: shortcuts.copyAria,
+    onSelect: () => {
+      const notify = (message: string, isError?: boolean) => showToast(message, { variant: isError ? "danger" : "default" });
+      void (richSkillCopy ? copyRichContent(richSkillCopy, { notify }) : copyText(selectedText, { notify }));
+    },
+  });
+
+  return entries;
+}
+
+export interface EvaluatedMessageContextMenu {
+  readonly open: true;
+  readonly point: ContextMenuPoint;
+  readonly items: readonly ContextMenuItem[];
+  readonly ariaLabel: string;
+  readonly minWidth?: number;
+  readonly selectedText: string;
+}
+
+/** 评估消息行右键事件：放行图片/视频/文件链接与子菜单，优先匹配正文非空选区菜单，否则打开消息级菜单。 */
+export function evaluateMessageContextMenuEvent({
+  event,
+  container,
+  item,
+  threadId,
+  canQuote,
+  onQuoteMessage,
+  messageMenuItems,
+}: {
+  readonly event: MouseEvent<HTMLElement>;
+  readonly container: HTMLElement | null;
+  readonly item: TranscriptItem;
+  readonly threadId: string | null;
+  readonly canQuote: boolean;
+  readonly onQuoteMessage?: (payload: MessageQuoteSelectionPayload) => void;
+  readonly messageMenuItems: readonly ContextMenuItem[];
+}): EvaluatedMessageContextMenu | null {
+  if (event.defaultPrevented) return null;
+  if (event.target instanceof Element && event.target.closest(NON_MESSAGE_MENU_TARGET_SELECTOR)) {
+    return null;
+  }
+
+  const selection = typeof window !== "undefined" && typeof window.getSelection === "function" ? window.getSelection() : null;
+  const selectedText = readSelectionWithinNode(container);
+  const keyboardTrigger = event.clientX === 0 && event.clientY === 0;
+  const selectionHit = Boolean(selectedText) && (keyboardTrigger || selectionContainsPoint(selection, event.clientX, event.clientY, event.target));
+
+  event.preventDefault();
+  const point = resolveContextMenuAnchorPoint(event.clientX, event.clientY, event.target, container);
+
+  if (selectionHit) {
+    return {
+      open: true,
+      point,
+      items: buildBodySelectionMenuItems({ container, selection, selectedText, item, threadId, canQuote, onQuoteMessage }),
+      ariaLabel: "文本操作",
+      minWidth: COMPACT_CONTEXT_MENU_MIN_WIDTH,
+      selectedText,
+    };
+  }
+
+  return {
+    open: true,
+    point,
+    items: messageMenuItems,
+    ariaLabel: "消息操作菜单",
+    minWidth: undefined,
+    selectedText,
+  };
+}
+
+export function resolveMarkdownVideoTarget(button: HTMLElement, remoteVideos?: readonly RemoteVideoAssetLike[]): VideoPreviewTarget | null {
+  const posterImg = button.querySelector("img.message-video-poster");
+  const poster = posterImg?.getAttribute("data-remote-media") || posterImg?.getAttribute("src") || "";
+  const matched = (remoteVideos ?? []).find(video => video.poster === poster || (video.url && poster === `${video.url}/poster`));
+  const src = matched?.url || (poster.endsWith("/poster") ? poster.slice(0, -"/poster".length) : "");
+  if (!src) return null;
+  const labelText = button.querySelector(".message-video-name")?.textContent?.trim() || matched?.name || "视频预览";
+  return { src, poster: matched?.poster || poster || undefined, title: labelText };
 }
 
 export function readSelectionWithinNode(container: HTMLElement | null): string {
@@ -146,7 +314,8 @@ export function UserFileAttachmentsStrip({
         const accessibleLabel = `${entry.isDir ? "文件夹" : "文件"}：${entry.name}`;
         const content = (
           <>
-            <FileIcon path={entry.path} folder={entry.isDir} size={15} />
+            {/* 对齐 6072e9be6 conversation.css:853：已发送文件胶囊图标固定 16px。 */}
+            <FileIcon path={entry.path} folder={entry.isDir} size={16} />
             <span className="min-w-0 truncate">{entry.name}</span>
           </>
         );
@@ -226,6 +395,12 @@ export function MessageActionBar({
   const actionBtnClass =
     "message-action-button elves-focus-ring inline-grid h-7 w-[26px] max-[760px]:w-[28px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted hover:bg-hover hover:text-fg focus-visible:opacity-100";
 
+  const hoverRevealClass =
+    "transition-opacity duration-150 motion-reduce:transition-none opacity-0 group-hover/msg:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
+
+  // 用户要求（6072e9be6:conversation.css:998-1013）：
+  // - PC 端助手消息底部复制按钮常显（外层 .message-actions 不默认隐藏），仅 ⋯ 更多按钮与时间戳按悬停/菜单展开/键盘焦点显现；
+  // - 用户消息整条操作栏（.user-message-action）在悬停或键盘导航态显现，触屏常显。
   return (
     <div data-role="message-action-space" className={cn("message-action-space flex min-h-7 w-full items-center", isUser ? "justify-end" : "justify-start")}>
       <div
@@ -234,8 +409,11 @@ export function MessageActionBar({
         aria-label="消息操作"
         className={cn(
           "message-actions inline-flex items-center gap-0 select-none [-webkit-user-select:none] transition-opacity duration-150 motion-reduce:transition-none",
-          isUser && "user-message-action",
-          menuOpen ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:opacity-100",
+          isUser &&
+            cn(
+              "user-message-action",
+              menuOpen ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 has-[:focus-visible]:opacity-100 [@media(hover:none)]:opacity-100",
+            ),
         )}
       >
         {isUser && timestamp ? (
@@ -260,13 +438,15 @@ export function MessageActionBar({
             onClick={onCopy}
             className={actionBtnClass}
           >
-            <Icon name="copy" size={15} />
+            {/* 对齐 6072e9be6 conversation.css:1006：消息操作栏图标统一 16px。 */}
+            <Icon name="copy" size={16} />
           </button>
         ) : null}
 
         {canEdit && onEdit ? (
           <button type="button" data-action="edit" title="编辑并再次发送" aria-label="编辑并再次发送" onClick={onEdit} className={actionBtnClass}>
-            <Icon name="edit" size={15} />
+            {/* 对齐 6072e9be6 conversation.css:1006：消息操作栏编辑图标统一 16px。 */}
+            <Icon name="edit" size={16} />
           </button>
         ) : null}
 
@@ -287,7 +467,7 @@ export function MessageActionBar({
                 aria-label="更多操作"
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                className={cn(actionBtnClass, "message-more-button")}
+                className={cn(actionBtnClass, "message-more-button", !isUser && (menuOpen ? "opacity-100" : hoverRevealClass))}
               >
                 <Icon name="moreHorizontal" size={16} />
               </button>
@@ -302,6 +482,7 @@ export function MessageActionBar({
             className={cn(
               "message-time text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted",
               hasButtons && "ml-[7px] max-[760px]:ml-2",
+              menuOpen ? "opacity-100" : hoverRevealClass,
             )}
           >
             {timestamp.text}

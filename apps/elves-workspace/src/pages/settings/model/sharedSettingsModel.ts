@@ -372,13 +372,13 @@ export function formatSendShortcutLabels(mode: unknown, options: { isMac?: boole
   const normalized = normalizeSendShortcut(mode);
   const isMac = options.isMac ?? isMacShortcutPlatform();
   const modifier = isMac ? "⌘" : "Ctrl";
-  const compactModEnter = `${modifier}+Enter`;
+  // 对齐线上基线 dialog.js：常规页发送快捷键分段选项文案带空格（Ctrl + Enter / ⌘ + Enter）。
   const spacedModEnter = `${modifier} + Enter`;
   if (normalized === "enter") {
     return {
       mode: "enter",
       modifier,
-      ctrlEnterOptionLabel: compactModEnter,
+      ctrlEnterOptionLabel: spacedModEnter,
       enterOptionLabel: "Enter",
       sendKey: "Enter",
       newlineKey: spacedModEnter,
@@ -388,7 +388,7 @@ export function formatSendShortcutLabels(mode: unknown, options: { isMac?: boole
   return {
     mode: "ctrl_enter",
     modifier,
-    ctrlEnterOptionLabel: compactModEnter,
+    ctrlEnterOptionLabel: spacedModEnter,
     enterOptionLabel: "Enter",
     sendKey: spacedModEnter,
     newlineKey: "Enter",

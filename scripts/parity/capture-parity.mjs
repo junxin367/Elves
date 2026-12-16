@@ -16,6 +16,7 @@ import path from "node:path";
 import { findHeadlessBrowserExecutable, launchHeadlessBrowserProcess } from "../harness-browser-launcher.mjs";
 import { startManagerStaticServer, startMockHarnessServer } from "./mock-harness-server.mjs";
 import { createPixelComparator, writeDomainParityReport } from "./pixel-compare.mjs";
+import { COMPONENT_DOMAIN } from "./scenarios-components.mjs";
 import { MANAGER_DOMAIN } from "./scenarios-manager.mjs";
 import { WORKSPACE_DOMAINS } from "./scenarios-workspace.mjs";
 
@@ -24,11 +25,12 @@ const DEFAULT_BASELINE_HARNESS = path.join(REPO_ROOT, "temp", "baseline-6072e9be
 const DEFAULT_BASELINE_MANAGER = path.join(REPO_ROOT, "temp", "baseline-6072e9be6", "apps", "elves-management", "dist", "manager");
 const PARITY_ROOT = path.join(REPO_ROOT, "temp", "parity");
 
-const ALL_DOMAINS = [...WORKSPACE_DOMAINS, MANAGER_DOMAIN];
+const ALL_DOMAINS = [...WORKSPACE_DOMAINS, MANAGER_DOMAIN, COMPONENT_DOMAIN];
 
 const DOMAIN_ALIASES = Object.freeze({
   all: ALL_DOMAINS.map(d => d.domain),
-  workspace: WORKSPACE_DOMAINS.map(d => d.domain),
+  workspace: [...WORKSPACE_DOMAINS.map(d => d.domain), COMPONENT_DOMAIN.domain],
+  components: ["ui-components"],
   manager: ["proxy-manager"],
   markdown: ["streaming-markdown", "conversation"],
   diff: ["reader"],
@@ -235,9 +237,12 @@ async function runCompareForDomain({ domainSpec, candidateRecords, comparator, o
       return true;
     });
     const isDiffDomain = cand.scenario.startsWith("reader-changes-");
-    const styleProps = isDiffDomain
-      ? ["fontFamily", "fontSize", "lineHeight", "additionBg", "deletionBg"]
-      : ["fontFamily", "fontSize", "lineHeight", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "backgroundColor"];
+    const isComponentsDomain = domainSpec.domain === "ui-components";
+    const styleProps = isComponentsDomain
+      ? ["backgroundColor", "color", "borderColor", "fontSize", "fontWeight", "lineHeight", "borderRadius", "height"]
+      : isDiffDomain
+        ? ["fontFamily", "fontSize", "lineHeight", "additionBg", "deletionBg"]
+        : ["fontFamily", "fontSize", "lineHeight", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "backgroundColor"];
 
     const cmp = await comparator.comparePngFiles({
       baselinePath: baselineAbs,
@@ -266,6 +271,12 @@ async function runCompareForDomain({ domainSpec, candidateRecords, comparator, o
       dimensionsMatch: cmp.dimensionsMatch,
       masks: mergedMasks,
       computedStyleCheck: cmp.computedStyleCheck,
+      ...(isComponentsDomain
+        ? {
+            baselineStyleProbes: base.computedStyles || [],
+            candidateStyleProbes: cand.computedStyles || [],
+          }
+        : {}),
       verdict: cmp.verdict,
       reason: cmp.reason,
     });

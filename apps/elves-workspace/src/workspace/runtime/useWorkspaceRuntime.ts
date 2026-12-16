@@ -61,6 +61,7 @@ import type {
   RuntimeTransport,
 } from "./runtimeTransport";
 import { createFetchRuntimeTransport, createHostBridgedTransport, generateIdempotencyKey } from "./runtimeTransport";
+import { type SharedSettingsController, createSharedSettingsController } from "./sharedSettingsBridge";
 import { type SidebarController, createSidebarController } from "./sidebarController";
 
 type MaybePromise<T> = Promise<T> | T;
@@ -359,6 +360,7 @@ function createRuntimeAssembly(
     sidebar?: SidebarController;
     reader?: ReturnType<typeof createReaderController>;
     events?: ReturnType<typeof createWorkspaceEventsBridge>;
+    sharedSettings?: SharedSettingsController;
   } = {};
   const bridgeStream = createBridgeEventStream(opts => {
     if (opts.online === true && bridgeStream.readyState !== EVENT_SOURCE_OPEN) {
@@ -417,6 +419,15 @@ function createRuntimeAssembly(
           void syncConnectionState(bridgeStream, { reason: "initial" }).catch(() => {});
         }
         await fetchInstancesList(transport, false).catch(() => []);
+        const rawSharedSnapshot =
+          _session && typeof _session === "object" && "sharedSettings" in _session
+            ? ((_session as { readonly sharedSettings?: Record<string, unknown> | null }).sharedSettings ?? null)
+            : null;
+        late.sharedSettings?.applySessionSnapshot({
+          scope: state.authScope || state.deviceId || "local",
+          snapshot: rawSharedSnapshot,
+          supported: state.capabilities.sharedSettings !== false,
+        });
         swallow(late.sidebar?.syncSharedPreferences());
         swallow(late.sidebar?.loadSidebar({ fresh: true }));
         late.sidebar?.restorePendingDeletions();
@@ -437,6 +448,7 @@ function createRuntimeAssembly(
         }
         late.sidebar?.handleAuthChanged("");
         late.reader?.handleAuthChanged(resetCtx.authEpoch);
+        late.sharedSettings?.reset();
       },
     },
   });
@@ -463,6 +475,14 @@ function createRuntimeAssembly(
   });
   late.sidebar = sidebar;
 
+  const sharedSettings = createSharedSettingsController({
+    transport,
+    isConnected: () => bundle.auth.getState().authenticated && getSession().connected,
+    isReadOnly: () => bundle.auth.getState().readOnly,
+    isSupported: () => caps().sharedSettings !== false,
+  });
+  late.sharedSettings = sharedSettings;
+
   const reader = createReaderController({
     transport,
     getCapabilities: () => ({
@@ -486,7 +506,10 @@ function createRuntimeAssembly(
     onUnauthorized: () => swallow(bundle.auth.handleUnauthorized()),
     onScheduleSidebarRefresh: () => sidebar.scheduleRefresh(),
     onWorkspaceChanged: watchId => reader.handleWorkspaceChanged(watchId),
-    onSettingsChanged: () => swallow(sidebar.syncSharedPreferences()),
+    onSettingsChanged: params => {
+      late.sharedSettings?.handleSettingsEvent(params);
+      swallow(sidebar.syncSharedPreferences());
+    },
     onThreadDeleted: clearDeleted,
     onThreadReverted: threadId => swallow(bundle.conversation.reloadThread(threadId)),
     onStreamActivity: atMs => {
@@ -584,7 +607,7 @@ function createRuntimeAssembly(
     readIndicatorSnapshot: readConnectionIndicatorSnapshot,
   };
 
-  return { transport, ...bundle, sidebar, reader, eventsBridge, connectionLifecycle };
+  return { transport, ...bundle, sidebar, reader, sharedSettings, eventsBridge, connectionLifecycle };
 }
 
 export type WorkspaceRuntimeControllers = ReturnType<typeof createRuntimeAssembly>;
@@ -746,7 +769,7 @@ export function useWorkspaceRuntime(hostDeps: WorkspaceHostDeps = {}) {
         return controllers.transport.request(path, { method, body, signal, resourcePriority: opts?.resourcePriority });
       },
       appearance: { ...deps.appearance, ...(plat?.subscribeAndroidAmbientLight ? { subscribeAndroidAmbientLight: plat.subscribeAndroidAmbientLight } : {}) },
-      sharedSettings: deps.sharedSettings,
+      sharedSettings: deps.sharedSettings ?? controllers.sharedSettings,
       readCache: deps.readCache,
       platform: {
         isDesktopClient,

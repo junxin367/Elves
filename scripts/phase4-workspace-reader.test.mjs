@@ -376,7 +376,8 @@ test("测试 6：宽度钳位（320–960px，默认 480px 与持久化）、路
   assert.equal(clampReaderWidth(320), 320);
   assert.equal(clampReaderWidth(580.4), 580);
   assert.equal(clampReaderWidth(960), 960);
-  assert.equal(clampReaderWidth(1600), 960);
+  assert.equal(clampReaderWidth(1600), 1600, "未传动态可用上限时不强截断至 960（对齐 T-07 大屏自由拖宽）");
+  assert.equal(clampReaderWidth(1600, 960), 960, "传入动态可用上限时仍按 maxAvailableWidth 钳位");
   assert.equal(clampReaderWidth(Number.NaN), 480);
   assert.equal(clampReaderWidth(Number.POSITIVE_INFINITY), 480);
   assert.equal(clampReaderWidth(700, 600), 600);
@@ -395,18 +396,18 @@ test("测试 6：宽度钳位（320–960px，默认 480px 与持久化）、路
   assert.equal(store.getState().sessions["thread:w"].width, 320);
   assert.equal(store.getState().preferredWidth, 320);
   assert.equal(backingMap.get(READER_PANEL_WIDTH_STORAGE_KEY), "320");
-  assert.equal(store.getState().setPanelWidth(1800), 960);
-  assert.equal(store.getState().sessions["thread:w"].width, 960);
-  assert.equal(store.getState().preferredWidth, 960);
-  assert.equal(backingMap.get(READER_PANEL_WIDTH_STORAGE_KEY), "960");
+  assert.equal(store.getState().setPanelWidth(1800), 1800);
+  assert.equal(store.getState().sessions["thread:w"].width, 1800);
+  assert.equal(store.getState().preferredWidth, 1800);
+  assert.equal(backingMap.get(READER_PANEL_WIDTH_STORAGE_KEY), "1800");
   // 临时缩放传入 persistPreferred: false 不覆盖用户已选偏好与持久化存储
   assert.equal(store.getState().setPanelWidth(400, "thread:w", { persistPreferred: false }), 400);
-  assert.equal(store.getState().preferredWidth, 960);
-  assert.equal(backingMap.get(READER_PANEL_WIDTH_STORAGE_KEY), "960");
+  assert.equal(store.getState().preferredWidth, 1800);
+  assert.equal(backingMap.get(READER_PANEL_WIDTH_STORAGE_KEY), "1800");
 
   // 新建 store 实例从 storage 恢复上次持久化宽度
   const restoredStore = createReaderStore({ storage: mockStorage });
-  assert.equal(restoredStore.getState().preferredWidth, 960);
+  assert.equal(restoredStore.getState().preferredWidth, 1800);
 
   // 跨会话全局 LRU 3 槽 HTML 预览保活上限：打开第 4 个自动淘汰最久未活跃项，切回被淘汰项可重新入槽
   const lruStore = createReaderStore({ storage: null });
@@ -563,7 +564,7 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
   assert.doesNotMatch(combinedSource, /OPT-016|OPT-020/, "严禁实现 OPT-016 或 OPT-020");
 
   // 2. HTML 预览严格区分内联 srcDoc（仅 allow-scripts，严禁 allow-same-origin）与经 isSafeHtmlPreviewUrl 校验的本机隔离子域 src
-  const viewsSource = `${sources.get("ReaderContentViews.tsx") ?? ""}\n${sources.get("HtmlPreviewView.tsx") ?? ""}`;
+  const viewsSource = `${sources.get("ReaderContentViews.tsx") ?? ""}\n${sources.get("DiffDetailView.tsx") ?? ""}\n${sources.get("HtmlPreviewView.tsx") ?? ""}`;
   assert.match(
     viewsSource,
     /hasInlineHtml\s*\?\s*\(\s*<iframe[\s\S]*?sandbox=\{HTML_PREVIEW_SANDBOX\}[\s\S]*?srcDoc=\{previewData\?\.html\}/,
@@ -601,10 +602,10 @@ test("测试 7：源码架构与安全合规守卫（VirtualizedDiffView / panel
   assert.match(workspaceSource, /<MobileScreen/, "移动端必须使用 @elves/ui MobileScreen 整页导航");
   assert.match(workspaceSource, /role="separator"/, "桌面端必须提供可键盘访问与拖拽的调宽分隔线");
 
-  // 5. ReaderTabBar 接入 @elves/ui ContextMenu 且提供五个关闭项（含关闭左侧标签页）
+  // 5. ReaderTabBar 接入 @elves/ui ContextMenu 且严格提供 4 个关闭项（无「关闭当前」，对齐 6072e9be6 T-05）
   const tabBarSource = sources.get("ReaderTabBar.tsx") ?? "";
   assert.match(tabBarSource, /<ContextMenu/, "标签栏必须接入 @elves/ui ContextMenu");
-  assert.match(tabBarSource, /关闭当前/);
+  assert.doesNotMatch(tabBarSource, /label:\s*"关闭当前"/, "对齐基线：标签右键菜单不得包含「关闭当前」");
   assert.match(tabBarSource, /关闭其他/);
   assert.match(tabBarSource, /关闭左侧标签页/);
   assert.match(tabBarSource, /关闭右侧/);
@@ -997,7 +998,7 @@ test("测试 14：全量补齐代码质量与架构守卫（单文件 <= 900 行
   assert.match(sideMenuSrc, /PopoverRoot/, "关联会话菜单必须基于 @elves/ui Popover");
   assert.match(sideMenuSrc, /mergeSideSessionMenuSnapshot/);
 
-  const viewsSrc = sources.get("ReaderContentViews.tsx") ?? "";
+  const viewsSrc = `${sources.get("ReaderContentViews.tsx") ?? ""}\n${sources.get("DiffDetailView.tsx") ?? ""}`;
   assert.match(viewsSrc, /<VirtualizedDiffView[\s\S]*filePath=\{effectiveFilePath\}/, "Diff 视图必须透传完整文件路径给 VirtualizedDiffView");
   assert.match(viewsSrc, /<ImageDiffPreviewer/, "Diff 视图必须接入图片并排对比");
 

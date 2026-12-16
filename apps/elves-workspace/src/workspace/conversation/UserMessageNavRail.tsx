@@ -418,7 +418,7 @@ export function UserMessageNavRail({
         data-sync-error="true"
         aria-label="用户消息导览同步提示"
         className={cn(
-          "pointer-events-auto absolute top-4 left-2 z-20 flex max-w-[200px] flex-col gap-1 rounded-[8px] border border-line bg-surface p-2 text-[11px] text-warning-text shadow",
+          "pointer-events-auto absolute top-4 left-2 z-20 flex max-w-[200px] flex-col gap-1 rounded-[8px] border border-line bg-surface p-2 text-[0.78571rem] text-warning-text shadow",
           className,
         )}
       >

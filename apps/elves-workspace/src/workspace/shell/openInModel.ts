@@ -61,6 +61,8 @@ export interface OpenInTargetItem {
   target: string;
   label: string;
   iconData?: string | null;
+  /** 兼容 readerController.loadOpenInTargets 返回的原生 PNG 图标字段名 */
+  icon?: string | null;
   available?: boolean;
   preferred?: boolean;
   isDefault?: boolean;
@@ -271,6 +273,23 @@ export function normalizeOpenInLaunchResult(response: { ok?: boolean; warning?: 
 export function resolveOpenInNativeIcon(iconData?: string | null): string | null {
   // 用户要求所有入口优先使用实际程序原图；项目和文件一级菜单没有目标列表，从当前本机授权取同一 Explorer 图标。
   return nativePngIconData(iconData);
+}
+
+export type OpenInFallbackIconKind = "codex" | "claude" | "antigravity" | "folder" | "wsl" | "terminal" | "externalLink";
+
+/**
+ * 根据 Open in 目标 ID 解析无原生 PNG 原图时的内置图标种类（供顶栏 Open in 与侧栏「打开方式 >」二级菜单共用）。
+ */
+export function resolveOpenInFallbackIconKind(targetId: string): OpenInFallbackIconKind {
+  if (targetId === "codexCli") return "codex";
+  if (targetId === "claudeCli") return "claude";
+  if (targetId === "antigravityCli" || targetId === "antigravity") return "antigravity";
+  if (targetId === "explorer") return "folder";
+  if (targetId === "wsl") return "wsl";
+  if (targetId.includes("Terminal") || targetId === "powershell" || targetId === "cmd" || targetId === "gitBash") {
+    return "terminal";
+  }
+  return "externalLink";
 }
 
 /**

@@ -60,6 +60,13 @@ export interface PromptEditorMountOptions {
   readonly getSendShortcut?: () => "enter" | "ctrl_enter";
   readonly initialSnapshot: PromptEditorDocSnapshot;
   readonly onDocChanged: (snapshot: PromptEditorDocSnapshot) => void;
+  readonly onSelectionChanged?: (info: { readonly caretOffset: number; readonly empty: boolean; readonly composing: boolean }) => void;
+  readonly onKeydown?: (event: KeyboardEvent) => boolean | undefined;
+  readonly onCompositionStart?: () => void;
+  readonly onCompositionEnd?: (event: CompositionEvent) => void;
+  readonly onUndoAtEmptyHistory?: () => void;
+  readonly resolveProjectName?: (projectId: string) => string;
+  readonly getCurrentProjectId?: () => string;
   readonly onFocus?: () => void;
   readonly onBlur?: () => void;
   readonly onSubmit?: () => void;
@@ -113,6 +120,16 @@ export interface PromptComposerProps {
   readonly onRemoveAttachment?: (attachmentId: string) => void;
   readonly onAddAttachments?: (next: readonly ComposerAttachmentRef[], notice?: string) => void;
   readonly onPreviewAttachmentImage?: (attachment: ComposerAttachmentRef) => void;
+  /** 视频附件点击预览回调（解锁编辑器上方视频缩略图点击播放预览） */
+  readonly onPreviewAttachmentVideo?: (attachment: ComposerAttachmentRef) => void;
+  /** 图片右键「复制图片」结果提示回调 */
+  readonly onCopyImageNotice?: (message: string, isError?: boolean) => void;
+  /** 清空全部顶部引用胶囊回调（>=2 条时显示「全部清除」） */
+  readonly onClearAllQuotes?: () => void;
+  /** ProseMirror 行内 Skill 芯片点击打开 SKILL.md 回调 */
+  readonly onOpenSkillFile?: (path: string) => void;
+  /** ProseMirror 行内 @file 芯片点击打开文件或目录回调 */
+  readonly onOpenFileMention?: (path: string, options?: { readonly isDir?: boolean; readonly projectId?: string }) => void;
   readonly onClearGoalMode?: () => void;
   readonly onClearScheduledAt?: () => void;
   readonly onSetScheduledAt?: (ms: number | null) => void;
@@ -206,9 +223,34 @@ export interface PromptComposerProps {
   /** 权限切换待生效与 CLI 实际生效权限（用于菜单提示，不锁发送） */
   readonly permissionPendingMode?: string | null;
   readonly permissionEffectiveMode?: string | null;
+  readonly supportedPermissionModes?: readonly string[] | null;
   readonly allowBypassPermission?: boolean;
+  /** 显式透传服务端 sessionPermissions 能力开关（优先与 capabilities.canSwitchPermissionMode 协同判断） */
+  readonly sessionPermissionsSupported?: boolean;
   /** 空输入框按 ArrowUp 取回排队消息 */
   readonly onRecallLastQueuedMessage?: () => void;
+  /** 编辑排队消息态在撤销历史到达取回基线时按 Ctrl+Z 归还原队列位 */
+  readonly editingQueued?: boolean;
+  readonly onUndoQueuedEdit?: () => void;
+  /** 动态 Placeholder 与发送按钮状态扩展字段 */
+  readonly connected?: boolean;
+  readonly deleting?: boolean;
+  readonly compacting?: boolean;
+  readonly sendMode?: "steer" | "queue";
+  readonly sendStatusText?: string;
+  /** 手机端消息滚屏自动折叠输入区（.is-mobile-scroll-collapsed） */
+  readonly mobileScrollCollapsed?: boolean;
+  /** 是否有已选项目（供 `@` 补全空态区分「请先选择项目文件夹」与「无匹配」） */
+  readonly hasProject?: boolean;
+  /** `/` 技能目录冷加载态 */
+  readonly loadingSkills?: boolean;
+  /** 提示词优化 600px 设置 Dialog 扩展数据与保存回调 */
+  readonly promptOptimizationInstances?: readonly NewChatInstanceOption[];
+  readonly promptOptimizationModels?: readonly ComposerModelCapability[];
+  readonly promptOptimizationDefaultSystemPrompt?: string;
+  readonly onSavePromptOptimizationSettings?: (settings: PromptOptimizationSettings) => void | Promise<void>;
+  /** 定时消息与目标栏已由外部 ConversationDockStage 统一包入 .composer-context 时抑制内部重复渲染 */
+  readonly suppressTopContextBars?: boolean;
   /** 可选引导发送模式（影响运行中主按钮图标为 steer / arrowUp） */
   readonly canSteerOnSend?: boolean;
   readonly className?: string;

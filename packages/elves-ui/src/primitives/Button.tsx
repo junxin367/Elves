@@ -16,8 +16,7 @@ export const buttonVariants = cva(
     "relative inline-flex shrink-0 items-center justify-center gap-[5px] max-w-full",
     "rounded-[var(--radius-control,8px)] border py-0 font-medium leading-[1.2] whitespace-nowrap",
     "select-none touch-manipulation cursor-pointer",
-    "transition-[background-color,border-color,color,opacity] duration-150",
-    "disabled:opacity-45 disabled:cursor-not-allowed",
+    "transition-[background-color,border-color,color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
     "[&_svg]:shrink-0",
   ],
   {
@@ -99,8 +98,10 @@ export function Button({
   children,
   onClick,
   ref,
+  "aria-busy": ariaBusyProp,
   ...props
 }: ButtonProps) {
+  const isBusy = Boolean(loading || ariaBusyProp === true || ariaBusyProp === "true");
   const isBlocked = disabled || loading;
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
@@ -117,24 +118,29 @@ export function Button({
       ref={ref}
       type={type}
       disabled={isBlocked}
-      aria-busy={loading || undefined}
+      aria-busy={isBusy ? "true" : undefined}
       data-loading={loading ? "true" : undefined}
       data-variant={variant ?? "secondary"}
       data-size={size ?? "md"}
       onClick={handleClick}
       className={cn(
         buttonVariants({ variant, size, compact, iconOnly }),
-        // 加载态阻止重复点击但保留原有底色饱和度（不降低透明度），明确传达处理中而非禁用
-        loading && !disabled && "disabled:opacity-100 disabled:cursor-wait",
+        // 对齐 6072e9be6 基线：加载态（含外部直传 aria-busy="true" 或同时传 loading+disabled）保留 100% 不透明与 wait 光标，普通禁用态统一 0.45
+        isBusy ? "disabled:opacity-100 disabled:cursor-wait" : "disabled:opacity-45 disabled:cursor-not-allowed",
         className,
       )}
       {...props}
     >
-      {/* 保留原有子节点排版占位（visibility: hidden），确保切入 loading 零宽度跳动 */}
-      <span className={cn("inline-flex min-w-0 items-center justify-center gap-[5px]", "[&>svg]:h-[1em] [&>svg]:w-[1em]", loading && "invisible")}>
-        {leadingIcon ? <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">{leadingIcon}</span> : null}
+      {/* 保留原有子节点排版占位（visibility: hidden），确保切入 loading 零宽度跳动；
+          对齐 6072e9be6 shared-ui.css:27,37：带文字按钮内图标严格等大 1em，而 iconOnly 纯图标按钮保留传入 Icon 的真实尺寸（16/18/20px）不得被 1em 压小 */}
+      <span className={cn("inline-flex min-w-0 items-center justify-center gap-[5px]", !iconOnly && "[&>svg]:h-[1em] [&>svg]:w-[1em]", loading && "invisible")}>
+        {leadingIcon ? (
+          <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{leadingIcon}</span>
+        ) : null}
         {children !== undefined && children !== null ? iconOnly ? children : <span className="min-w-0 truncate">{children}</span> : null}
-        {trailingIcon ? <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">{trailingIcon}</span> : null}
+        {trailingIcon ? (
+          <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{trailingIcon}</span>
+        ) : null}
       </span>
       {loading ? (
         <span className="pointer-events-none absolute inset-0 inline-flex items-center justify-center">

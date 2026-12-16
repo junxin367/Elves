@@ -30,7 +30,9 @@ export const sidebarDeferredReadRefreshIds = new Set<any>();
 // 按 authScope + threadId 登记视图保护，抑制 loadSidebar/reload/切回前台/回底等被动自动已读反冲；
 // 仅在切离该会话、再次主动点击该侧栏行、发新消息、右键“标记为已读”或切换授权时解除。
 const manualUnreadHolds = new Set<any>();
-function manualUnreadHoldKey(id?: any, scope: any = null): any {
+// 用户要求：对齐线上效果，协议规则以旧模块为准；导出已读 5 秒防重复刷新常量与键函数供 sidebarStore 委托复用。
+export const SIDEBAR_READ_SUPPRESSION_WINDOW_MS = 5_000;
+export function manualUnreadHoldKey(id?: any, scope: any = null): any {
   return typeof id === "string" && id ? `${scope || "default"}:${id}` : "";
 }
 export function holdManualUnread(id?: any, scope: any = null): any {
@@ -75,7 +77,7 @@ export function beginSidebarReadSuppression(id?: any, { isCurrentScope, onDeferr
     const inPriority: any = Array.isArray(currentSidebar?.recentPriorityIds) && currentSidebar.recentPriorityIds.includes(id);
     const alreadyClearable: any = Array.isArray(currentSidebar?.recentPriorityClearableIds) && currentSidebar.recentPriorityClearableIds.includes(id);
     if (inPriority && !alreadyClearable) onDeferredReload?.();
-  }, 5_000);
+  }, SIDEBAR_READ_SUPPRESSION_WINDOW_MS);
   timers.set(id, timer);
   return token;
 }
@@ -616,22 +618,41 @@ export function sidebarThreadActive(item?: any): any {
     (typeof item?.priority?.active === "boolean" ? item.priority.active : type === "active" || type === "inProgress")
   );
 }
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取已读刷新抑制行投影纯函数，供 list.ts 与 sidebarStore 共享唯一真源。
+export function applySidebarReadSuppressionToItems(items?: any, suppressedIds?: any): any {
+  const list: any = Array.isArray(items) ? items : [];
+  if (!suppressedIds) return [...list];
+  const hasId = (id: any) => (typeof suppressedIds.has === "function" ? suppressedIds.has(id) : Object.hasOwn(suppressedIds, id));
+  return list.map((item: any) => {
+    if (!item || !hasId(item.id)) return item;
+    const priority: any =
+      item.priority?.attentionState === "unread" ? { ...item.priority, attentionState: item.priority.active === true ? "active" : "idle" } : item.priority;
+    return {
+      ...item,
+      hasUnreadTurn: false,
+      ...(Object.hasOwn(item, "unread") ? { unread: false } : {}),
+      ...(priority ? { priority } : {}),
+    };
+  });
+}
+
+// 用户要求：对齐线上效果，协议规则以旧模块为准；抽取主侧栏线程识别纯函数，供 clientUnreadThreadCount 与 sidebarStore 共享唯一真源。
+export function isMainSidebarThreadItem(item?: any, sideIds: any = null): any {
+  if (!item?.id) return false;
+  if (item.archived === true) return false;
+  if (sideIds && typeof sideIds.has === "function" && sideIds.has(item.id)) return false;
+  if (item.parentThreadId && item.parentThreadId !== item.id) return false;
+  if (item.threadSource === "subagent" || item.source?.subAgent || item.source?.subagent) return false;
+  return true;
+}
+
 export function clientUnreadThreadCount(value?: any): any {
   const unread = new Set<any>(),
     sideIds = new Set<any>(value?.sideThreadIds || []);
   // 用户要求角标与会话栏实际未读数量一致：执行中的会话即使保留未读标记也不计入；
   // 最近、项目、置顶重复出现仍只算 1，侧边子会话/子代理不单独增加任务栏数字。
   for (const item of [...(value?.recent || []), ...(value?.pinnedThreads || []), ...(value?.projects || []).flatMap((project: any) => project.threads || [])]) {
-    if (
-      !item?.id ||
-      item.archived === true ||
-      sideIds.has(item.id) ||
-      (item.parentThreadId && item.parentThreadId !== item.id) ||
-      item.threadSource === "subagent" ||
-      item.source?.subAgent ||
-      item.source?.subagent
-    )
-      continue;
+    if (!isMainSidebarThreadItem(item, sideIds)) continue;
     const attention: any = sidebarAttentionState(item);
     // 明确的 hasUnreadTurn=false 是已读抑制，不能被尚未同步的旧 priority 未读标记重新计入。
     const hasUnread: any = typeof item.hasUnreadTurn === "boolean" ? item.hasUnreadTurn : attention === "unread";

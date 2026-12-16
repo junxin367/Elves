@@ -186,3 +186,53 @@ export function deletionMessage(message?: any): any {
 }
 // 40s 删除请求转 pending 后按退避序列共轮询约 24s（覆盖 45s WSL 超时窗口），仅核对原回执、绝不重发删除。
 export const PENDING_DELETION_POLL_DELAYS: any = [2000, 3000, 4000, 5000, 5000, 5000];
+
+// 用户要求：对齐线上效果，协议规则以旧模块为准；从 6072e9be6 features/sidebar/thread-deletion.js（L240-346）原样补迁删除回执裁决纯函数，供 sidebarStore 委托调用。
+export function evaluateThreadDeletionOutcome(threadId?: any, outcome: any = {}, { currentAttempt = 0 }: any = {}): any {
+  const isConfirmedDeleted: any =
+    outcome?.ok === true &&
+    outcome?.deleted === true &&
+    outcome?.threadId === threadId &&
+    outcome?.outcomeUnknown !== true &&
+    (outcome?.receiptState === undefined || outcome?.receiptState === "completed");
+  if (isConfirmedDeleted) {
+    const isPartial: any = outcome.status === "partial";
+    return {
+      nextState: "deleted",
+      nextPollDelayMs: null,
+      nextAttempt: currentAttempt,
+      noticeMessage: isPartial ? outcome.message || "会话已永久删除，部分列表清理未完成。" : outcome.message || "会话已永久删除",
+      isErrorNotice: isPartial,
+    };
+  }
+  const isExplicitNotDeleted: any =
+    outcome?.outcomeUnknown !== true && outcome?.ok === false && outcome?.deleted !== true && outcome?.receiptState === "failed";
+  if (isExplicitNotDeleted) {
+    return {
+      nextState: "cleared",
+      nextPollDelayMs: null,
+      nextAttempt: currentAttempt,
+      noticeMessage: deletionMessage(outcome.message) || "会话未删除，可重新操作",
+      isErrorNotice: true,
+    };
+  }
+  const isPending: any = outcome?.operationState === "pending" || outcome?.receiptState === "pending";
+  const exhausted: any = isPending && currentAttempt >= PENDING_DELETION_POLL_DELAYS.length;
+  const nextState: any = isPending && !exhausted ? "pending" : "unknown";
+  const nextPollDelayMs: any = nextState === "pending" ? (PENDING_DELETION_POLL_DELAYS[currentAttempt] ?? null) : null;
+  // 仅在服务端明确返回 pending/unknown 或 outcomeUnknown 时透传 result.message；
+  // 若 completed/failed 因字段残缺或矛盾跌入此分支，禁止透传可能误导用户的成功文案。
+  const trustedMessage: any =
+    isPending || outcome?.operationState === "unknown" || outcome?.receiptState === "unknown" || outcome?.outcomeUnknown === true
+      ? deletionMessage(typeof outcome?.message === "string" ? outcome.message : "")
+      : "";
+  return {
+    nextState,
+    nextPollDelayMs,
+    nextAttempt: nextState === "pending" ? currentAttempt + 1 : currentAttempt,
+    noticeMessage: exhausted
+      ? "删除处理超时，结果尚未确认，请在侧栏菜单点击「核对删除结果」，勿重复删除。"
+      : trustedMessage || (nextState === "pending" ? "删除仍在处理中，请稍后再核对。" : "删除结果尚未确认，请在本机核对；不会自动重试删除。"),
+    isErrorNotice: nextState !== "pending",
+  };
+}

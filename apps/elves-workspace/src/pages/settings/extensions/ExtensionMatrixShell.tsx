@@ -197,7 +197,7 @@ const ENV_SOLID: Record<"win" | "mac" | "wsl", string> = {
   wsl: "M12 1.6C14.9 1.6 16.5 3.4 16.5 6c0 1.3-.3 2.2-.3 2.9 2.8 1.6 5.3 4.8 4.2 7-.7 1.3-2 .7-2.8-.4.3 2 0 3.6-.8 4.5 1.8.4 2.7 1.6 1.6 2.3-1.1.6-4.6.2-6.4-1.3-1.8 1.5-5.3 1.9-6.4 1.3-1.1-.7-.2-1.9 1.6-2.3-.8-.9-1.1-2.5-.8-4.5-.8 1.1-2.1 1.7-2.8.4-1.1-2.2 1.4-5.4 4.2-7 0-.7-.3-1.6-.3-2.9 0-2.6 1.6-4.4 4.5-4.4ZM12 11a3.7 4.4 0 1 0 0 8.8 3.7 4.4 0 1 0 0-8.8Zm-1.9-6.7a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm3.8 0a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm-3.8 2.9h3.8L12 9.4Z",
 };
 
-export function ExtensionGlyph({ name, size = 16, className }: { name: ExtensionGlyphName; size?: number; className?: string }) {
+export function ExtensionGlyph({ name, size = 16, className }: { name: ExtensionGlyphName; size?: number | string; className?: string }) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -426,7 +426,7 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
       <Tooltip content={tip}>
         <span className="inline-flex">
           <Button variant="ghost" size="sm" iconOnly disabled={locked} aria-label={`编辑 ${row.label}`} onClick={() => view.onEdit(row.item)}>
-            <Icon name="edit" size={14} />
+            <Icon name="edit" size={16} />
           </Button>
         </span>
       </Tooltip>
@@ -437,7 +437,7 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
         items={items}
         trigger={
           <Button variant="ghost" size="sm" iconOnly aria-label={`${row.label} 更多操作`}>
-            <Icon name="moreHorizontal" size={14} />
+            <Icon name="moreHorizontal" size={16} />
           </Button>
         }
       />
@@ -548,7 +548,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                     }
                   >
                     <div className={cn("inline-flex items-center justify-center gap-1 font-medium", FS_SM, !inst.available && "opacity-60")}>
-                      <MatrixBrandIcon backend={inst.backend} size={14} />
+                      <MatrixBrandIcon backend={inst.backend} size={16} />
                       {!iconOnly ? <span className="max-w-[74px] truncate text-fg-secondary">{inst.name}</span> : null}
                       <span
                         className={cn("inline-flex min-w-[16px] items-center justify-center rounded-full px-1 leading-[16px] tabular-nums", FS_XS, badgeCls)}
@@ -576,7 +576,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                     <CellTip row={row} inst={inst} view={view}>
                       <span className="inline-flex h-8 w-8 items-center justify-center">
                         {busy ? (
-                          <Spinner size={14} aria-label="正在同步" className="text-status-active" />
+                          <Spinner size={16} aria-label="正在同步" className="text-status-active" />
                         ) : (
                           <Checkbox
                             checked={checked}
@@ -644,7 +644,7 @@ function MatrixMobileCards({ view }: { view: MatrixViewProps }) {
                         className={cn("border", PILL_CLS, checked ? PILL_ON : PILL_OFF)}
                       >
                         {busy ? (
-                          <Spinner size={12} className="text-status-active" />
+                          <Spinner size={14} className="text-status-active" />
                         ) : (
                           <span
                             aria-hidden="true"
@@ -1045,7 +1045,7 @@ function MatrixCardBody({
         title={`无法读取统一 ${spec.title} 配置`}
         description={error}
         actions={
-          <Button variant="secondary" size="sm" leadingIcon={<Icon name="refresh" size={14} />} onClick={onReload}>
+          <Button variant="secondary" size="sm" leadingIcon={<Icon name="refresh" size="1em" />} onClick={onReload}>
             重新读取
           </Button>
         }
@@ -1067,11 +1067,11 @@ function MatrixCardBody({
       canManage && !conflictPending ? (
         <>
           {config.kind === "mcp" || discoveredCount > 0 ? (
-            <Button variant={importFirst ? "primary" : "secondary"} size="sm" leadingIcon={<ExtensionGlyph name="download" size={14} />} onClick={onImport}>
+            <Button variant={importFirst ? "primary" : "secondary"} size="sm" leadingIcon={<ExtensionGlyph name="download" size="1em" />} onClick={onImport}>
               {importFirst ? `从实例导入（${discoveredCount}）` : "从实例导入"}
             </Button>
           ) : null}
-          <Button variant={importFirst ? "secondary" : "primary"} size="sm" leadingIcon={<Icon name="plus" size={14} />} onClick={onCreate}>
+          <Button variant={importFirst ? "secondary" : "primary"} size="sm" leadingIcon={<Icon name="plus" size="1em" />} onClick={onCreate}>
             {spec.add}
           </Button>
         </>
@@ -1202,17 +1202,17 @@ export function ExtensionMatrixShell({
           : `${items.length} 个 ${spec.unit}`;
   const footerStatus = loadingInitial ? null : ui.conflict ? (
     <span className="inline-flex items-center gap-1.5 text-warning-text">
-      <Icon name="alertTriangle" size={14} className="shrink-0" />
+      <Icon name="alertTriangle" size={16} className="shrink-0" />
       <span>{ui.conflict.message || `实例${spec.noun}已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`}</span>
     </span>
   ) : showImportDot ? (
     <span className="inline-flex items-center gap-1.5 text-info">
-      <Icon name="info" size={14} className="shrink-0" />
+      <Icon name="info" size={16} className="shrink-0" />
       <span>{config.footerDiscoveredText(discovered.length)}</span>
     </span>
   ) : isReadOnly ? (
     <span className="inline-flex items-center gap-1.5 text-warning-text">
-      <ExtensionGlyph name="lock" size={14} className="shrink-0" />
+      <ExtensionGlyph name="lock" size={16} className="shrink-0" />
       <span>当前为只读访问，仅可查看各实例开关状态，无法修改同步配置。</span>
     </span>
   ) : (
@@ -1245,20 +1245,21 @@ export function ExtensionMatrixShell({
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex min-h-[24px] flex-wrap items-center gap-2">
-            <h3 className="m-0 text-[length:var(--control-font-size-lg,14px)] font-semibold leading-[1.35] text-fg">{spec.title}</h3>
+            {/* 用户要求：MCP 与 Skills 页面主标题沿用 1.65rem（手机 1.4rem）统一层级，与常规/外观/会话实例对齐。 */}
+            <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">{spec.title}</h2>
             <Tooltip delay={350} content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
               <button
                 type="button"
                 aria-label={`${spec.title} 同步规则说明`}
-                className="elves-focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-muted cursor-pointer hover:text-fg"
+                className="elves-focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-muted cursor-pointer hover:text-fg"
               >
-                <Icon name="info" size={14} />
+                <Icon name="info" size={15} />
               </button>
             </Tooltip>
             {/* 标题旁固定 0 位移状态槽，绝不挤压右侧主操作按钮 */}
             <span className="inline-flex min-h-[20px] items-center">{statusBadge}</span>
           </div>
-          <p className={cn("mt-1 mb-0 leading-[1.45] text-muted", FS_SM)}>{isRemote ? config.subtitleRemote : config.subtitleNormal}</p>
+          <p className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">{isRemote ? config.subtitleRemote : config.subtitleNormal}</p>
         </div>
         {!isRemote ? (
           <div className="flex shrink-0 items-center gap-2">
@@ -1266,7 +1267,7 @@ export function ExtensionMatrixShell({
               <Button
                 variant="secondary"
                 size="md"
-                leadingIcon={<ExtensionGlyph name="download" size={14} />}
+                leadingIcon={<ExtensionGlyph name="download" size="1em" />}
                 disabled={disableActions}
                 title={lockTip}
                 onClick={openImport}
@@ -1274,10 +1275,11 @@ export function ExtensionMatrixShell({
                 从实例导入
               </Button>
               {showImportDot ? (
+                /* 对齐线上基线 .mcp-button-dot：未纳管数量角标使用主题强调蓝（bg-accent-solid），不使用危险红。 */
                 <span
                   aria-label={`发现 ${discovered.length} 个未纳管的 ${spec.unit}`}
                   className={cn(
-                    "pointer-events-none absolute -top-1.5 -right-1 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-2 border-bg bg-danger-solid px-1 font-semibold leading-none text-on-danger-solid tabular-nums",
+                    "pointer-events-none absolute -top-1.5 -right-1 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-2 border-bg bg-accent-solid px-1 font-semibold leading-none text-on-accent tabular-nums",
                     FS_XS,
                   )}
                 >
@@ -1285,7 +1287,7 @@ export function ExtensionMatrixShell({
                 </span>
               ) : null}
             </span>
-            <Button variant="primary" size="md" leadingIcon={<Icon name="plus" size={14} />} disabled={disableActions} title={lockTip} onClick={openCreate}>
+            <Button variant="primary" size="md" leadingIcon={<Icon name="plus" size="1em" />} disabled={disableActions} title={lockTip} onClick={openCreate}>
               {spec.add}
             </Button>
           </div>
@@ -1334,13 +1336,14 @@ export function ExtensionMatrixShell({
           {countText ? <span className="tabular-nums">{countText}</span> : null}
           {!isRemote ? (
             <Tooltip delay={350} content={<RichTooltipContent title="同名覆盖提示" text={config.overwriteNoteTipText} />}>
-              <span className="cursor-default underline decoration-dotted underline-offset-2">{spec.overwrite}</span>
+              {/* 对齐线上基线 .mcp-overwrite-note：纯文本提示配合 cursor-help，不额外加虚线下划线。 */}
+              <span className="cursor-help">{spec.overwrite}</span>
             </Tooltip>
           ) : null}
         </div>
       </div>
 
-      <div ref={cardHostRef} data-workspace-surface="card" className="overflow-hidden rounded-[var(--radius-popup,12px)] border border-line bg-card">
+      <div ref={cardHostRef} data-workspace-surface="card" className="overflow-hidden rounded-[16px] border border-line bg-card">
         <RevalidatingContainer revalidating={ui.revalidating && Boolean(ui.snapshot)}>
           <MatrixCardBody
             loadingInitial={loadingInitial}
@@ -1359,7 +1362,12 @@ export function ExtensionMatrixShell({
           />
         </RevalidatingContainer>
       </div>
-      <SettingsPageFooter status={footerStatus} reloading={ui.loading || ui.revalidating} onReload={reloadForce} />
+      <SettingsPageFooter
+        status={footerStatus}
+        reloading={ui.revalidating && Boolean(ui.snapshot)}
+        reloadDisabled={ui.loading || ui.revalidating}
+        onReload={reloadForce}
+      />
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         onOpenChange={open => {

@@ -1,4 +1,4 @@
-import { Button, Icon, cn } from "@elves/ui";
+import { Icon, Spinner, cn } from "@elves/ui";
 import { LogoutNavIcon } from "./ShellIcons";
 import { canShowLogoutAction, MOBILE_BOTTOM_NAV_HEIGHT_PX, type MainNavRouteId, type ShellPlatform } from "./shellModel";
 
@@ -35,6 +35,10 @@ export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogou
   }
 
   const isSettingsActive = activeRoute === "settings";
+  const logoutDisabled = disabled || !onLogout || loggingOut;
+  // 对齐 6072e9be6 layout.css:298,308：底栏 .footer-button 使用原生 <button> 保持 16×16px 图标，避免被 Button leadingIcon 压成 13px（1em）。
+  const footerButtonBaseClass =
+    "elves-focus-ring relative inline-flex h-[44px] min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-[10px] border-0 bg-transparent px-2.5 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.2] whitespace-nowrap text-muted select-none touch-manipulation transition-[background-color,color,opacity] duration-150 hover:enabled:bg-hover hover:enabled:text-fg";
 
   return (
     <nav
@@ -50,34 +54,41 @@ export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogou
         className,
       )}
     >
-      <Button
-        variant="ghost"
-        size="md"
+      <button
+        type="button"
         disabled={disabled}
         aria-current={isSettingsActive ? "page" : undefined}
         aria-label="设置"
         onClick={onOpenSettings}
-        leadingIcon={<Icon name="settings" size={16} />}
-        className={cn(
-          "h-[44px] min-h-[44px] rounded-[10px] border-0 px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg",
-          isSettingsActive && "bg-hover text-fg",
-        )}
+        className={cn(footerButtonBaseClass, "disabled:cursor-not-allowed disabled:opacity-45", isSettingsActive && "bg-hover text-fg")}
       >
-        设置
-      </Button>
+        <Icon name="settings" size={16} />
+        <span>设置</span>
+      </button>
 
-      <Button
-        variant="ghost"
-        size="md"
-        loading={loggingOut}
-        disabled={disabled || !onLogout}
+      {/* 用户要求手机底栏退出登录按钮显示文案对齐旧基线 main-navigation.js:278 为「退出」，保留无障碍说明与 16px 图标。 */}
+      <button
+        type="button"
+        disabled={logoutDisabled}
+        aria-busy={loggingOut ? "true" : undefined}
+        data-loading={loggingOut ? "true" : undefined}
         aria-label="退出登录"
-        onClick={() => onLogout?.()}
-        leadingIcon={<LogoutNavIcon size={16} />}
-        className="h-[44px] min-h-[44px] rounded-[10px] border-0 px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg"
+        onClick={() => {
+          if (logoutDisabled) return;
+          onLogout?.();
+        }}
+        className={cn(footerButtonBaseClass, loggingOut ? "disabled:cursor-wait disabled:opacity-100" : "disabled:cursor-not-allowed disabled:opacity-45")}
       >
-        退出登录
-      </Button>
+        <span className={cn("inline-flex items-center justify-center gap-2", loggingOut && "invisible")}>
+          <LogoutNavIcon size={16} />
+          <span>退出</span>
+        </span>
+        {loggingOut ? (
+          <span className="pointer-events-none absolute inset-0 inline-flex items-center justify-center">
+            <Spinner size={16} />
+          </span>
+        ) : null}
+      </button>
     </nav>
   );
 }

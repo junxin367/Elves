@@ -105,13 +105,16 @@ export function resolvePaneCapabilities(paneKind: ConversationPaneKind, override
   }
 
   const isMain = paneKind === "main";
+  // 对齐 6072e9be6 permissions.js:182（control.hidden = session?.capabilities?.sessionPermissions !== true）：
+  // 会话权限选择按钮仅在主面板且服务端明确宣告支持会话权限（overrides.canSwitchPermissionMode === true）时展示，
+  // 防止 Codex 在默认态或未开启 sessionPermissions 的服务中误显权限下拉框。
   return Object.freeze({
     canSend: overrides.canSend ?? true,
     canApprove: overrides.canApprove ?? true,
     canEditMessages: overrides.canEditMessages ?? true,
     canSwitchModel: overrides.canSwitchModel ?? true,
     canSwitchReasoningEffort: overrides.canSwitchReasoningEffort ?? true,
-    canSwitchPermissionMode: isMain ? (overrides.canSwitchPermissionMode ?? true) : false,
+    canSwitchPermissionMode: isMain ? overrides.canSwitchPermissionMode === true : false,
     canManageAttachments: overrides.canManageAttachments ?? true,
     canUseSkills: overrides.canUseSkills ?? true,
     canUseGoalAndSchedule: isMain ? (overrides.canUseGoalAndSchedule ?? true) : false,

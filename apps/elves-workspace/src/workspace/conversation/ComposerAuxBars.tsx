@@ -4,7 +4,10 @@ import {
   ContainerDialog,
   DateTimePicker,
   Icon,
+  PROMPT_OPTIMIZATION_EMOJI,
   PopoverContent,
+  PopoverMenu,
+  type PopoverMenuItem,
   PopoverRoot,
   PopoverTrigger,
   Segmented,
@@ -13,18 +16,22 @@ import {
   Switch,
   cn,
 } from "@elves/ui";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { NewChatInstanceOption } from "./ComposerBanners";
 import {
   type ActiveGoalSnapshot,
+  type ComposerModelCapability,
   type InstanceQuotaSummary,
   PROMPT_OPTIMIZATION_STYLES,
   type PromptOptimizationSettings,
   type PromptOptimizationState,
   type PromptOptimizationStyle,
+  REASONING_EFFORT_FIELD_LABEL,
   type ScheduledMessageItem,
   buildSchedulePresets,
   maxScheduledAtMs,
   minScheduledAtMs,
+  resolveComposerReasoningEffortOptions,
   sortAntigravityQuotaGroups,
   validateScheduledAtMs,
 } from "./composerModel";
@@ -42,6 +49,13 @@ export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, on
   const [selectedMs, setSelectedMs] = useState<number | null>(() => initialAtMs ?? minScheduledAtMs());
   const [errorMsg, setErrorMsg] = useState("");
   const presets = useMemo(() => buildSchedulePresets(), []);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedMs(initialAtMs ?? minScheduledAtMs());
+      setErrorMsg("");
+    }
+  }, [initialAtMs, open]);
 
   const handleConfirm = () => {
     const check = validateScheduledAtMs(selectedMs);
@@ -76,6 +90,7 @@ export function ScheduledSendDialog({ open, onOpenChange, initialAtMs = null, on
       }
     >
       <div className="flex flex-col gap-2">
+        {/* 用户要求触发器顶部的标题不触发日期时间组件（使用 span 而非 label 转发点击或聚焦） */}
         <span className="text-[length:var(--control-font-size-sm,12px)] font-medium text-fg">发送时间</span>
         <DateTimePicker
           mode="datetime"
@@ -113,69 +128,116 @@ function formatDateTimeCompact(ms: number): string {
 export interface ScheduledMessagesListBarProps {
   readonly items: readonly ScheduledMessageItem[];
   readonly disabled?: boolean;
+  /** 嵌入 `.composer-context` 统一面板时采用无套盒平铺行样式（Q-01） */
+  readonly embedded?: boolean;
   readonly onEditScheduled?: (item: ScheduledMessageItem) => void;
   readonly onCancelScheduled?: (itemId: string) => void;
   readonly className?: string;
 }
 
-/** 输入框上方独立的定时消息列表栏。 */
-export function ScheduledMessagesListBar({ items, disabled = false, onEditScheduled, onCancelScheduled, className }: ScheduledMessagesListBarProps) {
+/** 输入框上方定时消息列表（在 `.composer-context` 内无边框无缝叠合，与排队消息统一 `⋯` 展开编辑/删除）。 */
+export function ScheduledMessagesListBar({
+  items,
+  disabled = false,
+  embedded = false,
+  onEditScheduled,
+  onCancelScheduled,
+  className,
+}: ScheduledMessagesListBarProps) {
   if (items.length === 0) return null;
 
   return (
     <section
       data-role="scheduled-messages-bar"
+      role="list"
       aria-label="当前会话定时消息"
-      className={cn("flex w-full flex-col gap-1 rounded-[12px] border border-line bg-side/70 p-2 text-fg", className)}
+      className={cn(
+        "scheduled-area scheduled-messages flex w-full min-w-0 flex-col text-fg",
+        embedded ? "border-0 bg-transparent p-0" : "rounded-[12px] border border-line bg-control overflow-hidden",
+        className,
+      )}
     >
-      <div className="flex items-center gap-1.5 px-1 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted select-none">
-        <Icon name="calendar" size={12} />
-        <span>定时消息（{items.length}）</span>
-      </div>
-      <div className="flex max-h-[150px] flex-col gap-1 overflow-y-auto">
-        {items.map(item => {
-          const statusLabel = item.status === "running" ? "发送中" : item.status === "error" ? "发送失败" : item.status === "unknown" ? "结果待确认" : "";
-          return (
-            <div
-              key={item.id}
-              data-role="scheduled-message-row"
-              className="flex items-center justify-between gap-2 rounded-[8px] border border-line/80 bg-composer px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <Badge variant={item.status === "error" ? "danger" : item.status === "unknown" ? "warning" : "neutral"} size="sm">
-                  {formatDateTimeCompact(item.scheduledAtMs)}
-                </Badge>
-                <span className="truncate text-fg">{item.prompt}</span>
-                {statusLabel ? <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] text-muted">{statusLabel}</span> : null}
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {onEditScheduled && item.canEdit !== false ? (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-label="撤回并编辑定时消息"
-                    onClick={() => onEditScheduled(item)}
-                    className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:opacity-40"
-                  >
-                    <Icon name="edit" size={12} />
-                  </button>
-                ) : null}
-                {onCancelScheduled ? (
-                  <button
-                    type="button"
-                    disabled={disabled}
-                    aria-label="取消定时消息"
-                    onClick={() => onCancelScheduled(item.id)}
-                    className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-danger-text disabled:opacity-40"
-                  >
-                    <Icon name="trash" size={12} />
-                  </button>
-                ) : null}
-              </div>
+      {items.map((item, idx) => {
+        const statusLabel = item.status === "running" ? "发送中" : item.status === "error" ? "发送失败" : item.status === "unknown" ? "结果待确认" : "";
+        const menuItems: PopoverMenuItem[] = [
+          ...(onEditScheduled
+            ? [
+                {
+                  id: "edit",
+                  label: "编辑消息",
+                  icon: <Icon name="edit" size={14} />,
+                  disabled: disabled || item.canEdit === false,
+                  onSelect: () => onEditScheduled(item),
+                },
+              ]
+            : []),
+          ...(onCancelScheduled
+            ? [
+                {
+                  id: "delete",
+                  label: "删除消息",
+                  icon: <Icon name="trash" size={14} />,
+                  danger: true,
+                  disabled,
+                  onSelect: () => onCancelScheduled(item.id),
+                },
+              ]
+            : []),
+        ];
+
+        return (
+          <div
+            key={item.id}
+            role="listitem"
+            data-role="scheduled-message-row"
+            className={cn(
+              "scheduled-message-row flex min-h-[34px] max-[760px]:min-h-[36px] min-w-0 items-center justify-between gap-2 pr-[7px] pl-[10px] py-1 text-[length:var(--font-size,14px)]",
+              (idx > 0 || embedded) && "shadow-[inset_0_1px_var(--line)]",
+            )}
+          >
+            <div className="scheduled-message-info flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+              {/* 对齐 6072e9be6 conversation.css:1123：定时消息列表时钟图标固定 16px。 */}
+              <Icon name="clock" size={16} className="shrink-0 text-muted" />
+              <span className="scheduled-message-time shrink-0 text-[0.78571rem] font-medium tabular-nums whitespace-nowrap text-fg">
+                {formatDateTimeCompact(item.scheduledAtMs)}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-muted">{item.prompt}</span>
+              {statusLabel ? (
+                <span
+                  className={cn(
+                    "shrink-0 text-[0.78571rem]",
+                    item.status === "error" ? "text-danger-text" : item.status === "unknown" ? "text-warning-text" : "text-muted",
+                  )}
+                >
+                  {statusLabel}
+                </span>
+              ) : null}
             </div>
-          );
-        })}
-      </div>
+
+            {menuItems.length > 0 ? (
+              <div className="scheduled-message-actions flex shrink-0 items-center gap-0.5">
+                <PopoverMenu
+                  items={menuItems}
+                  side="top"
+                  align="end"
+                  menuWidth={112}
+                  popupAutoWidth
+                  trigger={
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label="定时消息操作"
+                      className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent text-muted hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Icon name="moreHorizontal" size={16} />
+                    </button>
+                  }
+                />
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -185,6 +247,8 @@ export function ScheduledMessagesListBar({ items, disabled = false, onEditSchedu
 export interface GoalStatusBarProps {
   readonly goal: ActiveGoalSnapshot | null | undefined;
   readonly disabled?: boolean;
+  /** 嵌入 `.composer-context` 统一面板时采用无套盒平铺条样式（Q-01） */
+  readonly embedded?: boolean;
   readonly onPause?: () => void;
   readonly onResume?: () => void;
   readonly onEdit?: () => void;
@@ -192,7 +256,7 @@ export interface GoalStatusBarProps {
   readonly className?: string;
 }
 
-export function GoalStatusBar({ goal, disabled = false, onPause, onResume, onEdit, onCancel, className }: GoalStatusBarProps) {
+export function GoalStatusBar({ goal, disabled = false, embedded = false, onPause, onResume, onEdit, onCancel, className }: GoalStatusBarProps) {
   if (!goal) return null;
   const statusText =
     goal.status === "running" ? "目标推进中" : goal.status === "paused" ? "目标已暂停" : goal.status === "completed" ? "目标已完成" : "目标已取消";
@@ -203,18 +267,17 @@ export function GoalStatusBar({ goal, disabled = false, onPause, onResume, onEdi
       data-goal-status={goal.status}
       aria-label="持续目标状态"
       className={cn(
-        "flex w-full flex-wrap items-center justify-between gap-2 rounded-[10px] border border-accent-solid/35 bg-accent-solid/8 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg",
+        "goal-area goal-status flex min-h-[34px] max-[760px]:min-h-[36px] w-full flex-wrap items-center justify-between gap-2 pr-[7px] pl-[10px] py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg",
+        embedded ? "shadow-[inset_0_1px_var(--line)]" : "rounded-[10px] border border-line bg-control",
         className,
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        {goal.status === "running" ? <Spinner size={13} data-icon="sessionActive" /> : <Icon name="sparkles" size={14} className="shrink-0 text-accent-text" />}
-        <Badge variant={goal.status === "running" ? "accent" : "neutral"} size="sm">
-          {statusText}
-        </Badge>
-        <span className="truncate font-medium text-fg">{goal.title || goal.prompt}</span>
+        {goal.status === "running" ? <Spinner size={13} data-icon="sessionActive" /> : <Icon name="target" size={14} className="shrink-0 text-accent-text" />}
+        <span className="shrink-0 font-semibold text-fg">{statusText}</span>
+        <span className="min-w-0 flex-1 truncate text-muted">{goal.title || goal.prompt}</span>
         {typeof goal.iterationCount === "number" && goal.iterationCount > 0 ? (
-          <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">第 {goal.iterationCount} 轮</span>
+          <span className="shrink-0 text-[0.78571rem] tabular-nums text-muted">第 {goal.iterationCount} 轮</span>
         ) : null}
       </div>
 
@@ -244,98 +307,264 @@ export function GoalStatusBar({ goal, disabled = false, onPause, onResume, onEdi
   );
 }
 
-/* ---------- 3. 提示词优化触发按钮、撤销恢复与右键设置弹层 ---------- */
+/* ---------- 3. 提示词优化纯 ✨️ 按钮 + 右键 600px 设置 Dialog（C-13） ---------- */
 
 export interface PromptOptimizationControlsProps {
   readonly state: PromptOptimizationState;
   readonly disabled?: boolean;
   readonly hasPromptText?: boolean;
+  readonly instances?: readonly NewChatInstanceOption[];
+  readonly models?: readonly ComposerModelCapability[];
+  readonly defaultSystemPrompt?: string;
   readonly onTrigger?: () => void;
   readonly onCancel?: () => void;
   readonly onUndo?: () => void;
   readonly onUpdateSettings?: (patch: Partial<PromptOptimizationSettings>) => void;
+  readonly onSaveSettings?: (settings: PromptOptimizationSettings) => void | Promise<void>;
 }
 
+/**
+ * 提示词优化入口与右键 600px 设置弹窗（C-13，对齐 conversation.css:236-274 与 prompt-optimization.js）：
+ * - 用户要求提示词优化在普通、加载和完成状态均固定显示彩色 `✨️`（24×28px 无文字按钮），加载态脉冲、完成态淡绿色底；
+ * - 用户确认右键设置弹窗效果稿：600px 宽、最大 760px 高；上方 2×2 四个 Select（会话实例 / 模型 / 思考深度 / 优化风格）+
+ *   跨整行非交互 `<div>` 上下文开关行（点击标题和说明文字不误触右侧 Switch）+ 系统提示词 textarea + 恢复默认 / 取消 / 保存。
+ */
 export function PromptOptimizationControls({
   state,
   disabled = false,
   hasPromptText = false,
+  instances = [],
+  models = [],
+  defaultSystemPrompt = "",
   onTrigger,
   onCancel,
   onUndo,
   onUpdateSettings,
+  onSaveSettings,
 }: PromptOptimizationControlsProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [draft, setDraft] = useState<PromptOptimizationSettings>(() => ({
+    instanceId: state.settings?.instanceId ?? instances[0]?.id ?? "",
+    model: state.settings?.model ?? "",
+    reasoningEffort: state.settings?.reasoningEffort ?? "",
+    style: state.settings?.style ?? "concise",
+    includeRecentContext: Boolean(state.settings?.includeRecentContext),
+    systemPrompt: state.settings?.systemPrompt ?? defaultSystemPrompt,
+  }));
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setDraft({
+      instanceId: state.settings?.instanceId ?? instances[0]?.id ?? "",
+      model: state.settings?.model ?? "",
+      reasoningEffort: state.settings?.reasoningEffort ?? "",
+      style: state.settings?.style ?? "concise",
+      includeRecentContext: Boolean(state.settings?.includeRecentContext),
+      systemPrompt: state.settings?.systemPrompt ?? defaultSystemPrompt,
+    });
+  }, [defaultSystemPrompt, instances, settingsOpen, state.settings]);
+
   const isLoading = state.status === "loading";
   const canUndo = state.status === "applied" && state.canUndo !== false && Boolean(onUndo);
+  const buttonState = isLoading ? "loading" : canUndo ? "optimized" : "idle";
+  const canOpenSettings = Boolean(onSaveSettings || onUpdateSettings);
+
+  // 用户要求提示词优化仅开放 Codex 与 Claude 实例
+  const eligibleInstances = useMemo(() => instances.filter(item => item.backend === "codex" || item.backend === "claude"), [instances]);
+  const selectedModelCap = useMemo(() => models.find(m => m.id === draft.model) ?? null, [draft.model, models]);
+  const effortOptions = useMemo(() => resolveComposerReasoningEffortOptions(selectedModelCap), [selectedModelCap]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      if (onSaveSettings) {
+        await onSaveSettings(draft);
+      } else {
+        onUpdateSettings?.(draft);
+      }
+      setSettingsOpen(false);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   return (
-    <div data-role="prompt-optimization-controls" className="inline-flex items-center gap-1">
-      <PopoverRoot open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <PopoverTrigger
-          render={
-            <button
-              type="button"
-              data-role="prompt-optimize-btn"
-              aria-label={isLoading ? "取消提示词优化" : canUndo ? "恢复优化前原文" : "优化提示词（右键打开设置）"}
-              title={isLoading ? "点击取消优化" : canUndo ? "点击恢复原文，右键调整优化设置" : "优化提示词（右键打开设置）"}
-              disabled={disabled || (!isLoading && !canUndo && !hasPromptText)}
-              onContextMenu={event => {
-                if (!onUpdateSettings) return;
-                event.preventDefault();
-                setSettingsOpen(true);
-              }}
-              onClick={event => {
-                event.preventDefault();
-                if (isLoading) onCancel?.();
-                else if (canUndo) onUndo?.();
-                else onTrigger?.();
-              }}
-              className={cn(
-                "elves-focus-ring inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border px-2 text-[length:var(--menu-description-font-size,11px)] select-none",
-                canUndo
-                  ? "border-accent-solid/40 bg-accent-solid/12 text-accent-text hover:bg-accent-solid/20"
-                  : "border-transparent bg-transparent text-muted hover:bg-hover hover:text-fg",
-                "disabled:cursor-not-allowed disabled:opacity-40",
-              )}
-            >
-              {isLoading ? <Spinner size={12} data-icon="sessionActive" /> : <Icon name={canUndo ? "refresh" : "sparkles"} size={13} />}
-              <span>{isLoading ? "取消优化" : canUndo ? "撤销优化" : "优化"}</span>
-            </button>
-          }
-        />
+    <div data-role="prompt-optimization-controls" className="inline-flex shrink-0 items-center">
+      <button
+        type="button"
+        data-role="prompt-optimize-btn"
+        data-state={buttonState}
+        aria-busy={isLoading}
+        aria-label={isLoading ? "取消提示词优化" : canUndo ? "恢复优化前原文" : "优化提示词"}
+        title={isLoading ? "点击取消优化" : canUndo ? "点击恢复原文，右键打开优化设置" : "优化提示词（右键打开设置）"}
+        disabled={disabled || (!isLoading && !canUndo && !hasPromptText)}
+        onContextMenu={event => {
+          if (!canOpenSettings) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setSettingsOpen(true);
+        }}
+        onClick={event => {
+          event.preventDefault();
+          if (isLoading) onCancel?.();
+          else if (canUndo) onUndo?.();
+          else onTrigger?.();
+        }}
+        className={cn(
+          "prompt-optimize-button elves-focus-ring grid h-7 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 p-0 text-fg select-none",
+          buttonState === "optimized"
+            ? "bg-[color-mix(in_srgb,var(--green)_14%,transparent)] hover:enabled:bg-[color-mix(in_srgb,var(--green)_20%,transparent)]"
+            : "bg-transparent hover:enabled:bg-hover",
+          buttonState === "loading" && "animate-pulse motion-reduce:animate-none",
+          "disabled:cursor-not-allowed disabled:opacity-45",
+        )}
+      >
+        {/* 对齐 6072e9be6 conversation.css:235：提示词优化 ✨️ 固定 16px 字号。 */}
+        <span aria-hidden="true" className="prompt-optimize-emoji text-[16px] leading-none">
+          {PROMPT_OPTIMIZATION_EMOJI}
+        </span>
+      </button>
 
-        {onUpdateSettings ? (
-          <PopoverContent side="top" align="start" className="w-[260px] p-3">
-            <div data-role="prompt-optimization-settings-popover" className="flex flex-col gap-2.5 text-[length:var(--control-font-size-sm,12px)]">
-              <div className="font-medium text-fg">提示词优化设置</div>
-              <div className="flex flex-col gap-1">
-                <span className="text-[length:var(--menu-description-font-size,11px)] text-muted">优化风格</span>
+      {canOpenSettings ? (
+        <ContainerDialog
+          open={settingsOpen}
+          onOpenChange={setSettingsOpen}
+          title="提示词优化设置"
+          className="prompt-optimization-settings w-[min(600px,calc(100vw-40px))] max-h-[min(760px,calc(100dvh-40px))]"
+          footer={
+            <>
+              <Button variant="ghost" size="md" disabled={saving} onClick={() => setSettingsOpen(false)}>
+                取消
+              </Button>
+              <Button variant="primary" size="md" loading={saving} onClick={() => void handleSave()}>
+                保存
+              </Button>
+            </>
+          }
+        >
+          <div data-role="prompt-optimization-settings-dialog" className="flex flex-col gap-3.5">
+            {/* 上方 2×2 四个 Select（会话实例 / 模型 / 思考深度 / 优化风格） */}
+            <div className="prompt-optimization-settings-grid grid grid-cols-2 gap-3 max-[560px]:grid-cols-1">
+              <div className="prompt-optimization-settings-field flex min-w-0 flex-col gap-[7px]">
+                <span className="text-[0.857143rem] text-muted">会话实例</span>
                 <Select
-                  ariaLabel="优化风格"
-                  options={PROMPT_OPTIMIZATION_STYLES.map(s => ({ value: s.value, label: s.label }))}
-                  value={state.settings?.style ?? "concise"}
-                  onValueChange={val => onUpdateSettings({ style: val as PromptOptimizationStyle })}
-                  size="sm"
+                  ariaLabel="优化会话实例"
+                  width="full"
+                  size="md"
                   searchMode="off"
+                  value={draft.instanceId}
+                  onValueChange={val => setDraft(prev => ({ ...prev, instanceId: val }))}
+                  options={
+                    eligibleInstances.length > 0
+                      ? eligibleInstances.map(inst => ({
+                          value: inst.id,
+                          label: inst.label,
+                          icon: <Icon name={inst.backend} size="1em" />,
+                          disabled: inst.disabled || inst.ready === false,
+                        }))
+                      : [{ value: draft.instanceId || "codex:local", label: draft.instanceId || "默认实例" }]
+                  }
                 />
               </div>
-              <label className="flex items-center justify-between gap-2 text-[length:var(--menu-description-font-size,11px)] text-fg-secondary">
-                <span>结合近期对话上下文</span>
-                <Switch
-                  checked={Boolean(state.settings?.includeRecentContext)}
-                  onCheckedChange={checked => onUpdateSettings({ includeRecentContext: checked })}
+
+              <div className="prompt-optimization-settings-field flex min-w-0 flex-col gap-[7px]">
+                <span className="text-[0.857143rem] text-muted">模型</span>
+                <Select
+                  ariaLabel="优化模型"
+                  width="full"
+                  size="md"
+                  searchMode="on"
+                  searchPlaceholder="搜索或选择模型"
+                  value={draft.model}
+                  onValueChange={val => setDraft(prev => ({ ...prev, model: val }))}
+                  options={
+                    models.length > 0
+                      ? models
+                          .filter(m => m.hidden !== true)
+                          .map(m => ({
+                            value: m.id,
+                            label: m.displayName || m.id,
+                            description: m.displayName && m.displayName !== m.id ? m.id : undefined,
+                          }))
+                      : [{ value: draft.model || "", label: draft.model || "沿用默认模型" }]
+                  }
                 />
-              </label>
+              </div>
+
+              <div className="prompt-optimization-settings-field flex min-w-0 flex-col gap-[7px]">
+                <span className="text-[0.857143rem] text-muted">{REASONING_EFFORT_FIELD_LABEL}</span>
+                <Select
+                  ariaLabel={`优化${REASONING_EFFORT_FIELD_LABEL}`}
+                  width="full"
+                  size="md"
+                  searchMode="off"
+                  disabled={effortOptions.length === 0}
+                  value={draft.reasoningEffort}
+                  onValueChange={val => setDraft(prev => ({ ...prev, reasoningEffort: val }))}
+                  options={
+                    effortOptions.length > 0
+                      ? effortOptions.map(opt => ({ value: opt.value, label: opt.label }))
+                      : [{ value: draft.reasoningEffort || "", label: "默认" }]
+                  }
+                />
+              </div>
+
+              <div className="prompt-optimization-settings-field flex min-w-0 flex-col gap-[7px]">
+                <span className="text-[0.857143rem] text-muted">优化风格</span>
+                <Select
+                  ariaLabel="优化风格"
+                  width="full"
+                  size="md"
+                  searchMode="off"
+                  value={draft.style}
+                  onValueChange={val => setDraft(prev => ({ ...prev, style: val as PromptOptimizationStyle }))}
+                  options={PROMPT_OPTIMIZATION_STYLES.map(s => ({ value: s.value, label: s.label }))}
+                />
+              </div>
+
+              {/* 用户要求跨整行开关行使用非交互 div，点击标题与说明文字绝不误触右侧 Switch */}
+              <div className="prompt-optimization-context-row col-span-full mt-0.5 flex min-h-[36px] items-center justify-between gap-3 border-t border-line/70 pt-1.5">
+                <div className="prompt-optimization-context-copy inline-flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1.5 cursor-default select-none">
+                  <span className="prompt-optimization-context-title text-[length:var(--control-font-size-md,13px)] text-fg">结合近期对话上下文</span>
+                  <span className="prompt-optimization-context-hint text-[length:var(--control-font-size-sm,12px)] text-muted">
+                    携带本会话近期消息辅助补全意图
+                  </span>
+                </div>
+                <Switch
+                  aria-label="结合近期对话上下文"
+                  checked={draft.includeRecentContext}
+                  onCheckedChange={checked => setDraft(prev => ({ ...prev, includeRecentContext: checked }))}
+                />
+              </div>
             </div>
-          </PopoverContent>
-        ) : null}
-      </PopoverRoot>
+
+            <div className="prompt-optimization-settings-prompt flex flex-col">
+              <div className="prompt-optimization-prompt-heading mb-[7px] flex min-h-[32px] items-center justify-between gap-3 text-[0.857143rem] text-muted">
+                <span>系统提示词</span>
+                <button
+                  type="button"
+                  onClick={() => setDraft(prev => ({ ...prev, systemPrompt: defaultSystemPrompt }))}
+                  className="elves-focus-ring cursor-pointer border-0 bg-transparent p-0 text-[length:var(--control-font-size-sm,12px)] text-muted hover:text-fg"
+                >
+                  恢复默认
+                </button>
+              </div>
+              <textarea
+                aria-label="提示词优化系统提示词"
+                value={draft.systemPrompt ?? ""}
+                onChange={event => setDraft(prev => ({ ...prev, systemPrompt: event.target.value }))}
+                className="elves-focus-ring block min-h-[210px] max-h-[45dvh] w-full resize-y rounded-[10px] border border-line bg-composer px-3 py-2.5 font-mono text-[0.857143rem] leading-[1.65] text-fg outline-none"
+              />
+            </div>
+          </div>
+        </ContainerDialog>
+      ) : null}
     </div>
   );
 }
 
-/* ---------- 4. Fast 开关与 Claude / AGY 5h/7d 额度条 + 320px 详情弹层 ---------- */
+/* ---------- 4. Fast 纯闪电 SVG 开关（C-13：28×28px + #3b82f6 + fast-flow 动效 + -6px 贴模型钮） ---------- */
 
 export interface FastModeToggleProps {
   readonly enabled: boolean;
@@ -345,6 +574,11 @@ export interface FastModeToggleProps {
   readonly onToggle: (nextEnabled: boolean) => void;
 }
 
+/**
+ * 输入区 Fast 闪电按钮（C-13，对齐 conversation.css:324-342 与 workspace-app.css:407-446）：
+ * - 28×28px（手机 32×36px）纯闪电图标按钮，关闭态空心 muted，开启态（`aria-pressed="true"`）经 `.fast-bolt::after` 驱动 2s 1.5 遍蓝色流光；
+ * - 桌面端工具栏内通过 `.fast-button + .model-button` 负外边距 `-6px` 紧贴模型名称左侧（手机归零避免重叠）。
+ */
 export function FastModeToggle({ enabled, loading = false, disabled = false, reason, onToggle }: FastModeToggleProps) {
   return (
     <button
@@ -353,19 +587,18 @@ export function FastModeToggle({ enabled, loading = false, disabled = false, rea
       aria-pressed={enabled}
       aria-busy={loading}
       aria-label={enabled ? "关闭本会话 Fast" : "开启本会话 Fast"}
-      title={reason || (enabled ? "Fast 模式已开启" : "开启 Fast 快速模式")}
+      title={reason || (enabled ? "Fast 模式已开启" : "开启本会话 Fast")}
       disabled={disabled || loading}
       onClick={() => onToggle(!enabled)}
       className={cn(
-        "elves-focus-ring inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border px-2 text-[length:var(--menu-description-font-size,11px)] font-medium select-none",
-        enabled
-          ? "border-accent-solid/45 bg-accent-solid/14 text-accent-text hover:bg-accent-solid/22"
-          : "border-transparent bg-transparent text-muted hover:bg-hover hover:text-fg",
-        "disabled:cursor-not-allowed disabled:opacity-45",
+        "fast-button elves-focus-ring grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent p-0 text-muted select-none",
+        "hover:enabled:bg-composer-hover disabled:cursor-not-allowed disabled:opacity-45",
+        "max-[760px]:h-9 max-[760px]:w-8 [&+.model-button]:-ml-1.5 max-[760px]:[&+.model-button]:ml-0",
       )}
     >
-      <Icon name="sparkles" size={12} />
-      <span>Fast</span>
+      <span className="fast-bolt relative block h-[18px] w-[18px]" aria-hidden="true">
+        <Icon name="fastLightning" size={18} className="block h-full w-full" />
+      </span>
     </button>
   );
 }
@@ -384,7 +617,7 @@ export interface InstanceQuotaIndicatorProps {
   readonly className?: string;
 }
 
-/** Claude / Antigravity 5h/7d 额度条与固定 320px 详情弹层（对齐 claude-usage.js）。 */
+/** Claude / Antigravity 5h/7d 额度条与固定 320px 详情弹层（独立复用入口）。 */
 export function InstanceQuotaIndicator({ quota, className }: InstanceQuotaIndicatorProps) {
   const sortedGroups = useMemo(() => sortAntigravityQuotaGroups(quota?.groups), [quota?.groups]);
   const [selectedGroupId, setSelectedGroupId] = useState<string>(() => sortedGroups[0]?.id ?? "gemini");
@@ -404,15 +637,14 @@ export function InstanceQuotaIndicator({ quota, className }: InstanceQuotaIndica
         aria-label={`查看 ${quota.backend === "antigravity" ? "Antigravity" : "Claude"} 5h/7d 额度详情`}
         className={cn(
           "elves-focus-ring inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[8px] border border-transparent bg-transparent px-2",
-          "text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted select-none hover:bg-hover hover:text-fg",
+          "text-[length:var(--menu-description-font-size,11px)] tabular-nums text-fg select-none hover:bg-hover",
           className,
         )}
       >
         <span>{compactLabel || "额度"}</span>
       </PopoverTrigger>
 
-      {/* 固定 320px 详情弹层（对齐 claude-usage.js 320px 规范） */}
-      <PopoverContent side="top" align="end" data-role="instance-quota-popover" className="w-[320px] p-3">
+      <PopoverContent side="top" align="end" data-role="instance-quota-popover" className="w-[320px] max-w-[calc(100vw-16px)] p-[14px]">
         <div className="flex flex-col gap-2.5 text-[length:var(--control-font-size-sm,12px)]">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate font-medium text-fg">{quota.accountEmail || (quota.backend === "antigravity" ? "Antigravity 额度" : "Claude 额度")}</span>
@@ -432,21 +664,18 @@ export function InstanceQuotaIndicator({ quota, className }: InstanceQuotaIndica
             />
           ) : null}
 
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-3">
             {windows.map(win => (
-              <div key={win.key} className="flex flex-col gap-1">
+              <div key={win.key} className="flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-[length:var(--menu-description-font-size,11px)] tabular-nums">
                   <span className="font-medium text-fg">{win.label}窗口</span>
                   <span className="text-muted">
                     剩余 {win.remainingPercent}% · {formatResetTime(win.resetAtMs)}
                   </span>
                 </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover">
+                <div className="h-[3px] w-full overflow-hidden rounded-[2px] bg-[color-mix(in_srgb,var(--text)_18%,transparent)]">
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width] duration-150",
-                      win.remainingPercent <= 15 ? "bg-danger-solid" : win.remainingPercent <= 35 ? "bg-warning-text" : "bg-accent-solid",
-                    )}
+                    className="h-full bg-[color-mix(in_srgb,var(--text)_70%,transparent)] transition-[width] duration-150"
                     style={{ width: `${Math.min(100, Math.max(0, win.remainingPercent))}%` }}
                   />
                 </div>

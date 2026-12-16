@@ -176,13 +176,15 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
     };
   }
   if (kind === "image" || kind === "picture") {
-    const dataUrl = safeUrl(raw.dataUrl, isSafeImageSourceUrl);
+    // 对齐 I-10 & 6072e9be6:file-preview.js:248：工作区文件图片预览经静态 SVG XML 净化后放行安全 SVG 与 ICO
+    const allowImageWithSvg = (url: string) => isSafeImageSourceUrl(url, undefined, { allowSvg: true });
+    const dataUrl = safeUrl(raw.dataUrl, allowImageWithSvg);
     return {
       ...base,
       previewKind: "image",
-      imageUrl: safeUrl(raw.resource, isSafeImageSourceUrl) ?? dataUrl,
+      imageUrl: safeUrl(raw.resource, allowImageWithSvg) ?? dataUrl,
       dataUrl,
-      thumbnailUrl: safeUrl(raw.thumbnail, isSafeImageSourceUrl),
+      thumbnailUrl: safeUrl(raw.thumbnail, allowImageWithSvg),
       mime: asOptionalString(raw.mime),
       width: asOptionalNumber(raw.width),
       height: asOptionalNumber(raw.height),
@@ -197,6 +199,8 @@ function normalizeFilePreview(raw: Record<string, unknown>, requestedPath: strin
       mediaUrl: safeUrl(raw.resource, isSafeMediaStreamUrl),
       posterUrl: safeUrl(raw.poster, isSafeImageSourceUrl),
       duration: asOptionalNumber(raw.duration),
+      width: asOptionalNumber(raw.width),
+      height: asOptionalNumber(raw.height),
     };
   }
   if (kind === "pdfPage") {

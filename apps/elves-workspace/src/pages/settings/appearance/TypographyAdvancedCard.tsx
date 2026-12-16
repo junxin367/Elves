@@ -60,7 +60,7 @@ function FontSizeRow({ id, title, description, min, max, value, leadingControl, 
           <DraftInput<number>
             id={id}
             unit="px"
-            width={100}
+            width={120}
             size="md"
             min={min}
             max={max}
@@ -268,7 +268,7 @@ export function TypographyAdvancedCard({ bridge, appearanceState, onAppearanceUp
                   title={`恢复为 ${readingBounds.default}px`}
                   onClick={() => applyUpdate({ fileReadingFontSize: readingBounds.default })}
                 >
-                  恢复默认 ({readingBounds.default}px)
+                  恢复默认
                 </Button>
               }
               onCommit={fileReadingFontSize => applyUpdate({ fileReadingFontSize })}

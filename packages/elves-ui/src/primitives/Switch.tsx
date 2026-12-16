@@ -53,7 +53,7 @@ export function Switch({
         "relative inline-flex h-5 w-[34px] min-w-[34px] shrink-0 items-center rounded-full border p-0",
         "border-[color-mix(in_srgb,var(--line)_82%,var(--muted))] bg-composer",
         "cursor-pointer select-none touch-manipulation align-middle",
-        "transition-[background-color,border-color,opacity] duration-150 motion-reduce:transition-none",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         "hover:not-data-[disabled]:border-muted",
         "data-[checked]:border-accent-solid data-[checked]:bg-accent-solid",
         isMixed && "border-[color-mix(in_srgb,var(--line)_75%,var(--muted))] bg-control-hover",

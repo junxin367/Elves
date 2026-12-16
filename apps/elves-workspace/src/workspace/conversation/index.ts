@@ -34,7 +34,8 @@ export {
 export { ComposerChipsBar, type ComposerChipsBarProps } from "./ComposerChipsBar";
 export { ConversationPane, type ConversationPaneProps, type MessageQuoteSelectionPayload } from "./ConversationPane";
 export { ElicitationFormCard, type ElicitationFormCardProps } from "./ElicitationFormCard";
-export { MediaLightbox, MessageMediaStrip, type MediaLightboxProps, type MessageMediaStripProps } from "./MediaLightbox";
+export { MediaLightbox, MessageMediaStrip, VideoLightbox, type MediaLightboxProps, type MessageMediaStripProps } from "./MediaLightbox";
+export type { ComposerMetricsSnapshot, ContextWindowUsageInput } from "./ComposerFooterBar";
 export { MessageEditInline, type MessageEditInlineProps, type MessageEditSavePayload } from "./MessageEditInline";
 export {
   CompactionDivider,
@@ -61,7 +62,7 @@ export {
   type PromptSubmitPayload,
 } from "./PromptComposer";
 export { QuestionDeckCard, type QuestionDeckCardProps } from "./QuestionDeckCard";
-export { QueueSection, type QueueSectionProps } from "./QueueSection";
+export { QueueSection, type QueueDisplayItem, type QueueSectionProps } from "./QueueSection";
 export {
   MessageQuotesBar,
   QuoteSelectionToolbar,

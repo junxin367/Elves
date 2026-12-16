@@ -1,38 +1,20 @@
-import { Badge, Button, ContainerDialog, Icon, Spinner, StateBlock, StateStage } from "@elves/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge, Button, Icon, StateStage } from "@elves/ui";
 import { formatByteSize } from "../../../../../assets/harness/format.js";
-import { type TextWindowNavigationState, isSafeMediaStreamUrl } from "./readerModels";
+import {
+  IMAGE_PREVIEW_LOAD_DELAY_MS,
+  MEDIA_LOAD_TIMEOUT_MS,
+  VIDEO_PREVIEW_LOADING_DELAY_MS,
+  activeMediaDialogClosers,
+  closeActiveMediaPreviews,
+} from "../media";
+import type { TextWindowNavigationState } from "./readerModels";
 import type { ReaderFileContent, ReaderFileFormatRequest, ReaderFileWindowRequest } from "./readerTypes";
 
 /*
- * 媒体弹窗互斥协调、视频全屏弹窗（#video-preview-dialog）、大文件分窗导航与不可预览降级卡。
+ * 大文件分窗导航与不可预览降级卡；媒体弹窗互斥注册表统一由 ../media 单一真源提供（底座 B，已移除旧 ContainerDialog 视频弹窗）。
  */
 
-export const IMAGE_PREVIEW_LOAD_DELAY_MS = 150;
-export const MEDIA_LOAD_TIMEOUT_MS = 15_000;
-
-export const activeMediaDialogClosers = new Set<() => void>();
-
-/**
- * 互斥关闭全部在途媒体弹窗（图片灯箱与视频全屏弹窗）：
- * 用户要求图片、视频与流程图查看共用同一个顶层媒体预览容器（PC 同文档侧边标签与独立预览窗直接复用），
- * 打开新预览前按 [open] 互斥关闭全部在途媒体弹窗并收起旧弹层。
- */
-export function closeActiveMediaPreviews(except?: () => void): void {
-  for (const closer of [...activeMediaDialogClosers]) {
-    if (closer === except) continue;
-    try {
-      closer();
-    } catch {}
-  }
-  if (typeof document !== "undefined") {
-    for (const dlg of document.querySelectorAll<HTMLDialogElement>("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]")) {
-      try {
-        dlg.close();
-      } catch {}
-    }
-  }
-}
+export { IMAGE_PREVIEW_LOAD_DELAY_MS, MEDIA_LOAD_TIMEOUT_MS, VIDEO_PREVIEW_LOADING_DELAY_MS, activeMediaDialogClosers, closeActiveMediaPreviews };
 
 /* ---------- 1. 大文件分窗导航条 ---------- */
 
@@ -107,169 +89,7 @@ export function TextWindowToolbar({ navigation, loading = false, onLoadWindow }:
   );
 }
 
-/* ---------- 2. 视频全屏弹窗（#video-preview-dialog，方案 A 画面内浮层） ---------- */
-
-export interface VideoLightboxDialogProps {
-  readonly open: boolean;
-  readonly onOpenChange: (open: boolean, resumeTime?: number) => void;
-  readonly src: string;
-  readonly poster?: string;
-  readonly title: string;
-  readonly initialTime?: number;
-  readonly autoplay?: boolean;
-  readonly loadDelayMs?: number;
-  readonly loadTimeoutMs?: number;
-}
-
-export function VideoLightboxDialog({
-  open,
-  onOpenChange,
-  src,
-  poster,
-  title,
-  initialTime = 0,
-  autoplay = false,
-  loadDelayMs = IMAGE_PREVIEW_LOAD_DELAY_MS,
-  loadTimeoutMs = MEDIA_LOAD_TIMEOUT_MS,
-}: VideoLightboxDialogProps) {
-  const safeSrc = isSafeMediaStreamUrl(src) ? src.trim() : null;
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const pendingSeekRef = useRef<number | null>(initialTime > 0 ? initialTime : null);
-  const [overlay, setOverlay] = useState<{ kind: "none" | "loading" | "error"; message: string }>({ kind: "none", message: "" });
-  const delayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const retryBtnRef = useRef<HTMLButtonElement | null>(null);
-  const closeSelfRef = useRef<() => void>(() => {});
-
-  const clearTimers = useCallback(() => {
-    if (delayRef.current) clearTimeout(delayRef.current);
-    if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    delayRef.current = null;
-    timeoutRef.current = null;
-  }, []);
-
-  const handleClose = useCallback(() => {
-    clearTimers();
-    const el = videoRef.current;
-    const resumeTime = pendingSeekRef.current ?? (el && Number.isFinite(el.currentTime) ? el.currentTime : initialTime);
-    el?.pause();
-    onOpenChange(false, resumeTime);
-  }, [clearTimers, initialTime, onOpenChange]);
-  closeSelfRef.current = handleClose;
-
-  useEffect(() => {
-    if (!open || !safeSrc) {
-      clearTimers();
-      setOverlay({ kind: "none", message: "" });
-      return;
-    }
-    const closer = () => closeSelfRef.current();
-    closeActiveMediaPreviews(closer);
-    activeMediaDialogClosers.add(closer);
-    pendingSeekRef.current = initialTime > 0 ? initialTime : null;
-    setOverlay({ kind: "none", message: "" });
-    return () => {
-      clearTimers();
-      activeMediaDialogClosers.delete(closer);
-    };
-  }, [clearTimers, initialTime, open, safeSrc]);
-
-  const scheduleLoadingOverlay = useCallback(() => {
-    clearTimers();
-    delayRef.current = setTimeout(() => {
-      setOverlay(prev => (prev.kind === "error" ? prev : { kind: "loading", message: "正在缓冲视频…" }));
-    }, loadDelayMs);
-    timeoutRef.current = setTimeout(() => {
-      setOverlay({ kind: "error", message: "视频加载超时，请重试或检查连接。" });
-    }, loadTimeoutMs);
-  }, [clearTimers, loadDelayMs, loadTimeoutMs]);
-
-  if (!open || !safeSrc) return null;
-
-  return (
-    <ContainerDialog
-      open={open}
-      onOpenChange={next => {
-        if (!next) handleClose();
-      }}
-      title={title || "视频预览"}
-      className="w-[min(92vw,1120px)] max-h-[min(92dvh,860px)]"
-      bodyClassName="p-0 overflow-hidden"
-    >
-      <div
-        id="video-preview-dialog"
-        data-video-preview-dialog="true"
-        className="video-preview-stage relative flex min-h-[360px] flex-1 items-center justify-center bg-black"
-      >
-        <video
-          ref={videoRef}
-          src={safeSrc}
-          poster={poster}
-          controls
-          autoPlay={autoplay}
-          preload="none"
-          playsInline
-          disablePictureInPicture
-          controlsList="nodownload noremoteplayback"
-          onLoadedMetadata={event => {
-            const el = event.currentTarget;
-            if (pendingSeekRef.current !== null && pendingSeekRef.current > 0) {
-              try {
-                el.currentTime = pendingSeekRef.current;
-                pendingSeekRef.current = null;
-              } catch {}
-            }
-          }}
-          onWaiting={scheduleLoadingOverlay}
-          onCanPlay={() => {
-            clearTimers();
-            setOverlay({ kind: "none", message: "" });
-          }}
-          onPlaying={() => {
-            clearTimers();
-            setOverlay({ kind: "none", message: "" });
-          }}
-          onPause={() => {
-            clearTimers();
-            setOverlay(prev => (prev.kind === "loading" ? { kind: "none", message: "" } : prev));
-          }}
-          onError={() => {
-            clearTimers();
-            setOverlay({ kind: "error", message: "视频解码失败或连接中断。" });
-          }}
-          className="max-h-[78dvh] max-w-full"
-        />
-
-        {overlay.kind === "loading" ? (
-          <div role="status" className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45">
-            <div className="flex items-center gap-2 rounded-full bg-bg/95 px-3 py-1.5 text-[length:var(--control-font-size-sm,12px)] text-fg shadow-sm">
-              <Spinner size={14} />
-              <span>{overlay.message}</span>
-            </div>
-          </div>
-        ) : overlay.kind === "error" ? (
-          <div role="alert" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/65 p-4 text-center">
-            <span className="text-[length:var(--control-font-size-sm,12px)] text-white">{overlay.message}</span>
-            <Button
-              ref={retryBtnRef}
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setOverlay({ kind: "none", message: "" });
-                videoRef.current?.load();
-                void videoRef.current?.play().catch(() => {});
-              }}
-            >
-              重试
-            </Button>
-          </div>
-        ) : null}
-      </div>
-    </ContainerDialog>
-  );
-}
-
-/* ---------- 3. 不可预览 / 二进制 / 超大文件降级卡 ---------- */
+/* ---------- 2. 不可预览 / 二进制 / 超大文件降级卡 ---------- */
 
 export interface UnavailableFileCardProps {
   readonly filePath: string;
@@ -279,6 +99,11 @@ export interface UnavailableFileCardProps {
   readonly onRequestFormat?: (request: ReaderFileFormatRequest) => void;
 }
 
+/*
+ * 用户确认不支持预览使用内容区 4/6 线视觉居中的图标、标题和原因，顶部文件名、路径与大小保留。
+ * 72×72px 圆角图标底（rounded-[20px]）、48×56px 文档图标 SVG、16px 间距与 24px 留白沿用基线确认稿（6072e9be6:features.css:1826-1834）；
+ * 220px 最小高度容纳状态组，窄矮面板允许滚动（4:6 弹簧留白自动归零不裁切）；标题和说明随页面字号缩放，14px 基准下约为 16px / 13px。
+ */
 export function UnavailableFileCard({ filePath, fileData, onOpenInDefaultApp, onDownloadFile, onRequestFormat }: UnavailableFileCardProps) {
   const extMatch = /\.([a-z0-9]{1,8})$/i.exec(filePath || fileData.path || "");
   const format = (fileData.format || extMatch?.[1] || "FILE").toUpperCase();
@@ -288,43 +113,60 @@ export function UnavailableFileCard({ filePath, fileData, onOpenInDefaultApp, on
   const sizeHint = typeof fileData.size === "number" ? `文件大小：${formatByteSize(fileData.size)}。` : "";
   const extraHint = fileData.unavailableHint?.trim() || "";
   const fullDesc = [reason, sizeHint, extraHint].filter(Boolean).join(" ");
+  const hasActions = Boolean(
+    (fileData.pdfTextAvailable && onRequestFormat) || (fileData.tableTextAvailable && onRequestFormat) || onOpenInDefaultApp || onDownloadFile,
+  );
 
   return (
-    <StateStage className="px-4" data-reader-preview="unavailable">
-      <StateBlock
-        kind="empty"
-        icon={
-          <span className="font-mono text-[length:var(--menu-description-font-size,11px)] font-semibold uppercase tracking-tight text-fg-secondary">
-            {format.slice(0, 5)}
-          </span>
-        }
-        title="暂不支持预览此文件"
-        description={fullDesc}
-        actions={
-          <>
-            {fileData.pdfTextAvailable && onRequestFormat ? (
-              <Button variant="secondary" size="sm" onClick={() => onRequestFormat({ representation: "text" })}>
-                提取文字
-              </Button>
-            ) : null}
-            {fileData.tableTextAvailable && onRequestFormat ? (
-              <Button variant="secondary" size="sm" onClick={() => onRequestFormat({ representation: "text" })}>
-                按文本查看
-              </Button>
-            ) : null}
-            {onOpenInDefaultApp ? (
-              <Button variant="primary" size="sm" leadingIcon={<Icon name="externalLink" size={14} />} onClick={() => onOpenInDefaultApp(filePath)}>
-                在本地默认应用打开
-              </Button>
-            ) : null}
-            {onDownloadFile ? (
-              <Button variant="secondary" size="sm" leadingIcon={<Icon name="arrowDown" size={14} />} onClick={() => onDownloadFile(filePath)}>
-                下载
-              </Button>
-            ) : null}
-          </>
-        }
-      />
-    </StateStage>
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" data-reader-preview="unavailable">
+      <StateStage className="min-h-[max(100%,220px)] px-6 py-6">
+        <section role="status" className="file-unavailable-preview mx-auto flex min-w-0 flex-col items-center text-center">
+          <div
+            aria-hidden="true"
+            className="file-unavailable-icon mb-4 grid h-[72px] w-[72px] shrink-0 place-items-center rounded-[20px] bg-[color-mix(in_srgb,var(--muted)_7%,transparent)] text-muted"
+          >
+            <svg viewBox="0 0 48 56" width={48} height={56} fill="none" className="block h-[56px] w-[48px]">
+              <path d="M12 4h17l9 9v37a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" stroke="currentColor" strokeWidth={1.5} strokeLinejoin="round" />
+              <path d="M29 4v9h9" stroke="currentColor" strokeWidth={1.5} strokeLinejoin="round" />
+              <path d="M17 21h14M17 27h10" stroke="currentColor" strokeOpacity={0.45} strokeWidth={1.5} strokeLinecap="round" />
+              <rect x={3} y={34} width={42} height={17} rx={4} fill="var(--bg)" stroke="currentColor" strokeOpacity={0.5} />
+              <text x={24} y={46} textAnchor="middle" fontFamily="Arial,sans-serif" fontSize={10} fontWeight={600} fill="currentColor">
+                {format.slice(0, 6)}
+              </text>
+            </svg>
+          </div>
+          <div className="file-unavailable-copy w-full max-w-[320px] min-w-0">
+            <h2 className="m-0 font-semibold leading-[1.5] text-fg text-[length:calc(var(--font-size,14px)*8/7)]">暂不支持预览此文件</h2>
+            <p className="mt-2 mb-0 text-fg-secondary text-[length:calc(var(--font-size,14px)*13/14)] leading-[calc(var(--font-size,14px)*11/7)] break-words">
+              {fullDesc}
+            </p>
+          </div>
+          {hasActions ? (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {fileData.pdfTextAvailable && onRequestFormat ? (
+                <Button variant="secondary" size="sm" onClick={() => onRequestFormat({ representation: "text" })}>
+                  提取文字
+                </Button>
+              ) : null}
+              {fileData.tableTextAvailable && onRequestFormat ? (
+                <Button variant="secondary" size="sm" onClick={() => onRequestFormat({ representation: "text" })}>
+                  按文本查看
+                </Button>
+              ) : null}
+              {onOpenInDefaultApp ? (
+                <Button variant="primary" size="sm" leadingIcon={<Icon name="externalLink" size="1em" />} onClick={() => onOpenInDefaultApp(filePath)}>
+                  在本地默认应用打开
+                </Button>
+              ) : null}
+              {onDownloadFile ? (
+                <Button variant="secondary" size="sm" leadingIcon={<Icon name="arrowDown" size="1em" />} onClick={() => onDownloadFile(filePath)}>
+                  下载
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      </StateStage>
+    </div>
   );
 }

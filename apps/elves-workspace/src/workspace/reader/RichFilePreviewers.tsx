@@ -14,17 +14,18 @@ export {
   type ImageDiffPreviewerProps,
   ImageFilePreviewer,
   type ImageFilePreviewerProps,
-  ImageLightboxDialog,
-  type ImageLightboxDialogProps,
   MEDIA_LOAD_TIMEOUT_MS,
   MediaFilePreviewer,
   type MediaFilePreviewerProps,
+  SharedImageLightbox,
+  type SharedImageLightboxProps,
+  SharedVideoLightbox,
+  type SharedVideoLightboxProps,
   TextWindowToolbar,
   type TextWindowToolbarProps,
   UnavailableFileCard,
   type UnavailableFileCardProps,
-  VideoLightboxDialog,
-  type VideoLightboxDialogProps,
+  VIDEO_PREVIEW_LOADING_DELAY_MS,
   closeActiveMediaPreviews,
 } from "./MediaAndImagePreviewers";
 
@@ -51,7 +52,8 @@ function resolveSafeCellStyle(style: ReaderSpreadsheetStyle | undefined, wrap: b
   if (style.color && HEX_COLOR_RE.test(style.color)) result.color = style.color;
   if (style.background && HEX_COLOR_RE.test(style.background)) result.backgroundColor = style.background;
   if (typeof style.fontSize === "number" && Number.isFinite(style.fontSize) && style.fontSize >= 6 && style.fontSize <= 72) {
-    result.fontSize = `${Math.round((style.fontSize * 4) / 3)}px`;
+    // 对齐 6072e9be6 session-files.js:367,374：以 9pt 为基准跟随 --file-reading-font-size（6~32px）等比缩放
+    result.fontSize = `calc(var(--file-reading-font-size, 13px) * ${Number((style.fontSize / 9).toFixed(4))})`;
   }
   const decorations = [style.underline && "underline", style.strike && "line-through"].filter(Boolean);
   if (decorations.length > 0) result.textDecoration = decorations.join(" ");
@@ -170,14 +172,14 @@ export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: R
             <StateBlock kind="empty" title="此文档没有可读取的正文" description="文档可能为空白页、纯扫描图片或受密码保护。" />
           </StateStage>
         ) : (
-          <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+          <div className="mx-auto flex max-w-[780px] flex-col gap-5 text-[length:var(--file-reading-font-size,13px)]">
             {visibleSections.map((section, sIdx) => (
               <section key={`${section.title ?? "sec"}-${sIdx}`} className="flex flex-col gap-2.5">
-                {section.title ? <h2 className="m-0 border-b border-line pb-1 text-[16px] font-semibold text-fg">{section.title}</h2> : null}
+                {section.title ? <h2 className="m-0 border-b border-line pb-1 text-[1.25em] font-semibold text-fg">{section.title}</h2> : null}
                 {section.blocks.map((block, bIdx) => {
                   if (block.kind === "heading") {
                     return (
-                      <h3 key={bIdx} className="m-0 pt-1 text-[14px] font-semibold text-fg">
+                      <h3 key={bIdx} className="m-0 pt-1 text-[1.15em] font-semibold text-fg">
                         {block.text}
                       </h3>
                     );
@@ -186,7 +188,7 @@ export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: R
                     const maxCols = Math.max(0, ...block.rows.map(row => row.length));
                     return (
                       <div key={bIdx} className="overflow-x-auto rounded-[6px] border border-line">
-                        <table className="w-full border-collapse text-left text-[length:var(--control-font-size-sm,12px)]">
+                        <table className="w-full border-collapse text-left text-[1em]">
                           <tbody>
                             {block.rows.map((row, rIdx) => (
                               <tr key={rIdx} className="border-b border-line/70 last:border-b-0">
@@ -203,7 +205,7 @@ export function RichDocumentPreviewer({ filePath, fileData, onRequestFormat }: R
                     );
                   }
                   return (
-                    <p key={bIdx} className="m-0 whitespace-pre-wrap text-[14px] leading-[1.65] text-fg">
+                    <p key={bIdx} className="m-0 whitespace-pre-wrap text-[1em] leading-[1.65] text-fg">
                       {block.text}
                     </p>
                   );
@@ -306,7 +308,7 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
     >
       <table
         style={{ tableLayout: layout === "original" ? "fixed" : "auto" }}
-        className="border-collapse text-left font-mono text-[length:var(--control-font-size-sm,12px)] text-fg"
+        className="border-collapse text-left font-mono text-[length:var(--file-reading-font-size,13px)] text-fg"
       >
         <colgroup>
           <col style={{ width: "calc(var(--sheet-row-number-digits, 2) * 1ch + 20px)" }} />
@@ -316,11 +318,11 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
         </colgroup>
         <thead className="sticky top-0 z-10 bg-side">
           <tr className="border-b border-line">
-            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none">
+            <th scope="col" className="border-r border-line px-2 py-1.5 text-center font-medium text-muted select-none max-[760px]:text-[11px]">
               #
             </th>
             {Array.from({ length: sheet.columnCount }, (_, colIdx) => (
-              <th key={colIdx} scope="col" className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0">
+              <th key={colIdx} scope="col" className="border-r border-line px-2 py-1.5 font-semibold text-fg-secondary last:border-r-0 max-[760px]:text-[11px]">
                 {spreadsheetColumnLabel(colIdx)}
               </th>
             ))}
@@ -329,7 +331,10 @@ function SpreadsheetGrid({ sheet, page, wrap, layout }: { sheet: ReaderSpreadshe
         <tbody>
           {visibleRows.map(row => (
             <tr key={row.number} className="border-b border-line/70 hover:bg-hover/50">
-              <th scope="row" className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none">
+              <th
+                scope="row"
+                className="border-r border-line bg-side/60 px-2 py-1 text-right font-normal text-muted tabular-nums select-none max-[760px]:text-[11px]"
+              >
                 {row.number}
               </th>
               {Array.from({ length: sheet.columnCount }, (_, colIdx) => {
@@ -525,7 +530,7 @@ function ArchiveTreeBranch({
             className="flex h-8 items-center justify-between gap-2 pr-3 text-[length:var(--control-font-size-md,13px)] text-fg hover:bg-hover/60"
           >
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
-              <FileIcon path={node.path} size={14} />
+              <FileIcon path={node.path} />
               <span className="truncate" title={node.path}>
                 {node.name}
               </span>

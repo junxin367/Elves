@@ -967,7 +967,7 @@ export function App() {
               size="md"
               variant="secondary"
             >
-              {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
+              {theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
             </Button>
             <Button
               aria-label="刷新当前页面"

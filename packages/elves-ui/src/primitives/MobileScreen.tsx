@@ -445,11 +445,11 @@ export function MobileScreen({
               ) : null}
               <div className="flex min-w-0 flex-1 flex-col">
                 {title ? (
-                  <h2 id={titleId} className="m-0 truncate text-[15px] font-semibold leading-[1.35] text-fg">
+                  <h2 id={titleId} className="m-0 truncate text-[1rem] max-[760px]:text-[0.85714rem] font-semibold leading-[1.35] text-fg">
                     {title}
                   </h2>
                 ) : null}
-                {subtitle ? <div className="truncate text-[12px] leading-[1.35] text-muted">{subtitle}</div> : null}
+                {subtitle ? <div className="truncate text-[0.71429rem] max-[760px]:text-[0.64286rem] leading-[1.35] text-muted">{subtitle}</div> : null}
               </div>
             </div>
             {headerActions ? <div className="flex shrink-0 items-center gap-1.5">{headerActions}</div> : null}

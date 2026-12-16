@@ -105,6 +105,9 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
           baselineSrc: toRelativeFromTemp(c.baselinePath),
           candidateSrc: toRelativeFromTemp(c.candidatePath),
           diffSrc: toRelativeFromTemp(c.diffPath),
+          baselineStyleProbes: Array.isArray(c.baselineStyleProbes) ? c.baselineStyleProbes : [],
+          candidateStyleProbes: Array.isArray(c.candidateStyleProbes) ? c.candidateStyleProbes : [],
+          styleMismatches: Array.isArray(c.computedStyleCheck?.mismatches) ? c.computedStyleCheck.mismatches : [],
         })),
       })),
     },
@@ -130,9 +133,14 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
     .pill.warn { border-color: rgba(245,158,11,.45); color: #fcd34d; }
     .pill.err { border-color: rgba(239,68,68,.45); color: #fca5a5; }
     .controls { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; align-items: center; }
-    select, input[type="search"], button { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+    select, input[type="search"], input[type="number"], button { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+    .pct-filter { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); font-size: 13px; color: var(--muted); }
+    .pct-filter input[type="number"] { width: 78px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+    .pct-presets { display: inline-flex; align-items: center; gap: 4px; }
+    .pct-presets button { padding: 4px 8px; font-size: 12px; }
+    .match-count { margin-left: auto; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
     button { cursor: pointer; }
-    button.active { border-color: var(--accent); background: rgba(76, 141, 255, 0.16); }
+    button.active { border-color: var(--accent); background: rgba(76, 141, 255, 0.16); color: var(--text); }
     main { padding: 18px 20px 60px; max-width: 1840px; margin: 0 auto; }
     .domain-block { margin-bottom: 28px; }
     .domain-title { font-size: 16px; margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
@@ -140,6 +148,12 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
     .case-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 13px; }
     .case-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; font-size: 13px; }
     .case-meta { color: var(--muted); }
+    .style-probes { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
+    .style-probes summary { cursor: pointer; color: var(--muted); user-select: none; }
+    .style-probes table { width: 100%; border-collapse: collapse; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+    .style-probes th, .style-probes td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #1e293b; }
+    .style-probes tr.mismatch td { background: #3b1219; color: #fecaca; }
+    .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; border: 1px solid rgba(255,255,255,.35); vertical-align: middle; margin-right: 4px; }
     .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
     figure { margin: 0; background: #0a0c10; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
     figcaption { padding: 6px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
@@ -165,10 +179,34 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       </select>
       <select id="viewportFilter">
         <option value="all">全部视口</option>
-        <option value="pc">PC (1366×768)</option>
-        <option value="mobile">Mobile (390×844)</option>
+        <option value="pc">桌面端 (1366×768)</option>
+        <option value="mobile">手机端 (390×844)</option>
       </select>
-      <input id="searchInput" type="search" placeholder="筛选场景 ID / 主题 / 理由..." style="min-width: 240px;" />
+      <select id="themeFilter" aria-label="按主题筛选">
+        <option value="all">全部主题</option>
+      </select>
+      <!-- 用户要求：支持手动输入差异百分比数值区间筛选，并保留常用快捷阈值与按差异排序 -->
+      <div class="pct-filter" title="按像素差异百分比筛选（支持小数，留空表示不限）">
+        <span>差异 %：</span>
+        <input id="minDiffPct" type="number" step="0.1" min="0" max="100" inputmode="decimal" placeholder="最小" aria-label="最小差异百分比" />
+        <span>~</span>
+        <input id="maxDiffPct" type="number" step="0.1" min="0" max="100" inputmode="decimal" placeholder="最大" aria-label="最大差异百分比" />
+        <span>%</span>
+      </div>
+      <div class="pct-presets" id="pctPresets">
+        <button type="button" data-min="" data-max="" class="active">不限</button>
+        <button type="button" data-min="3" data-max="">≥ 3%</button>
+        <button type="button" data-min="10" data-max="">≥ 10%</button>
+        <button type="button" data-min="0.001" data-max="3">&lt; 3%</button>
+        <button type="button" data-min="0" data-max="0">0%</button>
+      </div>
+      <select id="sortFilter" aria-label="排序方式">
+        <option value="default">默认排序</option>
+        <option value="diff-desc">差异 % 从高到低</option>
+        <option value="diff-asc">差异 % 从低到高</option>
+      </select>
+      <input id="searchInput" type="search" placeholder="筛选场景 ID / 主题 / 理由..." style="min-width: 220px;" />
+      <span class="match-count" id="matchCount"></span>
     </div>
   </header>
   <main id="root"></main>
@@ -180,7 +218,13 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
     const domainFilter = document.getElementById("domainFilter");
     const verdictFilter = document.getElementById("verdictFilter");
     const viewportFilter = document.getElementById("viewportFilter");
+    const themeFilter = document.getElementById("themeFilter");
+    const minDiffPctInput = document.getElementById("minDiffPct");
+    const maxDiffPctInput = document.getElementById("maxDiffPct");
+    const pctPresets = document.getElementById("pctPresets");
+    const sortFilter = document.getElementById("sortFilter");
     const searchInput = document.getElementById("searchInput");
+    const matchCountEl = document.getElementById("matchCount");
     const root = document.getElementById("root");
     const lightbox = document.getElementById("lightbox");
     const lightboxImg = document.getElementById("lightboxImg");
@@ -196,11 +240,58 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       '<span class="pill">生成时间：' + data.generatedAt + '</span>',
     ].join("");
 
+    const DOMAIN_LABELS = {
+      welcome: "欢迎页",
+      conversation: "多轮会话与折叠卡",
+      "streaming-markdown": "流式代码块",
+      "tool-calls": "工具调用卡片",
+      quotes: "划词引用与输入框",
+      "context-menus": "右键菜单",
+      "model-popover": "模型与思考深度弹层",
+      settings: "设置与外观",
+      approvals: "问答与审批卡",
+      reader: "右侧多标签与 Diff",
+      "mobile-nav": "手机整页导航",
+      "remote-access": "远程会话页",
+      "scheduled-tasks": "定时任务页",
+      "proxy-manager": "代理管理器",
+      "ui-components": "独立组件·多主题",
+      "live-remote": "真实远程会话实景",
+    };
+    const domainLabel = id => DOMAIN_LABELS[id] || id;
+
+    const THEME_LABELS = {
+      "live-user-default": "远程会话当前真实主题",
+      light: "白色 / 浅色主题",
+      dark: "黑色 / 深色主题",
+      "custom-theme-light": "自定义主题·暖米琥珀",
+      "custom-theme-dark": "自定义主题·午夜靛翠",
+      "custom-bg": "自定义背景图主题",
+    };
+    const themeLabel = id => THEME_LABELS[id] || id;
+    const themeCounts = new Map();
     for (const d of data.domains) {
       const opt = document.createElement("option");
       opt.value = d.domain;
-      opt.textContent = d.domain + " (" + d.total + ")";
+      opt.textContent = domainLabel(d.domain) + " (" + d.total + ")";
       domainFilter.appendChild(opt);
+      for (const c of d.cases) {
+        const key = c.theme || "unknown";
+        themeCounts.set(key, (themeCounts.get(key) || 0) + 1);
+      }
+    }
+    const themeOrder = ["live-user-default", "light", "dark", "custom-theme-light", "custom-theme-dark", "custom-bg"];
+    const sortedThemes = [...themeCounts.keys()].sort((a, b) => {
+      const ia = themeOrder.indexOf(a);
+      const ib = themeOrder.indexOf(b);
+      if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      return a.localeCompare(b);
+    });
+    for (const th of sortedThemes) {
+      const opt = document.createElement("option");
+      opt.value = th;
+      opt.textContent = (THEME_LABELS[th] || th) + " (" + themeCounts.get(th) + ")";
+      themeFilter.appendChild(opt);
     }
 
     function verdictBadge(v) {
@@ -210,41 +301,129 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       return '<span class="pill err">未处置差异</span>';
     }
 
+    function parseOptionalNumber(inputEl) {
+      const raw = (inputEl.value || "").trim();
+      if (raw === "") return null;
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : null;
+    }
+
+    function syncPresetActive() {
+      const minRaw = (minDiffPctInput.value || "").trim();
+      const maxRaw = (maxDiffPctInput.value || "").trim();
+      for (const btn of pctPresets.querySelectorAll("button")) {
+        const matched = (btn.dataset.min || "") === minRaw && (btn.dataset.max || "") === maxRaw;
+        btn.classList.toggle("active", matched);
+      }
+    }
+
+    function escHtml(v) {
+      return String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    }
+
+    function fmtStyleCell(prop, val) {
+      const s = String(val ?? "");
+      if ((prop === "backgroundColor" || prop === "color" || prop === "borderColor") && s) {
+        return '<span class="swatch" style="background:' + escHtml(s) + '"></span>' + escHtml(s);
+      }
+      return escHtml(s || "—");
+    }
+
+    function renderStyleProbesHtml(c) {
+      const baseList = Array.isArray(c.baselineStyleProbes) ? c.baselineStyleProbes : [];
+      const candList = Array.isArray(c.candidateStyleProbes) ? c.candidateStyleProbes : [];
+      if (!baseList.length && !candList.length) return "";
+      const props = ["backgroundColor", "color", "borderColor", "fontSize", "fontWeight", "borderRadius", "height"];
+      const len = Math.max(baseList.length, candList.length);
+      let mismatchCount = 0;
+      const rows = [];
+      for (let i = 0; i < len; i++) {
+        const b = baseList[i] || {};
+        const n = candList[i] || {};
+        const label = b.label || n.label || ("item-" + i);
+        for (const prop of props) {
+          const bv = String(b[prop] ?? "").trim();
+          const nv = String(n[prop] ?? "").trim();
+          if (!bv && !nv) continue;
+          const diff = bv !== nv;
+          if (diff) mismatchCount++;
+          rows.push(
+            '<tr class="' + (diff ? "mismatch" : "") + '">' +
+              '<td>' + escHtml(label) + '</td>' +
+              '<td>' + escHtml(prop) + '</td>' +
+              '<td>' + fmtStyleCell(prop, bv) + '</td>' +
+              '<td>' + fmtStyleCell(prop, nv) + '</td>' +
+            '</tr>'
+          );
+        }
+      }
+      if (!rows.length) return "";
+      return (
+        '<details class="style-probes"' + (mismatchCount > 0 ? ' open' : '') + '>' +
+          '<summary>计算样式探针对比（背景/文字/边框色、字号、圆角、高度 · 差异项：' + mismatchCount + '）</summary>' +
+          '<table><thead><tr><th>控件</th><th>属性</th><th>基线 6072e9be6</th><th>新版实现</th></tr></thead><tbody>' +
+            rows.join("") +
+          '</tbody></table>' +
+        '</details>'
+      );
+    }
+
     function render() {
       const df = domainFilter.value;
       const vf = verdictFilter.value;
       const vp = viewportFilter.value;
+      const tf = themeFilter.value;
+      const minPct = parseOptionalNumber(minDiffPctInput);
+      const maxPct = parseOptionalNumber(maxDiffPctInput);
+      const sortMode = sortFilter.value;
       const q = (searchInput.value || "").trim().toLowerCase();
+      syncPresetActive();
       root.innerHTML = "";
+      let shownCount = 0;
       for (const d of data.domains) {
         if (df !== "all" && d.domain !== df) continue;
         const filtered = d.cases.filter(c => {
           if (vf !== "all" && c.verdict !== vf) return false;
           if (vp !== "all" && c.viewport !== vp) return false;
-          if (q && !(c.id + " " + c.theme + " " + (c.reason || "")).toLowerCase().includes(q)) return false;
+          if (tf !== "all" && (c.theme || "unknown") !== tf) return false;
+          const pctValue = (c.diffRatio || 0) * 100;
+          if (minPct !== null && pctValue < minPct) return false;
+          if (maxPct !== null && pctValue > maxPct) return false;
+          if (q && !(c.id + " " + d.domain + " " + domainLabel(d.domain) + " " + c.theme + " " + themeLabel(c.theme) + " " + (c.reason || "")).toLowerCase().includes(q)) return false;
           return true;
         });
         if (filtered.length === 0) continue;
+        if (sortMode === "diff-desc") {
+          filtered.sort((a, b) => (b.diffRatio || 0) - (a.diffRatio || 0));
+        } else if (sortMode === "diff-asc") {
+          filtered.sort((a, b) => (a.diffRatio || 0) - (b.diffRatio || 0));
+        }
+        shownCount += filtered.length;
         const sec = document.createElement("section");
         sec.className = "domain-block";
-        sec.innerHTML = '<h2 class="domain-title"><span>' + d.domain + '（显示 ' + filtered.length + ' / ' + d.total + '）</span></h2>';
+        sec.innerHTML = '<h2 class="domain-title"><span>' + domainLabel(d.domain) + '（显示 ' + filtered.length + ' / ' + d.total + '）</span></h2>';
         for (const c of filtered) {
           const pct = ((c.diffRatio || 0) * 100).toFixed(3) + "%";
           const card = document.createElement("article");
           card.className = "case-card";
           card.innerHTML =
             '<div class="case-head">' +
-              '<div><span class="case-id">' + c.id + '</span> <span class="case-meta">(' + c.width + '×' + c.height + ' · ' + c.theme + ')</span></div>' +
+              '<div><span class="case-id">' + c.id + '</span> <span class="case-meta">(' + c.width + '×' + c.height + ' · ' + themeLabel(c.theme) + ')</span></div>' +
               '<div>' + verdictBadge(c.verdict) + ' <span class="case-meta">差异像素: ' + c.outsideDiffPixels + ' (' + pct + ') · ' + (c.reason || '') + '</span></div>' +
             '</div>' +
             '<div class="grid">' +
               '<figure><figcaption><span>基线 6072e9be6</span></figcaption><img loading="lazy" src="' + c.baselineSrc + '" alt="baseline" /></figure>' +
               '<figure><figcaption><span>新版实现</span></figcaption><img loading="lazy" src="' + c.candidateSrc + '" alt="candidate" /></figure>' +
               '<figure><figcaption><span>像素差异图（红=差异，蓝=遮罩）</span></figcaption><img loading="lazy" src="' + (c.diffSrc || c.candidateSrc) + '" alt="diff" /></figure>' +
-            '</div>';
+            '</div>' +
+            renderStyleProbesHtml(c);
           sec.appendChild(card);
         }
         root.appendChild(sec);
+      }
+      matchCountEl.textContent = "当前命中：" + shownCount + " / " + t.totalCases + " 对";
+      if (shownCount === 0) {
+        root.innerHTML = '<p style="color: var(--muted); text-align: center; padding: 48px 0;">当前筛选条件下无匹配场景</p>';
       }
     }
 
@@ -255,9 +434,20 @@ export function buildParityPreviewHtml({ parityRoot = PARITY_ROOT, outputPath = 
       }
     });
     lightbox.addEventListener("click", () => lightbox.classList.remove("open"));
+    pctPresets.addEventListener("click", e => {
+      const btn = e.target && e.target.closest ? e.target.closest("button[data-min]") : null;
+      if (!btn) return;
+      minDiffPctInput.value = btn.dataset.min || "";
+      maxDiffPctInput.value = btn.dataset.max || "";
+      render();
+    });
     domainFilter.addEventListener("change", render);
     verdictFilter.addEventListener("change", render);
     viewportFilter.addEventListener("change", render);
+    themeFilter.addEventListener("change", render);
+    minDiffPctInput.addEventListener("input", render);
+    maxDiffPctInput.addEventListener("input", render);
+    sortFilter.addEventListener("change", render);
     searchInput.addEventListener("input", render);
     render();
   </script>

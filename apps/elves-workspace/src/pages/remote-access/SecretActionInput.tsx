@@ -53,7 +53,7 @@ export function SecretActionInput({
       actions={
         <>
           <ActionInputButton label={`${isVisible ? "隐藏" : "显示"}${secretLabel}`} aria-pressed={isVisible} disabled={actionsDisabled} onClick={toggleVisible}>
-            <Icon name={isVisible ? "eyeOff" : "eye"} size={15} />
+            <Icon name={isVisible ? "eyeOff" : "eye"} size={16} />
           </ActionInputButton>
           <ActionInputButton
             label={`复制${secretLabel}`}
@@ -62,7 +62,7 @@ export function SecretActionInput({
               void onCopy(value);
             }}
           >
-            <Icon name="copy" size={15} />
+            <Icon name="copy" size={16} />
           </ActionInputButton>
         </>
       }

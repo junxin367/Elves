@@ -138,7 +138,7 @@ function ScheduledTasksListView({
   return (
     <div data-testid="scheduled-list-view" className="mx-auto flex w-full max-w-[1000px] min-w-0 flex-1 flex-col">
       {/* 用户要求：新建任务主按钮固定在页头右侧，空列表或首读骨架期隐藏筛选工具栏与旧基线一致 */}
-      <header className="mb-4 flex shrink-0 flex-wrap items-start justify-between gap-4 max-md:flex-col max-md:items-stretch">
+      <header className="mb-[18px] flex shrink-0 flex-wrap items-start justify-between gap-4 max-[760px]:flex-col max-[760px]:items-stretch">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex min-w-0 items-center gap-2">
             <h1 className="m-0 text-[1.5rem] font-semibold leading-[1.3] text-fg">定时任务</h1>
@@ -170,40 +170,47 @@ function ScheduledTasksListView({
         </Button>
       </header>
 
-      {/* 顶部筛选工具栏（仅在列表已加载且非空时显示，严格遵守 DESIGN.md 第 25.1 条左对齐顺序：5 态 Segmented → 实例筛选 → SearchInput） */}
+      {/* 顶部筛选工具栏（严格对齐 6072e9be6 features.css .scheduled-toolbar：PC 两端对齐 justify-between，
+          <=900px 竖排，<=760px 手机端拆为两行筛选——实例 Select 与搜索框各自占满整行不硬塞同行，Segmented 隐藏横向滚动条不截断）。 */}
       {showToolbar ? (
-        <div data-testid="scheduled-toolbar" className="mb-4 flex shrink-0 flex-wrap items-center gap-2.5">
+        <div
+          data-testid="scheduled-toolbar"
+          className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3 max-[900px]:flex-col max-[900px]:items-stretch"
+        >
           <Segmented<ScheduledStatusTab>
             options={statusSegmentedOptions}
             value={statusTab}
             size="md"
             ariaLabel="按任务状态筛选"
-            className="min-h-9 overflow-x-auto [&>button]:h-[30px] [&>button]:shrink-0 [&>button]:px-2.5"
+            className="min-h-9 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>button]:h-[30px] [&>button]:shrink-0 [&>button]:px-2.5"
             onValueChange={onStatusTabChange}
           />
 
-          <Select
-            id="scheduled-filter-instance"
-            width={160}
-            size="md"
-            allowEmpty
-            options={filterInstanceOptions}
-            value={instanceFilter}
-            placeholder="全部实例"
-            ariaLabel="按会话实例筛选"
-            onValueChange={onInstanceFilterChange}
-          />
+          <div className="flex min-w-0 flex-wrap items-center gap-2 max-[900px]:justify-between">
+            <Select
+              id="scheduled-filter-instance"
+              width="full"
+              size="md"
+              allowEmpty
+              options={filterInstanceOptions}
+              value={instanceFilter}
+              placeholder="全部实例"
+              ariaLabel="按会话实例筛选"
+              className="min-w-[136px] max-w-[220px] max-[760px]:max-w-none max-[760px]:flex-1"
+              onValueChange={onInstanceFilterChange}
+            />
 
-          <SearchInput
-            id="scheduled-search"
-            size="md"
-            value={searchQuery}
-            placeholder="搜索任务、提示或项目"
-            aria-label="搜索定时任务"
-            className="w-[220px] max-md:w-full max-md:flex-1"
-            onValueChange={onSearchQueryChange}
-            onClear={() => onSearchQueryChange("")}
-          />
+            <SearchInput
+              id="scheduled-search"
+              size="md"
+              value={searchQuery}
+              placeholder="搜索任务、提示或项目"
+              aria-label="搜索定时任务"
+              className="w-[240px] max-[760px]:w-full max-[760px]:max-w-full max-[760px]:flex-[1_1_100%]"
+              onValueChange={onSearchQueryChange}
+              onClear={() => onSearchQueryChange("")}
+            />
+          </div>
         </div>
       ) : null}
 

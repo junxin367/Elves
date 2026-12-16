@@ -9,6 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { serveHarnessStaticAsset } from "../harness-browser-static-server.mjs";
@@ -339,6 +340,7 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
           defaultModel: "gpt-5.4",
           defaultReasoningEffort: "medium",
           ultraReasoningEnabled: true,
+          fastModeAvailability: { available: true, reason: "" },
           catalogComplete: true,
         },
       };
@@ -424,15 +426,32 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
       return { status: 200, data: { ok: true, available: false } };
     }
     if (pathname === "/api/read/fast") {
-      return { status: 200, data: { ok: true, enabled: false, available: false } };
+      return { status: 200, data: { ok: true, enabled: false, available: true } };
     }
     if (pathname === "/api/read/newSessionDefaults") {
-      return { status: 200, data: { ok: true, instanceId: "codex:local", model: "gpt-5.4", reasoningEffort: "medium" } };
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          instanceId: "codex:local",
+          model: "gpt-5.4",
+          reasoningEffort: "medium",
+          permissionMode: "configured",
+          permissionModes: ["configured", "auto", "guardian-approvals", "full-access"],
+        },
+      };
     }
     if (pathname === "/api/read/scheduledMessages" || pathname === "/api/read/notifications") {
       return { status: 200, data: { ok: true, items: [], messages: [] } };
     }
     if (pathname === "/api/settings/shared") {
+      if (body && typeof body === "object" && body.patch && typeof body.patch === "object") {
+        const snap = state.sharedSettings?.snapshot;
+        if (snap && snap.settings && typeof snap.settings === "object") {
+          Object.assign(snap.settings, body.patch);
+          snap.revision = Number(snap.revision || 0) + 1;
+        }
+      }
       return { status: 200, data: state.sharedSettings };
     }
     if (pathname === "/api/settings/environments") {
@@ -723,15 +742,54 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
           device: { id: isDesktop ? "dev-parity-desktop" : "dev-parity-mobile", createdAtMs: FROZEN_NOW_MS - 86400_000 },
           capabilities: {
             claudeSessions: true,
+            claudeProjectTrust: true,
+            claudeSubscriptionUsage: true,
             antigravitySessions: true,
+            antigravityUsage: true,
             imageInput: true,
+            localFileInput: true,
+            unifiedStagedInputs: true,
+            stagedVideoPreview: true,
+            desktopCodexImageInput: isDesktop,
             projectlessCreation: true,
             sendText: true,
             queue: true,
             remoteQueue: true,
+            queuedImageRemoval: true,
+            queuedImageEditing: true,
+            queuedDraftEditing: true,
+            queueEditRecovery: true,
+            queueSendRecovery: true,
+            queuedWithdrawDraft: true,
+            queueInsertAnchor: true,
+            messageEditModelSettings: true,
+            promptOptimization: true,
+            promptOptimizationSettings: true,
+            fastMode: true,
+            serviceFastMode: true,
+            sessionPermissions: true,
+            instancePermissions: true,
+            codexSessionDefaults: true,
+            sessionMetrics: true,
+            goalComposer: true,
+            compactionQueueSend: true,
+            compactionItemEvents: true,
             sideThreads: true,
+            serviceSideThreads: true,
+            sideIdleRelease: true,
             subagents: true,
+            serviceSubagents: true,
             fork: true,
+            releaseExternalHolders: true,
+            agyOnboardingTerminal: isDesktop,
+            codexTurnRetry: true,
+            warmSession: true,
+            quotedReferences: true,
+            workspaceMentionSearch: true,
+            scheduledMessages: true,
+            scheduledMessageEditing: true,
+            scheduledMessageWithdrawal: true,
+            management: false,
             desktopRemoteAccess: isDesktop,
             desktopInstanceApiSettings: isDesktop,
             desktopMcpManagement: isDesktop,
@@ -743,7 +801,6 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
             conversationNaming: true,
             conversationNamingMessages: true,
             workspaceFilePreview: true,
-            sharedSettings: true,
             sendShortcut: true,
             sessionSendMode: true,
             workspaceHtmlPreview: isDesktop,
@@ -820,8 +877,33 @@ export async function startMockHarnessServer({ assetRoot } = {}) {
     }
 
     if (pathname === "/app-resources.json") {
+      // 返回同源真实存在的精简核心资源列表（避免 files: [] 触发 SW 校验报错横幅）。
+      const candidateFiles = [
+        { webPath: "/", diskPath: "index.html", contentType: "text/html; charset=utf-8" },
+        { webPath: "/style.css", diskPath: "style.css", contentType: "text/css; charset=utf-8" },
+        { webPath: "/app.js", diskPath: "app.js", contentType: "application/javascript; charset=utf-8" },
+        { webPath: "/platform.js", diskPath: "platform.js", contentType: "application/javascript; charset=utf-8" },
+        { webPath: "/pwa.js", diskPath: "pwa.js", contentType: "application/javascript; charset=utf-8" },
+      ];
+      const files = [];
+      const versionHash = createHash("sha256");
+      for (const item of candidateFiles) {
+        const full = path.join(resolvedAssetRoot, item.diskPath);
+        if (!existsSync(full)) continue;
+        const buf = readFileSync(full);
+        const sha256 = createHash("sha256").update(buf).digest("hex");
+        versionHash.update(item.webPath).update(sha256);
+        files.push({ path: item.webPath, sha256, size: buf.length, contentType: item.contentType });
+      }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ schemaVersion: 1, minShellVersion: 1, version: "0".repeat(64), files: [] }));
+      res.end(
+        JSON.stringify({
+          schemaVersion: 1,
+          minShellVersion: 1,
+          version: versionHash.digest("hex"),
+          files,
+        }),
+      );
       return;
     }
     if (pathname === "/favicon.ico") {

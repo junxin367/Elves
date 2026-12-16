@@ -350,12 +350,12 @@ test("源码结构核验：RemoteAccessPage 接入 @elves/ui 全部核心原语�
   assert.match(pageSource, /<RevalidatingContainer/, "刷新期须通过 RevalidatingContainer 保留内容并显示顶部扫描线");
   assert.match(pageSource, /<ConfirmDialog/, "危险/敏感操作须经 ConfirmDialog 二次确认");
   assert.match(coreSource, /远程会话网页/, "分区 1 标题须与基线一致为「远程会话网页」");
-  assert.match(coreSource, /<UnitInput[\s\S]*unit="小时"/, '设备有效期须使用 UnitInput(unit="小时")');
-  assert.match(coreSource, /未开启有效期限制（长期有效）/, "设备有效期关闭态文案须对齐基线");
+  assert.match(coreSource, /type="number"/, "设备有效期开启态须对齐基线使用纯数字输入框（无重复“小时”后缀）");
+  assert.match(coreSource, /长期有效/, "设备有效期关闭态输入框与说明须对齐基线「长期有效」");
   assert.equal(coreSource.includes("只读模式"), false, "超范围清理：远程会话页不得渲染线上没有的只读模式开关");
   assert.equal(coreSource.includes("允许远程审批"), false, "超范围清理：远程会话页不得渲染线上没有的允许远程审批开关");
   assert.match(primarySource, /公网入口/, "分区 2 标题须与基线一致为「公网入口」");
-  assert.match(primarySource, /<Segmented/, "公网主链路须使用 Segmented 切换 frp / zrok");
+  assert.match(primarySource, /PrimaryProviderTabs/, "公网主链路须对齐基线使用下划线 Tab + / 分隔符（PrimaryProviderTabs）切换 frp / zrok");
   assert.match(primarySource, /⚡️推荐/, "frp 标签徽章须对齐基线为「⚡️推荐」");
   assert.match(primarySource, /测试访问/, "zrok 测试按钮文案须对齐基线为「测试访问」");
   const frpIdx = primarySource.indexOf('value: "frp"');

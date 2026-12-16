@@ -22,7 +22,7 @@ export function Checkbox({ indeterminate = false, className, ref, ...props }: Ch
         "relative inline-grid h-4 w-4 min-w-4 shrink-0 place-items-center rounded-[4px] border p-0",
         "border-[color-mix(in_srgb,var(--line)_75%,var(--muted))] bg-composer text-on-accent",
         "cursor-pointer select-none touch-manipulation align-middle",
-        "transition-[background-color,border-color,opacity] duration-150 motion-reduce:transition-none",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         "hover:not-data-[disabled]:border-fg-secondary",
         "data-[checked]:border-accent-solid data-[checked]:bg-accent-solid",
         "data-[indeterminate]:border-accent-solid data-[indeterminate]:bg-accent-solid",

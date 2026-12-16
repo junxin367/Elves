@@ -151,7 +151,9 @@ export function StateBlock({ kind, density = "default", title, description, icon
             className={cn(
               "inline-grid shrink-0 place-items-center border border-line bg-bg text-fg",
               "shadow-[0_1px_2px_rgba(0,0,0,0.08),0_4px_10px_rgba(0,0,0,0.06)]",
-              isCompact ? "h-[30px] w-[30px] rounded-[8px]" : "mb-1 h-10 w-10 rounded-[10px]",
+              isCompact
+                ? "h-[30px] w-[30px] rounded-[8px] [&>svg]:h-[15px] [&>svg]:w-[15px]"
+                : "mb-1 h-10 w-10 rounded-[10px] [&>svg]:h-[18px] [&>svg]:w-[18px]",
               isError && "border-[color-mix(in_srgb,var(--danger)_30%,var(--line))] text-danger",
               isPermission && "border-[color-mix(in_srgb,var(--warning,#a56200)_30%,var(--line))] text-warning",
             )}

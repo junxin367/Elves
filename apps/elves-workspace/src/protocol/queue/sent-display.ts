@@ -49,7 +49,8 @@ export function settleSentMessageDisplays(id?: any): any {
   // “空队列、迟到快照或历史暂未同步时不消失”。须与 selectThread 清空轮次处及 withSentMessageDisplays 一并核对。
   for (const record of sentMessageDisplays.values()) if (record.threadId === id && record.nativeItem) record.settled = true;
 }
-function sentMessageIdentities(item?: any): any {
+// 用户要求：对齐线上效果，协议规则以旧模块为准；导出 sentMessageIdentities 供 receiptStore 委托复用同一份稳定身份识别规则。
+export function sentMessageIdentities(item?: any): any {
   return [
     item?.clientId,
     item?.clientUserMessageId,

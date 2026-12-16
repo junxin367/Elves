@@ -43,11 +43,12 @@ export interface InstanceSelectFieldProps {
   /** 路径槽占位文案（当 filePath 为空且需要展示时） */
   emptyFilePathText?: string;
   /**
-   * 布局模式：
-   * - inline-right（默认）：左侧实例选择框 + 右侧文件路径（自定义指令页）；
-   * - path-middle：左侧标签 + 中间单行保尾截断文件路径 + 右侧实例选择框（权限页，<=760px 自动堆叠）。
+   * 布局模式（严格对齐 6072e9be6 线上基线）：
+   * - inline-right（默认）：左侧标签、右侧实例选择框（无路径时自动左右分散，实例下拉框靠右）；
+   * - path-middle：左侧标签 + 右侧「右对齐路径 + 实例选择框」（权限页，<=760px 自动竖排左对齐）；
+   * - stacked-left：左侧「上方标签 + 下方 200px 实例选择框」+ 紧邻右侧底对齐文件路径（自定义指令页，<=760px 折行全宽）。
    */
-  layout?: "inline-right" | "path-middle";
+  layout?: "inline-right" | "path-middle" | "stacked-left";
   /** Select 触发器宽度：按产品规范会话实例选择框默认 200px。 */
   width?: SelectWidth | number;
   size?: "sm" | "md" | "lg";
@@ -137,6 +138,7 @@ export function InstanceSelectField({
     return mapped;
   }, [instances, value, allowUninstalled, allowUnavailable]);
 
+  // 用户要求保留 @elves/ui Select 默认触发器渲染（品牌图标 + 实例名 + 右侧 chevronDown 下拉箭头），不再通过 renderValue 抹掉箭头。
   const selectNode = (
     <Select
       id={id}
@@ -149,35 +151,62 @@ export function InstanceSelectField({
       disabled={disabled || options.length === 0}
       placeholder={placeholder}
       ariaLabel={ariaLabel}
-      renderValue={selected =>
-        selected ? (
-          <span className="inline-flex min-w-0 items-center gap-1.5">
-            {selected.icon ? <span className="inline-flex shrink-0 items-center">{selected.icon}</span> : null}
-            <span className="truncate">{selected.label}</span>
-          </span>
-        ) : (
-          <span className="truncate text-muted">{placeholder}</span>
-        )
-      }
     />
   );
 
   const pathText = filePath?.trim() || emptyFilePathText;
-  const pathSlot = pathText ? (
-    <span
-      title={filePath?.trim() || pathText}
-      className="min-w-0 truncate font-mono text-[length:var(--code-font-size,12px)] leading-[1.4] text-muted select-text"
-    >
-      {filePath?.trim() ? formatPathTailPreview(filePath, 64) : pathText}
-    </span>
-  ) : null;
+  const displayPath = filePath?.trim() ? formatPathTailPreview(filePath, 64) : pathText;
 
   if (layout === "path-middle") {
+    // 权限页基线（.permission-instance-field）：左侧「会话实例」，右侧组合中路径右对齐紧贴 200px 下拉框；<=760px 竖排左对齐。
     return (
-      <div className={cn("flex items-center gap-3", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2", className)}>
-        {label ? <span className="shrink-0 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.4] text-fg">{label}</span> : null}
-        <div className="min-w-0 flex-1">{pathSlot}</div>
-        <div className="shrink-0">{selectNode}</div>
+      <div
+        className={cn("flex min-h-[36px] items-center justify-between gap-4", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}
+      >
+        {label ? <span className="shrink-0 whitespace-nowrap text-[1rem] font-normal leading-[1.5] text-fg">{label}</span> : null}
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-3 max-[760px]:w-full max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2">
+          {pathText ? (
+            <span
+              title={filePath?.trim() || pathText}
+              className="min-w-0 flex-1 truncate text-right text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:text-left max-[760px]:text-[0.78571rem]"
+            >
+              {displayPath}
+            </span>
+          ) : null}
+          <div className="shrink-0">{selectNode}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (layout === "stacked-left") {
+    // 自定义指令页基线（.instruction-selectors）：左侧竖排「会话实例」标签 + 200px 下拉框，右侧紧邻左对齐底对齐文件路径。
+    return (
+      <div className={cn("flex flex-wrap items-end gap-3", className)}>
+        <div className="flex w-[200px] shrink-0 flex-col gap-1.5 max-[760px]:w-full">
+          {label ? <span className="text-[0.85714rem] font-normal leading-[1.4] text-fg-secondary">{label}</span> : null}
+          {selectNode}
+        </div>
+        {pathText ? (
+          <span
+            title={filePath?.trim() || pathText}
+            className="min-w-0 flex-1 truncate pb-1.5 text-left text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:basis-full max-[760px]:pb-0 max-[760px]:text-[0.78571rem]"
+          >
+            {displayPath}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+
+  // 默认 inline-right：有左侧标题且无路径时（如会话实例页顶部），标题靠左、实例下拉框严格右对齐；纯下拉场景保持紧凑内联。
+  if (label && !pathText) {
+    return (
+      <div
+        className={cn("flex min-h-[36px] items-center justify-between gap-4", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}
+      >
+        <span className="shrink-0 text-[1rem] font-normal leading-[1.5] text-fg">{label}</span>
+        <div className="flex shrink-0 items-center justify-end max-[760px]:w-full max-[760px]:justify-start">{selectNode}</div>
       </div>
     );
   }
@@ -185,10 +214,19 @@ export function InstanceSelectField({
   return (
     <div className={cn("flex flex-wrap items-center justify-between gap-3", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2", className)}>
       <div className="flex shrink-0 items-center gap-2.5">
-        {label ? <span className="shrink-0 text-[length:var(--control-font-size-md,13px)] font-medium leading-[1.4] text-fg">{label}</span> : null}
+        {label ? <span className="shrink-0 text-[1rem] font-normal leading-[1.5] text-fg">{label}</span> : null}
         {selectNode}
       </div>
-      {pathSlot ? <div className="flex min-w-0 flex-1 justify-end max-[760px]:justify-start">{pathSlot}</div> : null}
+      {pathText ? (
+        <div className="flex min-w-0 flex-1 justify-end max-[760px]:justify-start">
+          <span
+            title={filePath?.trim() || pathText}
+            className="min-w-0 truncate text-right text-[0.85714rem] leading-[1.5] text-fg-secondary select-text max-[760px]:text-left"
+          >
+            {displayPath}
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }

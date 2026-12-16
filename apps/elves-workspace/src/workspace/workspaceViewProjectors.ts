@@ -27,20 +27,24 @@ import type {
   ElicitationRequestItem,
   FileMentionChip,
   InlineQuoteChip,
+  MessageQuoteSelectionPayload,
   NewChatProjectOption,
   PendingReceiptItem,
+  QueueDisplayItem,
+  QuestionFieldItem,
   QuestionRequestItem,
-  QueuedMessageItem,
   SkillChip,
   TopQuoteCard,
+  TranscriptEditedFileEntry,
   TranscriptItem,
   TranscriptMediaAsset,
 } from "./conversation/index";
-import type { ReaderScopedLoadContext, ReaderTabLoaders } from "./reader/index";
+import type { ReaderBackgroundTaskItem, ReaderScopedLoadContext, ReaderTabLoaders, ReaderTaskRecordsSnapshot } from "./reader/index";
 import { useReaderStore } from "./reader/readerStore";
 import type { QuestionAnswerMap } from "./runtime/approvalController";
 import type { ComposerDraftPayload } from "./runtime/composerController";
 import type { ReaderController } from "./runtime/readerController";
+import type { RuntimeTransport } from "./runtime/runtimeTransport";
 import type { DesktopPreviewTarget } from "./runtime/useWorkspaceRuntime";
 import type { SidebarProjectEntry, SidebarThreadEntry } from "./shell/index";
 
@@ -107,6 +111,8 @@ function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
       url,
       alt: readNonEmptyString(img.name) ?? readNonEmptyString(img.alt) ?? "图片附件",
       mime: readNonEmptyString(img.mime),
+      source: readNonEmptyString(img.source),
+      name: readNonEmptyString(img.name),
     });
   }
   const remoteVideos = Array.isArray(rec.remoteVideos) ? rec.remoteVideos : [];
@@ -120,11 +126,81 @@ function projectUserMedia(raw: ThreadTurnItem): TranscriptMediaAsset[] {
       kind: "video",
       url,
       alt: readNonEmptyString(vid.name) ?? "视频附件",
-      posterUrl: readNonEmptyString(vid.posterUrl),
+      // V-01：服务端下发封面字段为 poster，兼容回退 posterUrl
+      posterUrl: readNonEmptyString(vid.poster) ?? readNonEmptyString(vid.posterUrl),
       mime: readNonEmptyString(vid.mime),
+      source: readNonEmptyString(vid.source),
+      name: readNonEmptyString(vid.name),
     });
   }
   return media;
+}
+
+function readRecordArray(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)));
+}
+
+function countDiffLineStats(diff: string | undefined): { additions: number; deletions: number } {
+  if (!diff) return { additions: 0, deletions: 0 };
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+  }
+  return { additions, deletions };
+}
+
+function normalizeEditedFileKind(raw: unknown): TranscriptEditedFileEntry["kind"] {
+  const kind = typeof raw === "string" ? raw : typeof raw === "object" && raw ? readNonEmptyString((raw as Record<string, unknown>).type) : undefined;
+  if (kind === "add" || kind === "create" || kind === "created") return "add";
+  if (kind === "delete" || kind === "remove" || kind === "deleted") return "delete";
+  if (kind === "rename" || kind === "move" || kind === "renamed") return "rename";
+  return "update";
+}
+
+function collectTurnFileChanges(
+  raw: ThreadTurnItem,
+  target: Map<
+    string,
+    {
+      path: string;
+      kind: TranscriptEditedFileEntry["kind"];
+      additions: number;
+      deletions: number;
+      diffs: string[];
+      records: Array<{ readonly kind?: string; readonly diff?: string }>;
+    }
+  >,
+) {
+  const rec = raw as Record<string, unknown>;
+  const changes = readRecordArray(rec.changes);
+  for (const change of changes) {
+    const filePath = readNonEmptyString(change.path);
+    if (!filePath) continue;
+    const kind = normalizeEditedFileKind(change.kind);
+    const diff = readNonEmptyString(change.diff);
+    const diffStats = countDiffLineStats(diff);
+    const additions = typeof change.additions === "number" ? change.additions : diffStats.additions;
+    const deletions = typeof change.deletions === "number" ? change.deletions : diffStats.deletions;
+    const existing = target.get(filePath);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += deletions;
+      if (diff) existing.diffs.push(diff);
+      existing.records.push({ kind, diff });
+    } else {
+      target.set(filePath, {
+        path: filePath,
+        kind,
+        additions,
+        deletions,
+        diffs: diff ? [diff] : [],
+        records: [{ kind, diff }],
+      });
+    }
+  }
 }
 
 function projectUserFileAttachments(raw: ThreadTurnItem): ComposerAttachmentRef[] {
@@ -200,40 +276,46 @@ function projectUserQuotes(raw: ThreadTurnItem): { quotes: TopQuoteCard[]; inlin
 function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
   const rec = raw as Record<string, unknown>;
   const status = normalizeActivityStatus(raw.status);
+  const durationMs = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) ? rec.durationMs : undefined;
   if (raw.type === "reasoning") {
     const summaryLines = readStringArray(rec.summary);
     const contentLines = readStringArray(rec.content);
-    const title = summaryLines[0] ?? "思考过程";
-    const detailParts = [...summaryLines.slice(1), ...contentLines];
-    if (detailParts.length === 0 && summaryLines.length > 0) detailParts.push(summaryLines[0]!);
+    const detailParts = [...summaryLines, ...contentLines];
     return {
       id: raw.id,
       kind: "reasoning",
-      title,
+      title: status === "running" ? "正在思考" : "已完成思考",
       status,
+      durationMs,
       detail: detailParts.join("\n\n") || readItemText(raw) || undefined,
     };
   }
   if (raw.type === "commandExecution") {
     const command = readNonEmptyString(raw.command);
     const output = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output);
+    const exitCode = typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode) ? rec.exitCode : undefined;
     return {
       id: raw.id,
       kind: "command",
       title: command || "执行命令",
       status,
+      durationMs,
       command,
       output,
+      exitCode,
       outputDeferred: raw.outputDeferred === true,
+      outputPreview: readNonEmptyString(rec.outputPreview),
+      deferredByteLen: typeof rec.deferredByteLen === "number" ? rec.deferredByteLen : undefined,
+      backgroundStatus: readNonEmptyString(rec.backgroundStatus),
     };
   }
   if (raw.type === "fileChange") {
-    const changes = Array.isArray(rec.changes) ? (rec.changes as Array<Record<string, unknown>>) : [];
-    const paths = changes.map(c => readNonEmptyString(c?.path)).filter((p): p is string => Boolean(p));
+    const changes = readRecordArray(rec.changes);
+    const paths = changes.map(c => readNonEmptyString(c.path)).filter((p): p is string => Boolean(p));
     const diffs = changes
       .map(c => {
-        const p = readNonEmptyString(c?.path) ?? "";
-        const d = readNonEmptyString(c?.diff) ?? "";
+        const p = readNonEmptyString(c.path) ?? "";
+        const d = readNonEmptyString(c.diff) ?? "";
         return d ? `\`\`\`diff\n--- ${p}\n${d}\n\`\`\`` : p;
       })
       .filter(Boolean);
@@ -242,13 +324,57 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
       kind: "fileChange",
       title: paths.length > 0 ? `文件变更 · ${paths.join(", ")}` : "文件变更",
       status,
+      durationMs,
+      paths,
       detail: diffs.join("\n\n") || undefined,
+    };
+  }
+  if (raw.type === "imageView") {
+    const remoteImages = readRecordArray(rec.remoteImages);
+    const imagePaths = [
+      ...readStringArray(rec.paths),
+      ...readStringArray(rec.imagePaths),
+      ...(readNonEmptyString(rec.path) ? [readNonEmptyString(rec.path)!] : []),
+    ];
+    return {
+      id: raw.id,
+      kind: "imageView",
+      title: "查看图像",
+      status,
+      durationMs,
+      imagePaths: imagePaths.length > 0 ? imagePaths : undefined,
+      remoteImages: remoteImages.length > 0 ? remoteImages : undefined,
+      imageUrl: readNonEmptyString(rec.url) ?? readNonEmptyString(rec.imageUrl),
+      source: readNonEmptyString(rec.source),
+    };
+  }
+  if (raw.type === "dynamicToolCall") {
+    const tool = readNonEmptyString(rec.tool) ?? readNonEmptyString(raw.toolName) ?? "动态工具";
+    const argsRaw = rec.arguments;
+    const argumentsText = typeof argsRaw === "string" ? argsRaw : argsRaw && typeof argsRaw === "object" ? JSON.stringify(argsRaw, null, 2) : undefined;
+    const contentItems = Array.isArray(rec.contentItems) ? readStringArray(rec.contentItems) : [];
+    const output = readNonEmptyString(raw.aggregatedOutput) ?? readNonEmptyString(raw.output) ?? (contentItems.join("\n") || undefined);
+    const errMsg =
+      typeof rec.error === "object" && rec.error ? readNonEmptyString((rec.error as Record<string, unknown>).message) : readNonEmptyString(rec.error);
+    return {
+      id: raw.id,
+      kind: "dynamicToolCall",
+      title: tool,
+      status,
+      durationMs,
+      tool,
+      argumentsText,
+      output,
+      error: errMsg,
+      outputDeferred: raw.outputDeferred === true,
     };
   }
   if (raw.type === "mcpToolCall" || raw.type === "toolCall" || raw.type === "webSearch") {
     const server = readNonEmptyString(rec.server);
     const tool = readNonEmptyString(rec.tool) ?? readNonEmptyString(raw.toolName);
-    const title = [server, tool].filter(Boolean).join(" / ") || readNonEmptyString(rec.query) || raw.type;
+    const actionObj = rec.action && typeof rec.action === "object" ? (rec.action as Record<string, unknown>) : undefined;
+    const searchQuery = readNonEmptyString(actionObj?.query) ?? readNonEmptyString(rec.query);
+    const title = raw.type === "webSearch" ? searchQuery || "网页搜索" : [server, tool].filter(Boolean).join(" · ") || searchQuery || raw.type;
     const resultObj = rec.result as Record<string, unknown> | undefined;
     const resultText =
       readNonEmptyString(raw.aggregatedOutput) ??
@@ -257,13 +383,22 @@ function projectActivityStep(raw: ThreadTurnItem): ActivityStepItem | null {
       readNonEmptyString(rec.error);
     const errMsg =
       typeof rec.error === "object" && rec.error ? readNonEmptyString((rec.error as Record<string, unknown>).message) : readNonEmptyString(rec.error);
+    const argsRaw = rec.arguments;
+    const argumentsText = typeof argsRaw === "string" ? argsRaw : argsRaw && typeof argsRaw === "object" ? JSON.stringify(argsRaw, null, 2) : undefined;
     return {
       id: raw.id,
       kind: raw.type === "webSearch" ? "webSearch" : "tool",
       title,
       status,
+      durationMs,
+      server,
+      tool,
+      query: searchQuery,
+      action: searchQuery ? { query: searchQuery } : undefined,
+      argumentsText,
       command: readNonEmptyString(raw.command),
       output: resultText || errMsg || undefined,
+      error: errMsg,
       outputDeferred: raw.outputDeferred === true,
     };
   }
@@ -275,6 +410,17 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
   for (const turn of turns ?? []) {
     let pendingSteps: ActivityStepItem[] = [];
     let pendingGroupIndex = 0;
+    const turnEditedFiles = new Map<
+      string,
+      {
+        path: string;
+        kind: TranscriptEditedFileEntry["kind"];
+        additions: number;
+        deletions: number;
+        diffs: string[];
+        records: Array<{ readonly kind?: string; readonly diff?: string }>;
+      }
+    >();
     const flushPendingSteps = () => {
       if (pendingSteps.length === 0) return;
       const steps = pendingSteps;
@@ -295,6 +441,7 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 
     for (const raw of turn.items ?? []) {
       if (!raw || raw.remotePendingInput === true) continue;
+      if (raw.type === "fileChange") collectTurnFileChanges(raw, turnEditedFiles);
       const step = projectActivityStep(raw);
       if (step) {
         pendingSteps.push(step);
@@ -326,7 +473,18 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
         });
       } else if (raw.type === "agentMessage" || raw.type === "assistantMessage") {
         const streaming = raw.status === "inProgress" && raw.remoteItemCompleted !== true;
-        items.push({ ...base, role: "assistant", nativeId: raw.id, streaming });
+        const rec = raw as Record<string, unknown>;
+        const remoteImages = readRecordArray(rec.remoteImages);
+        const remoteVideos = readRecordArray(rec.remoteVideos);
+        items.push({
+          ...base,
+          role: "assistant",
+          nativeId: raw.id,
+          streaming,
+          // I-07 / V-04：透传助手正文远程图片与视频映射，避免 Markdown 内联图退化为文字占位
+          ...(remoteImages.length > 0 ? { remoteImages } : {}),
+          ...(remoteVideos.length > 0 ? { remoteVideos } : {}),
+        });
       } else if (raw.type === "contextCompaction") {
         items.push({ ...base, role: "compaction", compactionLabel: raw.completed ? "已压缩上下文" : "正在压缩上下文" });
       } else if (raw.type === "error") {
@@ -334,6 +492,28 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
       }
     }
     flushPendingSteps();
+
+    // 对齐 6072e9be6 features/messages/edited-files.js：整轮末尾聚合展示「已编辑 N 个文件」卡片
+    if (turnEditedFiles.size > 0) {
+      const editedFiles: TranscriptEditedFileEntry[] = [...turnEditedFiles.values()].map(entry => ({
+        path: entry.path,
+        displayPath: entry.path,
+        kind: entry.kind,
+        additions: entry.additions,
+        deletions: entry.deletions,
+        diff: entry.diffs.join("\n") || undefined,
+        records: entry.records,
+      }));
+      items.push({
+        id: `${turn.id}-edited-files`,
+        role: "edited_files",
+        kind: "editedFilesSummary",
+        turnId: turn.id,
+        text: "",
+        editedFiles,
+        editedFilesIncomplete: false,
+      });
+    }
 
     if (turn.error && typeof turn.error === "object") {
       const errObj = turn.error as Record<string, unknown>;
@@ -353,19 +533,54 @@ export function projectTurnsToTranscript(turns: readonly ThreadTurnRecord[] | un
 }
 
 export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[], questionsRaw: readonly ReceiptQuestionEntry[]) {
+  type TaggedEntry =
+    | { readonly kind: "approval"; readonly entry: ReceiptApprovalEntry; readonly ts: number; readonly seq: number }
+    | { readonly kind: "question"; readonly entry: ReceiptQuestionEntry; readonly ts: number; readonly seq: number };
+  const combined: TaggedEntry[] = [
+    ...approvalsRaw.map((entry, idx) => ({
+      kind: "approval" as const,
+      entry,
+      ts: typeof (entry as unknown as { updatedAt?: unknown }).updatedAt === "number" ? (entry as unknown as { updatedAt: number }).updatedAt : idx,
+      seq: idx,
+    })),
+    ...questionsRaw.map((entry, idx) => ({
+      kind: "question" as const,
+      entry,
+      ts:
+        typeof (entry as unknown as { updatedAt?: unknown }).updatedAt === "number"
+          ? (entry as unknown as { updatedAt: number }).updatedAt
+          : approvalsRaw.length + idx,
+      seq: approvalsRaw.length + idx,
+    })),
+  ];
+  combined.sort((a, b) => a.ts - b.ts || a.seq - b.seq);
+  const arrivalIndexById = new Map<string, number>();
+  const dockRequestOrder: string[] = [];
+  combined.forEach((item, idx) => {
+    arrivalIndexById.set(item.entry.id, idx);
+    dockRequestOrder.push(item.entry.id);
+  });
+
   const approvals: ApprovalRequestItem[] = approvalsRaw.map(entry => {
     const p = entry.params ?? {};
+    const rawKind = String(entry.kind || "");
     const kind: ApprovalRequestItem["kind"] =
-      entry.kind === "command" || entry.kind === "file" || entry.kind === "mcp" || entry.kind === "permission" ? entry.kind : "permission";
+      rawKind === "command" || rawKind === "file" || rawKind === "mcp" || rawKind === "plan" || rawKind === "permission" ? rawKind : "permission";
     const title = readNonEmptyString(p.title) ?? readNonEmptyString(p.reason) ?? entry.serverName ?? "请求执行权限";
+    const availableDecisions = Array.isArray(p.availableDecisions) ? p.availableDecisions.filter((d): d is string => typeof d === "string") : undefined;
     return {
       id: entry.id,
       kind,
       status: entry.status,
       allowAlways: p.allowAlways !== false,
       title,
+      reason: readNonEmptyString(p.reason),
       description: readNonEmptyString(p.description),
       command: readNonEmptyString(p.command),
+      cwd: readNonEmptyString(p.cwd),
+      planMarkdown: readNonEmptyString(p.planMarkdown) ?? readNonEmptyString(p.plan),
+      availableDecisions,
+      arrivalIndex: arrivalIndexById.get(entry.id),
     };
   });
   const questions: QuestionRequestItem[] = [];
@@ -375,31 +590,114 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
     const base = {
       id: entry.id,
       title: readNonEmptyString(p.title),
+      allowSkip: p.allowSkip !== false,
       allowCancel: p.allowCancel !== false,
       allowDeny: p.allowDeny !== false,
       status: entry.status,
+      arrivalIndex: arrivalIndexById.get(entry.id),
     };
     if (entry.isElicitation || entry.kind === "elicitation") {
       const requestedSchema = p.requestedSchema as ElicitationRequestItem["requestedSchema"];
       elicitations.push({ ...base, message: readNonEmptyString(p.message), serverName: entry.serverName ?? undefined, requestedSchema });
     } else {
-      const qs = Array.isArray(p.questions) ? (p.questions as QuestionRequestItem["questions"]) : [];
+      const rawQs = Array.isArray(p.questions) ? (p.questions as Array<Record<string, unknown>>) : [];
+      const qs: QuestionFieldItem[] = rawQs.map((q, idx) => {
+        const rawOpts = Array.isArray(q.options) ? (q.options as Array<Record<string, unknown>>) : undefined;
+        const options = rawOpts?.map((opt, optIdx) => ({
+          id: readNonEmptyString(opt.id) ?? readNonEmptyString(opt.value) ?? readNonEmptyString(opt.label) ?? `opt-${optIdx}`,
+          label: readNonEmptyString(opt.label) ?? readNonEmptyString(opt.value) ?? `选项 ${optIdx + 1}`,
+          description: readNonEmptyString(opt.description),
+          disabled: opt.disabled === true,
+        }));
+        const promptText = readNonEmptyString(q.prompt) ?? readNonEmptyString(q.question) ?? "";
+        return {
+          id: readNonEmptyString(q.id) ?? `q-${idx}`,
+          header: readNonEmptyString(q.header),
+          prompt: promptText,
+          question: readNonEmptyString(q.question),
+          required: q.required !== false,
+          multiSelect: q.multiSelect === true,
+          allowCustomInput: q.allowCustomInput !== false && q.isOther !== false,
+          isSecret: q.isSecret === true,
+          options,
+        };
+      });
       questions.push({ ...base, intro: readNonEmptyString(p.intro) ?? readNonEmptyString(p.message), questions: qs });
     }
   }
-  return { approvals, questions, elicitations };
+  return { approvals, questions, elicitations, dockRequestOrder };
 }
 
-export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | undefined): QueuedMessageItem[] {
-  return (list ?? []).map((msg, idx) => ({
-    id: msg.id || `queued-${idx}`,
-    prompt: readNonEmptyString(msg.prompt) ?? readNonEmptyString(msg.text) ?? "",
-    displayPrompt: readNonEmptyString(msg.displayPrompt),
-    status: msg.status === "steering" || msg.status === "accepted" || msg.status === "failed" ? msg.status : "queued",
-    canSteer: true,
-    canEdit: true,
-    canDelete: true,
-  }));
+export function projectQueuedMessages(list: readonly ThreadQueueMessage[] | undefined): QueueDisplayItem[] {
+  return (list ?? []).map((msg, idx) => {
+    const rec = msg as Record<string, unknown>;
+    const rawAttachments: ComposerAttachmentRef[] = [];
+    const imgs = readRecordArray(rec.images);
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i]!;
+      const url = readNonEmptyString(img.url) ?? readNonEmptyString(img.dataUrl) ?? readNonEmptyString(img.src);
+      rawAttachments.push({
+        id: readNonEmptyString(img.id) ?? `${msg.id || idx}-img-${i}`,
+        kind: "image",
+        name: readNonEmptyString(img.name) ?? "图片",
+        previewUrl: url,
+        mime: readNonEmptyString(img.mime),
+      });
+    }
+    const vids = readRecordArray(rec.videos);
+    for (let i = 0; i < vids.length; i++) {
+      const vid = vids[i]!;
+      rawAttachments.push({
+        id: readNonEmptyString(vid.id) ?? `${msg.id || idx}-vid-${i}`,
+        kind: "video",
+        name: readNonEmptyString(vid.name) ?? "视频",
+        previewUrl: readNonEmptyString(vid.poster) ?? readNonEmptyString(vid.posterUrl),
+        mime: readNonEmptyString(vid.mime),
+      });
+    }
+    const files = readRecordArray(rec.fileAttachments ?? rec.attachments);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i]!;
+      const kind = f.kind === "folder" || f.isDir === true ? "folder" : f.kind === "image" ? "image" : f.kind === "video" ? "video" : "file";
+      const filePath = readNonEmptyString(f.path);
+      rawAttachments.push({
+        id: readNonEmptyString(f.id) ?? `${msg.id || idx}-att-${i}`,
+        kind,
+        name: readNonEmptyString(f.name) ?? (filePath ? filePath.split(/[\\/]/).at(-1) || filePath : "文件"),
+        path: filePath,
+        previewUrl: readNonEmptyString(f.previewUrl) ?? readNonEmptyString(f.url) ?? readNonEmptyString(f.poster),
+        sizeBytes: typeof f.size === "number" ? f.size : typeof f.sizeBytes === "number" ? f.sizeBytes : undefined,
+        mime: readNonEmptyString(f.mime),
+      });
+    }
+    const { quotes, inlineQuotes } = projectUserQuotes(rec as ThreadTurnItem);
+    const fileMentions = Array.isArray(rec.fileMentions) ? (rec.fileMentions as FileMentionChip[]) : undefined;
+    const skills = Array.isArray(rec.skills) ? (rec.skills as SkillChip[]) : undefined;
+    const rawDelivery = readNonEmptyString(rec.remoteDeliveryState);
+    const remoteDeliveryState = rawDelivery === "accepted" || rawDelivery === "queued" ? rawDelivery : undefined;
+    return {
+      id: msg.id || `queued-${idx}`,
+      prompt: readNonEmptyString(msg.prompt) ?? readNonEmptyString(msg.text) ?? "",
+      displayPrompt: readNonEmptyString(msg.displayPrompt),
+      status: msg.status === "steering" || msg.status === "accepted" || msg.status === "failed" ? msg.status : "queued",
+      action: rec.action === "compact" ? "compact" : "message",
+      manualPaused: rec.manualPaused === true,
+      paused: rec.paused === true || rec.manualPaused === true,
+      pausedReason: readNonEmptyString(rec.pausedReason),
+      remoteDeliveryState,
+      awaitingReceipt: rec.awaitingReceipt === true,
+      canSteer: rec.canSteer !== false,
+      canEdit: rec.canEdit !== false,
+      canDelete: rec.canDelete !== false,
+      canSendNow: rec.canSendNow === true,
+      createdAtMs: typeof rec.createdAtMs === "number" ? rec.createdAtMs : undefined,
+      ...(rawAttachments.length > 0 ? { attachments: rawAttachments } : {}),
+      ...(fileMentions && fileMentions.length > 0 ? { fileMentions } : {}),
+      ...(skills && skills.length > 0 ? { skills } : {}),
+      ...(inlineQuotes.length > 0 ? { inlineQuotes } : {}),
+      ...(quotes.length > 0 ? { quotes } : {}),
+    };
+  });
 }
 
 export function projectPendingReceipts(pending: PendingReceiptEntry | null | undefined): PendingReceiptItem[] {
@@ -421,16 +719,20 @@ export function projectSidebarData(sidebar: SidebarState | null): {
   readonly pinned: SidebarThreadEntry[];
   readonly projects: NewChatProjectOption[];
 } {
+  const pinnedIds = new Set((sidebar?.pinned ?? []).map(t => t.id).filter(Boolean));
   const groups: SidebarProjectEntry[] = (sidebar?.projects ?? []).map((p, idx) => ({
     id: p.id || `project-${idx}`,
     name: p.name || p.path || p.cwd || "未命名项目",
     path: p.path ?? p.cwd,
-    threads: (p.threads ?? []) as SidebarThreadEntry[],
+    pinned: (p as Record<string, unknown>).pinned === true,
+    threads: ((p.threads ?? []) as SidebarThreadEntry[]).map(t => (pinnedIds.has(t.id) ? { ...t, pinned: true } : t)),
   }));
+  const pinned: SidebarThreadEntry[] = ((sidebar?.pinned ?? []) as SidebarThreadEntry[]).map(t => ({ ...t, pinned: true }));
+  const recent: SidebarThreadEntry[] = ((sidebar?.threads ?? []) as SidebarThreadEntry[]).map(t => (pinnedIds.has(t.id) ? { ...t, pinned: true } : t));
   return {
     groups,
-    recent: (sidebar?.threads ?? []) as SidebarThreadEntry[],
-    pinned: (sidebar?.pinned ?? []) as SidebarThreadEntry[],
+    recent,
+    pinned,
     projects: groups.map(g => ({ id: g.id, name: g.name ?? g.id, path: g.path })),
   };
 }
@@ -447,14 +749,28 @@ export function buildQuestionAnswerMap(
   );
 }
 
-export function createQuoteCardFromMessage(message: TranscriptItem, selectedText: string, threadId: string | null): TopQuoteCard {
+export function createQuoteCardFromMessage(
+  message: TranscriptItem,
+  selectedText: string,
+  threadId: string | null,
+  extra?: Partial<Omit<MessageQuoteSelectionPayload, "message" | "selectedText">>,
+): TopQuoteCard {
+  const lineStart = extra?.lineStart;
+  const lineEnd = extra?.lineEnd;
+  const lineRange = lineStart !== undefined ? (lineEnd !== undefined && lineEnd !== lineStart ? `L${lineStart}-L${lineEnd}` : `L${lineStart}`) : undefined;
   return {
     id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    kind: "message",
+    kind: extra?.kind ?? "message",
     text: selectedText,
-    role: message.role === "user" ? "user" : "assistant",
+    role: extra?.role ?? (message.role === "user" ? "user" : "assistant"),
+    sourcePath: extra?.sourcePath,
+    sourceProjectId: extra?.sourceProjectId,
     sourceMessageId: message.id,
-    sourceThreadId: threadId ?? undefined,
+    sourceThreadId: extra?.sourceThreadId ?? threadId ?? undefined,
+    lineStart,
+    lineEnd,
+    lineRange,
+    language: extra?.language,
   };
 }
 
@@ -490,7 +806,7 @@ function requireLoaded<T>(value: T | null | undefined, message: string): T {
   return value;
 }
 
-export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTabLoaders {
+export function createWorkspaceReaderLoaders(reader: ReaderController, transport?: RuntimeTransport): ReaderTabLoaders {
   return {
     onLoadFiles: async ctx => (await reader.loadDirectory(ctxIdentity(ctx), ctx.tab.id)) ?? [],
     onLoadChanges: async ctx => (await reader.loadChanges(ctxIdentity(ctx), ctx.tab.id)) ?? { files: [] },
@@ -518,6 +834,35 @@ export function createWorkspaceReaderLoaders(reader: ReaderController): ReaderTa
         completedSubagentCount: s?.completedSubagentCount ?? 0,
         subagentsComplete: s?.subagentsComplete ?? true,
       };
+    },
+    onLoadTaskRecords: async ctx => {
+      const tid = ctx.sourceThreadId || (ctx.scopeKey.startsWith("thread:") ? ctx.scopeKey.slice(7) : "");
+      if (!tid || !transport) return { threadId: tid, supported: false, records: [], reason: "当前会话暂无后台任务记录" };
+      const res = await transport.request<Record<string, unknown>>("/api/read/backgroundTaskRecords", {
+        method: "POST",
+        body: { threadId: tid },
+        signal: ctx.signal,
+      });
+      const rawItems = Array.isArray(res?.records) ? res.records : Array.isArray(res?.items) ? res.items : Array.isArray(res?.tasks) ? res.tasks : [];
+      const snapshot: ReaderTaskRecordsSnapshot = {
+        threadId: tid,
+        supported: res?.supported !== false,
+        records: rawItems as ReaderBackgroundTaskItem[],
+        reason: readNonEmptyString(res?.reason),
+        loadedAtMs: Date.now(),
+      };
+      return snapshot;
+    },
+    onLoadTaskDetail: async ctx => {
+      const tid = ctx.sourceThreadId || (ctx.scopeKey.startsWith("thread:") ? ctx.scopeKey.slice(7) : "");
+      if (!tid || !transport) throw new Error("无法读取后台任务详情");
+      const res = await transport.request<Record<string, unknown>>("/api/read/backgroundTaskDetail", {
+        method: "POST",
+        body: { threadId: tid, taskId: ctx.taskId },
+        signal: ctx.signal,
+      });
+      const task = (res?.task ?? res?.record ?? res) as ReaderBackgroundTaskItem | null | undefined;
+      return requireLoaded(task, "无法读取后台任务详情");
     },
   };
 }

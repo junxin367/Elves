@@ -1,5 +1,6 @@
 import {
   Icon,
+  type IconName,
   MODEL_MENU_MAX_WIDTH,
   MODEL_MENU_MIN_WIDTH,
   PopoverContent,
@@ -22,13 +23,14 @@ import {
   type ConversationBackend,
   type ConversationPaneCapabilities,
   PERMISSION_MODES_BY_BACKEND,
+  type PermissionModeOption,
   REASONING_EFFORT_FIELD_LABEL,
   clampReasoningEffort,
   formatReasoningEffortLabel,
   resolveComposerReasoningEffortOptions,
 } from "./conversationModel";
 
-/* ---------- 1. `+` 添加菜单（300px 宽，固定 5 项顺序 + 前三项同行说明） ---------- */
+/* ---------- 1. `+` 添加菜单（300px 宽，固定 5 项顺序 + 专属图标 + 前三项同行说明） ---------- */
 
 export interface ComposerAddMenuButtonProps {
   readonly backend: ConversationBackend;
@@ -52,9 +54,10 @@ export interface ComposerAddMenuButtonProps {
 }
 
 /**
- * 输入区左侧 `+` 添加菜单（对齐 session-menu-controller.js:840,1910）：
- * - 用户要求左侧“+”菜单从上到下固定为定时发送、压缩、目标、文件和文件夹、图片，并按当前会话/面板能力同步禁用与同行说明；
- * - 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持），Antigravity 目标入口按 ACP 动态能力探测开放。
+ * 输入区左侧 `+` 添加菜单（C-10 + C-11，对齐 session-menu-controller.js:840,1910 与 conversation.css:1251）：
+ * - 用户要求「+」为 30×30px 圆形按钮并恢复正常前景色（text-fg），在悬停、按下和展开时沿用输入框悬停底色；
+ * - 用户要求左侧“+”菜单宽 300px、从上到下固定为定时发送、压缩、目标、文件和文件夹、图片及旧版专属图标；
+ * - 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持）。
  */
 export function ComposerAddMenuButton({
   capabilities,
@@ -97,7 +100,7 @@ export function ComposerAddMenuButton({
       list.push({
         id: "compact",
         label: "压缩",
-        icon: <Icon name="eraser" size={14} />,
+        icon: <Icon name="compactContext" size={14} />,
         description: creating ? "开始会话后可用" : compactUsageText || "压缩当前上下文",
         descriptionPlacement: "inline",
         disabled: disabled || creating || compactionDisabled || !onTriggerCompaction,
@@ -109,7 +112,7 @@ export function ComposerAddMenuButton({
       list.push({
         id: "goal",
         label: "目标",
-        icon: <Icon name="sparkles" size={14} />,
+        icon: <Icon name="target" size={14} />,
         description: goalMode ? "点击取消目标模式" : goalDisabledReason || "持续推进直到目标完成",
         descriptionPlacement: "inline",
         disabled: disabled || Boolean(scheduledAtMs) || Boolean(goalDisabledReason) || !onToggleGoalMode,
@@ -120,7 +123,7 @@ export function ComposerAddMenuButton({
     list.push({
       id: "files",
       label: "文件和文件夹",
-      icon: <Icon name="folder" size={14} />,
+      icon: <Icon name="folderClosed" size={14} />,
       disabled: disabled || !capabilities.canManageAttachments || !onPickFilesAndFolders,
       onSelect: () => onPickFilesAndFolders?.(),
     });
@@ -128,7 +131,7 @@ export function ComposerAddMenuButton({
     list.push({
       id: "images",
       label: "图片",
-      icon: <Icon name="file" size={14} />,
+      icon: <Icon name="image" size={14} />,
       disabled: disabled || !capabilities.canManageAttachments || !(onPickImages || onPickFilesAndFolders),
       onSelect: () => (onPickImages ? onPickImages() : onPickFilesAndFolders?.()),
     });
@@ -169,19 +172,19 @@ export function ComposerAddMenuButton({
         <button
           type="button"
           data-role="composer-attach-btn"
-          aria-label="添加消息选项、文件或图片"
-          title="添加消息选项、文件或图片"
+          aria-label="添加附件或会话操作"
+          title="添加附件或会话操作"
           disabled={disabled}
-          className="elves-focus-ring inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+          className="composer-add-button elves-focus-ring inline-grid h-[30px] w-[30px] shrink-0 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-0 text-fg hover:enabled:bg-hover active:enabled:bg-hover aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Icon name="plus" size={15} />
+          <Icon name="plus" size={16} />
         </button>
       }
     />
   );
 }
 
-/* ---------- 2. 合并后的模型 + 思考深度复合弹层（W-17：250～350px 自适应 + 两组独立滚动） ---------- */
+/* ---------- 2. 合并后的模型 + 思考深度复合弹层（W-17 + C-13 + S6-③） ---------- */
 
 export interface ComposerModelEffortMenuProps {
   readonly isMainPane?: boolean;
@@ -196,17 +199,26 @@ export interface ComposerModelEffortMenuProps {
   readonly onOpenIntent?: () => void;
 }
 
+interface NormalizedModelEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly raw: ComposerModelCapability;
+}
+
+/** 防御性读取模型 ID（兼容上游或接口对象传入 `model` 字段而缺失 `id` 字段的情形，根治 S6-③）。 */
+function resolveModelEntryId(item: ComposerModelCapability): string {
+  const direct = typeof item.id === "string" ? item.id.trim() : "";
+  if (direct) return direct;
+  const legacyModel = (item as { readonly model?: unknown }).model;
+  return typeof legacyModel === "string" ? legacyModel.trim() : "";
+}
+
 /**
- * 合并后的模型 + 思考深度复合弹层（W-17 修复 + 对齐 session-menu-controller.js:531,549,592 与 model-choice.js:40）：
- * - 使用 `menuWidth: "model"`（`MODEL_MENU_MIN_WIDTH = 250px` ～ `MODEL_MENU_MAX_WIDTH = 350px` 自适应），不再写死 320px；
- * - 用户要求共用菜单项，但模型与思考深度的选择、独立滚动和焦点恢复仍归本模块管理；
- * - 用户要求（OPT-001）：已有模型目录优先展示，更新在后台静默完成，不打断选择；与提示词优化共用同一份按实例保存的目录缓存：
- *   有缓存时模型与思考深度立即可选、保存按钮不因读取而禁用，回包只替换选项并保留用户此刻选择的模型与思考深度（所选模型不在目录才回退）；
- *   无缓存时保持“正在读取模型…”并禁用，已有缓存时刷新失败不清空、不弹错误；
- * - 用户要求所有会话实例统一支持按实例隐藏模型；完整目录保留用于当前模型和能力判断，仅过滤可重新选择的条目；
- * - 用户要求切换模型不丢弃思考深度，Claude 和 Codex 的已有及新建会话共用此规则：
- *   必须先读取当前深度再更新模型；仅在目标模型未报告支持原深度时才回退到其可用默认值；
- * - 用户要求深度和模型成对记忆；旧模型失效、能力变化或切换模型后不能套用另一模型的等级。
+ * 合并后的模型 + 思考深度复合弹层（C-13 + S6-③ + W-17，对齐 session-menu-controller.js:531,549,592 与 conversation.css:323,352-356,462-465）：
+ * - 触发器为无边框、无下箭头、无 `·` 中点分隔的简洁文本按钮（空格分隔模型名与思考深度，如 `GPT-5.4 中`）；
+ * - 弹层使用 `menuWidth: "model"`（`MODEL_MENU_MIN_WIDTH = 250px` ～ `MODEL_MENU_MAX_WIDTH = 350px` 自适应），不再写死 320px；
+ * - 搜索框关闭前置放大镜图标（`showSearchIcon={false}`），去多余可见分组标题（保留 1px 分隔线与两组独立滚动），恢复完整弹层可用高度；
+ * - 用户要求切换模型不丢弃思考深度：先读取当前深度，仅在目标模型不支持原深度时回退其可用默认值。
  */
 export function ComposerModelEffortMenu({
   isMainPane = false,
@@ -224,11 +236,30 @@ export function ComposerModelEffortMenu({
   const [query, setQuery] = useState("");
   const [searchLatched, setSearchLatched] = useState(false);
 
-  const visibleModels = useMemo(() => models.filter(m => m.hidden !== true), [models]);
-  const activeModel = useMemo(() => models.find(m => m.id === selectedModelId) ?? visibleModels[0] ?? null, [models, selectedModelId, visibleModels]);
+  const normalizedModels = useMemo<readonly NormalizedModelEntry[]>(
+    () =>
+      models
+        .map(raw => {
+          const id = resolveModelEntryId(raw);
+          if (!id) return null;
+          return {
+            id,
+            displayName: (raw.displayName || "").trim() || id,
+            raw: raw.id === id ? raw : { ...raw, id },
+          };
+        })
+        .filter((entry): entry is NormalizedModelEntry => entry !== null),
+    [models],
+  );
+
+  const visibleModels = useMemo(() => normalizedModels.filter(m => m.raw.hidden !== true), [normalizedModels]);
+  const activeEntry = useMemo(
+    () => normalizedModels.find(m => m.id === selectedModelId) ?? visibleModels[0] ?? null,
+    [normalizedModels, selectedModelId, visibleModels],
+  );
   const effortOptions = useMemo(
-    () => (canSwitchEffort ? resolveComposerReasoningEffortOptions(activeModel, { allowUltra: allowUltraEffort }) : []),
-    [activeModel, allowUltraEffort, canSwitchEffort],
+    () => (canSwitchEffort ? resolveComposerReasoningEffortOptions(activeEntry?.raw, { allowUltra: allowUltraEffort }) : []),
+    [activeEntry, allowUltraEffort, canSwitchEffort],
   );
 
   const showSearch = shouldShowMenuSearch("auto", visibleModels.length, searchLatched);
@@ -246,20 +277,21 @@ export function ComposerModelEffortMenu({
   const trimmedQuery = query.trim().toLowerCase();
   const filteredModels = useMemo(() => {
     if (!trimmedQuery) return visibleModels;
-    return visibleModels.filter(m => `${m.displayName || ""} ${m.id}`.toLowerCase().includes(trimmedQuery));
+    return visibleModels.filter(m => `${m.displayName} ${m.id}`.toLowerCase().includes(trimmedQuery));
   }, [trimmedQuery, visibleModels]);
 
-  if (visibleModels.length === 0 && !activeModel) return null;
+  if (visibleModels.length === 0 && !activeEntry && !selectedModelId) return null;
 
-  const modelLabel = activeModel?.displayName || selectedModelId || "选择模型";
+  const modelLabel = activeEntry?.displayName || selectedModelId || "选择模型";
   const activeEffortOption = effortOptions.find(opt => opt.value === reasoningEffort) ?? null;
   const effortLabel = activeEffortOption ? activeEffortOption.label : reasoningEffort ? formatReasoningEffortLabel(reasoningEffort) : "";
-  const triggerText = effortOptions.length > 0 && effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel;
+  const showEffortLabel = effortOptions.length > 0 && Boolean(effortLabel);
+  const accessibleTriggerText = showEffortLabel ? `${modelLabel} ${effortLabel}` : modelLabel;
 
   const showHiddenCurrent =
     Boolean(selectedModelId) &&
-    (!activeModel || activeModel.hidden === true) &&
-    `${activeModel?.displayName || ""} ${selectedModelId}`.toLowerCase().includes(trimmedQuery);
+    (!activeEntry || activeEntry.raw.hidden === true) &&
+    `${activeEntry?.displayName || ""} ${selectedModelId}`.toLowerCase().includes(trimmedQuery);
 
   const popupWidthStyle = resolveMenuPopupWidthStyle({
     menuWidth: "model",
@@ -268,11 +300,11 @@ export function ComposerModelEffortMenu({
     searchMode: "auto",
   });
 
-  const handleSelectModel = (target: ComposerModelCapability) => {
-    const supported = resolveComposerReasoningEffortOptions(target, { allowUltra: allowUltraEffort }).map(o => o.value);
-    const preferred = reasoningEffort || target.defaultReasoningEffort || "";
-    const resolvedEffort = supported.length > 0 ? clampReasoningEffort(target.id, preferred || supported[0] || "", supported) : "";
-    onModelChange?.(target.id, resolvedEffort);
+  const handleSelectModel = (entry: NormalizedModelEntry) => {
+    const supported = resolveComposerReasoningEffortOptions(entry.raw, { allowUltra: allowUltraEffort }).map(o => o.value);
+    const preferred = reasoningEffort || entry.raw.defaultReasoningEffort || "";
+    const resolvedEffort = supported.length > 0 ? clampReasoningEffort(entry.id, preferred || supported[0] || "", supported) : "";
+    onModelChange?.(entry.id, resolvedEffort);
     if (resolvedEffort && resolvedEffort !== reasoningEffort) {
       onReasoningEffortChange?.(resolvedEffort);
     }
@@ -294,12 +326,12 @@ export function ComposerModelEffortMenu({
             type="button"
             data-role="composer-model-effort-trigger"
             data-menu-width="model"
-            aria-label={`选择模型与${REASONING_EFFORT_FIELD_LABEL}：${triggerText}`}
+            aria-label={`选择模型与${REASONING_EFFORT_FIELD_LABEL}：${accessibleTriggerText}`}
             disabled={disabled}
-            className="elves-focus-ring inline-flex h-7 max-w-[240px] cursor-pointer items-center gap-1 rounded-[8px] border border-transparent bg-transparent px-2 text-[length:var(--control-font-size-sm,12px)] text-fg-secondary select-none hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+            className="model-button elves-focus-ring inline-flex max-w-[260px] min-w-0 flex-[0_1_auto] cursor-pointer items-center gap-1.5 rounded-[7px] border-0 bg-transparent px-[7px] py-[5px] text-[length:var(--control-font-size-md,13px)] whitespace-nowrap select-none hover:enabled:bg-hover aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-45 max-[760px]:min-h-[36px] max-[760px]:max-w-full"
           >
-            <span className="truncate">{triggerText}</span>
-            <Icon name="chevronDown" size={12} className="shrink-0 text-muted" />
+            <span className="model-name min-w-0 truncate text-fg">{modelLabel}</span>
+            {showEffortLabel ? <span className="model-effort shrink-0 text-muted">{effortLabel}</span> : null}
           </button>
         }
       />
@@ -307,18 +339,21 @@ export function ComposerModelEffortMenu({
       <PopoverContent
         id={isMainPane ? "model-settings" : undefined}
         side="top"
-        align="start"
+        align="end"
         aria-label={`模型与${REASONING_EFFORT_FIELD_LABEL}`}
         data-role="composer-model-effort-menu"
         data-menu-width="model"
         style={popupWidthStyle}
-        className="flex flex-col overflow-hidden p-1.5"
+        className="model-settings flex max-h-[min(480px,var(--popup-max-height,80dvh))] flex-col overflow-hidden bg-control p-1.5"
       >
         {showSearch ? (
-          <div className="shrink-0 px-1 pb-1.5">
+          <div className="menu-search-wrap shrink-0 px-0.5 pb-1.5">
             <SearchInput
+              size="sm"
+              showSearchIcon={false}
+              clearOnEscape={false}
               aria-label="搜索模型"
-              placeholder="搜索模型…"
+              placeholder="搜索模型"
               value={query}
               onChange={event => setQuery(event.target.value)}
               onClear={() => setQuery("")}
@@ -326,58 +361,63 @@ export function ComposerModelEffortMenu({
           </div>
         ) : null}
 
-        <div data-role="model-options-group" className="flex max-h-[220px] min-h-0 flex-col overflow-y-auto">
-          <div
-            role="presentation"
-            className="shrink-0 px-[var(--menu-item-padding-inline,10px)] pt-[5px] pb-[3px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-none"
-          >
-            模型
-          </div>
+        <div
+          data-role="model-options-group"
+          role="group"
+          aria-label="模型"
+          className={cn("model-options flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain", effortOptions.length > 0 && "pb-1")}
+        >
           {showHiddenCurrent ? (
             <button
               type="button"
               role="menuitemradio"
               aria-checked="true"
               disabled
-              className="flex w-full items-center justify-between gap-2 rounded-[8px] border-0 bg-hover/60 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)] text-muted opacity-70"
+              className="flex w-full items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-muted opacity-70"
             >
               <span className="flex min-w-0 flex-col">
-                <span className="truncate font-medium text-fg">{activeModel?.displayName || selectedModelId}</span>
+                <span className="truncate font-medium text-fg">{activeEntry?.displayName || selectedModelId}</span>
                 <span className="truncate text-[length:var(--menu-description-font-size,11px)]">
-                  {activeModel?.hidden ? "当前所选模型，已在实例设置中隐藏" : "当前会话模型，原生模型列表暂未提供"}
+                  {activeEntry?.raw.hidden ? "当前所选模型，已在实例设置中隐藏" : "当前会话模型，原生模型列表暂未提供"}
                 </span>
               </span>
-              <Icon name="check" size={13} className="shrink-0 text-accent-text" />
+              {/* 对齐 6072e9be6 shared-ui.css:424：菜单勾选图标按 1em 跟随菜单字号缩放。 */}
+              <Icon name="check" size="1em" className="shrink-0 text-fg" />
             </button>
           ) : null}
           {filteredModels.length === 0 ? (
-            <div className="px-2 py-2.5 text-[length:var(--menu-description-font-size,11px)] text-muted">
-              {models.length > 0 && visibleModels.length === 0 ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示" : "没有匹配的模型，请修改搜索条件"}
+            <div className="px-2.5 py-2.5 text-[length:var(--menu-description-font-size,11px)] text-muted">
+              {normalizedModels.length > 0 && visibleModels.length === 0
+                ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
+                : "没有匹配的模型，请修改搜索条件"}
             </div>
           ) : (
-            filteredModels.map(item => {
-              const selected = item.id === selectedModelId;
-              const label = item.displayName || item.id;
+            filteredModels.map(entry => {
+              const selected = entry.id === selectedModelId;
+              const hasSeparateId = Boolean(entry.raw.displayName && entry.raw.displayName.trim() && entry.raw.displayName.trim() !== entry.id);
               return (
                 <button
-                  key={item.id}
+                  key={entry.id}
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
-                  title={label}
-                  onClick={() => handleSelectModel(item)}
+                  title={entry.displayName}
+                  onClick={() => handleSelectModel(entry)}
                   className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)]",
-                    selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/65",
+                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-fg hover:bg-hover",
+                    selected && "font-medium",
                   )}
                 >
-                  <span className="flex min-w-0 flex-col">
-                    <span className="truncate font-medium">{label}</span>
-                    {item.displayName && item.displayName !== item.id ? (
-                      <span className="truncate text-[length:var(--menu-description-font-size,11px)] text-muted">{item.id}</span>
+                  <span className="model-option-label flex min-w-0 flex-col">
+                    <span className="truncate">{entry.displayName}</span>
+                    {hasSeparateId ? (
+                      <span className="truncate text-[length:var(--menu-description-font-size,11px)] font-normal text-muted">{entry.id}</span>
                     ) : null}
                   </span>
-                  {selected ? <Icon name="check" size={13} className="shrink-0 text-accent-text" /> : null}
+                  {/* 对齐 6072e9be6 shared-ui.css:424：勾选槽与图标均按 1em 跟随菜单字号。 */}
+                  <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
+                    {selected ? <Icon name="check" size="1em" className="text-fg" /> : null}
+                  </span>
                 </button>
               );
             })
@@ -385,13 +425,12 @@ export function ComposerModelEffortMenu({
         </div>
 
         {effortOptions.length > 0 ? (
-          <div data-role="effort-options-group" className="mt-1 flex max-h-[160px] shrink-0 flex-col overflow-y-auto border-t border-line pt-1">
-            <div
-              role="presentation"
-              className="shrink-0 px-[var(--menu-item-padding-inline,10px)] pt-[5px] pb-[3px] text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-none"
-            >
-              {REASONING_EFFORT_FIELD_LABEL}
-            </div>
+          <div
+            data-role="effort-options-group"
+            role="group"
+            aria-label={REASONING_EFFORT_FIELD_LABEL}
+            className="effort-options mt-1 flex shrink-0 flex-col overflow-y-auto overscroll-contain border-t border-menu-divider pt-1"
+          >
             {effortOptions.map(opt => {
               const selected = opt.value === reasoningEffort;
               return (
@@ -405,12 +444,15 @@ export function ComposerModelEffortMenu({
                     setOpen(false);
                   }}
                   className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2 py-1.5 text-left text-[length:var(--control-font-size-sm,12px)]",
-                    selected ? "bg-hover text-fg" : "bg-transparent text-fg hover:bg-hover/65",
+                    "elves-focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-font-size,13px)] text-fg hover:bg-hover",
+                    selected && "font-medium",
                   )}
                 >
                   <span className="truncate">{opt.label}</span>
-                  {selected ? <Icon name="check" size={13} className="shrink-0 text-accent-text" /> : null}
+                  {/* 对齐 6072e9be6 shared-ui.css:424：勾选槽与图标均按 1em 跟随菜单字号。 */}
+                  <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center">
+                    {selected ? <Icon name="check" size="1em" className="text-fg" /> : null}
+                  </span>
                 </button>
               );
             })}
@@ -421,13 +463,14 @@ export function ComposerModelEffortMenu({
   );
 }
 
-/* ---------- 3. 权限模式选择（紧邻 `+`、侧边隐藏、待生效与 CLI 实际权限分别展示） ---------- */
+/* ---------- 3. 权限模式选择（C-12 + S4：无边框无箭头 + 三后端全量模式与 5 个 20px Claude 图标） ---------- */
 
 export interface ComposerPermissionSelectProps {
   readonly backend: ConversationBackend;
   readonly isSidePane?: boolean;
   readonly visible?: boolean;
   readonly permissionMode: string;
+  readonly supportedModes?: readonly string[] | null;
   readonly pendingMode?: string | null;
   readonly effectiveMode?: string | null;
   readonly allowBypass?: boolean;
@@ -436,21 +479,43 @@ export interface ComposerPermissionSelectProps {
   readonly onOpenIntent?: () => void;
 }
 
+function isElevatedPermissionMode(backend: ConversationBackend, mode: string): boolean {
+  if (backend === "codex") return mode === "full-access";
+  return mode === "bypassPermissions";
+}
+
+function normalizeDisplayPermissionMode(backend: ConversationBackend, mode: string, options: readonly PermissionModeOption[]): string {
+  if (backend === "codex") {
+    if (mode === "read-only") return "auto";
+    if (!mode || mode === "default") return "configured";
+    return options.some(item => item.value === mode) ? mode : "configured";
+  }
+  if (backend === "claude") {
+    if (mode === "manual") return options.find(item => item.value === "manual" || item.value === "default")?.value ?? "default";
+    return options.find(item => item.value === mode)?.value ?? "";
+  }
+  return options.find(item => item.value === mode)?.value ?? "default";
+}
+
+function resolvePermissionIconName(opt: PermissionModeOption): IconName {
+  if (opt.icon) return opt.icon as IconName;
+  return opt.elevated ? "permissionFull" : "permissionAsk";
+}
+
 /**
- * 权限模式入口（对齐 composer-dom.js:195 与 permissions.js:91,120,148,195,202,240）：
- * - 用户要求权限紧邻“+”；小屏只展示图标，空白由此入口后的自动外边距吸收；
- * - 用户要求侧边继承创建时的主会话权限且不显示权限按钮；加载中也按关联视图隐藏，避免短暂闪出入口；
- * - 用户要求 Claude 与 Antigravity 新建均沿用当前实例记住的权限；没有记住选择时继承实例默认权限设置；
- * - 用户要求实例全局已将默认权限设为 bypassPermissions 时，视为该实例已明确允许绕过权限；这样已有会话也能显示该选项，后端会用同一实例配置再次校验，不能只靠前端放开；
- * - 用户要求切换不能影响正常会话：选中值与 CLI 实际权限分别展示，待生效不冒充已切换，也不锁住发送；
- * - 用户要求未主动切换时不显示待生效；只有对应切换仍在等待且原生值尚未达到目标才说明；
- * - 用户要求两类实例都记住新建选择；按远程授权及实例保存，不修改原生全局配置。
+ * 权限模式入口（C-12 + S4，对齐 composer-dom.js:195 与 permissions.js:7-110,139-236）：
+ * - 用户要求权限紧邻“+”；小屏折叠为 28×36px 纯图标，无边框无下拉箭头（`triggerVariant="toolbar-ghost"` + `hideChevron`）；
+ * - 用户要求侧边继承创建时的主会话权限且不显示权限按钮；未宣告 `sessionPermissions` 时由 `visible=false` 隐藏；
+ * - Codex（4 项）、Claude（5 项 + 5 个 20px Claude 图标）、Antigravity（4 项）与 6072e9be6 完全一致；
+ * - Codex `full-access` / Claude & AGY `bypassPermissions` 入口与菜单项共用 `--permission-elevated-color` 警示色；
+ * - 用户要求切换不能影响正常会话：选中值与 CLI 实际权限分别展示，待生效不冒充已切换，也不锁住发送。
  */
 export function ComposerPermissionSelect({
   backend,
   isSidePane = false,
   visible = true,
   permissionMode,
+  supportedModes = null,
   pendingMode = null,
   effectiveMode = null,
   allowBypass = true,
@@ -458,46 +523,91 @@ export function ComposerPermissionSelect({
   onPermissionModeChange,
   onOpenIntent,
 }: ComposerPermissionSelectProps) {
-  const options = useMemo<SelectOption<string>[]>(() => {
+  const filteredDefinitions = useMemo<readonly PermissionModeOption[]>(() => {
     const raw = PERMISSION_MODES_BY_BACKEND[backend];
     return raw
-      .filter(opt => allowBypass || opt.value !== "bypassPermissions")
-      .map(opt => ({
-        value: opt.value,
-        label: opt.label,
-        description: opt.description,
-        icon: <Icon name={opt.elevated ? "permissionFull" : "permissionAsk"} size={13} />,
-      }));
-  }, [allowBypass, backend]);
+      .filter(opt => {
+        if (!allowBypass && opt.value === "bypassPermissions") return false;
+        if (!supportedModes || supportedModes.length === 0) return true;
+        if (backend === "codex" && opt.value === "configured") return true;
+        if (supportedModes.includes(opt.value)) return true;
+        if (backend === "claude" && opt.value === "default" && supportedModes.includes("manual")) return true;
+        return false;
+      })
+      .map(opt => {
+        if (backend === "claude" && opt.value === "default" && supportedModes && !supportedModes.includes("default") && supportedModes.includes("manual")) {
+          return { ...opt, value: "manual" };
+        }
+        return opt;
+      });
+  }, [allowBypass, backend, supportedModes]);
+
+  const options = useMemo<SelectOption<string>[]>(
+    () =>
+      filteredDefinitions.map(opt => {
+        const iconName = resolvePermissionIconName(opt);
+        const elevated = Boolean(opt.elevated);
+        return {
+          value: opt.value,
+          label: opt.label,
+          description: opt.description,
+          icon: <Icon name={iconName} size={16} className={elevated ? "text-[color:var(--permission-elevated-color)]" : undefined} />,
+        };
+      }),
+    [filteredDefinitions],
+  );
 
   if (!visible || isSidePane || options.length === 0) return null;
 
+  const displayMode = normalizeDisplayPermissionMode(backend, permissionMode, filteredDefinitions);
+  const selectedDef = filteredDefinitions.find(opt => opt.value === displayMode) ?? null;
+  const elevatedActive = isElevatedPermissionMode(backend, displayMode);
+  const isCodex = backend === "codex";
   const showPendingNote = Boolean(pendingMode && effectiveMode && pendingMode !== effectiveMode);
-  const noteText = showPendingNote ? `已请求切换权限，CLI 当前实际为「${effectiveMode}」，不影响继续发送。` : undefined;
+  const defaultNote = isCodex
+    ? undefined
+    : backend === "antigravity"
+      ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
+      : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+  const noteText = showPendingNote ? `已请求切换权限，CLI 当前实际为「${effectiveMode}」，不影响继续发送。` : defaultNote;
+  const buttonLabel = selectedDef?.shortLabel || selectedDef?.label || "权限";
 
   return (
     <Select
-      ariaLabel="权限模式"
+      ariaLabel={`选择会话权限，当前为${buttonLabel}`}
       options={options}
-      value={permissionMode}
+      value={displayMode}
+      allowEmpty
       onValueChange={nextValue => onPermissionModeChange?.(nextValue)}
       onOpenChange={open => {
         if (open) onOpenIntent?.();
       }}
+      triggerVariant="toolbar-ghost"
+      hideChevron
       size="sm"
       width="auto"
-      compact
       searchMode="off"
+      menuWidth={340}
+      popupAutoWidth={false}
+      popupMaxHeight={isCodex ? 360 : backend === "antigravity" ? 340 : 440}
+      title={isCodex ? "应如何批准 Codex 操作？" : undefined}
+      help={isCodex ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : undefined}
+      popupHelpAfterTitle={isCodex}
       note={noteText}
-      notePosition={backend === "claude" ? "top" : "bottom"}
+      notePosition={isCodex ? "bottom" : "top"}
       side="top"
       align="start"
       disabled={disabled}
-      className="max-sm:min-w-0 max-sm:px-2"
-      renderValue={selected => (
-        <span className="inline-flex items-center gap-1">
-          {selected?.icon}
-          <span className="hidden sm:inline">{selected?.label || "权限"}</span>
+      menuClassName={cn("composer-permissions-popup", `composer-${backend}-permissions-popup`)}
+      className={cn(
+        "permission-button min-h-[30px] max-w-[150px] gap-[5px] rounded-[7px] px-1.5 py-1 text-[length:var(--control-font-size-md,13px)] whitespace-nowrap",
+        "max-[760px]:h-9 max-[760px]:w-7 max-[760px]:max-w-7 max-[760px]:gap-0 max-[760px]:px-0",
+        elevatedActive ? "text-[color:var(--permission-elevated-color)]" : "text-muted aria-expanded:text-fg",
+      )}
+      renderValue={() => (
+        <span className="inline-flex min-w-0 items-center gap-[5px] max-[760px]:gap-0">
+          <Icon name={selectedDef ? resolvePermissionIconName(selectedDef) : "shield"} size={16} className="shrink-0" />
+          <span className="permission-button-label min-w-0 truncate max-[760px]:hidden">{buttonLabel}</span>
         </span>
       )}
     />

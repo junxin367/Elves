@@ -6,6 +6,7 @@ import {
   type ScheduledInstanceItem,
   type ScheduledModelItem,
   type ScheduledPreviewResult,
+  type ScheduledScheduleMode,
   type ScheduledTaskDraft,
   type ScheduledTaskRecord,
   type ScheduledTaskSchedule,
@@ -37,19 +38,34 @@ export interface PendingLeaveAction {
   resolve: (confirmed: boolean) => void;
 }
 
+interface PreviewTriggerSnapshot {
+  open: boolean;
+  taskId: string;
+  mode: ScheduledScheduleMode;
+  cron: string;
+  intervalValue: string;
+}
+
 function useSchedulePreview(
   adapter: ScheduledTasksAdapter,
   editorOpen: boolean,
   editingTask: ScheduledTaskRecord | null,
   enabled: boolean,
+  mode: ScheduledScheduleMode,
+  cronText: string,
+  intervalValueText: string,
   schedule: ScheduledTaskSchedule,
 ): ScheduledPreviewResult {
   const [preview, setPreview] = useState<ScheduledPreviewResult>(() => buildLocalSchedulePreview(schedule, { allowPastOnce: false, count: 3 }));
   const previewEpochRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevTriggerRef = useRef<PreviewTriggerSnapshot | null>(null);
 
   useEffect(() => {
-    if (!editorOpen) return;
+    if (!editorOpen) {
+      prevTriggerRef.current = null;
+      return;
+    }
     let cancelled = false;
     const allowPastOnce = Boolean(editingTask && !enabled && editingTask.schedule.kind === "once");
     const fallback = buildLocalSchedulePreview(schedule, { allowPastOnce, count: 3 });
@@ -59,13 +75,22 @@ function useSchedulePreview(
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+
+    const prev = prevTriggerRef.current;
+    const currentTaskId = editingTask?.id ?? "";
+    // 对齐 6072e9be6 scheduled-tasks.js：首次打开编辑页、切换任务、切换触发模式或离散选择时立即发起预览请求，
+    // 保证首屏即展示 3 条执行时间预览；仅在同一模式下连续输入 Cron 表达式或间隔数值文本时应用 220ms 防抖。
+    const isTextTypingUpdate =
+      Boolean(prev && prev.open && prev.taskId === currentTaskId && prev.mode === mode) &&
+      ((mode === "cron" && cronText !== prev?.cron) || (mode === "interval" && intervalValueText !== prev?.intervalValue));
+    prevTriggerRef.current = { open: true, taskId: currentTaskId, mode, cron: cronText, intervalValue: intervalValueText };
+
     if (schedule.kind === "once" && !fallback.valid) {
       return;
     }
 
     const epoch = ++previewEpochRef.current;
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
+    const runPreviewFetch = () => {
       void adapter
         .previewSchedule({
           schedule,
@@ -81,7 +106,16 @@ function useSchedulePreview(
         .catch(() => {
           // 预览接口异常时保留本地计算结果，不中断用户编辑。
         });
-    }, 220);
+    };
+
+    if (isTextTypingUpdate) {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        runPreviewFetch();
+      }, 220);
+    } else {
+      runPreviewFetch();
+    }
 
     return () => {
       cancelled = true;
@@ -91,7 +125,7 @@ function useSchedulePreview(
         timerRef.current = null;
       }
     };
-  }, [adapter, editingTask, editorOpen, enabled, schedule]);
+  }, [adapter, cronText, editingTask, editorOpen, enabled, intervalValueText, mode, schedule]);
 
   return preview;
 }
@@ -371,7 +405,16 @@ export function useScheduledTaskEditor({ adapter, instances, availableInstanceId
     [draft, editingTask?.schedule, originalDisplayRunAtMs],
   );
 
-  const preview = useSchedulePreview(adapter, editorOpen, editingTask, draft.enabled, scheduleForPreview);
+  const preview = useSchedulePreview(
+    adapter,
+    editorOpen,
+    editingTask,
+    draft.enabled,
+    draft.mode,
+    draft.cron,
+    String(draft.intervalValue ?? draft.intervalMinutes ?? ""),
+    scheduleForPreview,
+  );
 
   const openEditor = useCallback(
     async (task: ScheduledTaskRecord | null = null, options?: { focusTimeReason?: string }) => {

@@ -278,12 +278,13 @@ export interface TranscriptEventLineProps {
 }
 
 function renderEventSymbol(kind: TranscriptEventLinePresentation["iconKind"]) {
-  if (kind === "goalComplete") return <Icon name="check" size={13} className="transcript-event-icon shrink-0 text-success-text" />;
-  if (kind === "closeCircle") return <Icon name="close" size={13} className="transcript-event-icon shrink-0 text-muted" />;
-  if (kind === "compaction") return <Icon name="sparkles" size={13} className="transcript-event-icon shrink-0 text-muted" />;
-  if (kind === "play") return <Icon name="play" size={13} className="transcript-event-icon shrink-0 text-muted" />;
-  if (kind === "terminal") return <Icon name="terminal" size={13} className="transcript-event-icon shrink-0 text-muted" />;
-  return <Icon name="info" size={13} className="transcript-event-icon shrink-0 text-muted" />;
+  // 对齐 6072e9be6 conversation.css:534：会话时间线事件图标固定 14px。
+  if (kind === "goalComplete") return <Icon name="check" size={14} className="transcript-event-icon shrink-0 text-success-text" />;
+  if (kind === "closeCircle") return <Icon name="close" size={14} className="transcript-event-icon shrink-0 text-muted" />;
+  if (kind === "compaction") return <Icon name="sparkles" size={14} className="transcript-event-icon shrink-0 text-muted" />;
+  if (kind === "play") return <Icon name="play" size={14} className="transcript-event-icon shrink-0 text-muted" />;
+  if (kind === "terminal") return <Icon name="terminal" size={14} className="transcript-event-icon shrink-0 text-muted" />;
+  return <Icon name="info" size={14} className="transcript-event-icon shrink-0 text-muted" />;
 }
 
 /**
@@ -405,7 +406,8 @@ export function TranscriptEventLine({
             }}
             className="transcript-event-info elves-focus-ring inline-grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-current opacity-75 hover:bg-hover hover:opacity-100"
           >
-            <Icon name="info" size={12} />
+            {/* 对齐 6072e9be6 conversation.css:544：事件行右侧详情信息图标固定 16px。 */}
+            <Icon name="info" size={16} />
           </button>
         ) : null}
 

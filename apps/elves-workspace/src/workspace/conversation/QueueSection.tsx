@@ -1,6 +1,7 @@
-import { Button, Icon, PopoverMenu, type PopoverMenuItem, Spinner, cn } from "@elves/ui";
+import { ContextMenu, type ContextMenuItem, type ContextMenuPoint, Icon, PopoverMenu, type PopoverMenuItem, Spinner, cn } from "@elves/ui";
 import { type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
-import type { ComposerAttachmentRef, ConversationBackend } from "./conversationCoreModel";
+import { QueuedEditRecoveryBanner, QueuedInlineAttachments } from "./QueueRowParts";
+import type { ConversationBackend } from "./conversationCoreModel";
 import {
   type QueuedEditRecoveryState,
   type QueuedMessageItem,
@@ -27,6 +28,8 @@ export interface QueueSectionProps {
   readonly items: readonly QueueDisplayItem[];
   readonly backend?: ConversationBackend;
   readonly supportsRemoteQueue?: boolean;
+  /** Claude 非 remoteQueue 会话是否开放第 0 行「立即执行全部」 */
+  readonly supportsQueueSendNow?: boolean;
   readonly active?: boolean;
   readonly compacting?: boolean;
   readonly waitingForForm?: boolean;
@@ -50,127 +53,12 @@ export interface QueueSectionProps {
 const POINTER_DRAG_THRESHOLD_PX = 4;
 const TOUCH_LONG_PRESS_MS = 240;
 
-function QueuedEditRecoveryBanner({
-  recovery,
-  readOnly,
-  busy,
-  onCheck,
-  onCopyDraft,
-  onResume,
-  onDismiss,
-  onManualUnlock,
-}: {
-  readonly recovery: QueuedEditRecoveryState;
-  readonly readOnly: boolean;
-  readonly busy: boolean;
-  readonly onCheck?: (editId: string) => void;
-  readonly onCopyDraft?: (draftText: string) => void;
-  readonly onResume?: (editId: string) => void;
-  readonly onDismiss?: (editId: string) => void;
-  readonly onManualUnlock?: (editId: string) => void;
-}) {
-  // 连续切换编辑时可能存在多层 previousEdit 栈：自底向上核对每条，已结束的条目直接剥离；
-  // 用户明确要求移除“排队消息已在其他操作中完成”提示，不再为其写入冲突恢复记录。
-  if (recovery.editState === "committed" || recovery.editState === "canceled") {
-    return null;
-  }
-
-  const statusText = recovery.error
-    ? recovery.error
-    : recovery.operationPending
-      ? "本机仍在处理此次编辑，请稍后再次核对。"
-      : recovery.canDismiss
-        ? "无法确认上次保存或恢复是否完成。请先核对会话和当前队列；需要保留的修改请先复制。"
-        : "检测到未完成的排队编辑记录，请核对后继续或解除锁定。";
-
-  return (
-    <div
-      role="status"
-      data-role="queued-edit-recovery-banner"
-      data-edit-id={recovery.editId}
-      className="flex flex-col gap-1.5 rounded-[10px] border border-warning-text/35 bg-warning-text/10 px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <Icon name="alertTriangle" size={14} className="shrink-0 text-warning-text" />
-          <span className="min-w-0 break-words">{statusText}</span>
-        </span>
-        <div className="flex flex-wrap items-center gap-1">
-          {onCheck ? (
-            <Button variant="text" size="sm" compact disabled={Boolean(recovery.loading)} onClick={() => onCheck(recovery.editId)}>
-              {recovery.loading ? "核对中…" : "核对编辑状态"}
-            </Button>
-          ) : null}
-          {recovery.draftText && onCopyDraft ? (
-            <Button variant="text" size="sm" compact onClick={() => onCopyDraft(recovery.draftText!)}>
-              复制修改文字
-            </Button>
-          ) : null}
-          {recovery.canResume && onResume ? (
-            <Button variant="text" size="sm" compact disabled={readOnly || busy || Boolean(recovery.loading)} onClick={() => onResume(recovery.editId)}>
-              继续编辑
-            </Button>
-          ) : null}
-          {recovery.canDismiss && onDismiss ? (
-            <Button variant="text" size="sm" compact disabled={readOnly || busy || Boolean(recovery.loading)} onClick={() => onDismiss(recovery.editId)}>
-              结束待确认编辑
-            </Button>
-          ) : null}
-          {recovery.error && !recovery.loading && onManualUnlock ? (
-            <Button variant="text" size="sm" compact disabled={readOnly || busy} onClick={() => onManualUnlock(recovery.editId)}>
-              已人工确认
-            </Button>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 队列单行双附件紧凑预览（对齐 attachments.js:1443）：
- * 用户要求（2026-12-04）：消息队列单行内须同时展示图片与文件/文件夹附件，不再因有图就隐藏文件，
- * 且多图/多文件给出紧凑 +N 数量提示、文件芯片直接显示首项名称，保持 20px 高度对齐单行队列不挤压操作按钮。
- */
-function QueuedInlineAttachments({ attachments }: { readonly attachments?: readonly ComposerAttachmentRef[] }) {
-  if (!attachments || attachments.length === 0) return null;
-  const images = attachments.filter(att => att.kind === "image" || att.kind === "staged-image");
-  const files = attachments.filter(att => att.kind !== "image" && att.kind !== "staged-image");
-  if (images.length === 0 && files.length === 0) return null;
-
-  const firstImage = images[0];
-  const firstFile = files[0];
-
-  return (
-    <span data-role="queued-message-attachments" className="queued-message-attachments inline-flex h-5 shrink-0 items-center gap-1 select-none">
-      {firstImage ? (
-        <span className="inline-flex h-5 items-center gap-0.5 rounded-[5px] border border-line bg-side px-1 text-[11px] leading-none text-muted">
-          {firstImage.previewUrl || firstImage.dataUrl ? (
-            <img src={firstImage.previewUrl || firstImage.dataUrl} alt={firstImage.name} className="h-4 w-4 rounded-[3px] object-cover" />
-          ) : (
-            <Icon name="file" size={11} />
-          )}
-          {images.length > 1 ? <span className="tabular-nums">+{images.length - 1}</span> : null}
-        </span>
-      ) : null}
-
-      {firstFile ? (
-        <span
-          aria-label={files.length > 1 ? `${firstFile.name} 等 ${files.length} 个文件` : firstFile.name}
-          className="inline-flex h-5 max-w-[132px] items-center gap-1 rounded-[5px] border border-line bg-side px-1.5 text-[11px] leading-none text-fg-secondary"
-        >
-          <Icon name={firstFile.kind === "folder" ? "folder" : "file"} size={11} className="shrink-0 text-info" />
-          <span className="truncate">{firstFile.name}</span>
-          {files.length > 1 ? <span className="shrink-0 tabular-nums text-muted">+{files.length - 1}</span> : null}
-        </span>
-      ) : null}
-    </span>
-  );
-}
-
 interface QueuedMessageRowProps {
   readonly item: QueueDisplayItem;
   readonly index: number;
+  readonly backend: ConversationBackend;
+  readonly supportsRemoteQueue: boolean;
+  readonly supportsQueueSendNow: boolean;
   readonly active: boolean;
   readonly compacting: boolean;
   readonly waitingForForm: boolean;
@@ -193,34 +81,23 @@ interface QueuedMessageRowProps {
   readonly onDeleteQueued?: (itemId: string) => void;
 }
 
-function QueuedMessageRow({
-  item,
-  index,
-  active,
-  compacting,
-  waitingForForm,
-  reorderAllowed,
-  readOnly,
-  busy,
-  isDragging,
-  isDragTarget,
-  onPointerDragStart,
-  onDragStart,
-  onDragOver,
-  onDragLeave,
-  onDrop,
-  onDragEnd,
-  onKeyDown,
-  onSteerQueued,
-  onPauseQueued,
-  onResumeQueued,
-  onEditQueued,
-  onDeleteQueued,
-}: QueuedMessageRowProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
-
-  // 用户要求统一队列写操作确认（queue.js:556）：HTTP 已返回 pending 仍是正常等待，不能仅因结束同步请求就改成“待确认”；
-  // 真实未知/核对中或原生 outcome-unknown 继续保留“待确认”恢复态，不显示假成功，也不允许重复提交。
+function resolveQueuedRowPresentation(params: {
+  readonly item: QueueDisplayItem;
+  readonly index: number;
+  readonly backend: ConversationBackend;
+  readonly supportsRemoteQueue: boolean;
+  readonly supportsQueueSendNow: boolean;
+  readonly active: boolean;
+  readonly compacting: boolean;
+  readonly waitingForForm: boolean;
+  readonly readOnly: boolean;
+  readonly busy: boolean;
+  readonly onPauseQueued?: (item: QueueDisplayItem) => void;
+  readonly onResumeQueued?: (item: QueueDisplayItem) => void;
+  readonly onEditQueued?: (item: QueueDisplayItem) => void;
+  readonly onDeleteQueued?: (itemId: string) => void;
+}) {
+  const { item, index, backend, supportsRemoteQueue, supportsQueueSendNow, active, compacting, waitingForForm, readOnly, busy } = params;
   const compact = item.action === "compact";
   const accepted = item.status === "accepted" || item.remoteDeliveryState === "accepted";
   const awaitingReceipt = item.awaitingReceipt === true;
@@ -230,15 +107,17 @@ function QueuedMessageRow({
   const resuming = pendingAction === "resumeQueued";
   const pendingInFlight = steering || pausing || resuming;
 
-  // 用户要求（queue.js:572）：
-  // 1) 通过队列更多菜单手动暂停的单条消息，不论会话是否执行中均立即变为“重试”按钮，点击后调用 resumeQueued 恢复正常状态；
-  // 2) 非手动的系统/重启/异常暂停沿用既有规则：仅空闲时显示“重试”（走 steerQueued），会话恢复执行后显示“引导”。
+  // 用户要求（queue.js:572）：手动暂停单条消息不论是否执行中均变为“重试”并调 resumeQueued；非手动暂停空闲时显示“重试”。
   const manualPaused = !accepted && !awaitingReceipt && !pendingInFlight && item.manualPaused === true;
   const retryable =
     manualPaused ||
     (!active && !accepted && !awaitingReceipt && !pendingInFlight && typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
   const alreadyPaused =
     typeof item.paused === "boolean" ? item.paused : manualPaused || (typeof item.pausedReason === "string" && item.pausedReason.trim().length > 0);
+
+  const isClaudeNativeOnly = backend === "claude" && !supportsRemoteQueue;
+  const showClaudeSendAll = isClaudeNativeOnly && supportsQueueSendNow && index === 0 && !readOnly;
+  const showPerRowControls = !readOnly && !isClaudeNativeOnly;
 
   const primaryLabel = accepted
     ? "已发送"
@@ -260,9 +139,6 @@ function QueuedMessageRow({
                   : "执行"
                 : "引导";
 
-  // 用户要求（queue.js:716,975）：压缩期间仅限制引导；编辑、删除、暂停/恢复及排序继续按各自的队列状态判断。
-  // 排队压缩不能引导或打断正在执行的轮次；手动暂停后的“重试”仅恢复正常排队状态，执行中亦允许点击。
-  // 用户要求普通消息不能被原生当成问答答案；表单等待期间仍可编辑、删除和排序队列。
   const primaryDisabled =
     readOnly ||
     busy ||
@@ -280,51 +156,152 @@ function QueuedMessageRow({
       : undefined;
 
   const topQuotesCount = item.quotes?.length ?? 0;
-  const previewText = (item.displayPrompt || item.prompt || "").trim() || (topQuotesCount > 0 ? `含 ${topQuotesCount} 处引用` : "[附件消息]");
+  const previewText = (item.displayPrompt || item.prompt || "").trim() || (topQuotesCount > 0 ? `含 ${topQuotesCount} 处引用` : "待执行消息");
 
-  // 用户要求消息队列菜单使用“暂停消息”“删除消息”，操作仍作用于当前单条消息；
-  // 用户要求在“消息队列更多”菜单删除项上方提供单条暂停功能；已暂停、待确认或不可操作的消息不再重复暂停；
-  // 排队消息取回：用户要求取回排队消息后直接作为当前端的普通草稿，不做编辑态限制也不跨端自动拉回（queued-edit.js:1）。
+  // 菜单项：保留「暂停消息」（未暂停时暂停，已手动暂停且有恢复回调时显示「恢复发送」）与「删除消息 / 移除已发送记录」
+  const pauseOrResumeItem: PopoverMenuItem | null =
+    !accepted && (params.onPauseQueued || (manualPaused && params.onResumeQueued))
+      ? manualPaused && params.onResumeQueued
+        ? {
+            id: "resume",
+            label: "恢复发送",
+            icon: <Icon name="play" size={14} />,
+            disabled: readOnly || busy || awaitingReceipt || pendingInFlight,
+            onSelect: () => params.onResumeQueued?.(item),
+          }
+        : {
+            id: "pause",
+            label: "暂停消息",
+            icon: <Icon name="pauseMenu" size={14} />,
+            disabled: readOnly || busy || alreadyPaused || awaitingReceipt || pendingInFlight || item.canSendNow === false || !params.onPauseQueued,
+            onSelect: () => params.onPauseQueued?.(item),
+          }
+      : null;
+
   const menuItems: PopoverMenuItem[] = [
-    ...(!compact && onEditQueued
+    ...(!compact && params.onEditQueued
       ? [
           {
             id: "edit",
             label: "编辑消息",
-            icon: <Icon name="edit" size={13} />,
+            icon: <Icon name="edit" size={14} />,
             disabled: readOnly || busy || accepted || awaitingReceipt || pendingInFlight || item.canEdit === false,
-            onSelect: () => onEditQueued(item),
+            onSelect: () => params.onEditQueued?.(item),
           },
         ]
       : []),
-    ...(!accepted && onPauseQueued
-      ? [
-          {
-            id: "pause",
-            label: "暂停消息",
-            icon: <Icon name="pause" size={13} />,
-            disabled: readOnly || busy || alreadyPaused || awaitingReceipt || pendingInFlight || item.canSendNow === false,
-            onSelect: () => onPauseQueued(item),
-          },
-        ]
-      : []),
-    ...(onDeleteQueued
+    ...(pauseOrResumeItem ? [pauseOrResumeItem] : []),
+    ...(params.onDeleteQueued
       ? [
           {
             id: "remove",
             label: accepted ? "移除已发送记录" : "删除消息",
-            icon: <Icon name="trash" size={13} />,
+            icon: <Icon name="trash" size={14} />,
             danger: true,
             disabled: readOnly || busy || pendingInFlight || item.canDelete === false,
-            onSelect: () => onDeleteQueued(item.id),
+            onSelect: () => params.onDeleteQueued?.(item.id),
           },
         ]
       : []),
   ];
 
+  const contextMenuItems: ContextMenuItem[] = menuItems.map(entry => ({
+    id: entry.id,
+    label: entry.label,
+    icon: entry.icon,
+    danger: entry.danger,
+    disabled: entry.disabled,
+    onSelect: entry.onSelect,
+  }));
+
+  return {
+    compact,
+    accepted,
+    awaitingReceipt,
+    pendingInFlight,
+    manualPaused,
+    retryable,
+    alreadyPaused,
+    isClaudeNativeOnly,
+    showClaudeSendAll,
+    showPerRowControls,
+    primaryLabel,
+    primaryDisabled,
+    primaryTitle,
+    topQuotesCount,
+    previewText,
+    menuItems,
+    contextMenuItems,
+  };
+}
+
+function QueuedMessageRow({
+  item,
+  index,
+  backend,
+  supportsRemoteQueue,
+  supportsQueueSendNow,
+  active,
+  compacting,
+  waitingForForm,
+  reorderAllowed,
+  readOnly,
+  busy,
+  isDragging,
+  isDragTarget,
+  onPointerDragStart,
+  onDragStart,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  onDragEnd,
+  onKeyDown,
+  onSteerQueued,
+  onPauseQueued,
+  onResumeQueued,
+  onEditQueued,
+  onDeleteQueued,
+}: QueuedMessageRowProps) {
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [contextPoint, setContextPoint] = useState<ContextMenuPoint | null>(null);
+
+  const {
+    compact,
+    accepted,
+    awaitingReceipt,
+    pendingInFlight,
+    manualPaused,
+    retryable,
+    alreadyPaused,
+    isClaudeNativeOnly,
+    showClaudeSendAll,
+    showPerRowControls,
+    primaryLabel,
+    primaryDisabled,
+    primaryTitle,
+    topQuotesCount,
+    previewText,
+    menuItems,
+    contextMenuItems,
+  } = resolveQueuedRowPresentation({
+    item,
+    index,
+    backend,
+    supportsRemoteQueue,
+    supportsQueueSendNow,
+    active,
+    compacting,
+    waitingForForm,
+    readOnly,
+    busy,
+    onPauseQueued,
+    onResumeQueued,
+    onEditQueued,
+    onDeleteQueued,
+  });
+
   const handlePrimaryClick = () => {
     if (primaryDisabled) return;
-    // 用户要求桌面、网页、Android 引导均记录点击到正文/队列渲染，不再依赖仅 Android 保存的 remote.steer（queue.js:990）。
     if (manualPaused) {
       if (onResumeQueued) onResumeQueued(item);
       else onSteerQueued?.(item);
@@ -339,6 +316,7 @@ function QueuedMessageRow({
       data-role="queued-message-row"
       data-message-id={item.id}
       data-reorderable={reorderAllowed ? "true" : "false"}
+      data-paused={alreadyPaused ? "true" : undefined}
       draggable={reorderAllowed}
       onPointerDown={event => {
         if (!reorderAllowed || event.pointerType !== "mouse") return;
@@ -353,20 +331,24 @@ function QueuedMessageRow({
       onDragEnd={onDragEnd}
       onKeyDown={event => onKeyDown(event, false)}
       onContextMenu={event => {
-        if (readOnly || menuItems.length === 0) return;
+        if (readOnly || isClaudeNativeOnly || (backend === "claude" && accepted) || contextMenuItems.length === 0) return;
         const target = event.target as HTMLElement | null;
         if (target?.closest(".queued-drag-handle")) return;
         event.preventDefault();
         event.stopPropagation();
-        setMenuOpen(true);
+        setMoreMenuOpen(false);
+        setContextPoint({ x: event.clientX, y: event.clientY });
       }}
       className={cn(
-        "queued-message flex items-center gap-1.5 rounded-[8px] border border-line/80 bg-composer px-2 py-1 text-[length:var(--control-font-size-sm,12px)]",
-        isDragging && "opacity-50",
-        isDragTarget && "border-accent-solid bg-accent-solid/10",
+        "queued-message flex h-[34px] min-h-[34px] max-[760px]:h-[36px] max-[760px]:min-h-[36px] min-w-0 items-center gap-2 pr-[7px] pl-[10px]",
+        "[&+.queued-message]:shadow-[inset_0_1px_var(--line)]",
+        reorderAllowed && "cursor-grab",
+        alreadyPaused && "bg-[color-mix(in_srgb,var(--warning)_6%,transparent)]",
+        isDragging && "queued-dragging relative z-[1] bg-hover opacity-65 shadow-[inset_0_0_0_1px_var(--line)]",
+        isDragTarget && "bg-accent-solid/10 shadow-[inset_0_2px_0_var(--accent-solid)]",
       )}
     >
-      {!readOnly ? (
+      {!readOnly && !isClaudeNativeOnly ? (
         <button
           type="button"
           data-role="queued-drag-handle"
@@ -382,9 +364,9 @@ function QueuedMessageRow({
             event.preventDefault();
             event.stopPropagation();
           }}
-          className="queued-drag-handle elves-focus-ring inline-grid h-6 w-5 shrink-0 cursor-grab place-items-center rounded-[4px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg active:cursor-grabbing disabled:cursor-default disabled:opacity-35"
+          className="queued-message-icon queued-drag-handle elves-focus-ring -mx-[6px] grid h-7 w-7 shrink-0 cursor-grab touch-none place-items-center rounded-[6px] border-0 bg-transparent p-1.5 text-muted select-none hover:text-fg active:cursor-grabbing disabled:cursor-default disabled:opacity-40"
         >
-          <Icon name="menu" size={12} />
+          <Icon name="queue" size={16} />
         </button>
       ) : null}
 
@@ -393,71 +375,110 @@ function QueuedMessageRow({
       {topQuotesCount > 0 ? (
         <span
           data-role="queued-quote-badge"
-          className="queued-quote-badge inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-line bg-side px-1.5 text-[11px] leading-none text-muted select-none"
+          className="queued-quote-badge inline-flex shrink-0 items-center gap-1 rounded-full border border-line bg-[color-mix(in_srgb,var(--text)_5%,transparent)] px-[7px] py-[1px] text-[length:var(--control-font-size-sm,12px)] leading-[1.4] whitespace-nowrap text-muted select-none"
         >
-          <Icon name="quote" size={10} />
+          <Icon name="quote" size={12} className="shrink-0" />
           <span>{topQuotesCount} 处引用</span>
         </span>
       ) : null}
 
-      <p className="m-0 min-w-0 flex-1 truncate text-fg">{previewText}</p>
+      <p className={cn("queued-message-text m-0 min-w-0 flex-1 truncate text-[1rem] leading-[1.4] text-muted", alreadyPaused && "opacity-80")}>{previewText}</p>
 
-      <div className="flex shrink-0 items-center gap-1">
-        {(onSteerQueued || onResumeQueued) && !readOnly ? (
-          <button
-            type="button"
-            data-role="queued-steer-btn"
-            data-action={manualPaused ? "resume" : retryable ? "retry" : compact ? "compact" : "steer"}
-            disabled={primaryDisabled}
-            title={primaryTitle}
-            aria-label={primaryLabel}
-            onClick={handlePrimaryClick}
-            className="queued-steer-button elves-focus-ring inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border border-line bg-transparent px-1.5 text-[length:var(--menu-description-font-size,11px)] text-fg-secondary hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {pendingInFlight ? <Spinner size={11} data-icon="sessionActive" /> : <Icon name={retryable ? "refresh" : compact ? "eraser" : "send"} size={11} />}
-            <span>{primaryLabel}</span>
-          </button>
-        ) : null}
+      {showClaudeSendAll ? (
+        <button
+          type="button"
+          data-role="queued-send-all-btn"
+          title="停止当前回复并执行全部排队消息，保留原版 CLI 未发送草稿"
+          disabled={!active || readOnly || busy || compacting || awaitingReceipt || accepted}
+          onClick={() => onSteerQueued?.(item)}
+          className="queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Icon name="play" size={14} />
+          <span>立即执行全部</span>
+        </button>
+      ) : null}
 
-        {menuItems.length > 0 && !readOnly ? (
-          <PopoverMenu
-            open={menuOpen}
-            onOpenChange={setMenuOpen}
-            items={menuItems}
-            side="top"
-            align="end"
-            menuWidth={112}
-            popupAutoWidth
-            trigger={
-              <button
-                type="button"
-                data-role="queued-more-btn"
-                aria-label="排队消息操作"
-                disabled={busy}
-                className="queued-menu-button elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Icon name="moreHorizontal" size={13} />
-              </button>
-            }
-          />
-        ) : null}
-      </div>
+      {showPerRowControls ? (
+        <div className="flex shrink-0 items-center gap-0.5">
+          {onSteerQueued || onResumeQueued ? (
+            <button
+              type="button"
+              data-role="queued-steer-btn"
+              data-action={manualPaused ? "resume" : retryable ? "retry" : compact ? "compact" : "steer"}
+              disabled={primaryDisabled}
+              title={primaryTitle}
+              aria-label={primaryLabel}
+              onClick={handlePrimaryClick}
+              className={cn(
+                "queued-steer-button elves-focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[7px] border-0 bg-transparent px-[7px] text-[length:var(--control-font-size-sm,12px)] hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-45",
+                manualPaused ? "text-warning-text" : "text-muted",
+              )}
+            >
+              {pendingInFlight ? (
+                <Spinner size={12} data-icon="sessionActive" />
+              ) : (
+                <Icon name={retryable ? "retry" : compact ? "compactContext" : "steer"} size={14} />
+              )}
+              <span>{primaryLabel}</span>
+            </button>
+          ) : null}
+
+          {menuItems.length > 0 && !(backend === "claude" && accepted) ? (
+            <PopoverMenu
+              open={moreMenuOpen}
+              onOpenChange={setMoreMenuOpen}
+              items={menuItems}
+              side="top"
+              align="end"
+              menuWidth={112}
+              popupAutoWidth
+              trigger={
+                <button
+                  type="button"
+                  data-role="queued-more-btn"
+                  aria-label="排队消息操作"
+                  disabled={busy}
+                  className="queued-menu-button elves-focus-ring inline-grid h-7 w-7 max-[760px]:h-8 max-[760px]:w-8 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent p-0 text-muted hover:enabled:bg-hover hover:enabled:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Icon name="moreHorizontal" size={16} />
+                </button>
+              }
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Q-05：整行右键在鼠标 (clientX, clientY) 就地弹出 3 项菜单 */}
+      {contextPoint ? (
+        <ContextMenu
+          open
+          anchorPoint={contextPoint}
+          onOpenChange={open => {
+            if (!open) setContextPoint(null);
+          }}
+          items={contextMenuItems}
+          minWidth={112}
+          ariaLabel="排队消息右键菜单"
+        />
+      ) : null}
     </div>
   );
 }
 
 /**
- * 主/侧边同构排队消息区（对齐 features/queue/queue.js:524,745、queued-edit.js:524,529 与 session-aux-controller.js:237）：
- * - 用户要求（2026-12-08）：侧边会话与主会话完全共用同一套排队消息渲染、拖拽/键盘排序、按钮（引导/重试/恢复）与 ⋯ 更多菜单，不显示多余的排队数量头，且按 pane 隔离操作与排队编辑状态；
- * - 用户要求（2026-12-09）：不再存在服务端排队编辑事务，也不再跨端自动把未提交排队编辑拉回输入框；
- *   点击排队消息“编辑消息”或空输入框按 ↑，直接将排队消息从队列取出并写入当前端普通草稿，不再受旧编辑事务身份或编辑栈上限限制，改完或切模型/权限后直接走普通发送（空闲直发、执行中继续排队）；
- * - 支持鼠标 4px 拖动、触屏长按 240ms 指针拖拽、HTML5 拖拽以及方向键 / `Alt+↑/↓` 键盘重排；
- * - 断线或刷新后存在未决队列编辑时渲染「排队编辑恢复条」（已移除旧 queue-edit-ended 文案）。
+ * 主/侧边同构排队消息区（Q-01 ~ Q-05，对齐 6072e9be6 features/queue/queue.js 与 conversation.css:1203-1276）：
+ * - Q-01：去双层套盒卡片与行号/折叠头，由外部 `.composer-context` 承载圆角与边框；`.queued-messages` 4 行（136px / 手机 144px）滚动；
+ * - Q-02：单行 `34px / 36px`、`16px queue` 三点三线拖拽手柄、`14px text-muted` 正文（空降级 `"待执行消息"`）；
+ * - Q-03：行内 20×20px 媒体缩略图 + `+N`、文件芯片（`FileIcon`）、圆角引用角标；
+ * - Q-04：无边框 `.queued-steer-button`（`steer`/`retry`/`play`/`compactContext`）、暂停态样式、Claude 非 remoteQueue 第 0 行 `"立即执行全部"`；
+ * - Q-05：`⋯` 按钮（28/32px）+ 整行右键 `(clientX, clientY)` 就地弹出 3 项菜单；
+ * - 支持鼠标 4px 拖动、触屏长按 240ms 指针拖拽、HTML5 拖拽以及方向键 / `Alt+↑/↓` 键盘重排。
  */
 export function QueueSection({
   items,
   backend = "codex",
   supportsRemoteQueue = true,
+  supportsQueueSendNow = false,
   active = true,
   compacting = false,
   waitingForForm = false,
@@ -630,7 +651,11 @@ export function QueueSection({
     (acceptedCount > 0 ? `，${acceptedCount} 条已发送待同步` : "");
 
   return (
-    <section data-role="queue-section" aria-label={sectionAriaLabel} className={cn("flex w-full min-w-0 flex-col gap-1.5", className)}>
+    <section
+      data-role="queue-section"
+      aria-label={sectionAriaLabel}
+      className={cn("queued-area flex w-full min-w-0 flex-col", draggingId && "queue-reordering", className)}
+    >
       {showRecovery && recovery ? (
         <QueuedEditRecoveryBanner
           recovery={recovery}
@@ -649,13 +674,16 @@ export function QueueSection({
           ref={listRef}
           role="list"
           data-role="queued-messages-list"
-          className="queued-messages flex max-h-[180px] flex-col gap-1 overflow-y-auto rounded-[12px] border border-line bg-side/70 p-1.5 text-fg"
+          className="queued-messages block max-h-[136px] max-[760px]:max-h-[144px] min-h-0 overflow-y-auto overscroll-contain border-0 bg-transparent p-0 text-fg"
         >
           {items.map((item, idx) => (
             <QueuedMessageRow
               key={item.id}
               item={item}
               index={idx}
+              backend={backend}
+              supportsRemoteQueue={supportsRemoteQueue}
+              supportsQueueSendNow={supportsQueueSendNow}
               active={active}
               compacting={compacting}
               waitingForForm={waitingForForm}

@@ -424,9 +424,9 @@ export function SideSessionMenu({
               title="关联会话、子智能体与后台任务"
               className={cn("relative h-7 min-h-7 min-w-7 px-1.5", triggerClassName)}
             >
-              <Icon name="menu" size={14} />
+              <Icon name="menu" size={18} />
               {activeBadgeCount > 0 ? (
-                <Badge variant="accent" size="sm" className="ml-0.5 h-4 px-1 text-[10px]">
+                <Badge variant="accent" size="sm" className="ml-0.5 h-4 px-1 text-[0.71429rem]">
                   {activeBadgeCount}
                 </Badge>
               ) : null}
@@ -454,26 +454,26 @@ export function SideSessionMenu({
               <div className="flex flex-col gap-0.5 border-b border-line pb-1">
                 {onOpenChanges ? (
                   <button type="button" data-menu-key="changes" onClick={() => handleMenuSubpageNavigate(onOpenChanges)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="gitBranch" size={14} className="text-muted" />
+                    <Icon name="gitBranch" size="1em" className="text-muted" />
                     <span className="flex-1 truncate">变更</span>
                   </button>
                 ) : null}
                 {onOpenFiles ? (
                   <button type="button" data-menu-key="files" onClick={() => handleMenuSubpageNavigate(onOpenFiles)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="folder" size={14} className="text-muted" />
+                    <Icon name="folder" size="1em" className="text-muted" />
                     <span className="flex-1 truncate">文件</span>
                   </button>
                 ) : null}
                 {showMobileBrowserItem ? (
                   <button type="button" data-menu-key="browser" onClick={() => handleMenuSubpageNavigate(onOpenBrowser)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="globe" size={14} className="text-muted" />
+                    <Icon name="globe" size="1em" className="text-muted" />
                     <span className="flex-1 truncate">浏览器</span>
                   </button>
                 ) : null}
                 {/* 用户要求窄屏会话菜单的原“任务记录”统一改名为“后台任务”，紧随“浏览器”并保留原有会话与能力条件（menuKey 保留兼容）。 */}
                 {onOpenTaskRecords ? (
                   <button type="button" data-menu-key="records" onClick={() => handleMenuSubpageNavigate(onOpenTaskRecords)} className={SIDE_MENU_ITEM_CLASS}>
-                    <Icon name="clock" size={14} className="text-muted" />
+                    <Icon name="clock" size="1em" className="text-muted" />
                     <span className="flex-1 truncate">后台任务</span>
                   </button>
                 ) : null}
@@ -499,7 +499,7 @@ export function SideSessionMenu({
                       onClick={() => handleMenuSubpageNavigate(() => onOpenTask?.(task))}
                       className={SIDE_MENU_ITEM_CLASS}
                     >
-                      <Icon name="terminal" size={14} className="text-info" />
+                      <Icon name="terminal" size="1em" className="text-info" />
                       <span className="min-w-0 flex-1 truncate" title={task.name || task.command || "后台任务"}>
                         {task.name || task.command || "后台任务"}
                       </span>
@@ -529,7 +529,7 @@ export function SideSessionMenu({
                     onClick={() => setSubagentsExpanded(v => !v)}
                     className="elves-focus-ring inline-grid h-5 w-5 place-items-center rounded-[4px] border-0 bg-transparent text-muted cursor-pointer hover:bg-hover hover:text-fg"
                   >
-                    <Icon name={subagentsExpanded ? "chevronDown" : "chevronRight"} size={12} />
+                    <Icon name={subagentsExpanded ? "chevronDown" : "chevronRight"} size="1em" />
                   </button>
                 ) : null}
               </div>
@@ -552,7 +552,7 @@ export function SideSessionMenu({
                           className="inline-flex shrink-0 items-center justify-center"
                           style={agent.colorToken ? { color: agent.colorToken } : undefined}
                         >
-                          <Icon name="subagents" size={14} className={agent.colorToken ? undefined : "text-accent-solid"} />
+                          <Icon name="subagents" size="1.1em" className={agent.colorToken ? undefined : "text-accent-solid"} />
                         </span>
                         <span className="min-w-0 flex-1 truncate" title={agent.name || agent.title || "子智能体"}>
                           {agent.name || agent.title || "子智能体"}
@@ -571,7 +571,7 @@ export function SideSessionMenu({
                       onClick={() => handleMenuSubpageNavigate(onOpenSubagentsList)}
                       className={cn(SIDE_MENU_ITEM_CLASS, "text-fg-secondary")}
                     >
-                      <Icon name="check" size={14} className="text-success-text" />
+                      <Icon name="check" size="1em" className="text-success-text" />
                       <span className="flex-1 truncate">{completedSubagentCount} 完成</span>
                     </button>
                   ) : null}
@@ -612,7 +612,7 @@ export function SideSessionMenu({
                   }}
                   className="elves-focus-ring inline-grid h-6 w-6 place-items-center rounded-[5px] border-0 bg-transparent text-muted cursor-pointer hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  <Icon name="plus" size={14} />
+                  <Icon name="plus" size="1em" />
                 </button>
               </div>
 
@@ -629,7 +629,7 @@ export function SideSessionMenu({
                         onClick={() => handleMenuSubpageNavigate(() => onOpenSideThread?.(item))}
                         className={SIDE_MENU_ITEM_CLASS}
                       >
-                        <Icon name="sidebar" size={14} className="text-muted" />
+                        <Icon name="sidebar" size="1em" className="text-muted" />
                         <span className="min-w-0 flex-1 truncate" title={item.title || "侧边会话"}>
                           {item.title || "侧边会话"}
                         </span>

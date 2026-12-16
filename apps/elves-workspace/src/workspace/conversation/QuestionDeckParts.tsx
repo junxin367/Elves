@@ -1,13 +1,15 @@
 import { Badge, Button, Icon, cn } from "@elves/ui";
 import { type MouseEvent, type TouchEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
+  type DockDeckEntry,
   QUESTION_SEGMENT_MAX_COUNT,
   type QuestionFieldItem,
   type QuestionRequestItem,
   type QuestionStepState,
   isQuestionAnswered,
+  resolveQuestionFieldPrompt,
 } from "./approvalElicitationModel";
-import { QuestionOptionLabelContent } from "./ElicitationFormCard";
+import { DockMultiRequestStrip, QuestionOptionLabelContent } from "./ElicitationFormCard";
 
 export function QuestionProgressBar({
   questions,
@@ -83,6 +85,12 @@ export function QuestionProgressBar({
   );
 }
 
+/**
+ * 三段式问答中段（对齐 6072e9be6:approval-deck-render.js & conversation.css）：
+ * - .question-field-head 固定在滚动区上方，兼顾长题干自身滚动上限（PC 118px / 手机 98px），兼容读取 prompt 或 question 字段；
+ * - .question-field-scroll 仅包裹选项与自定义输入区，滚动时同步切换顶部/底部动态阴影（has-scroll-top / has-scroll-bottom）；
+ * - 未选中选项保留浅灰底 color-mix(in srgb, var(--text) 3.2%, transparent)。
+ */
 export function QuestionFieldSection({
   currentField,
   introText,
@@ -125,6 +133,7 @@ export function QuestionFieldSection({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const collapseBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [scrollShadows, setScrollShadows] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false });
+  const promptText = resolveQuestionFieldPrompt(currentField);
 
   const syncScrollShadows = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -146,36 +155,15 @@ export function QuestionFieldSection({
   );
 
   return (
-    <div
-      ref={scrollContainerRef}
-      data-role="question-field-scroll"
-      data-scroll-top={scrollShadows.top ? "true" : "false"}
-      data-scroll-bottom={scrollShadows.bottom ? "true" : "false"}
-      onTouchStart={onTouchStart}
-      onTouchEnd={onTouchEnd}
-      onClickCapture={onClickCapture}
-      onWheel={() => {
-        if (autoAdvanceActive) onCancelAutoAdvance();
-      }}
-      onScroll={() => {
-        syncScrollShadows();
-        if (autoAdvanceActive) onCancelAutoAdvance();
-      }}
-      className={cn(
-        "question-field-scroll flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2.5",
-        scrollShadows.top && "has-scroll-top shadow-[inset_0_8px_8px_-8px_rgba(0,0,0,0.22)]",
-        scrollShadows.bottom && "has-scroll-bottom shadow-[inset_0_-8px_8px_-8px_rgba(0,0,0,0.22)]",
-        scrollShadows.top && scrollShadows.bottom && "shadow-[inset_0_8px_8px_-8px_rgba(0,0,0,0.22),inset_0_-8px_8px_-8px_rgba(0,0,0,0.22)]",
-      )}
-    >
-      {introText ? <p className="m-0 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{introText}</p> : null}
-
+    <div className="question-field-body flex min-h-0 flex-1 flex-col">
       <div
         className={cn(
-          "question-field-head overflow-y-auto text-[length:var(--control-font-size-md,13px)] leading-[1.5] text-fg select-text",
+          "question-field-head shrink-0 overflow-y-auto px-3.5 pt-2.5 pb-2 text-[0.92857rem] leading-[1.5] text-fg select-text transition-shadow duration-150",
           isMobile ? "max-h-[98px]" : "max-h-[118px]",
+          scrollShadows.top && "has-scroll-top shadow-[0_6px_10px_-8px_rgba(0,0,0,0.28)]",
         )}
       >
+        {introText ? <p className="m-0 mb-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{introText}</p> : null}
         {currentField.header ? (
           <Badge variant="neutral" size="sm" className="mr-1.5 align-middle">
             {currentField.header}
@@ -191,133 +179,159 @@ export function QuestionFieldSection({
             必填
           </Badge>
         ) : null}
-        <span className="align-middle font-medium">{currentField.prompt}</span>
+        <span className="align-middle font-medium">{promptText}</span>
       </div>
 
-      {hasPresetOptions ? (
-        <div className="flex flex-col gap-0.5">
-          {currentField.options?.map((option, idx) => {
-            const selected = currentSelections.includes(option.id);
-            return (
-              <button
-                key={option.id}
-                type="button"
-                disabled={locked || option.disabled}
-                aria-pressed={selected}
-                onClick={() => onToggleOption(currentField, option.id)}
-                className={cn(
-                  // 用户要求（T-D6 / conversation.css:1305）：等待回答时整行可点击的选项禁止文字拖选（三实例统一为 button.question-option）；
-                  // 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。
-                  "question-option elves-focus-ring flex w-full items-start gap-2 rounded-[8px] border px-2 py-1.5 text-left",
-                  "text-[length:var(--control-font-size-md,13px)] leading-[1.4] cursor-pointer select-none [-webkit-user-select:none]",
-                  "transition-colors duration-150 motion-reduce:transition-none",
-                  selected ? "border-accent-solid bg-accent-solid/12 text-fg" : "border-transparent bg-transparent text-fg hover:bg-hover",
-                  (locked || option.disabled) && "cursor-not-allowed opacity-45",
-                )}
-              >
-                <span
-                  aria-hidden="true"
+      <div
+        ref={scrollContainerRef}
+        data-role="question-field-scroll"
+        data-scroll-top={scrollShadows.top ? "true" : "false"}
+        data-scroll-bottom={scrollShadows.bottom ? "true" : "false"}
+        onTouchStart={onTouchStart}
+        onTouchEnd={onTouchEnd}
+        onClickCapture={onClickCapture}
+        onWheel={() => {
+          if (autoAdvanceActive) onCancelAutoAdvance();
+        }}
+        onScroll={() => {
+          syncScrollShadows();
+          if (autoAdvanceActive) onCancelAutoAdvance();
+        }}
+        className={cn(
+          "question-field-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-3.5 pt-0.5 pb-2.5",
+          scrollShadows.top && "has-scroll-top",
+          scrollShadows.bottom && "has-scroll-bottom shadow-[inset_0_-8px_8px_-8px_rgba(0,0,0,0.22)]",
+        )}
+      >
+        {hasPresetOptions ? (
+          <div className="flex flex-col gap-1">
+            {currentField.options?.map((option, idx) => {
+              const optionValue = option.id || option.label;
+              const selected = currentSelections.includes(optionValue);
+              return (
+                <button
+                  key={optionValue || idx}
+                  type="button"
+                  disabled={locked || option.disabled}
+                  aria-pressed={selected}
+                  onClick={() => onToggleOption(currentField, optionValue)}
                   className={cn(
-                    "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[11px] font-medium tabular-nums",
-                    currentField.multiSelect ? "rounded-[5px]" : "rounded-full",
-                    selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-bg text-muted",
+                    // 用户要求（T-D6 & 6072e9be6:conversation.css:1305）：等待回答时整行可点击选项禁止文字拖选（button.question-option）；
+                    // 未选中项使用浅灰底 color-mix(in srgb, var(--text) 3.2%, transparent) 区分层次。
+                    "question-option elves-focus-ring flex w-full items-start gap-2.5 rounded-[10px] border px-2.5 py-2 text-left",
+                    "text-[length:var(--control-font-size-md,13px)] leading-[1.4] cursor-pointer select-none [-webkit-user-select:none]",
+                    "transition-colors duration-150 motion-reduce:transition-none",
+                    selected
+                      ? "border-[color-mix(in_srgb,var(--accent-solid)_42%,transparent)] bg-[color-mix(in_srgb,var(--text)_10.5%,transparent)] text-fg"
+                      : "border-transparent bg-[color-mix(in_srgb,var(--text)_3.2%,transparent)] text-fg hover:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
+                    (locked || option.disabled) && "cursor-not-allowed opacity-45",
                   )}
                 >
-                  {selected ? <Icon name="check" size={11} /> : currentField.multiSelect ? null : idx + 1}
-                </span>
-                <QuestionOptionLabelContent label={option.label} description={option.description} />
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {currentField.allowCustomInput !== false ? (
-        showCustomInput ? (
-          <div className="flex items-start gap-1.5">
-            {currentField.isSecret ? (
-              <input
-                ref={customInputRef as React.RefObject<HTMLInputElement | null>}
-                type="password"
-                disabled={locked}
-                value={currentCustomText}
-                placeholder="输入自定义回答..."
-                aria-label="自定义回答"
-                onFocus={() => {
-                  if (collapseBlurTimerRef.current !== null) {
-                    clearTimeout(collapseBlurTimerRef.current);
-                    collapseBlurTimerRef.current = null;
-                  }
-                  onCancelAutoAdvance();
-                }}
-                onChange={event => onCustomInputChange(currentField.id, event.target.value)}
-                onBlur={() => {
-                  if (hasPresetOptions && !currentCustomText.trim()) {
-                    collapseBlurTimerRef.current = setTimeout(() => {
-                      collapseBlurTimerRef.current = null;
-                      onCollapseCustomInput(currentField.id);
-                    }, 120);
-                  }
-                }}
-                className="question-other-input elves-focus-ring h-[34px] min-w-0 flex-1 rounded-[8px] border border-line bg-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] text-fg outline-none select-text placeholder:text-muted"
-              />
-            ) : (
-              <textarea
-                ref={customInputRef as React.RefObject<HTMLTextAreaElement | null>}
-                rows={1}
-                disabled={locked}
-                value={currentCustomText}
-                placeholder="输入自定义回答..."
-                aria-label="自定义回答"
-                onFocus={() => {
-                  if (collapseBlurTimerRef.current !== null) {
-                    clearTimeout(collapseBlurTimerRef.current);
-                    collapseBlurTimerRef.current = null;
-                  }
-                  onCancelAutoAdvance();
-                }}
-                onChange={event => onCustomInputChange(currentField.id, event.target.value)}
-                onBlur={() => {
-                  if (hasPresetOptions && !currentCustomText.trim()) {
-                    collapseBlurTimerRef.current = setTimeout(() => {
-                      collapseBlurTimerRef.current = null;
-                      onCollapseCustomInput(currentField.id);
-                    }, 120);
-                  }
-                }}
-                className="question-other-input elves-focus-ring min-h-[34px] max-h-[120px] min-w-0 flex-1 resize-y rounded-[8px] border border-line bg-bg px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg outline-none select-text placeholder:text-muted"
-              />
-            )}
-            {hasPresetOptions ? (
-              <button
-                type="button"
-                aria-label="清空并收起自定义回答"
-                disabled={locked}
-                onClick={() => {
-                  if (collapseBlurTimerRef.current !== null) {
-                    clearTimeout(collapseBlurTimerRef.current);
-                    collapseBlurTimerRef.current = null;
-                  }
-                  onCustomInputChange(currentField.id, "");
-                  onCollapseCustomInput(currentField.id);
-                }}
-                className="elves-focus-ring mt-0.5 inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
-              >
-                <Icon name="close" size={14} />
-              </button>
-            ) : null}
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[0.78571rem] font-medium tabular-nums",
+                      currentField.multiSelect ? "rounded-[5px]" : "rounded-full",
+                      selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-bg text-muted",
+                    )}
+                  >
+                    {selected ? <Icon name="check" size={11} /> : currentField.multiSelect ? null : idx + 1}
+                  </span>
+                  <QuestionOptionLabelContent label={option.label} description={option.description} />
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          <button
-            type="button"
-            disabled={locked}
-            onClick={() => onExpandCustomInput(currentField.id)}
-            className="elves-focus-ring flex h-8 w-full cursor-pointer items-center rounded-[8px] border border-dashed border-line bg-transparent px-2.5 text-left text-[length:var(--control-font-size-sm,12px)] text-muted select-none [-webkit-user-select:none] hover:border-muted hover:text-fg"
-          >
-            输入其他回答…
-          </button>
-        )
-      ) : null}
+        ) : null}
+
+        {currentField.allowCustomInput !== false ? (
+          showCustomInput ? (
+            <div className="flex items-start gap-1.5">
+              {currentField.isSecret ? (
+                <input
+                  ref={customInputRef as React.RefObject<HTMLInputElement | null>}
+                  type="password"
+                  disabled={locked}
+                  value={currentCustomText}
+                  placeholder="输入自定义回答..."
+                  aria-label="自定义回答"
+                  onFocus={() => {
+                    if (collapseBlurTimerRef.current !== null) {
+                      clearTimeout(collapseBlurTimerRef.current);
+                      collapseBlurTimerRef.current = null;
+                    }
+                    onCancelAutoAdvance();
+                  }}
+                  onChange={event => onCustomInputChange(currentField.id, event.target.value)}
+                  onBlur={() => {
+                    if (hasPresetOptions && !currentCustomText.trim()) {
+                      collapseBlurTimerRef.current = setTimeout(() => {
+                        collapseBlurTimerRef.current = null;
+                        onCollapseCustomInput(currentField.id);
+                      }, 120);
+                    }
+                  }}
+                  className="question-other-input elves-focus-ring h-[34px] min-w-0 flex-1 rounded-[8px] border border-line bg-bg px-2.5 text-[length:var(--control-font-size-sm,12px)] text-fg outline-none select-text placeholder:text-muted"
+                />
+              ) : (
+                <textarea
+                  ref={customInputRef as React.RefObject<HTMLTextAreaElement | null>}
+                  rows={1}
+                  disabled={locked}
+                  value={currentCustomText}
+                  placeholder="输入自定义回答..."
+                  aria-label="自定义回答"
+                  onFocus={() => {
+                    if (collapseBlurTimerRef.current !== null) {
+                      clearTimeout(collapseBlurTimerRef.current);
+                      collapseBlurTimerRef.current = null;
+                    }
+                    onCancelAutoAdvance();
+                  }}
+                  onChange={event => onCustomInputChange(currentField.id, event.target.value)}
+                  onBlur={() => {
+                    if (hasPresetOptions && !currentCustomText.trim()) {
+                      collapseBlurTimerRef.current = setTimeout(() => {
+                        collapseBlurTimerRef.current = null;
+                        onCollapseCustomInput(currentField.id);
+                      }, 120);
+                    }
+                  }}
+                  className="question-other-input elves-focus-ring min-h-[34px] max-h-[120px] min-w-0 flex-1 resize-y rounded-[8px] border border-line bg-bg px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-fg outline-none select-text placeholder:text-muted"
+                />
+              )}
+              {hasPresetOptions ? (
+                <button
+                  type="button"
+                  aria-label="清空并收起自定义回答"
+                  disabled={locked}
+                  onClick={() => {
+                    if (collapseBlurTimerRef.current !== null) {
+                      clearTimeout(collapseBlurTimerRef.current);
+                      collapseBlurTimerRef.current = null;
+                    }
+                    onCustomInputChange(currentField.id, "");
+                    onCollapseCustomInput(currentField.id);
+                  }}
+                  className="elves-focus-ring mt-0.5 inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
+                >
+                  {/* 对齐 6072e9be6 conversation.css:1533：自定义回答清除按钮 × 图标固定 13px。 */}
+                  <Icon name="close" size={13} />
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={() => onExpandCustomInput(currentField.id)}
+              className="elves-focus-ring flex h-8 w-full cursor-pointer items-center rounded-[10px] border border-dashed border-line bg-[color-mix(in_srgb,var(--text)_2.2%,transparent)] px-2.5 text-left text-[length:var(--control-font-size-sm,12px)] text-muted select-none [-webkit-user-select:none] hover:border-muted hover:text-fg"
+            >
+              输入其他回答…
+            </button>
+          )
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -330,6 +344,7 @@ export function QuestionDeckFooter({
   firstUnansweredRequiredIdx,
   autoAdvance,
   reducedMotion,
+  onSkip,
   onCancel,
   onPrimaryAction,
 }: {
@@ -340,14 +355,17 @@ export function QuestionDeckFooter({
   readonly firstUnansweredRequiredIdx: number;
   readonly autoAdvance: { readonly active: boolean; readonly remainingSeconds: number; readonly progressRatio: number };
   readonly reducedMotion: boolean;
+  readonly onSkip?: (requestId: string) => void;
   readonly onCancel?: (requestId: string, kind: "cancel" | "deny") => void;
   readonly onPrimaryAction: () => void;
 }) {
-  // 用户要求（OPT-023 / approval-deck-render.js:24,662）：
-  // 取消底栏独立的“取消自动推进/暂停”按钮，仅在主按钮文案「下一题 (Ns)」与底边 2.5px 进度条表达倒计时；
-  // 任意滚动、聚焦自由输入、取消至未选、手动切题、收起或窗口失焦均自动静默取消自动推进。
+  const showSkip = questionRequest.allowSkip !== false && questionRequest.allowCancel !== false;
+
+  // 用户要求（OPT-023 / 6072e9be6:approval-deck-render.js:24,662）：
+  // - 取消底栏独立的暂停按钮，仅在主按钮文案「下一题 (Ns)」与底边 2.5px 进度条表达倒计时；
+  // - 底栏操作严格对齐旧版「跳过」+「下一题」（最后一题「提交」），移除错误文案「取消 / 拒绝回答」。
   return (
-    <footer className="question-footer flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line px-3 py-2">
+    <footer className="question-footer flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-side px-3.5 py-2.5">
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {isLastQuestion && firstUnansweredRequiredIdx >= 0 ? (
           <span className="question-status text-[length:var(--control-font-size-sm,12px)] text-warning-text select-text">
@@ -356,27 +374,19 @@ export function QuestionDeckFooter({
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        {questionRequest.allowCancel !== false ? (
+      <div className="flex shrink-0 items-center gap-2">
+        {showSkip ? (
           <Button
             variant="secondary"
             size="sm"
             disabled={locked}
-            onClick={() => onCancel?.(questionRequest.id, "cancel")}
+            onClick={() => {
+              if (onSkip) onSkip(questionRequest.id);
+              else onCancel?.(questionRequest.id, "cancel");
+            }}
             className={isMobile ? "h-[34px] min-h-[34px]" : undefined}
           >
-            取消
-          </Button>
-        ) : null}
-        {questionRequest.allowDeny ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={locked}
-            onClick={() => onCancel?.(questionRequest.id, "deny")}
-            className={isMobile ? "h-[34px] min-h-[34px]" : undefined}
-          >
-            拒绝回答
+            跳过
           </Button>
         ) : null}
         <Button
@@ -387,7 +397,7 @@ export function QuestionDeckFooter({
           onClick={onPrimaryAction}
           className={cn("relative overflow-hidden", isMobile && "h-[34px] min-h-[34px]")}
         >
-          <span>{isLastQuestion ? "提交回答" : autoAdvance.active ? `下一题 (${autoAdvance.remainingSeconds}s)` : "下一题"}</span>
+          <span>{isLastQuestion ? "提交" : autoAdvance.active ? `下一题 (${autoAdvance.remainingSeconds}s)` : "下一题"}</span>
           {autoAdvance.active && !reducedMotion ? (
             <span
               aria-hidden="true"
@@ -403,6 +413,9 @@ export function QuestionDeckFooter({
 }
 
 export function QuestionDeckHeader({
+  deckEntries,
+  activeDeckIndex,
+  onSelectDeckRequest,
   allQuestions,
   activeRequestIndex,
   questionRequest,
@@ -413,6 +426,9 @@ export function QuestionDeckHeader({
   onJumpTo,
   onCollapse,
 }: {
+  readonly deckEntries?: readonly DockDeckEntry[];
+  readonly activeDeckIndex?: number;
+  readonly onSelectDeckRequest?: (requestId: string) => void;
   readonly allQuestions: readonly QuestionRequestItem[];
   readonly activeRequestIndex: number;
   readonly questionRequest: QuestionRequestItem;
@@ -423,10 +439,15 @@ export function QuestionDeckHeader({
   readonly onJumpTo: (nextIndex: number) => void;
   readonly onCollapse: () => void;
 }) {
+  const hasUnifiedMultiDeck = Boolean(deckEntries && deckEntries.length > 1 && onSelectDeckRequest);
+  const safeDeckIdx = typeof activeDeckIndex === "number" && activeDeckIndex >= 0 ? activeDeckIndex : 0;
+
   return (
     <>
-      {allQuestions.length > 1 ? (
-        <div className="approval-deck-req-strip flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-line px-3 py-1.5">
+      {hasUnifiedMultiDeck ? (
+        <DockMultiRequestStrip deckEntries={deckEntries!} activeDeckIndex={safeDeckIdx} onSelectDeckRequest={onSelectDeckRequest!} />
+      ) : allQuestions.length > 1 ? (
+        <div className="approval-deck-req-strip flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-line px-3.5 py-1.5">
           {allQuestions.map((req, idx) => (
             <button
               key={req.id}
@@ -443,10 +464,10 @@ export function QuestionDeckHeader({
         </div>
       ) : null}
 
-      <div className="approval-deck-top-bar flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
+      <div className="approval-deck-top-bar flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <QuestionProgressBar questions={questionRequest.questions} stepState={stepState} isMobile={isMobile} onJumpTo={onJumpTo} />
-          {backgroundApprovalCount > 0 ? (
+          {!hasUnifiedMultiDeck && backgroundApprovalCount > 0 ? (
             <Badge variant="warning" size="sm">
               待审批 {backgroundApprovalCount}
             </Badge>

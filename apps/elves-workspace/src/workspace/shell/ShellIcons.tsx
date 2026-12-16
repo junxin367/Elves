@@ -8,7 +8,7 @@ import type { ResolvedSessionStatus } from "./shellModel";
  */
 
 interface SimpleIconProps {
-  readonly size?: number;
+  readonly size?: number | string;
   readonly className?: string;
 }
 
@@ -26,7 +26,7 @@ export function AllSessionsFilterIcon({ size = 14, className }: SimpleIconProps)
 
 export interface InstanceBackendIconProps {
   readonly backend?: string;
-  readonly size?: number;
+  readonly size?: number | string;
   readonly className?: string;
 }
 

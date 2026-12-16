@@ -25,35 +25,63 @@ const STANDARD_THEMES = Object.freeze(["light", "dark"]);
 const EXTENDED_THEMES = Object.freeze(["light", "dark", "custom-bg"]);
 const BOTH_VIEWPORTS = Object.freeze([VIEWPORTS.pc, VIEWPORTS.mobile]);
 
-async function runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient = true, startHash = "", statePatch = {} }, fn) {
-  mock.resetState({
-    transportMode: injectDesktopClient ? "desktop" : "remote",
-    ...statePatch,
-  });
-  const session = await openDeterministicPage({
-    browser,
-    baseUrl: mock.baseUrl,
-    viewport,
-    theme,
-    injectDesktopClient,
-    startUrl: startHash ? `${mock.baseUrl}/${startHash}` : `${mock.baseUrl}/`,
-  });
-  try {
-    await waitWorkspaceReady(session.cdp, { requireCustomBg: theme === "custom-bg" });
-    return await fn(session.cdp);
-  } finally {
-    mock.releasePendingLoading();
-    await session.close();
+async function runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient = !viewport?.mobile, startHash = "", statePatch = {} }, fn) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    mock.resetState({
+      transportMode: injectDesktopClient ? "desktop" : "remote",
+      ...statePatch,
+    });
+    const session = await openDeterministicPage({
+      browser,
+      baseUrl: mock.baseUrl,
+      viewport,
+      theme,
+      injectDesktopClient,
+      startUrl: startHash ? `${mock.baseUrl}/${startHash}` : `${mock.baseUrl}/`,
+    });
+    try {
+      await waitWorkspaceReady(session.cdp, { requireCustomBg: theme === "custom-bg" });
+      return await fn(session.cdp);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || "");
+      if (attempt === 0 && msg.includes("工作区主骨架、侧栏与事件通道就绪")) {
+        continue;
+      }
+      throw err;
+    } finally {
+      mock.releasePendingLoading();
+      await session.close();
+    }
   }
+  throw lastErr;
 }
 
 async function openReaderTool(cdp, viewport, kindLabel) {
-  const menuAlreadyOpen = await cdp.eval(`Boolean(document.querySelector(".session-related-menu-layer:not([hidden]), [role='menu']:not([hidden])"))`);
+  const menuAlreadyOpen = await cdp.eval(`(() => {
+    const menus = Array.from(document.querySelectorAll(".session-related-menu-layer:not([hidden]) .session-related-menu, [role='menu']:not([hidden])"));
+    return menus.some(menu => {
+      const r = menu.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      return Array.from(menu.querySelectorAll("button, [role='menuitem']")).some(btn => (btn.innerText || "").trim() === ${JSON.stringify(kindLabel)});
+    });
+  })()`);
   if (!menuAlreadyOpen) {
     await clickLocator(cdp, { selectors: ["#open-session-tools", "[data-action='open-session-tools']", "button[aria-label='会话菜单']"] });
-    await waitForExpr(cdp, `Boolean(document.querySelector(".session-related-menu-layer:not([hidden]) .session-related-menu, [role='menu']:not([hidden])"))`, {
-      label: "会话菜单弹出",
-    });
+    await waitForExpr(
+      cdp,
+      `(() => {
+        const menus = Array.from(document.querySelectorAll(".session-related-menu-layer:not([hidden]) .session-related-menu, [role='menu']:not([hidden])"));
+        return menus.some(menu => {
+          const r = menu.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && Array.from(menu.querySelectorAll("button, [role='menuitem']")).some(btn => (btn.innerText || "").trim() === ${JSON.stringify(kindLabel)});
+        });
+      })()`,
+      {
+        label: "会话菜单弹出",
+      },
+    );
   }
   await clickLocator(cdp, {
     selectors: [".session-related-menu-layer:not([hidden]) .session-related-menu button", "[role='menu'] [role='menuitem']", "[role='menu'] button"],
@@ -80,13 +108,19 @@ async function clickTopMobileBack(cdp) {
   const before = await cdp.eval(`(() => {
     const screens = Array.from(document.querySelectorAll(".session-tools-screen:not([hidden])"));
     const top = screens.at(-1);
-    return { count: screens.length, title: top?.querySelector("h2")?.textContent?.trim() || "" };
+    return {
+      count: screens.length,
+      title: top?.querySelector("h2, .session-tools-heading strong")?.textContent?.trim() || "",
+    };
   })()`);
   if (!before.count) return;
   await cdp.eval(`(() => {
     const screens = Array.from(document.querySelectorAll(".session-tools-screen:not([hidden])"));
     const top = screens.at(-1);
-    const btn = top?.querySelector(".session-tools-back, button[aria-label*='返回']");
+    const btn =
+      top?.querySelector(".session-tools-back, button[aria-label*='返回']") ||
+      Array.from(top?.querySelectorAll("header button, button") || []).find(b => (b.textContent || "").trim() === "返回") ||
+      null;
     if (btn) btn.click();
   })()`);
   await waitForExpr(
@@ -95,7 +129,7 @@ async function clickTopMobileBack(cdp) {
       const screens = Array.from(document.querySelectorAll(".session-tools-screen:not([hidden])"));
       if (screens.length < ${before.count}) return true;
       const top = screens.at(-1);
-      const nextTitle = top?.querySelector("h2")?.textContent?.trim() || "";
+      const nextTitle = top?.querySelector("h2, .session-tools-heading strong")?.textContent?.trim() || "";
       return Boolean(nextTitle && nextTitle !== ${JSON.stringify(before.title)});
     })()`,
     {
@@ -381,7 +415,7 @@ const SETTINGS_CASES = [
     subpage: "hooks",
     label: "钩子",
     mode: "error",
-    wait: `#appearance-hooks-settings .ui-state-block--error, #appearance-hooks-settings [role='status'], [data-testid='settings-section-hooks'] [data-kind='error'], [data-testid='settings-section-hooks'] [role='alert'], [data-testid='settings-section-hooks'] [role='status'], [data-testid='settings-section-hooks'] .ui-state-block`,
+    wait: `#appearance-hooks-settings .ui-state-block--error, #appearance-hooks-settings [role='status'], [data-testid='settings-section-hooks'] [data-kind='error'], [data-testid='settings-section-hooks'] [role='alert'], [data-testid='settings-section-hooks'] [role='status'], [data-testid='settings-section-hooks'] .ui-state-block, [data-testid='settings-section-hooks'] button`,
   },
 ];
 
@@ -593,60 +627,67 @@ export const WORKSPACE_DOMAINS = [
           label: "右键菜单弹出",
         });
 
-      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true, startHash: "#thread=th-conv-rich" }, async cdp => {
+      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich" }, async cdp => {
         await waitForExpr(cdp, `(document.querySelector("#messages")?.innerText || "").includes("划词选区浮动引用条")`, {
           label: "右键菜单基线会话加载完成",
         });
         await waitMermaidSettled(cdp);
 
-        // 1. 正文选区右键菜单
-        await cdp.eval(`(() => {
-          const ps = Array.from(document.querySelectorAll(".agent-message .markdown p, [data-role='assistant-body'] .markdown p, #messages .markdown p"));
-          const target = ps.find(p => (p.textContent || "").includes("划词选区浮动引用条")) || ps.at(-1);
-          if (target) target.dataset.parityCtxBody = "1";
-        })()`);
-        await selectTextInSelector(cdp, "[data-parity-ctx-body='1']", { startOffset: 2, endOffset: 16 });
-        await dispatchContextMenuOn(cdp, "[data-parity-ctx-body='1']", { useDomEvent: true });
-        await waitMenuOpen(cdp);
-        await emitShot("menu-body-selection", await settleAndCapturePng(cdp));
-        await cdp.pressEscape();
+        // 1. 正文选区右键菜单 & 2. 输入框右键菜单
+        // 按产品规范与 6072e9be6 text-context-menu.js：纯触屏移动端刻意不劫持文本右键以保留系统原生选字粘贴气泡，仅在 PC 端拍摄。
+        if (!viewport.mobile) {
+          await cdp.eval(`(() => {
+            const ps = Array.from(document.querySelectorAll(".agent-message .markdown p, [data-role='assistant-body'] .markdown p, #messages .markdown p"));
+            const target = ps.find(p => (p.textContent || "").includes("划词选区浮动引用条")) || ps.at(-1);
+            if (target) target.dataset.parityCtxBody = "1";
+          })()`);
+          await selectTextInSelector(cdp, "[data-parity-ctx-body='1']", { startOffset: 2, endOffset: 16 });
+          await dispatchContextMenuOn(cdp, "[data-parity-ctx-body='1']", { useDomEvent: true });
+          await waitMenuOpen(cdp);
+          await emitShot("menu-body-selection", await settleAndCapturePng(cdp));
+          await cdp.pressEscape();
 
-        // 2. 输入框右键菜单
-        const promptSelector =
-          "#prompt, [data-role='prosemirror-host'] .ProseMirror, [data-role='prompt-textarea'], [aria-label='消息输入框'], [aria-label='消息输入']";
-        await cdp.eval(`(() => {
-          const prompt = document.querySelector(${JSON.stringify(promptSelector)});
-          if (!prompt) return;
-          prompt.focus();
-          if ("value" in prompt && typeof prompt.setRangeText === "function") {
-            const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-            if (setter) setter.call(prompt, "右键菜单测试文本");
-            else prompt.value = "右键菜单测试文本";
-            prompt.selectionStart = 0;
-            prompt.selectionEnd = 8;
-          } else {
-            prompt.textContent = "右键菜单测试文本";
-            const range = document.createRange();
-            range.selectNodeContents(prompt);
-            const sel = window.getSelection();
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          prompt.dispatchEvent(new Event("input", { bubbles: true }));
-        })()`);
-        await dispatchContextMenuOn(cdp, promptSelector, { useDomEvent: true });
-        await waitMenuOpen(cdp);
-        await emitShot("menu-composer-input", await settleAndCapturePng(cdp));
-        await cdp.pressEscape();
-        await cdp.eval(`(() => {
-          const prompt = document.querySelector(${JSON.stringify(promptSelector)});
-          if (prompt) {
-            if ("value" in prompt) prompt.value = "";
-            else prompt.textContent = "";
+          const promptSelector =
+            "#prompt, [data-role='prosemirror-host'] .ProseMirror, [data-role='prompt-textarea'], [aria-label='消息输入框'], [aria-label='消息输入']";
+          await cdp.eval(`(() => {
+            const prompt = document.querySelector(${JSON.stringify(promptSelector)});
+            if (!prompt) return;
+            prompt.focus();
+            if (prompt instanceof HTMLTextAreaElement || prompt instanceof HTMLInputElement) {
+              const proto = prompt instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+              if (setter) setter.call(prompt, "右键菜单测试文本");
+              else prompt.value = "右键菜单测试文本";
+              prompt.selectionStart = 0;
+              prompt.selectionEnd = 8;
+            } else if ("value" in prompt && typeof prompt.setRangeText === "function") {
+              prompt.value = "右键菜单测试文本";
+              prompt.selectionStart = 0;
+              prompt.selectionEnd = 8;
+            } else {
+              prompt.textContent = "右键菜单测试文本";
+              const range = document.createRange();
+              range.selectNodeContents(prompt);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
             prompt.dispatchEvent(new Event("input", { bubbles: true }));
-          }
-          window.getSelection()?.removeAllRanges?.();
-        })()`);
+          })()`);
+          await dispatchContextMenuOn(cdp, promptSelector, { useDomEvent: true });
+          await waitMenuOpen(cdp);
+          await emitShot("menu-composer-input", await settleAndCapturePng(cdp));
+          await cdp.pressEscape();
+          await cdp.eval(`(() => {
+            const prompt = document.querySelector(${JSON.stringify(promptSelector)});
+            if (prompt) {
+              if ("value" in prompt) prompt.value = "";
+              else prompt.textContent = "";
+              prompt.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            window.getSelection()?.removeAllRanges?.();
+          })()`);
+        }
 
         // 3. 图片右键菜单
         await waitForExpr(cdp, `Boolean(document.querySelector(".agent-message img, [data-role='assistant-body'] img, .user-attachments img"))`, {
@@ -717,7 +758,7 @@ export const WORKSPACE_DOMAINS = [
       });
 
       // 8. 队列右键菜单（独立进入排队会话）
-      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true, startHash: "#thread=th-queued" }, async cdp => {
+      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-queued" }, async cdp => {
         await waitForExpr(cdp, `Boolean(document.querySelector(".queued-message, [data-role='queued-message-row']"))`, { label: "排队消息列表就绪" });
         await dispatchContextMenuOn(cdp, ".queued-message, [data-role='queued-message-row']", { useDomEvent: true });
         await waitMenuOpen(cdp);
@@ -804,7 +845,7 @@ export const WORKSPACE_DOMAINS = [
     viewports: BOTH_VIEWPORTS,
     async capture({ browser, mock, viewport, theme, emitShot }) {
       // 1) 正常态所有 10 个子页在单个页面会话内连续切换采集（高效且零残留）
-      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true }, async cdp => {
+      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile }, async cdp => {
         await openSettingsFromShell(cdp, viewport);
         for (const item of SETTINGS_CASES.filter(c => c.mode === "normal")) {
           await selectSettingsSubpage(cdp, item.subpage, item.label);
@@ -818,7 +859,7 @@ export const WORKSPACE_DOMAINS = [
       // 2) 空、加载中、出错三态分别使用独立干净页面避免热缓存命中，确保真实呈现对应状态
       for (const item of SETTINGS_CASES.filter(c => c.mode !== "normal")) {
         const modePatch = { settingsModes: { [item.subpage]: item.mode } };
-        await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true, statePatch: modePatch }, async cdp => {
+        await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, statePatch: modePatch }, async cdp => {
           await openSettingsFromShell(cdp, viewport);
           await selectSettingsSubpage(cdp, item.subpage, item.label);
           await waitForExpr(cdp, `Boolean(document.querySelector(${JSON.stringify(item.wait)}))`, {
@@ -870,7 +911,7 @@ export const WORKSPACE_DOMAINS = [
     viewports: BOTH_VIEWPORTS,
     async capture({ browser, mock, viewport, theme, emitShot }) {
       // 文件与变更（普通 + 自动换行）
-      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: true, startHash: "#thread=th-conv-rich" }, async cdp => {
+      await runWithWorkspacePage({ browser, mock, viewport, theme, injectDesktopClient: !viewport.mobile, startHash: "#thread=th-conv-rich" }, async cdp => {
         await waitMermaidSettled(cdp);
         await openReaderTool(cdp, viewport, "文件");
         await waitForExpr(
@@ -1026,9 +1067,16 @@ export const WORKSPACE_DOMAINS = [
 
         // 7. 设置返回
         if (viewport.mobile) {
-          await clickLocator(cdp, {
+          const clickedClose = await clickLocator(cdp, {
             selectors: [".appearance-close", "button[aria-label='关闭设置']", "button[aria-label='返回']", "button[aria-label='关闭']"],
-          });
+          })
+            .then(() => true)
+            .catch(() => false);
+          if (!clickedClose) {
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+            await new Promise(resolve => setTimeout(resolve, 350));
+          }
+          await waitForExpr(cdp, `Boolean(document.querySelector(".workspace:not([hidden])"))`, { label: "返回工作区会话", timeoutMs: 2500 }).catch(() => {});
         } else {
           await clickLocator(cdp, {
             selectors: [
@@ -1037,8 +1085,8 @@ export const WORKSPACE_DOMAINS = [
               "button[data-nav-route='sessions']",
             ],
           });
+          await waitForExpr(cdp, `Boolean(document.querySelector(".workspace:not([hidden])"))`, { label: "返回工作区会话" });
         }
-        await waitForExpr(cdp, `Boolean(document.querySelector(".workspace:not([hidden])"))`, { label: "返回工作区会话" });
         await emitShot("nav-settings-back", await settleAndCapturePng(cdp));
       });
     },

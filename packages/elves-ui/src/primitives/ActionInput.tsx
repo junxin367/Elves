@@ -66,7 +66,7 @@ export function ActionInputButton({ label, title, className, children, disabled,
         "active:not-disabled:[&>svg]:scale-90 motion-reduce:active:not-disabled:[&>svg]:scale-100",
         "focus-visible:outline-none focus-visible:text-fg",
         "focus-visible:before:content-[''] focus-visible:before:pointer-events-none focus-visible:before:absolute focus-visible:before:h-[22px] focus-visible:before:w-[22px] focus-visible:before:rounded-full focus-visible:before:border focus-visible:before:border-focus-ring focus-visible:before:bg-[color-mix(in_srgb,var(--focus-ring)_12%,transparent)]",
-        "disabled:opacity-40 disabled:cursor-not-allowed",
+        "disabled:opacity-45 disabled:cursor-not-allowed",
         className,
       )}
       {...props}
@@ -143,7 +143,7 @@ export function ActionInput({
       className={cn(
         "flex min-w-[60px] max-w-full items-center rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer text-fg font-sans leading-[1.4]",
-        "transition-[background-color,border-color,opacity] duration-150 motion-reduce:transition-none",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         width === "full" && "w-full",
         width === "auto" && "w-auto",
         !disabled && !inputFocused && "hover:bg-composer-hover",
@@ -159,7 +159,11 @@ export function ActionInput({
       )}
     >
       {leadingIcon ? (
-        <span className="inline-flex shrink-0 items-center justify-center text-muted" style={{ paddingLeft: padX }} aria-hidden="true">
+        <span
+          className="inline-flex shrink-0 items-center justify-center text-muted [&>svg]:h-[15px] [&>svg]:w-[15px]"
+          style={{ paddingLeft: padX }}
+          aria-hidden="true"
+        >
           {leadingIcon}
         </span>
       ) : null}
@@ -269,7 +273,7 @@ export function UnitInput({
       className={cn(
         "inline-flex min-w-[60px] max-w-full shrink-0 items-center rounded-[var(--radius-control,8px)] border border-line",
         "bg-composer text-fg font-sans leading-[1.4] tabular-nums cursor-text",
-        "transition-[background-color,border-color,opacity] duration-150 motion-reduce:transition-none",
+        "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))] motion-reduce:transition-none",
         width === "full" && "w-full",
         width === "auto" && "w-auto",
         !disabled && "hover:not-focus-within:bg-composer-hover",

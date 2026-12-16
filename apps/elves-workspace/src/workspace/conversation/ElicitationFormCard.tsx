@@ -1,6 +1,7 @@
 import { Badge, Button, DateTimePicker, Icon, cn } from "@elves/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  type DockDeckEntry,
   type ElicitationFieldSpec,
   type ElicitationRequestItem,
   type ElicitationSubmissionPayload,
@@ -74,7 +75,7 @@ export function QuestionOptionLabelContent({ label, description = "" }: { readon
       data-role="question-rec-badge"
       data-rec-position={display.recommendedPosition ?? "suffix"}
       className={cn(
-        "question-rec-badge inline-flex shrink-0 items-center rounded-full bg-accent-solid/14 px-1.5 py-[1px] text-[10px] font-medium leading-[1.35] text-accent-text",
+        "question-rec-badge inline-flex shrink-0 items-center rounded-full bg-accent-solid/14 px-1.5 py-[1px] text-[0.71429rem] font-medium leading-[1.35] text-accent-text",
         display.recommendedPosition === "prefix" ? "question-rec-badge--prefix mr-1.5" : "ml-1.5",
       )}
     >
@@ -96,11 +97,81 @@ export function QuestionOptionLabelContent({ label, description = "" }: { readon
   );
 }
 
+export interface DockMultiRequestStripProps {
+  readonly deckEntries: readonly DockDeckEntry[];
+  readonly activeDeckIndex: number;
+  readonly onSelectDeckRequest: (requestId: string) => void;
+  readonly className?: string;
+}
+
+/** 统一多请求 1/N 到达顺序切换条（对齐 6072e9be6:approval-deck.js，问答/表单/审批三类卡片共用唯一实现）。 */
+export function DockMultiRequestStrip({ deckEntries, activeDeckIndex, onSelectDeckRequest, className }: DockMultiRequestStripProps) {
+  if (deckEntries.length <= 1) return null;
+  const safeIndex = Math.max(0, Math.min(deckEntries.length - 1, activeDeckIndex));
+  return (
+    <div
+      data-role="approval-deck-req-strip"
+      className={cn(
+        "approval-deck-req-strip flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-1.5 text-[length:var(--menu-description-font-size,11px)] select-none [-webkit-user-select:none]",
+        className,
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+        {deckEntries.map((entry, idx) => (
+          <button
+            key={entry.id}
+            type="button"
+            onClick={() => onSelectDeckRequest(entry.id)}
+            className={cn(
+              "elves-focus-ring shrink-0 cursor-pointer rounded-full border px-2.5 py-0.5 select-none [-webkit-user-select:none]",
+              idx === safeIndex ? "border-accent-solid bg-accent-solid/15 text-accent-text" : "border-line bg-transparent text-muted hover:bg-hover",
+            )}
+          >
+            {entry.kind === "approval" ? "审批" : entry.kind === "elicitation" ? "表单" : "提问"} {idx + 1}
+          </button>
+        ))}
+      </div>
+      <div className="flex shrink-0 items-center gap-0.5 tabular-nums text-muted">
+        <button
+          type="button"
+          aria-label="上一项待处理请求"
+          disabled={safeIndex <= 0}
+          onClick={() => {
+            const prev = deckEntries[safeIndex - 1];
+            if (prev) onSelectDeckRequest(prev.id);
+          }}
+          className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Icon name="chevronLeft" size={13} />
+        </button>
+        <span className="px-1">
+          {safeIndex + 1}/{deckEntries.length}
+        </span>
+        <button
+          type="button"
+          aria-label="下一项待处理请求"
+          disabled={safeIndex >= deckEntries.length - 1}
+          onClick={() => {
+            const next = deckEntries[safeIndex + 1];
+            if (next) onSelectDeckRequest(next.id);
+          }}
+          className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Icon name="chevronRight" size={13} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export interface ElicitationFormCardProps {
   readonly request: ElicitationRequestItem;
   readonly allRequests?: readonly ElicitationRequestItem[];
   readonly activeRequestIndex?: number;
   readonly onSelectRequest?: (requestId: string) => void;
+  readonly deckEntries?: readonly DockDeckEntry[];
+  readonly activeDeckIndex?: number;
+  readonly onSelectDeckRequest?: (requestId: string) => void;
   readonly backgroundApprovalCount?: number;
   readonly onCollapse: () => void;
   readonly onSubmit?: (payload: ElicitationSubmissionPayload) => void;
@@ -136,16 +207,18 @@ function ElicitationChoiceOptions({
             className={cn(
               // 用户要求（T-D6 / conversation.css:1305）：等待回答时整行可点击选项禁止文字拖选（三实例统一为 button.question-option）；
               // 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。
-              "question-option elves-focus-ring flex items-start gap-2 rounded-[8px] border px-2.5 py-1.5 text-left text-[length:var(--control-font-size-md,13px)] cursor-pointer select-none [-webkit-user-select:none]",
+              "question-option elves-focus-ring flex items-start gap-2 rounded-[10px] border px-2.5 py-2 text-left text-[length:var(--control-font-size-md,13px)] cursor-pointer select-none [-webkit-user-select:none]",
               field.kind === "boolean" ? "flex-1 justify-center" : "w-full",
-              selected ? "border-accent-solid bg-accent-solid/12 text-fg" : "border-line/70 bg-transparent text-fg hover:bg-hover",
+              selected
+                ? "border-[color-mix(in_srgb,var(--accent-solid)_42%,transparent)] bg-[color-mix(in_srgb,var(--text)_10.5%,transparent)] text-fg"
+                : "border-transparent bg-[color-mix(in_srgb,var(--text)_3.2%,transparent)] text-fg hover:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
               disabled && "cursor-not-allowed opacity-45",
             )}
           >
             <span
               aria-hidden="true"
               className={cn(
-                "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[11px] font-medium tabular-nums",
+                "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[0.78571rem] font-medium tabular-nums",
                 isMulti ? "rounded-[5px]" : "rounded-full",
                 selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-bg text-muted",
               )}
@@ -234,7 +307,8 @@ function ElicitationOtherInput({
           }}
           className="elves-focus-ring mt-0.5 inline-grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none hover:bg-hover hover:text-fg"
         >
-          <Icon name="close" size={14} />
+          {/* 对齐 6072e9be6 conversation.css:1533：自定义回答清除按钮 × 图标固定 13px。 */}
+          <Icon name="close" size={13} />
         </button>
       </div>
     );
@@ -444,6 +518,9 @@ export function ElicitationFormCard({
   allRequests = [],
   activeRequestIndex = 0,
   onSelectRequest,
+  deckEntries,
+  activeDeckIndex = 0,
+  onSelectDeckRequest,
   backgroundApprovalCount = 0,
   onCollapse,
   onSubmit,
@@ -493,17 +570,21 @@ export function ElicitationFormCard({
     onSubmit?.({ requestId: request.id, action: "accept", content: validation.content });
   };
 
+  const hasUnifiedMultiDeck = Boolean(deckEntries && deckEntries.length > 1 && onSelectDeckRequest);
+
   return (
     <section
       data-role="approval-dock-card"
       data-dock-layer="elicitation"
       aria-label={request.title || "MCP 工具表单请求"}
       className={cn(
-        "approval-card elicitation-card flex w-full min-w-0 flex-col overflow-hidden rounded-[12px] border border-line bg-composer text-fg",
+        "approval-card elicitation-card flex w-full min-w-0 flex-col overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side text-fg",
         isMobile ? "max-h-[min(430px,60dvh)]" : "max-h-[min(460px,56dvh)]",
       )}
     >
-      {allRequests.length > 1 ? (
+      {hasUnifiedMultiDeck ? (
+        <DockMultiRequestStrip deckEntries={deckEntries!} activeDeckIndex={activeDeckIndex} onSelectDeckRequest={onSelectDeckRequest!} />
+      ) : allRequests.length > 1 ? (
         <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-line px-3 py-1.5">
           {allRequests.map((req, idx) => (
             <button

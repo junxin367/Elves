@@ -227,13 +227,13 @@ function TimeUnitSelect({
           "elves-focus-ring inline-flex h-8 min-h-8 w-[72px] min-w-[64px] shrink-0 items-center justify-between gap-1",
           "rounded-[var(--radius-control,8px)] border border-line bg-composer px-2 py-0 text-left text-fg",
           "text-[length:var(--control-font-size-sm,12px)] leading-[1.2] tabular-nums whitespace-nowrap select-none cursor-pointer",
-          "transition-[background-color,border-color] duration-150 hover:bg-composer-hover",
+          "transition-[background-color,border-color] duration-[var(--duration-control-color,var(--duration-control,150ms))] hover:bg-composer-hover",
           "data-[popup-open]:outline data-[popup-open]:outline-1 data-[popup-open]:-outline-offset-1 data-[popup-open]:outline-focus-ring data-[popup-open]:border-transparent data-[popup-open]:bg-composer-hover",
         )}
       >
         <BaseSelect.Value className="min-w-0 truncate">{activeOption ? activeOption.label : value}</BaseSelect.Value>
         <BaseSelect.Icon className="inline-flex shrink-0 items-center justify-center text-muted">
-          <ChevronIcon direction="down" className="h-[13px] w-[13px]" />
+          <ChevronIcon direction="down" className="h-3 w-3" />
         </BaseSelect.Icon>
       </BaseSelect.Trigger>
       <BaseSelect.Portal>
@@ -259,7 +259,7 @@ function TimeUnitSelect({
                   )}
                 >
                   <BaseSelect.ItemText className="truncate">{option.label}</BaseSelect.ItemText>
-                  <BaseSelect.ItemIndicator className="shrink-0 text-[11px] text-fg">✓</BaseSelect.ItemIndicator>
+                  <BaseSelect.ItemIndicator className="shrink-0 text-[length:var(--menu-description-font-size,11px)] text-fg">✓</BaseSelect.ItemIndicator>
                 </BaseSelect.Item>
               ))}
             </BaseSelect.List>
@@ -503,6 +503,7 @@ function DateTimeCalendarPanel({
                       data-today={isToday ? "true" : undefined}
                       data-selected={isSelected ? "true" : undefined}
                       data-in-range={isInRange ? "true" : undefined}
+                      data-variant={isSelected ? "primary" : undefined}
                       aria-label={`${cell.year}年${cell.month + 1}月${cell.day}日`}
                       aria-pressed={isSelected}
                       onClick={() => {
@@ -700,7 +701,7 @@ function DateTimeTrigger({
         className={cn(
           "relative inline-flex w-full min-w-[60px] max-w-full items-center",
           "rounded-[var(--radius-control,8px)] border bg-composer text-fg font-sans leading-[1.2] tabular-nums",
-          "transition-[background-color,border-color,opacity] duration-150",
+          "transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
           !disabled && !triggerActiveRing && "hover:bg-composer-hover",
           disabled && "opacity-45 cursor-not-allowed",
           triggerSizeClasses[size],
@@ -769,7 +770,7 @@ function DateTimeTrigger({
         className={cn(
           "elves-focus-ring relative inline-flex w-full min-w-[60px] max-w-full items-center justify-between gap-[var(--ui-select-gap,8px)]",
           "rounded-[var(--radius-control,8px)] border bg-composer py-0 text-left text-fg font-sans leading-[1.2] tabular-nums whitespace-nowrap",
-          "select-none touch-manipulation cursor-pointer transition-[background-color,border-color,opacity] duration-150",
+          "select-none touch-manipulation cursor-pointer transition-[background-color,border-color,opacity] duration-[var(--duration-control-color,var(--duration-control,150ms))]",
           !disabled && !isOpen && "hover:bg-composer-hover",
           isOpen && "bg-composer-hover",
           disabled && "opacity-45 cursor-not-allowed",

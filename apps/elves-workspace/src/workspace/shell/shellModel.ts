@@ -38,7 +38,7 @@ export type MainNavRouteId = "sessions" | "scheduled-tasks" | "remote-access" | 
 /** 主导航顶部条目路由（不含固定底部的设置） */
 export type PrimaryMainNavRouteId = Exclude<MainNavRouteId, "settings">;
 
-export type MainNavIconKey = "chat" | "clock" | "globe" | "settings";
+export type MainNavIconKey = "chat" | "recent" | "clock" | "globe" | "settings";
 
 export interface MainNavItemDescriptor {
   readonly id: MainNavRouteId;
@@ -69,11 +69,14 @@ export interface MainNavigationPlan {
   readonly allowDesktopUpdateEntry: boolean;
   /** 是否切换为移动端底部 60px 双按钮导航栏 */
   readonly useMobileBottomNav: boolean;
+  /** 是否将左侧会话栏切换为抽屉覆盖模式（<= 760px 全平台启用，与是否隐藏主导航解耦） */
+  readonly useSidebarDrawer: boolean;
 }
 
 const DESKTOP_PRIMARY_NAV_ITEMS: readonly MainNavItemDescriptor[] = Object.freeze([
   { id: "sessions", label: "会话", icon: "chat", position: "primary" },
-  { id: "scheduled-tasks", label: "定时任务", icon: "clock", position: "primary" },
+  // 用户要求与旧基线 main-navigation.js:19 保持一致：定时任务主导航图标固定使用 recent（16×16 viewBox，按钮内 20px）。
+  { id: "scheduled-tasks", label: "定时任务", icon: "recent", position: "primary" },
   { id: "remote-access", label: "远程会话", icon: "globe", position: "primary" },
 ]);
 
@@ -103,6 +106,18 @@ export function shouldUseMobileBottomNav(platform: ShellPlatform, options: Pick<
   return false;
 }
 
+/**
+ * 判断左侧会话栏是否应切换为覆盖式抽屉模式（与 `shouldUseMobileBottomNav` 严格解耦）：
+ * - 用户要求窄 PC 客户端（<= 760px）保留 52px 左侧主导航，但会话栏必须同样切入抽屉模式，绝不能在 390px 窗口把正文挤成极窄竖条；
+ * - Android 容器及粗指针无悬停设备（即 `shouldUseMobileBottomNav` 为真时）同步沿用抽屉模式。
+ */
+export function shouldUseSidebarDrawer(platform: ShellPlatform, options: Pick<MainNavigationOptions, "viewportWidth" | "isCoarseNoHover"> = {}): boolean {
+  if (typeof options.viewportWidth === "number" && Number.isFinite(options.viewportWidth) && options.viewportWidth <= MOBILE_NAV_BREAKPOINT_PX) {
+    return true;
+  }
+  return shouldUseMobileBottomNav(platform, options);
+}
+
 /** 仅 Web / PWA / Android 允许展示退出登录动作；桌面本机客户端不提供退出登录。 */
 export function canShowLogoutAction(platform: ShellPlatform): boolean {
   return platform !== "desktop";
@@ -128,6 +143,7 @@ export function getMainNavigationPlan(platform: ShellPlatform, options: MainNavi
     showLogout: canShowLogoutAction(platform),
     allowDesktopUpdateEntry: isDesktop && options.isSessionWindow !== true,
     useMobileBottomNav: shouldUseMobileBottomNav(platform, options),
+    useSidebarDrawer: shouldUseSidebarDrawer(platform, options),
   };
 }
 
@@ -1382,10 +1398,25 @@ export interface ThreadContextMenuDescriptor {
   readonly id: ThreadContextActionId;
   readonly label: string;
   readonly accessibleLabel?: string;
-  readonly icon?: "edit" | "pin" | "check" | "markRead" | "markUnread" | "externalLink" | "copy" | "trash" | "close" | "removeFromGroup";
+  readonly icon?:
+    | "edit"
+    | "pin"
+    | "check"
+    | "markRead"
+    | "markUnread"
+    | "externalLink"
+    | "window"
+    | "folder"
+    | "folderClosed"
+    | "copy"
+    | "trash"
+    | "close"
+    | "removeFromGroup";
   readonly danger?: boolean;
   readonly disabled?: boolean;
   readonly separatorBefore?: boolean;
+  /** 标记该项需作为二级子菜单渲染（含异步加载型「打开方式 >」） */
+  readonly hasSubmenu?: boolean;
   readonly submenu?: readonly ThreadContextMenuDescriptor[];
 }
 
@@ -1393,6 +1424,8 @@ export interface BuildThreadMenuParams {
   readonly thread: SidebarThreadEntry;
   readonly status: ResolvedSessionStatus;
   readonly platform: ShellPlatform;
+  /** 显式覆盖会话是否处于置顶区（防止侧栏 pinned 数组元素未自带 `pinned: true` 导致误显「置顶」） */
+  readonly isPinned?: boolean;
   readonly canOpenInWindow?: boolean;
   readonly canOpenInLocalApp?: boolean;
   readonly readOnly?: boolean;
@@ -1444,6 +1477,8 @@ export function buildThreadContextMenuItems(params: BuildThreadMenuParams): read
   const isUnread = Boolean(thread.unread || thread.hasUnreadTurn === true || underlyingStatus.state === "unread");
   const hideToggleRead = underlyingStatus.state === "running" || underlyingStatus.state === "waitingApproval" || underlyingStatus.state === "waitingInput";
 
+  const isPinned = Boolean(params.isPinned ?? thread.pinned);
+
   const items: ThreadContextMenuDescriptor[] = [
     {
       id: "rename",
@@ -1453,7 +1488,7 @@ export function buildThreadContextMenuItems(params: BuildThreadMenuParams): read
     },
     {
       id: "toggle-pin",
-      label: thread.pinned ? "取消置顶" : "置顶",
+      label: isPinned ? "取消置顶" : "置顶",
       icon: "pin",
       disabled: effectiveReadOnly || isDeletionLocked,
     },
@@ -1472,7 +1507,7 @@ export function buildThreadContextMenuItems(params: BuildThreadMenuParams): read
     items.push({
       id: "open-in-window",
       label: "独立窗口打开",
-      icon: "externalLink",
+      icon: "window",
       disabled: isDeletionLocked,
     });
   }
@@ -1486,17 +1521,20 @@ export function buildThreadContextMenuItems(params: BuildThreadMenuParams): read
     label: "复制",
     icon: "copy",
     separatorBefore: true,
+    hasSubmenu: true,
     submenu: [
-      { id: "copy-cwd", label: "复制工作路径", disabled: !hasCwd },
-      { id: "copy-session-id", label: "复制会话 ID", disabled: !hasSessionId },
+      { id: "copy-cwd", label: "复制工作路径", icon: "folderClosed", disabled: !hasCwd },
+      { id: "copy-session-id", label: "复制会话 ID", icon: "copy", disabled: !hasSessionId },
     ],
   });
 
   if (isDesktop && canOpenInLocalApp && !readOnly) {
+    // 对齐旧基线 sidebar/list.js:179：展示「打开方式 >」二级子菜单，保留 id="open-in-local" 兼容既有契约。
     items.push({
       id: "open-in-local",
-      label: "在本地应用打开",
-      icon: "externalLink",
+      label: "打开方式",
+      icon: "folder",
+      hasSubmenu: true,
       disabled: isDeletionLocked,
     });
   }

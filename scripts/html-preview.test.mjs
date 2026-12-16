@@ -382,8 +382,8 @@ test("本机桌面端 HTML 默认跨源沙箱预览，支持源码切换、行�
         buttons.find(b => b.textContent?.includes("刷新"))?.click();
         await new Promise(r => setTimeout(r, 80));
         const src2 = document.querySelector('[data-reader-view="html-preview"] iframe')?.getAttribute("src");
-        // 点击外部打开回调透传
-        buttons.find(b => b.textContent?.includes("外部打开"))?.click();
+        // 点击浏览器打开回调透传
+        buttons.find(b => b.textContent?.includes("浏览器打开"))?.click();
         // 点击源码切换打开源码标签
         buttons.find(b => b.textContent?.trim() === "源码")?.click();
         await new Promise(r => setTimeout(r, 60));

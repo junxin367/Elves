@@ -1,8 +1,8 @@
-import { Badge, Button, ConfirmDialog, Icon, Select, type SelectOption, Spinner, cn } from "@elves/ui";
+import { Button, ConfirmDialog, Icon, Select, type SelectOption, Spinner, cn } from "@elves/ui";
 import { useMemo, useState } from "react";
 import type { ConversationBackend, TranscriptItem } from "./conversationCoreModel";
 
-/* ---------- 1. 新建会话栏（W-31：searchLabelOnly + 置顶「不在项目中工作」+ 分支 + 实例切换） ---------- */
+/* ---------- 1. 新建会话项目与环境选择条（N-01 ~ N-05，与 .composer 顶部 1px 无缝阶梯叠合） ---------- */
 
 export interface NewChatProjectOption {
   readonly id: string;
@@ -33,20 +33,16 @@ export interface NewChatCreationBarProps {
 }
 
 /**
- * 新建会话创建栏（creating 态，修复 W-31 并对齐 composer-dom.js:58,85,101,104 / new-chat*.js）：
- * - 用户要求项目搜索按数量自动显示（searchMode="auto"）；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项；
- * - W-31：项目选择开启 searchLabelOnly（仅按项目名搜索，不误匹配磁盘路径）与 searchPlaceholder="搜索项目名称"，
- *   「不在项目中工作」配置 pinned: true & excludeFromSearchThreshold: true（固定置顶且不计入 9 项阈值）；
- * - 用户要求“不在项目中工作”不显示分支标签；同时清空旧项目文字，避免切换时短暂残留；
- * - 用户要求新建页展示所选项目的当前分支；按授权、运行方式和本次选择隔离，晚到响应不能串到另一项目；
- * - 用户要求多端共用模型、思考与权限记忆；仅使用当前授权服务的快照，旧本地值由首次迁移单独处理；
- * - 用户要求类型按钮去掉箭头、保留品牌图标和名称；列表中的两类会话也共用相同标识；
- * - 类型菜单原先使用非搜索菜单的 200px 宽度；用户要求将它作为最小宽度，内容较长时自然撑开；
- * - 用户指定入口位于分支右侧，仅新建时可选；已有会话不渲染后端切换入口；
- * - 用户要求对齐 Codex App（方案 B）：新建会话全局单一草稿 `$new`，切项目时不切草稿槽位、不清空正文、图片、附件、`@file` 与工作区引用；
- *   同实例内保留当前模型选择，仅刷新项目分支、Codex 项目默认值与 Skill 目录；
- * - 用户要求对齐 Codex App（方案 B）：切换实例时保留正文、图片/外部文件附件、`@file` 文件提及与工作区引用，清理原实例专属的权限模式、目标模式与定时字段；
- *   跨后端（Codex/Claude/Antigravity）直接清理原 Skill，同后端不同实例保留 Skill 胶囊交由新实例目录同步，并即时更新顶部本机/WSL 创建说明。
+ * 新建会话项目与环境选择条（N-01 ~ N-05，对齐 6072e9be6 composer-dom.js:53-109 与 conversation.css:392-447）：
+ * - N-01：宽 `calc(100% - 24px)`、`mx-[12px] -mb-[1px]`（手机 `calc(100% - 16px)`、`mx-[8px]`），无底边圆角，与 `.composer` 顶部 1px 无缝阶梯叠合；
+ * - N-02：项目选择触发器采用无外框透明胶囊 `triggerVariant="ghost-pill"`（最小高 30px），已选项目时左侧展示 14px `folder` 图标，
+ *   悬停或键盘焦点进入时在原位切换为 `22×22px` `14px closeCircle` 清除按钮并隐藏 `folder` 图标；
+ * - N-03：项目下拉向上展开 `400×400`、`searchLabelOnly`（仅按项目名搜索，不匹配路径）、每项带 `folder` 图标、仅重名项显路径副标题，
+ *   底部固定带分割线「不在项目中工作」（`pinned: "footer"`, `excludeFromSearchThreshold: true`），无“打开文件夹”入口；
+ * - N-04：Git 分支徽章 `ml-2 max-w-[min(45%,24em)] px-1.5 py-0.5 border border-line rounded-[5px] bg-side text-[0.75rem] text-muted` + `13px gitBranch`；
+ *   “不在项目中工作”时不显示分支标签；
+ * - N-05：实例选择触发器为无箭头透明胶囊 `triggerVariant="ghost-pill"` + `hideChevron` + `1em` 彩色品牌图标（3px 间距），下拉单行去冗余后端副标题、最小宽 200px 自适应向上展开；
+ * - 用户要求新建会话采用全局单一草稿 `$new`，切项目/实例不清空正文、图片、附件、`@file` 与工作区引用。
  */
 export function NewChatCreationBar({
   projects,
@@ -70,21 +66,23 @@ export function NewChatCreationBar({
 
   const projectOptions = useMemo<SelectOption<string>[]>(
     () => [
-      {
-        value: NO_PROJECT_OPTION_VALUE,
-        label: "不在项目中工作",
-        pinned: true,
-        excludeFromSearchThreshold: true,
-      },
       ...projects.map(project => {
         const isDup = (duplicateNames.get(project.name.trim().toLowerCase()) ?? 0) > 1;
         return {
           value: project.id,
           label: project.name,
+          icon: <Icon name="folder" size={14} className="text-muted" />,
           description: isDup ? project.path : undefined,
           searchLabelOnly: true,
         };
       }),
+      {
+        value: NO_PROJECT_OPTION_VALUE,
+        label: "不在项目中工作",
+        icon: <Icon name="close" size={14} className="text-muted" />,
+        pinned: "footer",
+        excludeFromSearchThreshold: true,
+      },
     ],
     [duplicateNames, projects],
   );
@@ -94,72 +92,132 @@ export function NewChatCreationBar({
       instances.map(inst => ({
         value: inst.id,
         label: inst.label,
-        icon: <Icon name={inst.backend} size={13} />,
-        description: inst.backend === "codex" ? "Codex" : inst.backend === "claude" ? "Claude" : "Antigravity",
+        icon: <Icon name={inst.backend} size="1em" />,
         disabled: inst.disabled || inst.ready === false,
       })),
     [instances],
   );
 
-  const showBranch = Boolean(selectedProjectId && gitBranch);
+  const hasSelectedProject = Boolean(selectedProjectId);
+  const showBranch = Boolean(hasSelectedProject && gitBranch);
 
   return (
     <div
       data-role="new-chat-creation-bar"
-      className={cn("flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-line bg-side/70 px-3 py-2", className)}
+      className={cn(
+        "new-chat-project relative z-[1] mx-[12px] -mb-[1px] flex w-[calc(100%-24px)] min-w-0 flex-wrap items-center gap-y-[3px]",
+        "rounded-t-[12px] rounded-b-none border border-b-0 border-line bg-side px-2 py-[3px]",
+        "max-[760px]:mx-[8px] max-[760px]:w-[calc(100%-16px)]",
+        className,
+      )}
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <div
+        data-role="new-chat-project-control"
+        data-selected={hasSelectedProject ? "true" : undefined}
+        className="new-chat-project-control group/proj relative inline-flex min-w-0 max-w-[min(100%,320px)] shrink"
+      >
         <Select
-          ariaLabel="选择工作项目"
+          ariaLabel="新会话项目"
           options={projectOptions}
           value={selectedProjectId || NO_PROJECT_OPTION_VALUE}
           onValueChange={nextVal => onProjectChange?.(nextVal === NO_PROJECT_OPTION_VALUE ? null : nextVal)}
+          triggerVariant="ghost-pill"
           size="sm"
-          width={210}
+          width="auto"
+          side="top"
+          align="start"
           searchMode="auto"
           searchLabelOnly
           searchPlaceholder="搜索项目名称"
           menuWidth={400}
+          popupMaxHeight={400}
           popupAutoWidth={false}
           disabled={disabled}
+          menuClassName="project-picker-popup"
+          className="new-chat-project-select min-h-[30px] max-w-full rounded-full px-[10px] py-[3px] text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg group-hover/proj:bg-hover"
+          renderValue={selected => {
+            const isSelectedProject = Boolean(selected && selected.value !== NO_PROJECT_OPTION_VALUE);
+            return (
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {isSelectedProject ? (
+                  <Icon
+                    name="folder"
+                    size={14}
+                    className={cn(
+                      "shrink-0 text-muted transition-opacity duration-100",
+                      !disabled && "group-hover/proj:opacity-0 group-focus-within/proj:opacity-0",
+                    )}
+                  />
+                ) : null}
+                <span className="truncate">{isSelectedProject ? selected!.label : "不在项目中工作"}</span>
+              </span>
+            );
+          }}
         />
 
-        {showBranch ? (
-          <Badge variant="neutral" size="sm" data-role="new-chat-git-branch">
-            <span className="inline-flex items-center gap-1">
-              <Icon name="gitBranch" size={11} />
-              <span className="max-w-[140px] truncate">{gitBranch}</span>
-            </span>
-          </Badge>
-        ) : null}
-
-        {instanceOptions.length > 0 ? (
-          <Select
-            ariaLabel="选择对话实例"
-            options={instanceOptions}
-            value={selectedInstanceId}
-            onValueChange={nextVal => onInstanceChange?.(nextVal)}
-            size="sm"
-            width="auto"
-            searchMode="off"
-            menuWidth={200}
-            menuMinWidth={200}
-            popupAutoWidth
-            disabled={disabled}
-            renderValue={selected => (
-              <span className="inline-flex items-center gap-1.5">
-                {selected?.icon}
-                <span className="truncate">{selected?.label || "选择实例"}</span>
-              </span>
+        {hasSelectedProject && !disabled && onProjectChange ? (
+          <button
+            type="button"
+            data-role="clear-new-chat-project"
+            aria-label="不在项目中工作"
+            title="不在项目中工作"
+            onClick={event => {
+              event.stopPropagation();
+              onProjectChange(null);
+            }}
+            className={cn(
+              "new-chat-project-clear elves-focus-ring pointer-events-none absolute top-1/2 left-[7px] z-[2] grid h-[22px] w-[22px] -translate-y-1/2 cursor-pointer place-items-center rounded-full border-0 bg-transparent p-1 text-muted opacity-0",
+              "group-hover/proj:pointer-events-auto group-hover/proj:opacity-100 group-focus-within/proj:pointer-events-auto group-focus-within/proj:opacity-100 hover:text-fg",
             )}
-          />
+          >
+            <Icon name="closeCircle" size={14} />
+          </button>
         ) : null}
       </div>
+
+      {showBranch ? (
+        <span
+          data-role="new-chat-git-branch"
+          aria-live="polite"
+          title={gitBranch ?? undefined}
+          className="new-chat-branch ml-2 inline-flex max-w-[min(45%,24em)] min-w-0 items-center gap-1 rounded-[5px] border border-line bg-side px-1.5 py-0.5 text-[0.75rem] leading-[1.35] text-muted select-none"
+        >
+          <Icon name="gitBranch" size={13} className="shrink-0" />
+          <span className="min-w-0 truncate">{gitBranch}</span>
+        </span>
+      ) : null}
+
+      {instanceOptions.length > 0 ? (
+        <Select
+          ariaLabel="会话实例"
+          options={instanceOptions}
+          value={selectedInstanceId}
+          onValueChange={nextVal => onInstanceChange?.(nextVal)}
+          triggerVariant="ghost-pill"
+          hideChevron
+          size="sm"
+          width="auto"
+          side="top"
+          align="start"
+          searchMode="off"
+          menuMinWidth={200}
+          popupAutoWidth
+          disabled={disabled}
+          menuClassName="backend-picker-popup"
+          className="new-chat-backend ml-2 min-h-[30px] max-w-full shrink-0 gap-[3px] rounded-full px-[10px] py-[3px] text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg"
+          renderValue={selected => (
+            <span className="inline-flex min-w-0 items-center gap-[3px]">
+              {selected?.icon}
+              <span className="truncate">{selected?.label || "暂无可用会话实例"}</span>
+            </span>
+          )}
+        />
+      ) : null}
     </div>
   );
 }
 
-/* ---------- 2. 外部占用锁提示横幅（externalWriter） ---------- */
+/* ---------- 2. 外部占用锁提示横幅（C-17：rounded-[18px] + 20px 裸 lock 图标 + 纯文本按钮） ---------- */
 
 export interface ExternalOwnershipBannerProps {
   readonly description?: string;
@@ -173,12 +231,9 @@ export interface ExternalOwnershipBannerProps {
 }
 
 /**
- * 外部写入占用锁提示横幅（对齐 composer-dom.js:119,144 与 session-send-controller.js:1421,1456）：
- * - 用户要求参考 Codex 的占用提示，只提供重试，不提供“创建聊天分叉”；Claude 会话在各端另有“关闭其他占用”。
- *   标题使用“已在另一个应用中打开”，明确会话当前已被占用，而非提示执行打开操作；
- * - 用户要求在重试按钮右侧提供“关闭其他占用”，让用户不必知道是哪个应用占用也能继续；
- *   Claude 会话在本机客户端、网页、手机和 Android 都显示；
- * - 用户要求这里只重新核对占用；不恢复其他客户端的会话、不创建分支，也不重发草稿或排队消息；
+ * 外部写入占用锁提示横幅（C-17，对齐 composer-dom.js:122-160 与 conversation.css:118-130）：
+ * - 用户要求参考 Codex 的占用提示，只提供重试，不提供“创建聊天分叉”；Claude 会话在各端另有“关闭其他占用”；
+ * - 标题使用“已在另一个应用中打开”，左侧 20px 裸 `lock` 图标（无底框），右侧为纯文本按钮；
  * - 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
  */
 export function ExternalOwnershipBanner({
@@ -201,25 +256,40 @@ export function ExternalOwnershipBanner({
         aria-live="polite"
         data-role="external-ownership-banner"
         className={cn(
-          "thread-ownership-banner flex min-h-[76px] w-full items-center gap-3 rounded-[14px] border border-line bg-composer px-4 py-3 text-fg",
+          "thread-ownership-banner flex min-h-[76px] w-full min-w-0 items-center gap-3 rounded-[18px] border border-line bg-composer px-5 py-4 text-fg",
+          "max-[760px]:gap-2 max-[760px]:p-3",
           className,
         )}
       >
-        <span aria-hidden="true" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] bg-side text-muted">
-          <Icon name="shield" size={18} />
+        <span aria-hidden="true" className="thread-ownership-icon flex shrink-0 text-fg">
+          <Icon name="lock" size={20} />
         </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-[1.45]">
-          <strong className="text-[length:var(--control-font-size-md,13px)] font-semibold text-fg">已在另一个应用中打开</strong>
-          <span className="text-[length:var(--control-font-size-sm,12px)] text-muted">{description}</span>
+        <div className="thread-ownership-copy flex min-w-0 flex-1 flex-col gap-1 leading-[1.5] break-words">
+          <strong className="text-[1rem] font-semibold text-fg">已在另一个应用中打开</strong>
+          <span className="text-[0.85714rem] text-muted">{description}</span>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 border-l border-line pl-3">
+        <div className="thread-ownership-actions flex shrink-0 items-center gap-2 border-l border-line pl-3 max-[760px]:pl-2">
           {onRetry ? (
-            <Button variant="secondary" size="sm" disabled={disabled || busy} loading={retrying} onClick={onRetry}>
+            <Button
+              variant="text"
+              size="sm"
+              disabled={disabled || busy}
+              loading={retrying}
+              onClick={onRetry}
+              className="min-h-[32px] min-w-[64px] whitespace-nowrap max-[760px]:min-w-[56px]"
+            >
               {retrying ? "重试中…" : "重试"}
             </Button>
           ) : null}
           {canRelease && onRelease ? (
-            <Button variant="danger" size="sm" disabled={disabled || busy} loading={releasing} onClick={() => setConfirmReleaseOpen(true)}>
+            <Button
+              variant="text"
+              size="sm"
+              disabled={disabled || busy}
+              loading={releasing}
+              onClick={() => setConfirmReleaseOpen(true)}
+              className="min-h-[32px] min-w-[calc(6em+18px)] whitespace-nowrap text-danger-text hover:text-danger-text"
+            >
               {releasing ? "关闭中…" : "关闭其他占用"}
             </Button>
           ) : null}
@@ -245,7 +315,7 @@ export function ExternalOwnershipBanner({
   );
 }
 
-/* ---------- 3. 侧边会话过期提示块（与完整输入框严格等高） ---------- */
+/* ---------- 3. 侧边会话过期提示块（C-17：与完整输入框严格等高） ---------- */
 
 export interface SideExpiredBannerProps {
   readonly mode: "expired" | "idle_released";
@@ -253,11 +323,13 @@ export interface SideExpiredBannerProps {
 }
 
 /**
- * 侧边会话过期 / 临时侧边闲置退订提示块：
- * 用户特定要求（同步核对原 conversation.css 第 1395-1399 行）：
- * - 过期提示块必须与完整输入框保持等高（`calc(100px + var(--control-toolbar-size, 36px))`），
- *   该高度对应完整 PromptComposer 的编辑输入区（约 52–64px）+ 底部工具栏（`--control-toolbar-size` 36px）+ 上下内边距与 2px 边框之和，
- *   并在桌面与手机断点（`<= 760px`）保持一致，防止侧边会话切换为过期态时上方消息流底部位置突然下坠跳动。
+ * 侧边会话过期 / 临时侧边闲置退订提示块（C-17，同步核对原 conversation.css:1389-1402）：
+ * 用户特定要求：
+ * - 过期提示块仅调整高度，与完整展开的空输入框保持等高（`calc(100px + var(--control-toolbar-size, 36px))`）：
+ *   桌面：80px 输入区 + 12px 上下内边距（6px×2）+ 2px 边框 + 6px 工具栏间距 + 工具栏高度（默认 132px）；
+ *   手机（<=760px）：80px 输入区 + 同样的 20px 固定间距 + 工具栏高度（默认 136px）；
+ * - 保留原 `rounded-[10px] px-[14px] py-[12px]`、浅红边框与底色，使用 `min-height` 允许大字号/窄屏折行撑高防裁切；
+ * - 调整 `.composer`、`.prompt-editor`、`.composer-toolbar` 或 `--control-toolbar-size` 时须同步核对本组件与 760px 断点。
  */
 export function SideExpiredBanner({ mode, className }: SideExpiredBannerProps) {
   const isIdleReleased = mode === "idle_released";
@@ -270,12 +342,12 @@ export function SideExpiredBanner({ mode, className }: SideExpiredBannerProps) {
       data-role="side-expired-banner"
       data-expired-mode={mode}
       className={cn(
-        "side-thread-expired-banner flex min-h-[calc(100px+var(--control-toolbar-size,36px))] w-full flex-col justify-center gap-1 rounded-[12px] border border-danger-solid/30 bg-danger-solid/8 px-4 py-3 leading-[1.6] text-fg",
+        "side-thread-expired-banner flex min-h-[calc(100px+var(--control-toolbar-size,36px))] w-full flex-col justify-center gap-1 rounded-[10px] border border-[color-mix(in_srgb,var(--danger)_28%,var(--line))] bg-[color-mix(in_srgb,var(--danger)_7%,var(--side))] px-[14px] py-[12px] leading-[1.6] text-fg",
         className,
       )}
     >
-      <strong className="text-[length:var(--control-font-size-md,13px)] font-semibold text-danger-text">{title}</strong>
-      <span className="text-[length:var(--control-font-size-sm,12px)] text-muted">{description}</span>
+      <strong className="text-[0.85714rem] font-semibold text-danger">{title}</strong>
+      <span className="text-[0.78571rem] text-muted">{description}</span>
     </div>
   );
 }
@@ -309,10 +381,8 @@ const DEFAULT_GIVE_UP_DELAY_MS = 15_000;
  * 待确认回执区（AGENTS.md 远程会话发送与显示硬约束 + 对齐 session-aux-controller.js:439,602 & composer-dom.js:21）：
  * - 承载发送中（sending）、引导中（guiding）及结果未知（unknown）的在途回执；
  * - 绝不冒充正文成功、绝不自动重发；超过等待阈值后提供「放弃等待」将原文恢复至输入框；
- * - 用户要求（2026-11-25、2026-12-02 扩展）：Claude 与 Antigravity 的发送/编辑由 Harness 自动结案，不显示“查回执”或“已人工确认”；
- * - 用户要求（2026-12-07）：去除输入区与其他界面位置重复的状态横幅：会话删除核对由侧边栏会话行菜单承担，无项目新建与目标模式拦截说明由发送按钮/菜单提示承担，不再在 pendingArea 重复展示；
- * - 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅；
- * - 同步说明：问答与审核弹窗迁移至底部文档流（.composer-dock-stage）避免遮挡正文，问答叠在消息队列上方、审核避让消息队列。
+ * - 用户要求 Claude 与 Antigravity 的发送/编辑由 Harness 自动结案，不显示“查回执”或“已人工确认”；
+ * - 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
  */
 export function PendingReceiptsBanner({
   receipts,
@@ -328,7 +398,7 @@ export function PendingReceiptsBanner({
   const currentNow = nowMs ?? Date.now();
 
   return (
-    <div data-role="pending-receipts-banner" className={cn("flex w-full flex-col gap-1.5", className)}>
+    <div data-role="pending-receipts-banner" className={cn("pending-area mb-2 flex w-full flex-col gap-1.5", className)}>
       {receipts.map(item => {
         const isUnknown = item.status === "unknown";
         const effectiveBackend = item.backend ?? backend;
@@ -345,8 +415,8 @@ export function PendingReceiptsBanner({
             data-role="pending-receipt-row"
             data-receipt-status={item.status}
             className={cn(
-              "flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-[length:var(--control-font-size-sm,12px)] text-fg",
-              isUnknown ? "border-warning-text/35 bg-warning-text/10" : "border-line bg-side",
+              "pending-banner flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-l-[3px] px-3 py-2 text-[0.78571rem] leading-[1.8] text-fg",
+              isUnknown ? "border-warning-text/45 border-l-warning-text bg-warning-text/10" : "border-line border-l-accent-solid bg-side",
             )}
           >
             <span className="flex min-w-0 flex-1 items-center gap-2">

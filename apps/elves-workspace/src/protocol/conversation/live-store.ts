@@ -69,7 +69,8 @@ function isInlineMetaEventItem(item?: any): any {
   return item?.type === "modelChanged" || item?.type === "modelRerouted";
 }
 
-function isVirtualSentTurn(turn?: any): any {
+// 用户要求：对齐线上效果，协议规则以旧模块为准；导出 isVirtualSentTurn 供 threadLiveStore 委托复用。
+export function isVirtualSentTurn(turn?: any): any {
   return !turn || typeof turn.id !== "string" || turn.id.startsWith("remote-confirmed-turn:");
 }
 
@@ -185,6 +186,22 @@ export function touchLiveThreadStore(store?: any): any {
   stores.set(key, store);
 }
 
+// 用户要求：对齐线上效果，协议规则以旧模块为准；从 pruneLiveThreadStores 抽取纯淘汰筛选函数，供 threadLiveStore 与 live-store 共享唯一真源。
+// 正在执行的会话始终保留不淘汰，仅对空闲会话按上限做精确 LRU 回收：统计空闲总数时计入受保护会话（避免上限为 N 却保留 N+1 个），仅在淘汰遍历时跳过受保护会话。
+export function selectPrunableLiveThreadKeys(entries?: any, limit?: any, isProtected?: any): any {
+  let totalIdle: any = 0;
+  const evictableIdleKeys: any = [];
+  for (const [key, store] of entries || []) {
+    if (isLiveStoreActive(store)) continue;
+    totalIdle++;
+    if (typeof isProtected === "function" && isProtected(store, key)) continue;
+    evictableIdleKeys.push(key);
+  }
+  const excess: any = totalIdle - limit;
+  if (excess <= 0 || !evictableIdleKeys.length) return [];
+  return evictableIdleKeys.slice(0, excess);
+}
+
 // 正在执行的会话始终保留不淘汰，仅对空闲会话按常规设置上限做精确 LRU 回收并释放 DOM 绑定。
 // 统计空闲总数时计入池中的受保护会话（主会话、已挂载侧边/子智能体面板及持有 session-model 活跃租约的会话，避免上限为 N 却保留 N+1 个），仅在淘汰遍历时跳过受保护会话。
 export function pruneLiveThreadStores(scope: any = null, protectedThreadId: any = null): any {
@@ -196,18 +213,13 @@ export function pruneLiveThreadStores(scope: any = null, protectedThreadId: any 
   }
   const isProtected = (store: any) =>
     protectedIds.has(store.threadId) || isProtectedLiveThread(store.threadId) || getSessionLeaseCount(store.scope, store.threadId) > 0;
-  let totalIdle: any = 0;
-  const evictableIdleKeys: any = [];
+  const scopedEntries: any = [];
   for (const [key, store] of stores) {
     if (scope && store.scope !== scope) continue;
-    if (isLiveStoreActive(store)) continue;
-    totalIdle++;
-    if (isProtected(store)) continue;
-    evictableIdleKeys.push(key);
+    scopedEntries.push([key, store]);
   }
-  let excess: any = totalIdle - limit;
-  for (let index: any = 0; index < evictableIdleKeys.length && excess > 0; index++, excess--) {
-    const key: any = evictableIdleKeys[index];
+  const evictedKeys: any = selectPrunableLiveThreadKeys(scopedEntries, limit, isProtected);
+  for (const key of evictedKeys) {
     const evicted: any = stores.get(key);
     disposeStoreView(evicted);
     stores.delete(key);

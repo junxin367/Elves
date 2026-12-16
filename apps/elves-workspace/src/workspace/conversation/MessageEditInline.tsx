@@ -120,7 +120,7 @@ export function MessageEditInline({
             <div
               key={quote.id}
               data-role="edit-quote-pill"
-              className="quote-pill flex h-7 max-w-[220px] max-[760px]:max-w-[140px] flex-none items-center gap-1.5 rounded-[8px] border border-line bg-side px-2 text-[length:var(--control-font-size-sm,12px)]"
+              className="quote-pill flex h-7 max-w-[220px] max-[760px]:max-w-[140px] flex-none items-center gap-1.5 rounded-[8px] border border-line bg-[color-mix(in_srgb,var(--text)_4%,var(--composer-bg))] px-2 text-[length:var(--control-font-size-sm,12px)]"
             >
               <span className="min-w-0 flex-1 truncate text-fg-secondary">
                 {quote.sourcePath ? `${quote.sourcePath}${quote.lineRange ? ` ${quote.lineRange}` : ""}` : quote.text || quote.title || "引用内容"}
@@ -130,7 +130,7 @@ export function MessageEditInline({
                 disabled={submitting}
                 aria-label={`移除引用：${quote.title || quote.sourcePath || quote.id}`}
                 onClick={() => setQuotes(prev => prev.filter(entry => entry.id !== quote.id))}
-                className="elves-focus-ring inline-grid h-5 w-5 flex-none cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:opacity-40"
+                className="elves-focus-ring inline-grid h-5 w-5 flex-none cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:opacity-45"
               >
                 <Icon name="close" size={12} />
               </button>

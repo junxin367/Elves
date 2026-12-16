@@ -365,6 +365,62 @@
   --permission-elevated-color: light-dark(#9d690a, #e3b35e);
 }
 
+/* 用户要求卡片与审批卡内普通主按钮按实际相邻表面映射 --surface-button-*（与 6072e9be6 tokens.css:163-175 对齐）；
+ * 自定义按钮色仅作用普通主操作（variant="primary"），发送/停止仍使用中性 --primary-bg，强调与危险按钮保留各自语义色。 */
+:root[data-custom-button-color="true"] [data-variant="primary"] {
+  transition-property: opacity;
+}
+[data-workspace-surface="card"],
+.appearance-card,
+.scheduled-row,
+.scheduled-card,
+.remote-access-panel {
+  --surface-button-bg: var(--button-card-bg, var(--button-bg));
+  --surface-button-text: var(--button-card-text, var(--button-text));
+  --surface-button-hover: var(--button-card-hover, var(--button-hover));
+  --surface-button-active: var(--button-card-active, var(--button-active));
+  --surface-button-outline: var(--button-card-outline, var(--button-outline, transparent));
+}
+.approval-card {
+  --surface-button-bg: var(--button-side-bg, var(--button-bg));
+  --surface-button-text: var(--button-side-text, var(--button-text));
+  --surface-button-hover: var(--button-side-hover, var(--button-hover));
+  --surface-button-active: var(--button-side-active, var(--button-active));
+  --surface-button-outline: var(--button-side-outline, var(--button-outline, transparent));
+  /* 对齐 6072e9be6 conversation.css:16-17：审批卡与问答卡外框保留琥珀色警示边界，与普通中性卡片区分 */
+  border-color: #d4b773;
+}
+:root[data-theme="dark"] .approval-card {
+  border-color: #615031;
+}
+
+/* 对齐 6072e9be6 features.css:1357-1371：实例版本与升级 28px 语义标签按钮（中性抬升 / 绿色可升级 / 蓝色忙碌不降透明度） */
+.instance-version-tag {
+  height: 28px;
+  min-height: 28px;
+  border-color: var(--line);
+  background: var(--composer-bg);
+  color: var(--text);
+}
+.instance-version-tag:hover:not(:disabled) {
+  background: var(--composer-hover);
+}
+.instance-version-tag--upgrade {
+  border-color: color-mix(in srgb, var(--green) 34%, transparent);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  color: var(--green);
+}
+.instance-version-tag--upgrade:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--green) 22%, transparent);
+}
+.instance-version-tag--busy {
+  border-color: color-mix(in srgb, var(--info) 34%, transparent);
+  background: color-mix(in srgb, var(--info) 12%, transparent);
+  color: var(--info);
+  opacity: 1;
+  cursor: wait;
+}
+
 /* 输入框拖拽附件虚线提示与后台任务活跃光晕（C-02） */
 .composer-image-dragover {
   outline: 2px dashed var(--focus-ring);

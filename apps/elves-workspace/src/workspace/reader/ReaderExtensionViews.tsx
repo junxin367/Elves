@@ -43,7 +43,7 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
     {
       id: "changes",
       label: "查看变更",
-      icon: "gitBranch",
+      icon: "fileChange",
       reason: hasTarget ? "" : "请先选择项目或会话",
     },
     {
@@ -55,7 +55,7 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
     {
       id: "side",
       label: "创建侧边会话",
-      icon: "sidebar",
+      icon: "chat",
       reason: cap.canCreateSide === false ? "当前会话不可创建侧边会话" : "",
     },
     // 用户要求将原“任务记录”统一改名为“后台任务”，并在新标签页补充“子智能体”入口凑齐 3×2 网格（与会话菜单、标签名、手机页头保持一致）。
@@ -89,14 +89,14 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
     },
   ];
 
-  // 用户要求新标签页入口卡片设置最小/最大尺寸，整体水平居中、卡片内容左对齐，上下按 4/6 线居中展示；
-  // 外层 .task-launcher 承担 4/6 纵向网格与水平居中，内层 .task-launcher-content 约束卡片区最大宽度并与标题左缘对齐。
+  // 用户要求新标签页入口卡片使用容器查询（@container）随面板自身宽度而非视口切列（<=251px 1列 / 252~383px 2列 max-w:348px / >=384px 3列 max-w:528px）；
+  // 整体水平居中、卡片内容左对齐，上下按 4/6 线居中展示（T-10 / features.css:608-621）。
   return (
-    <div className="task-launcher flex min-h-0 flex-1 flex-col overflow-y-auto px-5" data-reader-view="launcher">
+    <div className="task-launcher @container flex min-h-0 flex-1 flex-col overflow-y-auto px-5" data-reader-view="launcher">
       <div className="grow-[4] shrink-0 basis-4" aria-hidden="true" />
-      <div className="task-launcher-content mx-auto w-full max-w-[440px] shrink-0">
-        <h2 className="m-0 mb-3 text-[15px] font-semibold text-fg">打开</h2>
-        <div className="task-launcher-grid grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+      <div className="task-launcher-content mx-auto w-full max-w-[168px] shrink-0 @[252px]:max-w-[348px] @[384px]:max-w-[528px]">
+        <h2 className="m-0 mb-3 text-[length:var(--menu-font-size,13px)] font-medium text-fg-secondary">打开</h2>
+        <div className="task-launcher-grid grid grid-cols-1 gap-3 @[252px]:grid-cols-2 @[384px]:grid-cols-3">
           {actions.map(action => {
             const disabled = Boolean(action.reason);
             return (
@@ -109,18 +109,14 @@ export function LauncherTabView({ capabilities, onChooseAction }: LauncherTabVie
                   if (!disabled) onChooseAction(action.id);
                 }}
                 className={cn(
-                  "elves-focus-ring flex min-h-[78px] max-h-[112px] flex-col items-start justify-between gap-2 rounded-[10px] border border-line bg-side/60 p-3 text-left",
+                  "elves-focus-ring flex min-h-[68px] max-h-[108px] min-w-[120px] max-w-[168px] flex-col items-start justify-between gap-2 rounded-[8px] border border-line p-3 text-left",
                   "transition-colors duration-150",
-                  disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:border-accent-solid/50 hover:bg-hover",
+                  disabled ? "cursor-not-allowed bg-transparent opacity-75" : "cursor-pointer bg-code hover:border-line-heavy hover:bg-hover",
                 )}
               >
                 <span className="flex w-full items-center justify-between gap-1">
                   <Icon name={action.icon} size={16} className={disabled ? "text-muted" : "text-fg"} />
-                  {action.id === "terminal" ? (
-                    <Badge variant="neutral" size="sm">
-                      待接入
-                    </Badge>
-                  ) : null}
+                  {action.id === "terminal" ? <small className="text-[0.78571rem] font-normal text-muted">待接入</small> : null}
                 </span>
                 <span className="text-[length:var(--control-font-size-md,13px)] font-medium text-fg">{action.label}</span>
               </button>
@@ -179,7 +175,7 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="subagents">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-side/50 px-3 py-2">
         <div className="flex items-center gap-2">
-          <h2 className="m-0 text-[14px] font-semibold text-fg">子智能体</h2>
+          <h2 className="m-0 text-[1rem] font-semibold text-fg">子智能体</h2>
           {hasCachedSubagents && (tab.loadState === "loading" || snapshot?.subagentsLoading) ? <Spinner size={12} /> : null}
           {activeItems.length > 0 || completedCount > 0 ? (
             <span className="text-[length:var(--control-font-size-sm,12px)] text-muted tabular-nums">
@@ -189,7 +185,7 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
         </div>
         {onRefresh ? (
           <Button variant="secondary" size="sm" iconOnly aria-label="刷新子智能体列表" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={16} />
           </Button>
         ) : null}
       </div>
@@ -253,7 +249,7 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                     >
                       <span className="flex min-w-0 flex-1 items-center gap-2">
                         <span aria-hidden="true" className="inline-flex shrink-0" style={agent.colorToken ? { color: agent.colorToken } : undefined}>
-                          <Icon name="subagents" size={15} className={agent.colorToken ? undefined : "text-accent-solid"} />
+                          <Icon name="subagents" size={16} className={agent.colorToken ? undefined : "text-accent-solid"} />
                         </span>
                         <span className="truncate text-[length:var(--control-font-size-md,13px)] font-medium text-fg">
                           {agent.name || agent.title || "子智能体"}
@@ -287,7 +283,7 @@ export function SubagentsListView({ tab, onOpenSubagent, onRefresh }: SubagentsL
                     >
                       <span className="flex min-w-0 flex-1 items-center gap-2">
                         <span aria-hidden="true" className="inline-flex shrink-0" style={agent.colorToken ? { color: agent.colorToken } : undefined}>
-                          <Icon name="subagents" size={15} className={agent.colorToken ? undefined : "text-muted"} />
+                          <Icon name="subagents" size={16} className={agent.colorToken ? undefined : "text-muted"} />
                         </span>
                         <span className="truncate text-[length:var(--control-font-size-md,13px)] font-medium text-fg">
                           {agent.name || agent.title || "子智能体"}
@@ -347,12 +343,12 @@ export function TaskRecordsListView({ tab, onOpenTask, onRefresh }: TaskRecordsL
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="records">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-side/50 px-3 py-2">
         <div className="flex items-center gap-2">
-          <h2 className="m-0 text-[14px] font-semibold text-fg">后台任务</h2>
+          <h2 className="m-0 text-[1rem] font-semibold text-fg">后台任务</h2>
           {records.length > 0 && tab.loadState === "loading" ? <Spinner size={12} /> : null}
         </div>
         {onRefresh ? (
           <Button variant="secondary" size="sm" iconOnly aria-label="刷新后台任务记录" title="刷新" onClick={onRefresh}>
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={16} />
           </Button>
         ) : null}
       </div>
@@ -536,7 +532,7 @@ export function TaskDetailView({ tab, connected = true, readOnly = false, onStop
     <div className="flex min-h-0 flex-1 flex-col" data-reader-view="task" data-task-id={task.id}>
       <div className="flex shrink-0 flex-col gap-2 border-b border-line bg-side/50 px-3 py-2.5">
         <div className="flex items-start justify-between gap-2">
-          <h2 className="m-0 min-w-0 flex-1 line-clamp-2 text-[14px] font-semibold leading-[1.4] text-fg" title={titleText}>
+          <h2 className="m-0 min-w-0 flex-1 line-clamp-2 text-[1rem] font-semibold leading-[1.4] text-fg" title={titleText}>
             {titleText}
           </h2>
           {tab.loadState === "loading" ? <Spinner size={12} className="mt-1 shrink-0" /> : null}
@@ -570,7 +566,7 @@ export function TaskDetailView({ tab, connected = true, readOnly = false, onStop
             ) : null}
             {onRefresh ? (
               <Button variant="secondary" size="sm" iconOnly aria-label="刷新任务详情" title="刷新" onClick={onRefresh}>
-                <Icon name="refresh" size={14} />
+                <Icon name="refresh" size={16} />
               </Button>
             ) : null}
           </div>
@@ -607,7 +603,7 @@ export function TaskDetailView({ tab, connected = true, readOnly = false, onStop
             size="sm"
             compact
             disabled={!activeText || Boolean(task.outputPending)}
-            leadingIcon={<Icon name="copy" size={13} />}
+            leadingIcon={<Icon name="copy" size="1em" />}
             onClick={handleCopy}
             className="h-7 min-h-7 min-w-0 px-2"
           >

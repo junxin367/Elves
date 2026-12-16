@@ -534,7 +534,7 @@ function SubagentsAndGeneralCards({
         <SettingsSection
           title={
             <span className="inline-flex items-center gap-1.5">
-              <InstanceBrandIcon backend="claude" size={14} />
+              <InstanceBrandIcon backend="claude" size={15} />
               <span>Claude 常规设置</span>
             </span>
           }

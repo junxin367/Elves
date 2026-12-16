@@ -1,13 +1,17 @@
-// 多会话实时状态切片 Store（单向投影桥接 live-store.js + live-ingest.js + session-model.js）：
-// 1. 按 threadId 独立维护轻量切片与 4 项单调修订号（turnsRev / metaRev / queueRev / statusRev）；
-// 2. 任意后台会话或同会话子维度写入时严格保持未变切片与未变字段对象引用稳定，确保零误触发前台组件重渲染；
-// 3. 完整保留 LIVE_TAIL / DETACHED 双模式窗口态、排队快照单调版本门控与受保护活跃会话 LRU 淘汰规则。
+// 多会话实时状态切片 Store
+// 用户要求：对齐线上效果，协议规则以旧模块为准；本 Store 仅负责按 threadId 投影轻量切片与 4 项单调修订号（turnsRev / metaRev / queueRev / statusRev），
+// 所有活跃判定、单调 revision 保护、排队快照版本门控、窗口态切换与空闲 LRU 淘汰规则均直接委托 `apps/elves-workspace/src/protocol/` 原样迁移模块：
+// - `protocol/conversation/live-store.ts`（isLiveStoreActive / isVirtualSentTurn / selectPrunableLiveThreadKeys）
+// - `protocol/conversation/session-model.ts`（evaluateQueueSnapshot / reconcileThreadReadSnapshot / subscribeSessionStore）
+// - `protocol/conversation/windowed-transcript.ts`（WINDOW_MODES / createWindowedTranscriptController / reconcileLiveTailTurns）
+// - `protocol/core/pane-registry.ts`（isProtectedLiveThread）
 
 import { create, type StoreApi, type UseBoundStore } from "zustand";
 import { isActiveStatusType, statusTypeOf } from "../../../../assets/harness/session-status.js";
-import { isLiveStoreActive } from "../protocol/conversation/live-store";
-import { evaluateQueueSnapshot, subscribeSessionStore } from "../protocol/conversation/session-model";
-import { WINDOW_MODES } from "../protocol/conversation/windowed-transcript";
+import { isLiveStoreActive, isVirtualSentTurn, selectPrunableLiveThreadKeys } from "../protocol/conversation/live-store";
+import { evaluateQueueSnapshot, reconcileThreadReadSnapshot, subscribeSessionStore } from "../protocol/conversation/session-model";
+import { WINDOW_MODES, createWindowedTranscriptController, reconcileLiveTailTurns } from "../protocol/conversation/windowed-transcript";
+import { isProtectedLiveThread } from "../protocol/core/pane-registry";
 
 export const DEFAULT_MAX_CACHED_THREADS = 4;
 
@@ -291,7 +295,8 @@ export function isThreadSliceActive(slice: ThreadLiveSlice | null | undefined): 
 }
 
 function isVirtualConfirmedTurn(turn: ThreadTurnRecord | null | undefined): boolean {
-  return !turn || typeof turn.id !== "string" || turn.id.startsWith("remote-confirmed-turn:");
+  // 协议规则以旧模块为准：直接委托 `protocol/conversation/live-store.ts::isVirtualSentTurn`。
+  return Boolean(isVirtualSentTurn(turn));
 }
 
 function normalizeOptionalId(value: string | null | undefined): string | null {
@@ -454,25 +459,25 @@ function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[
   if (!Array.isArray(order) || order.length === 0 || turns.length <= 1) {
     return turns;
   }
-  const byId = new Map<string, ThreadTurnRecord>();
+  // 协议规则以旧模块为准：直接委托 `protocol/conversation/windowed-transcript.ts::reconcileLiveTailTurns` 按权威顺序重排。
+  const turnsMap = new Map<string, ThreadTurnRecord>();
   for (const turn of turns) {
-    byId.set(turn.id, turn);
+    turnsMap.set(turn.id, turn);
   }
-  const placed = new Set<string>();
-  const ordered: ThreadTurnRecord[] = [];
-  for (const id of order) {
-    const matched = byId.get(id);
-    if (matched && !placed.has(id)) {
-      placed.add(id);
-      ordered.push(matched);
-    }
+  reconcileLiveTailTurns([...order], turnsMap, { enforceContiguousTail: false });
+  return [...turnsMap.values()];
+}
+
+function shallowRecordsEqual(left: Record<string, unknown> | null, right: Record<string, unknown> | null): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key) || !Object.is(left[key], right[key])) return false;
   }
-  for (const turn of turns) {
-    if (!placed.has(turn.id)) {
-      ordered.push(turn);
-    }
-  }
-  return ordered;
+  return true;
 }
 
 /**
@@ -480,8 +485,9 @@ function reorderTurnsIfNeeded(turns: ThreadTurnRecord[], order: readonly string[
  */
 export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): ThreadLiveStoreHook {
   const now = options.now ?? (() => Date.now());
-  // 独立 LRU 访问表置于 Zustand state 外，使 touchThread / 读取访问序更新绝不触发任何组件重渲染。
+  // 独立 LRU 访问表与窗口控制器池置于 Zustand state 外，使访问序更新与窗口状态机推进只按需触发切片投影。
   const lruOrder = new Map<string, number>();
+  const windowControllers = new Map<string, ReturnType<typeof createWindowedTranscriptController>>();
   let accessSeq = 0;
 
   const markLru = (threadId: string): void => {
@@ -489,6 +495,17 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
     accessSeq += 1;
     lruOrder.set(threadId, accessSeq);
   };
+
+  const getOrCreateWindowController = (threadId: string) => {
+    let controller = windowControllers.get(threadId);
+    if (!controller) {
+      controller = createWindowedTranscriptController();
+      windowControllers.set(threadId, controller);
+    }
+    return controller;
+  };
+
+  const toSliceWindowMode = (mode: unknown): ThreadWindowMode => (mode === WINDOW_MODES.DETACHED ? "detached" : "live_tail");
 
   return create<ThreadLiveStoreState>()((set, get) => ({
     byThreadId: {},
@@ -500,10 +517,11 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const currentMap = get().byThreadId;
       const existing = currentMap[threadId];
       const base = existing ?? createInitialThreadSlice(threadId, patch.updatedAt ?? now());
+      const controller = getOrCreateWindowController(threadId);
 
-      // 分离历史窗口保护：处于 detached 模式时，来自实时尾部的流事件不得覆盖或污染当前阅读窗口，
-      // 仅将 hasNewer 标为 true 提示用户有新消息到达。
-      if (base.windowMode === "detached" && patch.fromLiveTail === true) {
+      // 分离历史窗口保护：委托 `windowed-transcript.ts` 窗口控制器判定 DETACHED 态，
+      // 处于 detached 模式时来自实时尾部的流事件不得覆盖或污染当前阅读窗口，仅将 hasNewer 标为 true。
+      if (controller.isDetached() && patch.fromLiveTail === true) {
         const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
         const compactionChanged = !compactionEqual(base.compaction, nextCompaction);
         const totalTurnsChanged = patch.totalTurns !== undefined && patch.totalTurns !== base.totalTurns;
@@ -515,10 +533,15 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
           return false;
         }
 
+        controller.updateWindowMeta({
+          hasNewer: true,
+          ...(patch.totalTurns !== undefined ? { totalTurns: patch.totalTurns } : {}),
+        });
+        const snap = controller.getSnapshot();
         const nextTurnsRev = base.turnsRev + 1;
         const nextSlice: ThreadLiveSlice = {
           ...base,
-          hasNewer: true,
+          hasNewer: Boolean(snap.hasNewer),
           compaction: nextCompaction,
           totalTurns: patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns,
           syncState: patch.syncState ?? base.syncState,
@@ -532,14 +555,19 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       }
 
       const { nextTurns, changed: turnsChanged } = applyTurnsPatchToList(base.turns, patch);
-      const nextOlderCursor = patch.olderCursor !== undefined ? normalizeOptionalId(patch.olderCursor) : base.olderCursor;
-      const nextHasOlder =
-        typeof patch.hasOlder === "boolean"
-          ? patch.hasOlder
-          : patch.olderCursor !== undefined && base.windowMode === "live_tail"
-            ? nextOlderCursor !== null
-            : base.hasOlder;
-      const nextHasNewer = typeof patch.hasNewer === "boolean" ? (base.windowMode === "detached" ? patch.hasNewer : false) : base.hasNewer;
+      // 窗口元数据更新委托 `protocol/conversation/windowed-transcript.ts::updateWindowMeta`
+      const metaUpdate: Record<string, unknown> = {};
+      if (patch.olderCursor !== undefined) metaUpdate.olderCursor = normalizeOptionalId(patch.olderCursor);
+      if (typeof patch.hasOlder === "boolean") metaUpdate.hasOlder = patch.hasOlder;
+      if (typeof patch.hasNewer === "boolean") metaUpdate.hasNewer = patch.hasNewer;
+      if (patch.totalTurns !== undefined) metaUpdate.totalTurns = patch.totalTurns;
+      if (Object.keys(metaUpdate).length > 0) {
+        controller.updateWindowMeta(metaUpdate);
+      }
+      const snap = controller.getSnapshot();
+      const nextOlderCursor: string | null = snap.olderCursor ?? null;
+      const nextHasOlder = Boolean(snap.hasOlder);
+      const nextHasNewer = Boolean(snap.hasNewer);
       const nextTotalTurns = patch.totalTurns !== undefined ? patch.totalTurns : base.totalTurns;
       const nextCompaction = patch.compaction !== undefined ? patch.compaction : base.compaction;
       const nextSyncState = patch.syncState ?? base.syncState;
@@ -590,64 +618,19 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const candidateThread: Record<string, unknown> = {
         ...(prevThread ?? { id: threadId }),
       };
-
-      let threadChanged = prevThread === null;
       for (const [key, value] of Object.entries(rawThreadPatch)) {
-        if (value === undefined) continue;
-        // 单调保护（对齐 session-model.js & live-store.js）：禁止旧 revision 回退权限模式或定时消息摘要
-        if (key === "permissionMode" || key === "permissionRevision") continue;
-        if (key === "scheduledMessageSummary" || key === "scheduledMessageRevision") continue;
-        if (!Object.is(candidateThread[key], value)) {
+        if (value !== undefined) {
           candidateThread[key] = value;
-          threadChanged = true;
         }
       }
-
-      if (typeof rawThreadPatch.permissionMode === "string" || rawThreadPatch.permissionRevision !== undefined) {
-        const curPermRev =
-          typeof prevThread?.permissionRevision === "number" && Number.isSafeInteger(prevThread.permissionRevision) ? prevThread.permissionRevision : -1;
-        const nextPermRev =
-          typeof rawThreadPatch.permissionRevision === "number" && Number.isSafeInteger(rawThreadPatch.permissionRevision)
-            ? rawThreadPatch.permissionRevision
-            : null;
-        if (nextPermRev === null || nextPermRev >= curPermRev) {
-          if (typeof rawThreadPatch.permissionMode === "string" && candidateThread.permissionMode !== rawThreadPatch.permissionMode) {
-            candidateThread.permissionMode = rawThreadPatch.permissionMode;
-            threadChanged = true;
-          }
-          if (nextPermRev !== null && candidateThread.permissionRevision !== nextPermRev) {
-            candidateThread.permissionRevision = nextPermRev;
-            threadChanged = true;
-          }
-        }
-      }
-
-      if (rawThreadPatch.scheduledMessageSummary !== undefined || rawThreadPatch.scheduledMessageRevision !== undefined) {
-        const curSchedRev =
-          typeof prevThread?.scheduledMessageRevision === "number" && Number.isSafeInteger(prevThread.scheduledMessageRevision)
-            ? prevThread.scheduledMessageRevision
-            : -1;
-        const nextSchedRev =
-          typeof rawThreadPatch.scheduledMessageRevision === "number" && Number.isSafeInteger(rawThreadPatch.scheduledMessageRevision)
-            ? rawThreadPatch.scheduledMessageRevision
-            : null;
-        if (nextSchedRev === null || nextSchedRev >= curSchedRev) {
-          if (
-            rawThreadPatch.scheduledMessageSummary !== undefined &&
-            !Object.is(candidateThread.scheduledMessageSummary, rawThreadPatch.scheduledMessageSummary)
-          ) {
-            candidateThread.scheduledMessageSummary = rawThreadPatch.scheduledMessageSummary;
-            threadChanged = true;
-          }
-          if (nextSchedRev !== null && candidateThread.scheduledMessageRevision !== nextSchedRev) {
-            candidateThread.scheduledMessageRevision = nextSchedRev;
-            threadChanged = true;
-          }
-        }
-      }
-
       candidateThread.id = threadId;
-      const nextThread: ThreadRecordLike = threadChanged ? (candidateThread as unknown as ThreadRecordLike) : (prevThread as ThreadRecordLike);
+
+      // 用户要求：对齐线上效果，协议规则以旧模块为准；
+      // 单调保护（禁止旧 permissionRevision / scheduledMessageRevision 回退及保留 sessionMetrics）直接委托 `protocol/conversation/session-model.ts::reconcileThreadReadSnapshot`。
+      const reconciledThread = (prevThread ? reconcileThreadReadSnapshot(candidateThread, prevThread) : candidateThread) as Record<string, unknown>;
+      const threadChanged = prevThread === null || !shallowRecordsEqual(prevThread as Record<string, unknown>, reconciledThread);
+
+      const nextThread: ThreadRecordLike = threadChanged ? (reconciledThread as unknown as ThreadRecordLike) : (prevThread as ThreadRecordLike);
       const nextExternalWriter = typeof rawThreadPatch.externalWriter === "boolean" ? rawThreadPatch.externalWriter : base.externalWriter;
       const nextCompaction = incomingCompaction !== undefined ? incomingCompaction : base.compaction;
       const nextSyncState = incomingSyncState ?? base.syncState;
@@ -827,23 +810,38 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const currentMap = get().byThreadId;
       const existing = currentMap[threadId];
       const base = existing ?? createInitialThreadSlice(threadId, input.updatedAt ?? now());
+      const controller = getOrCreateWindowController(threadId);
 
-      const isDetached = normalizedMode === "detached";
-      const nextOlderCursor = input.olderCursor !== undefined ? normalizeOptionalId(input.olderCursor) : base.olderCursor;
-      const nextAnchorTurnId = isDetached ? (input.anchorTurnId !== undefined ? normalizeOptionalId(input.anchorTurnId) : base.anchorTurnId) : null;
-      const nextAnchorTurnSeq = isDetached
-        ? input.anchorTurnSeq !== undefined
-          ? typeof input.anchorTurnSeq === "number" && Number.isInteger(input.anchorTurnSeq) && input.anchorTurnSeq >= 0
-            ? input.anchorTurnSeq
-            : null
-          : base.anchorTurnSeq
-        : null;
-      const nextHasOlder = typeof input.hasOlder === "boolean" ? input.hasOlder : isDetached ? base.hasOlder : nextOlderCursor !== null;
-      const nextHasNewer = isDetached ? (typeof input.hasNewer === "boolean" ? input.hasNewer : base.hasNewer) : false;
+      // 用户要求：对齐线上效果，协议规则以旧模块为准；双模式切换与锚点/边界复位直接委托 `protocol/conversation/windowed-transcript.ts`。
+      const effectiveOlderCursor = input.olderCursor !== undefined ? normalizeOptionalId(input.olderCursor) : base.olderCursor;
+      if (normalizedMode === "detached") {
+        controller.enterDetachedWindow({
+          anchorTurnId: input.anchorTurnId !== undefined ? input.anchorTurnId : base.anchorTurnId,
+          anchorTurnSeq: input.anchorTurnSeq !== undefined ? input.anchorTurnSeq : base.anchorTurnSeq,
+          olderCursor: effectiveOlderCursor,
+          hasOlder: typeof input.hasOlder === "boolean" ? input.hasOlder : base.hasOlder,
+          hasNewer: typeof input.hasNewer === "boolean" ? input.hasNewer : base.hasNewer,
+          ...(input.totalTurns !== undefined ? { totalTurns: input.totalTurns } : {}),
+        });
+      } else {
+        controller.returnToLiveTail({
+          olderCursor: effectiveOlderCursor,
+          ...(typeof input.hasOlder === "boolean" ? { hasOlder: input.hasOlder } : {}),
+          ...(input.totalTurns !== undefined ? { totalTurns: input.totalTurns } : {}),
+        });
+      }
+
+      const snap = controller.getSnapshot();
+      const nextWindowMode = toSliceWindowMode(snap.mode);
+      const nextOlderCursor: string | null = snap.olderCursor ?? null;
+      const nextAnchorTurnId: string | null = snap.anchorTurnId ?? null;
+      const nextAnchorTurnSeq: number | null = snap.anchorTurnSeq ?? null;
+      const nextHasOlder = Boolean(snap.hasOlder);
+      const nextHasNewer = Boolean(snap.hasNewer);
       const nextTotalTurns = input.totalTurns !== undefined ? input.totalTurns : base.totalTurns;
 
       const changed =
-        base.windowMode !== normalizedMode ||
+        base.windowMode !== nextWindowMode ||
         base.anchorTurnId !== nextAnchorTurnId ||
         base.anchorTurnSeq !== nextAnchorTurnSeq ||
         base.olderCursor !== nextOlderCursor ||
@@ -859,7 +857,7 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextTurnsRev = base.turnsRev + 1;
       const nextSlice: ThreadLiveSlice = {
         ...base,
-        windowMode: normalizedMode,
+        windowMode: nextWindowMode,
         anchorTurnId: nextAnchorTurnId,
         anchorTurnSeq: nextAnchorTurnSeq,
         olderCursor: nextOlderCursor,
@@ -935,45 +933,50 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const allIds = Object.keys(currentMap);
       if (allIds.length === 0) return [];
 
-      // 对齐 live-store.js::pruneLiveThreadStores 规则：
-      // 1. 活跃运行中会话永不淘汰，且不计入空闲总数；
-      // 2. 受保护空闲会话（主/侧边正在查看或持有活跃租约）计入空闲总数以避免突破上限 N，但淘汰时跳过；
-      // 3. 按 LRU（最早访问顺序）淘汰超出 totalIdle - limit 的可淘汰空闲会话。
-      let totalIdle = 0;
-      const evictableIdleIds: string[] = [];
-
-      // 先按 lruOrder 的最旧插入序遍历，再补充未记录的孤立 key
-      const orderedCandidates: string[] = [];
+      // 按 lruOrder 的最旧插入序组织条目，委托 `protocol/conversation/live-store.ts::selectPrunableLiveThreadKeys` 执行唯一淘汰真源规则：
+      // 1. 活跃运行中会话永不淘汰且不计入空闲总数；
+      // 2. 受保护空闲会话计入空闲总数但在淘汰遍历时跳过；
+      // 3. 按 LRU 淘汰超出 totalIdle - limit 的空闲会话。
+      const orderedEntries: Array<
+        [string, { readonly active: boolean; readonly thread: ThreadRecordLike | null; readonly turns: Map<string, ThreadTurnRecord> }]
+      > = [];
       const seen = new Set<string>();
+      const pushCandidate = (id: string) => {
+        const slice = currentMap[id];
+        if (!slice) return;
+        orderedEntries.push([
+          id,
+          {
+            active: isThreadSliceActive(slice),
+            thread: slice.thread,
+            turns: new Map(slice.turns.map(turn => [turn.id, turn])),
+          },
+        ]);
+      };
       for (const id of lruOrder.keys()) {
         if (Object.hasOwn(currentMap, id)) {
-          orderedCandidates.push(id);
+          pushCandidate(id);
           seen.add(id);
         }
       }
       for (const id of allIds) {
-        if (!seen.has(id)) orderedCandidates.push(id);
+        if (!seen.has(id)) pushCandidate(id);
       }
 
-      for (const id of orderedCandidates) {
-        const slice = currentMap[id];
-        if (!slice) continue;
-        if (isThreadSliceActive(slice)) continue;
-        totalIdle += 1;
-        if (protectedSet.has(id)) continue;
-        evictableIdleIds.push(id);
-      }
-
-      const excess = totalIdle - limit;
-      if (excess <= 0 || evictableIdleIds.length === 0) {
+      const evicted = selectPrunableLiveThreadKeys(
+        orderedEntries,
+        limit,
+        (_store: unknown, id: string) => protectedSet.has(id) || isProtectedLiveThread(id),
+      ) as string[];
+      if (evicted.length === 0) {
         return [];
       }
 
-      const evicted = evictableIdleIds.slice(0, excess);
       const nextMap: Record<string, ThreadLiveSlice> = { ...currentMap };
       for (const id of evicted) {
         delete nextMap[id];
         lruOrder.delete(id);
+        windowControllers.delete(id);
       }
       set({ byThreadId: nextMap });
       return evicted;
@@ -987,12 +990,14 @@ export function createThreadLiveStore(options: ThreadLiveStoreOptions = {}): Thr
       const nextMap: Record<string, ThreadLiveSlice> = { ...currentMap };
       delete nextMap[threadId];
       lruOrder.delete(threadId);
+      windowControllers.delete(threadId);
       set({ byThreadId: nextMap });
       return true;
     },
 
     reset: () => {
       lruOrder.clear();
+      windowControllers.clear();
       accessSeq = 0;
       if (Object.keys(get().byThreadId).length === 0) return;
       set({ byThreadId: {} });

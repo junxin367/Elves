@@ -2,7 +2,9 @@
 // 1. 对齐 6072e9be6 线上效果，不新增线上没有的功能（如 Split 分栏切换与公式）；
 // 2. Diff 渲染、语法高亮与行内词级对比只用 @pierre/diffs@1.7.3，不自己实现分词器、高亮器、行解析器或 Diff 渲染器；
 // 3. 固定 preferredHighlighter: "shiki-js"（严禁 "highlights" / "shiki-wasm"，满足 script-src 'self' 禁用 wasm-eval）；
-// 4. 固定 diffStyle: "unified"；高亮主题复用 engines/highlight/themePalette.ts 的 ELVES_SHIKI_THEMES，与 Markdown 共享同一对主题。
+// 4. 固定 diffStyle: "unified"；高亮主题复用 engines/highlight/themePalette.ts 的 ELVES_SHIKI_THEMES，与 Markdown 共享同一对主题；
+// 5. 按纠偏第 3.3 节第 4 条与 F6：unsafeCSS 仅用于 CSS 变量映射（将增删行 --diffs-computed-diff-line-bg 精确绑定到宿主
+//    --diffs-bg-addition-override / --diffs-bg-deletion-override，绕过库内 88%/80% --mix-light/dark 冲淡），生产 CSP 已放行零违规。
 
 import { type FileDiffMetadata, type FileDiffOptions, type VirtualFileMetrics, parsePatchFiles } from "@pierre/diffs";
 import { ELVES_SHIKI_THEMES } from "../highlight/themePalette";
@@ -61,6 +63,27 @@ export interface CreateElvesPierreDiffOptionsInput {
  * - disableFileHeader 固定为 true，变更头部与增删统计保留在 Elves 侧渲染；
  * - hunkSeparators 使用 "metadata"，保留原始 @@ ... @@ 差异块头，不混入英文折行提示。
  */
+/**
+ * 仅用于 CSS 变量映射的 @pierre/diffs unsafeCSS（纠偏第 3.3 节第 4 条 & F6）：
+ * 绕过库内对 --diffs-bg-addition-override / --diffs-bg-deletion-override 的 88%/80% color-mix 冲淡，
+ * 让浅色（rgb(218, 243, 223) / rgb(255, 224, 221)）与深色（rgb(22, 63, 43) / rgb(73, 40, 38)）精确对齐 6072e9be6，
+ * 同时保留 @pierre/diffs 下游的 hover / 选区高亮变量链。
+ */
+export const ELVES_PIERRE_DIFF_UNSAFE_CSS = `
+[data-line][data-line-type="change-addition"],
+[data-no-newline][data-line-type="change-addition"],
+[data-column-number][data-line-type="change-addition"],
+[data-gutter-buffer][data-line-type="change-addition"] {
+  --diffs-computed-diff-line-bg: var(--diffs-bg-addition-override);
+}
+[data-line][data-line-type="change-deletion"],
+[data-no-newline][data-line-type="change-deletion"],
+[data-column-number][data-line-type="change-deletion"],
+[data-gutter-buffer][data-line-type="change-deletion"] {
+  --diffs-computed-diff-line-bg: var(--diffs-bg-deletion-override);
+}
+`;
+
 export function createElvesPierreDiffOptions({ wrapLines, themeType }: CreateElvesPierreDiffOptionsInput): FileDiffOptions<undefined, undefined> {
   return {
     theme: ELVES_PIERRE_DIFF_THEMES,
@@ -74,6 +97,7 @@ export function createElvesPierreDiffOptions({ wrapLines, themeType }: CreateElv
     disableFileHeader: true,
     disableLineNumbers: false,
     disableBackground: false,
+    unsafeCSS: ELVES_PIERRE_DIFF_UNSAFE_CSS,
   };
 }
 

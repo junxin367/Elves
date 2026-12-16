@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import { type PanelPushController, type PanelSideSnapshot, createPanelPushController } from "../../engines/panel/panelPushController";
+import { closeActiveMediaPreviews } from "../media";
 import {
   type ChangesLruCache,
   READER_DEFAULT_WIDTH,
@@ -104,6 +105,18 @@ function normalizeChangesLoaderResult(result: ReaderChangesLoaderResult): {
     meta,
     payload: { ...meta, files: Array.isArray(files) ? files : [] },
   };
+}
+
+function setGlobalReaderResizingFlag(active: boolean): void {
+  if (typeof document === "undefined") return;
+  const workspaceEl = document.querySelector<HTMLElement>(".workspace");
+  if (active) {
+    document.documentElement.setAttribute("data-reader-resizing", "true");
+    workspaceEl?.setAttribute("data-reader-resizing", "true");
+  } else {
+    document.documentElement.removeAttribute("data-reader-resizing");
+    workspaceEl?.removeAttribute("data-reader-resizing");
+  }
 }
 
 /**
@@ -273,8 +286,9 @@ interface DragResizeSession {
 }
 
 /**
- * 封装右侧面板合成器平推控制器与拖拽/键盘/双击复位调宽交互：
- * 用户要求（2026-12-09）：PC 右侧标签面板展开 220ms / 收起 165ms（75%+150ms 下限），统一复用 ui/motion 兜底常量。
+ * 封装右侧面板 OPT-025 双阶段平推控制器与拖拽/键盘/双击复位调宽交互（T-07 / T-09）：
+ * - 用户要求（2026-12-09）：PC 右侧标签面板展开 220ms / 收起 165ms（75%+150ms 下限），启用 twoPhase: true 经次帧 commitTransitionFrame 触发动画；
+ * - 拖拽期间挂载全局 data-reader-resizing="true" 锁定 col-resize 光标且不落盘 localStorage，仅在 pointerup 提交持久化偏好宽度。
  */
 export function useReaderPanelPush({
   store,
@@ -328,6 +342,7 @@ export function useReaderPanelPush({
 
   const dragSessionRef = useRef<DragResizeSession | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const commitRafRef = useRef<number | null>(null);
   const activeTransitionTokenRef = useRef<number | null>(null);
   const sessionWidthRef = useRef<number>(sessionWidth);
   const prevScopeRef = useRef<string | null>(activeScopeKey);
@@ -339,6 +354,11 @@ export function useReaderPanelPush({
 
   useEffect(() => {
     return () => {
+      setGlobalReaderResizingFlag(false);
+      if (commitRafRef.current !== null) {
+        cancelAnimationFrame(commitRafRef.current);
+        commitRafRef.current = null;
+      }
       if (fallbackTimerRef.current !== null) {
         clearTimeout(fallbackTimerRef.current);
         fallbackTimerRef.current = null;
@@ -357,6 +377,10 @@ export function useReaderPanelPush({
   }, [controller, internalController]);
 
   useEffect(() => {
+    if (commitRafRef.current !== null) {
+      cancelAnimationFrame(commitRafRef.current);
+      commitRafRef.current = null;
+    }
     if (fallbackTimerRef.current !== null) {
       clearTimeout(fallbackTimerRef.current);
       fallbackTimerRef.current = null;
@@ -376,15 +400,26 @@ export function useReaderPanelPush({
     } else if (scopeChanged) {
       nextSnap = controller.convergeInstant("right", "context-switch", { open: desktopTargetOpen, widthPx: currentWidth });
     } else {
-      nextSnap = controller.transition({ side: "right", open: desktopTargetOpen, widthPx: currentWidth, reason: "toggle" });
+      // 启用 twoPhase: true，首帧落定起点，下一动画帧 commitTransitionFrame 触发平滑推栏（T-09）
+      nextSnap = controller.transition({ side: "right", open: desktopTargetOpen, widthPx: currentWidth, reason: "toggle", twoPhase: true });
     }
 
-    activeTransitionTokenRef.current = nextSnap.anchorToken;
+    const boundToken = nextSnap.anchorToken;
+    activeTransitionTokenRef.current = boundToken;
     setPanelSnapshot(nextSnap);
     onOpenChangeRef.current?.(sessionOpen);
 
+    if (nextSnap.isPreparing && typeof requestAnimationFrame === "function") {
+      commitRafRef.current = requestAnimationFrame(() => {
+        commitRafRef.current = null;
+        if (activeTransitionTokenRef.current !== boundToken) return;
+        setPanelSnapshot(controller.commitTransitionFrame("right", boundToken));
+      });
+    } else if (nextSnap.isPreparing) {
+      setPanelSnapshot(controller.commitTransitionFrame("right", boundToken));
+    }
+
     if (nextSnap.isTransitioning && nextSnap.fallbackMs > 0) {
-      const boundToken = nextSnap.anchorToken;
       fallbackTimerRef.current = setTimeout(() => {
         fallbackTimerRef.current = null;
         if (activeTransitionTokenRef.current === boundToken) activeTransitionTokenRef.current = null;
@@ -393,6 +428,10 @@ export function useReaderPanelPush({
     }
 
     return () => {
+      if (commitRafRef.current !== null) {
+        cancelAnimationFrame(commitRafRef.current);
+        commitRafRef.current = null;
+      }
       if (fallbackTimerRef.current !== null) {
         clearTimeout(fallbackTimerRef.current);
         fallbackTimerRef.current = null;
@@ -418,10 +457,15 @@ export function useReaderPanelPush({
       if (drag.rafId !== null) cancelAnimationFrame(drag.rafId);
       dragSessionRef.current = null;
       setIsResizing(false);
+      setGlobalReaderResizingFlag(false);
 
       const targetWidth = restoreOriginal ? drag.startWidth : drag.pendingWidth;
       if (targetWidth !== null) {
-        const applied = store.getState().setPanelWidth(targetWidth, activeScopeKey ?? undefined, { maxAvailableWidth });
+        // 仅在松手提交时持久化 preferredWidth（放弃取消时不覆盖 localStorage）
+        const applied = store.getState().setPanelWidth(targetWidth, activeScopeKey ?? undefined, {
+          persistPreferred: !restoreOriginal,
+          maxAvailableWidth,
+        });
         setPanelSnapshot(controller.convergeInstant("right", "drag", { open: true, widthPx: applied }));
         onWidthChange?.(applied);
       }
@@ -438,6 +482,7 @@ export function useReaderPanelPush({
     const anchorToken = controller.acquireAnchorToken("right");
     dragSessionRef.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: sessionWidth, anchorToken, rafId: null, pendingWidth: null };
     setIsResizing(true);
+    setGlobalReaderResizingFlag(true);
   };
 
   const handleResizePointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -449,9 +494,12 @@ export function useReaderPanelPush({
         const live = dragSessionRef.current;
         if (!live || live.pendingWidth === null) return;
         live.rafId = null;
-        const applied = store.getState().setPanelWidth(live.pendingWidth, activeScopeKey ?? undefined, { maxAvailableWidth });
+        // 拖拽过程中不落盘 localStorage，避免高频同步 IO 抖动（T-07）
+        const applied = store.getState().setPanelWidth(live.pendingWidth, activeScopeKey ?? undefined, {
+          persistPreferred: false,
+          maxAvailableWidth,
+        });
         setPanelSnapshot(controller.convergeInstant("right", "drag", { open: true, widthPx: applied }));
-        onWidthChange?.(applied);
       });
     }
   };
@@ -471,7 +519,7 @@ export function useReaderPanelPush({
       controller.completeTransition("right", activeTransitionTokenRef.current);
       activeTransitionTokenRef.current = null;
     }
-    const applied = store.getState().setPanelWidth(READER_DEFAULT_WIDTH, activeScopeKey, { maxAvailableWidth });
+    const applied = store.getState().setPanelWidth(READER_DEFAULT_WIDTH, activeScopeKey, { persistPreferred: true, maxAvailableWidth });
     setPanelSnapshot(controller.convergeInstant("right", "resize", { open: true, widthPx: applied }));
     onWidthChange?.(applied);
   };
@@ -482,7 +530,7 @@ export function useReaderPanelPush({
     if (event.key === "ArrowLeft") targetWidth = sessionWidth + KEYBOARD_RESIZE_STEP_PX;
     else if (event.key === "ArrowRight") targetWidth = sessionWidth - KEYBOARD_RESIZE_STEP_PX;
     else if (event.key === "Home") targetWidth = READER_MIN_WIDTH;
-    else if (event.key === "End") targetWidth = maxAvailableWidth ? Math.min(READER_MAX_WIDTH, maxAvailableWidth) : READER_MAX_WIDTH;
+    else if (event.key === "End") targetWidth = maxAvailableWidth ? Math.max(READER_MIN_WIDTH, Math.floor(maxAvailableWidth)) : READER_MAX_WIDTH;
     else if (event.key === "Escape" && dragSessionRef.current) {
       event.preventDefault();
       finishDragResize(true);
@@ -490,13 +538,13 @@ export function useReaderPanelPush({
     } else return;
 
     event.preventDefault();
-    const applied = store.getState().setPanelWidth(targetWidth, activeScopeKey, { maxAvailableWidth });
+    const applied = store.getState().setPanelWidth(targetWidth, activeScopeKey, { persistPreferred: true, maxAvailableWidth });
     setPanelSnapshot(controller.convergeInstant("right", "drag", { open: true, widthPx: applied }));
     onWidthChange?.(applied);
   };
 
   const completePanelTransition = () => {
-    if (panelSnapshot.isTransitioning) {
+    if (panelSnapshot.isTransitioning && !panelSnapshot.isPreparing) {
       const token = panelSnapshot.anchorToken;
       if (activeTransitionTokenRef.current === token) activeTransitionTokenRef.current = null;
       setPanelSnapshot(controller.completeTransition("right", token));
@@ -514,4 +562,72 @@ export function useReaderPanelPush({
     handleResizeDoubleClick,
     handleResizeKeyDown,
   };
+}
+
+/**
+ * 移动端整页与双层详情栈系统返回集成（T-12 / D-Read ④）：
+ * - 打开阅读器整页或深入详情层时同步压入 history 哨兵记录；
+ * - 响应浏览器 popstate 与 Android elves-native-back，优先关闭打开的媒体灯箱，其次逐层退回详情 → 列表 → 主会话。
+ */
+export function useMobileReaderHistoryBack({ enabled, depth, onBack }: { readonly enabled: boolean; readonly depth: number; readonly onBack: () => void }) {
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const pushedDepthRef = useRef(0);
+  const depthRef = useRef(depth);
+  depthRef.current = depth;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.history || typeof window.history.pushState !== "function") return;
+    if (!enabled || depth <= 0) {
+      pushedDepthRef.current = 0;
+      return;
+    }
+    while (pushedDepthRef.current < depth) {
+      const nextDepth = pushedDepthRef.current + 1;
+      try {
+        window.history.pushState({ elvesReaderMobileDepth: nextDepth }, "");
+      } catch {
+        break;
+      }
+      pushedDepthRef.current = nextDepth;
+    }
+    if (pushedDepthRef.current > depth) {
+      pushedDepthRef.current = depth;
+    }
+  }, [depth, enabled]);
+
+  useEffect(() => {
+    if (!enabled || depth <= 0 || typeof window === "undefined" || typeof document === "undefined") return;
+
+    const handleNativeBack = (event: Event) => {
+      if (event.defaultPrevented) return;
+      if (document.querySelector("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]")) {
+        event.preventDefault();
+        closeActiveMediaPreviews();
+        return;
+      }
+      event.preventDefault();
+      pushedDepthRef.current = Math.max(0, pushedDepthRef.current - 1);
+      onBackRef.current();
+    };
+
+    const handlePopState = () => {
+      if (depthRef.current <= 0) return;
+      if (document.querySelector("dialog#image-preview-dialog[open], dialog#video-preview-dialog[open]")) {
+        closeActiveMediaPreviews();
+        return;
+      }
+      pushedDepthRef.current = Math.max(0, pushedDepthRef.current - 1);
+      onBackRef.current();
+    };
+
+    document.addEventListener("elves-native-back", handleNativeBack);
+    window.addEventListener("elves-native-back", handleNativeBack);
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      document.removeEventListener("elves-native-back", handleNativeBack);
+      window.removeEventListener("elves-native-back", handleNativeBack);
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [depth, enabled]);
 }

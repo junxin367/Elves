@@ -109,8 +109,8 @@ export function AndroidDiagnosticsSection({ bridge, fromLogin = false, className
 
   return (
     <div data-testid="settings-section-android-diagnostics" className={cn("flex flex-col gap-6", className)}>
-      <header className="flex flex-col gap-1">
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">诊断日志</h2>
+      <header className="mb-9 flex flex-col max-[760px]:mb-8">
+        <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">诊断日志</h2>
       </header>
 
       {checking ? (

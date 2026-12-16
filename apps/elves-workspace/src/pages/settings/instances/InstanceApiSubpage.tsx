@@ -68,7 +68,7 @@ const CODEX_TABLE_COLS = [
 
 function GripGlyph() {
   return (
-    <svg viewBox="0 0 24 24" width={14} height={14} fill="currentColor" stroke="none" aria-hidden="true" className="block shrink-0 p-0 m-0">
+    <svg viewBox="0 0 24 24" width={16} height={16} fill="currentColor" stroke="none" aria-hidden="true" className="block shrink-0 p-0 m-0">
       <circle cx={9} cy={6} r={1.5} />
       <circle cx={15} cy={6} r={1.5} />
       <circle cx={9} cy={12} r={1.5} />
@@ -265,7 +265,7 @@ function CodexModelsTable(props: CodexModelsTableProps) {
           </td>
           <td className="px-2 py-2 text-center align-middle">
             <Button variant="ghost" size="sm" iconOnly aria-label={`删除第 ${index + 1} 行模型`} disabled={disabled} onClick={() => onRemoveRow(index)}>
-              <Icon name="trash" size={14} />
+              <Icon name="trash" size={16} />
             </Button>
           </td>
         </tr>
@@ -357,7 +357,7 @@ function ApiConnectionFields({
                 disabled={busy}
                 onClick={() => setKeyVisible(v => !v)}
               >
-                <Icon name={keyVisible ? "eyeOff" : "eye"} size={15} />
+                <Icon name={keyVisible ? "eyeOff" : "eye"} size={16} />
               </ActionInputButton>
             }
           />
@@ -596,7 +596,7 @@ function ApiModelsSection({
             {isClaude ? form.draft.mappings.length : form.draft.models.length}
           </Badge>
         </div>
-        <Button variant="secondary" size="sm" leadingIcon={<Icon name="plus" size={14} />} disabled={busy} onClick={handleAddRow}>
+        <Button variant="secondary" size="md" leadingIcon={<Icon name="plus" size="1em" />} disabled={busy} onClick={handleAddRow}>
           手动添加
         </Button>
       </div>
@@ -706,7 +706,7 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
           onClick={() => void form.requestClose()}
           className="elves-focus-ring inline-flex items-center gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-1 text-[length:var(--control-font-size-sm,12px)] font-medium text-fg cursor-pointer hover:not-disabled:bg-hover disabled:opacity-45 disabled:cursor-not-allowed"
         >
-          <Icon name="chevronLeft" size={14} />
+          <Icon name="chevronLeft" size={16} />
           <span>会话实例</span>
         </button>
         <span aria-hidden="true">/</span>
@@ -725,7 +725,7 @@ export function InstanceApiSubpage(props: InstanceApiSubpageProps) {
           description={form.loadError}
           actions={
             <>
-              <Button variant="primary" size="sm" leadingIcon={<Icon name="refresh" size={13} />} onClick={() => void form.loadApiSettings()}>
+              <Button variant="primary" size="sm" leadingIcon={<Icon name="refresh" size="1em" />} onClick={() => void form.loadApiSettings()}>
                 重试
               </Button>
               <Button variant="secondary" size="sm" onClick={() => void form.requestClose()}>

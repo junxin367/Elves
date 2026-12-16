@@ -42,9 +42,9 @@ export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJ
   const entries = useMemo(() => buildEditorShortcutEntries(effectiveShortcut, { isMac }), [effectiveShortcut, isMac]);
 
   return (
-    <div data-testid="settings-section-shortcuts" className={cn("flex flex-col gap-6", className)}>
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">快捷键</h2>
+    <div data-testid="settings-section-shortcuts" className={cn("flex flex-col", className)}>
+      <header className="mb-9 flex flex-wrap items-center justify-between gap-2 max-[760px]:mb-8">
+        <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">快捷键</h2>
         <Button id="appearance-shortcuts-edit-send" variant="secondary" size="md" disabled={!onJumpToSendShortcut} onClick={() => onJumpToSendShortcut?.()}>
           修改发送快捷键
         </Button>

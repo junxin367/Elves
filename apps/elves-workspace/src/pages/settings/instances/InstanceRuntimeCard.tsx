@@ -444,8 +444,8 @@ function ArrowUpGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={13}
-      height={13}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -463,8 +463,8 @@ function DownloadGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
-      width={13}
-      height={13}
+      width="1em"
+      height="1em"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.6}
@@ -585,7 +585,15 @@ function RuntimeActionTag(props: {
   if (flags.isChecking || flags.isUpgrading || flags.isInstalling) {
     const busyText = flags.isChecking ? "检查中…" : flags.isInstalling ? "安装中…" : "升级中…";
     return (
-      <Button id="settings-general-version-action" variant="secondary" size="sm" disabled aria-busy="true" leadingIcon={<Spinner size={12} />}>
+      <Button
+        id="settings-general-version-action"
+        variant="secondary"
+        size="sm"
+        disabled
+        aria-busy="true"
+        leadingIcon={<Spinner size={12} />}
+        className="instance-version-tag instance-version-tag--busy"
+      >
         {busyText}
       </Button>
     );
@@ -604,7 +612,7 @@ function RuntimeActionTag(props: {
           variant="danger-soft"
           size="sm"
           disabled={!canWrite}
-          leadingIcon={<Icon name="refresh" size={13} />}
+          leadingIcon={<Icon name="refresh" size="1em" />}
           onClick={onInstall}
         >
           重试安装
@@ -615,12 +623,13 @@ function RuntimeActionTag(props: {
       return (
         <Button
           id="settings-general-version-action"
-          variant="accent"
+          variant="secondary"
           size="sm"
           aria-label={`安装 ${instanceLabel}`}
           disabled={!canWrite}
           leadingIcon={<DownloadGlyph />}
           onClick={onInstall}
+          className="instance-version-tag instance-version-tag--upgrade"
         >
           安装
         </Button>
@@ -664,7 +673,7 @@ function RuntimeActionTag(props: {
         variant="danger-soft"
         size="sm"
         disabled={!canWrite}
-        leadingIcon={<Icon name="refresh" size={13} />}
+        leadingIcon={<Icon name="refresh" size="1em" />}
         onClick={isCheckRetry ? onCheckUpdate : onUpgrade}
       >
         {isCheckRetry ? "重试检查" : "重试升级"}
@@ -676,12 +685,13 @@ function RuntimeActionTag(props: {
     return (
       <Button
         id="settings-general-version-action"
-        variant="accent"
+        variant="secondary"
         size="sm"
         aria-label={`升级至 ${targetVer}`}
         disabled={!canWrite}
         leadingIcon={<ArrowUpGlyph />}
         onClick={onUpgrade}
+        className="instance-version-tag instance-version-tag--upgrade"
       >
         升级 {targetVer}
       </Button>
@@ -689,7 +699,15 @@ function RuntimeActionTag(props: {
   }
   if (runtime.updateStrategy === "two-step") {
     return (
-      <Button id="settings-general-version-action" variant="secondary" size="sm" aria-label="检查当前实例的新版本" disabled={!canWrite} onClick={onCheckUpdate}>
+      <Button
+        id="settings-general-version-action"
+        variant="secondary"
+        size="sm"
+        aria-label="检查当前实例的新版本"
+        disabled={!canWrite}
+        onClick={onCheckUpdate}
+        className="instance-version-tag"
+      >
         检查更新
       </Button>
     );
@@ -702,6 +720,7 @@ function RuntimeActionTag(props: {
       aria-label="经官方 CLI 检查并升级当前实例"
       disabled={!canWrite}
       onClick={onUpgrade}
+      className="instance-version-tag"
     >
       检查并升级
     </Button>
@@ -851,7 +870,7 @@ export function InstanceRuntimeCard(props: InstanceRuntimeCardProps) {
                     title="复制程序路径"
                     onClick={() => void handleCopyPath()}
                   >
-                    <Icon name={copiedPath ? "check" : "copy"} size={14} className={copiedPath ? "text-success-text" : undefined} />
+                    <Icon name={copiedPath ? "check" : "copy"} size={16} className={copiedPath ? "text-success-text" : undefined} />
                   </Button>
                 </div>
               ) : (

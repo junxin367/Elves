@@ -389,28 +389,30 @@ export function GeneralSection({ bridge, fromLogin = false, focusSendShortcutTok
         : "当前处于只读模式，跨端共享设置已锁定。";
 
   return (
-    <div data-testid="settings-section-general" className={cn("flex flex-col gap-6", className)}>
-      <header className="flex flex-col gap-1">
-        <h2 className="m-0 text-[1.4rem] font-semibold leading-[1.3] text-fg">常规</h2>
+    <div data-testid="settings-section-general" className={cn("flex flex-col", className)}>
+      <header className={cn("flex flex-col", disabledReason ? "mb-3.5 max-[760px]:mb-2.5" : "mb-9 max-[760px]:mb-8")}>
+        <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">常规</h2>
         {disabledReason ? (
-          <p role="status" className="m-0 text-[length:var(--control-font-size-sm,12px)] leading-[1.45] text-muted">
+          <p role="status" className="mt-1 mb-0 text-[0.85714rem] leading-[1.5] text-fg-secondary">
             {disabledReason}
           </p>
         ) : null}
       </header>
 
-      <GeneralDisplayCard bridge={bridge} displayValues={displayValues} sharedWritable={sharedWritable} onSync={syncFromBridge} />
-      <GeneralSendCard
-        bridge={bridge}
-        sendValues={sendValues}
-        connected={connected}
-        sharedWritable={sharedWritable}
-        isMac={isMac}
-        sendSectionRef={sendSectionRef}
-        sendShortcutRef={sendShortcutRef}
-        onSync={syncFromBridge}
-      />
-      <PwaCacheBanner bridge={bridge} />
+      <div className="flex flex-col gap-[30px] max-[760px]:gap-6">
+        <GeneralDisplayCard bridge={bridge} displayValues={displayValues} sharedWritable={sharedWritable} onSync={syncFromBridge} />
+        <GeneralSendCard
+          bridge={bridge}
+          sendValues={sendValues}
+          connected={connected}
+          sharedWritable={sharedWritable}
+          isMac={isMac}
+          sendSectionRef={sendSectionRef}
+          sendShortcutRef={sendShortcutRef}
+          onSync={syncFromBridge}
+        />
+        <PwaCacheBanner bridge={bridge} />
+      </div>
     </div>
   );
 }

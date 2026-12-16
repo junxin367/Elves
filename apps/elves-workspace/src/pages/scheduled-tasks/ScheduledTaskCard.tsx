@@ -139,7 +139,7 @@ export function ScheduledTaskCard({
           />
 
           <Button variant="ghost" size="sm" iconOnly disabled={isRunning || readOnly} aria-label="编辑任务" title="编辑任务" onClick={() => onEdit(task)}>
-            <Icon name="edit" size={15} />
+            <Icon name="edit" size={16} />
           </Button>
 
           <Button
@@ -152,7 +152,7 @@ export function ScheduledTaskCard({
             className="text-danger hover:enabled:text-danger"
             onClick={() => onDelete(task)}
           >
-            <Icon name="trash" size={15} />
+            <Icon name="trash" size={16} />
           </Button>
         </div>
       </div>
