@@ -529,7 +529,7 @@ export function HooksSection(props: HooksSectionProps) {
       </RevalidatingContainer>
 
       <SettingsPageFooter
-        className="mt-4"
+        className="mt-3.5"
         status={footerStatus}
         statusTone="muted"
         reloading={showManualReloadSpinner}

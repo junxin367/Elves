@@ -242,13 +242,13 @@ export function BackgroundImageCard({ bridge, appearanceState, externalBusy = fa
         />
       </SettingsCard>
 
-      {/* 用户要求：背景错误提示置于卡片外固定预留槽，避免末行多余底边及报错时推动下方区域跳动。 */}
+      {/* 用户要求：背景错误提示置于卡片外固定预留槽（margin-top: 6px），避免末行多余底边及报错时推动下方区域跳动。 */}
       <p
         id="appearance-background-status"
         role={errorMessage ? "alert" : "status"}
         aria-live="polite"
         className={cn(
-          "m-0 min-h-[18px] px-0.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] break-words text-danger-text",
+          "-mt-1 mb-0 min-h-[18px] px-0.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] break-words text-danger-text",
           !errorMessage && "invisible",
         )}
       >

@@ -630,7 +630,8 @@ export function VirtualizedSidebarList({
                     onFocus={() => setFocusedKey(item.key)}
                     onClick={event => handleRowActivateClick(event, () => toggleSectionById(item.sectionId, !item.collapsed))}
                     onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
-                    className="elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2.5 py-1.5 text-left text-[length:var(--menu-description-font-size,11px)] font-medium text-muted hover:bg-[var(--sidebar-row-highlight,var(--hover))] hover:text-fg"
+                    // 对齐 6072e9be6 layout.css:204-205：分组头 36px 高、内边距 4px 8px 0 8px、11px 常规字重、8px 图文间距。
+                    className="elves-focus-ring flex min-h-[36px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 pt-1 pb-0 text-left text-[length:var(--menu-description-font-size,11px)] font-normal text-muted hover:text-muted"
                   >
                     {renderSectionRow ? (
                       renderSectionRow(item as FlattenedSidebarSectionRow, context)
@@ -645,7 +646,7 @@ export function VirtualizedSidebarList({
                 ) : (
                   <div
                     role="presentation"
-                    className="flex w-full select-none [-webkit-user-select:none] items-center justify-between gap-2 px-2.5 py-1.5 text-[length:var(--menu-description-font-size,11px)] font-medium text-muted"
+                    className="flex min-h-[36px] w-full select-none [-webkit-user-select:none] items-center justify-between gap-2 px-2 pt-1 pb-0 text-[length:var(--menu-description-font-size,11px)] font-normal text-muted"
                   >
                     {renderSectionRow ? renderSectionRow(item as FlattenedSidebarSectionRow, context) : <span className="truncate">{item.label}</span>}
                   </div>
@@ -682,7 +683,8 @@ export function VirtualizedSidebarList({
                   onClick={event => handleRowActivateClick(event, () => onToggleProject?.(item.projectId, !item.collapsed, item))}
                   onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                   className={cn(
-                    "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-2 text-left text-[length:var(--control-font-size-md,13px)] font-normal text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                    // 对齐 6072e9be6 layout.css:267：项目行固定 32px 高、内边距左右 8px、12px/20px 常规字重。
+                    "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent px-2 py-0 text-left text-[length:var(--control-font-size-sm,12px)] font-normal leading-[20px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
                     isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                   )}
                 >
@@ -715,7 +717,8 @@ export function VirtualizedSidebarList({
               data-pinned-section={item.isPinnedSection ? "true" : "false"}
               data-selected={isSelected ? "true" : "false"}
               ref={virtualizer.measureElement}
-              className="absolute top-0 left-0 w-full"
+              // 对齐 6072e9be6 layout.css:220,269：置顶会话行上下保留 1px 间距（总 34px、高亮胶囊 32px），项目子会话行零间距紧排（32px）。
+              className={cn("absolute top-0 left-0 w-full", item.isPinnedSection && "py-[1px]")}
               style={{ transform: `translateY(${virtualRow.start}px)` }}
             >
               <div
@@ -728,9 +731,9 @@ export function VirtualizedSidebarList({
                 onClick={event => handleRowActivateClick(event, () => onSelectThread?.(item.thread, item))}
                 onKeyDown={event => handleRowKeyDown(event, virtualRow.index, item)}
                 className={cn(
-                  // 用户要求选中会话时标题不额外加粗，字号统一使用 --control-font-size-md（对齐旧基线 layout.css:234）。
-                  "elves-focus-ring flex w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-1.5 pr-2.5 text-left text-[length:var(--control-font-size-md,13px)] leading-[1.45] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
-                  item.depth === 1 ? "pl-7" : "pl-2.5",
+                  // 用户要求选中会话时标题不额外加粗，字号统一使用 --control-font-size-md；对齐旧基线 layout.css:234,270（32px 行高、line-height 24px、子会话左缩进 32px，右侧 34px/42px 操作槽贴齐行尾）。
+                  "elves-focus-ring flex h-[32px] min-h-[32px] w-full cursor-pointer select-none [-webkit-user-select:none] items-center justify-between gap-2 rounded-[var(--radius-control,8px)] border-0 bg-transparent py-0 pr-0 text-left text-[length:var(--control-font-size-md,13px)] leading-[24px] text-fg hover:bg-[var(--sidebar-row-highlight,var(--hover))]",
+                  item.depth === 1 ? "pl-[32px]" : "pl-[8px]",
                   isSelected && "bg-[var(--sidebar-row-highlight,var(--hover))]",
                 )}
               >

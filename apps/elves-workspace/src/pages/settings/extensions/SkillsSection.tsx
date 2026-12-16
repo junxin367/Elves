@@ -99,14 +99,14 @@ function buildSkillsShellConfig(onAfterMutation: () => void): ExtensionMatrixShe
       <>
         {!isMobile && skill.name && skill.name !== skill.id ? (
           <Tooltip delay={350} content={<RichTooltipContent title="Skill 目录标识" mono={skill.id} />}>
-            <Badge variant="neutral" size="sm" className="max-w-[140px] truncate font-mono">
+            <Badge variant="neutral" size="sm" className="h-[18px] max-w-[140px] shrink-0 truncate rounded-[5px] px-[5px] font-mono leading-[16px]">
               {skill.id}
             </Badge>
           </Tooltip>
         ) : null}
         {(skill.fileCount || 1) > 1 ? (
           isMobile ? (
-            <Badge variant="neutral" size="sm">
+            <Badge variant="neutral" size="sm" className="h-[18px] shrink-0 rounded-[5px] px-[5px] pb-[1px] leading-[16px]">
               {skill.fileCount} 文件
             </Badge>
           ) : (
@@ -119,7 +119,7 @@ function buildSkillsShellConfig(onAfterMutation: () => void): ExtensionMatrixShe
                 />
               }
             >
-              <Badge variant="neutral" size="sm">
+              <Badge variant="neutral" size="sm" className="h-[18px] shrink-0 rounded-[5px] px-[5px] pb-[1px] leading-[16px]">
                 {skill.fileCount} 文件
               </Badge>
             </Tooltip>
@@ -130,7 +130,9 @@ function buildSkillsShellConfig(onAfterMutation: () => void): ExtensionMatrixShe
     renderRowSubline: (skill, { isMobile }) => {
       if (!skill.description) return null;
       const line = (
-        <div className="mt-0.5 truncate text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-text">{skill.description}</div>
+        <div className="mt-[3px] truncate pl-[14px] text-[length:var(--control-font-size-sm,12px)] [line-height:normal] text-muted select-text">
+          {skill.description}
+        </div>
       );
       return isMobile ? (
         line

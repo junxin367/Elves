@@ -126,8 +126,9 @@ function SettingsOuterHeader({
     );
   }
   if (currentPage === "permissions") {
+    // 对齐 6072e9be6 dialog.js:636 & features.css:1180,1529：权限页标题下方保留 36px（手机 32px）标题间距槽，再接内容区说明与卡片。
     return (
-      <header className="flex flex-col">
+      <header className="mb-9 flex flex-col max-[760px]:mb-8">
         <h2 className={panelTitleClass}>权限</h2>
       </header>
     );

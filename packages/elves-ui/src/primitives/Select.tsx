@@ -792,10 +792,12 @@ export function Select<T extends string = string>({
           renderValue(selectedOption)
         ) : (
           <>
-            {/* 用户要求所有会话实例的已选项也显示品牌图标；其他 Select 沿用原排版，自定义渲染保留既有箭头约定。 */}
-            <span className="flex min-w-0 flex-1 items-center gap-[var(--ui-control-gap-tight,6px)]">
+            {/* 用户要求所有会话实例的已选项也显示品牌图标；对齐 6072e9be6 features.css:1299,1301,1608：图标 1.15em、图文间距 8px。 */}
+            <span className="flex min-w-0 flex-1 items-center gap-[var(--ui-select-gap,8px)]">
               {selectedOption?.icon ? (
-                <span className="inline-flex h-[1em] w-[1em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">{selectedOption.icon}</span>
+                <span className="inline-flex h-[1.15em] w-[1.15em] shrink-0 items-center justify-center [&>svg]:h-full [&>svg]:w-full">
+                  {selectedOption.icon}
+                </span>
               ) : null}
               <span className={cn("min-w-0 flex-1 truncate", isEmpty && "text-muted")}>{displayLabel}</span>
             </span>

@@ -54,7 +54,7 @@ export function ConversationDefaultEmptyState({
 }) {
   if (historyError) {
     return (
-      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
+      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
         <div role="alert" data-role="conversation-history-error" className="mx-auto flex max-w-[440px] flex-col items-center gap-2.5 text-center">
           <Icon name="errorCircle" size={28} className="text-danger-text" aria-hidden="true" />
           <p className="m-0 text-[length:var(--font-size,14px)] leading-[1.6] text-fg-secondary select-text">{historyError}</p>
@@ -70,7 +70,7 @@ export function ConversationDefaultEmptyState({
 
   if (pane.paneKind === "subagent") {
     return (
-      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
+      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
         <div className="empty-conversation px-4 text-center text-[length:var(--font-size,14px)] text-muted">子智能体暂无输出记录。</div>
       </StateStage>
     );
@@ -78,7 +78,7 @@ export function ConversationDefaultEmptyState({
 
   if (pane.threadId && !creating) {
     return (
-      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
+      <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
         <div className="empty-conversation px-4 text-center text-[length:var(--font-size,14px)] text-muted">此会话暂无消息。</div>
       </StateStage>
     );
@@ -104,11 +104,12 @@ export function ConversationDefaultEmptyState({
           };
 
   return (
-    <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center px-4">
+    <StateStage data-role="ui-state-stage" className="h-full min-h-[220px] items-center">
+      {/* 对齐 6072e9be6 conversation.css:14,473-474：保留浏览器默认 h1/p 垂直间距与 normal 行高，并随外层 --content-padding-start/end 居中。 */}
       <div className="welcome mx-auto max-w-[520px] text-center text-muted">
-        <h1 className="m-0 mb-2 text-[2rem] max-[760px]:text-[1.71429rem] leading-[1.25] font-medium text-fg">{copy.title}</h1>
-        <p className="m-0 mb-1.5 text-[length:var(--font-size,14px)] leading-[1.6] text-muted">{copy.lead}</p>
-        <small className="block text-[0.85714rem] leading-[1.5] text-muted">{copy.note}</small>
+        <h1 className="mt-0 mb-[0.67em] text-[2rem] max-[760px]:text-[1.71429rem] [line-height:normal] font-medium text-fg">{copy.title}</h1>
+        <p className="my-[1em] text-[length:var(--font-size,14px)] [line-height:normal] text-muted">{copy.lead}</p>
+        <small className="inline text-[0.85714rem] [line-height:normal] text-muted">{copy.note}</small>
       </div>
     </StateStage>
   );
@@ -425,7 +426,7 @@ export function PreservedReceiptsFooter({
 }) {
   if (preservedReceipts.length === 0) return null;
   return (
-    <div data-role="unknown-receipts-banner" className="mx-auto flex w-full max-w-[var(--conversation-width,950px)] flex-col gap-1.5 px-4 py-2">
+    <div data-role="unknown-receipts-banner" className="flex w-full flex-col gap-1.5 py-2">
       {preservedReceipts.map(receipt => (
         <div
           key={receipt.clientReceiptId || receipt.id}

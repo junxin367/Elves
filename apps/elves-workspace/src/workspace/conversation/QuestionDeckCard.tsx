@@ -104,6 +104,22 @@ function useQuestionSwipeNavigation({
   return { handleTouchStart, handleTouchEnd, handleClickCapture };
 }
 
+function buildInitialQuestionStepState(questionRequest: QuestionRequestItem): QuestionStepState {
+  const base = createQuestionStepState(questionRequest.questions.length);
+  // 对齐 6072e9be6 approvals.js:100：Codex 异步提问（remote/requestUserInputAsync）默认对每道单选预设题预选首项，
+  // 使首屏第 1 题高亮首项且其余已预选题目在顶部进度条呈现已答绿色态。
+  if (questionRequest.isAsync !== true) return base;
+  const answers: Record<string, readonly string[]> = {};
+  for (const field of questionRequest.questions) {
+    if (field.multiSelect || !field.options || field.options.length === 0) continue;
+    const firstEnabled = field.options.find(opt => !opt.disabled) ?? field.options[0];
+    if (!firstEnabled) continue;
+    const optionValue = firstEnabled.id || firstEnabled.label;
+    if (optionValue) answers[field.id] = [optionValue];
+  }
+  return Object.keys(answers).length > 0 ? { ...base, answers } : base;
+}
+
 /**
  * 三段式问答卡片（OPT-023）：
  * 用户要求（2026-12-07 / OPT-023，approval-deck-render.js:24,662）：
@@ -130,15 +146,15 @@ export function QuestionDeckCard({
   readOnly,
   reducedMotion,
 }: QuestionDeckCardProps) {
-  const [stepState, setStepState] = useState<QuestionStepState>(() => createQuestionStepState(questionRequest.questions.length));
+  const [stepState, setStepState] = useState<QuestionStepState>(() => buildInitialQuestionStepState(questionRequest));
   const [customExpandedIds, setCustomExpandedIds] = useState<Readonly<Record<string, boolean>>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const customInputRef = useRef<HTMLTextAreaElement | HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setStepState(createQuestionStepState(questionRequest.questions.length));
+    setStepState(buildInitialQuestionStepState(questionRequest));
     setCustomExpandedIds({});
-  }, [questionRequest.id, questionRequest.questions.length]);
+  }, [questionRequest.id, questionRequest.isAsync, questionRequest.questions.length]);
 
   const answeredCount = useMemo(
     () => questionRequest.questions.filter(q => isQuestionAnswered(q, stepState.answers, stepState.customInputs)).length,
@@ -277,6 +293,7 @@ export function QuestionDeckCard({
         <QuestionFieldSection
           currentField={currentField}
           introText={introText}
+          hideHeaderTag={questionRequest.isAsync === true}
           isMobile={isMobile}
           locked={locked}
           hasPresetOptions={hasPresetOptions}

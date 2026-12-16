@@ -57,7 +57,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   const { item, pane, pausedForApproval } = props;
   if (item.role === "activity") {
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
+      <div className="w-full py-1.5">
         <ActivityGroup
           groupId={item.activityGroupId || item.id}
           steps={item.activitySteps ?? []}
@@ -76,21 +76,21 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   }
   if (item.role === "tool" && item.toolCall) {
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
+      <div className="w-full py-1.5">
         <ToolCallDetailCard itemId={item.id} toolCall={item.toolCall} onHydrateToolOutput={props.onHydrateToolOutput} />
       </div>
     );
   }
   if ((item.role === "edited_files" || item.kind === "editedFilesSummary") && (item.editedFiles?.length ?? 0) > 0) {
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
+      <div className="w-full py-1.5">
         <EditedFilesSummaryCard files={item.editedFiles!} incomplete={item.editedFilesIncomplete === true} onOpenDiff={props.onOpenDiff} />
       </div>
     );
   }
   if (item.role === "subagent" && item.subagent) {
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
+      <div className="w-full py-1.5">
         <SubagentCard subagent={item.subagent} canOpenInSidePanel={pane.paneKind === "main"} onOpenSubagent={props.onOpenSubagent} />
       </div>
     );
@@ -98,13 +98,13 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
   if (item.role === "compaction") {
     if (item.eventPayload) {
       return (
-        <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1">
+        <div className="w-full py-1">
           <TranscriptEventLine id={item.id} event={item.eventPayload} />
         </div>
       );
     }
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1">
+      <div className="w-full py-1">
         <CompactionDivider label={item.compactionLabel || "已压缩上下文"} detail={item.compactionDetail || item.text || undefined} />
       </div>
     );
@@ -113,13 +113,13 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     // 用户要求（history-view.js:754,776,904）：压缩记录、目标已完成事件行（方案 A 置于附属卡片之后）与中断“已停止”紧凑时间线行统一经 TranscriptEventLine 渲染
     if (item.eventPayload) {
       return (
-        <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1">
+        <div className="w-full py-1">
           <TranscriptEventLine id={item.id} event={item.eventPayload} />
         </div>
       );
     }
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1">
+      <div className="w-full py-1">
         <TranscriptEventLine id={item.id} label={item.text || "系统提示"} enableTooltip={false} />
       </div>
     );
@@ -128,7 +128,7 @@ export function renderSpecialRoleRow(props: MessageRowProps): ReactNode | null {
     // 用户要求（history-view.js:797）：报错独立成行展示，位于最终回复之后的 error 项随尾部时间线留在回复正下方独占一行，不并入前置折叠活动。
     const errorInput = item.errorPayload ?? item.errorMessage ?? item.text ?? "执行出错";
     return (
-      <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-1.5">
+      <div className="w-full py-1.5">
         <TurnErrorNotice
           error={errorInput}
           backend={pane.backend}

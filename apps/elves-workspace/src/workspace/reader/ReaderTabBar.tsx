@@ -535,7 +535,7 @@ export function ReaderTabBar({
           aria-label="隐藏标签页"
           title="隐藏标签页"
           onClick={onHidePanel}
-          className="workspace-reader-toggle elves-focus-ring ms-auto mb-[3px] inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
+          className="workspace-reader-toggle elves-focus-ring ms-auto inline-grid h-8 w-8 shrink-0 cursor-pointer place-items-center rounded-[8px] border-0 bg-transparent p-0 text-fg-secondary transition-colors hover:bg-hover hover:text-fg"
         >
           <Icon name="readerToggleExpanded" size={18} />
         </button>

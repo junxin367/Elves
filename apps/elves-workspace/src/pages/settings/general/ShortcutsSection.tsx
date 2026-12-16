@@ -59,7 +59,7 @@ export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJ
                 stackOnNarrow={false}
                 className="border-b-0"
                 control={
-                  <kbd className="inline-flex items-center rounded-[6px] border border-line bg-side px-2 py-[3px] font-sans text-[length:var(--control-font-size-sm,12px)] leading-[1.35] whitespace-nowrap text-fg select-none">
+                  <kbd className="inline-flex items-center rounded-[6px] border border-line bg-side px-2 py-[3px] font-sans text-[0.85714rem] leading-[1.4] whitespace-nowrap text-fg select-none">
                     {entry.keys}
                   </kbd>
                 }
@@ -67,11 +67,10 @@ export function ShortcutsSection({ bridge, sendShortcut: controlledShortcut, onJ
             </div>
           ))}
         </SettingsCard>
-
-        <p className="m-0 px-0.5 text-[length:var(--control-font-size-sm,12px)] leading-[1.5] text-muted">
-          编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。
-        </p>
       </SettingsSection>
+
+      {/* 对齐 6072e9be6 features.css:1094,1185：快捷键卡片下方说明提示与卡片保持 24px 间距、1.6 行高 */}
+      <p className="mt-6 mb-0 px-0.5 text-[0.85714rem] leading-[1.6] text-muted">编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。</p>
     </div>
   );
 }

@@ -753,15 +753,16 @@ function SidebarToolbar({
   }, [searchClosing, searchControlRef]);
 
   return (
-    /* 对齐旧基线 layout.css:173-195 与 shell.js:159-160：顶栏无多余底部边框线，右侧仅保留实例筛选/视图切换/搜索 3 个图标按钮。 */
-    <div className="flex shrink-0 flex-col gap-1.5 px-2.5 pt-2 pb-1" data-slot="sidebar-header-block">
-      <div className="sidebar-header flex h-8 items-center justify-between gap-1">
-        <div className="flex min-w-0 items-center gap-2" data-slot="sidebar-brand">
+    /* 对齐旧基线 layout.css:170-203 与 shell.js:157-160：由父级 .sidebar 提供 16px 12px 外边距；
+       顶栏 .sidebar-header 内边距 0 8px 16px（高 48px）、品牌 7px 间距 24px 行高、右侧 3 个按钮固定 28×32px 零间距，下方紧接 36px 恒高新建会话/搜索槽。 */
+    <div className="flex shrink-0 flex-col" data-slot="sidebar-header-block">
+      <div className="sidebar-header flex items-center justify-between gap-2 px-2 pb-4">
+        <div className="sidebar-brand flex min-w-0 items-center gap-[7px]" data-slot="sidebar-brand">
           <img src={PRODUCT_LOGO_SRC} alt="Elves" width={24} height={24} className="block size-6 shrink-0 object-contain" />
-          <span className="truncate text-[1.14286rem] font-semibold tracking-[-0.01em] text-fg">Elves</span>
+          <span className="truncate text-[1.14286rem] font-semibold leading-[24px] text-fg">Elves</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0" data-slot="sidebar-header-actions">
+        <div className="sidebar-header-actions flex shrink-0 items-center gap-0" data-slot="sidebar-header-actions">
           {hasInstances ? (
             <PopoverMenu
               open={instanceMenuOpen}
@@ -782,7 +783,7 @@ function SidebarToolbar({
                   title={instanceSummary.label}
                   data-sidebar-instance-filter="true"
                   data-backend={instanceSummary.iconBackend}
-                  className={cn("relative size-7 border-0 p-0 hover:bg-hover hover:text-fg", instanceSummary.isAll ? "text-muted" : "text-fg")}
+                  className={cn("relative h-8 min-h-8 w-7 min-w-7 border-0 p-0 hover:bg-hover hover:text-fg", instanceSummary.isAll ? "text-muted" : "text-fg")}
                 >
                   <InstanceBackendIcon backend={instanceSummary.iconBackend} size={16} />
                   {instanceSummary.selectedCount > 1 ? (
@@ -810,7 +811,7 @@ function SidebarToolbar({
               data-sidebar-view-toggle="true"
               data-mode={viewMode}
               onClick={onToggleViewMode}
-              className="size-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg"
+              className="h-8 min-h-8 w-7 min-w-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg"
             >
               {viewMode === "projects" ? <RecentViewIcon size={16} /> : <FolderClosedIcon size={16} />}
             </Button>
@@ -826,7 +827,7 @@ function SidebarToolbar({
               aria-pressed={searchOpen}
               data-sidebar-search-toggle="true"
               onClick={onToggleSearch}
-              className={cn("size-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg", searchOpen && "bg-hover text-accent-text")}
+              className={cn("h-8 min-h-8 w-7 min-w-7 border-0 p-0 text-muted hover:bg-hover hover:text-fg", searchOpen && "bg-hover text-accent-text")}
             >
               <Icon name="search" size={16} />
             </Button>
@@ -881,10 +882,10 @@ function SidebarToolbar({
             data-sidebar-new-session="true"
             disabled={!canCreateNewSession || !onNewSession}
             onClick={() => onNewSession?.()}
-            leadingIcon={<Icon name="plus" size={14} />}
-            className="h-9 w-full justify-start border-0 px-2 font-medium text-fg hover:bg-hover"
+            // 对齐 6072e9be6 shell.js:157 与 layout.css:203：使用全角「＋ 新建会话」、13px（--control-font-size-md）字号与 0 8px 内边距。
+            className="new-chat h-9 min-h-[36px] w-full justify-start border-0 px-2 text-[length:var(--control-font-size-md,13px)] font-medium text-fg hover:bg-hover"
           >
-            新建会话
+            ＋ 新建会话
           </Button>
         ) : null}
       </div>
@@ -1836,9 +1837,17 @@ export function WorkspaceSidebar({
             <span className="min-w-0 flex-1 truncate">{titleText}</span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {/* 非空闲状态（运行中/待审批/待输入/外部占用/后台/定时等）在 hover 时始终保持可见不隐藏 */}
-            <SidebarRowBadges status={status} badges={badges} />
+          {/* 对齐旧基线 layout.css:220-224,291-292,321-325：状态图标与「…」按钮叠放于最右侧 34px（手机 42px）同一槽位；
+              PC 悬停时隐藏状态图标并显现「…」，手机/触屏隐藏会话行「…」按钮（保留占位与长按菜单）。 */}
+          <div className="grid h-8 w-[34px] shrink-0 place-items-center max-[760px]:w-[42px] [&>*]:col-start-1 [&>*]:row-start-1">
+            <span
+              className={cn(
+                "pointer-events-none inline-flex items-center justify-center transition-opacity duration-150",
+                !rowMenuDisabled && !showRowMenuAlways && "group-hover/thread:opacity-0",
+              )}
+            >
+              <SidebarRowBadges status={status} badges={badges} />
+            </span>
             <button
               type="button"
               data-row-menu-button="true"
@@ -1852,8 +1861,10 @@ export function WorkspaceSidebar({
                 openMenuAt({ x: Math.round(rect.right), y: Math.round(rect.bottom) });
               }}
               className={cn(
-                "elves-focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-45",
-                showRowMenuAlways ? "opacity-100" : "opacity-0 group-hover/thread:opacity-100 max-[760px]:opacity-100 [@media(hover:none)]:opacity-100",
+                "elves-focus-ring inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-[var(--radius-control,8px)] border-0 bg-transparent p-0 text-muted transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-0",
+                showRowMenuAlways
+                  ? "invisible pointer-events-none"
+                  : "opacity-0 group-hover/thread:opacity-100 max-[760px]:invisible max-[760px]:pointer-events-none [@media(hover:none)]:invisible [@media(hover:none)]:pointer-events-none",
               )}
             >
               {/* 对齐 6072e9be6 shared-ui.css:352：侧栏会话行「…」操作按钮图标保持 16px。 */}
@@ -1918,7 +1929,9 @@ export function WorkspaceSidebar({
     if (!panel || !content) return;
     const measure = () => {
       if (panel.offsetWidth <= 0) return;
-      const measured = Math.max(0, content.offsetWidth - content.clientWidth);
+      // 真实纵向滚动容器为内部虚拟列表或最近视图列表（缺省回退 #sidebar-content 自身），实测其真实滚动条占位宽度。
+      const scroller = content.querySelector<HTMLElement>('[data-engine="virtual-sidebar"], [data-sidebar-view="recent"]') ?? content;
+      const measured = Math.max(0, scroller.offsetWidth - scroller.clientWidth);
       if (measured !== lastScrollbarWidthRef.current || !panel.style.getPropertyValue("--sidebar-scrollbar-width")) {
         lastScrollbarWidthRef.current = measured;
         panel.style.setProperty("--sidebar-scrollbar-width", `${measured}px`);
@@ -1928,10 +1941,12 @@ export function WorkspaceSidebar({
     if (typeof ResizeObserver === "function") {
       const ro = new ResizeObserver(measure);
       ro.observe(content);
+      const scroller = content.querySelector<HTMLElement>('[data-engine="virtual-sidebar"], [data-sidebar-view="recent"]');
+      if (scroller && scroller !== content) ro.observe(scroller);
       return () => ro.disconnect();
     }
     return undefined;
-  }, [sidebarVisible, effectiveViewMode]);
+  }, [sidebarVisible, effectiveViewMode, loading, error]);
 
   return (
     <aside
@@ -1971,14 +1986,20 @@ export function WorkspaceSidebar({
           : undefined
       }
       className={cn(
-        "sidebar flex h-full min-h-0 flex-col bg-side text-fg select-none [-webkit-user-select:none]",
-        showMobileBottomNav && "pb-0",
-        isLeftPushManaged ? "shrink-0 border-r border-line" : "w-full",
+        // 对齐 6072e9be6 layout.css:163,305：侧栏统一保留右侧 1px 分隔线，外边距由内部锁定宽容器承载；移动端底栏启用时底部内边距归零由底栏独占。
+        "sidebar flex h-full min-h-0 flex-col border-r border-line bg-side text-fg select-none [-webkit-user-select:none]",
+        isLeftPushManaged ? "shrink-0" : "w-full",
         isLeftPushManaged && !isLeftPushVisible && "pointer-events-none overflow-hidden border-r-0",
         className,
       )}
     >
-      <div style={isLeftPushManaged ? { width: `${leftLockedInnerWidth}px` } : undefined} className="flex h-full min-h-0 w-full flex-1 flex-col">
+      <div
+        style={isLeftPushManaged ? { width: `${leftLockedInnerWidth - 1}px` } : undefined}
+        className={cn(
+          "flex h-full min-h-0 w-full flex-1 flex-col pt-[calc(16px+var(--safe-area-top,0px))] pr-[12px] pl-[calc(12px+var(--safe-area-left,0px))]",
+          showMobileBottomNav ? "pb-0" : "pb-[12px]",
+        )}
+      >
         <SidebarToolbar
           viewMode={effectiveViewMode}
           searchOpen={searchOpen}
@@ -2017,7 +2038,8 @@ export function WorkspaceSidebar({
           onNewSession={onNewSession}
         />
 
-        <div ref={sidebarContentRef} id="sidebar-content" className="sidebar-content flex min-h-0 flex-1 flex-col overflow-x-hidden">
+        {/* 对齐 6072e9be6 layout.css:169：通过 -mr-[12px] 将滚动容器延伸至侧栏右缘，配合内部 [scrollbar-gutter:stable] 与 --sidebar-scrollbar-width 让滚动条落入右侧 12px 边距槽。 */}
+        <div ref={sidebarContentRef} id="sidebar-content" className="sidebar-content -mr-[12px] flex min-h-0 flex-1 flex-col overflow-x-hidden">
           {loading && !hasRawData ? (
             <SidebarSkeletonList />
           ) : error && !hasRawData ? (
@@ -2111,7 +2133,7 @@ export function WorkspaceSidebar({
                     renderProjectRow={renderProjectRow}
                     renderThreadRow={renderThreadRow}
                     emptyState={emptyStateNode}
-                    className="px-1.5 py-1.5"
+                    className="[scrollbar-gutter:stable] pr-[max(0px,calc(12px-var(--sidebar-scrollbar-width,0px)))]"
                   />
                   {Boolean(effectiveNextCursor || effectiveHasMore) && onLoadMore ? (
                     <div className="flex shrink-0 justify-center border-t border-line/60 py-1.5">

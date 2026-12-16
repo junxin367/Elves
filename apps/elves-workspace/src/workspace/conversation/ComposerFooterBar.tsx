@@ -43,9 +43,9 @@ export interface ContextUsageRingButtonProps {
 const CONTEXT_RING_HOVER_DELAY_MS = 300;
 
 /**
- * 上下文占用圆环与单行气泡（C-13 + S4，对齐 features/composer/metrics.js:1082,1114 与 conversation.css:234-235,275-279）：
- * - 按钮固定 28×28px（触屏 32×36px），仅渲染 18px `.context-usage-ring`（conic-gradient 已达 2px / 未达 1px）与环内 6.5px 数字；
- * - 无上下文用量数据时直接返回 null，绝不在空态画多余空心灰圆环；
+ * 上下文占用圆环与单行气泡（C-13，对齐 6072e9be6 features/composer/metrics.js:954-967,1025-1064 与 conversation.css:231-235,275-279）：
+ * - 按钮固定 28×28px（触屏 32×36px），常驻渲染 18px `.context-usage-ring`（conic-gradient 已达 2px / 未达 1px），
+ *   无数据时显示「—」并保持工具栏右侧提示词优化图标坐标稳定，有数据时显示 `${usage.percent}%`；
  * - 用户要求与 Codex 一致，气泡只显示单行正文色（text-fg）用量、百分比和容量；hover 至少延迟 300ms 显示，点击可固定/收起。
  */
 export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, className }: ContextUsageRingButtonProps) {
@@ -72,15 +72,17 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
   const rawLastTokens = resolvedInput?.last?.totalTokens;
   const hasKnownLastTokens = typeof rawLastTokens === "number" && Number.isFinite(rawLastTokens) && rawLastTokens >= 0;
 
-  // S4 / C-13：空态无任何上下文用量数据时隐藏，不绘制多余的空心灰圆环
-  if (!usage && !hasKnownLastTokens) return null;
-
+  // 对齐 6072e9be6 metrics.js:966,1035：无数据时仍保留 28×28px 占位并渲染「—」空环，保证左侧提示词优化按钮位置与旧基线完全对齐。
   const singleLineText = usage
     ? `${formatTokenCount(usage.used)} / ${usage.percent}%，${formatTokenCount(usage.total)}`
-    : `${formatTokenCount(rawLastTokens!)} Token，容量尚未提供`;
+    : hasKnownLastTokens
+      ? `${formatTokenCount(rawLastTokens!)} Token，容量尚未提供`
+      : "上下文信息尚未提供";
   const ariaLabel = usage
-    ? `上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token（${usage.percent}%）`
-    : `上次请求占用 ${formatExactTokenCount(rawLastTokens!)} Token；容量未知`;
+    ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(usage.used)} / ${formatExactTokenCount(usage.total)} Token。`
+    : hasKnownLastTokens
+      ? `${singleLineText}。上次请求占用 ${formatExactTokenCount(rawLastTokens!)} Token；容量未知。`
+      : "上下文信息尚未提供。暂无上下文用量数据。";
 
   const percent = usage ? Math.max(0, Math.min(100, Number(usage.percent))) : 0;
   const ringStyle: CSSProperties = {
@@ -129,7 +131,7 @@ export function ContextUsageRingButton({ contextWindowInfo, tokenUsage, classNam
             )}
           >
             <span aria-hidden="true" data-role="context-usage-ring-graphic" className="context-usage-ring" style={ringStyle}>
-              {usage ? Math.round(percent) : "—"}
+              {usage ? `${usage.percent}%` : "—"}
             </span>
           </button>
         }
@@ -224,7 +226,7 @@ export function ComposerMetricsStrip({
             type="button"
             data-role="composer-metrics-trigger"
             aria-label={summaryAria}
-            className="composer-metrics elves-focus-ring pointer-events-auto inline-flex h-[20px] min-w-0 cursor-pointer items-center gap-[10px] max-[760px]:gap-[7px] overflow-hidden border-0 bg-transparent pl-0.5 pr-0 text-[length:calc(var(--font-size,14px)*0.785714)] leading-[20px] tabular-nums whitespace-nowrap text-fg select-none"
+            className="composer-metrics elves-focus-ring pointer-events-auto inline-flex h-[20px] min-w-0 cursor-pointer items-center gap-[10px] max-[760px]:gap-[7px] overflow-hidden border-0 bg-transparent py-0 pl-0.5 pr-0 text-[length:calc(var(--font-size,14px)*0.785714)] leading-[20px] tabular-nums whitespace-nowrap text-fg select-none"
           >
             {barParts.map(part => (
               <span key={part} className="composer-metric-group shrink-0 whitespace-pre">

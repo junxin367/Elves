@@ -153,11 +153,12 @@ export function ColorOverrideList({ bridge, appearanceState, onAppearanceUpdated
       <SettingRow
         title="主题"
         control={
+          /* 对齐 6072e9be6 features.css:1620：主题预设 Select 固定 140px 档位 */
           <Select
             id="appearance-preset"
             ariaLabel="主题"
             size="md"
-            width={160}
+            width={140}
             options={themeOptions}
             value={appearanceState.themePreset}
             onValueChange={handlePresetChange}
@@ -180,6 +181,7 @@ export function ColorOverrideList({ bridge, appearanceState, onAppearanceUpdated
         title="对比度"
         control={
           <div className="inline-flex items-center gap-2.5">
+            {/* 对齐 6072e9be6 features.css:396,402：对比度滑块宽 160px、高 32px，右侧数值槽最小 4.5ch */}
             <input
               id="appearance-contrast"
               type="range"
@@ -190,13 +192,13 @@ export function ColorOverrideList({ bridge, appearanceState, onAppearanceUpdated
               aria-label="外观对比度"
               aria-valuetext={`${currentContrast}%`}
               onChange={event => handleContrastChange(event.target.value)}
-              className="h-1.5 w-32 cursor-pointer accent-accent-solid"
+              className="h-8 w-[160px] max-w-full min-w-[48px] cursor-pointer accent-accent-solid"
             />
             <output
               id="appearance-contrast-value"
               htmlFor="appearance-contrast"
               aria-hidden="true"
-              className="min-w-[38px] text-right font-mono text-[length:var(--control-font-size-sm,12px)] text-fg-secondary tabular-nums"
+              className="min-w-[4.5ch] text-right font-mono text-[0.85714rem] text-fg-secondary tabular-nums"
             >
               {currentContrast}%
             </output>

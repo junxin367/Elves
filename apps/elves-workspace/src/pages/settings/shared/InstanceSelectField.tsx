@@ -14,7 +14,7 @@ export interface InstanceBrandIconProps {
  * 实例品牌图标（复用工作区 ShellIcons 官方路径，遵循 1em/指定尺寸且 0 边距）：
  * 用户要求保留现有 Codex 结形、Claude 橙色星芒（#D97757），实例选择器和页标题均直接复用统一图标。
  */
-export function InstanceBrandIcon({ backend, size = 14, className }: InstanceBrandIconProps) {
+export function InstanceBrandIcon({ backend, size = 15, className }: InstanceBrandIconProps) {
   const normalized = String(backend || "").toLowerCase();
   return <InstanceBackendIcon backend={normalized} size={size} className={cn(normalized === "claude" && "text-[#D97757]", className)} />;
 }
@@ -122,7 +122,7 @@ export function InstanceSelectField({
         label: displayName,
         description,
         disabled: itemDisabled,
-        icon: <InstanceBrandIcon backend={item.backend} size={14} />,
+        icon: <InstanceBrandIcon backend={item.backend} size={15} />,
       };
     });
 
@@ -184,7 +184,7 @@ export function InstanceSelectField({
     return (
       <div className={cn("flex flex-wrap items-end gap-3", className)}>
         <div className="flex w-[200px] shrink-0 flex-col gap-1.5 max-[760px]:w-full">
-          {label ? <span className="text-[0.85714rem] font-normal leading-[1.4] text-fg-secondary">{label}</span> : null}
+          {label ? <span className="text-[0.85714rem] font-normal leading-[1.5] text-fg">{label}</span> : null}
           {selectNode}
         </div>
         {pathText ? (

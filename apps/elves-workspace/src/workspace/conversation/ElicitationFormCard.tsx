@@ -84,15 +84,13 @@ export function QuestionOptionLabelContent({ label, description = "" }: { readon
   ) : null;
 
   return (
-    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-      <span className="inline-flex flex-wrap items-center font-medium">
+    <span className="question-option-copy flex min-w-0 flex-1 flex-col gap-[2px] leading-[1.45]">
+      <span className="question-option-label inline-flex flex-wrap items-center text-[0.89286rem] font-medium leading-[1.42] text-fg">
         {display.recommendedPosition === "prefix" ? badge : null}
         <span className="question-option-label-text break-words">{display.label}</span>
         {display.recommendedPosition === "suffix" ? badge : null}
       </span>
-      {display.description ? (
-        <span className="question-option-desc text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted">{display.description}</span>
-      ) : null}
+      {display.description ? <span className="question-option-desc text-[0.78571rem] leading-[1.45] text-muted">{display.description}</span> : null}
     </span>
   );
 }

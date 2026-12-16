@@ -10,6 +10,50 @@
 @source "..";
 
 /*
+ * 用户要求（宽度逻辑与居中逻辑，对齐 6072e9be6 layout.css:360-363,490-502 与 conversation.css:14,18,476,481）：
+ * - 先按右侧实际可用宽度保留正文上限（默认 --conversation-max-width: 950px），空间不足才按 (100% - 48px)/2 收窄并保底 24px 边距；
+ * - 未打开右侧多标签阅读器时：按整窗 50vw 居中，--content-padding-start = max(24px, calc(100% - 50vw - --content-half-width))，
+ *   --content-padding-end 补齐剩余宽度（1366×768 下左 24px / 右 60px / 正文宽 950px）；
+ * - 打开右侧多标签阅读器（.workspace.workspace-reader-open）后：切换为 .conversation 列内对称居中（50% - 半宽）；
+ * - 移动端（<= 760px）：正文区固定左右 18px 留白，输入区固定左右 12px 留白，回到底部按钮回归 left: 50%。
+ * 需同步核对 WorkspaceApp.tsx（.workspace-reader-open）、ConversationPane.tsx、ConversationDockStage.tsx 与 VirtualizedTranscript.tsx。
+ */
+@media (min-width: 761px) {
+  .workspace {
+    --layout-content-limit: var(--conversation-max-width, 950px);
+    --layout-content-gutter: 24px;
+    --content-half-width: min(calc(var(--layout-content-limit) / 2), max(0px, calc((100% - 2 * var(--layout-content-gutter)) / 2)));
+    --content-padding-start: max(var(--layout-content-gutter), calc(100% - 50vw - var(--content-half-width)));
+    --content-padding-end: max(var(--layout-content-gutter), calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)));
+  }
+
+  .workspace.workspace-reader-open .conversation {
+    --content-padding-start: max(var(--layout-content-gutter, 24px), calc(50% - var(--content-half-width)));
+    --content-padding-end: max(var(--layout-content-gutter, 24px), calc(50% - var(--content-half-width)));
+  }
+
+  .conversation-messages-scroller--main {
+    padding: 26px var(--content-padding-end, 24px) 26px var(--content-padding-start, 24px);
+    scrollbar-gutter: stable both-edges;
+  }
+
+  .conversation-pane[data-pane-kind="main"] .scroll-to-bottom {
+    left: calc(50% + (var(--content-padding-start, 24px) - var(--content-padding-end, 24px)) / 2);
+  }
+}
+
+@media (max-width: 760px) {
+  .conversation-messages-scroller--main {
+    padding: 22px 18px 22px 18px;
+  }
+
+  .conversation-pane[data-pane-kind="main"] .scroll-to-bottom {
+    left: 50%;
+    bottom: 10px;
+  }
+}
+
+/*
  * 用户要求（背景图片全工作区生效规则）：
  * - 无背景图片时保留不透明 var(--bg) / var(--appearance-card-bg)，外观零变化；
  * - 存在背景图片（:root[data-has-background="true"]）时，远程会话、定时任务与设置页面画布透明透出顶层底图，
@@ -449,11 +493,8 @@
   --surface-button-hover: var(--button-side-hover, var(--button-hover));
   --surface-button-active: var(--button-side-active, var(--button-active));
   --surface-button-outline: var(--button-side-outline, var(--button-outline, transparent));
-  /* 对齐 6072e9be6 conversation.css:16-17：审批卡与问答卡外框保留琥珀色警示边界，与普通中性卡片区分 */
-  border-color: #d4b773;
-}
-:root[data-theme="dark"] .approval-card {
-  border-color: #615031;
+  /* 对齐 6072e9be6 conversation.css:1454,1457（OPT-023）：审批卡与问答卡统一采用中性 --line 边框，不再使用早期琥珀色警示外框 */
+  border-color: var(--line);
 }
 
 /* 对齐 6072e9be6 features.css:1357-1371：实例版本与升级 28px 语义标签按钮（中性抬升 / 绿色可升级 / 蓝色忙碌不降透明度） */
@@ -501,6 +542,13 @@
 .prompt-editor.ProseMirror .inline-quote.is-previewing {
   border-color: color-mix(in srgb, var(--accent-indicator) 56%, var(--line));
   background: color-mix(in srgb, var(--accent-indicator) 16%, var(--composer-bg));
+}
+
+/* 对齐 6072e9be6 conversation.css:235：提示词优化 ✨️ 固定使用彩色 Emoji 字体栈与 16px/1 排版，避免不同环境回退到普通文本字形导致偏差。 */
+.prompt-optimize-emoji {
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+  font-size: 16px;
+  line-height: 1;
 }
 
 /* 上下文用量环（C-13：18px 直径、已达 2px / 未达 1px） */
@@ -588,6 +636,9 @@
 .composer-dock-stage.is-qa-overlap.is-approval-collapsed > .composer-context {
   max-height: 24px !important;
   margin-inline: 18px !important;
+}
+.composer-dock-stage.is-qa-overlap > .approval-area .approval-card {
+  box-shadow: 0 6px 20px #00000024;
 }
 
 /* 右侧阅读器拖拽全局光标锁与显隐过渡防抖占位（T-07 / T-08） */

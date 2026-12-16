@@ -96,7 +96,11 @@ export function SettingRow({
   controlClassName,
 }: SettingRowProps) {
   const hasError = Boolean(error && error.trim());
-  const showMetaSlot = hasError || Boolean(description) || reserveErrorSlot;
+  // 对齐 6072e9be6 features.css:1224-1226（.appearance-field-copy--compact）：
+  // 无副标题的数值/颜色行外层固定 min-h-[36px] 居中：无错时仅渲染标题使标题在 36px 槽内垂直居中；
+  // 报错时显示 16px 错误行与 18px 标题 + 2px 间距 = 36px，含 24px 内边距与 1px 底边严格保持 61px 零增高。
+  const isCompactErrorSlot = reserveErrorSlot && !description;
+  const showMetaSlot = hasError || Boolean(description) || (reserveErrorSlot && !isCompactErrorSlot);
 
   return (
     <div
@@ -113,22 +117,31 @@ export function SettingRow({
           stackOnNarrow && "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5",
         )}
       >
-        <div className={cn("flex min-w-0 flex-1 flex-col gap-1.5", reserveErrorSlot && !description && "min-h-[36px] justify-center")}>
+        <div className={cn("flex min-w-0 flex-1 flex-col", isCompactErrorSlot ? "min-h-[36px] justify-center gap-[2px]" : "gap-1.5")}>
           <div className="flex flex-wrap items-center gap-2">
             {htmlFor ? (
-              <label htmlFor={htmlFor} className="text-[1rem] font-normal leading-[1.5] text-fg cursor-default select-none">
+              <label
+                htmlFor={htmlFor}
+                className={cn("text-[1rem] font-normal text-fg cursor-default select-none", isCompactErrorSlot ? "leading-[18px]" : "leading-[1.5]")}
+              >
                 {title}
               </label>
             ) : (
-              <span className="text-[1rem] font-normal leading-[1.5] text-fg">{title}</span>
+              <span className={cn("text-[1rem] font-normal text-fg", isCompactErrorSlot ? "leading-[18px]" : "leading-[1.5]")}>{title}</span>
             )}
             {badge ? <span className="inline-flex items-center">{badge}</span> : null}
           </div>
 
           {showMetaSlot ? (
-            <div className={cn("min-h-[16px] text-[0.85714rem] leading-[1.5] max-[760px]:text-[0.78571rem]", !hasError && !description && "invisible")}>
+            <div
+              className={cn(
+                "min-h-[16px] text-[0.85714rem] max-[760px]:text-[0.78571rem]",
+                isCompactErrorSlot ? "h-[16px] leading-[16px]" : "leading-[1.5]",
+                !hasError && !description && "invisible",
+              )}
+            >
               {hasError ? (
-                <span role="alert" className="block break-words text-danger-text">
+                <span role="alert" className={cn("block text-danger-text", isCompactErrorSlot ? "truncate" : "break-words")}>
                   {error}
                 </span>
               ) : description ? (
@@ -230,20 +243,19 @@ export function SettingsPageFooter({
   saving = false,
   className,
 }: SettingsPageFooterProps) {
+  // 对齐 6072e9be6 features.css:1153-1156：无额外 pt-1，左侧单行提示 py-[9px]（9+18+9=36px）与 36px 按钮精确居中，按钮组 gap-3（12px）。
   return (
-    <footer className={cn("flex items-start justify-between gap-4 pt-1", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}>
-      <div className="flex min-h-9 min-w-0 flex-1 flex-col justify-center gap-1">
+    <footer className={cn("flex min-h-9 items-start justify-between gap-3", "max-[760px]:flex-col max-[760px]:items-stretch max-[760px]:gap-2.5", className)}>
+      <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 py-[9px] max-[760px]:py-0">
         {leading}
-        <p
-          role={status ? "status" : undefined}
-          aria-live="polite"
-          className={cn("m-0 break-words text-[length:var(--control-font-size-sm,12px)] leading-[1.45]", statusToneClasses[statusTone])}
-        >
-          {status ?? ""}
-        </p>
+        {status ? (
+          <p role="status" aria-live="polite" className={cn("m-0 break-words text-[0.85714rem] leading-[1.5]", statusToneClasses[statusTone])}>
+            {status}
+          </p>
+        ) : null}
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-3 max-[760px]:justify-end">
+      <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-3 max-[760px]:justify-end">
         {actions ?? (
           <>
             {onReload ? (

@@ -129,7 +129,8 @@ function FontGroupRows({
     <>
       <SettingRow
         title={fontLabel}
-        control={<Select id={fontId} ariaLabel={fontLabel} size="md" width={200} options={fontOptions} value={fontValue} onValueChange={onFontChange} />}
+        /* 对齐 6072e9be6 features.css:1619：界面字体与代码字体 Select 桌面端统一 120px */
+        control={<Select id={fontId} ariaLabel={fontLabel} size="md" width={120} options={fontOptions} value={fontValue} onValueChange={onFontChange} />}
       />
       <FontSizeRow id={sizeId} title={sizeLabel} min={sizeMin} max={sizeMax} value={sizeValue} onCommit={onSizeCommit} />
       <SettingRow

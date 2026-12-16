@@ -7,9 +7,10 @@ import type { SidebarThreadSummary } from "../../stores/sessionStore";
  * 支持置顶优先、每项目独立折叠/展开、多条件搜索与实例筛选。
  */
 
-export const SIDEBAR_SECTION_ROW_HEIGHT_PX = 30;
-export const SIDEBAR_PROJECT_ROW_HEIGHT_PX = 36;
-export const SIDEBAR_THREAD_ROW_HEIGHT_PX = 34;
+// 对齐 6072e9be6 layout.css:204,220,234,267：分组头 36px、项目行 32px、项目子会话行 32px（置顶会话行额外含上下各 1px 间距）。
+export const SIDEBAR_SECTION_ROW_HEIGHT_PX = 36;
+export const SIDEBAR_PROJECT_ROW_HEIGHT_PX = 32;
+export const SIDEBAR_THREAD_ROW_HEIGHT_PX = 32;
 
 export interface VirtualSidebarThread extends SidebarThreadSummary {
   readonly id: string;

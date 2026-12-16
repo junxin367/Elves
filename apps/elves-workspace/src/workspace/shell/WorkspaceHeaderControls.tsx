@@ -607,7 +607,7 @@ export function WorkspaceSessionToolsTrigger({
   const hasToolsTrigger = !state?.hidden && (items.length > 0 || showEmptyTrigger);
 
   return (
-    <div className="flex shrink-0 items-center gap-1" data-slot="workspace-header-tools">
+    <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-tools">
       {hasToolsTrigger ? (
         <PopoverMenu
           open={open}
@@ -632,7 +632,7 @@ export function WorkspaceSessionToolsTrigger({
               aria-expanded={open}
               title="会话菜单"
               className={cn(
-                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent text-muted transition-colors hover:bg-hover hover:text-fg",
+                "elves-focus-ring relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent p-0 text-muted transition-colors hover:bg-hover hover:text-fg",
                 state?.hasActiveBackgroundTasks && "text-accent-text",
               )}
             >

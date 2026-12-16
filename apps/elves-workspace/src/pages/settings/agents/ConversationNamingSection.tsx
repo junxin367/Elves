@@ -429,125 +429,128 @@ export function ConversationNamingSection({ runtimeBridge, adapters, active = tr
       : null;
 
   return (
-    <div className="flex flex-col gap-5" data-testid="settings-section-conversation-naming">
-      <SettingsSection title="自动命名">
-        <SettingsCard>
-          <SettingRow
-            title="自动命名"
-            description="首个明确任务自动生成标题，首条过短时待首轮回复后补齐。"
-            control={
-              <Switch
-                id="conversation-naming-enabled"
-                aria-label="自动命名"
-                checked={ctrl.draft.enabled}
-                disabled={!canWrite}
-                onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, enabled: Boolean(checked) }))}
-              />
-            }
-          />
-          {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；实例与模型是关联选择：同一行从左到右先实例、后模型，切换实例后清空旧模型并重新读取目录。 */}
-          <SettingRow
-            title="命名实例与模型"
-            description="所有会话共用，不改变原会话的模型。"
-            control={
-              <div className="flex flex-wrap items-center justify-end gap-2 max-[760px]:w-full max-[760px]:justify-start">
-                <Select
-                  id="conversation-naming-instance"
-                  ariaLabel="命名实例"
-                  options={instanceOptions}
-                  value={ctrl.draft.instanceId}
-                  allowEmpty
-                  width={160}
-                  placeholder="请选择命名实例"
+    <div className="flex flex-col" data-testid="settings-section-conversation-naming">
+      <div className="flex flex-col gap-[26px] max-[760px]:gap-6">
+        <SettingsSection title="自动命名">
+          <SettingsCard>
+            <SettingRow
+              title="自动命名"
+              description="首个明确任务自动生成标题，首条过短时待首轮回复后补齐。"
+              control={
+                <Switch
+                  id="conversation-naming-enabled"
+                  aria-label="自动命名"
+                  checked={ctrl.draft.enabled}
                   disabled={!canWrite}
-                  onValueChange={nextId => {
-                    ctrl.setDraft(prev => ({ ...prev, instanceId: nextId, model: "" }));
-                    ctrl.setStatusMessage("");
-                    void ctrl.loadModelsForInstance(nextId);
+                  onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, enabled: Boolean(checked) }))}
+                />
+              }
+            />
+            {/* 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；实例与模型是关联选择：同一行从左到右先实例（200px）、后模型（240px），对齐 features.css:1500,1627-1632。 */}
+            <SettingRow
+              title="命名实例与模型"
+              description="所有会话共用，不改变原会话的模型。"
+              control={
+                <div className="flex flex-nowrap items-center justify-end gap-2 max-[760px]:w-full max-[760px]:flex-wrap max-[760px]:justify-start">
+                  <Select
+                    id="conversation-naming-instance"
+                    ariaLabel="命名实例"
+                    options={instanceOptions}
+                    value={ctrl.draft.instanceId}
+                    allowEmpty
+                    width={200}
+                    placeholder="请选择命名实例"
+                    disabled={!canWrite}
+                    onValueChange={nextId => {
+                      ctrl.setDraft(prev => ({ ...prev, instanceId: nextId, model: "" }));
+                      ctrl.setStatusMessage("");
+                      void ctrl.loadModelsForInstance(nextId);
+                    }}
+                  />
+                  <Select
+                    id="conversation-naming-model"
+                    ariaLabel="命名模型"
+                    options={modelOptions}
+                    value={ctrl.draft.model}
+                    allowEmpty
+                    width={240}
+                    menuWidth="model"
+                    searchMode="auto"
+                    searchLabel="搜索命名模型"
+                    searchPlaceholder="搜索命名模型"
+                    placeholder={ctrl.loadingModels ? "正在读取模型…" : "请选择命名模型"}
+                    disabled={!canWrite || !catalogReady}
+                    onValueChange={nextModel => ctrl.setDraft(prev => ({ ...prev, model: nextModel }))}
+                  />
+                </div>
+              }
+            />
+            {/* 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。 */}
+            <SettingRow
+              title="标题长度上限"
+              reserveErrorSlot
+              error={canWrite && lengthInvalid ? "标题长度上限需为 10～120 的整数。" : null}
+              control={
+                <UnitInput
+                  id="conversation-naming-max-title-chars"
+                  aria-label="标题长度上限"
+                  unit="字符"
+                  width={120}
+                  min={CONVERSATION_NAMING_BOUNDS.maxTitleChars.min}
+                  max={CONVERSATION_NAMING_BOUNDS.maxTitleChars.max}
+                  step={1}
+                  invalid={canWrite && lengthInvalid}
+                  disabled={!canWrite}
+                  value={ctrl.maxCharsInput}
+                  onChange={event => {
+                    const raw = event.target.value;
+                    ctrl.setMaxCharsInput(raw);
+                    ctrl.setDraft(prev => ({ ...prev, maxTitleChars: parsePositiveInt(raw) }));
                   }}
                 />
-                <Select
-                  id="conversation-naming-model"
-                  ariaLabel="命名模型"
-                  options={modelOptions}
-                  value={ctrl.draft.model}
-                  allowEmpty
-                  width={200}
-                  menuWidth="model"
-                  searchMode="auto"
-                  searchLabel="搜索命名模型"
-                  searchPlaceholder="搜索命名模型"
-                  placeholder={ctrl.loadingModels ? "正在读取模型…" : "请选择命名模型"}
-                  disabled={!canWrite || !catalogReady}
-                  onValueChange={nextModel => ctrl.setDraft(prev => ({ ...prev, model: nextModel }))}
+              }
+            />
+            <SettingRow
+              title="会话命名提示词"
+              control={
+                <Button
+                  id="conversation-naming-prompt-btn"
+                  variant="secondary"
+                  size="md"
+                  aria-label="设置会话命名提示词"
+                  aria-haspopup="dialog"
+                  disabled={!connected || !supported || !ctrl.defaultPrompt || ctrl.saving}
+                  onClick={openPromptDialog}
+                >
+                  设置
+                </Button>
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+
+        <SettingsSection title="命名更新">
+          <SettingsCard>
+            <SettingRow
+              title="自动更新命名"
+              description="主任务切换后自动更新，手动命名保持原名。"
+              control={
+                <Switch
+                  id="conversation-naming-refresh"
+                  aria-label="自动更新命名"
+                  checked={ctrl.draft.refreshEnabled}
+                  disabled={!canWrite || !ctrl.draft.enabled}
+                  onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, refreshEnabled: Boolean(checked) }))}
                 />
-              </div>
-            }
-          />
-          {/* 用户要求设置页全部定宽表单 Input 桌面端统一为 120px，并按 360px～760px 视口连续线性收缩（120px→90px）。 */}
-          <SettingRow
-            title="标题长度上限"
-            reserveErrorSlot
-            error={canWrite && lengthInvalid ? "标题长度上限需为 10～120 的整数。" : null}
-            control={
-              <UnitInput
-                id="conversation-naming-max-title-chars"
-                aria-label="标题长度上限"
-                unit="字符"
-                width={120}
-                min={CONVERSATION_NAMING_BOUNDS.maxTitleChars.min}
-                max={CONVERSATION_NAMING_BOUNDS.maxTitleChars.max}
-                step={1}
-                invalid={canWrite && lengthInvalid}
-                disabled={!canWrite}
-                value={ctrl.maxCharsInput}
-                onChange={event => {
-                  const raw = event.target.value;
-                  ctrl.setMaxCharsInput(raw);
-                  ctrl.setDraft(prev => ({ ...prev, maxTitleChars: parsePositiveInt(raw) }));
-                }}
-              />
-            }
-          />
-          <SettingRow
-            title="会话命名提示词"
-            control={
-              <Button
-                id="conversation-naming-prompt-btn"
-                variant="secondary"
-                size="md"
-                aria-label="设置会话命名提示词"
-                aria-haspopup="dialog"
-                disabled={!connected || !supported || !ctrl.defaultPrompt || ctrl.saving}
-                onClick={openPromptDialog}
-              >
-                设置
-              </Button>
-            }
-          />
-        </SettingsCard>
-      </SettingsSection>
+              }
+            />
+          </SettingsCard>
+        </SettingsSection>
+      </div>
 
-      <SettingsSection title="命名更新">
-        <SettingsCard>
-          <SettingRow
-            title="自动更新命名"
-            description="主任务切换后自动更新，手动命名保持原名。"
-            control={
-              <Switch
-                id="conversation-naming-refresh"
-                aria-label="自动更新命名"
-                checked={ctrl.draft.refreshEnabled}
-                disabled={!canWrite || !ctrl.draft.enabled}
-                onCheckedChange={checked => ctrl.setDraft(prev => ({ ...prev, refreshEnabled: Boolean(checked) }))}
-              />
-            }
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；移除设置页“上次自动命名失败”提示条。 */}
+      {/* 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏（margin-top: 14px），「重新读取」统一使用 secondary 描边按钮；移除设置页“上次自动命名失败”提示条。 */}
       <SettingsPageFooter
+        className="mt-3.5"
         status={ctrl.statusMessage}
         statusTone={ctrl.statusMessage.includes("失败") || ctrl.statusMessage.includes("不可用") || ctrl.statusMessage.includes("冲突") ? "warning" : "muted"}
         onReload={() => {

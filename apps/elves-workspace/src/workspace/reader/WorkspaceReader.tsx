@@ -657,7 +657,11 @@ export function WorkspaceReader({
             />
           </div>
 
-          <div style={{ width: `${lockedInnerWidth}px`, minWidth: `${lockedInnerWidth}px` }} className="flex h-full min-h-0 shrink-0 flex-col">
+          {/* 外层 aside 含 border-l 1px，内层锁定宽减 1px 以保证右侧 24px 内边距及右上角开关与主会话顶栏零像素偏移对齐。 */}
+          <div
+            style={{ width: `${Math.max(0, lockedInnerWidth - 1)}px`, minWidth: `${Math.max(0, lockedInnerWidth - 1)}px` }}
+            className="flex h-full min-h-0 shrink-0 flex-col"
+          >
             {activeScopeKey ? (
               <ReaderTabBar
                 scopeKey={activeScopeKey}

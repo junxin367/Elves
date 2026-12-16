@@ -68,6 +68,8 @@ export interface QuestionRequestItem {
   readonly title?: string;
   readonly intro?: string;
   readonly questions: readonly QuestionFieldItem[];
+  /** 是否为 Codex 异步提问（remote/requestUserInputAsync）：对齐旧版默认预选首项且不展示 header 徽章 */
+  readonly isAsync?: boolean;
   readonly allowSkip?: boolean;
   readonly allowCancel?: boolean;
   readonly allowDeny?: boolean;

@@ -50,7 +50,8 @@ export function MobileBottomNav({ platform, activeRoute, onOpenSettings, onLogou
         paddingBottom: "calc(8px + var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)))",
       }}
       className={cn(
-        "flex w-full shrink-0 items-center justify-between gap-2 border-t border-line bg-side px-2 pt-[7px] select-none [-webkit-user-select:none]",
+        // 对齐 6072e9be6 layout.css:306-308：父级 .sidebar 已提供左右 12px 内边距，底栏内边距仅保留 pt-[7px] 与底部 8px+安全区，左右 0px 对齐侧栏内容列。
+        "mobile-sidebar-footer flex w-full shrink-0 items-center justify-between gap-1 border-t border-line bg-side px-0 pt-[7px] select-none [-webkit-user-select:none]",
         className,
       )}
     >

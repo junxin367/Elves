@@ -16,7 +16,7 @@ import {
   resolveActiveDockLayer,
   resolveQuestionFieldPrompt,
 } from "./approvalElicitationModel";
-import { DockMultiRequestStrip, ElicitationFormCard } from "./ElicitationFormCard";
+import { ElicitationFormCard } from "./ElicitationFormCard";
 import { QuestionDeckCard, type QuestionSubmissionPayload } from "./QuestionDeckCard";
 import { formatReasoningEffortLabel } from "./conversationModel";
 
@@ -131,6 +131,18 @@ function CollapsedDockCapsule({
   );
 }
 
+function resolveApprovalIdentity(kind: ApprovalRequestItem["kind"]): {
+  readonly icon: "terminal" | "file" | "settings" | "shield";
+  readonly label: string;
+  readonly ariaLabel: string;
+} {
+  if (kind === "command") return { icon: "terminal", label: "终端", ariaLabel: "终端命令审批" };
+  if (kind === "file") return { icon: "file", label: "文件修改", ariaLabel: "文件修改审批" };
+  if (kind === "mcp") return { icon: "settings", label: "MCP", ariaLabel: "MCP 工具审批" };
+  if (kind === "plan") return { icon: "file", label: "执行计划", ariaLabel: "执行计划审批" };
+  return { icon: "shield", label: "权限", ariaLabel: "权限审批" };
+}
+
 function ApprovalActionFooter({
   approval,
   kindLabel,
@@ -153,7 +165,11 @@ function ApprovalActionFooter({
   if (isMobile) {
     return (
       <>
-        <div data-role="approval-mobile-bar" style={{ height: `${APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX}px` }} className="flex h-[34px] items-center gap-1.5">
+        <div
+          data-role="approval-mobile-bar"
+          style={{ height: `${APPROVAL_DOCK_MOBILE_ACTION_HEIGHT_PX}px` }}
+          className="approval-actions approval-actions--split mt-1.5 flex h-[34px] items-center gap-[7px]"
+        >
           <Button
             variant="secondary"
             size="sm"
@@ -161,20 +177,27 @@ function ApprovalActionFooter({
             aria-label="更多审批操作"
             disabled={locked}
             onClick={() => setMobileSheetOpen(true)}
-            className="h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0"
+            className="h-[34px] min-h-[34px] w-[34px] min-w-[34px] px-0 text-muted"
           >
             <Icon name="moreHorizontal" size={16} />
           </Button>
-          <Button variant="secondary" size="sm" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")} className="h-[34px] min-h-[34px] flex-1">
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={locked}
+            onClick={() => onDecision?.(approval.id, "deny")}
+            className="approval-split-decline h-[34px] min-h-[34px] min-w-0 flex-[1_1_0]"
+          >
             拒绝
           </Button>
+          {/* 对齐 6072e9be6 conversation.css:1613-1615：手机端「拒绝」与「允许一次」按 1 : 1.35 弹性比例分布 */}
           <Button
             variant="primary"
-            size="sm"
+            size="md"
             disabled={locked}
             loading={approval.status === "submitting"}
             onClick={() => onDecision?.(approval.id, "allow_once")}
-            className="h-[34px] min-h-[34px] flex-1"
+            className="approval-split-main h-[34px] min-h-[34px] min-w-0 flex-[1.35_1_0]"
           >
             允许一次
           </Button>
@@ -247,48 +270,54 @@ function ApprovalActionFooter({
   }
 
   return (
-    <div data-role="approval-desktop-actions" className="flex items-center justify-between gap-2">
-      {/* 用户要求（D-Conv ⑦ & 6072e9be6:approvals.js）：恢复 PC 审批卡独立 … 更多菜单按钮，同时保留右侧拒绝与 Split Button 审批 */}
+    <div data-role="approval-desktop-actions" className="approval-actions approval-actions--split mt-1.5 flex items-center justify-end gap-[7px]">
+      {/* 用户要求（D-Conv ⑦ & 6072e9be6 conversation.css:445,1558-1564）：PC 审批卡操作按钮统一 36px（size="md"）右对齐，
+          更多按钮保持 54px 最小宽并与「拒绝」+「允许一次 | ∨（26px）」紧密排列 */}
       <PopoverMenu
         items={splitMenuItems}
         side="top"
-        align="start"
+        align="end"
         menuLabel="更多审批操作"
         trigger={
-          <Button variant="secondary" size="sm" iconOnly data-role="approval-more-button" disabled={locked} aria-label="更多审批操作">
+          <Button variant="secondary" size="md" data-role="approval-more-button" disabled={locked} aria-label="更多审批操作" className="text-muted">
             <Icon name="moreHorizontal" size={16} />
           </Button>
         }
       />
 
-      <div className="flex items-center gap-2">
-        <Button variant="secondary" size="sm" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")}>
-          拒绝
+      <Button variant="secondary" size="md" disabled={locked} onClick={() => onDecision?.(approval.id, "deny")}>
+        拒绝
+      </Button>
+      <div data-role="approval-split-button" className="approval-split-wrap inline-flex items-stretch">
+        <Button
+          variant="primary"
+          size="md"
+          disabled={locked}
+          loading={approval.status === "submitting"}
+          onClick={() => onDecision?.(approval.id, "allow_once")}
+          className="approval-split-main rounded-r-none border-r border-r-[color-mix(in_srgb,var(--primary-text)_22%,transparent)]"
+        >
+          允许一次
         </Button>
-        <div data-role="approval-split-button" className="inline-flex items-stretch">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={locked}
-            loading={approval.status === "submitting"}
-            onClick={() => onDecision?.(approval.id, "allow_once")}
-            className="rounded-r-none border-r border-r-white/20"
-          >
-            允许一次
-          </Button>
-          <PopoverMenu
-            items={splitMenuItems}
-            side="top"
-            align="end"
-            menuLabel="更多审批选项"
-            trigger={
-              <Button variant="primary" size="sm" iconOnly disabled={locked} aria-label="展开更多审批选项" className="rounded-l-none border-l-0">
-                {/* 对齐 6072e9be6 conversation.css:1564：PC 审批拆分主按钮下拉箭头固定 14px。 */}
-                <Icon name="chevronDown" size={14} />
-              </Button>
-            }
-          />
-        </div>
+        <PopoverMenu
+          items={splitMenuItems}
+          side="top"
+          align="end"
+          menuLabel="更多审批选项"
+          trigger={
+            <Button
+              variant="primary"
+              size="md"
+              iconOnly
+              disabled={locked}
+              aria-label="展开更多审批选项"
+              className="approval-split-caret w-[26px] min-w-[26px] rounded-l-none border-l-0 px-0"
+            >
+              {/* 对齐 6072e9be6 conversation.css:1563-1564：PC 审批拆分主按钮下拉区宽固定 26px、箭头固定 14px。 */}
+              <Icon name="chevronDown" size={14} />
+            </Button>
+          }
+        />
       </div>
     </div>
   );
@@ -354,84 +383,95 @@ function ApprovalActionCard({
   // - 网页可关闭原版终端回退菜单（只取消、不回退，确认回退只能在终端操作，关闭前二次确认避免打断终端选择）。
   const isPlanApproval = approval.kind === "plan";
   const detailText = approval.planMarkdown || approval.description || approval.reason || "";
+  const showDetailText = Boolean(detailText) && (isPlanApproval || detailText.trim() !== approval.title.trim());
   const hasMultiDeck = deckEntries.length > 1;
-  const kindLabel =
-    approval.kind === "command"
-      ? "终端命令审批"
-      : approval.kind === "file"
-        ? "文件修改审批"
-        : approval.kind === "mcp"
-          ? "MCP 工具审批"
-          : approval.kind === "plan"
-            ? "执行计划审批"
-            : "权限审批";
+  const safeDeckIdx = Math.max(0, Math.min(deckEntries.length - 1, activeDeckIndex));
+  const identity = resolveApprovalIdentity(approval.kind);
 
   return (
     <section
       data-role="approval-dock-card"
       data-dock-layer="approval"
       data-approval-kind={approval.kind}
-      aria-label={kindLabel}
-      className="approval-card flex w-full min-w-0 flex-col gap-2.5 overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side p-3.5 text-fg"
+      aria-label={identity.ariaLabel}
+      className="approval-card flex w-full min-w-0 flex-col overflow-hidden rounded-[20px] max-[760px]:rounded-[18px] border border-line bg-side px-3 py-2.5 max-[760px]:px-2.5 max-[760px]:py-[9px] text-fg"
     >
-      {hasMultiDeck ? (
-        <DockMultiRequestStrip
-          deckEntries={deckEntries}
-          activeDeckIndex={activeDeckIndex}
-          onSelectDeckRequest={onSelectDeckRequest}
-          className="-mx-3.5 -mt-3.5"
-        />
-      ) : null}
-
-      <div className="approval-deck-top-row flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-1.5 select-none [-webkit-user-select:none]">
-            <Badge variant={approval.riskLevel === "high" ? "danger" : "warning"} size="sm" dot>
-              {kindLabel}
-            </Badge>
-            {approval.riskLevel === "high" ? (
-              <Badge variant="danger" size="sm">
-                较高风险
-              </Badge>
-            ) : null}
-            {!hasMultiDeck && totalApprovalCount > 1 ? (
-              <Badge variant="neutral" size="sm">
-                共 {totalApprovalCount} 项待审批
-              </Badge>
-            ) : null}
-          </div>
-          {/* T-D6 & 6072e9be6：审批标题 0.92857rem font-medium、说明 0.78571rem font-normal，正文与命令摘要保持可选复制（select-text） */}
-          <strong className="approval-title text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
-          {detailText ? (
-            isPlanApproval ? (
-              <div
-                data-role="approval-plan-markdown"
-                className="approval-plan-body max-h-[min(240px,26dvh)] overflow-y-auto rounded-[10px] border border-line bg-bg px-2.5 py-2 text-[length:var(--control-font-size-sm,12px)] leading-[1.55] text-fg select-text"
-              >
-                <MarkdownView text={detailText} />
-              </div>
-            ) : (
-              <p className="approval-reason m-0 text-[0.78571rem] font-normal leading-[1.45] text-muted select-text">{detailText}</p>
-            )
-          ) : null}
+      {/* 对齐 6072e9be6 approval-deck-render.js:394-425 & conversation.css:826,1460-1470：
+          审批卡顶部单行左侧展示精简类型图标+文字，右侧直接内联多请求 1/N 翻页控制与收起按钮，不再叠加独立多请求顶条 */}
+      <div className="approval-deck-top-row approval-deck-identity-row mb-1 flex min-w-0 items-center justify-between gap-2">
+        <div className="approval-identity flex min-w-0 items-center gap-[7px] text-[0.78571rem] leading-[20px] text-muted select-none [-webkit-user-select:none]">
+          <Icon name={identity.icon} size={14} className="shrink-0" />
+          <span className="truncate">{identity.label}</span>
+          {approval.riskLevel === "high" ? <span className="approval-risk-label shrink-0 font-semibold text-warning-text">较高风险</span> : null}
+          {!hasMultiDeck && totalApprovalCount > 1 ? <span className="shrink-0 tabular-nums">· 共 {totalApprovalCount} 项</span> : null}
         </div>
 
-        <button
-          type="button"
-          aria-label="收起审批卡片"
-          onClick={onCollapse}
-          className="elves-focus-ring inline-grid h-6 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted select-none [-webkit-user-select:none] hover:bg-hover hover:text-fg"
-        >
-          <Icon name="chevronDown" size={14} />
-        </button>
+        <div className="approval-deck-controls ml-auto flex shrink-0 items-center gap-[2px] text-[0.78571rem] tabular-nums text-muted select-none [-webkit-user-select:none]">
+          {hasMultiDeck ? (
+            <>
+              <button
+                type="button"
+                aria-label="上一项待处理"
+                disabled={safeDeckIdx <= 0}
+                onClick={() => {
+                  const prev = deckEntries[safeDeckIdx - 1];
+                  if (prev) onSelectDeckRequest(prev.id);
+                }}
+                className="approval-deck-icon-btn elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
+              >
+                <Icon name="chevronLeft" size={14} />
+              </button>
+              <span className="approval-deck-counter px-[3px] whitespace-nowrap">
+                {safeDeckIdx + 1}/{deckEntries.length}
+              </span>
+              <button
+                type="button"
+                aria-label="下一项待处理"
+                disabled={safeDeckIdx >= deckEntries.length - 1}
+                onClick={() => {
+                  const next = deckEntries[safeDeckIdx + 1];
+                  if (next) onSelectDeckRequest(next.id);
+                }}
+                className="approval-deck-icon-btn elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
+              >
+                <Icon name="chevronRight" size={14} />
+              </button>
+              <span aria-hidden="true" className="approval-deck-sep mx-[3px] h-3 w-px bg-line" />
+            </>
+          ) : null}
+
+          <button
+            type="button"
+            aria-label="收起审批卡片"
+            onClick={onCollapse}
+            className="approval-deck-collapse-btn elves-focus-ring inline-grid h-[26px] w-[26px] max-[760px]:h-7 max-[760px]:w-7 shrink-0 cursor-pointer place-items-center rounded-[7px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
+          >
+            <Icon name="chevronDown" size={14} />
+          </button>
+        </div>
       </div>
 
+      {/* T-D6 & 6072e9be6 conversation.css:1458-1459：审批标题 0.92857rem font-medium、说明 0.78571rem 且与标题重复时去重，正文与命令摘要保持可选复制（select-text） */}
+      <strong className="approval-title mb-1 block text-[0.92857rem] font-medium leading-[1.45] text-fg select-text">{approval.title}</strong>
+      {showDetailText ? (
+        isPlanApproval ? (
+          <div
+            data-role="approval-plan-markdown"
+            className="approval-plan-body mb-1.5 max-h-[min(240px,26dvh)] overflow-y-auto rounded-[8px] border border-line bg-bg px-3 py-1.5 text-[0.85714rem] leading-[1.7] text-fg select-text"
+          >
+            <MarkdownView text={detailText} />
+          </div>
+        ) : (
+          <p className="approval-reason mb-1.5 text-[0.78571rem] font-normal leading-[1.45] text-muted select-text">{detailText}</p>
+        )
+      ) : null}
+
       {approval.command ? (
-        <div className="approval-command-preview flex flex-col gap-1 rounded-[10px] border border-line bg-code px-3 py-2">
+        <div className="approval-command-preview mb-1.5 min-w-0 overflow-hidden rounded-[8px] bg-code">
           <pre
             className={cn(
-              "approval-command-code m-0 overflow-x-auto font-mono text-[length:var(--code-font-size,12px)] leading-[1.45] text-fg select-text",
-              !commandExpanded && "max-h-20 overflow-y-hidden",
+              "approval-command-code m-0 overflow-auto p-2 font-mono text-[0.78571rem] leading-[1.6] text-fg select-text whitespace-pre-wrap break-words",
+              !commandExpanded && "max-h-[calc(4.8em+16px)] overflow-y-hidden",
             )}
           >
             <code>{approval.command}</code>
@@ -441,16 +481,16 @@ function ApprovalActionCard({
               type="button"
               aria-expanded={commandExpanded}
               onClick={() => setCommandExpanded(prev => !prev)}
-              className="elves-focus-ring self-end cursor-pointer border-0 bg-transparent p-0 text-[length:var(--menu-description-font-size,11px)] text-accent-text select-none [-webkit-user-select:none] hover:underline"
+              className="approval-command-toggle elves-focus-ring mr-1 mb-1 ml-auto block cursor-pointer border-0 bg-transparent px-2 py-1 text-[0.78571rem] text-muted select-none [-webkit-user-select:none] hover:text-fg"
             >
-              {commandExpanded ? "收起命令" : "展开完整命令"}
+              {commandExpanded ? "收起" : "展开"}
             </button>
           ) : null}
         </div>
       ) : null}
 
       {approval.parameters && approval.parameters.length > 0 ? (
-        <details className="approval-tool-details rounded-[10px] border border-line bg-code px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
+        <details className="approval-tool-details mb-1.5 rounded-[8px] border border-line bg-code px-2.5 py-1.5 text-[length:var(--control-font-size-sm,12px)]">
           {/* T-D6：仅折叠标题 <summary> 禁选，展开的参数名称与取值正文保持 select-text 可复制 */}
           <summary className="cursor-pointer select-none [-webkit-user-select:none] font-medium text-fg-secondary">查看工具参数</summary>
           <div data-role="approval-tool-params" className="mt-1.5 flex flex-col gap-1.5 select-text">
@@ -470,7 +510,7 @@ function ApprovalActionCard({
 
       <ApprovalActionFooter
         approval={approval}
-        kindLabel={kindLabel}
+        kindLabel={identity.ariaLabel}
         locked={locked}
         isMobile={isMobile}
         mobileSheetOpen={mobileSheetOpen}

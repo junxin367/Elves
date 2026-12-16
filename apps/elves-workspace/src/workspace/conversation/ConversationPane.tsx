@@ -367,7 +367,7 @@ function MessageRow(props: MessageRowProps) {
   const hasQuotesLayer = isUser && !isEditing && (item.quotes?.length ?? 0) > 0;
 
   return (
-    <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] px-4 py-2">
+    <div className="w-full pt-[6px] pb-[20px] max-[760px]:pb-[14px]">
       {/* 用户要求（items.js:59 & conversation.css:846,1674）：已发送用户消息严格采用「1. 图片/视频 → 2. 文件胶囊 → 3. 静态引用条 → 4. 正文气泡」四层独立兄弟结构 */}
       <article
         ref={rowRef}
@@ -516,6 +516,7 @@ function ConversationTranscriptStage({
         userSendSignal={userSendSignal}
         scrollAnchorRef={scrollAnchorRef}
         onAutoFollowChange={onAutoFollowChange}
+        scrollContainerClassName={pane.paneKind === "main" ? "conversation-messages-scroller--main" : "px-3 py-5"}
         footer={<PreservedReceiptsFooter preservedReceipts={preservedReceipts} onCheckReceiptStatus={onCheckReceiptStatus} />}
         emptyState={
           /* 用户要求（S5 & history-view.js:289 & conversation.css:471）：无边框默认空态/欢迎页/加载失败态，置于 StateStage 4/6 线 */
@@ -663,7 +664,12 @@ export function ConversationPane(props: ConversationPaneProps) {
       ) : null}
 
       {activeGoal ? (
-        <div className="mx-auto w-full max-w-[var(--conversation-width,950px)] shrink-0 px-4 pt-2">
+        <div
+          className={cn(
+            "w-full shrink-0 pt-2",
+            pane.paneKind === "main" ? "pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3" : "px-3",
+          )}
+        >
           <GoalBannerCard
             paneId={pane.paneId}
             goal={activeGoal}

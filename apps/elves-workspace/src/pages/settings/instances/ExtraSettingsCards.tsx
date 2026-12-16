@@ -221,12 +221,13 @@ function CompactionModelCompoundRow({
       description={option.description}
       control={
         <div className="flex flex-wrap items-center justify-end gap-2 max-[760px]:w-full max-[760px]:justify-start">
+          {/* 对齐 6072e9be6 features.css:1108-1109：手动压缩模型宽 240px（--settings-model-width），使用策略自适应内容宽度 */}
           <Select
             id={`settings-general-${option.id}`}
             ariaLabel={option.label}
             options={modelChoices}
             value={modelValue}
-            width={160}
+            width={240}
             menuWidth="model"
             searchMode="auto"
             searchLabel="搜索手动压缩模型"
@@ -240,7 +241,7 @@ function CompactionModelCompoundRow({
               ariaLabel={`${option.label}使用策略`}
               options={modeSelectOptions}
               value={modeValue}
-              width={120}
+              width="auto"
               menuMinWidth={220}
               disabled={disabled || !enabled}
               onValueChange={next => {
@@ -315,7 +316,7 @@ function ExtraOptionRow({
             ariaLabel={option.label}
             options={BOOLEAN_SELECT_OPTIONS}
             value={boolToSelectValue(value)}
-            width={160}
+            width={120}
             disabled={!canWrite}
             onValueChange={next => onSave({ [option.id]: selectValueToBool(next) })}
           />
@@ -340,7 +341,7 @@ function ExtraOptionRow({
             ariaLabel={option.label}
             options={opts}
             value={strVal}
-            width={160}
+            width={120}
             disabled={!canWrite}
             onValueChange={next => onSave({ [option.id]: next || null })}
           />

@@ -34,8 +34,11 @@ export function QuestionProgressBar({
         className="flex min-w-0 flex-1 items-center gap-2 select-none [-webkit-user-select:none]"
         aria-label={`进度 ${stepState.currentIndex + 1}/${total}，已答 ${answeredCount} 题`}
       >
-        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-hover">
-          <div className="h-full rounded-full bg-accent-solid transition-[width] duration-150 motion-reduce:transition-none" style={{ width: `${pct}%` }} />
+        <div className="approval-deck-progress-continuous relative h-[3.5px] flex-1 overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--text)_15%,transparent)]">
+          <div
+            className="approval-deck-progress-fill absolute inset-y-0 left-0 rounded-full bg-accent-solid transition-[width] duration-150 motion-reduce:transition-none"
+            style={{ width: `${pct}%` }}
+          />
         </div>
         <span className="shrink-0 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">
           已答 {answeredCount}/{total}
@@ -44,8 +47,8 @@ export function QuestionProgressBar({
     );
   }
 
-  // 用户要求（OPT-023）：单题保留 1 段进度条但设为 disabled 不可点击，宽固定 56px；
-  // 2~6 题 PC 端每段上限 56px 且整轨限宽 min(220px, N * 56px)，手机端取消上限撑满。
+  // 用户要求（OPT-023 / 6072e9be6 conversation.css:1486-1493）：单题保留 1 段进度条但设为 disabled 不可点击，宽固定 56px；
+  // 2~6 题 PC 端每段上限 56px 且整轨限宽 min(220px, N * 56px)，手机端取消上限撑满；每段 16px 点击热区内嵌 3px（当前 3.5px）细胶囊条。
   const isSingle = total === 1;
   const maxWidthPx = Math.min(220, total * 56);
 
@@ -56,7 +59,10 @@ export function QuestionProgressBar({
       data-role="question-progress-segments"
       data-segment-count={total}
       style={isSingle ? { width: "56px", maxWidth: "56px" } : isMobile ? undefined : { maxWidth: `${maxWidthPx}px` }}
-      className={cn("flex min-w-0 items-center gap-1.5 select-none [-webkit-user-select:none]", isSingle ? "w-[56px] shrink-0" : "w-full")}
+      className={cn(
+        "approval-deck-progress flex min-w-0 flex-1 items-center gap-[5px] select-none [-webkit-user-select:none]",
+        isSingle && "is-single-seg w-[56px] shrink-0",
+      )}
     >
       {questions.map((field, idx) => {
         const isCurrent = idx === stepState.currentIndex;
@@ -74,11 +80,24 @@ export function QuestionProgressBar({
               if (!isSingle) onJumpTo(idx);
             }}
             className={cn(
-              "elves-focus-ring h-1.5 flex-1 rounded-full border-0 p-0 transition-colors duration-150 motion-reduce:transition-none",
+              "approval-deck-progress-seg group elves-focus-ring relative flex h-4 flex-1 items-center border-0 bg-transparent p-0",
               isSingle ? "cursor-default" : "cursor-pointer",
-              isCurrent ? "bg-accent-solid" : answered ? "bg-success-text/75" : "bg-line hover:bg-muted/60",
+              isCurrent && "is-active",
+              answered && "is-answered",
             )}
-          />
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "block w-full rounded-full transition-[background-color,height] duration-150 motion-reduce:transition-none",
+                isCurrent
+                  ? "h-[3.5px] bg-accent-solid"
+                  : answered
+                    ? "h-[3px] bg-[color-mix(in_srgb,var(--green)_78%,transparent)]"
+                    : "h-[3px] bg-[color-mix(in_srgb,var(--text)_15%,transparent)] group-hover:h-1 group-hover:bg-[color-mix(in_srgb,var(--text)_36%,transparent)]",
+              )}
+            />
+          </button>
         );
       })}
     </div>
@@ -94,6 +113,7 @@ export function QuestionProgressBar({
 export function QuestionFieldSection({
   currentField,
   introText,
+  hideHeaderTag = false,
   isMobile,
   locked,
   hasPresetOptions,
@@ -113,6 +133,7 @@ export function QuestionFieldSection({
 }: {
   readonly currentField: QuestionFieldItem;
   readonly introText: string;
+  readonly hideHeaderTag?: boolean;
   readonly isMobile: boolean;
   readonly locked: boolean;
   readonly hasPresetOptions: boolean;
@@ -154,32 +175,30 @@ export function QuestionFieldSection({
     [],
   );
 
+  const showHeaderTag = Boolean(!hideHeaderTag && currentField.header && currentField.header.trim() && currentField.header.trim() !== promptText.trim());
+
   return (
     <div className="question-field-body flex min-h-0 flex-1 flex-col">
       <div
         className={cn(
-          "question-field-head shrink-0 overflow-y-auto px-3.5 pt-2.5 pb-2 text-[0.92857rem] leading-[1.5] text-fg select-text transition-shadow duration-150",
+          // 对齐 6072e9be6 conversation.css:1507-1511：题干固定吸顶（3px 12px 8px / 手机 3px 11px 7px）且常驻 1px 透明底边防滚动阴影跳动
+          "question-field-head block shrink-0 overflow-y-auto border-b border-transparent px-3 pt-[3px] pb-2 text-[0.92857rem] leading-[1.55] text-fg select-text transition-shadow duration-150 max-[760px]:px-[11px] max-[760px]:pb-[7px]",
           isMobile ? "max-h-[98px]" : "max-h-[118px]",
-          scrollShadows.top && "has-scroll-top shadow-[0_6px_10px_-8px_rgba(0,0,0,0.28)]",
+          scrollShadows.top && "has-scroll-top border-line shadow-[0_4px_10px_-6px_rgba(0,0,0,0.28)]",
         )}
       >
         {introText ? <p className="m-0 mb-1 text-[length:var(--control-font-size-sm,12px)] text-muted select-text">{introText}</p> : null}
-        {currentField.header ? (
-          <Badge variant="neutral" size="sm" className="mr-1.5 align-middle">
+        {showHeaderTag ? (
+          <span className="question-tag mr-[6px] inline-flex items-center rounded-[5px] bg-hover px-[6px] py-[1px] align-[1px] text-[0.75rem] font-semibold leading-[1.35] text-muted">
             {currentField.header}
-          </Badge>
+          </span>
         ) : null}
         {currentField.multiSelect ? (
-          <Badge variant="info" size="sm" className="mr-1.5 align-middle">
+          <span className="question-tag question-tag--multi mr-[6px] inline-flex items-center rounded-[5px] bg-[color-mix(in_srgb,var(--info)_14%,transparent)] px-[6px] py-[1px] align-[1px] text-[0.75rem] font-semibold leading-[1.35] text-info">
             多选
-          </Badge>
+          </span>
         ) : null}
-        {currentField.required !== false ? (
-          <Badge variant="warning" size="sm" className="mr-1.5 align-middle">
-            必填
-          </Badge>
-        ) : null}
-        <span className="align-middle font-medium">{promptText}</span>
+        <span className="question-field-title inline font-medium leading-[1.55] text-fg">{promptText}</span>
       </div>
 
       <div
@@ -198,13 +217,14 @@ export function QuestionFieldSection({
           if (autoAdvanceActive) onCancelAutoAdvance();
         }}
         className={cn(
-          "question-field-scroll flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-3.5 pt-0.5 pb-2.5",
+          // 对齐 6072e9be6 conversation.css:1512：滚槽 9px + 边框 1px + 选项左内边距 2px = 12px，与上方题干精确左齐
+          "question-field-scroll flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-[9px] pt-[2px] pb-2 max-[760px]:px-[8px]",
           scrollShadows.top && "has-scroll-top",
           scrollShadows.bottom && "has-scroll-bottom shadow-[inset_0_-8px_8px_-8px_rgba(0,0,0,0.22)]",
         )}
       >
         {hasPresetOptions ? (
-          <div className="flex flex-col gap-1">
+          <div className="question-options question-options--list flex flex-col gap-[2px]">
             {currentField.options?.map((option, idx) => {
               const optionValue = option.id || option.label;
               const selected = currentSelections.includes(optionValue);
@@ -216,26 +236,27 @@ export function QuestionFieldSection({
                   aria-pressed={selected}
                   onClick={() => onToggleOption(currentField, optionValue)}
                   className={cn(
-                    // 用户要求（T-D6 & 6072e9be6:conversation.css:1305）：等待回答时整行可点击选项禁止文字拖选（button.question-option）；
-                    // 未选中项使用浅灰底 color-mix(in srgb, var(--text) 3.2%, transparent) 区分层次。
-                    "question-option elves-focus-ring flex w-full items-start gap-2.5 rounded-[10px] border px-2.5 py-2 text-left",
-                    "text-[length:var(--control-font-size-md,13px)] leading-[1.4] cursor-pointer select-none [-webkit-user-select:none]",
+                    // 用户要求（T-D6 & 6072e9be6:conversation.css:1305,1516-1519）：等待回答时整行可点击选项禁止文字拖选（button.question-option）；
+                    // 选项采用 32px（手机 34px）紧凑行高、8px 圆角、5px 6px 5px 2px 内边距与浅灰底 color-mix(in srgb, var(--text) 3.2%, transparent)。
+                    "question-option elves-focus-ring flex w-full shrink-0 items-start gap-[6px] rounded-[8px] border pt-[5px] pr-[6px] pb-[5px] pl-[2px] text-left",
+                    "min-h-[32px] max-[760px]:min-h-[34px] text-[0.85714rem] leading-[1.45] cursor-pointer select-none [-webkit-user-select:none]",
                     "transition-colors duration-150 motion-reduce:transition-none",
                     selected
-                      ? "border-[color-mix(in_srgb,var(--accent-solid)_42%,transparent)] bg-[color-mix(in_srgb,var(--text)_10.5%,transparent)] text-fg"
+                      ? "is-checked border-[color-mix(in_srgb,var(--accent-solid)_42%,transparent)] bg-[color-mix(in_srgb,var(--text)_10.5%,transparent)] text-fg"
                       : "border-transparent bg-[color-mix(in_srgb,var(--text)_3.2%,transparent)] text-fg hover:bg-[color-mix(in_srgb,var(--text)_7%,transparent)]",
-                    (locked || option.disabled) && "cursor-not-allowed opacity-45",
+                    (locked || option.disabled) && "cursor-not-allowed opacity-55",
                   )}
                 >
                   <span
                     aria-hidden="true"
                     className={cn(
-                      "mt-0.5 inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[0.78571rem] font-medium tabular-nums",
-                      currentField.multiSelect ? "rounded-[5px]" : "rounded-full",
-                      selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-bg text-muted",
+                      // 对齐 6072e9be6 conversation.css:1313-1315 & elicitation-form.js:156：单选选中态继续保留数字序号，仅多选显示勾选符
+                      "question-option-indicator mt-[1px] inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center border text-[0.71429rem] font-semibold leading-none tabular-nums",
+                      currentField.multiSelect ? "question-option-indicator--check rounded-[5px] text-[0.78571rem]" : "rounded-full",
+                      selected ? "border-accent-solid bg-accent-solid text-on-accent" : "border-line bg-side text-muted",
                     )}
                   >
-                    {selected ? <Icon name="check" size={11} /> : currentField.multiSelect ? null : idx + 1}
+                    {currentField.multiSelect ? selected ? <Icon name="check" size={11} /> : null : idx + 1}
                   </span>
                   <QuestionOptionLabelContent label={option.label} description={option.description} />
                 </button>
@@ -325,9 +346,11 @@ export function QuestionFieldSection({
               type="button"
               disabled={locked}
               onClick={() => onExpandCustomInput(currentField.id)}
-              className="elves-focus-ring flex h-8 w-full cursor-pointer items-center rounded-[10px] border border-dashed border-line bg-[color-mix(in_srgb,var(--text)_2.2%,transparent)] px-2.5 text-left text-[length:var(--control-font-size-sm,12px)] text-muted select-none [-webkit-user-select:none] hover:border-muted hover:text-fg"
+              className="question-other-trigger elves-focus-ring flex min-h-[32px] max-[760px]:min-h-[34px] w-full cursor-pointer items-center gap-[6px] rounded-[8px] border border-dashed border-line bg-transparent pt-[5px] pr-[6px] pb-[5px] pl-[4px] text-left text-[0.85714rem] leading-[1.45] text-muted select-none [-webkit-user-select:none] hover:border-muted hover:bg-[color-mix(in_srgb,var(--text)_4%,transparent)] hover:text-fg disabled:cursor-not-allowed disabled:opacity-55"
             >
-              输入其他回答…
+              {/* 对齐 6072e9be6 conversation.css:1525-1529：自由回答折叠触发行左侧保留 14px 铅笔图标与 8px 圆角虚线框 */}
+              <Icon name="edit" size={14} className="shrink-0 opacity-75" />
+              <span className="question-other-trigger-label min-w-0 truncate">输入其他回答…</span>
             </button>
           )
         ) : null}
@@ -365,16 +388,14 @@ export function QuestionDeckFooter({
   // - 取消底栏独立的暂停按钮，仅在主按钮文案「下一题 (Ns)」与底边 2.5px 进度条表达倒计时；
   // - 底栏操作严格对齐旧版「跳过」+「下一题」（最后一题「提交」），移除错误文案「取消 / 拒绝回答」。
   return (
-    <footer className="question-footer flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line bg-side px-3.5 py-2.5">
+    <footer className="question-footer flex shrink-0 flex-wrap items-center justify-end gap-x-2 gap-y-1.5 border-t border-[color-mix(in_srgb,var(--line)_75%,transparent)] bg-side px-3 pt-2 pb-2.5 max-[760px]:px-[11px]">
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {isLastQuestion && firstUnansweredRequiredIdx >= 0 ? (
-          <span className="question-status text-[length:var(--control-font-size-sm,12px)] text-warning-text select-text">
-            第 {firstUnansweredRequiredIdx + 1} 题未作答
-          </span>
+          <span className="question-status text-[0.82143rem] leading-[1.4] text-warning-text select-text">第 {firstUnansweredRequiredIdx + 1} 题未作答</span>
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="question-actions flex shrink-0 items-center gap-[6px]">
         {showSkip ? (
           <Button
             variant="secondary"
@@ -384,7 +405,7 @@ export function QuestionDeckFooter({
               if (onSkip) onSkip(questionRequest.id);
               else onCancel?.(questionRequest.id, "cancel");
             }}
-            className={isMobile ? "h-[34px] min-h-[34px]" : undefined}
+            className={isMobile ? "h-[34px] min-h-[34px] rounded-[8px] px-2.5" : undefined}
           >
             跳过
           </Button>
@@ -395,7 +416,7 @@ export function QuestionDeckFooter({
           disabled={locked || (isLastQuestion && firstUnansweredRequiredIdx >= 0)}
           loading={questionRequest.status === "submitting"}
           onClick={onPrimaryAction}
-          className={cn("relative overflow-hidden", isMobile && "h-[34px] min-h-[34px]")}
+          className={cn("relative overflow-hidden", isMobile && "h-[34px] min-h-[34px] rounded-[8px] px-2.5")}
         >
           <span>{isLastQuestion ? "提交" : autoAdvance.active ? `下一题 (${autoAdvance.remainingSeconds}s)` : "下一题"}</span>
           {autoAdvance.active && !reducedMotion ? (
@@ -464,7 +485,8 @@ export function QuestionDeckHeader({
         </div>
       ) : null}
 
-      <div className="approval-deck-top-bar flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
+      {/* 对齐 6072e9be6 conversation.css:1485-1498：顶部进度与收起单行无底部分割线，PC 20px 步进 / 24px 收起，手机 24px / 26px */}
+      <div className="approval-deck-top-bar flex min-h-[30px] max-[760px]:min-h-[32px] shrink-0 items-center justify-between gap-[10px] max-[760px]:gap-[8px] pt-[6px] pr-[10px] pb-[2px] pl-[12px] max-[760px]:pr-[8px] max-[760px]:pl-[11px]">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <QuestionProgressBar questions={questionRequest.questions} stepState={stepState} isMobile={isMobile} onJumpTo={onJumpTo} />
           {!hasUnifiedMultiDeck && backgroundApprovalCount > 0 ? (
@@ -474,19 +496,19 @@ export function QuestionDeckHeader({
           ) : null}
         </div>
 
-        <div className="approval-deck-controls flex shrink-0 items-center gap-1 select-none [-webkit-user-select:none]">
+        <div className="approval-deck-controls ml-auto flex shrink-0 items-center gap-[2px] text-[0.78571rem] tabular-nums text-muted select-none [-webkit-user-select:none]">
           {questionRequest.questions.length > 1 ? (
-            <div className="flex items-center gap-0.5 text-[length:var(--menu-description-font-size,11px)] tabular-nums text-muted">
+            <>
               <button
                 type="button"
                 aria-label="上一题"
                 disabled={stepState.currentIndex <= 0}
                 onClick={() => onJumpTo(stepState.currentIndex - 1)}
-                className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+                className="approval-deck-icon-btn elves-focus-ring inline-grid h-5 w-5 max-[760px]:h-6 max-[760px]:w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
               >
                 <Icon name="chevronLeft" size={13} />
               </button>
-              <span className="px-1">
+              <span className="approval-deck-counter px-[3px] whitespace-nowrap">
                 {stepState.currentIndex + 1}/{questionRequest.questions.length}
               </span>
               <button
@@ -494,18 +516,18 @@ export function QuestionDeckHeader({
                 aria-label="下一题"
                 disabled={stepState.currentIndex >= questionRequest.questions.length - 1}
                 onClick={() => onJumpTo(stepState.currentIndex + 1)}
-                className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+                className="approval-deck-icon-btn elves-focus-ring inline-grid h-5 w-5 max-[760px]:h-6 max-[760px]:w-6 cursor-pointer place-items-center rounded-[5px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-[0.32]"
               >
                 <Icon name="chevronRight" size={13} />
               </button>
-            </div>
+            </>
           ) : null}
 
           <button
             type="button"
             aria-label="收起问答卡片"
             onClick={onCollapse}
-            className="elves-focus-ring inline-grid h-6 w-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
+            className="approval-deck-collapse-btn elves-focus-ring inline-grid h-6 w-6 max-[760px]:h-[26px] max-[760px]:w-[26px] cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted hover:bg-hover hover:text-fg"
           >
             <Icon name="chevronDown" size={14} />
           </button>

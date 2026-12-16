@@ -398,7 +398,8 @@ export function PromptOptimizationControls({
         aria-busy={isLoading}
         aria-label={isLoading ? "取消提示词优化" : canUndo ? "恢复优化前原文" : "优化提示词"}
         title={isLoading ? "点击取消优化" : canUndo ? "点击恢复原文，右键打开优化设置" : "优化提示词（右键打开设置）"}
-        disabled={disabled || (!isLoading && !canUndo && !hasPromptText)}
+        // 对齐 6072e9be6 session-send-controller.js:895：空输入时保持按钮启用高亮（不因 !hasPromptText 置灰），仅在整体禁用态下禁用。
+        disabled={disabled}
         onContextMenu={event => {
           if (!canOpenSettings) return;
           event.preventDefault();
@@ -409,7 +410,7 @@ export function PromptOptimizationControls({
           event.preventDefault();
           if (isLoading) onCancel?.();
           else if (canUndo) onUndo?.();
-          else onTrigger?.();
+          else if (hasPromptText) onTrigger?.();
         }}
         className={cn(
           "prompt-optimize-button elves-focus-ring grid h-7 w-6 shrink-0 cursor-pointer place-items-center rounded-[6px] border-0 p-0 text-fg select-none",

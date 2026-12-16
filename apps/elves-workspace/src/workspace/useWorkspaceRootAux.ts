@@ -240,8 +240,13 @@ export function useWorkspaceRootAux(params: WorkspaceRootAuxParams): WorkspaceRo
         } else {
           setContextWindowInfo(null);
         }
-        const totalTokens = typeof res.totalTokens === "number" ? res.totalTokens : used;
-        if (totalTokens !== null && totalTokens > 0) {
+        // 对齐 6072e9be6 metrics.js：底部 .composer-metrics 仅消费真实的会话统计（metrics/totalTokens），
+        // 禁止把上下文占用 contextTokens 误当成累计 totalTokens 渲染到左下角统计条。
+        const metricsObj = res.metrics && typeof res.metrics === "object" ? (res.metrics as Record<string, unknown>) : null;
+        const totalTokens = typeof metricsObj?.totalTokens === "number" ? metricsObj.totalTokens : typeof res.totalTokens === "number" ? res.totalTokens : null;
+        if (metricsObj) {
+          setComposerMetrics(metricsObj as ComposerMetricsSnapshot);
+        } else if (totalTokens !== null && totalTokens > 0) {
           setComposerMetrics({ totalTokens });
         } else {
           setComposerMetrics(null);

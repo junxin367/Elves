@@ -87,7 +87,7 @@ function PermissionsSkeletonRows({ backend }: { backend?: ExtensionBackend }) {
       {Array.from({ length: count }, (_, idx) => (
         <div key={idx} className="flex min-h-[60px] items-center justify-between gap-4 border-t border-line px-4 py-3">
           <SkeletonLine width={idx === 0 ? 68 : 80} variant="title" />
-          <SkeletonBox width={180} height={36} rounded="control" />
+          <SkeletonBox width={120} height={36} rounded="control" />
         </div>
       ))}
     </div>
@@ -368,12 +368,13 @@ function PermissionFieldsBody({
         <SettingRow
           title="批准策略"
           control={
+            /* 对齐 6072e9be6 features.css:1609：设置页普通 Select 默认 120px 档位 */
             <Select
               id="permission-global-approvalPolicy"
               ariaLabel="批准策略"
               options={codexApprovalOptions}
               value={record.draft.approvalPolicy ?? ""}
-              width={180}
+              width={120}
               disabled={!canWrite}
               onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "approvalPolicy", val)}
             />
@@ -388,7 +389,7 @@ function PermissionFieldsBody({
               ariaLabel="沙盒设置"
               options={codexSandboxOptions}
               value={record.result.permissionProfile ? "__profile__" : (record.draft.sandboxMode ?? "")}
-              width={180}
+              width={120}
               disabled={!canWrite || Boolean(record.result.permissionProfile)}
               onValueChange={val => onUpdateField(boundInstanceId, boundRevision, "sandboxMode", val)}
             />
@@ -409,7 +410,7 @@ function PermissionFieldsBody({
             ariaLabel="默认权限模式"
             options={modeSelectOptions}
             value={record.draft.permissionMode ?? ""}
-            width={180}
+            width={120}
             menuWidth={340}
             disabled={!canWrite || record.result.supportedModes?.length === 0}
             renderValue={selected => (
@@ -486,7 +487,8 @@ export function PermissionsSection({ runtimeBridge, adapters, active = true, pre
 
   return (
     <div className="flex flex-col" data-testid="settings-section-permissions">
-      <p className="mt-1 mb-3.5 text-[0.85714rem] leading-[1.5] text-fg-secondary max-[760px]:mb-2.5">
+      {/* 对齐 6072e9be6 features.css:1094（.appearance-hint）：margin-bottom 16px，line-height 1.6 */}
+      <p className="mt-0 mb-4 text-[0.85714rem] leading-[1.6] text-fg-secondary max-[760px]:mb-3">
         修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。
       </p>
 

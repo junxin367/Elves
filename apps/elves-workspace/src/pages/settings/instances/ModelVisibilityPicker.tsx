@@ -323,7 +323,8 @@ export function ModelVisibilityPicker({
                 aria-description={`当前状态：${summary}`}
                 title={`显示模型：${summary}`}
                 className={cn(
-                  "elves-focus-ring inline-flex h-9 min-h-9 w-[220px] max-w-full shrink-0 items-center justify-between gap-2",
+                  // 对齐 6072e9be6 features.css:1622：显示模型多选触发器复用 --settings-model-width（240px，360～760px 连续收缩）
+                  "elves-focus-ring inline-flex h-9 min-h-9 w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full shrink-0 items-center justify-between gap-2",
                   "rounded-[var(--radius-control,8px)] border border-line bg-composer px-[var(--ui-control-pad-x,10px)] py-0",
                   "text-left text-[length:var(--control-font-size-md,13px)] leading-[1.2] text-fg select-none cursor-pointer",
                   "transition-[background-color,border-color,opacity] duration-150 hover:not-disabled:bg-composer-hover",

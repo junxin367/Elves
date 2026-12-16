@@ -358,17 +358,18 @@ function MatrixSkeleton({ showActions }: { showActions: boolean }) {
 }
 
 function RowTitle({ row, view, isMobile }: { row: PreparedRow; view: MatrixViewProps; isMobile: boolean }) {
-  // 用户要求（2026-12-07）：主列表不展示「原生差异」徽章及对应行首黄点，已开启即显示绿点，仅外部修改冲突标黄。
+  // 用户要求（2026-12-07 / 6072e9be6 features.css:1935-1946）：主列表不展示「原生差异」徽章及对应行首黄点，
+  // 名称与右侧徽章共用 18px 行高（防撑高行），gap-2，副行左内缩 14px 对齐名称。
   return (
     <>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-hidden">
         <span
           aria-hidden="true"
-          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", row.conflictRow ? "bg-warning" : row.activeCount > 0 ? "bg-success" : "bg-muted/45")}
+          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", row.conflictRow ? "bg-warning" : row.activeCount > 0 ? "bg-success" : "bg-muted/55")}
         />
         <span
           className={cn(
-            "truncate text-[length:var(--control-font-size-md,13px)] font-medium select-text",
+            "min-w-0 truncate text-[length:var(--control-font-size-md,13px)] font-semibold leading-[18px] select-text",
             row.activeCount === 0 ? "text-fg-secondary" : "text-fg",
           )}
         >
@@ -376,7 +377,7 @@ function RowTitle({ row, view, isMobile }: { row: PreparedRow; view: MatrixViewP
         </span>
         {view.config.renderRowBadges?.(row.item, { activeCount: row.activeCount, isMobile })}
         {row.activeCount === 0 ? (
-          <Badge variant="neutral" size="sm">
+          <Badge variant="neutral" size="sm" className="h-[18px] shrink-0 rounded-[5px] px-[5px] pb-[1px] leading-[16px]">
             已关闭
           </Badge>
         ) : null}
@@ -422,7 +423,7 @@ function RowActions({ row, view }: { row: PreparedRow; view: MatrixViewProps }) 
     },
   ];
   return (
-    <div className="inline-flex items-center justify-end gap-1">
+    <div className="inline-flex items-center justify-end gap-[2px]">
       <Tooltip content={tip}>
         <span className="inline-flex">
           <Button variant="ghost" size="sm" iconOnly disabled={locked} aria-label={`编辑 ${row.label}`} onClick={() => view.onEdit(row.item)}>
@@ -510,7 +511,7 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
               <th
                 rowSpan={2}
                 className={cn(
-                  "sticky right-0 z-[3] border-b border-line px-3 py-2.5 text-left font-medium text-muted select-none whitespace-nowrap",
+                  "sticky right-0 z-[3] border-b border-line py-2.5 pr-3 pl-4 text-left font-medium text-muted select-none whitespace-nowrap",
                   FS_SM,
                   TH_BG,
                 )}
@@ -547,11 +548,21 @@ function MatrixDesktopTable({ view }: { view: MatrixViewProps }) {
                       />
                     }
                   >
-                    <div className={cn("inline-flex items-center justify-center gap-1 font-medium", FS_SM, !inst.available && "opacity-60")}>
+                    <div
+                      className={cn(
+                        "inline-flex h-5 items-center justify-center gap-1 rounded-[6px] px-[5px] leading-none",
+                        FS_SM,
+                        !inst.available && "opacity-60",
+                      )}
+                    >
                       <MatrixBrandIcon backend={inst.backend} size={16} />
-                      {!iconOnly ? <span className="max-w-[74px] truncate text-fg-secondary">{inst.name}</span> : null}
+                      {!iconOnly ? <span className="max-w-[96px] truncate font-semibold leading-none text-fg">{inst.name}</span> : null}
                       <span
-                        className={cn("inline-flex min-w-[16px] items-center justify-center rounded-full px-1 leading-[16px] tabular-nums", FS_XS, badgeCls)}
+                        className={cn(
+                          "inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-[5px] font-semibold leading-none tabular-nums",
+                          FS_XS,
+                          badgeCls,
+                        )}
                       >
                         {inst.available ? String(count) : spec.offline}
                       </span>
@@ -1241,10 +1252,11 @@ export function ExtensionMatrixShell({
   };
 
   return (
-    <div data-testid={`settings-section-${config.kind}`} className={cn("flex flex-col gap-3.5", className)}>
-      <header className="flex flex-wrap items-start justify-between gap-3">
+    <div data-testid={`settings-section-${config.kind}`} className={cn("flex flex-col", className)}>
+      {/* 对齐 6072e9be6 features.css:1845-1869：页头底距 14px（手机 10px）、工具栏底距 12px、底栏顶距 14px */}
+      <header className="mb-3.5 flex flex-wrap items-start justify-between gap-4 max-[760px]:mb-2.5 max-[760px]:gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex min-h-[24px] flex-wrap items-center gap-2">
+          <div className="flex min-h-[32px] flex-wrap items-center gap-2">
             {/* 用户要求：MCP 与 Skills 页面主标题沿用 1.65rem（手机 1.4rem）统一层级，与常规/外观/会话实例对齐。 */}
             <h2 className="m-0 text-[1.65rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[1.4rem]">{spec.title}</h2>
             <Tooltip delay={350} content={<RichTooltipContent title={config.infoTipTitle} text={config.infoTipText} />}>
@@ -1295,8 +1307,8 @@ export function ExtensionMatrixShell({
       </header>
 
       {/* 用户要求参考 Codex App：Skills 与 MCP 列表共用统一间距并提供 240px 本地搜索（清空后保留焦点），不改变后端目录或开关状态。 */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <div className="w-[calc(240*var(--ui-narrow-unit,1px))] max-w-full">
             <SearchInput
               size="md"
@@ -1314,7 +1326,7 @@ export function ExtensionMatrixShell({
             disabled={loadingInitial || hasError}
             value={filter}
             onValueChange={setFilter}
-            className="h-9 items-center"
+            className="min-h-9 items-center p-[2px] [&>[role=tab]]:h-[30px] [&>[role=tab]]:gap-[5px] [&>[role=tab]]:px-[10px]"
             options={(
               [
                 ["all", "全部", allCount],
@@ -1324,7 +1336,7 @@ export function ExtensionMatrixShell({
             ).map(([val, text, num]) => ({
               value: val,
               label: (
-                <span className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-[5px]">
                   {text}
                   <span className={cn("text-muted tabular-nums", FS_XS)}>{num}</span>
                 </span>
@@ -1332,12 +1344,12 @@ export function ExtensionMatrixShell({
             }))}
           />
         </div>
-        <div className={cn("flex shrink-0 flex-wrap items-center gap-2 text-muted", FS_XS)}>
-          {countText ? <span className="tabular-nums">{countText}</span> : null}
+        <div className={cn("ml-auto flex shrink-0 flex-wrap items-center justify-end gap-3 text-muted select-none", FS_SM)}>
+          {countText ? <span className="whitespace-nowrap tabular-nums">{countText}</span> : null}
           {!isRemote ? (
             <Tooltip delay={350} content={<RichTooltipContent title="同名覆盖提示" text={config.overwriteNoteTipText} />}>
               {/* 对齐线上基线 .mcp-overwrite-note：纯文本提示配合 cursor-help，不额外加虚线下划线。 */}
-              <span className="cursor-help">{spec.overwrite}</span>
+              <span className="cursor-help whitespace-nowrap">{spec.overwrite}</span>
             </Tooltip>
           ) : null}
         </div>
@@ -1363,6 +1375,7 @@ export function ExtensionMatrixShell({
         </RevalidatingContainer>
       </div>
       <SettingsPageFooter
+        className="mt-3.5"
         status={footerStatus}
         reloading={ui.revalidating && Boolean(ui.snapshot)}
         reloadDisabled={ui.loading || ui.revalidating}

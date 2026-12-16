@@ -219,7 +219,12 @@ export function SidebarRecentView({
   const hasAnyRows = view.priorityThreads.length > 0 || view.pinnedThreads.length > 0 || view.dateGroups.length > 0;
 
   return (
-    <div role="listbox" aria-label="最近会话列表" data-sidebar-view="recent" className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5 [scrollbar-width:thin]">
+    <div
+      role="listbox"
+      aria-label="最近会话列表"
+      data-sidebar-view="recent"
+      className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] pr-[max(0px,calc(12px-var(--sidebar-scrollbar-width,0px)))] [scrollbar-width:thin]"
+    >
       {/* 1. 优先事项分组（list:priority）：空态仍保留标题与右侧工具入口；指针悬停保护延迟下沉 */}
       <section
         data-section-id="list:priority"

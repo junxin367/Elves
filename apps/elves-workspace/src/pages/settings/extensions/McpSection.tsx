@@ -74,7 +74,7 @@ const MCP_SHELL_CONFIG: ExtensionMatrixShellConfig = {
   },
   renderRowBadges: item =>
     item.transport ? (
-      <Badge variant="neutral" size="sm" className="font-mono">
+      <Badge variant="neutral" size="sm" className="h-[18px] shrink-0 rounded-[5px] px-[5px] font-mono leading-[16px]">
         {item.transport}
       </Badge>
     ) : null,
@@ -82,7 +82,9 @@ const MCP_SHELL_CONFIG: ExtensionMatrixShellConfig = {
     const preview = formatMcpTargetPreview(item, remote);
     if (!preview) return null;
     const line = (
-      <div className="mt-0.5 truncate font-mono text-[length:var(--menu-description-font-size,11px)] leading-[1.4] text-muted select-text">{preview}</div>
+      <div className="mt-[3px] truncate pl-[14px] font-mono text-[length:var(--control-font-size-sm,12px)] [line-height:normal] text-muted select-text">
+        {preview}
+      </div>
     );
     return isMobile ? (
       line

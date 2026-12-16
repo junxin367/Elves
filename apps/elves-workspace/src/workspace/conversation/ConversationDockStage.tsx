@@ -77,8 +77,8 @@ export interface ConversationDockStageProps {
 
 /**
  * 底部文档流停靠区内部内容（C-01 + Q-01 + Q-06，对齐 6072e9be6 composer-dom.js:23-44 & conversation.css:1428-1449）：
- * - `.composer-area` 去除多余 `gap-2`，内边距 `pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))] pl-[var(--content-padding-start,28px)] pr-[var(--content-padding-end,28px)] max-[760px]:px-3`，
- *   子项限宽 `max-w-[var(--conversation-max-width,900px)] mx-auto`；
+ * - `.composer-area` 去除多余 `gap-2`，内边距 `pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))] pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3`，
+ *   主面板宽度与居中完全由外层 `--content-padding-start` / `--content-padding-end` 驱动（未开阅读器 50vw 居中，开阅读器列内对称居中）；
  * - 将 Queue / Scheduled / Goal 统一包入 `.composer-context`（`mx-[12px] max-[760px]:mx-[8px] -mb-[1px]`，与 `.composer` 顶部 1px 无缝叠合；空态零占位）；
  * - 问答态启用 `.composer-dock-stage.is-qa-overlap`（收起态附加 `.is-approval-collapsed`），与 `workspace-app.css` Grid `1 / 1` 叠压规则精确联动。
  */
@@ -104,6 +104,8 @@ export function ConversationDockStage({
   );
   const hasComposerContextContent = queuedItems.length > 0 || showRecovery || scheduledItems.length > 0 || Boolean(props.activeGoal);
   const hasQuestions = pane.capabilities.canApprove && effectiveQuestions.length > 0;
+  // 对齐 6072e9be6 approval-deck-render.js：仅当问答层与排队/目标/定时消息栏同时存在时才启用 .is-qa-overlap 叠压与浮层阴影
+  const isQaOverlap = hasQuestions && hasComposerContextContent;
   const isApprovalCollapsed = currentDockMode !== "card";
   const waitingForForm = effectiveQuestions.length > 0 || effectiveElicitations.length > 0;
   const composerDisabled = Boolean(props.deleting || props.connected === false || pane.capabilities.readOnly || !pane.capabilities.canSend);
@@ -113,10 +115,10 @@ export function ConversationDockStage({
       data-role="composer-area"
       className={cn(
         "composer-area w-full shrink-0 pt-[4px] pb-[calc(20px+var(--safe-area-bottom,0px))]",
-        isSidePane ? "px-3" : "pl-[var(--content-padding-start,28px)] pr-[var(--content-padding-end,28px)] max-[760px]:px-3",
+        isSidePane ? "px-3" : "pl-[var(--content-padding-start,24px)] pr-[var(--content-padding-end,24px)] max-[760px]:px-3",
       )}
     >
-      <div className="mx-auto flex w-full max-w-[var(--conversation-max-width,900px)] min-w-0 flex-col">
+      <div className="flex w-full min-w-0 flex-col">
         <CompactionStatusBanner
           compaction={props.compactionState}
           showInProgressBanner={props.showCompactionInProgressBanner}
@@ -125,12 +127,12 @@ export function ConversationDockStage({
           onManualUnlock={props.onManualUnlockCompaction}
         />
 
-        {/* Q-01 + Q-06：.composer-dock-stage 承载 .approval-area 与统一 .composer-context，问答态启用 Grid 1/1 叠压 */}
+        {/* Q-01 + Q-06：.composer-dock-stage 承载 .approval-area 与统一 .composer-context，问答态有队列时启用 Grid 1/1 叠压 */}
         <div
           className={cn(
             "composer-dock-stage relative flex min-w-0 flex-col",
-            hasQuestions && "is-qa-overlap",
-            hasQuestions && isApprovalCollapsed && "is-approval-collapsed",
+            isQaOverlap && "is-qa-overlap",
+            isQaOverlap && isApprovalCollapsed && "is-approval-collapsed",
           )}
         >
           {pane.capabilities.canApprove && hasActiveDock ? (

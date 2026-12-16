@@ -622,7 +622,12 @@ export function projectDockEntries(approvalsRaw: readonly ReceiptApprovalEntry[]
           options,
         };
       });
-      questions.push({ ...base, intro: readNonEmptyString(p.intro) ?? readNonEmptyString(p.message), questions: qs });
+      questions.push({
+        ...base,
+        isAsync: entry.isAsync === true || entry.method === "remote/requestUserInputAsync",
+        intro: readNonEmptyString(p.intro) ?? readNonEmptyString(p.message),
+        questions: qs,
+      });
     }
   }
   return { approvals, questions, elicitations, dockRequestOrder };

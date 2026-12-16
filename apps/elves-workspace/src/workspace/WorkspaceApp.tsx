@@ -544,8 +544,8 @@ export function WorkspaceApp({
   const showConversationHeader = Boolean(
     reader || conversationTitle || connectionIndicator || openIn || sessionTools || relatedHeader || !navigation.isSessionWindow,
   );
-  // S3：PC 侧栏展开态隐藏 #open-sidebar 按钮，仅在桌面侧栏收起态或 <= 760px 抽屉模式下显示（且独立窗口始终隐藏）。
-  const showOpenSidebarButton = !navigation.isSessionWindow && (useSidebarDrawer || !desktopSidebarOpen);
+  // 对齐 6072e9be6 layout.css:334-336,467：主窗口桌面端与移动端均展示 #open-sidebar 开关按钮用于展开/收起左侧栏，仅独立会话窗口隐藏。
+  const showOpenSidebarButton = !navigation.isSessionWindow;
   // T-08：界面上永远只留唯一一个阅读器显隐开关；移动端/窄窗移除，桌面展开态由右侧阅读器工具栏接管，此处仅桌面收起态显示。
   const showHeaderReaderToggle = Boolean(reader && activeScopeKey) && isDesktopReaderMode && !readerOpen;
 
@@ -590,10 +590,12 @@ export function WorkspaceApp({
         className={cn(
           "workspace relative min-h-0 min-w-0 flex-1 overflow-hidden",
           useSidebarDrawer && mobileDrawerOpen && "sidebar-open",
+          isDesktopReaderMode && readerOpen && "workspace-reader-open",
           showSessionsStageVisually ? "flex" : "hidden",
         )}
         data-slot="workspace-sessions-stage"
         data-sidebar-open={useSidebarDrawer && mobileDrawerOpen ? "true" : "false"}
+        data-reader-open={isDesktopReaderMode && readerOpen ? "true" : "false"}
       >
         {useSidebarDrawer ? (
           <div
@@ -620,7 +622,8 @@ export function WorkspaceApp({
               if (readMonotonicNowMs() - mobileDrawerOpenedAtRef.current < MOBILE_SIDEBAR_BACKDROP_GUARD_MS) return;
               closeMobileDrawer({ focus: false });
             }}
-            className={cn("mobile-sidebar-backdrop fixed inset-y-0 right-0 z-[19] bg-black/40", useMobileBottomNav ? "left-0" : "left-[52px]")}
+            // 对齐 6072e9be6 layout.css:161：移动端侧栏遮罩统一使用 #0007 半透明黑底。
+            className={cn("mobile-sidebar-backdrop fixed inset-y-0 right-0 z-[19] bg-[#0007]", useMobileBottomNav ? "left-0" : "left-[52px]")}
           />
         ) : null}
 
@@ -655,13 +658,13 @@ export function WorkspaceApp({
               <header
                 data-slot="workspace-conversation-header"
                 className={cn(
-                  // 对齐旧基线 layout.css:90,164,339：桌面 52px 最小高度与左右 24px 留白（显侧栏按钮时左侧 12px）；窄屏 48px 与 12px/4px 留白。
+                  // 对齐旧基线 layout.css:90,161,334-336,480-489：桌面 52px 最小高度、左右留白 8px/24px（独立窗口无侧栏按钮时左 24px）与 12px 间距；窄屏 48px、4px/12px 留白与 8px 间距。
                   "conversation-header flex min-h-[calc(52px+var(--safe-area-top,0px))] shrink-0 items-center justify-between gap-3 border-b border-line bg-bg/90 pt-[calc(6px+var(--safe-area-top,0px))] pr-[calc(24px+var(--safe-area-right,0px))] pb-[6px]",
-                  showOpenSidebarButton ? "pl-[calc(12px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
+                  showOpenSidebarButton ? "pl-[calc(8px+var(--safe-area-left,0px))]" : "pl-[calc(24px+var(--safe-area-left,0px))]",
                   "max-[760px]:min-h-[calc(48px+var(--safe-area-top,0px))] max-[760px]:gap-2 max-[760px]:pt-[calc(3px+var(--safe-area-top,0px))] max-[760px]:pr-[calc(12px+var(--safe-area-right,0px))] max-[760px]:pb-[3px] max-[760px]:pl-[calc(4px+var(--safe-area-left,0px))]",
                 )}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-3 max-[760px]:gap-2">
                   {showOpenSidebarButton ? (
                     <Tooltip content={effectiveSidebarVisible ? "收起侧栏" : "打开侧边栏"}>
                       <Button
@@ -677,7 +680,7 @@ export function WorkspaceApp({
                         onClick={handleToggleSidebar}
                         className="size-8 min-h-8 min-w-8 shrink-0 border-0 text-muted hover:bg-hover hover:text-fg max-[760px]:size-9 max-[760px]:min-h-9 max-[760px]:min-w-9"
                       >
-                        {/* 对齐旧基线 shell.js:170：使用 18px menu 汉堡图标，PC 侧栏展开态自动隐藏。 */}
+                        {/* 对齐旧基线 shell.js:170：使用 18px menu 汉堡图标。 */}
                         <Icon name="menu" size={18} />
                       </Button>
                     </Tooltip>
@@ -686,8 +689,8 @@ export function WorkspaceApp({
                   {/* 用户要求（UI-001）：去除会话标题区状态图标（原 #thread-state 圆圈感叹号）与顶部 CLI 连接按钮；
                       用户要求已选会话顶部显示对应品牌；图标独立于标题文字，新建/欢迎页不残留旧品牌；
                       用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换。 */}
-                  <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-0.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="thread-heading flex min-w-0 flex-1 flex-col justify-center gap-[5px]">
+                    <div className="flex min-w-0 items-center gap-[3px]">
                       {!creatingConversation && conversationBackend ? (
                         // 对齐 6072e9be6 conversation.css:421-422：标题栏品牌图标按 1em 与标题字号联动（PC 14px / Mobile 12px，随 --font-size 缩放）。
                         <span
@@ -698,7 +701,10 @@ export function WorkspaceApp({
                           <InstanceBackendIcon backend={conversationBackend} size="1em" />
                         </span>
                       ) : null}
-                      <h2 id="thread-title" className="m-0 min-w-0 truncate text-[1rem] font-semibold leading-[1.35] text-fg max-[760px]:text-[0.85714rem]">
+                      <h2
+                        id="thread-title"
+                        className="m-0 min-w-0 truncate text-[1rem] font-semibold [line-height:normal] text-fg max-[760px]:text-[0.85714rem]"
+                      >
                         {conversationTitle || "Elves"}
                       </h2>
                     </div>
@@ -706,7 +712,7 @@ export function WorkspaceApp({
                       <span
                         id="thread-path"
                         title={conversationSubtitle}
-                        className="truncate text-[0.71429rem] leading-[1.25] text-muted max-[760px]:text-[0.64286rem]"
+                        className="truncate text-[0.71429rem] [line-height:normal] text-muted max-[760px]:text-[0.64286rem]"
                       >
                         {conversationSubtitle}
                       </span>
@@ -715,7 +721,7 @@ export function WorkspaceApp({
                 </div>
 
                 {/* 顶栏右侧完整基线排列：关联会话附加项 -> 网络延迟探测指示 -> Open in 拆分按钮组 -> 会话菜单 -> 右上角唯一阅读器开关 */}
-                <div className="flex shrink-0 items-center gap-1.5" data-slot="workspace-header-right">
+                <div className="flex shrink-0 items-center gap-3 max-[760px]:gap-2" data-slot="workspace-header-right">
                   {relatedHeader ? <RelatedSessionHeaderExtras state={relatedHeader} /> : null}
                   {connectionIndicator ? <ConnectionStateButton state={connectionIndicator} /> : null}
                   {openIn ? <WorkspaceOpenInControl state={openIn} /> : null}
